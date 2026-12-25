@@ -1,17 +1,19 @@
 //! Full-stack Kvist control-plane integration test running 100% on native Rust KvistDB
-//! (`KVIST_ENGINE=kvistdb`) with ZERO PostgreSQL processes or binaries!
+//! with ZERO external PostgreSQL processes or binaries!
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use kvist_db::KvistDbManager;
-use kvist_engine::SchemaDiffResult;
+use kvist_db::{KvistDbManager, SchemaDiffResult};
 use kvist_proxy::BranchRouteTable;
 use northstack::Realtime;
 use northstack::testing::Client;
 use serde_json::json;
+use server::db::BranchEventType;
 use server::features::backups::types::RecoveryOutput;
-use server::features::branches::types::{CreateBranchOutput, ResetBranchOutput};
+use server::features::branches::types::{
+    CommitDagOutput, CreateBranchOutput, ListEventsOutput, MergeBranchOutput, ResetBranchOutput,
+};
 use server::features::explorer::types::{ExplorerMetadataOutput, ExplorerRowsOutput, RunSqlOutput};
 use server::features::projects::types::CreateProjectOutput;
 use server::features::snapshots::types::{CreateSnapshotOutput, RollbackSnapshotOutput};
@@ -26,7 +28,7 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
     let routes = Arc::new(BranchRouteTable::new());
     let realtime = Realtime::new().allow_anonymous();
 
-    let state = AppState::new_kvistdb(
+    let state = AppState::new(
         test_db.pool(),
         Arc::clone(&kvistdb),
         Arc::clone(&routes),
@@ -151,7 +153,50 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
     assert!(!diff.identical);
     assert!(diff.unified_diff.contains("branch_notes"));
 
-    // 7. Snapshot + mutate + atomic Rollback!
+    // 7. 3-way merge records 2-parent merge commit in DAG + logs BranchEventType::Merged!
+    let merged: MergeBranchOutput = client
+        .call(
+            "branches.merge",
+            &json!({
+                "sourceBranchId": feat_id,
+                "targetBranchId": main_id,
+                "strategy": "source"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(merged.applied > 0);
+
+    let dag: CommitDagOutput = client
+        .call(
+            "branches.commitDag",
+            &json!({ "projectId": proj.project.id }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        dag.commits
+            .iter()
+            .any(|c| c.id == merged.new_commit && c.second_parent.is_some()),
+        "3-way merge commit must persist second_parent in Commit DAG"
+    );
+
+    let events: ListEventsOutput = client
+        .call(
+            "branches.events",
+            &json!({ "projectId": proj.project.id, "limit": 20 }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        events
+            .events
+            .iter()
+            .any(|e| e.event_type == BranchEventType::Merged),
+        "3-way merge should log BranchEventType::Merged"
+    );
+
+    // 8. Snapshot + mutate + atomic Rollback!
     let snap: CreateSnapshotOutput = client
         .call(
             "snapshots.create",
@@ -193,7 +238,7 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
         .unwrap();
     assert_eq!(restored.result.rows[0][0].as_deref(), Some("4"));
 
-    // 8. Instant Branch Reset back to `main` (count drops back to 3)
+    // 9. Instant Branch Reset back to `main` (which now has 4 rows post-merge!)
     let _: ResetBranchOutput = client
         .call("branches.reset", &json!({ "id": feat_id }))
         .await
@@ -205,9 +250,9 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
         )
         .await
         .unwrap();
-    assert_eq!(after_reset.result.rows[0][0].as_deref(), Some("3"));
+    assert_eq!(after_reset.result.rows[0][0].as_deref(), Some("4"));
 
-    // 9. Zero-replay PITR branch recovery!
+    // 10. Zero-replay PITR branch recovery!
     let pitr_out: RecoveryOutput = client
         .call(
             "backups.recoverPitr",
@@ -222,7 +267,7 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
         .unwrap();
     assert_eq!(pitr_out.anchor_kind, "kvistdb_commit_dag");
 
-    // 10. Live KvistDB Benchmark via RPC!
+    // 11. Live KvistDB Benchmark via RPC!
     let bench: BenchmarkResult = client
         .call(
             "system.runBenchmark",
@@ -232,10 +277,6 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
         .unwrap();
     assert_eq!(bench.storage_driver, "kvistdb-native-cow");
     assert_eq!(bench.steps.len(), 5);
-    println!("Live KvistDB Control-Plane Benchmark:");
-    for s in &bench.steps {
-        println!("  - {}: {:.3} ms ({})", s.label, s.duration_ms, s.detail);
-    }
 
     kvistdb.shutdown_all().await;
 }

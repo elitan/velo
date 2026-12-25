@@ -1,4 +1,4 @@
-use kvist_engine::{
+use kvist_db::{
     BranchObservability, DatabaseInfo, LogEntry, QueryStatsResult, RoleInfo, SchemaDiffResult,
 };
 use serde::{Deserialize, Serialize};

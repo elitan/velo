@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install PostgreSQL
+      - name: Install PostgreSQL client tools for differential oracle tests
         run: |
           sudo apt-get update
           sudo apt-get install -y postgresql postgresql-client
@@ -47,13 +47,13 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            artifact: kvist-linux-x86_64
+            suffix: linux-x86_64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            artifact: kvist-linux-aarch64
+            suffix: linux-aarch64
           - os: macos-14
             target: aarch64-apple-darwin
-            artifact: kvist-macos-aarch64
+            suffix: macos-aarch64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -65,18 +65,22 @@ jobs:
           bun-version: latest
       - name: Build embedded frontend
         run: cd web && bun install --frozen-lockfile && bun run build
-      - name: Build single-binary release
+      - name: Build single-binary releases (kvist + kvistdb)
         env:
           SQLX_OFFLINE: "true"
         run: |
-          cargo build --release --locked --target ${{ matrix.target }} -p server
+          cargo build --release --locked --target ${{ matrix.target }} -p server --bin app
+          cargo build --release --locked --target ${{ matrix.target }} -p kvist-db --bin kvistdb
           mkdir -p release-assets
-          cp target/${{ matrix.target }}/release/app "release-assets/${{ matrix.artifact }}"
-          tar -czf "release-assets/${{ matrix.artifact }}.tar.gz" -C release-assets "${{ matrix.artifact }}"
-          rm "release-assets/${{ matrix.artifact }}"
+          cp target/${{ matrix.target }}/release/app "release-assets/kvist-${{ matrix.suffix }}"
+          tar -czf "release-assets/kvist-${{ matrix.suffix }}.tar.gz" -C release-assets "kvist-${{ matrix.suffix }}"
+          rm "release-assets/kvist-${{ matrix.suffix }}"
+          cp target/${{ matrix.target }}/release/kvistdb "release-assets/kvistdb-${{ matrix.suffix }}"
+          tar -czf "release-assets/kvistdb-${{ matrix.suffix }}.tar.gz" -C release-assets "kvistdb-${{ matrix.suffix }}"
+          rm "release-assets/kvistdb-${{ matrix.suffix }}"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
+          name: kvist-${{ matrix.suffix }}
           path: release-assets/*.tar.gz
 
   publish:

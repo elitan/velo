@@ -1,6 +1,5 @@
 use chrono::{DateTime, Utc};
 use kvist_core::PhaseTimings;
-use kvist_engine::ArchiverStats;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
@@ -69,7 +68,6 @@ pub struct BackupStatusOutput {
     pub total_logical_bytes: i64,
     pub latest_backup_at: Option<DateTime<Utc>>,
     pub s3_credentials_configured: bool,
-    pub archiver: Option<ArchiverStats>,
     pub disk_available_bytes: Option<u64>,
     pub disk_used_percent: Option<f64>,
 }

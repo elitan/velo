@@ -1,4 +1,4 @@
-use kvist_engine::{QueryResult, TableInfo, TableRowsPage};
+use kvist_db::{TableInfo, TableRowsPage, WireQueryResult as QueryResult};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;

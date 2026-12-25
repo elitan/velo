@@ -52,6 +52,13 @@ pub enum WalOp {
         strategy: MergeStrategy,
         timestamp_ms: u64,
     },
+    CommitMergeBatch {
+        branch: String,
+        second_parent: CommitId,
+        ops: Vec<KvOp>,
+        timestamp_ms: u64,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +213,33 @@ pub fn encode_wal_op(op: &WalOp) -> Vec<u8> {
             out.push(s);
             out.extend_from_slice(&timestamp_ms.to_le_bytes());
         }
+        WalOp::CommitMergeBatch {
+            branch,
+            second_parent,
+            ops,
+            timestamp_ms,
+            message,
+        } => {
+            out.push(9);
+            encode_str(&mut out, branch);
+            out.extend_from_slice(&second_parent.0.to_le_bytes());
+            out.extend_from_slice(&timestamp_ms.to_le_bytes());
+            encode_str(&mut out, message);
+            out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+            for kv in ops {
+                match kv {
+                    KvOp::Put { key, value } => {
+                        out.push(1);
+                        encode_bytes(&mut out, key);
+                        encode_bytes(&mut out, value);
+                    }
+                    KvOp::Delete { key } => {
+                        out.push(2);
+                        encode_bytes(&mut out, key);
+                    }
+                }
+            }
+        }
     }
     out
 }
@@ -288,6 +322,39 @@ pub fn decode_wal_op(src: &[u8]) -> Result<WalOp> {
                 target,
                 strategy,
                 timestamp_ms,
+            }
+        }
+        9 => {
+            let branch = decode_str(src, &mut pos)?;
+            let second_parent = CommitId(decode_u64(src, &mut pos)?);
+            let timestamp_ms = decode_u64(src, &mut pos)?;
+            let message = decode_str(src, &mut pos)?;
+            let n = decode_u32(src, &mut pos)? as usize;
+            let mut ops = Vec::with_capacity(n);
+            for _ in 0..n {
+                match decode_u8(src, &mut pos)? {
+                    1 => {
+                        let key = decode_bytes(src, &mut pos)?;
+                        let value = decode_bytes(src, &mut pos)?;
+                        ops.push(KvOp::Put { key, value });
+                    }
+                    2 => {
+                        let key = decode_bytes(src, &mut pos)?;
+                        ops.push(KvOp::Delete { key });
+                    }
+                    other => {
+                        return Err(StoreError::Serialization(format!(
+                            "unknown KvOp tag {other}"
+                        )));
+                    }
+                }
+            }
+            WalOp::CommitMergeBatch {
+                branch,
+                second_parent,
+                ops,
+                timestamp_ms,
+                message,
             }
         }
         other => {

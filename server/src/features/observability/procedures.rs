@@ -1,4 +1,4 @@
-use kvist_engine as eng;
+use kvist_db as kdb;
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use rand::Rng;
 
@@ -14,106 +14,6 @@ pub async fn metrics(
     input: BranchObservabilityInput,
 ) -> RpcResult<MetricsOutput> {
     require_auth(&ctx).await?;
-    if let Some(kdb) = ctx.state.kvistdb.as_ref() {
-        let branch = sqlx::query_as!(
-            Branch,
-            r#"SELECT * FROM branches WHERE id = $1"#,
-            input.branch_id
-        )
-        .fetch_optional(&ctx.state.db)
-        .await?
-        .ok_or_else(|| RpcError::not_found("branch not found"))?;
-        let store = kdb
-            .get_or_open_store(&branch.project_id.to_string())
-            .map_err(map_kvist_err)?;
-        let st = store.stats();
-        let total_reads = st.cache_hits + st.cache_misses;
-        let hit_ratio = if total_reads > 0 {
-            (st.cache_hits as f64 / total_reads as f64) * 100.0
-        } else {
-            100.0
-        };
-        let proxy_st = ctx
-            .state
-            .routes
-            .all_stats()
-            .into_iter()
-            .find(|s| s.branch_id == branch.id.to_string());
-        let active = proxy_st
-            .as_ref()
-            .map(|s| s.active_connections as i64)
-            .unwrap_or(0);
-        return Ok(eng::BranchObservability {
-            database: input.database.unwrap_or_else(|| "postgres".into()),
-            database_size_bytes: (st.next_page_id * kvist_db::PAGE_SIZE as u64) as i64,
-            wal_lsn: format!("0/{:X}", st.wal_lsn.max(1)),
-            in_recovery: false,
-            active_backends: active,
-            idle_backends: 0,
-            waiting_backends: 0,
-            max_connections: 10_000,
-            cache_hit_ratio: (hit_ratio * 100.0).round() / 100.0,
-            xact_commit: st.commits as i64,
-            xact_rollback: 0,
-            tup_fetched: st.cache_hits as i64,
-            tup_inserted: st.commits as i64,
-            tup_updated: 0,
-            tup_deleted: 0,
-            deadlocks: 0,
-            temp_bytes: 0,
-            sessions: Vec::new(),
-        });
-    }
-    let port = ensure_branch_running(&ctx.state, input.branch_id)
-        .await
-        .map_err(map_kvist_err)?;
-    let db = input.database.as_deref().unwrap_or("postgres");
-    eng::collect_branch_observability(port, db)
-        .await
-        .map_err(map_kvist_err)
-}
-
-pub async fn query_stats(
-    ctx: Ctx<AppState>,
-    input: QueryStatsInput,
-) -> RpcResult<QueryStatsOutput> {
-    require_auth(&ctx).await?;
-    if ctx.state.kvistdb.is_some() {
-        return Ok(eng::QueryStatsResult {
-            enabled: false,
-            queries: Vec::new(),
-        });
-    }
-    let port = ensure_branch_running(&ctx.state, input.branch_id)
-        .await
-        .map_err(map_kvist_err)?;
-    let db = input.database.as_deref().unwrap_or("postgres");
-    let limit = input.limit.unwrap_or(30);
-    eng::collect_query_stats(port, db, limit)
-        .await
-        .map_err(map_kvist_err)
-}
-
-pub async fn reset_query_stats(
-    ctx: Ctx<AppState>,
-    input: BranchObservabilityInput,
-) -> RpcResult<ResetQueryStatsOutput> {
-    require_auth(&ctx).await?;
-    if ctx.state.kvistdb.is_some() {
-        return Ok(ResetQueryStatsOutput { reset: true });
-    }
-    let port = ensure_branch_running(&ctx.state, input.branch_id)
-        .await
-        .map_err(map_kvist_err)?;
-    let db = input.database.as_deref().unwrap_or("postgres");
-    eng::reset_query_stats(port, db)
-        .await
-        .map_err(map_kvist_err)?;
-    Ok(ResetQueryStatsOutput { reset: true })
-}
-
-pub async fn logs(ctx: Ctx<AppState>, input: BranchLogsInput) -> RpcResult<BranchLogsOutput> {
-    require_auth(&ctx).await?;
     let branch = sqlx::query_as!(
         Branch,
         r#"SELECT * FROM branches WHERE id = $1"#,
@@ -122,23 +22,47 @@ pub async fn logs(ctx: Ctx<AppState>, input: BranchLogsInput) -> RpcResult<Branc
     .fetch_optional(&ctx.state.db)
     .await?
     .ok_or_else(|| RpcError::not_found("branch not found"))?;
+    let proxy_st = ctx
+        .state
+        .routes
+        .all_stats()
+        .into_iter()
+        .find(|s| s.branch_id == branch.id.to_string());
+    let active = proxy_st
+        .as_ref()
+        .map(|s| s.active_connections as i64)
+        .unwrap_or(0);
+    let db = input.database.as_deref().unwrap_or("postgres");
+    ctx.state
+        .kvistdb
+        .branch_observability(&branch.project_id.to_string(), db, active)
+        .map_err(map_kvist_err)
+}
 
-    let Some(eng) = &ctx.state.engine else {
-        return Ok(BranchLogsOutput {
-            entries: Vec::new(),
-        });
-    };
-    let log_path = eng.slot_dir_path(&branch.slot_id).join("postgres.log");
-    let limit = input.limit.unwrap_or(150).clamp(1, 500) as usize;
-    let entries = eng::read_postgres_logs(
-        &log_path,
-        input.level.as_deref(),
-        input.search.as_deref(),
-        limit,
-    )
-    .await;
+pub async fn query_stats(
+    ctx: Ctx<AppState>,
+    _input: QueryStatsInput,
+) -> RpcResult<QueryStatsOutput> {
+    require_auth(&ctx).await?;
+    Ok(kdb::QueryStatsResult {
+        enabled: false,
+        queries: Vec::new(),
+    })
+}
 
-    Ok(BranchLogsOutput { entries })
+pub async fn reset_query_stats(
+    ctx: Ctx<AppState>,
+    _input: BranchObservabilityInput,
+) -> RpcResult<ResetQueryStatsOutput> {
+    require_auth(&ctx).await?;
+    Ok(ResetQueryStatsOutput { reset: true })
+}
+
+pub async fn logs(ctx: Ctx<AppState>, _input: BranchLogsInput) -> RpcResult<BranchLogsOutput> {
+    require_auth(&ctx).await?;
+    Ok(BranchLogsOutput {
+        entries: Vec::new(),
+    })
 }
 
 pub async fn schema_diff(
@@ -170,117 +94,11 @@ pub async fn schema_diff(
         .ok_or_else(|| RpcError::not_found("base branch not found"))?,
     };
 
-    let (base_port, target_port) = tokio::try_join!(
-        async {
-            ensure_branch_running(&ctx.state, base.id)
-                .await
-                .map_err(map_kvist_err)
-        },
-        async {
-            ensure_branch_running(&ctx.state, target.id)
-                .await
-                .map_err(map_kvist_err)
-        }
-    )?;
-
-    if let Some(vdb) = &ctx.state.kvistdb {
-        let t0 = std::time::Instant::now();
-        let all_diffs = vdb
-            .sql_data_diff(&target.project_id.to_string(), &base.slug, &target.slug)
-            .map_err(map_kvist_err)?;
-        let schema_diffs: Vec<_> = all_diffs
-            .into_iter()
-            .filter(|d| d.kind == "schema")
-            .collect();
-        let mut added = 0usize;
-        let mut removed = 0usize;
-        let mut diff_lines = Vec::new();
-        let mut unified = vec![format!("--- {}\n+++ {}", base.slug, target.slug)];
-        let mut base_ln = 1usize;
-        let mut target_ln = 1usize;
-        for d in &schema_diffs {
-            match d.change.as_str() {
-                "ADDED" => {
-                    added += 1;
-                    let ddl = format!(
-                        "CREATE TABLE {};",
-                        d.new_value.as_deref().unwrap_or(&d.table_name)
-                    );
-                    unified.push(format!("+ {ddl}"));
-                    diff_lines.push(eng::DiffLine {
-                        kind: "added".into(),
-                        content: ddl,
-                        base_line: None,
-                        target_line: Some(target_ln),
-                    });
-                    target_ln += 1;
-                }
-                "REMOVED" => {
-                    removed += 1;
-                    let ddl = format!(
-                        "DROP TABLE {}; -- was {}",
-                        d.table_name,
-                        d.old_value.as_deref().unwrap_or("")
-                    );
-                    unified.push(format!("- {ddl}"));
-                    diff_lines.push(eng::DiffLine {
-                        kind: "removed".into(),
-                        content: ddl,
-                        base_line: Some(base_ln),
-                        target_line: None,
-                    });
-                    base_ln += 1;
-                }
-                _ => {
-                    if let Some(before) = &d.old_value {
-                        removed += 1;
-                        unified.push(format!("- {before}"));
-                        diff_lines.push(eng::DiffLine {
-                            kind: "removed".into(),
-                            content: before.clone(),
-                            base_line: Some(base_ln),
-                            target_line: None,
-                        });
-                        base_ln += 1;
-                    }
-                    if let Some(after) = &d.new_value {
-                        added += 1;
-                        unified.push(format!("+ {after}"));
-                        diff_lines.push(eng::DiffLine {
-                            kind: "added".into(),
-                            content: after.clone(),
-                            base_line: None,
-                            target_line: Some(target_ln),
-                        });
-                        target_ln += 1;
-                    }
-                }
-            }
-        }
-        return Ok(eng::SchemaDiffResult {
-            base_label: base.slug,
-            target_label: target.slug,
-            database: input.database.unwrap_or_else(|| "postgres".into()),
-            identical: schema_diffs.is_empty(),
-            added_lines: added,
-            removed_lines: removed,
-            duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            lines: diff_lines,
-            unified_diff: unified.join("\n"),
-        });
-    }
-
     let db = input.database.as_deref().unwrap_or("postgres");
-    eng::compute_schema_diff(
-        ctx.state.pg_engine()?.runtime().binaries(),
-        base_port,
-        &base.slug,
-        target_port,
-        &target.slug,
-        db,
-    )
-    .await
-    .map_err(map_kvist_err)
+    ctx.state
+        .kvistdb
+        .compute_schema_diff(&target.project_id.to_string(), &base.slug, &target.slug, db)
+        .map_err(map_kvist_err)
 }
 
 pub async fn list_roles(
@@ -291,7 +109,7 @@ pub async fn list_roles(
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    let roles = eng::list_roles(port).await.map_err(map_kvist_err)?;
+    let roles = kdb::list_roles(port).await.map_err(map_kvist_err)?;
     Ok(ListRolesOutput { roles })
 }
 
@@ -313,7 +131,7 @@ pub async fn create_role(
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    eng::create_role(
+    kdb::create_role(
         port,
         name,
         &password,
@@ -357,7 +175,7 @@ pub async fn reset_role_password(
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    eng::reset_role_password(port, name, &password)
+    kdb::reset_role_password(port, name, &password)
         .await
         .map_err(map_kvist_err)?;
 
@@ -385,7 +203,7 @@ pub async fn delete_role(
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    eng::delete_role(port, &input.name)
+    kdb::delete_role(port, &input.name)
         .await
         .map_err(map_kvist_err)?;
     record_audit(
@@ -407,7 +225,7 @@ pub async fn list_databases(
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    let databases = eng::list_databases_detailed(port)
+    let databases = kdb::list_databases_detailed(port)
         .await
         .map_err(map_kvist_err)?;
     Ok(ListDatabasesOutput { databases })
@@ -423,7 +241,7 @@ pub async fn create_database(
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    eng::create_database(port, name, input.owner.as_deref())
+    kdb::create_database(port, name, input.owner.as_deref())
         .await
         .map_err(map_kvist_err)?;
     record_audit(
@@ -447,7 +265,7 @@ pub async fn delete_database(
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    eng::delete_database(port, &input.name)
+    kdb::delete_database(port, &input.name)
         .await
         .map_err(map_kvist_err)?;
     record_audit(

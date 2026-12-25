@@ -163,7 +163,7 @@ mod tests {
                 self.0.write_at(offset, buf)
             }
             fn sync(&self) -> Result<()> {
-                thread::sleep(std::time::Duration::from_micros(200));
+                thread::sleep(std::time::Duration::from_micros(1_000));
                 self.0.sync()
             }
             fn len(&self) -> Result<u64> {
