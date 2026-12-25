@@ -342,6 +342,16 @@ pub async fn execute_sql(
     sql_text: &str,
     timeout: Duration,
 ) -> Result<WireQueryResult> {
+    execute_sql_at_commit(port, database, sql_text, None, timeout).await
+}
+
+pub async fn execute_sql_at_commit(
+    port: u16,
+    database: &str,
+    sql_text: &str,
+    as_of_commit: Option<i64>,
+    timeout: Duration,
+) -> Result<WireQueryResult> {
     let sql_trimmed = sql_text.trim();
     if sql_trimmed.is_empty() {
         return Err(KvistError::InvalidInput("SQL cannot be empty".into()));
@@ -352,6 +362,18 @@ pub async fn execute_sql(
     let _ = client
         .batch_execute(&format!("SET statement_timeout = {timeout_ms};"))
         .await;
+
+    if let Some(cid) = as_of_commit {
+        if cid <= 0 {
+            return Err(KvistError::InvalidInput(
+                "as_of_commit must be a positive commit id".into(),
+            ));
+        }
+        client
+            .batch_execute(&format!("SET kvist.as_of_commit = {cid};"))
+            .await
+            .map_err(|e| KvistError::Postgres(format_pg_error(&e)))?;
+    }
 
     let started = Instant::now();
     let messages = tokio::time::timeout(timeout, client.simple_query(sql_trimmed))

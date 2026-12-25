@@ -1,0 +1,9 @@
+{
+  "name": "kvist-ts-sdk",
+  "private": true,
+  "workspaces": ["kvist-live", "kvist-react"],
+  "scripts": {
+    "typecheck": "bun run --cwd kvist-live typecheck && bun run --cwd kvist-react typecheck",
+    "test": "bun test kvist-live/test"
+  }
+}

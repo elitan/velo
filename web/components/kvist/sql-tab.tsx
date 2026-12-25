@@ -1,5 +1,5 @@
-import { useRef, useState, type CSSProperties } from "react";
-import { ChevronDownIcon, PlayIcon, RadioIcon } from "lucide-react";
+import { useMemo, useRef, useState, type CSSProperties } from "react";
+import { ChevronDownIcon, HistoryIcon, PlayIcon, RadioIcon } from "lucide-react";
 import { api, type BranchView, type QueryResult } from "northstack";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -18,6 +18,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { historyOf } from "@/lib/commit-graph";
 import { formatCount, plural } from "@/lib/format";
 import { IS_MAC } from "@/lib/platform";
 import { isReadOnly, toCsv } from "@/lib/sql";
@@ -82,6 +83,7 @@ export function SqlTab({ view }: { view: BranchView }) {
   const canGoLive = useIsNativeEngine();
   const [sql, setSql] = useState(session.sql ?? PRESETS[0]?.sql ?? "");
   const [database, setDatabase] = useState(session.database);
+  const [asOfCommit, setAsOfCommit] = useState<number | undefined>(undefined);
   const [output, setOutput] = useState(session.output);
   // The exact query being followed. Editing the text doesn't change it; running does.
   const [live, setLive] = useState<SqlRequest | null>(null);
@@ -98,7 +100,8 @@ export function SqlTab({ view }: { view: BranchView }) {
 
   // Shown from `onSuccess`, before the rest of the page refetches.
   const run = api.explorer.runSql.useMutation({
-    onSuccess: ({ result }, { sql, database }) => show({ request: { sql, database }, result }),
+    onSuccess: ({ result }, { sql, database, asOfCommit }) =>
+      show({ request: { sql, database, asOfCommit }, result }),
   });
 
   function send(request: SqlRequest) {
@@ -145,16 +148,26 @@ export function SqlTab({ view }: { view: BranchView }) {
     }
   }
 
-  function execute(selection = "") {
+  function execute(selection = "", overrideCommit: number | undefined = asOfCommit) {
     const text = selection.trim() ? selection : sql;
     if (run.isPending || !text.trim()) return;
-    const request = { sql: text, database };
+    const request: SqlRequest = { sql: text, database, asOfCommit: overrideCommit };
     remember(branch.id, text);
     if (live) {
-      setLive(isReadOnly(text) ? request : null);
+      setLive(isReadOnly(text) && overrideCommit === undefined ? request : null);
       setUpdates(0);
     }
     send(request);
+  }
+
+  function changeCommit(nextCommit: number | undefined) {
+    setAsOfCommit(nextCommit);
+    if (nextCommit !== undefined) {
+      setLive(null);
+    }
+    if (!run.isPending && sql.trim() && isReadOnly(sql)) {
+      execute("", nextCommit);
+    }
   }
 
   function toggleLive() {
@@ -162,7 +175,8 @@ export function SqlTab({ view }: { view: BranchView }) {
       setLive(null);
       return;
     }
-    const request = { sql, database };
+    setAsOfCommit(undefined);
+    const request: SqlRequest = { sql, database };
     remember(branch.id, sql);
     setLive(request);
     setUpdates(0);
@@ -201,6 +215,16 @@ export function SqlTab({ view }: { view: BranchView }) {
             <DatabaseLabel name={database} />
           )}
           <QueryMenu history={session.history} onPick={replaceWith} />
+          {canGoLive && branch.status === "running" ? (
+            <PanelBoundary fallback={null} className="p-0">
+              <CommitPinSelect
+                projectId={branch.projectId}
+                branchSlug={branch.slug}
+                value={asOfCommit}
+                onChange={changeCommit}
+              />
+            </PanelBoundary>
+          ) : null}
           {branch.status === "running" ? null : (
             <span>{statusLabel(branch.status)}. Running a query wakes this branch.</span>
           )}
@@ -320,6 +344,55 @@ function DatabaseSelect({
         {databases.map((name) => (
           <SelectItem key={name} value={name} className="font-mono text-xs">
             {name}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
+function CommitPinSelect({
+  projectId,
+  branchSlug,
+  value,
+  onChange,
+}: {
+  projectId: string;
+  branchSlug: string;
+  value: number | undefined;
+  onChange: (commitId: number | undefined) => void;
+}) {
+  const { commits } = api.branches.commitDag.useQuery({ projectId });
+  const branchCommits = useMemo(() => {
+    const ids = historyOf(commits, branchSlug);
+    return commits.filter((c) => ids.has(c.id)).slice(0, 30);
+  }, [commits, branchSlug]);
+
+  if (branchCommits.length === 0) return null;
+
+  return (
+    <Select
+      value={value === undefined ? "latest" : String(value)}
+      onValueChange={(v) => onChange(v === "latest" ? undefined : Number(v))}
+    >
+      <SelectTrigger
+        size="sm"
+        aria-label="Time-travel commit"
+        className={cn(
+          "font-mono text-xs",
+          value !== undefined && "border-amber-500/50 text-amber-600 dark:text-amber-400",
+        )}
+      >
+        <HistoryIcon className="mr-1 size-3.5 shrink-0" />
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent position="popper" className="max-h-72">
+        <SelectItem value="latest" className="font-mono text-xs">
+          HEAD (live)
+        </SelectItem>
+        {branchCommits.map((c) => (
+          <SelectItem key={c.id} value={String(c.id)} className="font-mono text-xs">
+            #{c.id} · {c.message.slice(0, 32)}
           </SelectItem>
         ))}
       </SelectContent>

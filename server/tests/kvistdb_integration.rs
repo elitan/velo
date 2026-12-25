@@ -267,6 +267,93 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
         .unwrap();
     assert_eq!(pitr_out.anchor_kind, "kvistdb_commit_dag");
 
+    // 10b. Time-travel SQL (`asOfCommit`) + control-plane PG wire `LISTEN kvist_branch_*`!
+    let c_before_res: RunSqlOutput = client
+        .call(
+            "explorer.runSql",
+            &json!({ "branchId": main_id, "sql": "SELECT kvist_current_commit();" }),
+        )
+        .await
+        .unwrap();
+    let c_before: i64 = c_before_res.result.rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Connect directly to main's in-process PG wire listener and verify `LISTEN kvist_branch_main`!
+    let main_port = kvistdb
+        .get_handle(&main_id.to_string())
+        .expect("main listener handle")
+        .port;
+    let (sub_client, mut sub_conn) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={main_port} user=postgres dbname=postgres"),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap();
+    let (notif_tx, mut notif_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut stream = std::future::poll_fn(move |cx| sub_conn.poll_message(cx));
+        loop {
+            match (&mut stream).await {
+                Some(Ok(tokio_postgres::AsyncMessage::Notification(n))) => {
+                    let _ = notif_tx.send((n.channel().to_string(), n.payload().to_string()));
+                }
+                Some(Ok(_)) => {}
+                _ => break,
+            }
+        }
+    });
+    sub_client
+        .batch_execute("LISTEN kvist_branch_main;")
+        .await
+        .unwrap();
+
+    let _: RunSqlOutput = client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": main_id,
+                "sql": "INSERT INTO workspaces (slug, plan) VALUES ('after-tt', 'pro');",
+                "confirmProtectedWrite": true
+            }),
+        )
+        .await
+        .unwrap();
+
+    let (ch, payload) = tokio::time::timeout(std::time::Duration::from_secs(3), notif_rx.recv())
+        .await
+        .expect("control-plane LISTEN notification")
+        .unwrap();
+    assert_eq!(ch, "kvist_branch_main");
+    assert!(
+        payload.contains("\"tables\":[\"workspaces\"]"),
+        "expected table metadata on control-plane LISTEN: {payload}"
+    );
+
+    // Query latest (4 rows) vs time-travel `asOfCommit: c_before` (3 rows)!
+    let latest_cnt: RunSqlOutput = client
+        .call(
+            "explorer.runSql",
+            &json!({ "branchId": main_id, "sql": "SELECT COUNT(*) FROM workspaces;" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(latest_cnt.result.rows[0][0].as_deref(), Some("4"));
+
+    let hist_cnt: RunSqlOutput = client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": main_id,
+                "sql": "SELECT COUNT(*) FROM workspaces;",
+                "asOfCommit": c_before
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hist_cnt.result.rows[0][0].as_deref(), Some("3"));
     // 11. Live KvistDB Benchmark via RPC!
     let bench: BenchmarkResult = client
         .call(

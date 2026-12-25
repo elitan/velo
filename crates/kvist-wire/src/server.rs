@@ -7,12 +7,14 @@ use std::task::{Context, Poll};
 
 use bytes::BytesMut;
 use kvist_sql::ast::{BinaryOp, Expr, SelectItem, SetExpr, Statement, TableFactor};
-use kvist_sql::catalog::encode_row_key_i64_stack;
+use kvist_sql::catalog::{
+    PREFIX_CAT_ENUM, PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW, encode_row_key_i64_stack,
+};
 use kvist_sql::types::{decode_row_into_mask, decode_row_single};
 use kvist_sql::{
     ColumnInfo, DataType, Session, SqlError, Value, list_tables, load_table, parse_one,
 };
-use kvist_store::KvistStore;
+use kvist_store::{CommitEvent, KvistStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
@@ -123,6 +125,94 @@ struct NotifyMsg {
     pid: i32,
 }
 
+fn extract_changed_tables_and_ddl(store: &KvistStore, ev: &CommitEvent) -> (Vec<String>, bool) {
+    if ev.full_branch_invalidation || ev.written_keys.is_empty() {
+        return (Vec::new(), false);
+    }
+    let mut table_ids: HashSet<u32> = HashSet::new();
+    let mut table_names: HashSet<String> = HashSet::new();
+    let mut ddl = false;
+    for key in &ev.written_keys {
+        if key.first() == Some(&PREFIX_ROW) && key.len() >= 5 {
+            let tid = u32::from_be_bytes(key[1..5].try_into().unwrap());
+            table_ids.insert(tid);
+        } else if key.starts_with(PREFIX_CAT_TABLE) {
+            ddl = true;
+            let name = String::from_utf8_lossy(&key[PREFIX_CAT_TABLE.len()..]).to_string();
+            if !name.is_empty() {
+                table_names.insert(name);
+            }
+        } else if key.starts_with(PREFIX_CAT_VIEW) || key.starts_with(PREFIX_CAT_ENUM) {
+            ddl = true;
+        }
+    }
+    if !table_ids.is_empty()
+        && let Ok(snap) = store.read_commit(ev.commit_id)
+        && let Ok(tables) = list_tables(&snap)
+    {
+        for t in tables {
+            if table_ids.contains(&t.id) {
+                table_names.insert(t.name);
+            }
+        }
+    }
+    let mut out: Vec<String> = table_names.into_iter().collect();
+    out.sort();
+    (out, ddl)
+}
+
+fn attach_store_notifications(store: &KvistStore, notify_tx: &broadcast::Sender<NotifyMsg>) {
+    let tx_hook = notify_tx.clone();
+    let store_hook = store.clone();
+    store.on_commit_event(move |ev| {
+        let (tables, ddl) = extract_changed_tables_and_ddl(&store_hook, ev);
+        let branch_lower = ev.branch.to_ascii_lowercase();
+
+        // 1. Branch-level enriched commit notification (`kvist_branch_<branch>`).
+        let branch_payload = serde_json::json!({
+            "branch": ev.branch,
+            "commit": ev.commit_id.0,
+            "commitId": ev.commit_id.0,
+            "timestampMs": ev.timestamp_ms,
+            "tables": tables,
+            "ddl": ddl,
+            "resync": false,
+        })
+        .to_string();
+        let _ = tx_hook.send(NotifyMsg {
+            channel: format!("kvist_branch_{branch_lower}"),
+            payload: branch_payload,
+            pid: 0,
+        });
+
+        // 2. Convex-grade ReadSet reactive invalidation (`kvist_reactive` & `kvist_reactive_<branch>`).
+        let invalidated = store_hook.reactive().match_commit(ev);
+        if !invalidated.is_empty() || ev.full_branch_invalidation {
+            let reactive_payload = serde_json::json!({
+                "branch": ev.branch,
+                "commit": ev.commit_id.0,
+                "commitId": ev.commit_id.0,
+                "timestampMs": ev.timestamp_ms,
+                "invalidated": invalidated,
+                "tables": tables,
+                "ddl": ddl,
+                "resync": ev.full_branch_invalidation,
+            })
+            .to_string();
+            let _ = tx_hook.send(NotifyMsg {
+                channel: "kvist_reactive".into(),
+                payload: reactive_payload.clone(),
+                pid: 0,
+            });
+            let _ = tx_hook.send(NotifyMsg {
+                channel: format!("kvist_reactive_{branch_lower}"),
+                payload: reactive_payload,
+                pid: 0,
+            });
+        }
+    });
+}
+
 /// Native async Tokio PostgreSQL Wire Protocol v3 server.
 /// Supports Simple Query, Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Sync`),
 /// Text & Binary codecs, `COPY ... FROM STDIN`, `LISTEN`/`NOTIFY` + reactive branch commit notifications,
@@ -137,15 +227,7 @@ pub struct PgWireServer {
 impl PgWireServer {
     pub fn new(store: KvistStore) -> Self {
         let (notify_tx, _) = broadcast::channel(4096);
-        // Automatically broadcast reactive CoW commit notifications on `kvist_branch_<branch>`!
-        let tx_hook = notify_tx.clone();
-        store.on_commit(move |branch, cid| {
-            let _ = tx_hook.send(NotifyMsg {
-                channel: format!("kvist_branch_{}", branch.to_ascii_lowercase()),
-                payload: format!("{{\"branch\":\"{branch}\",\"commit\":{}}}", cid.0),
-                pid: 0,
-            });
-        });
+        attach_store_notifications(&store, &notify_tx);
         Self {
             resolver: Arc::new(SingleStoreResolver {
                 store,
@@ -165,6 +247,13 @@ impl PgWireServer {
             tls: None,
             notify_tx,
         }
+    }
+
+    /// Wire durable CoW commit & reactive ReadSet invalidation notifications from `store`
+    /// onto this server's `LISTEN`/`NOTIFY` hub (`kvist_branch_<branch>` and `kvist_reactive`).
+    pub fn with_store_notifications(self, store: &KvistStore) -> Self {
+        attach_store_notifications(store, &self.notify_tx);
+        self
     }
 
     /// Enable PostgreSQL `SCRAM-SHA-256` challenge-response password authentication.
@@ -555,12 +644,48 @@ async fn handle_connection(
                     }
                 }
                 notif = notify_rx.recv() => {
-                    if let Ok(n) = notif
-                        && listened_channels.contains(&n.channel)
-                    {
-                        write_notification_response(&mut out, n.pid, &n.channel, &n.payload);
-                        stream.write_all(&out).await?;
-                        out.clear();
+                    match notif {
+                        Ok(n) if listened_channels.contains(&n.channel) => {
+                            write_notification_response(&mut out, n.pid, &n.channel, &n.payload);
+                            stream.write_all(&out).await?;
+                            out.clear();
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            // Slow LISTEN consumer overflowed the 4096-event ring: emit a synthetic
+                            // resync notification so reactive clients catch up instead of going stale!
+                            let head_cid = session
+                                .store()
+                                .branch_head(session.branch())
+                                .map(|c| c.0)
+                                .unwrap_or(0);
+                            let mut channels: Vec<String> = listened_channels
+                                .iter()
+                                .filter(|c| {
+                                    c.starts_with("kvist_branch_") || c.starts_with("kvist_reactive")
+                                })
+                                .cloned()
+                                .collect();
+                            channels.sort();
+                            for ch in channels {
+                                let payload = serde_json::json!({
+                                    "branch": session.branch(),
+                                    "commit": head_cid,
+                                    "commitId": head_cid,
+                                    "resync": true,
+                                    "skipped": skipped,
+                                    "invalidated": [],
+                                    "tables": [],
+                                    "ddl": false,
+                                })
+                                .to_string();
+                                write_notification_response(&mut out, 0, &ch, &payload);
+                            }
+                            if !out.is_empty() {
+                                stream.write_all(&out).await?;
+                                out.clear();
+                            }
+                        }
+                        _ => {}
                     }
                     continue;
                 }
@@ -922,6 +1047,8 @@ async fn handle_connection(
 
                 // ZERO-ALLOCATION PRE-COMPILED OLTP PK POINT-LOOKUP FAST PATH!
                 if session.tx_status_byte() == b'I'
+                    && !session.is_as_of_pinned()
+                    && !session.is_tracking_reads()
                     && let Some(plan) = &portal.fast_pk
                     && session.store().catalog_version() == plan.catalog_ver
                 {
@@ -1376,6 +1503,10 @@ fn describe_statement_columns(session: &Session, stmt: &Statement) -> Vec<Column
                 name: "message".into(),
                 data_type: DataType::Text,
             },
+            ColumnInfo {
+                name: "is_ddl".into(),
+                data_type: DataType::Bool,
+            },
         ],
         Statement::DiffBranch { .. } => vec![
             ColumnInfo {
@@ -1489,7 +1620,10 @@ fn infer_describe_type(expr: &Expr, tbl_cols: &[(String, DataType)]) -> DataType
             | "pg_relation_size"
             | "pg_table_size"
             | "pg_backend_pid"
-            | "length" => DataType::Int8,
+            | "length"
+            | "kvist_current_commit"
+            | "kvist_unregister_read_sets_by_prefix"
+            | "kvist_fork_branch_at_commit" => DataType::Int8,
             "sum" => match args.first().map(|a| infer_describe_type(a, tbl_cols)) {
                 Some(DataType::Float4 | DataType::Float8 | DataType::Numeric) => DataType::Float8,
                 _ => DataType::Int8,
@@ -1499,9 +1633,13 @@ fn infer_describe_type(expr: &Expr, tbl_cols: &[(String, DataType)]) -> DataType
                 .map(|a| infer_describe_type(a, tbl_cols))
                 .unwrap_or(DataType::Text),
             "avg" | "bm25_score" | "rrf_score" | "round" | "sqrt" | "random" => DataType::Float8,
-            "pg_is_in_recovery" | "pg_table_is_visible" | "fts_match" | "bool_and" | "bool_or" => {
-                DataType::Bool
-            }
+            "pg_is_in_recovery"
+            | "pg_table_is_visible"
+            | "fts_match"
+            | "bool_and"
+            | "bool_or"
+            | "kvist_unregister_read_set"
+            | "kvist_commit_is_ddl" => DataType::Bool,
             "now" | "pg_postmaster_start_time" => DataType::Timestamptz,
             "gen_random_uuid" | "uuidv7" => DataType::Uuid,
             "greatest" | "least" | "coalesce" | "nullif" => args

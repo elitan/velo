@@ -292,11 +292,12 @@ impl KvistDbManager {
             .port();
 
         let (tx, mut rx) = watch::channel(false);
+        let store_for_notifs = store.clone();
         let resolver = Arc::new(SingleStoreResolver {
             store,
             default_branch: branch_slug.to_string(),
         });
-        let srv = PgWireServer::with_resolver(resolver);
+        let srv = PgWireServer::with_resolver(resolver).with_store_notifications(&store_for_notifs);
         tokio::spawn(async move {
             let _ = srv.serve_listener(listener, &mut rx).await;
         });

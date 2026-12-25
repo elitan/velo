@@ -289,7 +289,12 @@ impl Parser {
             return Ok(Statement::ReleaseSavepoint(sp));
         }
         if self.eat_kw("SET") {
-            let _ = self.eat_kw("SESSION") || self.eat_kw("LOCAL");
+            let is_local = if self.eat_kw("LOCAL") {
+                true
+            } else {
+                let _ = self.eat_kw("SESSION");
+                false
+            };
             let mut name = self.parse_ident()?;
             if self.eat(&Token::Dot) {
                 let part = self.parse_ident()?;
@@ -310,6 +315,7 @@ impl Parser {
             return Ok(Statement::Set {
                 name,
                 value: val_parts.join(" "),
+                is_local,
             });
         }
         if self.eat_kw("SHOW") {
@@ -336,7 +342,10 @@ impl Parser {
                 return Ok(Statement::ShowCommits { branch, limit });
             }
             let mut name = self.parse_ident()?;
-            if self.is_kw("ZONE") {
+            if self.eat(&Token::Dot) {
+                let part = self.parse_ident()?;
+                name = format!("{name}.{part}");
+            } else if self.is_kw("ZONE") {
                 self.next();
                 name.push_str("_zone");
             }

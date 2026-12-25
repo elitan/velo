@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ use crate::dag::{BranchInfo, CommitId, CommitNode, DagState, MergeStrategy, Snap
 use crate::error::{Result, StoreError};
 use crate::io::{Clock, OsFileIo, StorageIo, SystemClock};
 use crate::page::PageId;
+use crate::reactive::{CommitEvent, ReactiveRegistry};
 use crate::superblock::{FIRST_DATA_PAGE, Superblock};
 use crate::wal::{KvOp, Wal, WalOp};
 
@@ -136,6 +137,9 @@ impl Drop for RowLockGuard {
 /// Callback invoked in nanoseconds whenever a new `CommitId` lands on a branch.
 pub type CommitListener = Arc<dyn Fn(&str, CommitId) + Send + Sync>;
 
+/// Rich callback invoked after the WAL `fsync` barrier completes with full `CommitEvent` metadata.
+pub type CommitEventListener = Arc<dyn Fn(&CommitEvent) + Send + Sync>;
+
 /// Shared immutable/concurrent resources enabling lock-free parallel MVCC reads!
 struct StoreShared {
     data_io: Arc<dyn StorageIo>,
@@ -160,6 +164,13 @@ struct StoreShared {
     implicit_rowid_seq: AtomicU64,
     /// Reactive commit listeners (powers live CDC, SSE invalidation, and PG `LISTEN`/`NOTIFY`).
     commit_listeners: RwLock<Vec<CommitListener>>,
+    /// Rich post-fsync commit event listeners (powers table-level invalidation & ReadSet reactivity).
+    commit_event_listeners: RwLock<Vec<CommitEventListener>>,
+    /// Lock-free fast-path flags avoiding RwLock contention on hot write paths when no listeners exist.
+    has_commit_listeners: AtomicBool,
+    has_commit_event_listeners: AtomicBool,
+    /// In-memory Convex-style ReadSet registry shared across all sessions on this store.
+    reactive: Arc<ReactiveRegistry>,
 }
 
 impl StoreShared {
@@ -826,6 +837,10 @@ impl KvistStore {
             row_locks: Arc::new(RowLockTable::new()),
             implicit_rowid_seq: AtomicU64::new(init_rowid),
             commit_listeners: RwLock::new(Vec::new()),
+            commit_event_listeners: RwLock::new(Vec::new()),
+            has_commit_listeners: AtomicBool::new(false),
+            has_commit_event_listeners: AtomicBool::new(false),
+            reactive: Arc::new(ReactiveRegistry::new()),
         });
 
         {
@@ -864,14 +879,60 @@ impl KvistStore {
     where
         F: FnOnce(),
     {
-        let notify_branch: Option<String> = match &op {
-            WalOp::CommitBatch { branch, .. } => Some(branch.clone()),
-            WalOp::CommitMergeBatch { branch, .. } => Some(branch.clone()),
-            WalOp::MergeBranch { target, .. } => Some(target.clone()),
-            WalOp::RestoreSnapshot { target_branch, .. } => Some(target_branch.clone()),
-            WalOp::ResetBranch { name, .. } => Some(name.clone()),
-            _ => None,
-        };
+        let has_simple_listeners = self.shared.has_commit_listeners.load(Ordering::Relaxed);
+        let has_event_listeners = self
+            .shared
+            .has_commit_event_listeners
+            .load(Ordering::Relaxed);
+        let notify_meta: Option<(String, u64, Vec<Vec<u8>>, bool)> =
+            if !has_simple_listeners && !has_event_listeners {
+                None
+            } else {
+                match &op {
+                    WalOp::CommitBatch {
+                        branch,
+                        ops,
+                        timestamp_ms,
+                        ..
+                    }
+                    | WalOp::CommitMergeBatch {
+                        branch,
+                        ops,
+                        timestamp_ms,
+                        ..
+                    } => {
+                        let mut written = Vec::new();
+                        if has_event_listeners {
+                            written.reserve(ops.len());
+                            for kv in ops {
+                                match kv {
+                                    KvOp::Put { key, .. } | KvOp::Delete { key } => {
+                                        written.push(key.clone());
+                                    }
+                                }
+                            }
+                            written.sort();
+                            written.dedup();
+                        }
+                        Some((branch.clone(), *timestamp_ms, written, false))
+                    }
+                    WalOp::MergeBranch {
+                        target,
+                        timestamp_ms,
+                        ..
+                    } => Some((target.clone(), *timestamp_ms, Vec::new(), true)),
+                    WalOp::RestoreSnapshot { target_branch, .. } => Some((
+                        target_branch.clone(),
+                        self.shared.clock.now_ms(),
+                        Vec::new(),
+                        true,
+                    )),
+                    WalOp::ResetBranch { name, .. } => {
+                        Some((name.clone(), self.shared.clock.now_ms(), Vec::new(), true))
+                    }
+                    _ => None,
+                }
+            };
 
         let (cid, my_lsn, need_sync) = {
             let mut ws = self.shared.write_state.lock().unwrap();
@@ -893,14 +954,6 @@ impl KvistStore {
         // Early Lock Release: op is applied & WAL-buffered at `my_lsn`, so waiting writers
         // can immediately read our version and append at `LSN > my_lsn` while we fsync!
         on_applied();
-
-        // Fire reactive commit listeners (zero lock when empty)
-        if let (Some(branch_name), Some(new_cid)) = (notify_branch, cid) {
-            let listeners = self.shared.commit_listeners.read().unwrap();
-            for cb in listeners.iter() {
-                cb(&branch_name, new_cid);
-            }
-        }
 
         if need_sync {
             let (lock, cv) = &*self.fsync_coord;
@@ -942,6 +995,37 @@ impl KvistStore {
                         && fs.synced_lsn < my_lsn
                     {
                         return Err(StoreError::Io(std::io::Error::other(err.clone())));
+                    }
+                }
+            }
+        }
+
+        // Fire reactive commit listeners AFTER the durable WAL fsync barrier succeeds so
+        // subscribers never observe phantom/failed commits!
+        if let (
+            Some((branch_name, timestamp_ms, written_keys, full_branch_invalidation)),
+            Some(new_cid),
+        ) = (notify_meta, cid)
+        {
+            if has_simple_listeners {
+                let listeners = self.shared.commit_listeners.read().unwrap();
+                for cb in listeners.iter() {
+                    cb(&branch_name, new_cid);
+                }
+            }
+
+            if has_event_listeners {
+                let ev_listeners = self.shared.commit_event_listeners.read().unwrap();
+                if !ev_listeners.is_empty() {
+                    let ev = CommitEvent {
+                        branch: branch_name,
+                        commit_id: new_cid,
+                        timestamp_ms,
+                        written_keys,
+                        full_branch_invalidation,
+                    };
+                    for cb in ev_listeners.iter() {
+                        cb(&ev);
                     }
                 }
             }
@@ -1164,13 +1248,49 @@ impl KvistStore {
 
     // ---- Write API ----
 
-    /// Register a reactive commit listener invoked whenever a branch advances to a new `CommitId`.
+    /// Register a reactive commit listener invoked after durable WAL `fsync` whenever a branch advances.
     pub fn on_commit(&self, cb: impl Fn(&str, CommitId) + Send + Sync + 'static) {
         self.shared
             .commit_listeners
             .write()
             .unwrap()
             .push(Arc::new(cb));
+        self.shared
+            .has_commit_listeners
+            .store(true, Ordering::Release);
+    }
+
+    /// Register a rich durable commit listener receiving written keys and branch invalidation metadata.
+    pub fn on_commit_event(&self, cb: impl Fn(&CommitEvent) + Send + Sync + 'static) {
+        self.shared
+            .commit_event_listeners
+            .write()
+            .unwrap()
+            .push(Arc::new(cb));
+        self.shared
+            .has_commit_event_listeners
+            .store(true, Ordering::Release);
+    }
+
+    /// Access the store's shared Convex-style reactive `ReadSet` registry.
+    pub fn reactive(&self) -> &Arc<ReactiveRegistry> {
+        &self.shared.reactive
+    }
+
+    /// Lookup commit metadata (timestamp, parents, message) for `commit`.
+    pub fn commit_node(&self, commit: CommitId) -> Result<CommitNode> {
+        self.shared.dag.read().unwrap().commit(commit).cloned()
+    }
+
+    /// Lookup a commit's timestamp in milliseconds since Unix epoch.
+    pub fn commit_timestamp_ms(&self, commit: CommitId) -> Option<u64> {
+        self.shared
+            .dag
+            .read()
+            .unwrap()
+            .commits
+            .get(&commit.0)
+            .map(|c| c.timestamp_ms)
     }
 
     /// Lock-free unique monotonic implicit rowid for tables without an explicit PRIMARY KEY.

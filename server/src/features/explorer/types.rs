@@ -52,6 +52,10 @@ pub struct RunSqlInput {
     #[serde(default)]
     #[ts(optional)]
     pub confirm_protected_write: Option<bool>,
+    /// Optional historical CommitId to pin this query against (native KvistDB time-travel).
+    #[serde(default)]
+    #[ts(optional)]
+    pub as_of_commit: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
