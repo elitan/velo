@@ -224,6 +224,21 @@ async fn differential_oracle_against_real_postgresql() {
         "SELECT id, meta->>'region' FROM teams WHERE meta->>'region' = 'eu' ORDER BY id",
         // generate_series + arithmetic
         "SELECT i, i * i AS sq FROM generate_series(1, 10) AS i WHERE i % 2 = 0 ORDER BY i",
+        // Exact NUMERIC arithmetic & rounding
+        "SELECT (0.1 + 0.2)::text, ROUND(10.00 / 4, 2)::text, TRUNC(99.987, 1)::text, ABS(-123.45)::text",
+        // Multi-part & ISO 8601 INTERVAL + calendar month clamping
+        "SELECT ('2024-01-31 12:00:00+00'::timestamptz + INTERVAL '1 month')::date::text, EXTRACT(epoch FROM INTERVAL 'P1DT2H30M')::bigint::text",
+        // RECURSIVE CTE
+        "WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nums WHERE n < 6) SELECT n FROM nums ORDER BY n",
+        // INTERSECT & EXCEPT
+        "SELECT level FROM engineers WHERE team_id = 1 INTERSECT SELECT level FROM engineers WHERE team_id = 2 ORDER BY level",
+        "SELECT level FROM engineers WHERE team_id = 1 EXCEPT SELECT level FROM engineers WHERE team_id = 2 ORDER BY level",
+        // LATERAL + jsonb_agg + ORDER BY inside aggregate + FILTER (WHERE ...)
+        "SELECT t.name, COALESCE(sub.names->>0, ''), COALESCE(sub.names->>1, ''), COALESCE(jsonb_array_length(sub.names), 0) FROM teams t LEFT JOIN LATERAL (SELECT jsonb_agg(e.name ORDER BY e.salary DESC, e.id ASC) AS names FROM engineers e WHERE e.team_id = t.id) sub ON true ORDER BY t.id",
+        "SELECT COUNT(*) FILTER (WHERE level >= 5) AS sr, COUNT(*) FILTER (WHERE level < 5) AS jr FROM engineers",
+        // = ANY(ARRAY[...]) + UNNEST
+        "SELECT id, name FROM engineers WHERE id = ANY(ARRAY[1, 3, 5]) ORDER BY id",
+        "SELECT u.a, u.b FROM unnest(ARRAY[10, 20], ARRAY['x', 'y']) AS u(a, b) ORDER BY u.a",
     ];
 
     for (idx, q) in queries.iter().enumerate() {

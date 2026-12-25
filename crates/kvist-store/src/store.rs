@@ -392,6 +392,211 @@ impl Drop for RowLockFuture {
     }
 }
 
+/// Returns `true` if `key` is a catalog key (`0x01` prefix, or `[0x10, db..., 0x00, 0x01, ...]`).
+#[inline]
+fn is_catalog_key(key: &[u8]) -> bool {
+    let inner = if key.first() == Some(&0x10) {
+        match key[1..].iter().position(|&b| b == 0x00) {
+            Some(pos) => &key[pos + 2..],
+            None => key,
+        }
+    } else {
+        key
+    };
+    inner.first() == Some(&0x01)
+}
+
+type AdvisoryLockMap = HashMap<(String, bool, i64), (u64, u32, u32)>;
+
+/// Re-entrant PostgreSQL advisory lock table keyed by `(database, is_two_key, key: i64)`
+/// with per-session owner tracking and separate session/transaction reference counts.
+struct AdvisoryLockTable {
+    state: Mutex<AdvisoryLockMap>,
+    cvar: Condvar,
+    /// Fast-path count of active transaction-scoped advisory locks so OLTP commits avoid locking `state`.
+    active_xact_locks: AtomicU64,
+}
+
+impl AdvisoryLockTable {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(HashMap::new()),
+            cvar: Condvar::new(),
+            active_xact_locks: AtomicU64::new(0),
+        }
+    }
+
+    fn lock(
+        &self,
+        owner: u64,
+        database: &str,
+        is_two_key: bool,
+        key: i64,
+        is_xact: bool,
+    ) -> Result<()> {
+        let lk = (database.to_ascii_lowercase(), is_two_key, key);
+        let mut map = self.state.lock();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match map.get_mut(&lk) {
+                None => {
+                    let counts = if is_xact {
+                        self.active_xact_locks.fetch_add(1, Ordering::Release);
+                        (0, 1)
+                    } else {
+                        (1, 0)
+                    };
+                    map.insert(lk, (owner, counts.0, counts.1));
+                    return Ok(());
+                }
+                Some((cur_owner, sess_cnt, xact_cnt)) if *cur_owner == owner => {
+                    if is_xact {
+                        if *xact_cnt == 0 {
+                            self.active_xact_locks.fetch_add(1, Ordering::Release);
+                        }
+                        *xact_cnt = xact_cnt.saturating_add(1);
+                    } else {
+                        *sess_cnt = sess_cnt.saturating_add(1);
+                    }
+                    return Ok(());
+                }
+                Some(_) => {
+                    if Instant::now() >= deadline {
+                        return Err(StoreError::Deadlock);
+                    }
+                    let timeout_res = self.cvar.wait_until(&mut map, deadline);
+                    if timeout_res.timed_out()
+                        && let Some((cur_owner, _, _)) = map.get(&lk)
+                        && *cur_owner != owner
+                    {
+                        return Err(StoreError::Deadlock);
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_lock(
+        &self,
+        owner: u64,
+        database: &str,
+        is_two_key: bool,
+        key: i64,
+        is_xact: bool,
+    ) -> bool {
+        let lk = (database.to_ascii_lowercase(), is_two_key, key);
+        let mut map = self.state.lock();
+        match map.get_mut(&lk) {
+            None => {
+                let counts = if is_xact {
+                    self.active_xact_locks.fetch_add(1, Ordering::Release);
+                    (0, 1)
+                } else {
+                    (1, 0)
+                };
+                map.insert(lk, (owner, counts.0, counts.1));
+                true
+            }
+            Some((cur_owner, sess_cnt, xact_cnt)) if *cur_owner == owner => {
+                if is_xact {
+                    if *xact_cnt == 0 {
+                        self.active_xact_locks.fetch_add(1, Ordering::Release);
+                    }
+                    *xact_cnt = xact_cnt.saturating_add(1);
+                } else {
+                    *sess_cnt = sess_cnt.saturating_add(1);
+                }
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn unlock_session(&self, owner: u64, database: &str, is_two_key: bool, key: i64) -> bool {
+        let lk = (database.to_ascii_lowercase(), is_two_key, key);
+        let mut map = self.state.lock();
+        if let Some((cur_owner, sess_cnt, xact_cnt)) = map.get_mut(&lk)
+            && *cur_owner == owner
+            && *sess_cnt > 0
+        {
+            *sess_cnt -= 1;
+            if *sess_cnt == 0 && *xact_cnt == 0 {
+                map.remove(&lk);
+                self.cvar.notify_all();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn unlock_session_all(&self, owner: u64) {
+        let mut map = self.state.lock();
+        let mut freed = false;
+        map.retain(|_, (cur_owner, sess_cnt, xact_cnt)| {
+            if *cur_owner == owner {
+                *sess_cnt = 0;
+                if *xact_cnt == 0 {
+                    freed = true;
+                    return false;
+                }
+            }
+            true
+        });
+        if freed {
+            self.cvar.notify_all();
+        }
+    }
+
+    fn unlock_xact_all(&self, owner: u64) {
+        if self.active_xact_locks.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut map = self.state.lock();
+        let mut freed = false;
+        let mut released_xact = 0u64;
+        map.retain(|_, (cur_owner, sess_cnt, xact_cnt)| {
+            if *cur_owner == owner && *xact_cnt > 0 {
+                *xact_cnt = 0;
+                released_xact += 1;
+                if *sess_cnt == 0 {
+                    freed = true;
+                    return false;
+                }
+            }
+            true
+        });
+        if released_xact > 0 {
+            self.active_xact_locks
+                .fetch_sub(released_xact, Ordering::Release);
+        }
+        if freed {
+            self.cvar.notify_all();
+        }
+    }
+
+    fn unlock_everything(&self, owner: u64) {
+        let mut map = self.state.lock();
+        let before = map.len();
+        let mut released_xact = 0u64;
+        map.retain(|_, (cur_owner, _, xact_cnt)| {
+            if *cur_owner == owner {
+                if *xact_cnt > 0 {
+                    released_xact += 1;
+                }
+                return false;
+            }
+            true
+        });
+        if released_xact > 0 {
+            self.active_xact_locks
+                .fetch_sub(released_xact, Ordering::Release);
+        }
+        if map.len() != before {
+            self.cvar.notify_all();
+        }
+    }
+}
+
 /// RAII exclusive per-row lock held by a `READ COMMITTED` transaction until `COMMIT`/`ROLLBACK`.
 pub struct RowLockGuard {
     table: Arc<RowLockTable>,
@@ -457,6 +662,10 @@ struct StoreShared {
     main_root_page: AtomicU64,
     /// 64-shard per-row lock table for `READ COMMITTED` EvalPlanQual concurrency.
     row_locks: Arc<RowLockTable>,
+    /// PostgreSQL-compatible advisory lock table (`pg_advisory_lock`, `pg_try_advisory_lock`, ...).
+    advisory_locks: AdvisoryLockTable,
+    /// Monotonic session ID generator for advisory lock ownership.
+    session_id_seq: AtomicU64,
     /// Lock-free monotonic counter for keyless table implicit rowids (zero `seq_key` contention!).
     implicit_rowid_seq: AtomicU64,
     /// Reactive commit listeners (powers live CDC, SSE invalidation, and PG `LISTEN`/`NOTIFY`).
@@ -527,7 +736,7 @@ impl StoreShared {
                     let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(ops.len());
                     for kv in ops {
                         if let KvOp::Put { key, value } = kv {
-                            if key.first() == Some(&0x01) {
+                            if is_catalog_key(key) {
                                 touched_cat = true;
                             }
                             pairs.push((key.as_slice(), value.as_slice()));
@@ -549,13 +758,13 @@ impl StoreShared {
                     for kv in ops {
                         match kv {
                             KvOp::Put { key, value } => {
-                                if key.first() == Some(&0x01) {
+                                if is_catalog_key(key) {
                                     touched_cat = true;
                                 }
                                 root = btree_put(&mut alloc, root, key, value)?;
                             }
                             KvOp::Delete { key } => {
-                                if key.first() == Some(&0x01) {
+                                if is_catalog_key(key) {
                                     touched_cat = true;
                                 }
                                 root = btree_delete(&mut alloc, root, key)?.0;
@@ -609,13 +818,13 @@ impl StoreShared {
                 for kv in ops {
                     match kv {
                         KvOp::Put { key, value } => {
-                            if key.first() == Some(&0x01) {
+                            if is_catalog_key(key) {
                                 touched_cat = true;
                             }
                             root = btree_put(&mut alloc, root, key, value)?;
                         }
                         KvOp::Delete { key } => {
-                            if key.first() == Some(&0x01) {
+                            if is_catalog_key(key) {
                                 touched_cat = true;
                             }
                             root = btree_delete(&mut alloc, root, key)?.0;
@@ -1460,6 +1669,22 @@ impl WriteBatch {
         self
     }
 
+    pub fn with_key_prefix(mut self, prefix: &[u8]) -> Self {
+        if prefix.is_empty() {
+            return self;
+        }
+        for op in &mut self.ops {
+            let key = match op {
+                KvOp::Put { key, .. } | KvOp::Delete { key } => key,
+            };
+            let mut prefixed = Vec::with_capacity(prefix.len() + key.len());
+            prefixed.extend_from_slice(prefix);
+            prefixed.extend_from_slice(key);
+            *key = prefixed;
+        }
+        self
+    }
+
     pub fn put(&mut self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> &mut Self {
         self.ops.push(KvOp::Put {
             key: key.into(),
@@ -1569,6 +1794,8 @@ impl KvistStore {
             catalog_version: AtomicU64::new(1),
             main_root_page: AtomicU64::new(init_main_root),
             row_locks: Arc::new(RowLockTable::new()),
+            advisory_locks: AdvisoryLockTable::new(),
+            session_id_seq: AtomicU64::new(1),
             implicit_rowid_seq: AtomicU64::new(init_rowid),
             commit_listeners: RwLock::new(Vec::new()),
             commit_event_listeners: RwLock::new(Vec::new()),
@@ -2130,7 +2357,8 @@ impl KvistStore {
             .fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Non-blocking attempt to acquire an exclusive per-row lock (zero heap allocation for keys <= 32B).
+    /// Non-blocking attempt to acquire an exclusive per-row lock (`FOR UPDATE NOWAIT` / `SKIP LOCKED`
+    /// and OLTP fast paths; zero heap allocation for keys <= 32B).
     #[inline]
     pub fn try_lock_row(&self, branch: &str, key: &[u8]) -> Option<RowLockGuard> {
         self.shared
@@ -2152,6 +2380,77 @@ impl KvistStore {
         self.shared
             .row_locks
             .lock_async(LockKey::from_branch_key(branch, key))
+    }
+
+    /// Allocate a unique monotonic owner ID for session/transaction advisory locks.
+    pub fn next_session_id(&self) -> u64 {
+        self.shared.session_id_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn advisory_lock(
+        &self,
+        owner: u64,
+        database: &str,
+        is_two_key: bool,
+        key: i64,
+    ) -> Result<()> {
+        self.shared
+            .advisory_locks
+            .lock(owner, database, is_two_key, key, false)
+    }
+
+    pub fn try_advisory_lock(
+        &self,
+        owner: u64,
+        database: &str,
+        is_two_key: bool,
+        key: i64,
+    ) -> bool {
+        self.shared
+            .advisory_locks
+            .try_lock(owner, database, is_two_key, key, false)
+    }
+
+    pub fn advisory_lock_xact(
+        &self,
+        owner: u64,
+        database: &str,
+        is_two_key: bool,
+        key: i64,
+    ) -> Result<()> {
+        self.shared
+            .advisory_locks
+            .lock(owner, database, is_two_key, key, true)
+    }
+
+    pub fn try_advisory_lock_xact(
+        &self,
+        owner: u64,
+        database: &str,
+        is_two_key: bool,
+        key: i64,
+    ) -> bool {
+        self.shared
+            .advisory_locks
+            .try_lock(owner, database, is_two_key, key, true)
+    }
+
+    pub fn advisory_unlock(&self, owner: u64, database: &str, is_two_key: bool, key: i64) -> bool {
+        self.shared
+            .advisory_locks
+            .unlock_session(owner, database, is_two_key, key)
+    }
+
+    pub fn advisory_unlock_all(&self, owner: u64) {
+        self.shared.advisory_locks.unlock_session_all(owner);
+    }
+
+    pub fn advisory_unlock_xact_all(&self, owner: u64) {
+        self.shared.advisory_locks.unlock_xact_all(owner);
+    }
+
+    pub fn advisory_release_session(&self, owner: u64) {
+        self.shared.advisory_locks.unlock_everything(owner);
     }
 
     pub fn commit(&self, batch: WriteBatch) -> Result<CommitId> {

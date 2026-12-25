@@ -41,7 +41,7 @@ impl ColumnVector {
                 }
                 Self::Int64 { data, nulls }
             }
-            DataType::Float4 | DataType::Float8 | DataType::Numeric => {
+            DataType::Float4 | DataType::Float8 => {
                 let mut data = Vec::with_capacity(n);
                 let mut nulls = Vec::with_capacity(n);
                 for r in rows {
@@ -235,12 +235,23 @@ impl HashableValue {
         match v {
             Value::Null => Self::Null,
             Value::Bool(b) => Self::Bool(*b),
-            Value::Int64(i) => Self::Int64(*i),
+            Value::Int64(i) => {
+                // Canonical numeric key so `int = numeric` matches in Hash Joins, GROUP BY, UNION, INTERSECT
+                let mut k = Vec::new();
+                crate::numeric::PgNumeric::from_i64(*i).encode_sort_key(&mut k);
+                Self::Bytes(k)
+            }
             Value::Float64(f) => {
                 // Normalize -0.0 to +0.0
                 let norm = if *f == 0.0 { 0.0f64 } else { *f };
                 Self::FloatBits(norm.to_bits())
             }
+            Value::Numeric(n) => {
+                let mut k = Vec::new();
+                n.encode_sort_key(&mut k);
+                Self::Bytes(k)
+            }
+            Value::Interval(iv) => Self::Bytes(iv.total_micros_for_cmp().to_be_bytes().to_vec()),
             Value::Text(s) => Self::Text(s.clone()),
             Value::Bytea(b) => Self::Bytes(b.clone()),
             Value::Uuid(u) => Self::Bytes(u.as_bytes().to_vec()),
@@ -382,12 +393,14 @@ pub enum AggState {
     Sum {
         int_sum: i64,
         float_sum: f64,
+        numeric_sum: Option<crate::numeric::PgNumeric>,
         is_float: bool,
         has_val: bool,
         distinct: Option<HashSet<HashableValue>>,
     },
     Avg {
         sum: f64,
+        numeric_sum: Option<crate::numeric::PgNumeric>,
         count: i64,
         distinct: Option<HashSet<HashableValue>>,
     },
@@ -396,6 +409,13 @@ pub enum AggState {
     BoolAnd(Option<bool>),
     BoolOr(Option<bool>),
     ArrayAgg(Vec<Value>),
+    JsonAgg {
+        items: Vec<serde_json::Value>,
+        distinct: Option<HashSet<HashableValue>>,
+    },
+    JsonObjectAgg {
+        map: serde_json::Map<String, serde_json::Value>,
+    },
     StringAgg {
         parts: Vec<String>,
         delim: String,
@@ -413,12 +433,14 @@ impl AggState {
             "sum" => Some(Self::Sum {
                 int_sum: 0,
                 float_sum: 0.0,
+                numeric_sum: None,
                 is_float: false,
                 has_val: false,
                 distinct: dset,
             }),
             "avg" => Some(Self::Avg {
                 sum: 0.0,
+                numeric_sum: None,
                 count: 0,
                 distinct: dset,
             }),
@@ -427,11 +449,26 @@ impl AggState {
             "bool_and" => Some(Self::BoolAnd(None)),
             "bool_or" => Some(Self::BoolOr(None)),
             "array_agg" => Some(Self::ArrayAgg(Vec::new())),
+            "json_agg" | "jsonb_agg" => Some(Self::JsonAgg {
+                items: Vec::new(),
+                distinct: dset,
+            }),
+            "json_object_agg" | "jsonb_object_agg" => Some(Self::JsonObjectAgg {
+                map: serde_json::Map::new(),
+            }),
             "string_agg" => Some(Self::StringAgg {
                 parts: Vec::new(),
                 delim: delim.unwrap_or_else(|| ",".into()),
             }),
             _ => None,
+        }
+    }
+
+    pub fn update_pair(&mut self, key: &Value, val: &Value) {
+        if let Self::JsonObjectAgg { map } = self
+            && !key.is_null()
+        {
+            map.insert(key.to_pg_text(), crate::eval::value_to_json(val.clone()));
         }
     }
 
@@ -451,6 +488,7 @@ impl AggState {
             Self::Sum {
                 int_sum,
                 float_sum,
+                numeric_sum,
                 is_float,
                 has_val,
                 distinct,
@@ -466,16 +504,33 @@ impl AggState {
                 match val {
                     Value::Int64(i) => {
                         *has_val = true;
-                        if *is_float {
+                        if let Some(ns) = numeric_sum {
+                            *ns = ns.add(&crate::numeric::PgNumeric::from_i64(*i));
+                        } else if *is_float {
                             *float_sum += *i as f64;
                         } else {
                             *int_sum = int_sum.wrapping_add(*i);
                         }
                     }
+                    Value::Numeric(n) => {
+                        *has_val = true;
+                        if *is_float {
+                            *float_sum += n.to_f64();
+                        } else if let Some(ns) = numeric_sum {
+                            *ns = ns.add(n);
+                        } else {
+                            let base = crate::numeric::PgNumeric::from_i64(*int_sum);
+                            *numeric_sum = Some(base.add(n));
+                        }
+                    }
                     Value::Float64(f) => {
                         *has_val = true;
                         if !*is_float {
-                            *float_sum = *int_sum as f64;
+                            *float_sum = if let Some(ns) = numeric_sum.take() {
+                                ns.to_f64()
+                            } else {
+                                *int_sum as f64
+                            };
                             *is_float = true;
                         }
                         *float_sum += *f;
@@ -485,6 +540,7 @@ impl AggState {
             }
             Self::Avg {
                 sum,
+                numeric_sum,
                 count,
                 distinct,
             } => {
@@ -498,10 +554,27 @@ impl AggState {
                 }
                 match val {
                     Value::Int64(i) => {
-                        *sum += *i as f64;
+                        if let Some(ns) = numeric_sum {
+                            *ns = ns.add(&crate::numeric::PgNumeric::from_i64(*i));
+                        } else {
+                            *sum += *i as f64;
+                        }
+                        *count += 1;
+                    }
+                    Value::Numeric(n) => {
+                        if let Some(ns) = numeric_sum {
+                            *ns = ns.add(n);
+                        } else if *count == 0 {
+                            *numeric_sum = Some(n.clone());
+                        } else {
+                            *sum += n.to_f64();
+                        }
                         *count += 1;
                     }
                     Value::Float64(f) => {
+                        if let Some(ns) = numeric_sum.take() {
+                            *sum = ns.to_f64();
+                        }
                         *sum += *f;
                         *count += 1;
                     }
@@ -529,6 +602,15 @@ impl AggState {
                 }
             }
             Self::ArrayAgg(v) => v.push(val.clone()),
+            Self::JsonAgg { items, distinct } => {
+                if let Some(set) = distinct
+                    && !set.insert(HashableValue::from_value(val))
+                {
+                    return;
+                }
+                items.push(crate::eval::value_to_json(val.clone()));
+            }
+            Self::JsonObjectAgg { .. } => {}
             Self::StringAgg { parts, .. } => {
                 if !val.is_null() {
                     parts.push(val.to_pg_text());
@@ -562,6 +644,7 @@ impl AggState {
                 Self::Sum {
                     int_sum: ia,
                     float_sum: fa,
+                    numeric_sum: na,
                     is_float: isfa,
                     has_val: hva,
                     distinct: da,
@@ -569,6 +652,7 @@ impl AggState {
                 Self::Sum {
                     int_sum: ib,
                     float_sum: fb,
+                    numeric_sum: nb,
                     is_float: isfb,
                     has_val: hvb,
                     distinct: db,
@@ -606,10 +690,20 @@ impl AggState {
                 *hva = true;
                 if *isfa || isfb {
                     if !*isfa {
-                        *fa = *ia as f64;
+                        *fa = na.take().map(|n| n.to_f64()).unwrap_or(*ia as f64);
                         *isfa = true;
                     }
-                    *fa += if isfb { fb } else { ib as f64 };
+                    *fa += if isfb {
+                        fb
+                    } else {
+                        nb.map(|n| n.to_f64()).unwrap_or(ib as f64)
+                    };
+                } else if na.is_some() || nb.is_some() {
+                    let a_n = na
+                        .take()
+                        .unwrap_or_else(|| crate::numeric::PgNumeric::from_i64(*ia));
+                    let b_n = nb.unwrap_or_else(|| crate::numeric::PgNumeric::from_i64(ib));
+                    *na = Some(a_n.add(&b_n));
                 } else {
                     *ia = ia.wrapping_add(ib);
                 }
@@ -617,11 +711,13 @@ impl AggState {
             (
                 Self::Avg {
                     sum: sa,
+                    numeric_sum: na,
                     count: ca,
                     distinct: da,
                 },
                 Self::Avg {
                     sum: sb,
+                    numeric_sum: nb,
                     count: cb,
                     distinct: db,
                 },
@@ -642,7 +738,19 @@ impl AggState {
                             }
                         }
                     }
+                } else if cb == 0 {
+                    // Nothing to merge from empty chunk
+                } else if *ca == 0 {
+                    *na = nb;
+                    *sa = sb;
+                    *ca = cb;
+                } else if let (Some(a_n), Some(b_n)) = (na.as_mut(), nb) {
+                    *a_n = a_n.add(&b_n);
+                    *ca += cb;
                 } else {
+                    if let Some(a_n) = na.take() {
+                        *sa = a_n.to_f64();
+                    }
                     *sa += sb;
                     *ca += cb;
                 }
@@ -660,6 +768,8 @@ impl AggState {
             (Self::BoolAnd(a), Self::BoolAnd(Some(b))) => *a = Some(a.unwrap_or(true) && b),
             (Self::BoolOr(a), Self::BoolOr(Some(b))) => *a = Some(a.unwrap_or(false) || b),
             (Self::ArrayAgg(a), Self::ArrayAgg(b)) => a.extend(b),
+            (Self::JsonAgg { items: a, .. }, Self::JsonAgg { items: b, .. }) => a.extend(b),
+            (Self::JsonObjectAgg { map: a }, Self::JsonObjectAgg { map: b }) => a.extend(b),
             (Self::StringAgg { parts: a, .. }, Self::StringAgg { parts: b, .. }) => a.extend(b),
             _ => {}
         }
@@ -671,6 +781,7 @@ impl AggState {
             Self::Sum {
                 int_sum,
                 float_sum,
+                numeric_sum,
                 is_float,
                 has_val,
                 ..
@@ -679,13 +790,23 @@ impl AggState {
                     Value::Null
                 } else if is_float {
                     Value::Float64(float_sum)
+                } else if let Some(ns) = numeric_sum {
+                    Value::Numeric(ns)
                 } else {
                     Value::Int64(int_sum)
                 }
             }
-            Self::Avg { sum, count, .. } => {
+            Self::Avg {
+                sum,
+                numeric_sum,
+                count,
+                ..
+            } => {
                 if count == 0 {
                     Value::Null
+                } else if let Some(ns) = numeric_sum {
+                    let denom = crate::numeric::PgNumeric::from_i64(count);
+                    ns.div(&denom).map(Value::Numeric).unwrap_or(Value::Null)
                 } else {
                     Value::Float64(sum / count as f64)
                 }
@@ -693,6 +814,20 @@ impl AggState {
             Self::Min(v) | Self::Max(v) => v.unwrap_or(Value::Null),
             Self::BoolAnd(b) | Self::BoolOr(b) => b.map(Value::Bool).unwrap_or(Value::Null),
             Self::ArrayAgg(v) => Value::Array(v),
+            Self::JsonAgg { items, .. } => {
+                if items.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Jsonb(serde_json::Value::Array(items))
+                }
+            }
+            Self::JsonObjectAgg { map } => {
+                if map.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Jsonb(serde_json::Value::Object(map))
+                }
+            }
             Self::StringAgg { parts, delim } => {
                 if parts.is_empty() {
                     Value::Null

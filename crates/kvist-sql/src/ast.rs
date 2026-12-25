@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{DataType, Value};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum IsolationLevel {
     #[default]
     ReadCommitted,
@@ -10,22 +10,64 @@ pub enum IsolationLevel {
     Serializable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RowLockMode {
+    Update,
+    NoKeyUpdate,
+    Share,
+    KeyShare,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LockWaitPolicy {
+    Wait,
+    NoWait,
+    SkipLocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockClause {
+    pub mode: RowLockMode,
+    pub of_tables: Vec<String>,
+    pub wait: LockWaitPolicy,
+}
+
 #[derive(Debug, Clone)]
 pub enum Statement {
     Query(Query),
+    CreateDatabase {
+        name: String,
+        if_not_exists: bool,
+        template: Option<String>,
+    },
+    DropDatabase {
+        name: String,
+        if_exists: bool,
+    },
+    CreateSchema {
+        name: String,
+        if_not_exists: bool,
+    },
+    DropSchema {
+        name: String,
+        if_exists: bool,
+        cascade: bool,
+    },
     CreateTable(CreateTableStmt),
     DropTable {
+        schema: Option<String>,
         name: String,
         if_exists: bool,
     },
     DropTables {
-        names: Vec<String>,
+        names: Vec<(Option<String>, String)>,
         if_exists: bool,
     },
     Truncate {
-        tables: Vec<String>,
+        tables: Vec<(Option<String>, String)>,
     },
     CopyFromStdin {
+        schema: Option<String>,
         table: String,
         columns: Option<Vec<String>>,
         delimiter: char,
@@ -33,28 +75,34 @@ pub enum Statement {
     Vacuum,
     Analyze,
     AlterTable {
+        schema: Option<String>,
         name: String,
-        action: AlterTableAction,
+        actions: Vec<AlterTableAction>,
     },
     CreateIndex(CreateIndexStmt),
     DropIndex {
+        schema: Option<String>,
         name: String,
         if_exists: bool,
     },
     CreateView {
+        schema: Option<String>,
         name: String,
         or_replace: bool,
         query: Box<Query>,
     },
     DropView {
+        schema: Option<String>,
         name: String,
         if_exists: bool,
     },
     CreateEnum {
+        schema: Option<String>,
         name: String,
         variants: Vec<String>,
     },
     DropType {
+        schema: Option<String>,
         name: String,
         if_exists: bool,
     },
@@ -97,6 +145,7 @@ pub enum Statement {
 
 #[derive(Debug, Clone)]
 pub struct CreateTableStmt {
+    pub schema: Option<String>,
     pub name: String,
     pub if_not_exists: bool,
     pub columns: Vec<ColumnDef>,
@@ -114,6 +163,12 @@ pub struct ColumnDef {
     pub default_expr: Option<Expr>,
     pub check_expr: Option<Expr>,
     pub references: Option<ForeignKeyRef>,
+    #[serde(default)]
+    pub numeric_precision: Option<u16>,
+    #[serde(default)]
+    pub numeric_scale: Option<u16>,
+    #[serde(default)]
+    pub type_display: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -127,6 +182,8 @@ pub enum ForeignKeyAction {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForeignKeyRef {
+    #[serde(default)]
+    pub schema: Option<String>,
     pub table: String,
     pub column: String,
     #[serde(default)]
@@ -137,7 +194,10 @@ pub struct ForeignKeyRef {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TableConstraint {
-    PrimaryKey(Vec<String>),
+    PrimaryKey {
+        name: Option<String>,
+        columns: Vec<String>,
+    },
     Unique {
         name: Option<String>,
         columns: Vec<String>,
@@ -145,6 +205,8 @@ pub enum TableConstraint {
     ForeignKey {
         name: Option<String>,
         columns: Vec<String>,
+        #[serde(default)]
+        ref_schema: Option<String>,
         ref_table: String,
         ref_columns: Vec<String>,
         #[serde(default)]
@@ -161,11 +223,40 @@ pub enum TableConstraint {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum AlterTableAction {
-    AddColumn(ColumnDef),
-    DropColumn { name: String, if_exists: bool },
-    RenameColumn { old: String, new: String },
+    AddColumn {
+        col: ColumnDef,
+        if_not_exists: bool,
+    },
+    DropColumn {
+        name: String,
+        if_exists: bool,
+    },
+    RenameColumn {
+        old: String,
+        new: String,
+    },
     RenameTable(String),
     AddPrimaryKey(Vec<String>),
+    AlterColumnSetNotNull(String),
+    AlterColumnDropNotNull(String),
+    AlterColumnSetDefault {
+        name: String,
+        expr: Expr,
+    },
+    AlterColumnDropDefault(String),
+    AlterColumnType {
+        name: String,
+        data_type: DataType,
+        numeric_precision: Option<u16>,
+        numeric_scale: Option<u16>,
+        type_display: Option<String>,
+        using: Option<Expr>,
+    },
+    AddConstraint(TableConstraint),
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,16 +269,25 @@ pub enum IndexMethod {
 
 #[derive(Debug, Clone)]
 pub struct CreateIndexStmt {
+    pub schema: Option<String>,
     pub name: String,
     pub table: String,
     pub columns: Vec<String>,
+    pub expressions: Vec<Expr>,
+    pub where_clause: Option<Expr>,
     pub unique: bool,
     pub if_not_exists: bool,
     pub method: IndexMethod,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InsertStmt {
+    #[serde(default)]
+    pub with: Vec<Cte>,
+    #[serde(default)]
+    pub recursive: bool,
+    #[serde(default)]
+    pub schema: Option<String>,
     pub table: String,
     pub columns: Option<Vec<String>>,
     pub source: InsertSource,
@@ -195,20 +295,24 @@ pub struct InsertStmt {
     pub returning: Vec<SelectItem>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum InsertSource {
     Values(Vec<Vec<Expr>>),
     Query(Box<Query>),
     DefaultValues,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnConflict {
+    #[serde(default)]
+    pub constraint_name: Option<String>,
     pub target_columns: Vec<String>,
+    #[serde(default)]
+    pub target_where: Option<Expr>,
     pub action: OnConflictAction,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum OnConflictAction {
     DoNothing,
     DoUpdate {
@@ -217,43 +321,85 @@ pub enum OnConflictAction {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateStmt {
+    #[serde(default)]
+    pub with: Vec<Cte>,
+    #[serde(default)]
+    pub recursive: bool,
+    #[serde(default)]
+    pub schema: Option<String>,
     pub table: String,
     pub alias: Option<String>,
     pub assignments: Vec<(String, Expr)>,
+    #[serde(default)]
+    pub from: Vec<TableFactor>,
+    #[serde(default)]
+    pub from_joins: Vec<Join>,
     pub where_clause: Option<Expr>,
     pub returning: Vec<SelectItem>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteStmt {
+    #[serde(default)]
+    pub with: Vec<Cte>,
+    #[serde(default)]
+    pub recursive: bool,
+    #[serde(default)]
+    pub schema: Option<String>,
     pub table: String,
     pub alias: Option<String>,
+    #[serde(default)]
+    pub using: Vec<TableFactor>,
+    #[serde(default)]
+    pub using_joins: Vec<Join>,
     pub where_clause: Option<Expr>,
     pub returning: Vec<SelectItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum CteBody {
+    Query(Box<Query>),
+    Insert(Box<InsertStmt>),
+    Update(Box<UpdateStmt>),
+    Delete(Box<DeleteStmt>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cte {
     pub name: String,
     pub columns: Vec<String>,
-    pub query: Box<Query>,
+    pub body: CteBody,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Query {
     pub with: Vec<Cte>,
+    #[serde(default)]
+    pub recursive: bool,
     pub body: SetExpr,
     pub order_by: Vec<OrderByExpr>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+    #[serde(default)]
+    pub locking: Option<LockClause>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SetExpr {
     Select(Box<SelectStmt>),
     Union {
+        left: Box<SetExpr>,
+        right: Box<SetExpr>,
+        all: bool,
+    },
+    Intersect {
+        left: Box<SetExpr>,
+        right: Box<SetExpr>,
+        all: bool,
+    },
+    Except {
         left: Box<SetExpr>,
         right: Box<SetExpr>,
         all: bool,
@@ -292,12 +438,28 @@ pub enum TableFactor {
     Subquery {
         query: Box<Query>,
         alias: Option<String>,
+        #[serde(default)]
+        col_aliases: Vec<String>,
+        #[serde(default)]
+        lateral: bool,
     },
     GenerateSeries {
         start: Expr,
         stop: Expr,
         step: Option<Expr>,
         alias: Option<String>,
+        #[serde(default)]
+        lateral: bool,
+    },
+    Unnest {
+        exprs: Vec<Expr>,
+        #[serde(default)]
+        with_ordinality: bool,
+        alias: Option<String>,
+        #[serde(default)]
+        col_aliases: Vec<String>,
+        #[serde(default)]
+        lateral: bool,
     },
 }
 
@@ -315,6 +477,8 @@ pub struct Join {
     pub join_type: JoinType,
     pub right: TableFactor,
     pub on: Option<Expr>,
+    #[serde(default)]
+    pub using: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,6 +495,8 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
+    BitAnd,
+    BitOr,
     Eq,
     Neq,
     Lt,
@@ -348,7 +514,14 @@ pub enum BinaryOp {
     RegexNotIMatch, // !~*
     JsonGet,        // ->
     JsonGetText,    // ->>
+    JsonPath,       // #>
+    JsonPathText,   // #>>
     JsonContains,   // @>
+    ContainedBy,    // <@
+    ArrayOverlap,   // &&
+    JsonKeyExists,  // ?
+    JsonKeyAny,     // ?|
+    JsonKeyAll,     // ?&
     VecL2,          // <->
     VecCosine,      // <=>
 }
@@ -401,6 +574,16 @@ pub enum Expr {
         subquery: Box<Query>,
         negated: bool,
     },
+    AnyAll {
+        expr: Box<Expr>,
+        op: BinaryOp,
+        all: bool,
+        right: Box<Expr>,
+    },
+    Subscript {
+        expr: Box<Expr>,
+        index: Box<Expr>,
+    },
     Exists {
         subquery: Box<Query>,
         negated: bool,
@@ -409,6 +592,10 @@ pub enum Expr {
     Cast {
         expr: Box<Expr>,
         data_type: DataType,
+        #[serde(default)]
+        numeric_precision: Option<u16>,
+        #[serde(default)]
+        numeric_scale: Option<u16>,
     },
     Case {
         operand: Option<Box<Expr>>,
@@ -420,6 +607,10 @@ pub enum Expr {
         args: Vec<Expr>,
         distinct: bool,
         over: Option<WindowSpec>,
+        #[serde(default)]
+        filter: Option<Box<Expr>>,
+        #[serde(default)]
+        order_by: Vec<OrderByExpr>,
     },
     ArrayLiteral(Vec<Expr>),
     Wildcard,

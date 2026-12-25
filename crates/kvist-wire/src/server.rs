@@ -12,9 +12,7 @@ use kvist_sql::catalog::{
     PREFIX_CAT_ENUM, PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW, encode_row_key_i64_stack,
 };
 use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single};
-use kvist_sql::{
-    ColumnInfo, DataType, Session, SqlError, Value, list_tables, load_table, parse_one,
-};
+use kvist_sql::{ColumnInfo, DataType, Session, SqlError, Value, list_tables, parse_one};
 use kvist_store::{CommitEvent, KvistStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -176,30 +174,42 @@ fn extract_changed_tables_and_ddl(store: &KvistStore, ev: &CommitEvent) -> (Vec<
     if ev.full_branch_invalidation || ev.written_keys.is_empty() {
         return (Vec::new(), false);
     }
-    let mut table_ids: HashSet<u32> = HashSet::new();
+    let mut table_ids_by_prefix: HashMap<Vec<u8>, HashSet<u32>> = HashMap::new();
     let mut table_names: HashSet<String> = HashSet::new();
     let mut ddl = false;
-    for key in &ev.written_keys {
-        if key.first() == Some(&PREFIX_ROW) && key.len() >= 5 {
-            let tid = u32::from_be_bytes(key[1..5].try_into().unwrap());
-            table_ids.insert(tid);
-        } else if key.starts_with(PREFIX_CAT_TABLE) {
+    for raw_key in &ev.written_keys {
+        let inner = kvist_sql::catalog::strip_db_namespace(raw_key);
+        let db_pref_len = raw_key.len() - inner.len();
+        if inner.first() == Some(&PREFIX_ROW) && inner.len() >= 5 {
+            let tid = u32::from_be_bytes(inner[1..5].try_into().unwrap());
+            table_ids_by_prefix
+                .entry(raw_key[..db_pref_len].to_vec())
+                .or_default()
+                .insert(tid);
+        } else if inner.starts_with(PREFIX_CAT_TABLE) {
             ddl = true;
-            let name = String::from_utf8_lossy(&key[PREFIX_CAT_TABLE.len()..]).to_string();
+            let name = String::from_utf8_lossy(&inner[PREFIX_CAT_TABLE.len()..]).to_string();
             if !name.is_empty() {
                 table_names.insert(name);
             }
-        } else if key.starts_with(PREFIX_CAT_VIEW) || key.starts_with(PREFIX_CAT_ENUM) {
+        } else if inner.starts_with(PREFIX_CAT_VIEW) || inner.starts_with(PREFIX_CAT_ENUM) {
             ddl = true;
         }
     }
-    if !table_ids.is_empty()
+    if !table_ids_by_prefix.is_empty()
         && let Ok(snap) = store.read_commit(ev.commit_id)
-        && let Ok(tables) = list_tables(&snap)
     {
-        for t in tables {
-            if table_ids.contains(&t.id) {
-                table_names.insert(t.name);
+        for (pref, tids) in table_ids_by_prefix {
+            let scoped = kvist_sql::catalog::DbScopedView {
+                inner: &snap,
+                prefix: &pref,
+            };
+            if let Ok(tables) = list_tables(&scoped) {
+                for t in tables {
+                    if tids.contains(&t.id) {
+                        table_names.insert(t.name);
+                    }
+                }
             }
         }
     }
@@ -380,6 +390,7 @@ impl PgWireServer {
 struct FastPkSelectPlan {
     catalog_ver: u64,
     branch: String,
+    search_path: String,
     table_id: u32,
     num_cols: usize,
     /// 0-based parameter index (`$1` => `0`) for integer PK equality, or fixed literal PK.
@@ -395,6 +406,7 @@ struct FastPkSelectPlan {
 struct FastPkUpdateI64Plan {
     catalog_ver: u64,
     branch: String,
+    search_path: String,
     table_id: u32,
     pk_param_idx: Option<usize>,
     pk_literal: Option<i64>,
@@ -424,6 +436,7 @@ enum InsertColSource {
 struct FastKeylessInsertPlan {
     catalog_ver: u64,
     branch: String,
+    search_path: String,
     table_id: u32,
     expected_params: usize,
     col_sources: Vec<InsertColSource>,
@@ -443,9 +456,10 @@ struct PreparedStmt {
     param_oids: Vec<i32>,
     fast_plan: Option<Arc<FastPlan>>,
     /// Pre-encoded `'T'` (RowDescription) or `'n'` (NoData) for default text format (`[0]`),
-    /// validated in 1 ns via `describe_cat_ver == session.store().catalog_version()` and `describe_branch == session.branch()`.
+    /// validated in 1 ns via `describe_cat_ver`, `describe_branch`, and `describe_search_path`.
     describe_cat_ver: u64,
     describe_branch: String,
+    describe_search_path: String,
     describe_text_wire: Vec<u8>,
     describe_cols: Vec<ColumnInfo>,
 }
@@ -463,13 +477,18 @@ struct Portal {
 }
 
 fn compile_fast_pk_update(session: &Session, stmt: &Statement) -> Option<FastPkUpdateI64Plan> {
-    if session.has_staged_ddl() || session.is_as_of_pinned() {
+    if !session.is_default_database() || session.has_staged_ddl() || session.is_as_of_pinned() {
         return None;
     }
     let Statement::Update(upd) = stmt else {
         return None;
     };
-    if !upd.returning.is_empty() || upd.assignments.len() != 1 {
+    if upd.schema.is_some()
+        || !upd.with.is_empty()
+        || !upd.from.is_empty()
+        || !upd.returning.is_empty()
+        || upd.assignments.len() != 1
+    {
         return None;
     }
     let schema = session.load_table_cached(&upd.table).ok()??;
@@ -555,6 +574,7 @@ fn compile_fast_pk_update(session: &Session, stmt: &Statement) -> Option<FastPkU
     Some(FastPkUpdateI64Plan {
         catalog_ver: session.store().catalog_version(),
         branch: session.branch().to_string(),
+        search_path: session.search_path_raw().to_string(),
         table_id: schema.id,
         pk_param_idx,
         pk_literal,
@@ -572,13 +592,17 @@ fn compile_fast_keyless_insert(
     session: &Session,
     stmt: &Statement,
 ) -> Option<FastKeylessInsertPlan> {
-    if session.has_staged_ddl() || session.is_as_of_pinned() {
+    if !session.is_default_database() || session.has_staged_ddl() || session.is_as_of_pinned() {
         return None;
     }
     let Statement::Insert(ins) = stmt else {
         return None;
     };
-    if ins.on_conflict.is_some() || !ins.returning.is_empty() {
+    if ins.schema.is_some()
+        || !ins.with.is_empty()
+        || ins.on_conflict.is_some()
+        || !ins.returning.is_empty()
+    {
         return None;
     }
     let InsertSource::Values(rows) = &ins.source else {
@@ -646,9 +670,12 @@ fn compile_fast_keyless_insert(
                 name,
                 args,
                 distinct: false,
+                filter: None,
+                order_by,
                 over: None,
             } if name.eq_ignore_ascii_case("now")
                 && args.is_empty()
+                && order_by.is_empty()
                 && matches!(col.data_type, DataType::Timestamp | DataType::Timestamptz) =>
             {
                 InsertColSource::NowTimestamp
@@ -666,6 +693,7 @@ fn compile_fast_keyless_insert(
     Some(FastKeylessInsertPlan {
         catalog_ver: session.store().catalog_version(),
         branch: session.branch().to_string(),
+        search_path: session.search_path_raw().to_string(),
         table_id: schema.id,
         expected_params,
         col_sources,
@@ -692,7 +720,7 @@ fn compile_fast_plan(session: &Session, stmt: &Statement) -> Option<Arc<FastPlan
 fn build_describe_cache(
     session: &Session,
     stmt: &Statement,
-) -> (u64, String, Vec<u8>, Vec<ColumnInfo>) {
+) -> (u64, String, String, Vec<u8>, Vec<ColumnInfo>) {
     let cacheable = !session.has_staged_ddl() && !session.is_as_of_pinned();
     let ver = if cacheable {
         session.store().catalog_version()
@@ -704,6 +732,11 @@ fn build_describe_cache(
     } else {
         String::new()
     };
+    let search_path = if cacheable {
+        session.search_path_raw().to_string()
+    } else {
+        String::new()
+    };
     let cols = describe_statement_columns(session, stmt);
     let mut wire = BytesMut::with_capacity(if cols.is_empty() { 8 } else { 64 });
     if cols.is_empty() {
@@ -711,7 +744,7 @@ fn build_describe_cache(
     } else {
         write_row_description(&mut wire, &cols, &[0]);
     }
-    (ver, branch, wire.to_vec(), cols)
+    (ver, branch, search_path, wire.to_vec(), cols)
 }
 
 #[inline]
@@ -723,13 +756,18 @@ fn now_epoch_us() -> i64 {
 }
 
 fn compile_fast_pk_select(session: &Session, stmt: &Statement) -> Option<FastPkSelectPlan> {
-    if session.has_staged_ddl() || session.is_as_of_pinned() {
+    if !session.is_default_database() || session.has_staged_ddl() || session.is_as_of_pinned() {
         return None;
     }
     let Statement::Query(q) = stmt else {
         return None;
     };
-    if !q.with.is_empty() || !q.order_by.is_empty() || q.limit.is_some() || q.offset.is_some() {
+    if !q.with.is_empty()
+        || !q.order_by.is_empty()
+        || q.limit.is_some()
+        || q.offset.is_some()
+        || q.locking.is_some()
+    {
         return None;
     }
     let SetExpr::Select(sel) = &q.body else {
@@ -842,6 +880,7 @@ fn compile_fast_pk_select(session: &Session, stmt: &Statement) -> Option<FastPkS
     Some(FastPkSelectPlan {
         catalog_ver: session.store().catalog_version(),
         branch: session.branch().to_string(),
+        search_path: session.search_path_raw().to_string(),
         table_id: schema.id,
         num_cols: schema.columns.len(),
         pk_param_idx,
@@ -1044,7 +1083,36 @@ async fn handle_connection(
         }
     };
 
-    let mut session = Session::new(store, branch);
+    // Validate requested database exists: check explicit CREATE DATABASE registry first,
+    // then default databases (`postgres`/`template1`), and finally legacy branch-as-db alias!
+    let active_db = if kvist_sql::catalog::is_default_database(&database) {
+        "postgres".to_string()
+    } else {
+        let explicit_exists = store
+            .read_branch(&branch)
+            .ok()
+            .and_then(|snap| {
+                kvist_sql::catalog::load_database(&snap, &database)
+                    .ok()
+                    .flatten()
+            })
+            .is_some();
+        if explicit_exists {
+            database.to_ascii_lowercase()
+        } else if database.eq_ignore_ascii_case(&branch) {
+            "postgres".to_string()
+        } else {
+            write_error_response(
+                &mut out,
+                "3D000",
+                &format!("database \"{database}\" does not exist"),
+            );
+            stream.write_all(&out).await?;
+            return Ok(());
+        }
+    };
+
+    let mut session = Session::new_for_database(store, branch, active_db);
     if branch_id.is_none() || session.branch_id() != branch_id {
         write_error_response(&mut out, "57P01", BRANCH_DELETED);
         stream.write_all(&out).await?;
@@ -1186,13 +1254,14 @@ async fn handle_connection(
                             .is_none_or(|b| b.is_ascii_whitespace());
                     if is_copy_prefix
                         && let Ok(Statement::CopyFromStdin {
+                            schema: copy_schema,
                             table,
                             columns,
                             delimiter,
                         }) = parse_one(sql_ref)
                     {
                         // Native PostgreSQL Wire Protocol v3 `COPY ... FROM STDIN` streaming ingest!
-                        match session.load_table_cached(&table) {
+                        match session.resolve_table_cached(copy_schema.as_deref(), &table) {
                             Ok(Some(schema)) => {
                                 let ncols = columns
                                     .as_ref()
@@ -1227,7 +1296,8 @@ async fn handle_connection(
                                 } else {
                                     let text = String::from_utf8_lossy(&copy_buf);
                                     match run_sync(|| {
-                                        session.exec_copy_from_text(
+                                        session.exec_copy_from_text_in_schema(
+                                            copy_schema.as_deref(),
                                             &table,
                                             columns.as_deref(),
                                             delimiter,
@@ -1542,14 +1612,20 @@ async fn handle_connection(
                         }
                         fill_inferred_param_oids(&session, &stmt, &mut oids);
                         let fast_plan = compile_fast_plan(&session, &stmt);
-                        let (describe_cat_ver, describe_branch, describe_text_wire, describe_cols) =
-                            build_describe_cache(&session, &stmt);
+                        let (
+                            describe_cat_ver,
+                            describe_branch,
+                            describe_search_path,
+                            describe_text_wire,
+                            describe_cols,
+                        ) = build_describe_cache(&session, &stmt);
                         let ps = Arc::new(PreparedStmt {
                             stmt: Arc::new(stmt),
                             param_oids: oids,
                             fast_plan,
                             describe_cat_ver,
                             describe_branch,
+                            describe_search_path,
                             describe_text_wire,
                             describe_cols,
                         });
@@ -1814,6 +1890,7 @@ async fn handle_connection(
                 let (name, _) = read_cstr_ref(body, 1);
                 let cur_cat_ver = session.store().catalog_version();
                 let cur_branch = session.branch();
+                let cur_search_path = session.search_path_raw();
                 let can_use_desc_cache = !session.has_staged_ddl() && !session.is_as_of_pinned();
                 if kind == b'S' {
                     if let Some(ps) = prepared.get(name) {
@@ -1821,6 +1898,7 @@ async fn handle_connection(
                         if can_use_desc_cache
                             && ps.describe_cat_ver == cur_cat_ver
                             && ps.describe_branch == cur_branch
+                            && ps.describe_search_path == cur_search_path
                         {
                             out.extend_from_slice(&ps.describe_text_wire);
                         } else {
@@ -1851,7 +1929,8 @@ async fn handle_connection(
                             || portal.result_formats.iter().all(|&f| f == 0);
                         let cache_valid = can_use_desc_cache
                             && ps.describe_cat_ver == cur_cat_ver
-                            && ps.describe_branch == cur_branch;
+                            && ps.describe_branch == cur_branch
+                            && ps.describe_search_path == cur_search_path;
                         if cache_valid && all_text {
                             out.extend_from_slice(&ps.describe_text_wire);
                         } else if cache_valid {
@@ -1951,6 +2030,7 @@ async fn handle_connection(
                             if can_use_dml_fast
                                 && cur_cat_ver == plan.catalog_ver
                                 && plan.branch == session.branch()
+                                && plan.search_path == session.search_path_raw()
                                 && portal.param_count >= plan.expected_params =>
                         {
                             let pk_i64_opt = if let Some(pidx) = plan.pk_param_idx {
@@ -2049,6 +2129,7 @@ async fn handle_connection(
                             if can_use_dml_fast
                                 && cur_cat_ver == plan.catalog_ver
                                 && plan.branch == session.branch()
+                                && plan.search_path == session.search_path_raw()
                                 && portal.param_count >= plan.expected_params =>
                         {
                             let pk_opt = if let Some(pidx) = plan.pk_param_idx {
@@ -2160,6 +2241,7 @@ async fn handle_connection(
                             if can_use_dml_fast
                                 && cur_cat_ver == plan.catalog_ver
                                 && plan.branch == session.branch()
+                                && plan.search_path == session.search_path_raw()
                                 && portal.param_count >= plan.expected_params =>
                         {
                             let mut enc = Vec::with_capacity(2 + plan.col_sources.len() * 9);
@@ -2536,78 +2618,191 @@ fn read_i32(buf: &[u8], pos: &mut usize) -> Result<i32, SqlError> {
     Ok(v)
 }
 
+fn describe_query_columns(
+    session: &Session,
+    snap: &kvist_store::ReadSnapshot,
+    q: &kvist_sql::ast::Query,
+) -> Vec<ColumnInfo> {
+    let mut cte_schemas: HashMap<String, Vec<ColumnInfo>> = HashMap::new();
+    for cte in &q.with {
+        let mut cols = match &cte.body {
+            kvist_sql::ast::CteBody::Query(cq) => describe_query_columns(session, snap, cq),
+            kvist_sql::ast::CteBody::Insert(ins) => {
+                describe_statement_columns(session, &Statement::Insert((**ins).clone()))
+            }
+            kvist_sql::ast::CteBody::Update(upd) => {
+                describe_statement_columns(session, &Statement::Update((**upd).clone()))
+            }
+            kvist_sql::ast::CteBody::Delete(del) => {
+                describe_statement_columns(session, &Statement::Delete((**del).clone()))
+            }
+        };
+        for (i, cn) in cte.columns.iter().enumerate() {
+            if let Some(c) = cols.get_mut(i) {
+                c.name = cn.clone();
+            }
+        }
+        cte_schemas.insert(cte.name.to_ascii_lowercase(), cols);
+    }
+
+    let mut cur = &q.body;
+    loop {
+        match cur {
+            SetExpr::Select(sel) => {
+                let db_pref = kvist_sql::catalog::db_namespace_prefix(session.database());
+                let scoped = kvist_sql::catalog::DbScopedView {
+                    inner: snap,
+                    prefix: &db_pref,
+                };
+                let mut tbl_cols: Vec<(String, DataType)> = Vec::new();
+                let mut push_factor = |tf: &TableFactor| match tf {
+                    TableFactor::Table { schema, name, .. } => {
+                        if schema.is_none()
+                            && let Some(cc) = cte_schemas.get(&name.to_ascii_lowercase())
+                        {
+                            for c in cc {
+                                tbl_cols.push((c.name.clone(), c.data_type.clone()));
+                            }
+                        } else if let Ok(Some(vt)) = kvist_sql::pg_catalog::resolve_virtual_table(
+                            &scoped,
+                            snap,
+                            schema.as_deref(),
+                            name,
+                            session.database(),
+                        ) {
+                            for c in vt.columns {
+                                tbl_cols.push((c.name, c.data_type));
+                            }
+                        } else if let Ok(Some(t)) =
+                            session.resolve_table_cached(schema.as_deref(), name)
+                        {
+                            for c in &t.columns {
+                                tbl_cols.push((c.name.clone(), c.data_type.clone()));
+                            }
+                        }
+                    }
+                    TableFactor::Subquery {
+                        query: sq,
+                        col_aliases,
+                        ..
+                    } => {
+                        let scols = describe_query_columns(session, snap, sq);
+                        for (i, c) in scols.into_iter().enumerate() {
+                            let cname = col_aliases.get(i).cloned().unwrap_or(c.name);
+                            tbl_cols.push((cname, c.data_type));
+                        }
+                    }
+                    TableFactor::GenerateSeries { start, alias, .. } => {
+                        let start_dt = infer_describe_type(session, snap, start, &[]);
+                        let out_dt = match start_dt {
+                            DataType::Timestamp | DataType::Timestamptz | DataType::Date => {
+                                DataType::Timestamptz
+                            }
+                            _ => DataType::Int8,
+                        };
+                        tbl_cols.push((
+                            alias.clone().unwrap_or_else(|| "generate_series".into()),
+                            out_dt,
+                        ));
+                    }
+                    TableFactor::Unnest {
+                        exprs,
+                        with_ordinality,
+                        alias,
+                        col_aliases,
+                        ..
+                    } => {
+                        for (i, expr) in exprs.iter().enumerate() {
+                            let cname = col_aliases.get(i).cloned().unwrap_or_else(|| {
+                                if exprs.len() == 1 {
+                                    alias.clone().unwrap_or_else(|| "unnest".into())
+                                } else {
+                                    format!("unnest{}", i + 1)
+                                }
+                            });
+                            let elem_dt = match infer_describe_type(session, snap, expr, &tbl_cols)
+                            {
+                                DataType::Array(inner) => *inner,
+                                other => other,
+                            };
+                            tbl_cols.push((cname, elem_dt));
+                        }
+                        if *with_ordinality {
+                            let cname = col_aliases
+                                .get(exprs.len())
+                                .cloned()
+                                .unwrap_or_else(|| "ordinality".into());
+                            tbl_cols.push((cname, DataType::Int8));
+                        }
+                    }
+                };
+                for tf in &sel.from {
+                    push_factor(tf);
+                }
+                for j in &sel.joins {
+                    push_factor(&j.right);
+                }
+                return resolve_projection_schema(session, snap, &sel.projection, &tbl_cols);
+            }
+            SetExpr::Union { left, .. }
+            | SetExpr::Intersect { left, .. }
+            | SetExpr::Except { left, .. } => {
+                cur = left;
+            }
+            SetExpr::Values(rows) => {
+                let first = rows.first().cloned().unwrap_or_default();
+                return first
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| ColumnInfo {
+                        name: format!("column{}", i + 1),
+                        data_type: infer_describe_type(session, snap, e, &[]),
+                    })
+                    .collect();
+            }
+        }
+    }
+}
+
 /// Infer output columns for `Describe` on prepared statements before execution!
 fn describe_statement_columns(session: &Session, stmt: &Statement) -> Vec<ColumnInfo> {
     let Ok(snap) = session.store().read_branch(session.branch()) else {
         return Vec::new();
     };
     match stmt {
-        Statement::Query(q) => {
-            if let SetExpr::Select(sel) = &q.body {
-                let mut tbl_cols: Vec<(String, DataType)> = Vec::new();
-                for tf in &sel.from {
-                    if let kvist_sql::ast::TableFactor::Table { schema, name, .. } = tf {
-                        if let Ok(Some(vt)) = kvist_sql::pg_catalog::resolve_virtual_table(
-                            &snap,
-                            schema.as_deref(),
-                            name,
-                            session.branch(),
-                        ) {
-                            for c in vt.columns {
-                                tbl_cols.push((c.name, c.data_type));
-                            }
-                        } else if let Ok(Some(t)) = load_table(&snap, name) {
-                            for c in t.columns {
-                                tbl_cols.push((c.name, c.data_type));
-                            }
-                        }
-                    }
-                }
-                for j in &sel.joins {
-                    if let kvist_sql::ast::TableFactor::Table { name, .. } = &j.right
-                        && let Ok(Some(t)) = load_table(&snap, name)
-                    {
-                        for c in t.columns {
-                            tbl_cols.push((c.name, c.data_type));
-                        }
-                    }
-                }
-                return resolve_projection_schema(&sel.projection, &tbl_cols);
-            }
-            Vec::new()
-        }
+        Statement::Query(q) => describe_query_columns(session, &snap, q),
         Statement::Insert(ins) if !ins.returning.is_empty() => {
-            if let Ok(Some(t)) = load_table(&snap, &ins.table) {
+            if let Ok(Some(t)) = session.resolve_table_cached(ins.schema.as_deref(), &ins.table) {
                 let cols: Vec<(String, DataType)> = t
                     .columns
-                    .into_iter()
-                    .map(|c| (c.name, c.data_type))
+                    .iter()
+                    .map(|c| (c.name.clone(), c.data_type.clone()))
                     .collect();
-                resolve_projection_schema(&ins.returning, &cols)
+                resolve_projection_schema(session, &snap, &ins.returning, &cols)
             } else {
                 Vec::new()
             }
         }
         Statement::Update(upd) if !upd.returning.is_empty() => {
-            if let Ok(Some(t)) = load_table(&snap, &upd.table) {
+            if let Ok(Some(t)) = session.resolve_table_cached(upd.schema.as_deref(), &upd.table) {
                 let cols: Vec<(String, DataType)> = t
                     .columns
-                    .into_iter()
-                    .map(|c| (c.name, c.data_type))
+                    .iter()
+                    .map(|c| (c.name.clone(), c.data_type.clone()))
                     .collect();
-                resolve_projection_schema(&upd.returning, &cols)
+                resolve_projection_schema(session, &snap, &upd.returning, &cols)
             } else {
                 Vec::new()
             }
         }
         Statement::Delete(del) if !del.returning.is_empty() => {
-            if let Ok(Some(t)) = load_table(&snap, &del.table) {
+            if let Ok(Some(t)) = session.resolve_table_cached(del.schema.as_deref(), &del.table) {
                 let cols: Vec<(String, DataType)> = t
                     .columns
-                    .into_iter()
-                    .map(|c| (c.name, c.data_type))
+                    .iter()
+                    .map(|c| (c.name.clone(), c.data_type.clone()))
                     .collect();
-                resolve_projection_schema(&del.returning, &cols)
+                resolve_projection_schema(session, &snap, &del.returning, &cols)
             } else {
                 Vec::new()
             }
@@ -2624,10 +2819,20 @@ fn describe_statement_columns(session: &Session, stmt: &Statement) -> Vec<Column
     }
 }
 
-fn infer_describe_type(expr: &Expr, tbl_cols: &[(String, DataType)]) -> DataType {
+fn infer_describe_type(
+    session: &Session,
+    snap: &kvist_store::ReadSnapshot,
+    expr: &Expr,
+    tbl_cols: &[(String, DataType)],
+) -> DataType {
     match expr {
         Expr::Literal(v) => v.data_type(),
         Expr::Cast { data_type, .. } => data_type.clone(),
+        Expr::Subquery(sq) => describe_query_columns(session, snap, sq)
+            .into_iter()
+            .next()
+            .map(|c| c.data_type)
+            .unwrap_or(DataType::Text),
         Expr::Identifier(c) => tbl_cols
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(c))
@@ -2642,7 +2847,7 @@ fn infer_describe_type(expr: &Expr, tbl_cols: &[(String, DataType)]) -> DataType
                     .map(|(_, d)| d.clone())
             })
             .unwrap_or(DataType::Text),
-        Expr::Binary { op, .. } => match op {
+        Expr::Binary { left, op, right } => match op {
             kvist_sql::ast::BinaryOp::Eq
             | kvist_sql::ast::BinaryOp::Neq
             | kvist_sql::ast::BinaryOp::Lt
@@ -2657,19 +2862,59 @@ fn infer_describe_type(expr: &Expr, tbl_cols: &[(String, DataType)]) -> DataType
             | kvist_sql::ast::BinaryOp::RegexIMatch
             | kvist_sql::ast::BinaryOp::RegexNotMatch
             | kvist_sql::ast::BinaryOp::RegexNotIMatch
-            | kvist_sql::ast::BinaryOp::JsonContains => DataType::Bool,
+            | kvist_sql::ast::BinaryOp::JsonContains
+            | kvist_sql::ast::BinaryOp::ContainedBy
+            | kvist_sql::ast::BinaryOp::ArrayOverlap
+            | kvist_sql::ast::BinaryOp::JsonKeyExists
+            | kvist_sql::ast::BinaryOp::JsonKeyAny
+            | kvist_sql::ast::BinaryOp::JsonKeyAll => DataType::Bool,
+            kvist_sql::ast::BinaryOp::JsonGet | kvist_sql::ast::BinaryOp::JsonPath => {
+                DataType::Jsonb
+            }
             kvist_sql::ast::BinaryOp::VecL2 | kvist_sql::ast::BinaryOp::VecCosine => {
                 DataType::Float8
             }
+            kvist_sql::ast::BinaryOp::BitAnd | kvist_sql::ast::BinaryOp::BitOr => DataType::Int8,
             kvist_sql::ast::BinaryOp::Add
             | kvist_sql::ast::BinaryOp::Sub
             | kvist_sql::ast::BinaryOp::Mul
             | kvist_sql::ast::BinaryOp::Div
-            | kvist_sql::ast::BinaryOp::Mod => DataType::Int8,
+            | kvist_sql::ast::BinaryOp::Mod => {
+                let lt = infer_describe_type(session, snap, left, tbl_cols);
+                let rt = infer_describe_type(session, snap, right, tbl_cols);
+                match (&lt, &rt, op) {
+                    (
+                        DataType::Timestamp | DataType::Timestamptz,
+                        DataType::Timestamp | DataType::Timestamptz,
+                        kvist_sql::ast::BinaryOp::Sub,
+                    ) => DataType::Interval,
+                    (DataType::Timestamp | DataType::Timestamptz, DataType::Interval, _)
+                    | (DataType::Interval, DataType::Timestamp | DataType::Timestamptz, _) => {
+                        DataType::Timestamptz
+                    }
+                    (DataType::Date, DataType::Interval, _)
+                    | (DataType::Interval, DataType::Date, _) => DataType::Timestamptz,
+                    (DataType::Interval, _, _) | (_, DataType::Interval, _) => DataType::Interval,
+                    (DataType::Float4 | DataType::Float8, _, _)
+                    | (_, DataType::Float4 | DataType::Float8, _) => DataType::Float8,
+                    (DataType::Numeric, _, _) | (_, DataType::Numeric, _) => DataType::Numeric,
+                    _ => DataType::Int8,
+                }
+            }
             _ => DataType::Text,
         },
-        Expr::IsNull { .. } | Expr::Between { .. } | Expr::InList { .. } | Expr::Exists { .. } => {
-            DataType::Bool
+        Expr::IsNull { .. }
+        | Expr::Between { .. }
+        | Expr::InList { .. }
+        | Expr::InSubquery { .. }
+        | Expr::AnyAll { .. }
+        | Expr::Exists { .. } => DataType::Bool,
+        Expr::ArrayLiteral(items) => {
+            let inner = items
+                .first()
+                .map(|e| infer_describe_type(session, snap, e, tbl_cols))
+                .unwrap_or(DataType::Text);
+            DataType::Array(Box::new(inner))
         }
         Expr::Case {
             when_then,
@@ -2680,8 +2925,14 @@ fn infer_describe_type(expr: &Expr, tbl_cols: &[(String, DataType)]) -> DataType
             .map(|(_, t)| t)
             .chain(else_expr.as_deref())
             .find(|e| !matches!(e, Expr::Literal(Value::Null)))
-            .map(|e| infer_describe_type(e, tbl_cols))
+            .map(|e| infer_describe_type(session, snap, e, tbl_cols))
             .unwrap_or(DataType::Text),
+        Expr::Subscript { expr: arr, .. } => {
+            match infer_describe_type(session, snap, arr, tbl_cols) {
+                DataType::Array(inner) => *inner,
+                other => other,
+            }
+        }
         Expr::Function { name, args, .. } => match name.to_ascii_lowercase().as_str() {
             "count"
             | "row_number"
@@ -2693,20 +2944,71 @@ fn infer_describe_type(expr: &Expr, tbl_cols: &[(String, DataType)]) -> DataType
             | "pg_table_size"
             | "pg_backend_pid"
             | "length"
+            | "char_length"
+            | "octet_length"
+            | "position"
+            | "strpos"
+            | "array_length"
+            | "array_upper"
+            | "array_lower"
+            | "cardinality"
+            | "generate_subscripts"
             | "kvist_current_commit"
             | "kvist_last_commit"
             | "kvist_unregister_read_sets_by_prefix" => DataType::Int8,
-            "sum" => match args.first().map(|a| infer_describe_type(a, tbl_cols)) {
-                Some(DataType::Float4 | DataType::Float8 | DataType::Numeric) => DataType::Float8,
+            "unnest" => match args
+                .first()
+                .map(|a| infer_describe_type(session, snap, a, tbl_cols))
+            {
+                Some(DataType::Array(inner)) => *inner,
+                Some(other) => other,
+                None => DataType::Text,
+            },
+            "sum" => match args
+                .first()
+                .map(|a| infer_describe_type(session, snap, a, tbl_cols))
+            {
+                Some(DataType::Float4 | DataType::Float8) => DataType::Float8,
+                Some(DataType::Numeric) => DataType::Numeric,
                 _ => DataType::Int8,
             },
             "min" | "max" => args
                 .first()
-                .map(|a| infer_describe_type(a, tbl_cols))
+                .map(|a| infer_describe_type(session, snap, a, tbl_cols))
                 .unwrap_or(DataType::Text),
-            "avg" | "bm25_score" | "rrf_score" | "round" | "sqrt" | "random" => DataType::Float8,
+            "avg" => match args
+                .first()
+                .map(|a| infer_describe_type(session, snap, a, tbl_cols))
+            {
+                Some(DataType::Numeric) => DataType::Numeric,
+                _ => DataType::Float8,
+            },
+            "round" | "trunc" | "abs" | "ceil" | "ceiling" | "floor" => {
+                match args
+                    .first()
+                    .map(|a| infer_describe_type(session, snap, a, tbl_cols))
+                {
+                    Some(DataType::Numeric) => DataType::Numeric,
+                    Some(DataType::Int2 | DataType::Int4 | DataType::Int8)
+                        if name.eq_ignore_ascii_case("abs") =>
+                    {
+                        DataType::Int8
+                    }
+                    _ => DataType::Float8,
+                }
+            }
+            "bm25_score" | "rrf_score" | "sqrt" | "random" | "extract" | "date_part" => {
+                DataType::Float8
+            }
+            "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg"
+            | "json_build_object" | "jsonb_build_object" | "json_build_array"
+            | "jsonb_build_array" | "to_json" | "to_jsonb" | "row_to_json" => DataType::Jsonb,
             "pg_is_in_recovery"
             | "pg_table_is_visible"
+            | "pg_type_is_visible"
+            | "pg_try_advisory_lock"
+            | "pg_try_advisory_xact_lock"
+            | "pg_advisory_unlock"
             | "fts_match"
             | "bool_and"
             | "bool_or"
@@ -2716,7 +3018,7 @@ fn infer_describe_type(expr: &Expr, tbl_cols: &[(String, DataType)]) -> DataType
             "greatest" | "least" | "coalesce" | "nullif" => args
                 .iter()
                 .find(|a| !matches!(a, Expr::Literal(Value::Null)))
-                .map(|a| infer_describe_type(a, tbl_cols))
+                .map(|a| infer_describe_type(session, snap, a, tbl_cols))
                 .unwrap_or(DataType::Text),
             _ => DataType::Text,
         },
@@ -2725,6 +3027,8 @@ fn infer_describe_type(expr: &Expr, tbl_cols: &[(String, DataType)]) -> DataType
 }
 
 fn resolve_projection_schema(
+    session: &Session,
+    snap: &kvist_store::ReadSnapshot,
     items: &[SelectItem],
     tbl_cols: &[(String, DataType)],
 ) -> Vec<ColumnInfo> {
@@ -2740,15 +3044,8 @@ fn resolve_projection_schema(
                 }
             }
             SelectItem::Expr { expr, alias } => {
-                let name = alias.clone().unwrap_or_else(|| match expr {
-                    Expr::Identifier(s) => s.clone(),
-                    Expr::CompoundIdent(p) => {
-                        p.last().cloned().unwrap_or_else(|| format!("col{i}"))
-                    }
-                    Expr::Function { name, .. } => name.clone(),
-                    _ => format!("column{}", i + 1),
-                });
-                let dt = infer_describe_type(expr, tbl_cols);
+                let name = alias.clone().unwrap_or_else(|| describe_expr_name(expr, i));
+                let dt = infer_describe_type(session, snap, expr, tbl_cols);
                 out.push(ColumnInfo {
                     name,
                     data_type: dt,
@@ -2759,13 +3056,31 @@ fn resolve_projection_schema(
     out
 }
 
+fn describe_expr_name(expr: &Expr, idx: usize) -> String {
+    match expr {
+        Expr::Identifier(s) => s.clone(),
+        Expr::CompoundIdent(p) => p
+            .last()
+            .cloned()
+            .unwrap_or_else(|| format!("column{}", idx + 1)),
+        Expr::Function { name, .. } => name.to_ascii_lowercase(),
+        Expr::Cast { expr: inner, .. } => describe_expr_name(inner, idx),
+        _ => format!("column{}", idx + 1),
+    }
+}
+
 fn fill_inferred_param_oids(session: &Session, stmt: &Statement, oids: &mut [i32]) {
     let Ok(snap) = session.store().read_branch(session.branch()) else {
         return;
     };
+    let db_pref = kvist_sql::catalog::db_namespace_prefix(session.database());
+    let scoped = kvist_sql::catalog::DbScopedView {
+        inner: &snap,
+        prefix: &db_pref,
+    };
     match stmt {
         Statement::Insert(ins) => {
-            if let Ok(Some(t)) = load_table(&snap, &ins.table) {
+            if let Ok(Some(t)) = session.resolve_table_cached(ins.schema.as_deref(), &ins.table) {
                 let col_idxs: Vec<usize> = if let Some(cols) = &ins.columns {
                     cols.iter().filter_map(|c| t.col_index(c)).collect()
                 } else {
@@ -2780,23 +3095,49 @@ fn fill_inferred_param_oids(session: &Session, stmt: &Statement, oids: &mut [i32
                                 && *slot == 0
                             {
                                 *slot = t.columns[tci].data_type.pg_oid();
+                            } else {
+                                infer_where_param_oids(
+                                    expr,
+                                    std::slice::from_ref(t.as_ref()),
+                                    oids,
+                                );
                             }
                         }
+                    }
+                }
+                if let Some(oc) = &ins.on_conflict
+                    && let kvist_sql::ast::OnConflictAction::DoUpdate {
+                        assignments,
+                        where_clause,
+                    } = &oc.action
+                {
+                    let ts = std::slice::from_ref(t.as_ref());
+                    for (cname, expr) in assignments {
+                        if let Expr::Param(p) = expr
+                            && let Some(cidx) = t.col_index(cname)
+                            && let Some(slot) = oids.get_mut(p.saturating_sub(1))
+                            && *slot == 0
+                        {
+                            *slot = t.columns[cidx].data_type.pg_oid();
+                        } else {
+                            infer_where_param_oids(expr, ts, oids);
+                        }
+                    }
+                    if let Some(w) = where_clause {
+                        infer_where_param_oids(w, ts, oids);
                     }
                 }
             }
         }
         Statement::Query(q) => {
-            if let SetExpr::Select(sel) = &q.body
-                && let Some(wc) = &sel.where_clause
-            {
-                let tables = list_tables(&snap).unwrap_or_default();
-                infer_where_param_oids(wc, &tables, oids);
-            }
+            let tables = session
+                .list_tables_in_view()
+                .unwrap_or_else(|_| list_tables(&scoped).unwrap_or_default());
+            infer_query_param_oids(q, &tables, oids);
         }
         Statement::Update(upd) => {
-            if let Ok(Some(t)) = load_table(&snap, &upd.table) {
-                let t_slice = std::slice::from_ref(&t);
+            if let Ok(Some(t)) = session.resolve_table_cached(upd.schema.as_deref(), &upd.table) {
+                let t_slice = std::slice::from_ref(t.as_ref());
                 for (cname, expr) in &upd.assignments {
                     if let Expr::Param(p) = expr
                         && let Some(cidx) = t.col_index(cname)
@@ -2814,10 +3155,10 @@ fn fill_inferred_param_oids(session: &Session, stmt: &Statement, oids: &mut [i32
             }
         }
         Statement::Delete(del) => {
-            if let Ok(Some(t)) = load_table(&snap, &del.table)
+            if let Ok(Some(t)) = session.resolve_table_cached(del.schema.as_deref(), &del.table)
                 && let Some(wc) = &del.where_clause
             {
-                infer_where_param_oids(wc, &[t], oids);
+                infer_where_param_oids(wc, std::slice::from_ref(t.as_ref()), oids);
             }
         }
         _ => {}
@@ -2830,38 +3171,216 @@ fn fill_inferred_param_oids(session: &Session, stmt: &Statement, oids: &mut [i32
     }
 }
 
+fn infer_query_param_oids(
+    q: &kvist_sql::ast::Query,
+    tables: &[kvist_sql::TableSchema],
+    oids: &mut [i32],
+) {
+    for cte in &q.with {
+        if let kvist_sql::ast::CteBody::Query(cq) = &cte.body {
+            infer_query_param_oids(cq, tables, oids);
+        }
+    }
+    infer_set_expr_param_oids(&q.body, tables, oids);
+    if let Some(Expr::Param(p)) = &q.limit
+        && let Some(slot) = oids.get_mut(p.saturating_sub(1))
+        && *slot == 0
+    {
+        *slot = 20;
+    }
+    if let Some(Expr::Param(p)) = &q.offset
+        && let Some(slot) = oids.get_mut(p.saturating_sub(1))
+        && *slot == 0
+    {
+        *slot = 20;
+    }
+}
+
+fn infer_set_expr_param_oids(se: &SetExpr, tables: &[kvist_sql::TableSchema], oids: &mut [i32]) {
+    match se {
+        SetExpr::Select(sel) => {
+            for item in &sel.projection {
+                if let SelectItem::Expr { expr, .. } = item {
+                    infer_where_param_oids(expr, tables, oids);
+                }
+            }
+            for tf in &sel.from {
+                infer_tf_param_oids(tf, tables, oids);
+            }
+            for j in &sel.joins {
+                infer_tf_param_oids(&j.right, tables, oids);
+                if let Some(on) = &j.on {
+                    infer_where_param_oids(on, tables, oids);
+                }
+            }
+            if let Some(wc) = &sel.where_clause {
+                infer_where_param_oids(wc, tables, oids);
+            }
+            if let Some(h) = &sel.having {
+                infer_where_param_oids(h, tables, oids);
+            }
+        }
+        SetExpr::Union { left, right, .. }
+        | SetExpr::Intersect { left, right, .. }
+        | SetExpr::Except { left, right, .. } => {
+            infer_set_expr_param_oids(left, tables, oids);
+            infer_set_expr_param_oids(right, tables, oids);
+        }
+        SetExpr::Values(rows) => {
+            for r in rows {
+                for e in r {
+                    infer_where_param_oids(e, tables, oids);
+                }
+            }
+        }
+    }
+}
+
+fn infer_tf_param_oids(tf: &TableFactor, tables: &[kvist_sql::TableSchema], oids: &mut [i32]) {
+    match tf {
+        TableFactor::Subquery { query, .. } => infer_query_param_oids(query, tables, oids),
+        TableFactor::Unnest { exprs, .. } => {
+            for e in exprs {
+                infer_where_param_oids(e, tables, oids);
+            }
+        }
+        TableFactor::GenerateSeries {
+            start, stop, step, ..
+        } => {
+            infer_where_param_oids(start, tables, oids);
+            infer_where_param_oids(stop, tables, oids);
+            if let Some(s) = step {
+                infer_where_param_oids(s, tables, oids);
+            }
+        }
+        TableFactor::Table { .. } => {}
+    }
+}
+
+fn find_col_datatype(e: &Expr, tables: &[kvist_sql::TableSchema]) -> Option<DataType> {
+    let cname = match e {
+        Expr::Identifier(s) => s.as_str(),
+        Expr::CompoundIdent(p) => p.last()?.as_str(),
+        _ => return None,
+    };
+    for t in tables {
+        if let Some(idx) = t.col_index(cname) {
+            return Some(t.columns[idx].data_type.clone());
+        }
+    }
+    // Common pg_catalog / information_schema column types
+    match cname.to_ascii_lowercase().as_str() {
+        "oid" | "attrelid" | "atttypid" | "relnamespace" | "conrelid" | "confrelid"
+        | "indexrelid" | "indrelid" | "adrelid" | "enumtypid" | "objoid" => Some(DataType::Int4),
+        "nspname" | "relname" | "attname" | "typname" | "conname" | "datname" | "table_name"
+        | "table_schema" | "column_name" | "schema_name" => Some(DataType::Text),
+        _ => None,
+    }
+}
+
 fn infer_where_param_oids(expr: &Expr, tables: &[kvist_sql::TableSchema], oids: &mut [i32]) {
     match expr {
-        Expr::Binary { left, right, .. } => {
-            let find_col_oid = |e: &Expr| -> Option<i32> {
-                let cname = match e {
-                    Expr::Identifier(s) => s.as_str(),
-                    Expr::CompoundIdent(p) => p.last()?.as_str(),
-                    _ => return None,
-                };
-                for t in tables {
-                    if let Some(idx) = t.col_index(cname) {
-                        return Some(t.columns[idx].data_type.pg_oid());
-                    }
-                }
-                None
-            };
-            if let (Some(oid), Expr::Param(p)) = (find_col_oid(left), right.as_ref())
+        Expr::Cast {
+            expr: inner,
+            data_type,
+            ..
+        } => {
+            if let Expr::Param(p) = inner.as_ref()
                 && let Some(slot) = oids.get_mut(p.saturating_sub(1))
                 && *slot == 0
             {
-                *slot = oid;
-            } else if let (Expr::Param(p), Some(oid)) = (left.as_ref(), find_col_oid(right))
+                *slot = data_type.pg_oid();
+            }
+            infer_where_param_oids(inner, tables, oids);
+        }
+        Expr::AnyAll {
+            expr: left, right, ..
+        } => {
+            if let Expr::Param(p) = right.as_ref()
                 && let Some(slot) = oids.get_mut(p.saturating_sub(1))
                 && *slot == 0
             {
-                *slot = oid;
+                let inner_dt = find_col_datatype(left, tables).unwrap_or(DataType::Text);
+                *slot = DataType::Array(Box::new(inner_dt)).pg_oid();
             }
             infer_where_param_oids(left, tables, oids);
             infer_where_param_oids(right, tables, oids);
         }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
-            infer_where_param_oids(expr, tables, oids)
+        Expr::InList {
+            expr: left, list, ..
+        } => {
+            if let Some(dt) = find_col_datatype(left, tables) {
+                let oid = dt.pg_oid();
+                for item in list {
+                    if let Expr::Param(p) = item
+                        && let Some(slot) = oids.get_mut(p.saturating_sub(1))
+                        && *slot == 0
+                    {
+                        *slot = oid;
+                    }
+                }
+            }
+            infer_where_param_oids(left, tables, oids);
+            for item in list {
+                infer_where_param_oids(item, tables, oids);
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            if let (Some(dt), Expr::Param(p)) = (find_col_datatype(left, tables), right.as_ref())
+                && let Some(slot) = oids.get_mut(p.saturating_sub(1))
+                && *slot == 0
+            {
+                *slot = dt.pg_oid();
+            } else if let (Expr::Param(p), Some(dt)) =
+                (left.as_ref(), find_col_datatype(right, tables))
+                && let Some(slot) = oids.get_mut(p.saturating_sub(1))
+                && *slot == 0
+            {
+                *slot = dt.pg_oid();
+            }
+            infer_where_param_oids(left, tables, oids);
+            infer_where_param_oids(right, tables, oids);
+        }
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => {
+            infer_where_param_oids(expr, tables, oids);
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            infer_where_param_oids(expr, tables, oids);
+            infer_where_param_oids(low, tables, oids);
+            infer_where_param_oids(high, tables, oids);
+        }
+        Expr::Function { args, filter, .. } => {
+            for a in args {
+                infer_where_param_oids(a, tables, oids);
+            }
+            if let Some(f) = filter {
+                infer_where_param_oids(f, tables, oids);
+            }
+        }
+        Expr::Subquery(sq) | Expr::Exists { subquery: sq, .. } => {
+            infer_query_param_oids(sq, tables, oids);
+        }
+        Expr::InSubquery { expr, subquery, .. } => {
+            infer_where_param_oids(expr, tables, oids);
+            infer_query_param_oids(subquery, tables, oids);
+        }
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            if let Some(o) = operand {
+                infer_where_param_oids(o, tables, oids);
+            }
+            for (w, t) in when_then {
+                infer_where_param_oids(w, tables, oids);
+                infer_where_param_oids(t, tables, oids);
+            }
+            if let Some(e) = else_expr {
+                infer_where_param_oids(e, tables, oids);
+            }
         }
         _ => {}
     }
@@ -2872,58 +3391,176 @@ fn max_param_index(stmt: &Statement) -> usize {
     match stmt {
         Statement::Query(q) => scan_query_params(q, &mut m),
         Statement::Insert(ins) => {
-            if let kvist_sql::ast::InsertSource::Values(rows) = &ins.source {
-                for r in rows {
-                    for e in r {
-                        scan_expr_params(e, &mut m);
+            scan_ctes_params(&ins.with, &mut m);
+            match &ins.source {
+                kvist_sql::ast::InsertSource::Values(rows) => {
+                    for r in rows {
+                        for e in r {
+                            scan_expr_params(e, &mut m);
+                        }
                     }
                 }
+                kvist_sql::ast::InsertSource::Query(q) => scan_query_params(q, &mut m),
+                kvist_sql::ast::InsertSource::DefaultValues => {}
             }
-            if let Some(oc) = &ins.on_conflict
-                && let kvist_sql::ast::OnConflictAction::DoUpdate {
+            if let Some(oc) = &ins.on_conflict {
+                if let Some(tw) = &oc.target_where {
+                    scan_expr_params(tw, &mut m);
+                }
+                if let kvist_sql::ast::OnConflictAction::DoUpdate {
                     assignments,
                     where_clause,
                 } = &oc.action
-            {
-                for (_, e) in assignments {
-                    scan_expr_params(e, &mut m);
+                {
+                    for (_, e) in assignments {
+                        scan_expr_params(e, &mut m);
+                    }
+                    if let Some(w) = where_clause {
+                        scan_expr_params(w, &mut m);
+                    }
                 }
-                if let Some(w) = where_clause {
-                    scan_expr_params(w, &mut m);
+            }
+            for it in &ins.returning {
+                if let SelectItem::Expr { expr, .. } = it {
+                    scan_expr_params(expr, &mut m);
                 }
             }
         }
         Statement::Update(upd) => {
+            scan_ctes_params(&upd.with, &mut m);
             for (_, e) in &upd.assignments {
                 scan_expr_params(e, &mut m);
+            }
+            for tf in &upd.from {
+                scan_tf_params(tf, &mut m);
+            }
+            for j in &upd.from_joins {
+                scan_tf_params(&j.right, &mut m);
+                if let Some(on) = &j.on {
+                    scan_expr_params(on, &mut m);
+                }
             }
             if let Some(w) = &upd.where_clause {
                 scan_expr_params(w, &mut m);
             }
+            for it in &upd.returning {
+                if let SelectItem::Expr { expr, .. } = it {
+                    scan_expr_params(expr, &mut m);
+                }
+            }
         }
         Statement::Delete(del) => {
+            scan_ctes_params(&del.with, &mut m);
+            for tf in &del.using {
+                scan_tf_params(tf, &mut m);
+            }
+            for j in &del.using_joins {
+                scan_tf_params(&j.right, &mut m);
+                if let Some(on) = &j.on {
+                    scan_expr_params(on, &mut m);
+                }
+            }
             if let Some(w) = &del.where_clause {
                 scan_expr_params(w, &mut m);
             }
+            for it in &del.returning {
+                if let SelectItem::Expr { expr, .. } = it {
+                    scan_expr_params(expr, &mut m);
+                }
+            }
         }
+        Statement::Explain { inner, .. } => m = m.max(max_param_index(inner)),
         _ => {}
     }
     m
 }
 
-fn scan_query_params(q: &kvist_sql::ast::Query, max: &mut usize) {
-    if let SetExpr::Select(sel) = &q.body {
-        for it in &sel.projection {
-            if let SelectItem::Expr { expr, .. } = it {
-                scan_expr_params(expr, max);
+fn scan_ctes_params(ctes: &[kvist_sql::ast::Cte], max: &mut usize) {
+    for cte in ctes {
+        match &cte.body {
+            kvist_sql::ast::CteBody::Query(q) => scan_query_params(q, max),
+            kvist_sql::ast::CteBody::Insert(i) => {
+                *max = (*max).max(max_param_index(&Statement::Insert((**i).clone())));
+            }
+            kvist_sql::ast::CteBody::Update(u) => {
+                *max = (*max).max(max_param_index(&Statement::Update((**u).clone())));
+            }
+            kvist_sql::ast::CteBody::Delete(d) => {
+                *max = (*max).max(max_param_index(&Statement::Delete((**d).clone())));
             }
         }
-        if let Some(w) = &sel.where_clause {
-            scan_expr_params(w, max);
+    }
+}
+
+fn scan_tf_params(tf: &TableFactor, max: &mut usize) {
+    match tf {
+        TableFactor::Subquery { query, .. } => scan_query_params(query, max),
+        TableFactor::GenerateSeries {
+            start, stop, step, ..
+        } => {
+            scan_expr_params(start, max);
+            scan_expr_params(stop, max);
+            if let Some(s) = step {
+                scan_expr_params(s, max);
+            }
         }
-        if let Some(h) = &sel.having {
-            scan_expr_params(h, max);
+        TableFactor::Unnest { exprs, .. } => {
+            for e in exprs {
+                scan_expr_params(e, max);
+            }
         }
+        TableFactor::Table { .. } => {}
+    }
+}
+
+fn scan_set_expr_params(se: &SetExpr, max: &mut usize) {
+    match se {
+        SetExpr::Select(sel) => {
+            for it in &sel.projection {
+                if let SelectItem::Expr { expr, .. } = it {
+                    scan_expr_params(expr, max);
+                }
+            }
+            for tf in &sel.from {
+                scan_tf_params(tf, max);
+            }
+            for j in &sel.joins {
+                scan_tf_params(&j.right, max);
+                if let Some(on) = &j.on {
+                    scan_expr_params(on, max);
+                }
+            }
+            if let Some(w) = &sel.where_clause {
+                scan_expr_params(w, max);
+            }
+            for g in &sel.group_by {
+                scan_expr_params(g, max);
+            }
+            if let Some(h) = &sel.having {
+                scan_expr_params(h, max);
+            }
+        }
+        SetExpr::Union { left, right, .. }
+        | SetExpr::Intersect { left, right, .. }
+        | SetExpr::Except { left, right, .. } => {
+            scan_set_expr_params(left, max);
+            scan_set_expr_params(right, max);
+        }
+        SetExpr::Values(rows) => {
+            for r in rows {
+                for e in r {
+                    scan_expr_params(e, max);
+                }
+            }
+        }
+    }
+}
+
+fn scan_query_params(q: &kvist_sql::ast::Query, max: &mut usize) {
+    scan_ctes_params(&q.with, max);
+    scan_set_expr_params(&q.body, max);
+    for ob in &q.order_by {
+        scan_expr_params(&ob.expr, max);
     }
     if let Some(l) = &q.limit {
         scan_expr_params(l, max);
@@ -2956,9 +3593,40 @@ fn scan_expr_params(e: &Expr, max: &mut usize) {
                 scan_expr_params(item, max);
             }
         }
-        Expr::Function { args, .. } => {
+        Expr::AnyAll { expr, right, .. } => {
+            scan_expr_params(expr, max);
+            scan_expr_params(right, max);
+        }
+        Expr::Subscript { expr, index } => {
+            scan_expr_params(expr, max);
+            scan_expr_params(index, max);
+        }
+        Expr::ArrayLiteral(items) => {
+            for it in items {
+                scan_expr_params(it, max);
+            }
+        }
+        Expr::Subquery(sq) | Expr::Exists { subquery: sq, .. } => {
+            scan_query_params(sq, max);
+        }
+        Expr::InSubquery { expr, subquery, .. } => {
+            scan_expr_params(expr, max);
+            scan_query_params(subquery, max);
+        }
+        Expr::Function {
+            args,
+            filter,
+            order_by,
+            ..
+        } => {
             for a in args {
                 scan_expr_params(a, max);
+            }
+            if let Some(f) = filter {
+                scan_expr_params(f, max);
+            }
+            for ob in order_by {
+                scan_expr_params(&ob.expr, max);
             }
         }
         Expr::Case {
