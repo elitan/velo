@@ -1,6 +1,6 @@
 use chrono::{Duration as ChronoDuration, Utc};
+use kvist_engine::prune_wal_archive_before;
 use serde::{Deserialize, Serialize};
-use velo_engine::prune_wal_archive_before;
 
 use super::procedures::{create_backup_inner, ensure_backup_policy};
 use super::types::CreateBackupInput;
@@ -158,7 +158,11 @@ pub async fn run_backup_maintenance(
             .await?;
 
             for snap in stale_anchors {
-                let _ = state.engine.delete_snapshot(&snap.slot_id).await;
+                if let Some(vdb) = &state.kvistdb {
+                    let _ = vdb.delete_snapshot(&project.id.to_string(), &snap.slot_id);
+                } else if let Some(eng) = &state.engine {
+                    let _ = eng.delete_snapshot(&snap.slot_id).await;
+                }
                 let _ = sqlx::query!(r#"DELETE FROM snapshots WHERE id = $1"#, snap.id)
                     .execute(&state.db)
                     .await;
@@ -166,11 +170,10 @@ pub async fn run_backup_maintenance(
         }
 
         // 5. Prune WAL files older than the earliest anchor needed to cover `pitr_floor`
-        //    (with a 1h safety buffer), so the oldest part of the PITR window always has
-        //    unbroken WAL from its base backup/snapshot.
-        let wal_dir = state
-            .engine
-            .project_wal_archive_dir(&project.id.to_string());
+        let Some(eng) = &state.engine else {
+            continue;
+        };
+        let wal_dir = eng.project_wal_archive_dir(&project.id.to_string());
         if policy.pitr_retention_hours <= 0 {
             let _ = prune_wal_archive_before(&wal_dir, now).await;
         } else {

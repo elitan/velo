@@ -2,20 +2,22 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use kvist_core::{BranchLifecycleState, ComputeRuntime, KvistError, Result};
+use kvist_db::KvistDbManager;
+use kvist_engine::KvistEngine;
+use kvist_proxy::{BranchLifecycleController, WakeOutcome};
 use northstack::Realtime;
 use sqlx::SqlitePool;
 use uuid::Uuid;
-use velo_core::{BranchLifecycleState, ComputeRuntime, Result, VeloError};
-use velo_engine::VeloEngine;
-use velo_proxy::{BranchLifecycleController, WakeOutcome};
 
 use crate::db::{BranchEventType, BranchStatus};
 
-/// Connects `velo-proxy`'s wake-on-connect & two-tier idle reaper directly to
-/// `VeloEngine`, SQLite state, and `northstack::Realtime` SSE invalidations.
+/// Connects `kvist-proxy`'s wake-on-connect & two-tier idle reaper directly to
+/// `KvistEngine` or `KvistDbManager`, SQLite state, and `northstack::Realtime` SSE invalidations.
 pub struct ControlPlaneLifecycleController {
     pub db: SqlitePool,
-    pub engine: Arc<VeloEngine>,
+    pub engine: Option<Arc<KvistEngine>>,
+    pub kvistdb: Option<Arc<KvistDbManager>>,
     pub realtime: Realtime,
 }
 
@@ -23,14 +25,42 @@ pub struct ControlPlaneLifecycleController {
 impl BranchLifecycleController for ControlPlaneLifecycleController {
     async fn wake_branch(&self, branch_id_str: &str) -> Result<WakeOutcome> {
         let branch_id = Uuid::parse_str(branch_id_str)
-            .map_err(|e| VeloError::InvalidInput(format!("invalid branch uuid: {e}")))?;
+            .map_err(|e| KvistError::InvalidInput(format!("invalid branch uuid: {e}")))?;
+
+        if let Some(vdb) = &self.kvistdb {
+            let row = sqlx::query!(
+                r#"SELECT project_id, slug FROM branches WHERE id = $1"#,
+                branch_id
+            )
+            .fetch_optional(&self.db)
+            .await
+            .map_err(|e| KvistError::Runtime(format!("db error loading branch: {e}")))?
+            .ok_or_else(|| KvistError::NotFound(format!("branch {branch_id} not found")))?;
+
+            let (port, wake_ms) = vdb
+                .ensure_branch_port(&row.project_id.to_string(), branch_id_str, &row.slug)
+                .await?;
+            if wake_ms > 0.0 {
+                self.record_wake(branch_id, port, wake_ms, true).await;
+            }
+            return Ok(WakeOutcome {
+                backend_port: port,
+                wake_ms,
+                was_frozen: true,
+            });
+        }
+
+        let engine = self
+            .engine
+            .as_ref()
+            .ok_or_else(|| KvistError::Runtime("no database engine configured".into()))?;
 
         // Tier-1 fast path: thaw a SIGSTOP-frozen process (< 2ms!)
-        if let Some(handle) = self.engine.get_handle(branch_id_str) {
+        if let Some(handle) = engine.get_handle(branch_id_str) {
             if handle.state == BranchLifecycleState::Frozen
-                && self.engine.runtime().is_alive(&handle).await
+                && engine.runtime().is_alive(&handle).await
             {
-                let (thawed, wake_ms) = self.engine.thaw_branch(branch_id_str).await?;
+                let (thawed, wake_ms) = engine.thaw_branch(branch_id_str).await?;
                 self.record_wake(branch_id, thawed.port, wake_ms, true)
                     .await;
                 return Ok(WakeOutcome {
@@ -40,7 +70,7 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
                 });
             }
             if handle.state == BranchLifecycleState::Running
-                && self.engine.runtime().is_alive(&handle).await
+                && engine.runtime().is_alive(&handle).await
             {
                 return Ok(WakeOutcome {
                     backend_port: handle.port,
@@ -57,20 +87,16 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
         )
         .fetch_optional(&self.db)
         .await
-        .map_err(|e| VeloError::Runtime(format!("db error loading branch: {e}")))?
-        .ok_or_else(|| VeloError::NotFound(format!("branch {branch_id} not found")))?;
+        .map_err(|e| KvistError::Runtime(format!("db error loading branch: {e}")))?
+        .ok_or_else(|| KvistError::NotFound(format!("branch {branch_id} not found")))?;
 
         let wal_dir = if row.is_root {
-            Some(
-                self.engine
-                    .project_wal_archive_dir(&row.project_id.to_string()),
-            )
+            Some(engine.project_wal_archive_dir(&row.project_id.to_string()))
         } else {
             None
         };
 
-        let (handle, wake_ms) = self
-            .engine
+        let (handle, wake_ms) = engine
             .start_existing_branch_with_wal(branch_id_str, &row.slot_id, !row.is_root, wal_dir)
             .await?;
 
@@ -85,11 +111,19 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
     }
 
     async fn freeze_branch(&self, branch_id_str: &str) -> Result<()> {
+        if self.kvistdb.is_some() {
+            // KvistDB branches already use 0% CPU and 0 KB idle RAM when idle.
+            return Ok(());
+        }
+        let engine = self
+            .engine
+            .as_ref()
+            .ok_or_else(|| KvistError::Runtime("no database engine configured".into()))?;
         let branch_id = Uuid::parse_str(branch_id_str)
-            .map_err(|e| VeloError::InvalidInput(format!("invalid branch uuid: {e}")))?;
+            .map_err(|e| KvistError::InvalidInput(format!("invalid branch uuid: {e}")))?;
 
         let started = std::time::Instant::now();
-        self.engine.freeze_branch(branch_id_str).await?;
+        engine.freeze_branch(branch_id_str).await?;
         let freeze_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
         let now = Utc::now();
@@ -117,9 +151,13 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
 
     async fn stop_branch(&self, branch_id_str: &str) -> Result<()> {
         let branch_id = Uuid::parse_str(branch_id_str)
-            .map_err(|e| VeloError::InvalidInput(format!("invalid branch uuid: {e}")))?;
+            .map_err(|e| KvistError::InvalidInput(format!("invalid branch uuid: {e}")))?;
 
-        self.engine.stop_branch(branch_id_str).await?;
+        if let Some(vdb) = &self.kvistdb {
+            vdb.stop_listener(branch_id_str);
+        } else if let Some(engine) = &self.engine {
+            engine.stop_branch(branch_id_str).await?;
+        }
 
         let now = Utc::now();
         let status = BranchStatus::Stopped;

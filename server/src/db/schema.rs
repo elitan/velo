@@ -136,7 +136,7 @@ pub enum BranchCloneStrategy {
     CrashCow,
 }
 
-/// Bearer API tokens for Velo's public /api/v1 REST API.
+/// Bearer API tokens for Kvist's public /api/v1 REST API.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiKey {
@@ -215,7 +215,7 @@ pub struct BranchEvent {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// A Copy-on-Write PostgreSQL branch served through Velo's single-port proxy.
+/// A Copy-on-Write PostgreSQL branch served through Kvist's single-port proxy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct Branch {
@@ -225,7 +225,7 @@ pub struct Branch {
     pub slug: String,
     pub name: String,
     pub is_root: bool,
-    /// Physical storage slot UUID under data/velo/slots/.
+    /// Physical storage slot UUID under data/kvist/slots/.
     #[serde(skip_serializing, default)]
     #[ts(skip)]
     pub slot_id: String,
@@ -266,7 +266,7 @@ pub struct Snapshot {
     pub project_id: uuid::Uuid,
     pub branch_id: uuid::Uuid,
     pub name: String,
-    /// Physical snapshot slot UUID under data/velo/snapshots/.
+    /// Physical snapshot slot UUID under data/kvist/snapshots/.
     #[serde(skip_serializing, default)]
     #[ts(skip)]
     pub slot_id: String,

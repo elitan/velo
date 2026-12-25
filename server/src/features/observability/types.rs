@@ -1,9 +1,9 @@
+use kvist_engine::{
+    BranchObservability, DatabaseInfo, LogEntry, QueryStatsResult, RoleInfo, SchemaDiffResult,
+};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
-use velo_engine::{
-    BranchObservability, DatabaseInfo, LogEntry, QueryStatsResult, RoleInfo, SchemaDiffResult,
-};
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

@@ -1,7 +1,7 @@
+use kvist_engine::{QueryResult, TableInfo, TableRowsPage};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
-use velo_engine::{QueryResult, TableInfo, TableRowsPage};
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

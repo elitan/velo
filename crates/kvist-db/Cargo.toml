@@ -1,0 +1,28 @@
+[package]
+name = "kvist-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KvistDB embeddable library, standalone PG-wire branching server, S3 page tiering, and Kvist adapter"
+
+[[bin]]
+name = "kvistdb"
+path = "src/bin/kvistdb.rs"
+
+[dependencies]
+kvist-core.workspace = true
+kvist-store.workspace = true
+kvist-sql.workspace = true
+kvist-wire.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
+dashmap.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tokio-postgres.workspace = true

@@ -1,12 +1,12 @@
 use chrono::Utc;
+use kvist_core::BranchLifecycleState;
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use uuid::Uuid;
-use velo_core::BranchLifecycleState;
 
 use super::types::*;
 use crate::AppState;
 use crate::db::{Branch, BranchEventType, BranchStatus, Snapshot};
-use crate::errors::map_velo_err;
+use crate::errors::map_kvist_err;
 use crate::ops::{log_branch_event, to_lifecycle_state};
 
 pub async fn list(ctx: Ctx<AppState>, input: ListSnapshotsInput) -> RpcResult<ListSnapshotsOutput> {
@@ -65,26 +65,6 @@ pub async fn create_snapshot_inner(
     .await?
     .ok_or_else(|| RpcError::not_found("branch not found"))?;
 
-    let handle = state.engine.get_handle(&branch.id.to_string());
-    let live_state = handle
-        .as_ref()
-        .map(|h| h.state)
-        .unwrap_or_else(|| to_lifecycle_state(branch.status));
-
-    let created = state
-        .engine
-        .create_snapshot(
-            &branch.slot_id,
-            handle
-                .as_ref()
-                .map(|h| h.port)
-                .or_else(|| branch.backend_port.map(|p| p as u16)),
-            handle.as_ref().map(|h| h.pid),
-            live_state,
-        )
-        .await
-        .map_err(map_velo_err)?;
-
     let now = Utc::now();
     let snap_id = Uuid::now_v7();
     let name = input
@@ -94,7 +74,45 @@ pub async fn create_snapshot_inner(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .unwrap_or_else(|| format!("snap-{}", now.format("%H%M%S")));
-    let capture_ms = created.timings.total_ms;
+
+    let (snapshot_slot_id, timings) = if let Some(vdb) = &state.kvistdb {
+        let slot = format!("snap-{}", snap_id);
+        let capture_ms = vdb
+            .create_snapshot(&branch.project_id.to_string(), &slot, &branch.slug)
+            .map_err(map_kvist_err)?;
+        (
+            slot,
+            kvist_core::PhaseTimings {
+                storage_driver: vdb.driver_name().into(),
+                strategy: "kvistdb_snapshot".into(),
+                clone_ms: capture_ms,
+                total_ms: capture_ms,
+                ..Default::default()
+            },
+        )
+    } else {
+        let eng = state.pg_engine()?;
+        let handle = eng.get_handle(&branch.id.to_string());
+        let live_state = handle
+            .as_ref()
+            .map(|h| h.state)
+            .unwrap_or_else(|| to_lifecycle_state(branch.status));
+
+        let created = eng
+            .create_snapshot(
+                &branch.slot_id,
+                handle
+                    .as_ref()
+                    .map(|h| h.port)
+                    .or_else(|| branch.backend_port.map(|p| p as u16)),
+                handle.as_ref().map(|h| h.pid),
+                live_state,
+            )
+            .await
+            .map_err(map_kvist_err)?;
+        (created.snapshot_slot_id, created.timings)
+    };
+    let capture_ms = timings.total_ms;
 
     let snapshot = sqlx::query_as!(
         Snapshot,
@@ -105,7 +123,7 @@ pub async fn create_snapshot_inner(
         branch.project_id,
         branch.id,
         name,
-        created.snapshot_slot_id,
+        snapshot_slot_id,
         capture_ms,
         now
     )
@@ -118,7 +136,7 @@ pub async fn create_snapshot_inner(
         Some(branch.id),
         &branch.slug,
         BranchEventType::Snapshotted,
-        Some("snapshot_cow"),
+        Some(&timings.strategy),
         Some(capture_ms),
         Some(&format!(
             "Captured COW snapshot '{}' in {:.2}ms",
@@ -127,10 +145,7 @@ pub async fn create_snapshot_inner(
     )
     .await;
 
-    Ok(CreateSnapshotOutput {
-        snapshot,
-        timings: created.timings,
-    })
+    Ok(CreateSnapshotOutput { snapshot, timings })
 }
 
 pub async fn rollback(
@@ -171,25 +186,55 @@ pub async fn rollback_snapshot_inner(
     .await?
     .ok_or_else(|| RpcError::not_found("snapshot not found"))?;
 
-    let rolled = state
-        .engine
-        .rollback_branch_to_snapshot(
-            &branch.id.to_string(),
-            &branch.slot_id,
-            &snapshot.slot_id,
-            !branch.is_root,
+    let (new_slot_id, port, timings) = if let Some(vdb) = &state.kvistdb {
+        let rb_ms = vdb
+            .rollback_branch_to_snapshot(
+                &branch.project_id.to_string(),
+                &branch.slug,
+                &snapshot.slot_id,
+            )
+            .map_err(map_kvist_err)?;
+        let (p, _) = vdb
+            .ensure_branch_port(
+                &branch.project_id.to_string(),
+                &branch.id.to_string(),
+                &branch.slug,
+            )
+            .await
+            .map_err(map_kvist_err)?;
+        (
+            branch.slot_id.clone(),
+            p,
+            kvist_core::PhaseTimings {
+                storage_driver: vdb.driver_name().into(),
+                strategy: "kvistdb_rollback".into(),
+                clone_ms: rb_ms,
+                total_ms: rb_ms,
+                ..Default::default()
+            },
         )
-        .await
-        .map_err(map_velo_err)?;
+    } else {
+        let rolled = state
+            .pg_engine()?
+            .rollback_branch_to_snapshot(
+                &branch.id.to_string(),
+                &branch.slot_id,
+                &snapshot.slot_id,
+                !branch.is_root,
+            )
+            .await
+            .map_err(map_kvist_err)?;
+        (rolled.new_slot_id, rolled.handle.port, rolled.timings)
+    };
 
     let now = Utc::now();
     let status = BranchStatus::Running;
-    let port_i64 = i64::from(rolled.handle.port);
+    let port_i64 = i64::from(port);
     sqlx::query!(
         r#"UPDATE branches
            SET slot_id = $1, status = $2, backend_port = $3, last_active_at = $4, updated_at = $4
            WHERE id = $5"#,
-        rolled.new_slot_id,
+        new_slot_id,
         status,
         port_i64,
         now,
@@ -200,7 +245,7 @@ pub async fn rollback_snapshot_inner(
 
     state.routes.update_backend(
         &branch.id.to_string(),
-        rolled.handle.port,
+        port,
         BranchLifecycleState::Running,
         None,
     );
@@ -211,18 +256,18 @@ pub async fn rollback_snapshot_inner(
         Some(branch.id),
         &branch.slug,
         BranchEventType::RolledBack,
-        Some(&rolled.timings.strategy),
-        Some(rolled.timings.total_ms),
+        Some(&timings.strategy),
+        Some(timings.total_ms),
         Some(&format!(
             "Rolled back '{}' to snapshot '{}' in {:.2}ms",
-            branch.slug, snapshot.name, rolled.timings.total_ms
+            branch.slug, snapshot.name, timings.total_ms
         )),
     )
     .await;
 
     Ok(RollbackSnapshotOutput {
         rolled_back: true,
-        timings: rolled.timings,
+        timings,
     })
 }
 
@@ -236,11 +281,16 @@ pub async fn delete(ctx: Ctx<AppState>, input: SnapshotIdInput) -> RpcResult<Del
     .await?
     .ok_or_else(|| RpcError::not_found("snapshot not found"))?;
 
-    ctx.state
-        .engine
-        .delete_snapshot(&snap.slot_id)
-        .await
-        .map_err(map_velo_err)?;
+    if let Some(vdb) = &ctx.state.kvistdb {
+        vdb.delete_snapshot(&snap.project_id.to_string(), &snap.slot_id)
+            .map_err(map_kvist_err)?;
+    } else {
+        ctx.state
+            .pg_engine()?
+            .delete_snapshot(&snap.slot_id)
+            .await
+            .map_err(map_kvist_err)?;
+    }
 
     let deleted = sqlx::query!(r#"DELETE FROM snapshots WHERE id = $1"#, snap.id)
         .execute(&ctx.state.db)

@@ -1,0 +1,281 @@
+//! KvistDB native PostgreSQL Wire Protocol v3 server (Simple + Extended Query, Text & Binary codecs).
+
+pub mod auth;
+pub mod codec;
+pub mod server;
+
+pub use auth::AuthMode;
+pub use server::{PgWireServer, SingleStoreResolver, StoreResolver};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use kvist_store::{KvistStore, SimClock, SimIo, StoreConfig};
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+    use tokio_postgres::NoTls;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tokio_postgres_extended_query_binary_and_branching() {
+        let data = Arc::new(SimIo::new());
+        let wal = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1_700_000_000_000));
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = watch::channel(false);
+
+        let srv = PgWireServer::new(store.clone());
+        let handle = tokio::spawn(async move {
+            srv.serve_listener(listener, &mut rx).await.unwrap();
+        });
+
+        // Connect using real `tokio-postgres` driver (uses Extended Query + Binary codecs!)
+        let (client, conn) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=postgres dbname=postgres",
+                addr.port()
+            ),
+            NoTls,
+        )
+        .await
+        .expect("tokio-postgres connect");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        client
+            .batch_execute(
+                "CREATE TABLE accounts (id INT PRIMARY KEY, owner TEXT NOT NULL, balance INT NOT NULL, active BOOL DEFAULT true);
+                 INSERT INTO accounts VALUES (1, 'Alice', 500, true), (2, 'Bob', 250, true);",
+            )
+            .await
+            .unwrap();
+
+        // Parameterized Extended Query with binary params ($1: i32, $2: &str) and binary result rows!
+        let row = client
+            .query_one(
+                "SELECT id, owner, balance, active FROM accounts WHERE id = $1",
+                &[&1i32],
+            )
+            .await
+            .unwrap();
+        let id: i32 = row.get(0);
+        let owner: String = row.get(1);
+        let balance: i32 = row.get(2);
+        let active: bool = row.get(3);
+        assert_eq!(
+            (id, owner.as_str(), balance, active),
+            (1, "Alice", 500, true)
+        );
+
+        // Create branch via native SQL over Postgres wire, then connect directly to `postgres@pr42`!
+        client
+            .batch_execute("CREATE BRANCH pr42 FROM main;")
+            .await
+            .unwrap();
+
+        let (br_client, br_conn) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=postgres@pr42 dbname=postgres",
+                addr.port()
+            ),
+            NoTls,
+        )
+        .await
+        .expect("connect to branch pr42");
+        tokio::spawn(async move {
+            let _ = br_conn.await;
+        });
+
+        br_client
+            .execute(
+                "UPDATE accounts SET balance = $1 WHERE id = $2",
+                &[&999i32, &1i32],
+            )
+            .await
+            .unwrap();
+
+        // Verify isolation: main still has 500, pr42 has 999!
+        let main_bal: i32 = client
+            .query_one("SELECT balance FROM accounts WHERE id = $1", &[&1i32])
+            .await
+            .unwrap()
+            .get(0);
+        let pr_bal: i32 = br_client
+            .query_one("SELECT balance FROM accounts WHERE id = $1", &[&1i32])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(main_bal, 500);
+        assert_eq!(pr_bal, 999);
+
+        // Also test real `psql` CLI against our live KvistDB server!
+        if let Ok(out) = tokio::process::Command::new("psql")
+            .arg(format!(
+                "postgresql://postgres@127.0.0.1:{}/postgres",
+                addr.port()
+            ))
+            .arg("-tAc")
+            .arg("SELECT owner, balance FROM accounts WHERE id = 1;")
+            .output()
+            .await
+        {
+            assert!(
+                out.status.success(),
+                "psql failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Alice|500");
+        }
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scram_sha256_auth_accepts_valid_and_rejects_invalid_passwords() {
+        let data = Arc::new(SimIo::new());
+        let wal = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1_700_000_000_000));
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = watch::channel(false);
+
+        let srv = PgWireServer::new(store)
+            .with_auth(AuthMode::scram_single("postgres", "super-secret-kvist-pw"));
+        let handle = tokio::spawn(async move {
+            srv.serve_listener(listener, &mut rx).await.unwrap();
+        });
+
+        // 1. Valid password succeeds over real tokio-postgres SCRAM-SHA-256!
+        let (client, conn) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=postgres password=super-secret-kvist-pw dbname=postgres",
+                addr.port()
+            ),
+            NoTls,
+        )
+        .await
+        .expect("SCRAM-SHA-256 connect with valid password");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let v: i64 = client.query_one("SELECT 42", &[]).await.unwrap().get(0);
+        assert_eq!(v, 42);
+
+        // 2. Wrong password is rejected with SQLSTATE 28P01!
+        let err = match tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=postgres password=wrong-password dbname=postgres",
+                addr.port()
+            ),
+            NoTls,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected SCRAM-SHA-256 auth failure"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code().map(|c| c.code()), Some("28P01"));
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn listen_notify_and_reactive_cow_commit_notifications() {
+        let data = Arc::new(SimIo::new());
+        let wal = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1_700_000_000_000));
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = watch::channel(false);
+
+        let srv = PgWireServer::new(store);
+        let handle = tokio::spawn(async move {
+            srv.serve_listener(listener, &mut rx).await.unwrap();
+        });
+
+        let (sub_client, mut sub_conn) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=postgres dbname=postgres",
+                addr.port()
+            ),
+            NoTls,
+        )
+        .await
+        .unwrap();
+
+        let (notif_tx, mut notif_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut stream = std::future::poll_fn(move |cx| sub_conn.poll_message(cx));
+            loop {
+                match (&mut stream).await {
+                    Some(Ok(tokio_postgres::AsyncMessage::Notification(n))) => {
+                        let _ = notif_tx.send((n.channel().to_string(), n.payload().to_string()));
+                    }
+                    Some(Ok(_)) => {}
+                    _ => break,
+                }
+            }
+        });
+
+        // Subscribe to BOTH explicit PG channel AND automatic KvistDB reactive branch channel!
+        sub_client
+            .batch_execute("LISTEN order_events; LISTEN kvist_branch_main;")
+            .await
+            .unwrap();
+
+        let (pub_client, pub_conn) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=postgres dbname=postgres",
+                addr.port()
+            ),
+            NoTls,
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = pub_conn.await;
+        });
+
+        // 1. Explicit PostgreSQL NOTIFY
+        pub_client
+            .batch_execute("NOTIFY order_events, 'order-99-paid';")
+            .await
+            .unwrap();
+        let (ch1, pay1) = tokio::time::timeout(std::time::Duration::from_secs(2), notif_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ch1, "order_events");
+        assert_eq!(pay1, "order-99-paid");
+
+        // 2. Automatic reactive CoW commit notification triggered by regular SQL INSERT!
+        pub_client
+            .batch_execute(
+                "CREATE TABLE live_items (id INT PRIMARY KEY, label TEXT);
+                 INSERT INTO live_items VALUES (1, 'instant-reactive');",
+            )
+            .await
+            .unwrap();
+        let (ch2, pay2) = tokio::time::timeout(std::time::Duration::from_secs(2), notif_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ch2, "kvist_branch_main");
+        assert!(pay2.contains("\"branch\":\"main\""), "got payload: {pay2}");
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+}

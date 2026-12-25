@@ -1,0 +1,334 @@
+//! KvistDB Copy-on-Write branching storage engine.
+//!
+//! Features:
+//! - 4KB slotted Copy-on-Write B+Tree with linked overflow pages and 128-bit Merkle-lite subtree hashes
+//! - Bounded clock page cache with write-back checkpointing
+//! - Sequential checksummed WAL with multi-writer Group Commit
+//! - Atomic dual-superblock checkpoints (zero in-place overwrites)
+//! - 64-bit Commit / Branch / Snapshot DAG with zero-replay `AS OF` time-travel
+//! - O(delta) structural `diff` and 3-way `merge` with conflict detection
+//! - Epoch-based free-page reclamation (no `VACUUM`, no table bloat)
+//! - Deterministic Simulation Testing (DST) harness for power-cut and torn-write fault injection
+
+pub mod btree;
+pub mod cache;
+pub mod dag;
+pub mod dst;
+pub mod error;
+pub mod io;
+pub mod page;
+pub mod store;
+pub mod superblock;
+pub mod wal;
+
+pub use btree::{BTreeCursor, DiffEntry, DiffStats, MergeConflict};
+pub use dag::{BranchInfo, CommitId, CommitNode, MergeStrategy, SnapshotInfo};
+pub use error::{Result, StoreError};
+pub use io::{Clock, OsFileIo, SimClock, SimIo, StorageIo, SystemClock};
+pub use page::{PAGE_SIZE, PageId};
+pub use store::{
+    KvistStore, MergeReport, ReadSnapshot, RowLockGuard, StoreConfig, StoreStats, WriteBatch,
+    next_prefix,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn basic_crud_branching_pitr_diff_merge() {
+        let data_io = Arc::new(SimIo::new());
+        let wal_io = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(10_000));
+        let store = KvistStore::open_with_io(
+            data_io.clone(),
+            wal_io.clone(),
+            clock.clone(),
+            StoreConfig::default(),
+        )
+        .unwrap();
+
+        let mut wb = WriteBatch::new("main").with_message("seed");
+        for i in 0..500u32 {
+            wb.put(format!("user:{i:05}"), format!("alice-{i}"));
+        }
+        let c1 = store.commit(wb).unwrap();
+        let t1 = clock.now_ms();
+        clock.advance(5_000);
+
+        store.create_branch("feat", "main").unwrap();
+
+        // Diverge both branches
+        store
+            .put("feat", b"user:00010".to_vec(), b"feat-edit".to_vec())
+            .unwrap();
+        store
+            .put("feat", b"user:99999".to_vec(), b"new-on-feat".to_vec())
+            .unwrap();
+        store
+            .put("main", b"user:00020".to_vec(), b"main-edit".to_vec())
+            .unwrap();
+
+        // O(delta) diff should skip almost all subtrees
+        let (diffs, stats) = store.diff_branches("main", "feat").unwrap();
+        assert_eq!(diffs.len(), 3);
+        assert!(stats.subtrees_skipped > 0);
+
+        // Clean 3-way merge with zero conflicts!
+        let report = store
+            .merge_branch("feat", "main", MergeStrategy::AbortOnConflict)
+            .unwrap();
+        assert!(report.conflicts.is_empty());
+        assert_eq!(
+            store.get("main", b"user:00010").unwrap(),
+            Some(b"feat-edit".to_vec())
+        );
+        assert_eq!(
+            store.get("main", b"user:00020").unwrap(),
+            Some(b"main-edit".to_vec())
+        );
+        assert_eq!(
+            store.get("main", b"user:99999").unwrap(),
+            Some(b"new-on-feat".to_vec())
+        );
+
+        // Zero-replay PITR back to t1 sees original pre-merge state!
+        let pitr = store.read_branch_as_of("main", t1).unwrap();
+        assert_eq!(pitr.commit_id(), c1);
+        assert_eq!(pitr.get(b"user:00010").unwrap(), Some(b"alice-10".to_vec()));
+        assert_eq!(pitr.get(b"user:99999").unwrap(), None);
+
+        // Conflict detection test
+        store
+            .put("feat", b"user:00001".to_vec(), b"feat-v2".to_vec())
+            .unwrap();
+        store
+            .put("main", b"user:00001".to_vec(), b"main-v2".to_vec())
+            .unwrap();
+        let err = store
+            .merge_branch("feat", "main", MergeStrategy::AbortOnConflict)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::MergeConflict { count: 1 }));
+    }
+
+    #[test]
+    fn overflow_values_and_epoch_gc() {
+        let data_io = Arc::new(SimIo::new());
+        let wal_io = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1000));
+        let store = KvistStore::open_with_io(
+            data_io.clone(),
+            wal_io.clone(),
+            clock.clone(),
+            StoreConfig::default(),
+        )
+        .unwrap();
+
+        let big = vec![0x42u8; 20_000]; // Spans 5 overflow pages
+        store.put("main", b"blob".to_vec(), big.clone()).unwrap();
+        assert_eq!(store.get("main", b"blob").unwrap(), Some(big.clone()));
+
+        store.create_branch("tmp", "main").unwrap();
+        store
+            .put("tmp", b"blob2".to_vec(), vec![0x77u8; 16_000])
+            .unwrap();
+        store.checkpoint().unwrap();
+
+        // Pin a reader on `tmp` before deleting `tmp` — GC must NOT reclaim pinned pages!
+        let pinned = store.read_branch("tmp").unwrap();
+        store.delete_branch("tmp").unwrap();
+        let _ = store.gc_pages(true).unwrap();
+        assert_eq!(pinned.get(b"blob2").unwrap(), Some(vec![0x77u8; 16_000]));
+
+        // Release pinned reader -> GC now reclaims `tmp`'s pages!
+        drop(pinned);
+        let reclaimed = store.gc_pages(true).unwrap();
+        assert!(reclaimed > 0, "expected reclaimed pages after reader drop");
+        assert_eq!(store.get("main", b"blob").unwrap(), Some(big));
+    }
+
+    #[test]
+    fn concurrent_group_commit_reduces_fsyncs() {
+        // Wrap `SimIo` with a realistic 200 µs NVMe fsync duration so group-commit coalescing
+        // is tested deterministically without OS scheduler timing flake.
+        struct NvmeSimIo(Arc<SimIo>);
+        impl StorageIo for NvmeSimIo {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                self.0.read_at(offset, buf)
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+                self.0.write_at(offset, buf)
+            }
+            fn sync(&self) -> Result<()> {
+                thread::sleep(std::time::Duration::from_micros(200));
+                self.0.sync()
+            }
+            fn len(&self) -> Result<u64> {
+                self.0.len()
+            }
+            fn truncate(&self, len: u64) -> Result<()> {
+                self.0.truncate(len)
+            }
+        }
+
+        let data_io = Arc::new(SimIo::new());
+        let wal_raw = Arc::new(SimIo::new());
+        let wal_io: Arc<dyn StorageIo> = Arc::new(NvmeSimIo(wal_raw.clone()));
+        let clock = Arc::new(SimClock::new(1000));
+        let store = KvistStore::open_with_io(
+            data_io,
+            wal_io,
+            clock,
+            StoreConfig {
+                auto_checkpoint_wal_bytes: 0,
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+
+        let threads = 16;
+        let per_thread = 50;
+        let mut handles = Vec::new();
+        for t in 0..threads {
+            let s = store.clone();
+            handles.push(thread::spawn(move || {
+                for i in 0..per_thread {
+                    s.put("main", format!("t{t:02}:k{i:04}"), format!("v{i}"))
+                        .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let total = threads * per_thread;
+        let entries = store
+            .read_branch("main")
+            .unwrap()
+            .range(None, None)
+            .unwrap();
+        assert_eq!(entries.len(), total);
+        let syncs = wal_raw.sync_count();
+        assert!(
+            syncs < (total / 4) as u64,
+            "expected group commit to batch fsyncs significantly (syncs={syncs}, total={total})"
+        );
+    }
+
+    #[test]
+    fn parallel_mvcc_readers_and_streaming_cursor() {
+        let data_io = Arc::new(SimIo::new());
+        let wal_io = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1000));
+        let store =
+            KvistStore::open_with_io(data_io, wal_io, clock, StoreConfig::default()).unwrap();
+
+        let mut wb = WriteBatch::new("main");
+        for i in 0..2_000u32 {
+            wb.put(format!("row:{i:05}"), format!("payload-{i}"));
+        }
+        store.commit(wb).unwrap();
+
+        // Stream via BTreeCursor in 128-entry chunks (O(log N) memory)
+        let snap = store.read_branch("main").unwrap();
+        let mut cursor = snap.cursor_prefix(b"row:").unwrap();
+        let mut streamed = 0usize;
+        loop {
+            let chunk = cursor.next_batch(128).unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            streamed += chunk.len();
+        }
+        assert_eq!(streamed, 2_000);
+
+        // 8 parallel MVCC readers hitting the 16-shard cache concurrently with a writer!
+        let mut handles = Vec::new();
+        for t in 0..8u32 {
+            let s = store.clone();
+            handles.push(thread::spawn(move || {
+                let r = s.read_branch("main").unwrap();
+                for i in 0..500u32 {
+                    let k = format!("row:{:05}", (t * 250 + i) % 2_000);
+                    assert!(r.get(k.as_bytes()).unwrap().is_some());
+                }
+            }));
+        }
+        // Concurrent writer while readers run
+        store
+            .put("main", b"row:99999".to_vec(), b"new".to_vec())
+            .unwrap();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Delete 90% of keys to trigger B+Tree underflow leaf rebalancing!
+        let mut del = WriteBatch::new("main");
+        for i in 0..1_800u32 {
+            del.delete(format!("row:{i:05}"));
+        }
+        store.commit(del).unwrap();
+        let remaining = store
+            .read_branch("main")
+            .unwrap()
+            .range(None, None)
+            .unwrap();
+        assert_eq!(remaining.len(), 201); // 200 remaining + row:99999
+    }
+
+    #[test]
+    fn dst_crash_and_torn_write_fuzz_suite() {
+        // Full 100,000-op suite in --release; fast 6,000-op crash/torn-write suite in debug builds.
+        #[cfg(debug_assertions)]
+        let (seeds, ops_per_seed) = (10u64, 600usize);
+        #[cfg(not(debug_assertions))]
+        let (seeds, ops_per_seed) = (50u64, 2_000usize);
+
+        let mut total_crashes = 0usize;
+        let mut total_diffs = 0usize;
+        let mut total_merges = 0usize;
+        let mut total_reclaimed = 0usize;
+        for seed in 1..=seeds {
+            let rep = dst::run_dst(seed * 0x517c_c1b7, ops_per_seed);
+            assert!(rep.crashes_survived > 0);
+            assert!(rep.diffs_verified > 0);
+            total_crashes += rep.crashes_survived;
+            total_diffs += rep.diffs_verified;
+            total_merges += rep.merges;
+            total_reclaimed += rep.pages_reclaimed;
+        }
+        println!(
+            "DST {}-op suite PASSED: {total_crashes} crashes/torn writes survived, {total_diffs} O(delta) diffs verified, {total_merges} 3-way merges verified, {total_reclaimed} pages reclaimed",
+            seeds as usize * ops_per_seed
+        );
+    }
+
+    /// 1,000,000-op parallel Deterministic Simulation Testing (DST) crash & torn-write audit!
+    /// Run in release mode: `cargo test --release -p kvist-store dst_one_million_ops -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn dst_one_million_ops_crash_and_torn_write_audit() {
+        let seeds: Vec<u64> = (1..=10).map(|s| s * 0x9e37_79b9).collect();
+        let reports: Vec<dst::DstReport> = std::thread::scope(|s| {
+            let handles: Vec<_> = seeds
+                .into_iter()
+                .map(|seed| s.spawn(move || dst::run_dst(seed, 100_000)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let total_ops: usize = reports.iter().map(|r| r.total_ops).sum();
+        let total_crashes: usize = reports.iter().map(|r| r.crashes_survived).sum();
+        let total_diffs: usize = reports.iter().map(|r| r.diffs_verified).sum();
+        let total_merges: usize = reports.iter().map(|r| r.merges).sum();
+        let total_reclaimed: usize = reports.iter().map(|r| r.pages_reclaimed).sum();
+        eprintln!(
+            "1,000,000-OP DST AUDIT PASS: ops={total_ops}, crashes_survived={total_crashes}, diffs={total_diffs}, merges={total_merges}, pages_reclaimed={total_reclaimed}"
+        );
+        assert_eq!(total_ops, 1_000_000);
+        assert!(total_crashes >= 40_000);
+    }
+}

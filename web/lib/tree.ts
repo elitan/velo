@@ -10,6 +10,26 @@ export type TreeNode = {
   rails: boolean[];
 };
 
+/** The branches that pass `test`, plus every ancestor needed to place them in the tree. */
+export function withAncestors(
+  branches: BranchView[],
+  test: (view: BranchView) => boolean,
+): { branches: BranchView[]; matchIds: Set<string> } {
+  const byId = new Map(branches.map((b) => [b.branch.id, b]));
+  const matchIds = new Set<string>();
+  const keep = new Set<string>();
+  for (const view of branches) {
+    if (!test(view)) continue;
+    matchIds.add(view.branch.id);
+    let at: BranchView | undefined = view;
+    while (at && !keep.has(at.branch.id)) {
+      keep.add(at.branch.id);
+      at = at.branch.parentBranchId === null ? undefined : byId.get(at.branch.parentBranchId);
+    }
+  }
+  return { branches: branches.filter((b) => keep.has(b.branch.id)), matchIds };
+}
+
 /** Depth-first rows for a branch tree. Branches whose parent is gone sit at the top level. */
 export function flattenTree(branches: BranchView[]): TreeNode[] {
   const ids = new Set(branches.map((b) => b.branch.id));

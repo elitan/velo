@@ -131,7 +131,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${{ steps.version.outputs.value }}"
-          VELO_LAST_TAG="${{ steps.policy.outputs.last_tag }}" scripts/generate-release-notes.sh "$version" release_notes.md HEAD
+          KVIST_LAST_TAG="${{ steps.policy.outputs.last_tag }}" scripts/generate-release-notes.sh "$version" release_notes.md HEAD
           cat release_notes.md
 
       - name: Setup Bun
@@ -144,7 +144,7 @@ jobs:
 
       - name: Check
         env:
-          VELO_UPGRADE_TARGET_VERSION: ${{ steps.version.outputs.value }}
+          KVIST_UPGRADE_TARGET_VERSION: ${{ steps.version.outputs.value }}
         run: |
           set -euo pipefail
           bun run typecheck
@@ -160,17 +160,17 @@ jobs:
         run: |
           set -euo pipefail
           version="${{ steps.version.outputs.value }}"
-          scripts/create-release-tarball.sh "$version" "velo-v$version.tar.gz"
+          scripts/create-release-tarball.sh "$version" "kvist-v$version.tar.gz"
 
       - name: Smoke test tarball
         run: |
           set -euo pipefail
           version="${{ steps.version.outputs.value }}"
-          mkdir -p /tmp/velo-smoke
-          tar -xzf "velo-v$version.tar.gz" -C /tmp/velo-smoke
-          cd /tmp/velo-smoke
+          mkdir -p /tmp/kvist-smoke
+          tar -xzf "kvist-v$version.tar.gz" -C /tmp/kvist-smoke
+          cd /tmp/kvist-smoke
           bun install --production --frozen-lockfile
-          VELO_DB=/tmp/velo-smoke/.velo/velo.sqlite bun run db:migrate
+          KVIST_DB=/tmp/kvist-smoke/.kvist/kvist.sqlite bun run db:migrate
           test -f dist/server/server.js
           test -d dist/client
           test -f dist/server/assets/migrations/001_initial.sql
@@ -179,9 +179,9 @@ jobs:
       - name: Upload release candidate artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: velo-v${{ steps.version.outputs.value }}
+          name: kvist-v${{ steps.version.outputs.value }}
           path: |
-            velo-v${{ steps.version.outputs.value }}.tar.gz
+            kvist-v${{ steps.version.outputs.value }}.tar.gz
             release_notes.md
 
       - name: Commit version bump
@@ -206,4 +206,4 @@ jobs:
           gh release create "v$version" \
             --title "v$version" \
             --notes-file release_notes.md \
-            "velo-v$version.tar.gz"
+            "kvist-v$version.tar.gz"

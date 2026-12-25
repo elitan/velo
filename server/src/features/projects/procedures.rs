@@ -1,15 +1,15 @@
 use std::time::Duration;
 
 use chrono::Utc;
+use kvist_core::normalize_slug;
+use kvist_engine::execute_sql;
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use uuid::Uuid;
-use velo_core::normalize_slug;
-use velo_engine::execute_sql;
 
 use super::types::*;
 use crate::AppState;
 use crate::db::{Branch, BranchCloneStrategy, BranchEventType, BranchStatus, Project};
-use crate::errors::map_velo_err;
+use crate::errors::map_kvist_err;
 use crate::ops::{build_branch_route, build_connection_info, is_default_project, log_branch_event};
 
 pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListProjectsOutput> {
@@ -150,23 +150,42 @@ pub async fn create_project_inner(
         |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
         "-",
     ))
-    .map_err(map_velo_err)?;
+    .map_err(map_kvist_err)?;
 
     let project_id = Uuid::now_v7();
     let root_branch_id = Uuid::now_v7();
-    let wal_dir = state
-        .engine
-        .project_wal_archive_dir(&project_id.to_string());
 
-    let created = state
-        .engine
-        .create_root_branch_with_wal(&root_branch_id.to_string(), Some(wal_dir))
-        .await
-        .map_err(map_velo_err)?;
+    let (slot_id, port, pid, create_ms, pg_version) = if let Some(vdb) = &state.kvistdb {
+        let created = vdb
+            .create_root_branch(&project_id.to_string(), &root_branch_id.to_string())
+            .await
+            .map_err(map_kvist_err)?;
+        (
+            created.slot_id,
+            created.handle.port,
+            created.handle.pid,
+            created.timings.total_ms,
+            "17".to_string(),
+        )
+    } else {
+        let eng = state.pg_engine()?;
+        let wal_dir = eng.project_wal_archive_dir(&project_id.to_string());
+        let created = eng
+            .create_root_branch_with_wal(&root_branch_id.to_string(), Some(wal_dir))
+            .await
+            .map_err(map_kvist_err)?;
+        (
+            created.slot_id,
+            created.handle.port,
+            created.handle.pid,
+            created.timings.total_ms,
+            eng.runtime().binaries().major_version(),
+        )
+    };
 
     if seed_demo_data {
         let _ = execute_sql(
-            created.handle.port,
+            port,
             "postgres",
             "CREATE TABLE IF NOT EXISTS workspaces (
                 id SERIAL PRIMARY KEY,
@@ -196,12 +215,10 @@ pub async fn create_project_inner(
     }
 
     let now = Utc::now();
-    let pg_version = state.engine.runtime().binaries().major_version();
     let default_db = "postgres";
     let status = BranchStatus::Running;
     let strategy = BranchCloneStrategy::CleanSnapshot;
-    let port_i64 = i64::from(created.handle.port);
-    let create_ms = created.timings.total_ms;
+    let port_i64 = i64::from(port);
 
     let mut tx = northstack::db::begin(&state.db).await?;
     let project = sqlx::query_as!(
@@ -229,7 +246,7 @@ pub async fn create_project_inner(
            RETURNING *"#,
         root_branch_id,
         project_id,
-        created.slot_id,
+        slot_id,
         status,
         strategy,
         port_i64,
@@ -264,13 +281,11 @@ pub async fn create_project_inner(
     )
     .await;
 
-    // Immediately pre-warm a streaming standby for `main` so the first branch creates in ~22ms!
-    if project.warm_pool_enabled {
-        state.engine.spawn_warm_standby_replenish(
-            root_branch.slot_id.clone(),
-            created.handle.port,
-            Some(created.handle.pid),
-        );
+    // Immediately pre-warm a streaming standby for `main` (Postgres mode only)
+    if project.warm_pool_enabled
+        && let Some(eng) = &state.engine
+    {
+        eng.spawn_warm_standby_replenish(root_branch.slot_id.clone(), port, Some(pid));
     }
 
     let connection = build_connection_info(
@@ -313,14 +328,26 @@ pub async fn delete(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<Dele
     // Stop and delete all branch storage slots & routes
     for branch in &branches {
         ctx.state.routes.remove(&branch.id.to_string());
-        let _ = ctx
-            .state
-            .engine
-            .delete_branch(&branch.id.to_string(), &branch.slot_id)
-            .await;
+        if let Some(vdb) = &ctx.state.kvistdb {
+            let _ = vdb
+                .delete_branch(
+                    &project.id.to_string(),
+                    &branch.id.to_string(),
+                    &branch.slug,
+                )
+                .await;
+        } else if let Some(eng) = &ctx.state.engine {
+            let _ = eng
+                .delete_branch(&branch.id.to_string(), &branch.slot_id)
+                .await;
+        }
     }
     for snap in &snapshots {
-        let _ = ctx.state.engine.delete_snapshot(&snap.slot_id).await;
+        if let Some(vdb) = &ctx.state.kvistdb {
+            let _ = vdb.delete_snapshot(&project.id.to_string(), &snap.slot_id);
+        } else if let Some(eng) = &ctx.state.engine {
+            let _ = eng.delete_snapshot(&snap.slot_id).await;
+        }
     }
 
     let deleted = sqlx::query!(r#"DELETE FROM projects WHERE id = $1"#, project.id)

@@ -1,8 +1,9 @@
 /target
 /data
 /.dev
-/.velo
-/.velo-data
+/.kvist
+/.kvist-data
+/.refs
 *.db
 *.db-shm
 *.db-wal

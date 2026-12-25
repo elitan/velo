@@ -1,9 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/velo-core",
-    "crates/velo-engine",
-    "crates/velo-proxy",
+    "crates/kvist-core",
+    "crates/kvist-engine",
+    "crates/kvist-proxy",
+    "crates/kvist-store",
+    "crates/kvist-sql",
+    "crates/kvist-wire",
+    "crates/kvist-db",
     "server",
     "cli",
 ]
@@ -15,18 +19,26 @@ license = "MIT"
 
 [workspace.dependencies]
 northstack = "=0.4.0"
-velo-core = { path = "crates/velo-core" }
-velo-engine = { path = "crates/velo-engine" }
-velo-proxy = { path = "crates/velo-proxy" }
+kvist-core = { path = "crates/kvist-core" }
+kvist-engine = { path = "crates/kvist-engine" }
+kvist-proxy = { path = "crates/kvist-proxy" }
+kvist-store = { path = "crates/kvist-store" }
+kvist-sql = { path = "crates/kvist-sql" }
+kvist-wire = { path = "crates/kvist-wire" }
+kvist-db = { path = "crates/kvist-db" }
 
 anyhow = "1"
 async-trait = "0.1"
+base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 dashmap = "6"
+hmac = "0.12"
 libc = "0.2"
+parking_lot = "0.12"
 rand = "0.9"
 rust-embed = "8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -34,10 +46,12 @@ sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runti
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = "0.7"
 tracing = "0.1"
 ts-rs = { version = "12", features = ["chrono-impl", "uuid-impl", "serde-json-impl"] }
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
+webpki-roots = "1"
 
 [profile.release]
 lto = "thin"

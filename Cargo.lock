@@ -1157,6 +1157,125 @@ dependencies = [
 ]
 
 [[package]]
+name = "kvist-core"
+version = "0.3.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "serde",
+ "thiserror",
+ "ts-rs",
+ "uuid",
+]
+
+[[package]]
+name = "kvist-db"
+version = "0.3.0"
+dependencies = [
+ "chrono",
+ "dashmap",
+ "kvist-core",
+ "kvist-sql",
+ "kvist-store",
+ "kvist-wire",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "webpki-roots",
+]
+
+[[package]]
+name = "kvist-engine"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "dashmap",
+ "flate2",
+ "kvist-core",
+ "libc",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "tracing-subscriber",
+ "ts-rs",
+ "uuid",
+]
+
+[[package]]
+name = "kvist-proxy"
+version = "0.3.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "dashmap",
+ "kvist-core",
+ "kvist-engine",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "kvist-sql"
+version = "0.3.0"
+dependencies = [
+ "chrono",
+ "kvist-store",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "kvist-store"
+version = "0.3.0"
+dependencies = [
+ "libc",
+ "parking_lot",
+ "rand 0.9.5",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "kvist-wire"
+version = "0.3.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "hmac 0.12.1",
+ "kvist-sql",
+ "kvist-store",
+ "rand 0.9.5",
+ "rustls",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1997,6 +2116,10 @@ dependencies = [
  "axum",
  "chrono",
  "dashmap",
+ "kvist-core",
+ "kvist-db",
+ "kvist-engine",
+ "kvist-proxy",
  "northstack",
  "rand 0.9.5",
  "rust-embed",
@@ -2012,9 +2135,6 @@ dependencies = [
  "tracing",
  "ts-rs",
  "uuid",
- "velo-core",
- "velo-engine",
- "velo-proxy",
 ]
 
 [[package]]
@@ -2854,61 +2974,6 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
-
-[[package]]
-name = "velo-core"
-version = "0.3.0"
-dependencies = [
- "async-trait",
- "chrono",
- "serde",
- "thiserror",
- "ts-rs",
- "uuid",
-]
-
-[[package]]
-name = "velo-engine"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "chrono",
- "dashmap",
- "flate2",
- "libc",
- "serde",
- "serde_json",
- "tar",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-postgres",
- "tracing",
- "tracing-subscriber",
- "ts-rs",
- "uuid",
- "velo-core",
-]
-
-[[package]]
-name = "velo-proxy"
-version = "0.3.0"
-dependencies = [
- "async-trait",
- "bytes",
- "chrono",
- "dashmap",
- "serde",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-postgres",
- "tokio-util",
- "tracing",
- "velo-core",
- "velo-engine",
-]
 
 [[package]]
 name = "version_check"

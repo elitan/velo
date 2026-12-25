@@ -1,7 +1,7 @@
+use kvist_core::PhaseTimings;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
-use velo_core::PhaseTimings;
 
 use crate::db::Snapshot;
 

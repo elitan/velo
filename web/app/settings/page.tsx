@@ -1,26 +1,20 @@
-import { ApiKeysSection } from "@/components/velo/api-keys";
-import { EngineConfigSection } from "@/components/velo/engine-config";
-import { RestSnippets } from "@/components/velo/rest-snippets";
-import { Page, PageHeader } from "@/components/velo/section";
-import { useActiveProject, useAllBranches } from "@/components/velo/use-active-project";
+import { ApiKeysSection } from "@/components/kvist/api-keys";
+import { EngineConfigSection } from "@/components/kvist/engine-config";
+import { RestSnippets } from "@/components/kvist/rest-snippets";
+import { Page, PageHeader } from "@/components/kvist/section";
+import { useActiveProject } from "@/components/kvist/use-active-project";
 
 export default function SettingsPage() {
   const { active } = useActiveProject();
-  const child = useAllBranches().find(
-    ({ branch }) => branch.projectId === active?.project.id && !branch.isRoot,
-  );
   return (
     <Page>
-      <title>API & Settings · Velo</title>
+      <title>API & Settings · Kvist</title>
       <PageHeader
         title="API & Settings"
         description="Keys and examples for automating branches, and how this engine is configured."
       />
       <ApiKeysSection />
-      <RestSnippets
-        project={active?.project.slug ?? "default"}
-        slug={child?.branch.slug ?? "pr-142"}
-      />
+      <RestSnippets project={active?.project.slug ?? "default"} />
       <EngineConfigSection />
     </Page>
   );

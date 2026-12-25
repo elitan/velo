@@ -1,0 +1,25 @@
+[package]
+name = "kvist-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KvistDB native PostgreSQL Wire Protocol v3 server"
+
+[dependencies]
+kvist-store.workspace = true
+kvist-sql.workspace = true
+base64.workspace = true
+bytes.workspace = true
+hmac.workspace = true
+rand.workspace = true
+rustls.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio-postgres.workspace = true

@@ -100,6 +100,9 @@
   body {
     @apply bg-background text-foreground font-sans antialiased selection:bg-live/25 selection:text-foreground;
   }
+  html {
+    scrollbar-color: color-mix(in oklab, var(--foreground) 22%, transparent) transparent;
+  }
   button:not(:disabled),
   [role="button"]:not([aria-disabled="true"]),
   [role="tab"] {

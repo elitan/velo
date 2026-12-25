@@ -1,8 +1,8 @@
 use chrono::{DateTime, Utc};
+use kvist_core::PhaseTimings;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
-use velo_core::PhaseTimings;
 
 use crate::db::{Branch, BranchCloneStrategy, BranchEvent};
 use crate::ops::BranchConnectionInfo;
@@ -124,4 +124,91 @@ pub struct ListEventsInput {
 #[serde(rename_all = "camelCase")]
 pub struct ListEventsOutput {
     pub events: Vec<BranchEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitDagInput {
+    pub project_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DagCommitView {
+    pub id: i64,
+    pub parent: Option<i64>,
+    pub second_parent: Option<i64>,
+    pub timestamp_ms: i64,
+    pub message: String,
+    pub branch_heads: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitDagOutput {
+    pub available: bool,
+    pub commits: Vec<DagCommitView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DataDiffInput {
+    pub source_branch_id: Uuid,
+    pub target_branch_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DataDiffRowView {
+    pub kind: String,
+    pub table_name: String,
+    pub change: String,
+    pub old_value: Option<String>,
+    pub new_value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeConflictView {
+    pub kind: String,
+    pub table_name: String,
+    pub key_desc: String,
+    pub base_value: Option<String>,
+    pub target_value: Option<String>,
+    pub source_value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DataDiffOutput {
+    pub available: bool,
+    pub source_slug: String,
+    pub target_slug: String,
+    pub duration_ms: f64,
+    pub rows: Vec<DataDiffRowView>,
+    pub schema_merges: i64,
+    pub column_merges: i64,
+    pub conflicts: Vec<MergeConflictView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeBranchInput {
+    pub source_branch_id: Uuid,
+    pub target_branch_id: Uuid,
+    /// `"abort"` | `"source"` | `"target"`
+    #[serde(default)]
+    #[ts(optional)]
+    pub strategy: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeBranchOutput {
+    pub new_commit: i64,
+    pub applied: i64,
+    pub schema_merges: i64,
+    pub column_merges: i64,
+    pub conflicts: Vec<MergeConflictView>,
+    pub duration_ms: f64,
 }

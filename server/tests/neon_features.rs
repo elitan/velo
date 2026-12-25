@@ -9,11 +9,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use kvist_engine::{EngineConfig, KvistEngine};
+use kvist_proxy::BranchRouteTable;
 use northstack::Realtime;
 use northstack::testing::Client;
 use serde_json::json;
-use velo_engine::{EngineConfig, VeloEngine};
-use velo_proxy::BranchRouteTable;
 
 use server::features::branches::types::{BranchView, CreateBranchOutput};
 use server::features::explorer::types::RunSqlOutput;
@@ -22,13 +22,13 @@ use server::features::observability::types::{
     MetricsOutput, QueryStatsOutput, SchemaDiffOutput,
 };
 use server::features::projects::types::CreateProjectOutput;
-use server::{AppState, MIGRATOR, VeloRuntimeConfig};
+use server::{AppState, KvistRuntimeConfig, MIGRATOR};
 
 #[tokio::test]
 async fn neon_observability_schema_diff_roles_databases_and_protection() {
     let db = northstack::testing::db(&MIGRATOR).await;
     let tmp = tempfile::tempdir().unwrap();
-    let engine = Arc::new(VeloEngine::new(EngineConfig::new(tmp.path())).unwrap());
+    let engine = Arc::new(KvistEngine::new(EngineConfig::new(tmp.path())).unwrap());
     let routes = Arc::new(BranchRouteTable::new());
     let realtime = Realtime::new().allow_anonymous();
     let state = AppState::new(
@@ -36,7 +36,7 @@ async fn neon_observability_schema_diff_roles_databases_and_protection() {
         Arc::clone(&engine),
         routes,
         realtime.clone(),
-        VeloRuntimeConfig::default(),
+        KvistRuntimeConfig::default(),
     );
     let router =
         server::build_with_realtime(realtime).router(state, db.pool(), Duration::from_secs(30));

@@ -1,8 +1,9 @@
-import { BackupPolicyCard } from "@/components/velo/backup-policy";
-import { BackupVault } from "@/components/velo/backup-vault";
-import { PitrPanel } from "@/components/velo/pitr-panel";
-import { Page, PageHeader } from "@/components/velo/section";
-import { useActiveProject } from "@/components/velo/use-active-project";
+import { BackupPolicyCard } from "@/components/kvist/backup-policy";
+import { BackupVault } from "@/components/kvist/backup-vault";
+import { NoProject } from "@/components/kvist/no-project";
+import { PitrPanel } from "@/components/kvist/pitr-panel";
+import { Page, PageHeader } from "@/components/kvist/section";
+import { useActiveProject } from "@/components/kvist/use-active-project";
 
 export default function BackupsPage() {
   const { active } = useActiveProject();
@@ -11,13 +12,13 @@ export default function BackupsPage() {
 
   return (
     <Page>
-      <title>Backups & PITR · Velo</title>
+      <title>Backups & PITR · Kvist</title>
       <PageHeader
         title="Backups & PITR"
         description={
           project
             ? `Get any earlier state of ${project.name} back. Recovering to a new branch never changes ${rootSlug}.`
-            : "Create a project first. Its backups and recovery history show up here."
+            : undefined
         }
       />
       {project ? (
@@ -30,7 +31,9 @@ export default function BackupsPage() {
           <BackupVault projectId={project.id} />
           <BackupPolicyCard projectId={project.id} rootSlug={rootSlug} />
         </div>
-      ) : null}
+      ) : (
+        <NoProject>Kvist starts keeping its history right away, so you can always go back.</NoProject>
+      )}
     </Page>
   );
 }

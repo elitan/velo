@@ -3,6 +3,6 @@ import type { ApiKey } from "./ApiKey";
 
 export type CreateApiKeyOutput = { key: ApiKey, 
 /**
- * Plaintext secret returned once on creation (`velo_...`).
+ * Plaintext secret returned once on creation (`kvist_...`).
  */
 token: string, };

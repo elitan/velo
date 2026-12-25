@@ -1,4 +1,4 @@
-//! Velo v3 — Single-binary Rust + northstack PostgreSQL branching control plane.
+//! Kvist v3 — Single-binary Rust + northstack PostgreSQL branching control plane.
 
 pub mod controller;
 pub mod db;
@@ -7,7 +7,7 @@ pub mod features;
 pub mod ops;
 pub mod state;
 
-pub use state::{AppState, VeloRuntimeConfig};
+pub use state::{AppState, KvistRuntimeConfig};
 
 use northstack::{Admin, App, Realtime};
 use sqlx::migrate::Migrator;

@@ -1,11 +1,11 @@
 use std::time::Duration;
 
+use kvist_engine::{execute_sql, get_table_rows, list_databases, list_schemas, list_tables};
 use northstack::{Ctx, RpcResult, ensure};
-use velo_engine::{execute_sql, get_table_rows, list_databases, list_schemas, list_tables};
 
 use super::types::*;
 use crate::AppState;
-use crate::errors::map_velo_err;
+use crate::errors::map_kvist_err;
 use crate::ops::ensure_branch_running;
 
 pub async fn metadata(
@@ -14,9 +14,9 @@ pub async fn metadata(
 ) -> RpcResult<ExplorerMetadataOutput> {
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
-        .map_err(map_velo_err)?;
+        .map_err(map_kvist_err)?;
 
-    let databases = list_databases(port).await.map_err(map_velo_err)?;
+    let databases = list_databases(port).await.map_err(map_kvist_err)?;
     let selected_database = input
         .database
         .filter(|d| databases.contains(d))
@@ -31,7 +31,7 @@ pub async fn metadata(
 
     let schemas = list_schemas(port, &selected_database)
         .await
-        .map_err(map_velo_err)?;
+        .map_err(map_kvist_err)?;
     let selected_schema = input
         .schema
         .filter(|s| schemas.contains(s))
@@ -46,7 +46,7 @@ pub async fn metadata(
 
     let tables = list_tables(port, &selected_database, &selected_schema)
         .await
-        .map_err(map_velo_err)?;
+        .map_err(map_kvist_err)?;
 
     Ok(ExplorerMetadataOutput {
         databases,
@@ -60,7 +60,7 @@ pub async fn metadata(
 pub async fn rows(ctx: Ctx<AppState>, input: ExplorerRowsInput) -> RpcResult<ExplorerRowsOutput> {
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
-        .map_err(map_velo_err)?;
+        .map_err(map_kvist_err)?;
     let page = get_table_rows(
         port,
         &input.database,
@@ -70,7 +70,7 @@ pub async fn rows(ctx: Ctx<AppState>, input: ExplorerRowsInput) -> RpcResult<Exp
         input.limit.unwrap_or(50),
     )
     .await
-    .map_err(map_velo_err)?;
+    .map_err(map_kvist_err)?;
     Ok(page)
 }
 
@@ -81,11 +81,18 @@ pub async fn run_sql(ctx: Ctx<AppState>, input: RunSqlInput) -> RpcResult<RunSql
 
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
-        .map_err(map_velo_err)?;
+        .map_err(map_kvist_err)?;
     let db = input.database.as_deref().unwrap_or("postgres");
 
     let result = execute_sql(port, db, sql, Duration::from_secs(30))
         .await
-        .map_err(map_velo_err)?;
+        .map_err(map_kvist_err)?;
+    if !result.command.starts_with("SELECT")
+        && !result.command.starts_with("SHOW")
+        && !result.command.starts_with("EXPLAIN")
+        && let Some(rt) = ctx.realtime()
+    {
+        rt.invalidate("explorer");
+    }
     Ok(RunSqlOutput { result })
 }

@@ -1,0 +1,51 @@
+use thiserror::Error;
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("corrupt page {page_id}: {reason}")]
+    CorruptPage { page_id: u64, reason: String },
+
+    #[error("corrupt superblock: {0}")]
+    CorruptSuperblock(String),
+
+    #[error("corrupt WAL at offset {offset}: {reason}")]
+    CorruptWal { offset: u64, reason: String },
+
+    #[error("branch not found: {0}")]
+    BranchNotFound(String),
+
+    #[error("branch already exists: {0}")]
+    BranchAlreadyExists(String),
+
+    #[error("cannot delete default branch '{0}'")]
+    CannotDeleteDefaultBranch(String),
+
+    #[error("snapshot not found: {0}")]
+    SnapshotNotFound(String),
+
+    #[error("snapshot already exists: {0}")]
+    SnapshotAlreadyExists(String),
+
+    #[error("commit not found: {0}")]
+    CommitNotFound(u64),
+
+    #[error("no common ancestor between commits {0} and {1}")]
+    NoCommonAncestor(u64, u64),
+
+    #[error("merge conflict on {count} key(s)")]
+    MergeConflict { count: usize },
+
+    #[error("key too large: {len} bytes (max {max})")]
+    KeyTooLarge { len: usize, max: usize },
+
+    #[error("serialization error: {0}")]
+    Serialization(String),
+
+    #[error("deadlock detected while waiting for row lock")]
+    Deadlock,
+}

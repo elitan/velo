@@ -24,8 +24,8 @@ pub async fn create(ctx: Ctx<AppState>, input: CreateApiKeyInput) -> RpcResult<C
     let mut bytes = [0u8; 24];
     rand::rng().fill(&mut bytes);
     let hex_secret: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let token = format!("velo_{hex_secret}");
-    let prefix = format!("velo_{}", &hex_secret[..8]);
+    let token = format!("kvist_{hex_secret}");
+    let prefix = format!("kvist_{}", &hex_secret[..8]);
     let hash = sha256_hex(&token);
     let id = Uuid::now_v7();
     let now = Utc::now();
@@ -72,7 +72,7 @@ pub async fn revoke(ctx: Ctx<AppState>, input: RevokeApiKeyInput) -> RpcResult<R
 
 pub async fn verify_bearer_token(db: &SqlitePool, raw_token: &str) -> bool {
     let token = raw_token.trim();
-    if !token.starts_with("velo_") {
+    if !token.starts_with("kvist_") {
         return false;
     }
     let hash = sha256_hex(token);

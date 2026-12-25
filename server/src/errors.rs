@@ -1,13 +1,13 @@
+use kvist_core::KvistError;
 use northstack::RpcError;
-use velo_core::VeloError;
 
 /// Convert a core/engine error cleanly into a `northstack::RpcError`.
-pub fn map_velo_err(err: VeloError) -> RpcError {
+pub fn map_kvist_err(err: KvistError) -> RpcError {
     match err {
-        VeloError::InvalidInput(msg) => RpcError::bad_request(msg),
-        VeloError::NotFound(msg) => RpcError::not_found(msg),
-        VeloError::AlreadyExists(msg) | VeloError::Conflict(msg) => RpcError::conflict(msg),
-        VeloError::Postgres(msg) => RpcError::bad_request(msg),
+        KvistError::InvalidInput(msg) => RpcError::bad_request(msg),
+        KvistError::NotFound(msg) => RpcError::not_found(msg),
+        KvistError::AlreadyExists(msg) | KvistError::Conflict(msg) => RpcError::conflict(msg),
+        KvistError::Postgres(msg) => RpcError::bad_request(msg),
         other => RpcError::internal(other),
     }
 }

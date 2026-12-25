@@ -8,11 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use kvist_engine::{EngineConfig, KvistEngine};
+use kvist_proxy::BranchRouteTable;
 use northstack::Realtime;
 use northstack::testing::Client;
 use serde_json::json;
-use velo_engine::{EngineConfig, VeloEngine};
-use velo_proxy::BranchRouteTable;
 
 use server::db::BackupPolicy;
 use server::features::backups::types::{
@@ -21,13 +21,13 @@ use server::features::backups::types::{
 use server::features::explorer::types::RunSqlOutput;
 use server::features::projects::types::CreateProjectOutput;
 use server::features::snapshots::types::ListSnapshotsOutput;
-use server::{AppState, MIGRATOR, VeloRuntimeConfig};
+use server::{AppState, KvistRuntimeConfig, MIGRATOR};
 
 #[tokio::test]
 async fn continuous_pitr_and_long_term_backup_recovery_e2e() {
     let db = northstack::testing::db(&MIGRATOR).await;
     let tmp = tempfile::tempdir().unwrap();
-    let engine = Arc::new(VeloEngine::new(EngineConfig::new(tmp.path())).unwrap());
+    let engine = Arc::new(KvistEngine::new(EngineConfig::new(tmp.path())).unwrap());
     let routes = Arc::new(BranchRouteTable::new());
     let realtime = Realtime::new().allow_anonymous();
     let state = AppState::new(
@@ -35,7 +35,7 @@ async fn continuous_pitr_and_long_term_backup_recovery_e2e() {
         Arc::clone(&engine),
         routes,
         realtime.clone(),
-        VeloRuntimeConfig::default(),
+        KvistRuntimeConfig::default(),
     );
     let router =
         server::build_with_realtime(realtime).router(state, db.pool(), Duration::from_secs(30));
