@@ -21,8 +21,10 @@ export interface TransactionContext<TTx> {
 export interface TransactionRunner<TTx> {
   /** Run `fn` inside a PostgreSQL transaction on a single pinned connection. */
   runInTransaction<T>(fn: (ctx: TransactionContext<TTx>) => Promise<T>): Promise<T>;
-  /** Run a standalone raw SQL query (for `SHOW COMMITS`, `SHOW BRANCHES`, `kvist_unregister_read_set`, etc.). */
+  /** Run a standalone raw SQL query (such as `kvist_unregister_read_set`). */
   execRaw(sql: string, params?: unknown[]): Promise<RawQueryRow[]>;
+  /** Close the connections. Called only on runners the engine got from `connect`. */
+  close?(): Promise<void>;
 }
 
 export interface KyselyCompiledRaw {
@@ -47,6 +49,7 @@ export interface KyselyLike<TTrx extends KyselyTrxLike = KyselyTrxLike> {
   };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   executeQuery<R = RawQueryRow>(compiled: any): Promise<{ rows: R[] }>;
+  destroy?(): Promise<void>;
 }
 
 function makeCompiledRaw(sql: string, parameters: readonly unknown[] = []): KyselyCompiledRaw {
@@ -81,6 +84,7 @@ export function kyselyAdapter<TTrx extends KyselyTrxLike>(
       const res = await db.executeQuery<RawQueryRow>(makeCompiledRaw(sql, params));
       return res.rows;
     },
+    close: async () => db.destroy?.(),
   };
 }
 
@@ -99,10 +103,12 @@ export interface DrizzleTxLike {
 /**
  * First-class adapter for **Drizzle ORM** (`drizzle-orm/node-postgres` or `postgres-js`).
  * Pass Drizzle's `sql.raw` builder (or a custom parameter formatter) as `buildRaw`.
+ * Inside `connect`, also pass `close` (such as `() => pool.end()`): Drizzle cannot close its pool.
  */
 export function drizzleAdapter<TTx extends DrizzleTxLike>(
   db: DrizzleLike<TTx>,
   buildRaw: (sqlText: string, params: unknown[]) => unknown,
+  close?: () => Promise<void>,
 ): TransactionRunner<TTx> {
   const unwrap = (res: { rows: RawQueryRow[] } | RawQueryRow[]): RawQueryRow[] =>
     Array.isArray(res) ? res : res.rows;
@@ -119,13 +125,34 @@ export function drizzleAdapter<TTx extends DrizzleTxLike>(
     async execRaw(sqlText, params = []) {
       return unwrap(await db.execute(buildRaw(sqlText, params)));
     },
+    close,
   };
+}
+
+/**
+ * Keep Node running when the database closes a connection, such as when a branch is deleted.
+ *
+ * `pg` reports this with an `error` event on the client while it is in use and on the pool while
+ * it is idle, and Node exits if nobody listens. The query still fails, and the pool opens a new
+ * connection next time. `pgPoolAdapter` does this for you; call it on pools you pass to Kysely or
+ * Drizzle.
+ */
+export function surviveLostConnections(pool: Pool): Pool {
+  const seen = new WeakSet<PoolClient>();
+  pool.on("error", () => {});
+  pool.on("acquire", (client) => {
+    if (seen.has(client)) return;
+    seen.add(client);
+    client.on("error", () => {});
+  });
+  return pool;
 }
 
 /**
  * First-class adapter for raw **`pg.Pool`** (works standalone or wrapped by any custom DAL).
  */
 export function pgPoolAdapter(pool: Pool): TransactionRunner<PoolClient> {
+  surviveLostConnections(pool);
   return {
     async runInTransaction<T>(fn: (ctx: TransactionContext<PoolClient>) => Promise<T>): Promise<T> {
       const client = await pool.connect();
@@ -155,5 +182,6 @@ export function pgPoolAdapter(pool: Pool): TransactionRunner<PoolClient> {
       const res = await pool.query(sql, params);
       return res.rows as RawQueryRow[];
     },
+    close: () => pool.end(),
   };
 }

@@ -426,6 +426,9 @@ pub type CommitEventListener = Arc<dyn Fn(&CommitEvent) + Send + Sync>;
 /// Store-aware commit event listener that receives `&KvistStore` without creating an `Arc` cycle!
 pub type CommitStoreEventListener = Arc<dyn Fn(&KvistStore, &CommitEvent) + Send + Sync>;
 
+/// Callback invoked with the name of a branch after it was deleted.
+pub type BranchDeleteListener = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct PendingNotify {
     branch: String,
     commit_id: CommitId,
@@ -469,6 +472,9 @@ struct StoreShared {
     /// Lock-free fast-path flags avoiding RwLock contention on hot write paths when no listeners exist.
     has_commit_listeners: AtomicBool,
     has_commit_event_listeners: AtomicBool,
+    branch_delete_listeners: RwLock<Vec<BranchDeleteListener>>,
+    /// Number of branches deleted since the store was opened.
+    branch_deletes: AtomicU64,
     /// In-memory Convex-style ReadSet registry shared across all sessions on this store.
     reactive: Arc<ReactiveRegistry>,
 }
@@ -653,12 +659,15 @@ impl StoreShared {
                     return Err(StoreError::BranchAlreadyExists(name.clone()));
                 }
                 let _ = dag.commit(*from_commit)?;
+                let id = dag.next_branch_id;
+                dag.next_branch_id += 1;
                 dag.branches.insert(
                     name.clone(),
                     BranchInfo {
                         name: name.clone(),
                         head: *from_commit,
                         created_at_ms: *timestamp_ms,
+                        id,
                     },
                 );
                 Ok(Some(*from_commit))
@@ -670,6 +679,7 @@ impl StoreShared {
                 if dag.branches.remove(name).is_none() {
                     return Err(StoreError::BranchNotFound(name.clone()));
                 }
+                self.branch_deletes.fetch_add(1, Ordering::Release);
                 Ok(None)
             }
             WalOp::ResetBranch { name, to_commit } => {
@@ -1417,6 +1427,7 @@ impl Drop for ReadSnapshot {
 /// Write batch builder targeting a branch.
 pub struct WriteBatch {
     branch: String,
+    branch_id: Option<u64>,
     second_parent: Option<CommitId>,
     ops: Vec<KvOp>,
     message: String,
@@ -1426,10 +1437,17 @@ impl WriteBatch {
     pub fn new(branch: impl Into<String>) -> Self {
         Self {
             branch: branch.into(),
+            branch_id: None,
             second_parent: None,
             ops: Vec::new(),
             message: String::new(),
         }
+    }
+
+    /// Fail the commit if the branch was deleted, even if a new one has the same name.
+    pub fn for_branch_id(mut self, id: Option<u64>) -> Self {
+        self.branch_id = id;
+        self
     }
 
     pub fn with_second_parent(mut self, second_parent: CommitId) -> Self {
@@ -1559,6 +1577,8 @@ impl KvistStore {
             notify_dispatch_lock: Mutex::new(()),
             has_commit_listeners: AtomicBool::new(false),
             has_commit_event_listeners: AtomicBool::new(false),
+            branch_delete_listeners: RwLock::new(Vec::new()),
+            branch_deletes: AtomicU64::new(0),
             reactive: Arc::new(ReactiveRegistry::new()),
         });
 
@@ -1586,9 +1606,12 @@ impl KvistStore {
 
     /// Stage an op into the CoW B+Tree + WAL buffer, invoke `on_applied` (Early Lock Release!),
     /// and return `(cid, my_lsn, need_sync, has_listeners)`.
+    ///
+    /// `expect_branch` makes the op fail unless that branch still has that id.
     fn stage_wal_op_elr<F>(
         &self,
         op: WalOp,
+        expect_branch: Option<(String, u64)>,
         on_applied: F,
     ) -> Result<(Option<CommitId>, u64, bool, bool)>
     where
@@ -1652,6 +1675,11 @@ impl KvistStore {
         let sync = self.shared.config.sync_wal_on_commit;
         let (cid, my_lsn, need_sync) = {
             let mut ws = self.shared.write_state.lock();
+            if let Some((name, id)) = expect_branch
+                && self.branch_id(&name) != Some(id)
+            {
+                return Err(StoreError::BranchNotFound(name));
+            }
             let cid = self.shared.apply_op_locked(&mut ws, &op, true)?;
             let (lsn, did_ckpt) = if sync {
                 let lsn = {
@@ -1738,11 +1766,17 @@ impl KvistStore {
     }
 
     /// Two-phase Pipelined WAL Group Commit with Early Lock Release (ELR) — synchronous wait.
-    fn execute_wal_op_elr<F>(&self, op: WalOp, on_applied: F) -> Result<Option<CommitId>>
+    fn execute_wal_op_elr<F>(
+        &self,
+        op: WalOp,
+        expect_branch: Option<(String, u64)>,
+        on_applied: F,
+    ) -> Result<Option<CommitId>>
     where
         F: FnOnce(),
     {
-        let (cid, my_lsn, need_sync, has_listeners) = self.stage_wal_op_elr(op, on_applied)?;
+        let (cid, my_lsn, need_sync, has_listeners) =
+            self.stage_wal_op_elr(op, expect_branch, on_applied)?;
         if need_sync {
             let mut fs = self.fsync_coord.inner.state.lock();
             while fs.synced_lsn < my_lsn {
@@ -1826,7 +1860,7 @@ impl KvistStore {
     }
 
     fn execute_wal_op(&self, op: WalOp) -> Result<Option<CommitId>> {
-        self.execute_wal_op_elr(op, || {})
+        self.execute_wal_op_elr(op, None, || {})
     }
 
     // ---- Lock-Free Parallel MVCC Read API ----
@@ -2037,6 +2071,12 @@ impl KvistStore {
             .store(true, Ordering::Release);
     }
 
+    /// Register a listener invoked after a branch is deleted.
+    pub fn on_branch_delete(&self, cb: impl Fn(&str) + Send + Sync + 'static) {
+        let mut listeners = self.shared.branch_delete_listeners.write();
+        listeners.push(Arc::new(cb));
+    }
+
     /// Register a rich durable commit listener receiving written keys and branch invalidation metadata.
     pub fn on_commit_event(&self, cb: impl Fn(&CommitEvent) + Send + Sync + 'static) {
         self.shared
@@ -2126,6 +2166,7 @@ impl KvistStore {
         on_applied: impl FnOnce(),
     ) -> Result<CommitId> {
         let ts = self.shared.clock.now_ms();
+        let expect_branch = batch.branch_id.map(|id| (batch.branch.clone(), id));
         let wal_op = match batch.second_parent {
             Some(second_parent) => WalOp::CommitMergeBatch {
                 branch: batch.branch,
@@ -2141,7 +2182,7 @@ impl KvistStore {
                 message: batch.message,
             },
         };
-        let cid = self.execute_wal_op_elr(wal_op, on_applied)?;
+        let cid = self.execute_wal_op_elr(wal_op, expect_branch, on_applied)?;
         Ok(cid.unwrap())
     }
 
@@ -2154,6 +2195,7 @@ impl KvistStore {
         on_applied: impl FnOnce(),
     ) -> Result<std::result::Result<CommitId, WalSyncFuture>> {
         let ts = self.shared.clock.now_ms();
+        let expect_branch = batch.branch_id.map(|id| (batch.branch.clone(), id));
         let wal_op = match batch.second_parent {
             Some(second_parent) => WalOp::CommitMergeBatch {
                 branch: batch.branch,
@@ -2169,7 +2211,8 @@ impl KvistStore {
                 message: batch.message,
             },
         };
-        let (cid, my_lsn, need_sync, has_listeners) = self.stage_wal_op_elr(wal_op, on_applied)?;
+        let (cid, my_lsn, need_sync, has_listeners) =
+            self.stage_wal_op_elr(wal_op, expect_branch, on_applied)?;
         if !need_sync {
             if has_listeners {
                 self.drain_pending_notifies(my_lsn, false);
@@ -2218,11 +2261,19 @@ impl KvistStore {
         from_branch: &str,
         timestamp_ms: u64,
     ) -> Result<CommitId> {
-        let from_commit = self
-            .shared
-            .dag
-            .read()
-            .commit_at(from_branch, timestamp_ms)?;
+        let from_commit = {
+            let dag = self.shared.dag.read();
+            let found = dag.commit_at(from_branch, timestamp_ms)?;
+            // `commit_at` falls back to the oldest commit, which is usually an empty database.
+            let oldest_ms = dag.commit(found)?.timestamp_ms;
+            if oldest_ms > timestamp_ms {
+                return Err(StoreError::BeforeHistory {
+                    branch: from_branch.to_string(),
+                    oldest_ms,
+                });
+            }
+            found
+        };
         let ts = self.shared.clock.now_ms();
         self.create_branch_at_commit(name, from_commit, ts)
     }
@@ -2245,6 +2296,11 @@ impl KvistStore {
         self.execute_wal_op(WalOp::DeleteBranch {
             name: name.to_string(),
         })?;
+        self.shared.reactive.remove_branch(name);
+        let listeners = self.shared.branch_delete_listeners.read().clone();
+        for cb in &listeners {
+            cb(name);
+        }
         Ok(())
     }
 
@@ -2435,6 +2491,37 @@ impl KvistStore {
             out.push(node);
         }
         Ok(out)
+    }
+
+    /// Id of `branch`, or `None` if it does not exist. Ids are never reused.
+    pub fn branch_id(&self, branch: &str) -> Option<u64> {
+        let dag = self.shared.dag.read();
+        dag.branches.get(branch).map(|b| b.id)
+    }
+
+    /// Changes whenever a branch is deleted: a cheap way to skip looking up [`Self::branch_id`].
+    pub fn branch_deletes(&self) -> u64 {
+        self.shared.branch_deletes.load(Ordering::Acquire)
+    }
+
+    /// True if `commit` is the head of `branch` or one of its ancestors.
+    pub fn branch_contains_commit(&self, branch: &str, commit: CommitId) -> Result<bool> {
+        let dag = self.shared.dag.read();
+        let mut stack = vec![dag.branch(branch)?.head];
+        let mut seen = HashSet::new();
+        while let Some(cid) = stack.pop() {
+            if cid == commit {
+                return Ok(true);
+            }
+            // Parents always have lower ids, so nothing below `commit` can lead back to it.
+            if cid < commit || !seen.insert(cid) {
+                continue;
+            }
+            let node = dag.commit(cid)?;
+            stack.extend(node.parent);
+            stack.extend(node.second_parent);
+        }
+        Ok(false)
     }
 
     pub fn all_commits(&self) -> Vec<CommitNode> {

@@ -7,10 +7,12 @@ import { Kysely, PostgresDialect, sql } from "kysely";
 import { Pool } from "pg";
 import {
   createKvistLive,
+  kvistdbBranches,
   kyselyAdapter,
   pgPoolAdapter,
   toTrpcSubscription,
   KvistLiveSession,
+  type KvistBranches,
   type LiveCommitBatchMessage,
 } from "../src/index";
 import { KvistLiveClient } from "../../kvist-react/src/store";
@@ -83,6 +85,7 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
   let dbPort: number;
   let kvistProc: ReturnType<typeof Bun.spawn>;
   let connectionString: string;
+  let branches: KvistBranches;
   let pool: Pool;
   let db: Kysely<Database>;
 
@@ -98,7 +101,8 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
     });
 
     await waitForPort(dbPort);
-    connectionString = `postgresql://postgres@127.0.0.1:${dbPort}/postgres`;
+    branches = kvistdbBranches({ dataDir: tempDir });
+    connectionString = await branches.url("main");
     pool = new Pool({ connectionString, max: 10 });
     db = new Kysely<Database>({
       dialect: new PostgresDialect({ pool }),
@@ -165,6 +169,13 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
     const engine = createKvistLive<import("kysely").Transaction<Database>, { userId: string }>({
       runner: kyselyAdapter(db),
       connectionString,
+      branches,
+      connect: (url) =>
+        kyselyAdapter(
+          new Kysely<Database>({
+            dialect: new PostgresDialect({ pool: new Pool({ connectionString: url, max: 5 }) }),
+          }),
+        ),
       onFullTableScan: (info) =>
         fullScanWarnings.push({ queryName: info.queryName, tables: info.tables }),
     });
@@ -471,6 +482,7 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
       5_000,
       "live update on forked CoW branch",
     );
+    expect(Number((await pool.query("SELECT COUNT(*) FROM orders WHERE id = 109")).rows[0]?.count)).toBe(0);
 
     // --- 7. Full-table scan dev warning + tRPC v11 async-generator adapter ---
     const unsubScan = aliceClient.subscribeQuery("orders.expensiveScan", null, () => {});
@@ -600,4 +612,216 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
     wsServer.stop(true);
     await engine.close();
   }, 30_000);
+
+  describe("branches", () => {
+    const connect = (url: string) => pgPoolAdapter(new Pool({ connectionString: url, max: 5 }));
+
+    async function openEngine(name: string) {
+      const errors: Error[] = [];
+      const engine = createKvistLive({
+        runner: pgPoolAdapter(pool),
+        connectionString,
+        branches,
+        connect,
+        onError: (err) => errors.push(err),
+      });
+      engine.defineQuery<null, number>("members", async ({ trx }) => {
+        const res = await trx.query("SELECT COUNT(*)::int AS c FROM org_members");
+        return Number(res.rows[0]?.c);
+      });
+      await engine.start();
+      const batches: LiveCommitBatchMessage[] = [];
+      const watch = (branch: string) =>
+        engine.subscribe({
+          subscriber: { id: `${name}_${branch}`, sendBatch: (b) => batches.push(b) },
+          subKey: branch,
+          queryName: "members",
+          input: null,
+          auth: null,
+          branch,
+        });
+      const latest = (branch: string) =>
+        batches.filter((b) => b.branch === branch).at(-1)?.patches[0]?.data;
+      const add = (id: number, branch: string) =>
+        engine.mutate((c) => c.query("INSERT INTO org_members VALUES ($1, 'org_x', 'u', 'r')", [id]), {
+          branch,
+        });
+      return { engine, errors, batches, watch, latest, add };
+    }
+
+    it("keeps live queries on two branches apart", async () => {
+      const { engine, errors, batches, watch, latest, add } = await openEngine("apart");
+      const head = await engine.currentCommit();
+      await engine.forkBranchAtCommit("Side", head);
+      const onMain = (await watch("main")).patch.data as number;
+      expect((await watch("side")).patch.data).toBe(onMain);
+
+      await add(900, "side");
+      await waitFor(() => latest("side") === onMain + 1, 5_000, "update on side");
+      expect(batches.every((b) => b.branch === "side")).toBe(true);
+      await add(901, "main");
+      await waitFor(() => latest("main") === onMain + 1, 5_000, "update on main");
+
+      // main's newest commit is not part of side's history.
+      const mainHead = await engine.currentCommit("main");
+      await expect(engine.assertCommit("side", mainHead)).rejects.toThrow("not in the history");
+      await expect(engine.forkBranchAtCommit("side2", mainHead, "side")).rejects.toThrow(
+        "not in the history",
+      );
+      expect(errors).toEqual([]);
+      await engine.close();
+      await branches.delete("side");
+    }, 15_000);
+
+    it("follows a branch that is reset to an older commit", async () => {
+      const { engine, errors, watch, latest, batches, add } = await openEngine("reset");
+      await engine.forkBranchAtCommit("scratch", await engine.currentCommit());
+      const before = (await watch("scratch")).patch.data as number;
+      await add(910, "scratch");
+      await waitFor(() => latest("scratch") === before + 1, 5_000, "update before reset");
+
+      await branches.reset("scratch", { from: "main" });
+      await waitFor(() => latest("scratch") === before, 5_000, "update after reset");
+      expect(batches.at(-1)?.rewound).toBe(true);
+      await add(911, "scratch");
+      await waitFor(() => latest("scratch") === before + 1, 5_000, "update after new commit");
+      expect(errors).toEqual([]);
+      await engine.close();
+      await branches.delete("scratch");
+    }, 15_000);
+
+    it("reconnects when a branch is deleted and created again", async () => {
+      const { engine, watch, latest, add } = await openEngine("again");
+      await branches.create("again", { from: "main" });
+      const before = (await watch("again")).patch.data as number;
+      await add(920, "again");
+      await waitFor(() => latest("again") === before + 1, 5_000, "update on first branch");
+
+      const oldUrl = await branches.url("again");
+      await branches.delete("again");
+      await branches.create("again", { from: "main" });
+      expect(await branches.url("again")).not.toBe(oldUrl);
+      await engine.openBranch("again");
+      await waitFor(() => latest("again") === before, 5_000, "state of the new branch");
+      await add(921, "again");
+      await waitFor(() => latest("again") === before + 1, 5_000, "update on new branch");
+
+      // Deleting through the engine must not leave cached results for the next "again".
+      await add(922, "again");
+      await waitFor(() => latest("again") === before + 2, 5_000, "second update");
+      await engine.deleteBranch("again");
+      await branches.create("again", { from: "main" });
+      expect((await watch("again")).patch.data).toBe(before);
+      await engine.deleteBranch("again");
+      await expect(engine.openBranch("again")).rejects.toThrow("not found");
+      await engine.close();
+    }, 15_000);
+
+    it("revives live queries when a deleted branch comes back later", async () => {
+      const { engine, errors, watch, latest, add } = await openEngine("later");
+      await branches.create("later", { from: "main" });
+      const before = (await watch("later")).patch.data as number;
+      await add(960, "later");
+      await waitFor(() => latest("later") === before + 1, 5_000, "update");
+
+      // No other traffic: the engine must notice the delete by itself.
+      await branches.delete("later");
+      await waitFor(() => errors.length > 0, 5_000, "delete to be noticed");
+      expect(errors.map((e) => e.message)).toEqual(['Branch "later" was deleted']);
+
+      await branches.create("later", { from: "main" });
+      await engine.openBranch("later");
+      await waitFor(() => latest("later") === before, 5_000, "state of the new branch");
+      await add(961, "later");
+      await waitFor(() => latest("later") === before + 1, 5_000, "update on the new branch");
+      await engine.close();
+      await branches.delete("later");
+    }, 15_000);
+
+    it("lets mutate recover when a branch is recreated outside the engine", async () => {
+      const { engine, add } = await openEngine("outside");
+      await branches.create("outside", { from: "main" });
+      await add(940, "outside");
+      await branches.delete("outside");
+      await branches.create("outside", { from: "main" });
+      await expect(add(941, "outside")).rejects.toThrow("deleted");
+      await add(942, "outside");
+      await engine.deleteBranch("outside");
+      await engine.close();
+    }, 15_000);
+
+    it("shows the right data when a branch is reset while the browser is offline", async () => {
+      const { engine, add } = await openEngine("offline");
+      await branches.create("offline", { from: "main" });
+      const sessions = new WeakMap<object, KvistLiveSession<any, unknown>>();
+      const server = Bun.serve({
+        port: 0,
+        fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+        websocket: {
+          open: (ws) =>
+            void sessions.set(ws, new KvistLiveSession(engine, ws, { auth: null, branch: "offline" })),
+          message: (ws, msg) => void sessions.get(ws)?.handleRawMessage(msg as string),
+          close: (ws) => void sessions.get(ws)?.close(),
+        },
+      });
+      let online = true;
+      let socket: WebSocket | undefined;
+      class Socket extends WebSocket {
+        constructor(url: string) {
+          super(online ? url : "ws://127.0.0.1:1");
+          socket = this;
+        }
+      }
+      const client = new KvistLiveClient({
+        url: `ws://127.0.0.1:${server.port}`,
+        WebSocketImpl: Socket as any,
+      });
+      const unsub = client.subscribeQuery("members", null, () => {});
+      const shown = () => client.getQuerySnapshot<number>("members", null).data;
+      await waitFor(() => shown() !== undefined, 5_000, "first result");
+      const before = shown()!;
+      await add(950, "offline");
+      await waitFor(() => shown() === before + 1, 5_000, "update");
+
+      online = false;
+      socket!.close();
+      await branches.reset("offline", { from: "main" });
+      await Bun.sleep(50);
+      online = true;
+      await waitFor(() => shown() === before, 5_000, "data after the reset");
+
+      unsub();
+      client.close();
+      server.stop(true);
+      await engine.close();
+      await branches.delete("offline");
+    }, 15_000);
+
+    it("rejects an unknown commit without breaking the session", async () => {
+      const { engine } = await openEngine("session");
+      const sent: string[] = [];
+      const sess = new KvistLiveSession(
+        engine,
+        { send: (d) => sent.push(d) },
+        { auth: null, allowDevTools: true },
+      );
+      const say = (msg: object) => sess.handleRawMessage(JSON.stringify(msg));
+      await say({ type: "subscribe", subKey: "m", queryName: "members", input: null });
+      await say({ type: "set_time_travel", commitId: 999_999 });
+      expect(sent.at(-1)).toContain("not in the history");
+      const count = sent.length;
+      await engine.mutate((c) => c.query("INSERT INTO org_members VALUES (930, 'x', 'u', 'r')"));
+      await waitFor(() => sent.length > count, 5_000, "live update after the error");
+      expect(JSON.parse(sent.at(-1)!).pinnedCommit).toBeNull();
+      await sess.close();
+      await engine.close();
+    }, 15_000);
+
+    it("needs `branches` to leave the default branch", async () => {
+      const engine = createKvistLive({ runner: pgPoolAdapter(pool), connectionString });
+      await expect(engine.currentCommit("other")).rejects.toThrow("Only branch \"main\" is available");
+      expect((await engine.listBranches()).map((b) => b.name)).toEqual(["main"]);
+      await engine.close();
+    });
+  });
 });

@@ -29,6 +29,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (tx, mut rx) = watch::channel(false);
 
+        let branches = store.clone();
         let srv = PgWireServer::new(store.clone());
         let handle = tokio::spawn(async move {
             srv.serve_listener(listener, &mut rx).await.unwrap();
@@ -73,11 +74,8 @@ mod tests {
             (1, "Alice", 500, true)
         );
 
-        // Create branch via native SQL over Postgres wire, then connect directly to `postgres@pr42`!
-        client
-            .batch_execute("CREATE BRANCH pr42 FROM main;")
-            .await
-            .unwrap();
+        // Create a branch outside SQL, then connect directly to `postgres@pr42`!
+        branches.create_branch("pr42", "main").unwrap();
 
         let (br_client, br_conn) = tokio_postgres::connect(
             &format!(
@@ -439,7 +437,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn prepared_plan_branch_switch_ddl_abort_and_keyless_insert_regressions() {
+    async fn prepared_plan_ddl_abort_and_keyless_insert_regressions() {
         let data = Arc::new(SimIo::new());
         let wal = Arc::new(SimIo::new());
         let clock = Arc::new(SimClock::new(1_700_000_000_000));
@@ -466,62 +464,19 @@ mod tests {
             let _ = conn.await;
         });
 
-        // 1. Branch switch must invalidate prepared fast plans even when table_id collides!
+        // 1. Uncommitted DDL in a transaction must bypass cached FastPlan so new indexes stay in sync!
         client
             .batch_execute(
-                "CREATE BRANCH b1 FROM main;
-                 CREATE TABLE m (id INT PRIMARY KEY, v INT4 NOT NULL);
+                "CREATE TABLE m (id INT PRIMARY KEY, v INT4 NOT NULL);
                  INSERT INTO m VALUES (1, 10);",
             )
             .await
             .unwrap();
-        client
-            .batch_execute(
-                "SET kvist.branch = 'b1';
-                 CREATE TABLE other (id INT PRIMARY KEY, v INT4 NOT NULL);
-                 CREATE TABLE m (id INT PRIMARY KEY, v INT4 NOT NULL);
-                 INSERT INTO other VALUES (1, 100);
-                 INSERT INTO m VALUES (1, 200);
-                 SET kvist.branch = 'main';",
-            )
-            .await
-            .unwrap();
-
         let upd_stmt = client
             .prepare("UPDATE m SET v = v + $1 WHERE id = $2")
             .await
             .unwrap();
         client.execute(&upd_stmt, &[&5i32, &1i32]).await.unwrap();
-        client
-            .batch_execute("SET kvist.branch = 'b1';")
-            .await
-            .unwrap();
-        client.execute(&upd_stmt, &[&7i32, &1i32]).await.unwrap();
-
-        let b1_other: i32 = client
-            .query_one("SELECT v FROM other WHERE id = 1", &[])
-            .await
-            .unwrap()
-            .get(0);
-        let b1_m: i32 = client
-            .query_one("SELECT v FROM m WHERE id = 1", &[])
-            .await
-            .unwrap()
-            .get(0);
-        assert_eq!(
-            b1_other, 100,
-            "prepared UPDATE on main must NOT corrupt b1.other"
-        );
-        assert_eq!(
-            b1_m, 207,
-            "prepared UPDATE must target b1.m after SET kvist.branch"
-        );
-
-        // 2. Uncommitted DDL in a transaction must bypass cached FastPlan so new indexes stay in sync!
-        client
-            .batch_execute("SET kvist.branch = 'main';")
-            .await
-            .unwrap();
         client
             .batch_execute("BEGIN; CREATE INDEX idx_m_v ON m (v);")
             .await
@@ -535,7 +490,7 @@ mod tests {
             .get(0);
         assert_eq!(indexed_id, 1);
 
-        // 3. Fast-path overflow error aborts transaction so earlier writes cannot commit!
+        // 2. Fast-path overflow error aborts transaction so earlier writes cannot commit!
         client
             .batch_execute(
                 "CREATE TABLE ovf (id INT PRIMARY KEY, v INT4 NOT NULL);
@@ -564,7 +519,7 @@ mod tests {
             .get(0);
         assert_eq!(v2, 10, "aborted tx must NOT persist row 2 update");
 
-        // 4. Keyless INSERT with invalid text param into nullable INT must error, not insert NULL!
+        // 3. Keyless INSERT with invalid text param into nullable INT must error, not insert NULL!
         client
             .batch_execute("CREATE TABLE hist (a INT, b INT);")
             .await
@@ -587,5 +542,38 @@ mod tests {
 
         let _ = tx.send(true);
         let _ = handle.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn old_password_does_not_open_a_branch_replaced_during_login() {
+        let clock = Arc::new(SimClock::new(1_700_000_000_000));
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+        store.create_branch("a", "main").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_tx, mut rx) = watch::channel(false);
+        // Replace the branch at the worst moment: while its password is being looked up.
+        let replace = std::sync::atomic::AtomicBool::new(false);
+        let replace = Arc::new(replace);
+        let (st, flag) = (store.clone(), replace.clone());
+        let auth = AuthMode::PerBranch(Arc::new(move |branch: &str| {
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                st.delete_branch(branch).unwrap();
+                st.create_branch(branch, "main").unwrap();
+            }
+            Some("old-password".to_string())
+        }));
+        let srv = PgWireServer::new(store).with_auth(auth);
+        tokio::spawn(async move { srv.serve_listener(listener, &mut rx).await });
+
+        let url = format!("postgresql://postgres%40a:old-password@127.0.0.1:{port}/postgres");
+        assert!(tokio_postgres::connect(&url, NoTls).await.is_ok());
+        replace.store(true, std::sync::atomic::Ordering::SeqCst);
+        let Err(err) = tokio_postgres::connect(&url, NoTls).await else {
+            panic!("the old password must not open the new branch");
+        };
+        assert_eq!(err.code().map(|c| c.code()), Some("57P01"));
     }
 }
