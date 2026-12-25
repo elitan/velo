@@ -107,6 +107,7 @@ export type { RevokeApiKeyOutput } from "./types/RevokeApiKeyOutput";
 export type { RoleInfo } from "./types/RoleInfo";
 export type { RollbackSnapshotInput } from "./types/RollbackSnapshotInput";
 export type { RollbackSnapshotOutput } from "./types/RollbackSnapshotOutput";
+export type { RotateBranchPasswordOutput } from "./types/RotateBranchPasswordOutput";
 export type { RpcError } from "./types/RpcError";
 export type { RunBenchmarkInput } from "./types/RunBenchmarkInput";
 export type { RunSqlInput } from "./types/RunSqlInput";

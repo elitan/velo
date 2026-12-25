@@ -54,19 +54,21 @@ async fn main() -> anyhow::Result<()> {
 
                 tracing::info!("starting Kvist with native KvistDB Rust CoW engine");
                 let rt_hook = rt.clone();
-                let kdb = Arc::new(KvistDbManager::new(&data_dir)?.with_commit_hook(
-                    move |project_id, branch, cid| {
-                        rt_hook.invalidate("explorer");
-                        rt_hook.publish(
-                            "kvist.commit",
-                            &serde_json::json!({
-                                "projectId": project_id,
-                                "branch": branch,
-                                "commitId": cid.0,
-                            }),
-                        );
-                    },
-                ));
+                let kdb = Arc::new(
+                    KvistDbManager::new(&data_dir)?
+                        .with_auth_enabled(!runtime_cfg.db_auth_disabled)
+                        .with_commit_hook(move |project_id, branch, cid| {
+                            rt_hook.invalidate("explorer");
+                            rt_hook.publish(
+                                "kvist.commit",
+                                &serde_json::json!({
+                                    "projectId": project_id,
+                                    "branch": branch,
+                                    "commitId": cid.0,
+                                }),
+                            );
+                        }),
+                );
                 *kvistdb_holder.lock().await = Some(Arc::clone(&kdb));
 
                 let state = AppState::new(
@@ -97,6 +99,7 @@ async fn main() -> anyhow::Result<()> {
                     max_connections: runtime_cfg.proxy_max_connections,
                     max_connections_per_branch: runtime_cfg.proxy_max_connections_per_branch,
                     drain_timeout: Duration::from_secs(runtime_cfg.shutdown_drain_secs),
+                    require_branch_auth: !runtime_cfg.db_auth_disabled,
                 };
 
                 let lifecycle: Arc<dyn BranchLifecycleController> =

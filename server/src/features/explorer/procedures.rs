@@ -18,11 +18,12 @@ pub async fn metadata(
     input: ExplorerMetadataInput,
 ) -> RpcResult<ExplorerMetadataOutput> {
     require_auth(&ctx).await?;
-    let port = ensure_branch_running(&ctx.state, input.branch_id)
+    let ep = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
+    let pw = ep.password.as_deref();
 
-    let databases = list_databases(port).await.map_err(map_kvist_err)?;
+    let databases = list_databases(ep.port, pw).await.map_err(map_kvist_err)?;
     let selected_database = input
         .database
         .filter(|d| databases.contains(d))
@@ -35,7 +36,7 @@ pub async fn metadata(
         })
         .unwrap_or_else(|| "postgres".to_string());
 
-    let schemas = list_schemas(port, &selected_database)
+    let schemas = list_schemas(ep.port, &selected_database, pw)
         .await
         .map_err(map_kvist_err)?;
     let selected_schema = input
@@ -50,7 +51,7 @@ pub async fn metadata(
         })
         .unwrap_or_else(|| "public".to_string());
 
-    let tables = list_tables(port, &selected_database, &selected_schema)
+    let tables = list_tables(ep.port, &selected_database, pw, &selected_schema)
         .await
         .map_err(map_kvist_err)?;
 
@@ -65,12 +66,13 @@ pub async fn metadata(
 
 pub async fn rows(ctx: Ctx<AppState>, input: ExplorerRowsInput) -> RpcResult<ExplorerRowsOutput> {
     require_auth(&ctx).await?;
-    let port = ensure_branch_running(&ctx.state, input.branch_id)
+    let ep = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
     let page = get_table_rows(
-        port,
+        ep.port,
         &input.database,
+        ep.password.as_deref(),
         &input.schema,
         &input.table,
         input.offset.unwrap_or(0),
@@ -104,14 +106,21 @@ pub async fn run_sql(ctx: Ctx<AppState>, input: RunSqlInput) -> RpcResult<RunSql
         )));
     }
 
-    let port = ensure_branch_running(&ctx.state, input.branch_id)
+    let ep = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
     let db = input.database.as_deref().unwrap_or("postgres");
 
-    let result = execute_sql_at_commit(port, db, sql, input.as_of_commit, Duration::from_secs(30))
-        .await
-        .map_err(map_kvist_err)?;
+    let result = execute_sql_at_commit(
+        ep.port,
+        db,
+        ep.password.as_deref(),
+        sql,
+        input.as_of_commit,
+        Duration::from_secs(30),
+    )
+    .await
+    .map_err(map_kvist_err)?;
     if !result.command.starts_with("SELECT")
         && !result.command.starts_with("SHOW")
         && !result.command.starts_with("EXPLAIN")

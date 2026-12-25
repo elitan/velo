@@ -110,10 +110,15 @@ pub struct BranchPasswords {
 
 impl BranchPasswords {
     /// Load the secret from `data_dir`, creating it (readable by the owner only) on first start.
+    /// Uses a unique `O_EXCL` temporary file and non-overwriting `hard_link` publication so
+    /// concurrent processes can never truncate or clobber an existing secret.
     pub fn load_or_create(data_dir: &Path, store: KvistStore) -> std::io::Result<Self> {
         let path = data_dir.join(SECRET_FILE);
         let secret = match std::fs::read(&path) {
-            Ok(s) if s.len() == 32 => s,
+            Ok(s) if s.len() == 32 => {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                s
+            }
             Ok(_) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -123,18 +128,43 @@ impl BranchPasswords {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let mut s = vec![0u8; 32];
                 rand::rng().fill_bytes(&mut s);
-                // Write to a temporary file first so a crash can't leave a partial secret.
-                let tmp = data_dir.join(format!("{SECRET_FILE}.tmp"));
+                let nonce: u64 = rand::random();
+                let tmp = data_dir.join(format!(
+                    "{SECRET_FILE}.tmp.{}.{nonce:016x}",
+                    std::process::id()
+                ));
                 let mut f = std::fs::OpenOptions::new()
                     .write(true)
-                    .create(true)
-                    .truncate(true)
+                    .create_new(true)
                     .mode(0o600)
                     .open(&tmp)?;
-                f.write_all(&s)?;
-                f.sync_all()?;
-                std::fs::rename(&tmp, &path)?;
-                s
+                if let Err(err) = f.write_all(&s).and_then(|()| f.sync_all()) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                drop(f);
+                match std::fs::hard_link(&tmp, &path) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        s
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let _ = std::fs::remove_file(&tmp);
+                        let existing = std::fs::read(&path)?;
+                        if existing.len() != 32 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("{} is damaged", path.display()),
+                            ));
+                        }
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                        existing
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                }
             }
             Err(e) => return Err(e),
         };
@@ -146,8 +176,19 @@ impl BranchPasswords {
 
     /// Password for `branch`, or `None` if it does not exist.
     pub fn password_for(&self, branch: &str) -> Option<String> {
+        self.password_for_version(branch, 0)
+    }
+
+    /// Password for `branch` at rotation `version`, or `None` if it does not exist.
+    /// Version `0` matches [`Self::password_for`] (standalone `kvistdb` default).
+    pub fn password_for_version(&self, branch: &str, version: u64) -> Option<String> {
         let id = self.store.branch_id(branch)?;
-        let mac = hmac_sha256(&self.secret, format!("{id}:{branch}").as_bytes());
+        let input = if version == 0 {
+            format!("{id}:{branch}")
+        } else {
+            format!("{id}:{branch}:v{version}")
+        };
+        let mac = hmac_sha256(&self.secret, input.as_bytes());
         Some(URL_SAFE_NO_PAD.encode(&mac[..24]))
     }
 }

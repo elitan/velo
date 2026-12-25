@@ -6,7 +6,9 @@ pub mod server;
 mod tls;
 
 pub use auth::AuthMode;
-pub use server::{NotifyHub, PgWireServer, SingleStoreResolver, StoreResolver};
+pub use server::{
+    NotifyHub, PgWireServer, PinnedBranchResolver, SingleStoreResolver, StoreResolver,
+};
 pub use tls::load_tls_acceptor;
 
 #[cfg(test)]
@@ -577,5 +579,208 @@ mod tests {
             panic!("the old password must not open the new branch");
         };
         assert_eq!(err.code().map(|c| c.code()), Some("57P01"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pinned_branch_resolver_blocks_redirection_and_revokes_on_epoch_change() {
+        let clock = Arc::new(SimClock::new(1_700_000_000_000));
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+        store.create_branch("agent_a", "main").unwrap();
+        let expected_id = store.branch_id("agent_a").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (epoch_tx, epoch_rx) = watch::channel(1u64);
+
+        let resolver = Arc::new(PinnedBranchResolver {
+            store: store.clone(),
+            branch: "agent_a".into(),
+            expected_branch_id: expected_id,
+        });
+        let auth_epoch = epoch_rx.clone();
+        let auth = AuthMode::PerBranch(Arc::new(move |branch: &str| {
+            if branch != "agent_a" {
+                return None;
+            }
+            Some(format!("pw-v{}", *auth_epoch.borrow()))
+        }));
+        let srv = PgWireServer::with_resolver(resolver)
+            .with_auth(auth)
+            .with_session_epoch(epoch_rx);
+        tokio::spawn(async move { srv.serve_listener(listener, &mut shutdown_rx).await });
+
+        // 1. Valid password connects cleanly
+        let (client, conn) = tokio_postgres::connect(
+            &format!("postgresql://postgres:pw-v1@127.0.0.1:{port}/postgres"),
+            NoTls,
+        )
+        .await
+        .unwrap();
+        let conn_task = tokio::spawn(conn);
+        let v: i64 = client.query_one("SELECT 1", &[]).await.unwrap().get(0);
+        assert_eq!(v, 1);
+
+        // 2. Trying to redirect to `main` via user suffix or options is rejected with 28P01
+        for bad_url in [
+            format!("postgresql://postgres%40main:pw-v1@127.0.0.1:{port}/postgres"),
+            format!(
+                "postgresql://postgres:pw-v1@127.0.0.1:{port}/postgres?options=-ckvist.branch%3Dmain"
+            ),
+            format!(
+                "postgresql://postgres:pw-v1@127.0.0.1:{port}/postgres?options=--endpoint%3Dmain"
+            ),
+        ] {
+            let err = tokio_postgres::connect(&bad_url, NoTls)
+                .await
+                .err()
+                .expect("cross-branch route on pinned listener must fail");
+            assert_eq!(err.code().map(|c| c.code()), Some("28P01"), "{bad_url}");
+        }
+
+        // 3. Rotating epoch immediately revokes the active connection and rejects the old password
+        epoch_tx.send(2).unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(3), conn_task)
+            .await
+            .expect("active session must close immediately on epoch rotation")
+            .unwrap();
+        assert!(ended.is_err());
+        assert!(client.query_one("SELECT 1", &[]).await.is_err());
+
+        let old_err = tokio_postgres::connect(
+            &format!("postgresql://postgres:pw-v1@127.0.0.1:{port}/postgres"),
+            NoTls,
+        )
+        .await
+        .err()
+        .expect("old password must fail after rotation");
+        assert_eq!(old_err.code().map(|c| c.code()), Some("28P01"));
+
+        let (client2, conn2) = tokio_postgres::connect(
+            &format!("postgresql://postgres:pw-v2@127.0.0.1:{port}/postgres"),
+            NoTls,
+        )
+        .await
+        .expect("new password must succeed after rotation");
+        tokio::spawn(conn2);
+        let v2: i64 = client2.query_one("SELECT 2", &[]).await.unwrap().get(0);
+        assert_eq!(v2, 2);
+
+        // 4. Deleting and recreating the branch invalidates the pinned listener
+        store.delete_branch("agent_a").unwrap();
+        store.create_branch("agent_a", "main").unwrap();
+        assert!(client2.query_one("SELECT 1", &[]).await.is_err());
+        let recreated_err = tokio_postgres::connect(
+            &format!("postgresql://postgres:pw-v2@127.0.0.1:{port}/postgres"),
+            NoTls,
+        )
+        .await
+        .err()
+        .expect("pinned listener must not open recreated branch");
+        assert_eq!(recreated_err.code().map(|c| c.code()), Some("28P01"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rotation_during_open_copy_and_mid_scram_revokes_without_committing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let clock = Arc::new(SimClock::new(1_700_000_000_000));
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (epoch_tx, epoch_rx) = watch::channel(1u64);
+
+        let srv = PgWireServer::new(store.clone()).with_session_epoch(epoch_rx);
+        tokio::spawn(async move { srv.serve_listener(listener, &mut shutdown_rx).await });
+
+        let mut raw = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let body = b"user\0postgres\0database\0postgres\0\0";
+        let mut startup = (body.len() as i32 + 8).to_be_bytes().to_vec();
+        startup.extend(196_608i32.to_be_bytes());
+        startup.extend(body);
+        raw.write_all(&startup).await.unwrap();
+
+        // Drain startup until ReadyForQuery ('Z')
+        async fn read_until(s: &mut tokio::net::TcpStream, stop: u8) -> Vec<(u8, Vec<u8>)> {
+            let mut out = Vec::new();
+            loop {
+                let kind = s.read_u8().await.unwrap();
+                let len = s.read_i32().await.unwrap() as usize;
+                let mut payload = vec![0u8; len - 4];
+                s.read_exact(&mut payload).await.unwrap();
+                out.push((kind, payload));
+                if kind == stop {
+                    return out;
+                }
+            }
+        }
+        async fn send_frame(s: &mut tokio::net::TcpStream, kind: u8, payload: &[u8]) {
+            let mut msg = vec![kind];
+            msg.extend((payload.len() as i32 + 4).to_be_bytes());
+            msg.extend(payload);
+            s.write_all(&msg).await.unwrap();
+        }
+
+        read_until(&mut raw, b'Z').await;
+        send_frame(&mut raw, b'Q', b"CREATE TABLE t (id INT PRIMARY KEY)\0").await;
+        read_until(&mut raw, b'Z').await;
+
+        // Start a batched `COPY t FROM STDIN; SELECT * FROM t` and stream a row
+        send_frame(&mut raw, b'Q', b"COPY t FROM STDIN; SELECT * FROM t\0").await;
+        read_until(&mut raw, b'G').await;
+        send_frame(&mut raw, b'd', b"1\n").await;
+
+        // Rotate password while COPY is open -> server must immediately send FATAL 57P01 and NOT commit!
+        epoch_tx.send(2).unwrap();
+        let msgs = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            read_until(&mut raw, b'E'),
+        )
+        .await
+        .expect("open COPY must be revoked immediately on password rotation");
+        let err_body = &msgs.last().unwrap().1;
+        let err_text = String::from_utf8_lossy(err_body);
+        assert!(
+            err_text.contains("57P01"),
+            "expected 57P01, got: {err_text}"
+        );
+        assert!(
+            !msgs.iter().any(|(k, _)| *k == b'D'),
+            "trailing SELECT must never execute after rotation"
+        );
+
+        let mut check_sess = kvist_sql::Session::new(store.clone(), "main");
+        let rows = check_sess.execute_sql("SELECT count(*) FROM t").unwrap();
+        assert_eq!(rows[0].rows[0][0], kvist_sql::Value::Int64(0));
+
+        // Mid-SCRAM handshake rotation race must also reject with 57P01!
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let (_s2, mut r2) = watch::channel(false);
+        let (e2_tx, e2_rx) = watch::channel(1u64);
+        let bump = Arc::new(e2_tx);
+        let auth = AuthMode::PerBranch(Arc::new(move |_| {
+            let _ = bump.send(2);
+            Some("race-pw".to_string())
+        }));
+        let srv2 = PgWireServer::new(store)
+            .with_auth(auth)
+            .with_session_epoch(e2_rx);
+        tokio::spawn(async move { srv2.serve_listener(listener2, &mut r2).await });
+
+        let race_err = tokio_postgres::connect(
+            &format!("postgresql://postgres:race-pw@127.0.0.1:{port2}/postgres"),
+            NoTls,
+        )
+        .await
+        .err()
+        .expect("mid-SCRAM rotation must reject login");
+        assert_eq!(race_err.code().map(|c| c.code()), Some("57P01"));
     }
 }

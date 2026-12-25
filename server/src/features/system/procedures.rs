@@ -125,7 +125,7 @@ pub async fn overview(ctx: Ctx<AppState>, _input: ()) -> RpcResult<SystemOvervie
         recent_events,
         auth_required: ctx.state.config.auth_required,
         proxy_tls_enabled: ctx.state.config.proxy_tls_enabled(),
-        postgres_password_required: false,
+        postgres_password_required: ctx.state.kvistdb.auth_enabled(),
         alert_webhook_configured: ctx.state.config.alert_webhook_url.is_some(),
         s3_credentials_configured: s3_credentials_configured(),
         disk_available_bytes: disk.as_ref().map(|d| d.available_bytes),

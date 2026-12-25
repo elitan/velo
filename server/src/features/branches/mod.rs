@@ -6,6 +6,7 @@ pub mod types;
 
 pub use procedures::{
     create_branch_inner, delete_branch_inner, list_branches_inner, reset_branch_inner,
+    rotate_branch_password_inner,
 };
 
 use northstack::{Cron, Jobs, Rpc};
@@ -29,6 +30,7 @@ pub fn rpc() -> Rpc<AppState> {
         .mutation("branches.updateExpiry", procedures::update_expiry)
         .mutation("branches.setProtected", procedures::set_protected)
         .mutation("branches.setDurable", procedures::set_durable)
+        .mutation("branches.rotatePassword", procedures::rotate_password)
 }
 
 pub fn jobs() -> Jobs<AppState> {

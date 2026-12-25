@@ -3,6 +3,7 @@ import {
   ClockIcon,
   EllipsisIcon,
   GitBranchPlusIcon,
+  KeyRoundIcon,
   PlayIcon,
   RotateCcwIcon,
   SearchIcon,
@@ -424,6 +425,12 @@ export function BranchMenu({ view, inHeader }: { view: BranchView; inHeader?: bo
           {branch.protected ? <ShieldOffIcon /> : <ShieldIcon />}
           {branch.protected ? "Unprotect" : "Protect"}
         </DropdownMenuItem>
+        {view.connection.password ? (
+          <DropdownMenuItem onSelect={() => openDialog({ kind: "rotate-password", view })}>
+            <KeyRoundIcon />
+            Rotate password
+          </DropdownMenuItem>
+        ) : null}
         {branch.isRoot ? null : (
           <>
             <DropdownMenuSeparator />

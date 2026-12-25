@@ -586,11 +586,26 @@ pub fn write_notification_response(buf: &mut BytesMut, pid: i32, channel: &str, 
 }
 
 pub fn write_error_response(buf: &mut BytesMut, sqlstate: &str, message: &str) {
+    write_severity_error_response(buf, "ERROR", sqlstate, message);
+}
+
+pub fn write_fatal_error_response(buf: &mut BytesMut, sqlstate: &str, message: &str) {
+    write_severity_error_response(buf, "FATAL", sqlstate, message);
+}
+
+fn write_severity_error_response(
+    buf: &mut BytesMut,
+    severity: &str,
+    sqlstate: &str,
+    message: &str,
+) {
     let mut p = Vec::with_capacity(32 + message.len());
     p.push(b'S');
-    p.extend_from_slice(b"ERROR\0");
+    p.extend_from_slice(severity.as_bytes());
+    p.push(0);
     p.push(b'V');
-    p.extend_from_slice(b"ERROR\0");
+    p.extend_from_slice(severity.as_bytes());
+    p.push(0);
     p.push(b'C');
     p.extend_from_slice(sqlstate.as_bytes());
     p.push(0);

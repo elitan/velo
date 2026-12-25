@@ -106,10 +106,12 @@ pub async fn list_roles(
     input: BranchObservabilityInput,
 ) -> RpcResult<ListRolesOutput> {
     require_auth(&ctx).await?;
-    let port = ensure_branch_running(&ctx.state, input.branch_id)
+    let ep = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    let roles = kdb::list_roles(port).await.map_err(map_kvist_err)?;
+    let roles = kdb::list_roles(ep.port, ep.password.as_deref())
+        .await
+        .map_err(map_kvist_err)?;
     Ok(ListRolesOutput { roles })
 }
 
@@ -128,11 +130,12 @@ pub async fn create_role(
         .map(ToString::to_string)
         .unwrap_or_else(generate_password);
 
-    let port = ensure_branch_running(&ctx.state, input.branch_id)
+    let ep = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
     kdb::create_role(
-        port,
+        ep.port,
+        ep.password.as_deref(),
         name,
         &password,
         input.superuser.unwrap_or(false),
@@ -172,10 +175,10 @@ pub async fn reset_role_password(
         .map(ToString::to_string)
         .unwrap_or_else(generate_password);
 
-    let port = ensure_branch_running(&ctx.state, input.branch_id)
+    let ep = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    kdb::reset_role_password(port, name, &password)
+    kdb::reset_role_password(ep.port, ep.password.as_deref(), name, &password)
         .await
         .map_err(map_kvist_err)?;
 
@@ -200,10 +203,10 @@ pub async fn delete_role(
     input: DeleteRoleInput,
 ) -> RpcResult<DeleteRoleOutput> {
     let actor = require_auth(&ctx).await?;
-    let port = ensure_branch_running(&ctx.state, input.branch_id)
+    let ep = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    kdb::delete_role(port, &input.name)
+    kdb::delete_role(ep.port, ep.password.as_deref(), &input.name)
         .await
         .map_err(map_kvist_err)?;
     record_audit(
@@ -222,10 +225,10 @@ pub async fn list_databases(
     input: BranchObservabilityInput,
 ) -> RpcResult<ListDatabasesOutput> {
     require_auth(&ctx).await?;
-    let port = ensure_branch_running(&ctx.state, input.branch_id)
+    let ep = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    let databases = kdb::list_databases_detailed(port)
+    let databases = kdb::list_databases_detailed(ep.port, ep.password.as_deref())
         .await
         .map_err(map_kvist_err)?;
     Ok(ListDatabasesOutput { databases })
@@ -238,12 +241,17 @@ pub async fn create_database(
     let actor = require_auth(&ctx).await?;
     let name = input.name.trim();
     ensure!(!name.is_empty(), "database name is required");
-    let port = ensure_branch_running(&ctx.state, input.branch_id)
+    let ep = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    kdb::create_database(port, name, input.owner.as_deref())
-        .await
-        .map_err(map_kvist_err)?;
+    kdb::create_database(
+        ep.port,
+        ep.password.as_deref(),
+        name,
+        input.owner.as_deref(),
+    )
+    .await
+    .map_err(map_kvist_err)?;
     record_audit(
         &ctx.state.db,
         &actor,
@@ -262,10 +270,10 @@ pub async fn delete_database(
     input: DeleteDatabaseInput,
 ) -> RpcResult<DeleteDatabaseOutput> {
     let actor = require_auth(&ctx).await?;
-    let port = ensure_branch_running(&ctx.state, input.branch_id)
+    let ep = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    kdb::delete_database(port, &input.name)
+    kdb::delete_database(ep.port, ep.password.as_deref(), &input.name)
         .await
         .map_err(map_kvist_err)?;
     record_audit(
@@ -297,18 +305,32 @@ async fn role_proxy_uri(
     .await?;
     let is_default = is_default_project(&state.db, project.id).await;
     let route_key = if is_default {
-        branch.slug
+        branch.slug.clone()
     } else {
         format!("{}/{}", project.slug, branch.slug)
     };
+    let encoded_route = crate::ops::percent_encode_uri_component(&route_key);
+    let encoded_role = crate::ops::percent_encode_uri_component(role_name);
+    let encoded_db = crate::ops::percent_encode_uri_component(&project.default_database);
+    // KvistDB authenticates every wire connection with the branch's SCRAM-SHA-256 password.
+    let effective_pw = state
+        .kvistdb
+        .branch_password(
+            &project.id.to_string(),
+            &branch.slug,
+            branch.password_version.max(1) as u64,
+        )
+        .map_err(map_kvist_err)?
+        .unwrap_or_else(|| password.to_string());
+    let encoded_pw = crate::ops::percent_encode_uri_component(&effective_pw);
     let sslmode = if state.config.proxy_tls_enabled() {
         "require"
     } else {
         "disable"
     };
     Ok(format!(
-        "postgresql://{role_name}%40{route_key}:{password}@{}:{}/{}?sslmode={sslmode}",
-        state.config.proxy_host, state.config.proxy_port, project.default_database
+        "postgresql://{encoded_role}%40{encoded_route}:{encoded_pw}@{}:{}/{encoded_db}?sslmode={sslmode}",
+        state.config.proxy_host, state.config.proxy_port
     ))
 }
 

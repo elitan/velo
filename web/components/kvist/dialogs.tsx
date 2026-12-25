@@ -9,7 +9,11 @@ import {
 import type { BranchView, Snapshot } from "northstack";
 import { CreateBackupDialog } from "./create-backup-dialog";
 import { CreateBranchDialog } from "./create-branch-dialog";
-import { DeleteBranchDialog, ResetBranchDialog } from "./branch-confirm-dialogs";
+import {
+  DeleteBranchDialog,
+  ResetBranchDialog,
+  RotatePasswordDialog,
+} from "./branch-confirm-dialogs";
 import { ExpiryDialog } from "./expiry-dialog";
 import { NewProjectDialog } from "./new-project-dialog";
 import { PanelBoundary } from "./panel-boundary";
@@ -20,6 +24,7 @@ export type DialogRequest =
   | { kind: "create-branch"; projectId: string; parentId?: string; snapshot?: Snapshot }
   | { kind: "reset-branch"; view: BranchView }
   | { kind: "delete-branch"; view: BranchView }
+  | { kind: "rotate-password"; view: BranchView }
   | { kind: "expiry"; view: BranchView }
   | { kind: "new-project" }
   | { kind: "create-backup"; projectId: string }
@@ -86,6 +91,8 @@ function DialogBody({
       return <ResetBranchDialog view={request.view} {...props} />;
     case "delete-branch":
       return <DeleteBranchDialog view={request.view} {...props} />;
+    case "rotate-password":
+      return <RotatePasswordDialog view={request.view} {...props} />;
     case "expiry":
       return <ExpiryDialog view={request.view} {...props} />;
     case "new-project":

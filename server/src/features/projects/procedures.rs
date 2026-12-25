@@ -46,15 +46,29 @@ pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListProjectsOutpu
             .filter(|b| b.status == BranchStatus::Stopped)
             .count() as i64;
         let root_branch = branches.into_iter().find(|b| b.is_root);
-        let root_connection = root_branch.as_ref().map(|b| {
-            build_connection_info(
-                &ctx.state.config,
-                &project.slug,
-                &b.slug,
-                &project.default_database,
-                is_default,
-            )
-        });
+        let root_connection = match root_branch.as_ref() {
+            Some(b) => {
+                let password = ctx
+                    .state
+                    .kvistdb
+                    .branch_password(
+                        &project.id.to_string(),
+                        &b.slug,
+                        b.password_version.max(1) as u64,
+                    )
+                    .map_err(map_kvist_err)?;
+                Some(build_connection_info(
+                    &ctx.state.config,
+                    &project.slug,
+                    &b.slug,
+                    &project.default_database,
+                    is_default,
+                    password,
+                    b.password_version,
+                ))
+            }
+            None => None,
+        };
 
         summaries.push(ProjectSummary {
             project,
@@ -102,15 +116,29 @@ pub async fn get(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<Project
         .filter(|b| b.status == BranchStatus::Stopped)
         .count() as i64;
     let root_branch = branches.into_iter().find(|b| b.is_root);
-    let root_connection = root_branch.as_ref().map(|b| {
-        build_connection_info(
-            &ctx.state.config,
-            &project.slug,
-            &b.slug,
-            &project.default_database,
-            is_default,
-        )
-    });
+    let root_connection = match root_branch.as_ref() {
+        Some(b) => {
+            let password = ctx
+                .state
+                .kvistdb
+                .branch_password(
+                    &project.id.to_string(),
+                    &b.slug,
+                    b.password_version.max(1) as u64,
+                )
+                .map_err(map_kvist_err)?;
+            Some(build_connection_info(
+                &ctx.state.config,
+                &project.slug,
+                &b.slug,
+                &project.default_database,
+                is_default,
+                password,
+                b.password_version,
+            ))
+        }
+        None => None,
+    };
 
     Ok(ProjectSummary {
         project,
@@ -179,12 +207,15 @@ pub async fn create_project_inner(
     let slot_id = created.slot_id;
     let port = created.handle.port;
     let create_ms = created.timings.total_ms;
+    let root_password = created.password;
+    let store_branch_id = created.store_branch_id as i64;
     let pg_version = "17".to_string();
 
     if seed_demo_data {
         let _ = execute_sql(
             port,
             "postgres",
+            root_password.as_deref(),
             "CREATE TABLE IF NOT EXISTS workspaces (
                 id SERIAL PRIMARY KEY,
                 slug TEXT NOT NULL UNIQUE,
@@ -240,8 +271,8 @@ pub async fn create_project_inner(
         r#"INSERT INTO branches
            (id, project_id, parent_branch_id, slug, name, is_root, protected, slot_id, status, clone_strategy,
             backend_port, last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,
-            expires_at, last_active_at, created_at, updated_at, durable)
-           VALUES ($1, $2, NULL, 'main', 'main', true, true, $3, $4, $5, $6, $7, NULL, 0, false, NULL, $8, $8, $8, true)
+            expires_at, last_active_at, created_at, updated_at, durable, store_branch_id)
+           VALUES ($1, $2, NULL, 'main', 'main', true, true, $3, $4, $5, $6, $7, NULL, 0, false, NULL, $8, $8, $8, true, $9)
            RETURNING *"#,
         root_branch_id,
         project_id,
@@ -250,7 +281,8 @@ pub async fn create_project_inner(
         strategy,
         port_i64,
         create_ms,
-        now
+        now,
+        store_branch_id
     )
     .fetch_one(&mut *tx)
     .await?;
@@ -286,6 +318,8 @@ pub async fn create_project_inner(
         &root_branch.slug,
         &project.default_database,
         is_default,
+        root_password,
+        root_branch.password_version,
     );
 
     Ok(CreateProjectOutput {
@@ -318,6 +352,25 @@ pub async fn delete(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<Dele
     .fetch_all(&ctx.state.db)
     .await?;
 
+    let was_default = is_default_project(&ctx.state.db, project.id).await;
+
+    // Delete the SQLite row first so concurrent list requests cannot reopen the deleted store.
+    // Clear self-referential parent_branch_id links first because `ON DELETE RESTRICT` blocks
+    // cascading `DELETE FROM projects` when child branches exist.
+    let mut tx = northstack::db::begin(&ctx.state.db).await?;
+    sqlx::query!(
+        r#"UPDATE branches SET parent_branch_id = NULL WHERE project_id = $1"#,
+        project.id
+    )
+    .execute(&mut *tx)
+    .await?;
+    let deleted = sqlx::query!(r#"DELETE FROM projects WHERE id = $1"#, project.id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0;
+    tx.commit().await?;
+
     for branch in &branches {
         ctx.state.routes.remove(&branch.id.to_string());
         let _ = ctx
@@ -336,12 +389,38 @@ pub async fn delete(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<Dele
             .kvistdb
             .delete_snapshot(&project.id.to_string(), &snap.slot_id);
     }
+    ctx.state
+        .kvistdb
+        .delete_project(&project.id.to_string())
+        .await;
 
-    let deleted = sqlx::query!(r#"DELETE FROM projects WHERE id = $1"#, project.id)
-        .execute(&ctx.state.db)
+    // If the default project was removed, promote the next oldest project's short route aliases
+    // and default branch immediately so advertised short URIs keep working without a restart.
+    if deleted
+        && was_default
+        && let Some(next_default) = sqlx::query_as!(
+            Project,
+            r#"SELECT * FROM projects ORDER BY created_at ASC LIMIT 1"#
+        )
+        .fetch_optional(&ctx.state.db)
         .await?
-        .rows_affected()
-        > 0;
+    {
+        let next_branches = sqlx::query_as!(
+            Branch,
+            r#"SELECT * FROM branches WHERE project_id = $1 ORDER BY is_root DESC, created_at ASC"#,
+            next_default.id
+        )
+        .fetch_all(&ctx.state.db)
+        .await?;
+        for b in &next_branches {
+            ctx.state
+                .routes
+                .upsert(build_branch_route(&next_default, b, true));
+            if b.is_root {
+                ctx.state.routes.set_default_branch(Some(b.id.to_string()));
+            }
+        }
+    }
 
     if deleted {
         record_audit(

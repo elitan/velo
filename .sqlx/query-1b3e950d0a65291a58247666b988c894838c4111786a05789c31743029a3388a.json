@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT project_id, slug, password_version, store_branch_id FROM branches WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "name": "project_id",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "name": "slug",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "name": "password_version",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "password_version"
+          }
+        }
+      },
+      {
+        "name": "store_branch_id",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "store_branch_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "1b3e950d0a65291a58247666b988c894838c4111786a05789c31743029a3388a"
+}

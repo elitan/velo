@@ -157,6 +157,9 @@ impl BranchRouteTable {
                 self.keys.remove_if(&key, |_, v| v == branch_id);
             }
         }
+        if self.default_branch_id.get().as_deref() == Some(branch_id) {
+            self.default_branch_id.set(None);
+        }
     }
 
     /// Resolve a route token (`acme/pr-42`, `acme.pr-42`, `pr-42`) or default branch.

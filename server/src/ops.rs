@@ -19,12 +19,35 @@ pub struct BranchConnectionInfo {
     pub proxy_host: String,
     pub proxy_port: u16,
     pub route_key: String,
-    /// Universal PostgreSQL URI (`postgresql://postgres%40<route>@host:port/db`).
+    /// Per-branch SCRAM-SHA-256 password (URL-safe base64), or `None` when DB auth is disabled.
+    pub password: Option<String>,
+    /// Monotonic rotation version for this branch's password.
+    pub password_version: i64,
+    /// Universal PostgreSQL URI (`postgresql://postgres%40<route>:<password>@host:port/db`).
     pub uri: String,
     /// Neon-compatible `options=endpoint=<route>` URI.
     pub neon_uri: String,
     /// Ready-to-paste `psql` CLI invocation.
     pub psql_command: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BranchEndpoint {
+    pub port: u16,
+    pub password: Option<String>,
+}
+
+/// Percent-encode any byte outside RFC 3986 unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`).
+pub fn percent_encode_uri_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 pub fn build_connection_info(
@@ -33,13 +56,16 @@ pub fn build_connection_info(
     branch_slug: &str,
     database: &str,
     is_default_project: bool,
+    password: Option<String>,
+    password_version: i64,
 ) -> BranchConnectionInfo {
     let route_key = if is_default_project {
         branch_slug.to_string()
     } else {
         format!("{project_slug}/{branch_slug}")
     };
-    let encoded_route = route_key.replace('/', "%2F");
+    let encoded_route = percent_encode_uri_component(&route_key);
+    let encoded_db = percent_encode_uri_component(database);
     let host = &config.proxy_host;
     let port = config.proxy_port;
     let sslmode = if config.proxy_tls_enabled() {
@@ -47,17 +73,23 @@ pub fn build_connection_info(
     } else {
         "disable"
     };
+    let pw_part = match &password {
+        Some(pw) => format!(":{}", percent_encode_uri_component(pw)),
+        None => String::new(),
+    };
     let uri = format!(
-        "postgresql://postgres%40{encoded_route}@{host}:{port}/{database}?sslmode={sslmode}"
+        "postgresql://postgres%40{encoded_route}{pw_part}@{host}:{port}/{encoded_db}?sslmode={sslmode}"
     );
     let neon_uri = format!(
-        "postgresql://postgres@{host}:{port}/{database}?sslmode={sslmode}&options=endpoint%3D{encoded_route}"
+        "postgresql://postgres{pw_part}@{host}:{port}/{encoded_db}?sslmode={sslmode}&options=endpoint%3D{encoded_route}"
     );
-    let psql_command = format!("psql \"{uri}\"");
+    let psql_command = format!("psql '{}'", uri.replace('\'', "'\\''"));
     BranchConnectionInfo {
         proxy_host: host.clone(),
         proxy_port: port,
         route_key,
+        password,
+        password_version,
         uri,
         neon_uri,
         psql_command,
@@ -119,26 +151,31 @@ pub async fn is_default_project(db: &SqlitePool, project_id: Uuid) -> bool {
         .unwrap_or(false)
 }
 
-/// Ensure a KvistDB branch has an active wire listener and return its live loopback port.
-pub async fn ensure_branch_running(state: &AppState, branch_id: Uuid) -> Result<u16> {
+/// Ensure a KvistDB branch has an active wire listener and return its loopback port + password.
+pub async fn ensure_branch_running(state: &AppState, branch_id: Uuid) -> Result<BranchEndpoint> {
     let bid = branch_id.to_string();
-
-    if let Some(handle) = state.kvistdb.get_handle(&bid) {
-        return Ok(handle.port);
-    }
-
     let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, branch_id)
         .fetch_optional(&state.db)
         .await
         .map_err(|e| KvistError::Runtime(format!("db error: {e}")))?
         .ok_or_else(|| KvistError::NotFound(format!("branch {branch_id} not found")))?;
 
+    let pid = branch.project_id.to_string();
+    let pw_version = branch.password_version.max(1) as u64;
+    let expected_store_id = branch.store_branch_id.and_then(|v| u64::try_from(v).ok());
+    let already_running = state.kvistdb.get_handle(&bid).is_some();
+
     let (port, wake_ms) = state
         .kvistdb
-        .ensure_branch_port(&branch.project_id.to_string(), &bid, &branch.slug)
+        .ensure_branch_port(&pid, &bid, &branch.slug, pw_version, expected_store_id)
         .await?;
-    mark_branch_running(state, branch_id, port, Some(wake_ms)).await?;
-    Ok(port)
+    if !already_running {
+        mark_branch_running(state, branch_id, port, Some(wake_ms)).await?;
+    }
+    let password = state
+        .kvistdb
+        .branch_password(&pid, &branch.slug, pw_version)?;
+    Ok(BranchEndpoint { port, password })
 }
 
 async fn mark_branch_running(
@@ -259,26 +296,42 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
         .await?;
 
         for mut branch in branches {
+            let expected_store_id = branch.store_branch_id.and_then(|v| u64::try_from(v).ok());
             match state
                 .kvistdb
                 .ensure_branch_port(
                     &project.id.to_string(),
                     &branch.id.to_string(),
                     &branch.slug,
+                    branch.password_version.max(1) as u64,
+                    expected_store_id,
                 )
                 .await
             {
                 Ok((port, wake_ms)) => {
+                    let store_bid = branch.store_branch_id.or_else(|| {
+                        state
+                            .kvistdb
+                            .store_branch_id(&project.id.to_string(), &branch.slug)
+                            .ok()
+                            .flatten()
+                            .map(|id| id as i64)
+                    });
+                    branch.store_branch_id = store_bid;
                     branch.status = BranchStatus::Running;
                     branch.backend_port = Some(i64::from(port));
                     let status = BranchStatus::Running;
                     let port_i64 = i64::from(port);
                     let now = Utc::now();
                     let _ = sqlx::query!(
-                        r#"UPDATE branches SET status = $1, backend_port = $2, last_wake_ms = $3, updated_at = $4 WHERE id = $5"#,
+                        r#"UPDATE branches
+                           SET status = $1, backend_port = $2, last_wake_ms = $3,
+                               store_branch_id = COALESCE(store_branch_id, $4), updated_at = $5
+                           WHERE id = $6"#,
                         status,
                         port_i64,
                         wake_ms,
+                        store_bid,
                         now,
                         branch.id
                     )

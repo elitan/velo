@@ -54,4 +54,4 @@ Start the server with `--no-password` to turn passwords off. Every client that c
 
 ## The full server
 
-The [full Kvist server](self-hosting.md) manages branches through its dashboard and REST API instead of these commands. **It does not have branch passwords yet**, so anyone who can reach its database port can open any branch. The dashboard can also compare and merge branches.
+The [full Kvist server](self-hosting.md) manages branches through its dashboard and REST API instead of these commands, using the same per-branch SCRAM-SHA-256 password and permanent branch ID isolation model (plus password rotation from the dashboard or `POST /api/v1/branches/{slug}/rotate-password`). The dashboard can also compare and merge branches.
