@@ -222,6 +222,39 @@
             "name": "durable"
           }
         }
+      },
+      {
+        "name": "password_version",
+        "ordinal": 20,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "password_version"
+          }
+        }
+      },
+      {
+        "name": "password_rotated_at",
+        "ordinal": 21,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "password_rotated_at"
+          }
+        }
+      },
+      {
+        "name": "store_branch_id",
+        "ordinal": 22,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "store_branch_id"
+          }
+        }
       }
     ],
     "parameters": {
@@ -247,7 +280,10 @@
       false,
       false,
       false,
-      false
+      false,
+      false,
+      true,
+      true
     ]
   },
   "hash": "690e331d7a1f591d4ab6f0eacf276acc95c0ccd0d9eaad74173dbcf706bb5a1f"

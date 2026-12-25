@@ -85,3 +85,38 @@ export function DeleteBranchDialog({ view, open, onOpenChange }: Props) {
     />
   );
 }
+
+export function RotatePasswordDialog({ view, open, onOpenChange }: Props) {
+  const { id, slug } = view.branch;
+  const rotate = api.branches.rotatePassword.useMutation({
+    onSuccess: ({ branch }) => {
+      onOpenChange(false);
+      toast.success(`Rotated password for ${slug} (v${branch.branch.passwordVersion})`, {
+        description: "Old credentials stopped working and open connections were dropped.",
+      });
+    },
+  });
+
+  return (
+    <ConfirmDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title={`Rotate password for ${slug}?`}
+      description={
+        <>
+          <p>
+            A new SCRAM-SHA-256 password will be generated for {slug}. The current connection string
+            stops working immediately.
+          </p>
+          <p>Open database connections to {slug} are dropped. Other branches are unaffected.</p>
+        </>
+      }
+      confirmLabel="Rotate password"
+      pendingLabel="Rotating…"
+      destructive
+      pending={rotate.isPending}
+      error={rotate.error?.message}
+      onConfirm={() => rotate.mutate({ id })}
+    />
+  );
+}

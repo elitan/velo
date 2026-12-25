@@ -38,6 +38,8 @@ const GSS_REQUEST_CODE: u32 = 80877104;
 const CANCEL_REQUEST_CODE: u32 = 80877102;
 const PROTOCOL_V3_0: u32 = 196608;
 const BRANCH_DELETED: &str = "this branch was deleted";
+const CREDENTIALS_ROTATED: &str = "branch password was rotated";
+const LISTENER_STOPPED: &str = "terminating connection: branch listener stopped";
 const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 /// Tight pre-login message size limit (SCRAM SASL messages are < 1 KiB).
 const MAX_AUTH_MESSAGE_LEN: usize = 64 * 1024;
@@ -83,6 +85,38 @@ impl StoreResolver for SingleStoreResolver {
             .branch_head(&branch)
             .map_err(|e| format!("branch \"{branch}\" not found: {e}"))?;
         Ok((self.store.clone(), branch))
+    }
+}
+
+/// Resolver pinned to one branch and its permanent store branch ID.
+///
+/// Unlike [`SingleStoreResolver`], startup route tokens cannot redirect the connection to
+/// another branch, and a branch deleted and recreated with the same name no longer matches
+/// `expected_branch_id`.
+pub struct PinnedBranchResolver {
+    pub store: KvistStore,
+    pub branch: String,
+    pub expected_branch_id: u64,
+}
+
+impl StoreResolver for PinnedBranchResolver {
+    fn resolve(
+        &self,
+        _database: &str,
+        _user: &str,
+        route_token: Option<&str>,
+    ) -> Result<(KvistStore, String), String> {
+        if let Some(tok) = route_token.filter(|s| !s.is_empty())
+            && !tok.eq_ignore_ascii_case(&self.branch)
+        {
+            return Err(format!("branch \"{tok}\" not permitted on this listener"));
+        }
+        match self.store.branch_id(&self.branch) {
+            Some(id) if id == self.expected_branch_id => {
+                Ok((self.store.clone(), self.branch.clone()))
+            }
+            _ => Err(format!("branch \"{}\" not found", self.branch)),
+        }
     }
 }
 
@@ -305,6 +339,7 @@ pub struct PgWireServer {
     login_timeout: Duration,
     max_connections: usize,
     hub: NotifyHub,
+    session_epoch: Option<watch::Receiver<u64>>,
 }
 
 /// Same as PostgreSQL's default `authentication_timeout`.
@@ -346,6 +381,7 @@ impl PgWireServer {
             login_timeout: LOGIN_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             hub,
+            session_epoch: None,
         }
     }
 
@@ -358,6 +394,7 @@ impl PgWireServer {
             login_timeout: LOGIN_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             hub,
+            session_epoch: None,
         }
     }
 
@@ -395,6 +432,13 @@ impl PgWireServer {
     /// Maximum concurrent connections accepted by this server.
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         self.max_connections = max_connections.max(1);
+        self
+    }
+
+    /// Watch a monotonic credential epoch for this listener. Whenever the value changes,
+    /// active sessions authenticated under an older epoch are terminated with SQLSTATE `57P01`.
+    pub fn with_session_epoch(mut self, epoch: watch::Receiver<u64>) -> Self {
+        self.session_epoch = Some(epoch);
         self
     }
 
@@ -443,11 +487,15 @@ impl PgWireServer {
                     let tls = self.tls.clone();
                     let login_timeout = self.login_timeout;
                     let hub = self.hub.clone();
+                    let shutdown_rx = shutdown.clone();
+                    let epoch_rx = self.session_epoch.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let login = log_in(stream, resolver, auth, tls);
+                        let login = log_in(stream, resolver, auth, tls, epoch_rx.clone());
                         let res = match tokio::time::timeout(login_timeout, login).await {
-                            Ok(Ok(Some(client))) => handle_connection(client, hub).await,
+                            Ok(Ok(Some(client))) => {
+                                handle_connection(client, hub, shutdown_rx, epoch_rx).await
+                            }
                             Ok(Ok(None)) => Ok(()),
                             Ok(Err(e)) => Err(e),
                             Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
@@ -1359,6 +1407,7 @@ struct Client {
     read_buf: BytesMut,
     session: Session,
     user: String,
+    login_epoch: Option<u64>,
 }
 
 /// Startup and authentication. `None` if the client was turned away or only sent a cancel request.
@@ -1367,6 +1416,7 @@ async fn log_in(
     resolver: Arc<dyn StoreResolver>,
     auth: AuthMode,
     tls: Option<TlsAcceptor>,
+    mut epoch_rx: Option<watch::Receiver<u64>>,
 ) -> std::io::Result<Option<Client>> {
     let Some(Startup {
         mut stream,
@@ -1382,8 +1432,9 @@ async fn log_in(
     let mut out = BytesMut::with_capacity(4096);
     let mut read_buf = BytesMut::with_capacity(16 * 1024);
 
-    // Read the branch id before the password: if the branch is replaced during the handshake, the
-    // id no longer matches below and the old password does not open the new branch.
+    // Read the branch id and credential epoch before the password: if the branch is replaced or
+    // its password is rotated during the handshake, the check below rejects the stale login.
+    let login_epoch = epoch_rx.as_mut().map(|rx| *rx.borrow_and_update());
     let resolved = resolver
         .resolve(&database, &user, route_token.as_deref())
         .map(|(store, branch)| {
@@ -1406,12 +1457,9 @@ async fn log_in(
         )),
     };
     if let Some(expected_pw) = expected_pw {
+        let auth_failed = format!("password authentication failed for user \"{user}\"");
         let Some(expected_pw) = expected_pw else {
-            write_error_response(
-                &mut out,
-                "28P01",
-                &format!("password authentication failed for user \"{user}\""),
-            );
+            write_fatal_error_response(&mut out, "28P01", &auth_failed);
             stream.write_all(&out).await?;
             return Ok(None);
         };
@@ -1427,8 +1475,8 @@ async fn log_in(
         let (scram, server_first) = match ScramServerState::handle_initial(&expected_pw, &init_body)
         {
             Ok(pair) => pair,
-            Err(msg) => {
-                write_error_response(&mut out, "28P01", &msg);
+            Err(_) => {
+                write_fatal_error_response(&mut out, "28P01", &auth_failed);
                 stream.write_all(&out).await?;
                 return Ok(None);
             }
@@ -1445,11 +1493,7 @@ async fn log_in(
         let server_final = match scram.handle_final(&final_body) {
             Ok(sf) => sf,
             Err(_) => {
-                write_error_response(
-                    &mut out,
-                    "28P01",
-                    &format!("password authentication failed for user \"{user}\""),
-                );
+                write_fatal_error_response(&mut out, "28P01", &auth_failed);
                 stream.write_all(&out).await?;
                 return Ok(None);
             }
@@ -1460,7 +1504,7 @@ async fn log_in(
     let (store, branch, branch_id) = match resolved {
         Ok(found) => found,
         Err(msg) => {
-            write_error_response(&mut out, "3D000", &msg);
+            write_fatal_error_response(&mut out, "3D000", &msg);
             stream.write_all(&out).await?;
             return Ok(None);
         }
@@ -1485,7 +1529,7 @@ async fn log_in(
         } else if database.eq_ignore_ascii_case(&branch) {
             "postgres".to_string()
         } else {
-            write_error_response(
+            write_fatal_error_response(
                 &mut out,
                 "3D000",
                 &format!("database \"{database}\" does not exist"),
@@ -1497,7 +1541,14 @@ async fn log_in(
 
     let mut session = Session::new_for_database(store, branch, active_db);
     if branch_id.is_none() || session.branch_id() != branch_id {
-        write_error_response(&mut out, "57P01", BRANCH_DELETED);
+        write_fatal_error_response(&mut out, "57P01", BRANCH_DELETED);
+        stream.write_all(&out).await?;
+        return Ok(None);
+    }
+    if let (Some(expected), Some(rx)) = (login_epoch, &epoch_rx)
+        && *rx.borrow() != expected
+    {
+        write_fatal_error_response(&mut out, "57P01", CREDENTIALS_ROTATED);
         stream.write_all(&out).await?;
         return Ok(None);
     }
@@ -1508,7 +1559,7 @@ async fn log_in(
             is_local: false,
         };
         if let Err(e) = session.execute_stmt(&set, &[]) {
-            write_error_response(&mut out, e.sqlstate(), &e.to_string());
+            write_fatal_error_response(&mut out, e.sqlstate(), &e.to_string());
             stream.write_all(&out).await?;
             return Ok(None);
         }
@@ -1520,6 +1571,7 @@ async fn log_in(
         read_buf,
         session,
         user,
+        login_epoch,
     }))
 }
 
@@ -1544,7 +1596,7 @@ async fn run_simple(
     }
     let qr = run_statement(session, stmt, &[]).await?;
     sync_listener_tx_stmt(listener, session, stmt, &qr.command_tag);
-    if !qr.columns.is_empty() {
+    if !qr.columns.is_empty() || !qr.rows.is_empty() || qr.command_tag.starts_with("SELECT") {
         write_row_description(out, &qr.columns, &[0]);
     }
     write_result(out, &qr, &qr.columns, &[0])?;
@@ -1679,15 +1731,23 @@ fn write_result(
     Ok(())
 }
 
+enum CopyOutcome {
+    Done(SqlResult<()>),
+    Disconnected,
+    Revoked(&'static str),
+}
+
 /// `COPY ... FROM STDIN`. Streams complete lines in bounded chunks inside an implicit or active
 /// transaction so large inputs cannot OOM the server while preserving full atomicity.
-/// Returns `None` if the client disconnected before it was done.
 async fn copy_in(
     (stream, read_buf, read_pos): (&mut WireStream, &mut BytesMut, &mut usize),
     session: &mut Session,
     stmt: &Statement,
     out: &mut BytesMut,
-) -> std::io::Result<Option<SqlResult<()>>> {
+    shutdown_rx: &mut watch::Receiver<bool>,
+    epoch_rx: &mut Option<watch::Receiver<u64>>,
+    login_epoch: Option<u64>,
+) -> std::io::Result<CopyOutcome> {
     let Statement::CopyFromStdin {
         schema,
         table,
@@ -1695,7 +1755,9 @@ async fn copy_in(
         delimiter,
     } = stmt
     else {
-        return Ok(Some(Err(SqlError::internal("not a COPY statement"))));
+        return Ok(CopyOutcome::Done(Err(SqlError::internal(
+            "not a COPY statement",
+        ))));
     };
     let found = session
         .check_not_aborted()
@@ -1710,7 +1772,7 @@ async fn copy_in(
         Ok(t) => columns.as_ref().map_or(t.columns.len(), Vec::len),
         Err(e) => {
             session.fail_transaction();
-            return Ok(Some(Err(e)));
+            return Ok(CopyOutcome::Done(Err(e)));
         }
     };
     write_copy_in_response(out, ncols);
@@ -1727,7 +1789,7 @@ async fn copy_in(
             &[],
         )
     {
-        return Ok(Some(Err(e)));
+        return Ok(CopyOutcome::Done(Err(e)));
     }
 
     let mut pending = Vec::with_capacity(64 * 1024);
@@ -1770,14 +1832,40 @@ async fn copy_in(
     };
 
     loop {
-        let Some((kind, start, end)) = next_pg_frame(stream, read_buf, read_pos).await? else {
+        let frame = tokio::select! {
+            biased;
+            reason = wait_session_revoked(shutdown_rx, epoch_rx, login_epoch) => {
+                if started_implicit {
+                    let _ = session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
+                } else {
+                    session.fail_transaction();
+                }
+                let effective = if !session.is_branch_current() {
+                    BRANCH_DELETED
+                } else {
+                    reason
+                };
+                return Ok(CopyOutcome::Revoked(effective));
+            }
+            res = next_pg_frame(stream, read_buf, read_pos) => res?,
+        };
+        let Some((kind, start, end)) = frame else {
             if started_implicit {
                 let _ = session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
             } else {
                 session.fail_transaction();
             }
-            return Ok(None);
+            return Ok(CopyOutcome::Disconnected);
         };
+        if let Some(reason) = current_revocation_reason(session, shutdown_rx, epoch_rx, login_epoch)
+        {
+            if started_implicit {
+                let _ = session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
+            } else {
+                session.fail_transaction();
+            }
+            return Ok(CopyOutcome::Revoked(reason));
+        }
         match kind {
             b'd' => {
                 let frame = &read_buf[start..end];
@@ -1821,6 +1909,15 @@ async fn copy_in(
         }
     }
 
+    if let Some(reason) = current_revocation_reason(session, shutdown_rx, epoch_rx, login_epoch) {
+        if started_implicit {
+            let _ = session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
+        } else {
+            session.fail_transaction();
+        }
+        return Ok(CopyOutcome::Revoked(reason));
+    }
+
     if copy_err.is_none() && !pending.is_empty() {
         if let Err(e) = flush_chunk(session, &pending, &mut total_copied, &mut saw_eod) {
             copy_err = Some(e);
@@ -1833,25 +1930,112 @@ async fn copy_in(
         } else {
             session.fail_transaction();
         }
-        return Ok(Some(Err(e)));
+        return Ok(CopyOutcome::Done(Err(e)));
+    }
+
+    if let Some(reason) = current_revocation_reason(session, shutdown_rx, epoch_rx, login_epoch) {
+        if started_implicit {
+            let _ = session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
+        } else {
+            session.fail_transaction();
+        }
+        return Ok(CopyOutcome::Revoked(reason));
     }
 
     if started_implicit {
         if let Err(e) = commit(session).await {
             let _ = session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
-            return Ok(Some(Err(e)));
+            return Ok(CopyOutcome::Done(Err(e)));
         }
     }
     write_command_complete(out, &format!("COPY {total_copied}"));
-    Ok(Some(Ok(())))
+    Ok(CopyOutcome::Done(Ok(())))
 }
 
-async fn handle_connection(client: Client, hub: NotifyHub) -> std::io::Result<()> {
+fn session_revocation_reason(
+    shutdown_rx: &watch::Receiver<bool>,
+    epoch_rx: &Option<watch::Receiver<u64>>,
+    login_epoch: Option<u64>,
+) -> Option<&'static str> {
+    if let (Some(expected), Some(rx)) = (login_epoch, epoch_rx)
+        && *rx.borrow() != expected
+    {
+        return Some(CREDENTIALS_ROTATED);
+    }
+    if *shutdown_rx.borrow() {
+        return Some(LISTENER_STOPPED);
+    }
+    None
+}
+
+fn current_revocation_reason(
+    session: &Session,
+    shutdown_rx: &watch::Receiver<bool>,
+    epoch_rx: &Option<watch::Receiver<u64>>,
+    login_epoch: Option<u64>,
+) -> Option<&'static str> {
+    if !session.is_branch_current() {
+        return Some(BRANCH_DELETED);
+    }
+    session_revocation_reason(shutdown_rx, epoch_rx, login_epoch)
+}
+
+async fn wait_session_revoked(
+    shutdown_rx: &mut watch::Receiver<bool>,
+    epoch_rx: &mut Option<watch::Receiver<u64>>,
+    login_epoch: Option<u64>,
+) -> &'static str {
+    if let Some(reason) = session_revocation_reason(shutdown_rx, epoch_rx, login_epoch) {
+        return reason;
+    }
+    loop {
+        if let Some(rx) = epoch_rx.as_mut() {
+            tokio::select! {
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        return LISTENER_STOPPED;
+                    }
+                }
+                res = rx.changed() => {
+                    if res.is_err() {
+                        return LISTENER_STOPPED;
+                    }
+                    if let Some(expected) = login_epoch
+                        && *rx.borrow() != expected
+                    {
+                        return CREDENTIALS_ROTATED;
+                    }
+                }
+            }
+        } else {
+            let res = shutdown_rx.changed().await;
+            if res.is_err() || *shutdown_rx.borrow() {
+                return LISTENER_STOPPED;
+            }
+        }
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn handle_connection(
+    client: Client,
+    hub: NotifyHub,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut epoch_rx: Option<watch::Receiver<u64>>,
+) -> std::io::Result<()> {
     let Client {
         mut stream,
         mut read_buf,
         mut session,
         user,
+        login_epoch,
     } = client;
     let mut out = BytesMut::with_capacity(4096);
 
@@ -1872,6 +2056,22 @@ async fn handle_connection(client: Client, hub: NotifyHub) -> std::io::Result<()
     write_ready_for_query(&mut out, b'I');
     stream.write_all(&out).await?;
     out.clear();
+
+    let _ = shutdown_rx.borrow_and_update();
+    if let Some(rx) = epoch_rx.as_mut() {
+        let _ = rx.borrow_and_update();
+    }
+
+    // Cancel any running query immediately if this session is revoked (rotation or listener stop).
+    let _revoke_canceller = {
+        let interrupt = session.interrupt();
+        let mut s_rx = shutdown_rx.clone();
+        let mut e_rx = epoch_rx.clone();
+        AbortOnDrop(tokio::spawn(async move {
+            let _ = wait_session_revoked(&mut s_rx, &mut e_rx, login_epoch).await;
+            interrupt.cancel();
+        }))
+    };
 
     let mut prepared: HashMap<String, Arc<PreparedStmt>> = HashMap::new();
     let mut last_stmt_name = String::new();
@@ -1894,6 +2094,17 @@ async fn handle_connection(client: Client, hub: NotifyHub) -> std::io::Result<()
         let (msg_type, body_start, body_end) = if let Some(notify_rx) = &mut listener.rx {
             tokio::select! {
                 biased;
+                reason = wait_session_revoked(&mut shutdown_rx, &mut epoch_rx, login_epoch) => {
+                    let effective = if !session.is_branch_current() {
+                        BRANCH_DELETED
+                    } else {
+                        reason
+                    };
+                    out.clear();
+                    write_fatal_error_response(&mut out, "57P01", effective);
+                    let _ = stream.write_all(&out).await;
+                    break;
+                }
                 msg_res = next_pg_frame(&mut stream, &mut read_buf, &mut read_pos) => {
                     match msg_res {
                         Ok(Some(msg)) => msg,
@@ -1908,7 +2119,7 @@ async fn handle_connection(client: Client, hub: NotifyHub) -> std::io::Result<()
                 }
                 notif = notify_rx.recv() => {
                     if !session.is_branch_current() {
-                        write_error_response(&mut out, "57P01", BRANCH_DELETED);
+                        write_fatal_error_response(&mut out, "57P01", BRANCH_DELETED);
                         stream.write_all(&out).await?;
                         break;
                     }
@@ -1950,21 +2161,41 @@ async fn handle_connection(client: Client, hub: NotifyHub) -> std::io::Result<()
                 }
             }
         } else {
-            match next_pg_frame(&mut stream, &mut read_buf, &mut read_pos).await {
-                Ok(Some(msg)) => msg,
-                Ok(None) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    write_error_response(&mut out, "08P01", "invalid message length");
-                    stream.write_all(&out).await?;
+            tokio::select! {
+                biased;
+                reason = wait_session_revoked(&mut shutdown_rx, &mut epoch_rx, login_epoch) => {
+                    let effective = if !session.is_branch_current() {
+                        BRANCH_DELETED
+                    } else {
+                        reason
+                    };
+                    out.clear();
+                    write_fatal_error_response(&mut out, "57P01", effective);
+                    let _ = stream.write_all(&out).await;
                     break;
                 }
-                Err(e) => return Err(e),
+                msg_res = next_pg_frame(&mut stream, &mut read_buf, &mut read_pos) => {
+                    match msg_res {
+                        Ok(Some(msg)) => msg,
+                        Ok(None) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                            write_error_response(&mut out, "08P01", "invalid message length");
+                            stream.write_all(&out).await?;
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             }
         };
-        // `out` can hold rows read by an earlier message, possibly after the branch was replaced.
-        if msg_type != b'X' && !session.is_branch_current() {
+        // `out` can hold rows read by an earlier message, possibly after the branch was replaced
+        // or its password was rotated.
+        if msg_type != b'X'
+            && let Some(reason) =
+                current_revocation_reason(&session, &shutdown_rx, &epoch_rx, login_epoch)
+        {
             out.clear();
-            write_error_response(&mut out, "57P01", BRANCH_DELETED);
+            write_fatal_error_response(&mut out, "57P01", reason);
             stream.write_all(&out).await?;
             break;
         }
@@ -2038,6 +2269,21 @@ async fn handle_connection(client: Client, hub: NotifyHub) -> std::io::Result<()
                 }
                 let mut q_failed = false;
                 for stmt in &stmts {
+                    if let Some(reason) =
+                        current_revocation_reason(&session, &shutdown_rx, &epoch_rx, login_epoch)
+                    {
+                        if q_implicit_tx {
+                            let _ = session.execute_stmt(
+                                &Statement::Rollback { to_savepoint: None },
+                                &[],
+                            );
+                            listener.rollback();
+                        }
+                        out.clear();
+                        write_fatal_error_response(&mut out, "57P01", reason);
+                        let _ = stream.write_all(&out).await;
+                        return Ok(());
+                    }
                     if q_implicit_tx {
                         match stmt {
                             Statement::Begin { .. } => {
@@ -2052,11 +2298,26 @@ async fn handle_connection(client: Client, hub: NotifyHub) -> std::io::Result<()
                     }
                     let res = if let Statement::CopyFromStdin { .. } = stmt {
                         let frames = (&mut stream, &mut read_buf, &mut read_pos);
-                        let Some(res) = copy_in(frames, &mut session, stmt, &mut out).await? else {
-                            // The client disconnected before finishing: store nothing.
-                            return Ok(());
-                        };
-                        res
+                        match copy_in(
+                            frames,
+                            &mut session,
+                            stmt,
+                            &mut out,
+                            &mut shutdown_rx,
+                            &mut epoch_rx,
+                            login_epoch,
+                        )
+                        .await?
+                        {
+                            CopyOutcome::Done(res) => res,
+                            CopyOutcome::Disconnected => return Ok(()),
+                            CopyOutcome::Revoked(reason) => {
+                                out.clear();
+                                write_fatal_error_response(&mut out, "57P01", reason);
+                                let _ = stream.write_all(&out).await;
+                                return Ok(());
+                            }
+                        }
                     } else {
                         run_simple(&mut session, &mut listener, stmt, &mut out).await
                     };
@@ -2080,6 +2341,21 @@ async fn handle_connection(client: Client, hub: NotifyHub) -> std::io::Result<()
                         }
                         break;
                     }
+                }
+                if let Some(reason) =
+                    current_revocation_reason(&session, &shutdown_rx, &epoch_rx, login_epoch)
+                {
+                    if q_implicit_tx {
+                        let _ = session.execute_stmt(
+                            &Statement::Rollback { to_savepoint: None },
+                            &[],
+                        );
+                        listener.rollback();
+                    }
+                    out.clear();
+                    write_fatal_error_response(&mut out, "57P01", reason);
+                    let _ = stream.write_all(&out).await;
+                    return Ok(());
                 }
                 if !q_failed && q_implicit_tx {
                     match commit(&mut session).await {
@@ -2504,10 +2780,26 @@ async fn handle_connection(client: Client, hub: NotifyHub) -> std::io::Result<()
 
                 let res = if let Statement::CopyFromStdin { .. } = &ps.stmt {
                     let frames = (&mut stream, &mut read_buf, &mut read_pos);
-                    let Some(res) = copy_in(frames, &mut session, &ps.stmt, &mut out).await? else {
-                        return Ok(());
-                    };
-                    res
+                    match copy_in(
+                        frames,
+                        &mut session,
+                        &ps.stmt,
+                        &mut out,
+                        &mut shutdown_rx,
+                        &mut epoch_rx,
+                        login_epoch,
+                    )
+                    .await?
+                    {
+                        CopyOutcome::Done(res) => res,
+                        CopyOutcome::Disconnected => return Ok(()),
+                        CopyOutcome::Revoked(reason) => {
+                            out.clear();
+                            write_fatal_error_response(&mut out, "57P01", reason);
+                            let _ = stream.write_all(&out).await;
+                            return Ok(());
+                        }
+                    }
                 } else {
                     run_portal(&mut session, &mut listener, portal, max_rows, &mut out).await
                 };
@@ -2517,6 +2809,14 @@ async fn handle_connection(client: Client, hub: NotifyHub) -> std::io::Result<()
                 ) {
                     portals.clear();
                     unnamed_portal = None;
+                }
+                if let Some(reason) =
+                    current_revocation_reason(&session, &shutdown_rx, &epoch_rx, login_epoch)
+                {
+                    out.clear();
+                    write_fatal_error_response(&mut out, "57P01", reason);
+                    let _ = stream.write_all(&out).await;
+                    return Ok(());
                 }
                 if let Err(e) = res {
                     write_error_response(&mut out, e.sqlstate(), &e.to_string());
@@ -2702,15 +3002,15 @@ async fn read_startup(
                         "database" => database = v,
                         "options" => {
                             for tok in v.split_whitespace() {
-                                if let Some(br) = tok
+                                // `-c name=value`, `-cname=value` or `--name=value`
+                                let opt = tok.trim_start_matches("--").trim_start_matches("-c");
+                                if let Some(br) = opt
                                     .strip_prefix("endpoint=")
-                                    .or_else(|| tok.strip_prefix("kvist.branch="))
+                                    .or_else(|| opt.strip_prefix("kvist.branch="))
                                     && !br.is_empty()
                                 {
                                     route = Some(br.to_string());
                                 }
-                                // `-c name=value`, `-cname=value` or `--name=value`
-                                let opt = tok.trim_start_matches("--").trim_start_matches("-c");
                                 if let Some((name, value)) = opt.split_once('=')
                                     && STARTUP_SETTINGS.contains(&name)
                                 {
@@ -3119,13 +3419,22 @@ fn infer_describe_type(
             when_then,
             else_expr,
             ..
-        } => when_then
-            .iter()
-            .map(|(_, t)| t)
-            .chain(else_expr.as_deref())
-            .find(|e| !matches!(e, Expr::Literal(Value::Null)))
-            .map(|e| infer_describe_type(session, snap, e, tbl_cols))
-            .unwrap_or(DataType::Text),
+        } => {
+            let mut acc: Option<DataType> = None;
+            for e in when_then
+                .iter()
+                .map(|(_, t)| t)
+                .chain(else_expr.as_deref())
+                .filter(|e| !matches!(e, Expr::Literal(Value::Null)))
+            {
+                let dt = infer_describe_type(session, snap, e, tbl_cols);
+                acc = Some(match acc {
+                    None => dt,
+                    Some(prev) => promote_describe_type(prev, dt),
+                });
+            }
+            acc.unwrap_or(DataType::Text)
+        }
         Expr::Subscript { expr: arr, .. } => {
             match infer_describe_type(session, snap, arr, tbl_cols) {
                 DataType::Array(inner) => *inner,
@@ -3208,20 +3517,64 @@ fn infer_describe_type(
             | "pg_try_advisory_lock"
             | "pg_try_advisory_xact_lock"
             | "pg_advisory_unlock"
+            | "has_schema_privilege"
+            | "has_table_privilege"
+            | "has_database_privilege"
+            | "has_sequence_privilege"
+            | "has_function_privilege"
+            | "pg_function_is_visible"
+            | "pg_collation_is_visible"
             | "fts_match"
             | "bool_and"
             | "bool_or"
             | "kvist_unregister_read_set" => DataType::Bool,
             "now" | "pg_postmaster_start_time" => DataType::Timestamptz,
             "gen_random_uuid" | "uuidv7" => DataType::Uuid,
-            "greatest" | "least" | "coalesce" | "nullif" => args
-                .iter()
-                .find(|a| !matches!(a, Expr::Literal(Value::Null)))
+            "nullif" => args
+                .first()
                 .map(|a| infer_describe_type(session, snap, a, tbl_cols))
                 .unwrap_or(DataType::Text),
+            "greatest" | "least" | "coalesce" => {
+                let mut acc: Option<DataType> = None;
+                for a in args
+                    .iter()
+                    .filter(|a| !matches!(a, Expr::Literal(Value::Null)))
+                {
+                    let dt = infer_describe_type(session, snap, a, tbl_cols);
+                    acc = Some(match acc {
+                        None => dt,
+                        Some(prev) => promote_describe_type(prev, dt),
+                    });
+                }
+                acc.unwrap_or(DataType::Text)
+            }
             _ => DataType::Text,
         },
         _ => DataType::Text,
+    }
+}
+
+fn promote_describe_type(a: DataType, b: DataType) -> DataType {
+    if a == b {
+        return a;
+    }
+    match (&a, &b) {
+        (DataType::Int2, DataType::Int4) | (DataType::Int4, DataType::Int2) => DataType::Int4,
+        (DataType::Int2 | DataType::Int4, DataType::Int8)
+        | (DataType::Int8, DataType::Int2 | DataType::Int4) => DataType::Int8,
+        (DataType::Int2 | DataType::Int4 | DataType::Int8, DataType::Numeric)
+        | (DataType::Numeric, DataType::Int2 | DataType::Int4 | DataType::Int8) => {
+            DataType::Numeric
+        }
+        (
+            DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric | DataType::Float4,
+            DataType::Float4 | DataType::Float8,
+        )
+        | (
+            DataType::Float4 | DataType::Float8,
+            DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric | DataType::Float4,
+        ) => DataType::Float8,
+        _ => a,
     }
 }
 

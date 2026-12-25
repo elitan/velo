@@ -38,7 +38,10 @@ jobs:
       - name: Install web dependencies
         run: cd web && bun install --frozen-lockfile
 
-      - name: Run northstack CI verification
+      - name: Install SDK dependencies
+        run: cd packages && bun install --frozen-lockfile
+
+      - name: Run northstack CI verification (Rust, web, SDK & ORM compatibility)
         env:
           DATABASE_URL: sqlite:data/ci.db
         run: just ci

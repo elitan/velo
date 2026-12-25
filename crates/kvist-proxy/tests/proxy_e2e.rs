@@ -1,5 +1,6 @@
 //! End-to-end integration tests for Kvist's single-port PostgreSQL wire proxy
-//! paired with native Rust KvistDB branches via `kvist-db`.
+//! paired with native Rust KvistDB branches via `kvist-db`, including per-branch SCRAM-SHA-256
+//! password isolation and anti-enumeration checks.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,6 +24,7 @@ struct TestController {
     kvistdb: Arc<KvistDbManager>,
     project_id: String,
     slugs: DashMap<String, String>,
+    versions: DashMap<String, u64>,
 }
 
 #[async_trait]
@@ -33,9 +35,14 @@ impl BranchLifecycleController for TestController {
             .get(branch_id)
             .map(|v| v.value().clone())
             .ok_or_else(|| kvist_core::KvistError::NotFound(branch_id.to_string()))?;
+        let ver = self
+            .versions
+            .get(branch_id)
+            .map(|v| *v.value())
+            .unwrap_or(1);
         let (port, wake_ms) = self
             .kvistdb
-            .ensure_branch_port(&self.project_id, branch_id, &slug)
+            .ensure_branch_port(&self.project_id, branch_id, &slug, ver, None)
             .await?;
         Ok(WakeOutcome {
             backend_port: port,
@@ -74,6 +81,7 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
         kvistdb: Arc::clone(&kvistdb),
         project_id: "proj-acme".into(),
         slugs: DashMap::new(),
+        versions: DashMap::new(),
     });
 
     // Boot root `main` branch + seed data
@@ -81,10 +89,12 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
         .create_root_branch("proj-acme", "b-main")
         .await
         .unwrap();
+    let main_pw = main_branch.password.clone().expect("main password");
     controller.slugs.insert("b-main".into(), "main".into());
     execute_sql(
         main_branch.handle.port,
         "postgres",
+        Some(&main_pw),
         "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'from-main');",
         Duration::from_secs(10),
     )
@@ -96,10 +106,13 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
         .create_branch("proj-acme", "b-feat", "feat-x", "main")
         .await
         .unwrap();
+    let feat_pw = feat.password.clone().expect("feat password");
+    assert_ne!(main_pw, feat_pw);
     controller.slugs.insert("b-feat".into(), "feat-x".into());
     execute_sql(
         feat.handle.port,
         "postgres",
+        Some(&feat_pw),
         "UPDATE notes SET body = 'from-feat-x' WHERE id = 1;",
         Duration::from_secs(10),
     )
@@ -152,16 +165,19 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
         let _ = server.serve_listener(listener, proxy_shutdown).await;
     });
 
-    // 1. Default route -> `main`
-    let main_url = format!("host=127.0.0.1 port={proxy_port} user=postgres dbname=postgres");
+    // 1. Default route -> `main` with main's password
+    let main_url = format!(
+        "host=127.0.0.1 port={proxy_port} user=postgres password={main_pw} dbname=postgres"
+    );
     assert_eq!(
         query_via_proxy(&main_url, "SELECT body FROM notes WHERE id = 1").await,
         "from-main"
     );
 
-    // 2. `user@branch` route -> `feat-x`
-    let user_suffix_url =
-        format!("host=127.0.0.1 port={proxy_port} user=postgres@feat-x dbname=postgres");
+    // 2. `user@branch` route -> `feat-x` with feat-x's password
+    let user_suffix_url = format!(
+        "host=127.0.0.1 port={proxy_port} user=postgres@feat-x password={feat_pw} dbname=postgres"
+    );
     assert_eq!(
         query_via_proxy(&user_suffix_url, "SELECT body FROM notes WHERE id = 1").await,
         "from-feat-x"
@@ -169,12 +185,37 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
 
     // 3. Neon-style `options=endpoint=acme/feat-x` route -> `feat-x`
     let neon_url = format!(
-        "host=127.0.0.1 port={proxy_port} user=postgres dbname=postgres options='endpoint=acme/feat-x'"
+        "host=127.0.0.1 port={proxy_port} user=postgres password={feat_pw} dbname=postgres options='endpoint=acme/feat-x'"
     );
     assert_eq!(
         query_via_proxy(&neon_url, "SELECT body FROM notes WHERE id = 1").await,
         "from-feat-x"
     );
+
+    // 3b. Cross-branch credential rejection & anti-enumeration (unknown branch -> 28P01, not 3D000!)
+    for bad_url in [
+        format!(
+            "host=127.0.0.1 port={proxy_port} user=postgres password={feat_pw} dbname=postgres"
+        ),
+        format!(
+            "host=127.0.0.1 port={proxy_port} user=postgres@main password={feat_pw} dbname=postgres"
+        ),
+        format!(
+            "host=127.0.0.1 port={proxy_port} user=postgres@feat-x password={main_pw} dbname=postgres"
+        ),
+        format!(
+            "host=127.0.0.1 port={proxy_port} user=postgres@no-such-branch password={feat_pw} dbname=postgres"
+        ),
+        format!(
+            "host=127.0.0.1 port={proxy_port} user=postgres password={feat_pw} dbname=postgres options='-ckvist.branch=main'"
+        ),
+    ] {
+        let err = tokio_postgres::connect(&bad_url, NoTls)
+            .await
+            .err()
+            .expect("cross-branch or unknown-branch password must be rejected");
+        assert_eq!(err.code().map(|c| c.code()), Some("28P01"), "{bad_url}");
+    }
 
     // 4. Stop listener -> 10 concurrent thundering-herd connections through proxy!
     kvistdb.stop_listener("b-feat");
@@ -211,6 +252,7 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
     execute_sql(
         h.port,
         "postgres",
+        Some(&feat_pw),
         "DROP TABLE notes;",
         Duration::from_secs(5),
     )
@@ -237,12 +279,14 @@ async fn proxy_tls_sni_and_connection_limits() {
         kvistdb: Arc::clone(&kvistdb),
         project_id: "proj-acme".into(),
         slugs: DashMap::new(),
+        versions: DashMap::new(),
     });
 
     let main_branch = kvistdb
         .create_root_branch("proj-acme", "b-main")
         .await
         .unwrap();
+    let main_pw = main_branch.password.clone().expect("main password");
     controller.slugs.insert("b-main".into(), "main".into());
     routes.upsert(BranchRoute {
         branch_id: "b-main".into(),
@@ -280,7 +324,9 @@ async fn proxy_tls_sni_and_connection_limits() {
         let _ = server.serve_listener(listener, ps).await;
     });
 
-    let conn_str = format!("host=127.0.0.1 port={proxy_port} user=postgres dbname=postgres");
+    let conn_str = format!(
+        "host=127.0.0.1 port={proxy_port} user=postgres password={main_pw} dbname=postgres"
+    );
     let (client, conn) = tokio_postgres::connect(&conn_str, NoTls).await.unwrap();
     tokio::spawn(async move {
         let _ = conn.await;
@@ -295,7 +341,53 @@ async fn proxy_tls_sni_and_connection_limits() {
         Some("53300"),
         "expected 53300, got: {second_err}"
     );
+    assert!(
+        !second_err.to_string().contains("main"),
+        "pre-auth 53300 must not leak branch slug when require_branch_auth=true: {second_err}"
+    );
+
+    // 1b. Unknown branch vs existing branch malformed SASL / bad proof emit BYTE-FOR-BYTE identical ErrorResponse!
+    async fn capture_malformed_sasl_error(proxy_port: u16, user: &str) -> Vec<u8> {
+        let mut s = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+        let startup = kvist_proxy::protocol::encode_v3_startup(&[
+            ("user".into(), user.into()),
+            ("database".into(), "postgres".into()),
+        ]);
+        s.write_all(&startup).await.unwrap();
+        // Read AuthenticationSASL ('R')
+        let mut hdr = [0u8; 5];
+        s.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], b'R');
+        let rlen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut rbody = vec![0u8; rlen - 4];
+        s.read_exact(&mut rbody).await.unwrap();
+        // Send malformed SASLInitialResponse ('p') with unsupported mechanism
+        let bad_payload = b"PLAIN\0\0\0\0\x04test";
+        let mut msg = vec![b'p'];
+        msg.extend_from_slice(&((bad_payload.len() + 4) as u32).to_be_bytes());
+        msg.extend_from_slice(bad_payload);
+        s.write_all(&msg).await.unwrap();
+        // Read ErrorResponse ('E')
+        let mut ehdr = [0u8; 5];
+        s.read_exact(&mut ehdr).await.unwrap();
+        assert_eq!(ehdr[0], b'E');
+        let elen = u32::from_be_bytes([ehdr[1], ehdr[2], ehdr[3], ehdr[4]]) as usize;
+        let mut ebody = vec![0u8; elen - 4];
+        s.read_exact(&mut ebody).await.unwrap();
+        let mut full = ehdr.to_vec();
+        full.extend_from_slice(&ebody);
+        full
+    }
+
     drop(client);
+    // Allow ActiveConnGuard to decrement active_connections before probing existing branch
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let real_err_frame = capture_malformed_sasl_error(proxy_port, "postgres@main").await;
+    let missing_err_frame = capture_malformed_sasl_error(proxy_port, "postgres@no-such").await;
+    assert_eq!(
+        real_err_frame, missing_err_frame,
+        "unknown branch and real branch must return byte-for-byte identical auth error frames"
+    );
     shutdown.cancel();
 
     // 2. TLS (`SSLRequest` -> 'S' -> TLS handshake -> SNI routing) + require_tls enforcement
@@ -350,7 +442,8 @@ async fn proxy_tls_sni_and_connection_limits() {
         let _ = tls_server.serve_listener(tls_listener, ts).await;
     });
 
-    let plain_url = format!("host=127.0.0.1 port={tls_port} user=postgres dbname=postgres");
+    let plain_url =
+        format!("host=127.0.0.1 port={tls_port} user=postgres password={main_pw} dbname=postgres");
     let plain_err = tokio_postgres::connect(&plain_url, NoTls)
         .await
         .err()
@@ -396,11 +489,16 @@ async fn proxy_tls_sni_and_connection_limits() {
         ("database".into(), "postgres".into()),
     ]);
     tls_stream.write_all(&startup).await.unwrap();
-    let mut tag = [0u8; 1];
-    tls_stream.read_exact(&mut tag).await.unwrap();
+    let mut header = [0u8; 9];
+    tls_stream.read_exact(&mut header).await.unwrap();
     assert_eq!(
-        tag[0], b'R',
-        "expected AuthenticationOk ('R') over TLS + SNI route"
+        header[0], b'R',
+        "expected AuthenticationSASL ('R') over TLS + SNI route"
+    );
+    let auth_code = i32::from_be_bytes([header[5], header[6], header[7], header[8]]);
+    assert_eq!(
+        auth_code, 10,
+        "expected SCRAM-SHA-256 SASL challenge (code 10) over TLS + SNI route"
     );
 
     tls_shutdown.cancel();

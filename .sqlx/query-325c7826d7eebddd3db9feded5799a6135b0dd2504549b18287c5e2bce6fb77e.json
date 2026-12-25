@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "INSERT INTO branches\n           (id, project_id, parent_branch_id, slug, name, is_root, protected, slot_id, status, clone_strategy,\n            backend_port, last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,\n            expires_at, last_active_at, created_at, updated_at, durable)\n           VALUES ($1, $2, NULL, 'main', 'main', true, true, $3, $4, $5, $6, $7, NULL, 0, false, NULL, $8, $8, $8, true)\n           RETURNING *",
+  "query": "INSERT INTO branches\n           (id, project_id, parent_branch_id, slug, name, is_root, slot_id, status, clone_strategy,\n            backend_port, last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,\n            expires_at, last_active_at, created_at, updated_at, durable, store_branch_id)\n           VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, $10, NULL, 0, false, NULL, $11, $11, $11, true, $12)\n           RETURNING *",
   "describe": {
     "columns": [
       {
@@ -222,10 +222,43 @@
             "name": "durable"
           }
         }
+      },
+      {
+        "name": "password_version",
+        "ordinal": 20,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "password_version"
+          }
+        }
+      },
+      {
+        "name": "password_rotated_at",
+        "ordinal": 21,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "password_rotated_at"
+          }
+        }
+      },
+      {
+        "name": "store_branch_id",
+        "ordinal": 22,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "store_branch_id"
+          }
+        }
       }
     ],
     "parameters": {
-      "Right": 8
+      "Right": 12
     },
     "nullable": [
       false,
@@ -247,8 +280,11 @@
       false,
       false,
       false,
-      false
+      false,
+      false,
+      true,
+      true
     ]
   },
-  "hash": "1826081f700f1db09c595a519f4f45c70a1ba41320581c606692c47ca76505e6"
+  "hash": "325c7826d7eebddd3db9feded5799a6135b0dd2504549b18287c5e2bce6fb77e"
 }

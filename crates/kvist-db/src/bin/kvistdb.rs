@@ -1,5 +1,6 @@
 //! Standalone single-binary KvistDB PostgreSQL-compatible server, plus its branch commands.
 
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,8 +17,8 @@ const USAGE: &str = "\
 Kvist: a Postgres-compatible database that branches instantly
 
 Start the server:
-  kvistdb [--listen <HOST:PORT>] [--no-password] [--tls-cert <PEM> --tls-key <PEM>]
-          [--retention-hours <N|forever>]
+  kvistdb [--data-dir <DIR>] [--listen <HOST:PORT>] [--no-password]
+          [--tls-cert <PEM> --tls-key <PEM>] [--retention-hours <N|forever>]
 
 Manage branches of the running server:
   kvistdb branch create <NAME> [--from <BRANCH>] [--at <TIME>]
@@ -66,7 +67,7 @@ fn default_data_dir() -> PathBuf {
     }
 }
 
-fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(PathBuf, Command), String> {
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<(PathBuf, Command), String> {
     let mut words = Vec::new();
     let mut data_dir = None;
     let mut listen = None;
@@ -78,23 +79,31 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(PathBuf, Comman
     let mut at = None;
 
     let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
-        match arg.as_str() {
+    while let Some(raw_arg) = args.next() {
+        let arg = raw_arg
+            .to_str()
+            .ok_or_else(|| format!("invalid UTF-8 argument: {}", raw_arg.to_string_lossy()))?;
+        let mut value_os = || args.next().ok_or_else(|| format!("{arg} needs a value"));
+        let mut value_str = || -> Result<String, String> {
+            let v = value_os()?;
+            v.into_string()
+                .map_err(|bad| format!("{arg} needs UTF-8 text: {}", bad.to_string_lossy()))
+        };
+        match arg {
             "-h" | "--help" => return Ok((PathBuf::new(), Command::Help)),
-            "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
+            "--data-dir" => data_dir = Some(PathBuf::from(value_os()?)),
             "--listen" => {
-                let v = value()?;
+                let v = value_str()?;
                 listen = Some(v.parse().map_err(|_| format!("invalid address: {v}"))?);
             }
             "--no-password" => no_password = true,
-            "--tls-cert" => cert = Some(PathBuf::from(value()?)),
-            "--tls-key" => key = Some(PathBuf::from(value()?)),
-            "--retention-hours" => retention = Some(parse_retention(&value()?)?),
-            "--from" => from = Some(value()?),
-            "--at" => at = Some(value()?),
+            "--tls-cert" => cert = Some(PathBuf::from(value_os()?)),
+            "--tls-key" => key = Some(PathBuf::from(value_os()?)),
+            "--retention-hours" => retention = Some(parse_retention(&value_str()?)?),
+            "--from" => from = Some(value_str()?),
+            "--at" => at = Some(value_str()?),
             a if a.starts_with('-') => return Err(format!("unknown option: {a}")),
-            _ => words.push(arg),
+            _ => words.push(arg.to_string()),
         }
     }
 
@@ -170,7 +179,7 @@ fn print_reply(reply: &serde_json::Value) {
 }
 
 fn main() -> ExitCode {
-    let (data_dir, command) = match parse_args(std::env::args().skip(1)) {
+    let (data_dir, command) = match parse_args(std::env::args_os().skip(1)) {
         Ok(parsed) => parsed,
         Err(e) => {
             eprintln!("{e}\n\n{USAGE}");
@@ -304,7 +313,7 @@ mod tests {
     use super::*;
 
     fn parse(s: &str) -> Result<Command, String> {
-        parse_args(s.split_whitespace().map(String::from)).map(|(_, c)| c)
+        parse_args(s.split_whitespace().map(OsString::from)).map(|(_, c)| c)
     }
 
     #[test]

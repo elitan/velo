@@ -16,10 +16,24 @@ use crate::features::api_keys::verify_bearer_token;
 use crate::features::branches::types::CreateBranchInput;
 use crate::features::branches::{
     create_branch_inner, delete_branch_inner, list_branches_inner, reset_branch_inner,
+    rotate_branch_password_inner,
 };
 use crate::features::projects::create_project_inner;
 use crate::features::snapshots::create_snapshot_inner;
 use crate::features::snapshots::types::CreateSnapshotInput;
+use crate::ops::{build_connection_info, is_default_project};
+
+fn rpc_error_response(err: northstack::RpcError) -> Response {
+    let status = match err.code {
+        northstack::ErrorCode::BadRequest => StatusCode::BAD_REQUEST,
+        northstack::ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
+        northstack::ErrorCode::Forbidden => StatusCode::FORBIDDEN,
+        northstack::ErrorCode::NotFound => StatusCode::NOT_FOUND,
+        northstack::ErrorCode::Conflict => StatusCode::CONFLICT,
+        northstack::ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(json!({ "error": err.message }))).into_response()
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -30,6 +44,11 @@ pub fn router() -> Router<AppState> {
             "/api/v1/branches/{slug}",
             get(get_branch).delete(delete_branch),
         )
+        .route("/api/v1/branches/{slug}/connection", get(get_connection))
+        .route(
+            "/api/v1/branches/{slug}/rotate-password",
+            post(rotate_password),
+        )
         .route("/api/v1/branches/{slug}/reset", post(reset_branch))
         .route("/api/v1/branches/{slug}/snapshots", post(create_snapshot))
         .route("/api/v1/branches/{slug}/schema-diff", get(get_schema_diff))
@@ -39,7 +58,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/branches/{slug}/databases", get(get_databases))
 }
 
-async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
     // Require Bearer key if at least one active API key is configured. Fail closed on DB errors.
     let active_keys: i64 = match sqlx::query_scalar!(
         r#"SELECT COUNT(*) AS "c!: i64" FROM api_keys WHERE revoked_at IS NULL"#
@@ -60,7 +79,7 @@ async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Response
 
     if active_keys == 0 {
         if state.config.allow_open_api {
-            return Ok(());
+            return Ok("open_api".to_string());
         }
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -101,7 +120,8 @@ async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Response
             .into_response());
     }
 
-    Ok(())
+    let prefix: String = token.chars().take(13).collect();
+    Ok(format!("api_key:{prefix}"))
 }
 
 async fn list_projects(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -390,6 +410,120 @@ async fn delete_branch(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct ConnectionQuery {
+    project: Option<String>,
+    database: Option<String>,
+}
+
+async fn get_connection(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Query(query): Query<ConnectionQuery>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers).await {
+        return resp;
+    }
+    let Some(project) = resolve_project(&state, query.project.as_deref()).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "project not found" })),
+        )
+            .into_response();
+    };
+    let branch = match sqlx::query_as!(
+        Branch,
+        r#"SELECT * FROM branches WHERE project_id = $1 AND slug = $2 LIMIT 1"#,
+        project.id,
+        slug
+    )
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    {
+        Some(b) => b,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": format!("branch '{}' not found in project '{}'", slug, project.slug)
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let is_default = is_default_project(&state.db, project.id).await;
+    let password = match state.kvistdb.branch_password(
+        &project.id.to_string(),
+        &branch.slug,
+        branch.password_version.max(1) as u64,
+    ) {
+        Ok(pw) => pw,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let database = match query
+        .database
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match kvist_core::validate_identifier(raw) {
+            Ok(valid) => valid,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid database name: {e}") })),
+                )
+                    .into_response();
+            }
+        },
+        None => project.default_database.clone(),
+    };
+    let info = build_connection_info(
+        &state.config,
+        &project.slug,
+        &branch.slug,
+        &database,
+        is_default,
+        password,
+        branch.password_version,
+    );
+    Json(info).into_response()
+}
+
+async fn rotate_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Query(query): Query<ProjectQuery>,
+) -> Response {
+    let actor = match authorize(&state, &headers).await {
+        Ok(actor) => actor,
+        Err(resp) => return resp,
+    };
+    let branch = match resolve_branch_by_slug(&state, &slug, query.project.as_deref()).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    match rotate_branch_password_inner(&state, branch.id, &actor).await {
+        Ok(out) => Json(json!({
+            "branch": out.branch,
+            "connection": out.branch.connection,
+        }))
+        .into_response(),
+        Err(err) => rpc_error_response(err),
+    }
+}
+
 async fn reset_branch(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -574,14 +708,14 @@ async fn get_roles(
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let Ok(port) = crate::ops::ensure_branch_running(&state, branch.id).await else {
+    let Ok(ep) = crate::ops::ensure_branch_running(&state, branch.id).await else {
         return (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": "failed to wake branch" })),
         )
             .into_response();
     };
-    match kvist_db::list_roles(port).await {
+    match kvist_db::list_roles(ep.port, ep.password.as_deref()).await {
         Ok(roles) => Json(json!({ "roles": roles })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -604,14 +738,14 @@ async fn get_databases(
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let Ok(port) = crate::ops::ensure_branch_running(&state, branch.id).await else {
+    let Ok(ep) = crate::ops::ensure_branch_running(&state, branch.id).await else {
         return (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": "failed to wake branch" })),
         )
             .into_response();
     };
-    match kvist_db::list_databases_detailed(port).await {
+    match kvist_db::list_databases_detailed(ep.port, ep.password.as_deref()).await {
         Ok(databases) => Json(json!({ "databases": databases })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -632,16 +766,22 @@ async fn openapi_spec() -> Json<serde_json::Value> {
         "servers": [{ "url": "/api/v1" }],
         "paths": {
             "/projects": {
-                "get": { "summary": "List PostgreSQL projects" },
-                "post": { "summary": "Create a new PostgreSQL project (supports walLevel: replica | logical)" }
+                "get": { "summary": "List KvistDB projects" },
+                "post": { "summary": "Create a new KvistDB project" }
             },
             "/branches": {
                 "get": { "summary": "List all branches with live telemetry and proxy connection strings" },
-                "post": { "summary": "Create a new COW PostgreSQL branch (WarmStandby / CheckpointCow)" }
+                "post": { "summary": "Create a new Copy-on-Write branch" }
             },
             "/branches/{slug}": {
                 "get": { "summary": "Get a branch by slug" },
                 "delete": { "summary": "Delete a branch and reclaim COW storage" }
+            },
+            "/branches/{slug}/connection": {
+                "get": { "summary": "Get copyable per-branch connection strings and SCRAM-SHA-256 password" }
+            },
+            "/branches/{slug}/rotate-password": {
+                "post": { "summary": "Rotate a branch's database password and disconnect existing sessions" }
             },
             "/branches/{slug}/reset": { "post": { "summary": "Atomically reset a branch to its parent with zero connection-string change" } },
             "/branches/{slug}/snapshots": { "post": { "summary": "Capture an instant COW snapshot of a branch" } }

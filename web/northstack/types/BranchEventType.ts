@@ -3,4 +3,4 @@
 /**
  * Values of `branch_events.event_type`.
  */
-export type BranchEventType = "created" | "warm_promoted" | "frozen" | "thawed" | "stopped" | "cold_woken" | "snapshotted" | "rolled_back" | "reset" | "merged" | "deleted";
+export type BranchEventType = "created" | "warm_promoted" | "frozen" | "thawed" | "stopped" | "cold_woken" | "snapshotted" | "rolled_back" | "reset" | "merged" | "password_rotated" | "deleted";

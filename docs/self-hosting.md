@@ -7,7 +7,7 @@ Kvist ships as two binaries:
 | Binary | What it is | Authentication |
 |---|---|---|
 | `kvistdb` | The database server on its own | A separate password for each [branch](branching.md). Turn on [TLS](#the-kvistdb-server) before you accept connections from other machines |
-| `app` | Database, web dashboard, REST API and branch proxy | Dashboard login and API keys. **The database port has no passwords**, so don't expose it |
+| `app` | Database, web dashboard, REST API and branch proxy | Dashboard login, API keys, and a separate SCRAM-SHA-256 password for every [branch](branching.md) |
 
 Build the full version with `just setup && just build`, then run `./target/release/app`. This needs Rust, Bun and [just](https://github.com/casey/just).
 
@@ -21,20 +21,20 @@ kvistdb --listen 0.0.0.0:5432 --tls-cert cert.pem --tls-key key.pem
 
 Clients choose whether to use TLS, so connect with `sslmode=require` or stricter.
 
-Time travel and `--at` reach back 7 days. Older history is dropped every hour, or when you run `VACUUM`. Branches and snapshots are always kept. Change the limit with `--retention-hours <N>`, or keep everything with `--retention-hours forever`. The data file reuses freed space but does not shrink.
+Time travel and `--at` reach back 7 days. Older history is dropped every hour, or when you run `VACUUM`. Branches and snapshots are always kept. Change the limit with `--retention-hours <N>`, or keep everything with `--retention-hours forever`. The data file reuses freed space but does not shrink. The full `app` server also prunes commit history older than each project's PITR retention window (keeping at least 1 hour, vacuumed at most every 6 hours) during backup maintenance.
 
 ## Connect
 
-All branches share one proxy port (`54320` by default). Put the branch name in the username:
+All branches share one proxy port (`54320` by default). Put the branch name in the username and use that branch's password (from the dashboard Connect card or `/api/v1/branches/{slug}/connection`):
 
 ```sh
-psql "postgresql://postgres%40feat-checkout@127.0.0.1:54320/postgres?sslmode=disable"
+psql "postgresql://postgres%40feat-checkout:<password>@127.0.0.1:54320/postgres?sslmode=disable"
 ```
 
 Or use Neon-compatible options if your driver dislikes `@` in the username:
 
 ```sh
-psql "postgresql://postgres@127.0.0.1:54320/postgres?sslmode=disable&options=endpoint%3Dfeat-checkout"
+psql "postgresql://postgres:<password>@127.0.0.1:54320/postgres?sslmode=disable&options=endpoint%3Dfeat-checkout"
 ```
 
 For non-default projects, prefix with the project slug (`my-project%2Ffeat-checkout`). When proxy TLS is enabled (`KVIST_PROXY_TLS_CERT` + `KVIST_PROXY_TLS_KEY`), use `sslmode=require` (SNI subdomain routing is also supported via `KVIST_PROXY_SNI_DOMAIN`).
@@ -57,6 +57,8 @@ curl -X POST http://localhost:3000/api/v1/branches \
 | `GET` | `/api/v1/projects` | List projects |
 | `GET` `POST` | `/api/v1/branches` | List or create branches |
 | `GET` `DELETE` | `/api/v1/branches/{slug}` | Inspect or delete a branch |
+| `GET` | `/api/v1/branches/{slug}/connection` | Fetch copyable per-branch connection strings and password |
+| `POST` | `/api/v1/branches/{slug}/rotate-password` | Rotate a branch's database password and disconnect open sessions |
 | `POST` | `/api/v1/branches/{slug}/reset` | Atomically reset branch to its parent |
 | `POST` | `/api/v1/branches/{slug}/snapshots` | Capture an instant CoW snapshot |
 | `GET` | `/api/v1/branches/{slug}/schema-diff` | O(Δ) schema diff against parent |
@@ -68,7 +70,8 @@ curl -X POST http://localhost:3000/api/v1/branches \
 ## Production & Security
 
 - **Authenticated Dashboard & Fail-Closed REST API:** Dashboard RPCs and SSE require login by default (`KVIST_AUTH_DISABLED=1` opts out for local dev). First start presents an Argon2id admin setup screen (or headless bootstrap via `KVIST_ADMIN_EMAIL` + `KVIST_ADMIN_PASSWORD`). `/api/v1/*` fails closed until you create an API key in **API & Settings** (or opt into `KVIST_ALLOW_OPEN_API=1`).
-- **Proxy TLS:** The embedded proxy supports `rustls` TLS through `KVIST_PROXY_TLS_CERT`, `KVIST_PROXY_TLS_KEY` and `KVIST_PROXY_REQUIRE_TLS`. It encrypts connections but does not ask for a password. The standalone `kvistdb` server has passwords and [TLS](#the-kvistdb-server).
+- **Per-Branch Database Passwords & Proxy TLS:** Every branch (including `main`) gets its own distinct SCRAM-SHA-256 password derived from a `0600` project secret, permanent branch ID, and rotation version. One branch's credentials cannot open another branch or a recreated branch, and rotating a password disconnects open sessions immediately. The embedded proxy also supports `rustls` TLS through `KVIST_PROXY_TLS_CERT`, `KVIST_PROXY_TLS_KEY` and `KVIST_PROXY_REQUIRE_TLS`.
+  - *Upgrading from earlier versions:* Existing branches automatically receive a `v1` password on upgrade, so passwordless connection strings will be rejected until updated from the dashboard Connect card or `/api/v1/branches/{slug}/connection` (set `KVIST_DB_AUTH_DISABLED=1` only as a temporary local-dev opt-out).
 - **Crash-Safe Durability & Protected-Branch Guardrails:** KvistDB commits through a checksummed WAL with Early-Lock-Release group commit and dual-superblock atomic checkpoints (audited across 1M DST ops). Protected branches block deletes, resets, in-place restores, and unconfirmed mutating SQL in the SQL editor, recording an immutable trail in `audit_logs`.
 - **SHA-256 Verified CoW Backups & S3/R2 Page Tiering:** Immutable 4 KB page vaults record SHA-256 checksums, reject tampered backups on restore, and support off-site S3 / Cloudflare R2 replication via AWS SigV4 (`KVIST_S3_ACCESS_KEY_ID` / `KVIST_S3_SECRET_ACCESS_KEY`).
 - **Observability & Alerting:** Prometheus `/metrics`, deep `/api/v1/health`, and HMAC-SHA256 signed operational alert webhooks (`KVIST_ALERT_WEBHOOK_URL` / `KVIST_ALERT_WEBHOOK_SECRET`).
@@ -87,6 +90,7 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 | `KVIST_PROXY_REQUIRE_TLS` | `false` | Reject non-TLS proxy connections |
 | `KVIST_PROXY_SNI_DOMAIN` | unset | Optional base domain for SNI branch routing |
 | `KVIST_AUTH_DISABLED` | `false` | Set `1` to disable dashboard login for local development |
+| `KVIST_DB_AUTH_DISABLED` | `false` | Set `1` to disable per-branch SCRAM-SHA-256 passwords on the database port (dev only) |
 | `KVIST_ADMIN_EMAIL` / `KVIST_ADMIN_PASSWORD` | unset | Optional headless first-run admin bootstrap |
 | `KVIST_ALLOW_OPEN_API` | `false` | Allow unauthenticated `/api/v1/*` when zero API keys exist |
 | `KVIST_S3_ACCESS_KEY_ID` / `KVIST_S3_SECRET_ACCESS_KEY` | unset | Credentials for S3 / Cloudflare R2 / MinIO off-site backups & page tiering |

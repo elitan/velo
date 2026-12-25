@@ -192,6 +192,8 @@ pub async fn rollback_snapshot_inner(
             &branch.project_id.to_string(),
             &branch.id.to_string(),
             &branch.slug,
+            branch.password_version.max(1) as u64,
+            branch.store_branch_id.and_then(|v| u64::try_from(v).ok()),
         )
         .await
         .map_err(map_kvist_err)?;

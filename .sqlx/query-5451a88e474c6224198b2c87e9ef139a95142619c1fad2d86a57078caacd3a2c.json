@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "INSERT INTO branches\n           (id, project_id, parent_branch_id, slug, name, is_root, slot_id, status, clone_strategy,\n            backend_port, last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,\n            expires_at, last_active_at, created_at, updated_at, durable)\n           VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, $10, NULL, 0, $11, $12, $13, $13, $13, $14)\n           RETURNING *",
+  "query": "UPDATE branches\n               SET password_version = password_version + 1,\n                   password_rotated_at = $1,\n                   updated_at = $1\n               WHERE id = $2\n               RETURNING *",
   "describe": {
     "columns": [
       {
@@ -222,10 +222,43 @@
             "name": "durable"
           }
         }
+      },
+      {
+        "name": "password_version",
+        "ordinal": 20,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "password_version"
+          }
+        }
+      },
+      {
+        "name": "password_rotated_at",
+        "ordinal": 21,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "password_rotated_at"
+          }
+        }
+      },
+      {
+        "name": "store_branch_id",
+        "ordinal": 22,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "store_branch_id"
+          }
+        }
       }
     ],
     "parameters": {
-      "Right": 14
+      "Right": 2
     },
     "nullable": [
       false,
@@ -247,8 +280,11 @@
       false,
       false,
       false,
-      false
+      false,
+      false,
+      true,
+      true
     ]
   },
-  "hash": "1d3fb966c96f73d3dd03203f74dd6475030193d1639de4e8309d3179f3277123"
+  "hash": "5451a88e474c6224198b2c87e9ef139a95142619c1fad2d86a57078caacd3a2c"
 }

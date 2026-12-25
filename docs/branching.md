@@ -25,7 +25,9 @@ kvistdb branch create before --at -5m
 kvistdb branch reset main --from before
 ```
 
-The commands find the server through its data folder. They use `./kvistdb-data` if it exists, and `~/.kvist/data` otherwise. Pass `--data-dir` if yours is somewhere else. Keep the path short: a socket path can only be about 100 characters.
+`--at` reaches back 7 days by default; change this with `--retention-hours` when starting `kvistdb` (see [Self-hosting](self-hosting.md#the-kvistdb-server)).
+
+The commands find the server through its data folder. They use `./kvistdb-data` if it exists, and `~/.kvist/data` otherwise. Pass `--data-dir` if yours is somewhere else.
 
 ## Connection strings and passwords
 
@@ -52,4 +54,4 @@ Start the server with `--no-password` to turn passwords off. Every client that c
 
 ## The full server
 
-The [full Kvist server](self-hosting.md) manages branches through its dashboard and REST API instead of these commands. **It does not have branch passwords yet**, so anyone who can reach its database port can open any branch. The dashboard can also compare and merge branches.
+The [full Kvist server](self-hosting.md) manages branches through its dashboard and REST API instead of these commands, using the same per-branch SCRAM-SHA-256 password and permanent branch ID isolation model (plus password rotation from the dashboard or `POST /api/v1/branches/{slug}/rotate-password`). The dashboard can also compare and merge branches.

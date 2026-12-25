@@ -20,7 +20,7 @@ export function EngineConfigSection() {
         </Button>
       }
     >
-      <PanelBoundary fallback={<SkeletonRows rows={9} />}>
+      <PanelBoundary fallback={<SkeletonRows rows={12} />}>
         <EngineConfig />
       </PanelBoundary>
     </Section>
@@ -40,6 +40,11 @@ function EngineConfig() {
       label: "Dashboard auth",
       value: o.authRequired ? "Required" : "Disabled (dev)",
       env: "KVIST_AUTH_DISABLED",
+    },
+    {
+      label: "Branch passwords",
+      value: o.postgresPasswordRequired ? "Per-branch SCRAM-SHA-256" : "Disabled (dev)",
+      env: "KVIST_DB_AUTH_DISABLED",
     },
     { label: "Proxy host", value: o.proxyHost, env: "KVIST_PROXY_HOST" },
     { label: "Proxy port", value: o.proxyPort, env: "KVIST_PROXY_PORT" },

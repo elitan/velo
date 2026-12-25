@@ -97,7 +97,7 @@ await waitForPort(dbPort);
 
 const branches = kvistdbBranches({ dataDir: tempDir });
 const connectionString = await branches.url("main");
-const pool = new Pool({ connectionString, max: 20 });
+const pool = surviveLostConnections(new Pool({ connectionString, max: 20 }));
 const db = new Kysely<Database>({ dialect: new PostgresDialect({ pool }) });
 
 // 2. Seed rich multi-sector mission control database

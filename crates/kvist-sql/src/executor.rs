@@ -115,8 +115,10 @@ struct TxState {
     /// When true, records ALL touched keys & ranges (`PREFIX_ROW`, `PREFIX_IDX`, `PREFIX_CAT_*`, etc.)
     /// for Convex-style reactive invalidation.
     track_reads: bool,
-    /// Settings changed by `SET LOCAL` with their previous values.
+    /// Settings changed by `SET LOCAL` with their previous values (undone on COMMIT).
     local_settings: Vec<(String, Option<String>)>,
+    /// All settings changed in this transaction (both `SET` and `SET LOCAL`) with previous values (undone on ROLLBACK).
+    rollback_settings: Vec<(String, Option<String>)>,
     /// `Some(v)` = pending Put, `None` = pending Delete.
     overlay: OverlayMap,
     /// One entry per writing statement, re-checked against the branch head at `COMMIT`.
@@ -142,6 +144,7 @@ struct Savepoint {
     /// The row locks held at that time.
     locks: HashSet<Vec<u8>>,
     local_settings_len: usize,
+    rollback_settings_len: usize,
     as_of_commit: Option<Option<CommitId>>,
     track_reads: bool,
     read_only: bool,
@@ -163,6 +166,7 @@ impl TxState {
             as_of_commit: None,
             track_reads,
             local_settings: Vec::new(),
+            rollback_settings: Vec::new(),
             overlay: BTreeMap::new(),
             staged: Vec::new(),
             schema_deps: BTreeMap::new(),
@@ -483,6 +487,9 @@ pub struct Session {
     /// Last accumulated `ReadSet` for standalone auto-commit tracked queries.
     last_read_set: RefCell<Option<ReadSet>>,
     settings: HashMap<String, String>,
+    /// Deferred `set_config(name, val, is_local)` updates collected while evaluating expressions.
+    /// `None` means reset to default (NULL passed to `set_config`); `Some(v)` stores `v` literally.
+    pending_settings: RefCell<Vec<(String, Option<String>, bool)>>,
     /// 1-nanosecond per-session schema cache invalidated automatically on DDL (`catalog_version`).
     schema_cache: RefCell<(u64, HashMap<String, Arc<TableSchema>>)>,
     /// Outer row bindings stack for correlated subqueries & LATERAL joins (`WHERE x.b < t1.b`).
@@ -617,6 +624,7 @@ impl Session {
             last_commit_id: None,
             last_read_set: RefCell::new(None),
             settings,
+            pending_settings: RefCell::new(Vec::new()),
             outer_scope: RefCell::new(Vec::new()),
             in_statement: false,
             statement: RefCell::default(),
@@ -1166,59 +1174,59 @@ impl Session {
                 Ok(QueryResult::empty(tag))
             }
             Statement::Rollback { to_savepoint: None } => {
-                self.end_tx();
+                if let Some(tx) = self.tx.take() {
+                    self.restore_tx_settings(tx, true);
+                }
                 self.store.advisory_unlock_xact_all(self.session_id);
                 Ok(QueryResult::empty("ROLLBACK"))
             }
             Statement::Rollback {
                 to_savepoint: Some(sp_name),
             } => {
-                let Some(tx) = self.tx.as_mut() else {
-                    return Err(SqlError::invalid_tx_state("no active transaction"));
-                };
-                if let Some(pos) = tx
-                    .savepoints
-                    .iter()
-                    .rposition(|sp| sp.name.eq_ignore_ascii_case(sp_name))
+                let undo_settings;
+                let as_of_changed;
                 {
-                    tx.savepoints.truncate(pos + 1);
-                    let sp = &tx.savepoints[pos];
-                    tx.overlay = sp.overlay.clone();
-                    tx.staged.truncate(sp.staged);
-                    let locks = sp.locks.clone();
-                    let local_settings_len = sp.local_settings_len;
-                    let saved_as_of = sp.as_of_commit;
-                    let saved_track = sp.track_reads;
-                    let saved_ro = sp.read_only;
-                    tx.held_locks.retain(|k, _| locks.contains(k));
-                    let as_of_changed = tx.as_of_commit != saved_as_of;
-                    tx.as_of_commit = saved_as_of;
-                    tx.track_reads = saved_track;
-                    tx.read_only = saved_ro;
-                    tx.aborted = false;
-                    let undone: Vec<(String, Option<String>)> =
-                        tx.local_settings.drain(local_settings_len..).collect();
-                    for (name, old) in undone.into_iter().rev() {
-                        if name == "search_path" {
-                            self.schema_cache.get_mut().1.clear();
-                        }
-                        match old {
-                            Some(v) => self.settings.insert(name, v),
-                            None => self.settings.remove(&name),
-                        };
+                    let Some(tx) = self.tx.as_mut() else {
+                        return Err(SqlError::invalid_tx_state("no active transaction"));
+                    };
+                    if let Some(pos) = tx
+                        .savepoints
+                        .iter()
+                        .rposition(|sp| sp.name.eq_ignore_ascii_case(sp_name))
+                    {
+                        tx.savepoints.truncate(pos + 1);
+                        let sp = &tx.savepoints[pos];
+                        tx.overlay = sp.overlay.clone();
+                        tx.staged.truncate(sp.staged);
+                        let locks = sp.locks.clone();
+                        let saved_as_of = sp.as_of_commit;
+                        let saved_track = sp.track_reads;
+                        let saved_ro = sp.read_only;
+                        let local_settings_len = sp.local_settings_len;
+                        let rollback_settings_len = sp.rollback_settings_len;
+                        tx.held_locks.retain(|k, _| locks.contains(k));
+                        as_of_changed = tx.as_of_commit != saved_as_of;
+                        tx.as_of_commit = saved_as_of;
+                        tx.track_reads = saved_track;
+                        tx.read_only = saved_ro;
+                        tx.local_settings.truncate(local_settings_len);
+                        undo_settings = tx.rollback_settings.split_off(rollback_settings_len);
+                        tx.aborted = false;
+                    } else {
+                        return Err(SqlError::invalid_tx_state(format!(
+                            "savepoint \"{sp_name}\" does not exist"
+                        )));
                     }
-                    if as_of_changed {
-                        let (snap, ver) = self.open_read_snapshot()?;
-                        if let Some(tx) = self.tx.as_mut() {
-                            tx.snapshot = snap;
-                            tx.cat_ver = ver;
-                        }
-                    }
-                    return Ok(QueryResult::empty("ROLLBACK"));
                 }
-                Err(SqlError::invalid_tx_state(format!(
-                    "savepoint \"{sp_name}\" does not exist"
-                )))
+                self.restore_setting_entries(undo_settings);
+                if as_of_changed {
+                    let (snap, ver) = self.open_read_snapshot()?;
+                    if let Some(tx) = self.tx.as_mut() {
+                        tx.snapshot = snap;
+                        tx.cat_ver = ver;
+                    }
+                }
+                Ok(QueryResult::empty("ROLLBACK"))
             }
             Statement::Savepoint(name) => {
                 self.check_not_aborted()?;
@@ -1233,6 +1241,7 @@ impl Session {
                     staged: tx.staged.len(),
                     locks: tx.held_locks.keys().cloned().collect(),
                     local_settings_len: tx.local_settings.len(),
+                    rollback_settings_len: tx.rollback_settings.len(),
                     as_of_commit: tx.as_of_commit,
                     track_reads: tx.track_reads,
                     read_only: tx.read_only,
@@ -1261,10 +1270,9 @@ impl Session {
         }
     }
 
-    /// Close the open transaction and undo its `SET LOCAL`s.
-    fn end_tx(&mut self) -> Option<TxState> {
-        let mut tx = self.tx.take()?;
-        for (name, old) in tx.local_settings.drain(..).rev() {
+    /// Restore setting entries in reverse chronological order.
+    fn restore_setting_entries(&mut self, entries: Vec<(String, Option<String>)>) {
+        for (name, old) in entries.into_iter().rev() {
             if name == "search_path" {
                 self.schema_cache.get_mut().1.clear();
             }
@@ -1273,7 +1281,15 @@ impl Session {
                 None => self.settings.remove(&name),
             };
         }
-        Some(tx)
+    }
+
+    /// Undo either all tx settings (on rollback) or only `SET LOCAL` settings (on commit).
+    fn restore_tx_settings(&mut self, tx: TxState, rolled_back: bool) {
+        if rolled_back {
+            self.restore_setting_entries(tx.rollback_settings);
+        } else {
+            self.restore_setting_entries(tx.local_settings);
+        }
     }
 
     /// Commit everything `tx` staged, unless a concurrent commit got in the way. With `cat_ver`,
@@ -1395,7 +1411,7 @@ impl Session {
             tx.used |= !matches!(stmt, Statement::Set { .. } | Statement::Show { .. });
         }
 
-        match stmt {
+        let res = match stmt {
             Statement::Set {
                 name,
                 value,
@@ -1536,7 +1552,92 @@ impl Session {
             | Statement::Savepoint(_)
             | Statement::ReleaseSavepoint(_)
             | Statement::Empty => unreachable!(),
+        };
+        let pending = std::mem::take(&mut *self.pending_settings.borrow_mut());
+        if res.is_ok() {
+            for (k, v, is_local) in pending {
+                self.apply_set_config(&k, v.as_deref(), is_local)?;
+            }
         }
+        res
+    }
+
+    /// Apply an already-validated `set_config(name, value, is_local)` update without
+    /// treating the literal string `"default"` as SQL `SET ... = DEFAULT`.
+    fn apply_set_config(
+        &mut self,
+        lower: &str,
+        value: Option<&str>,
+        is_local: bool,
+    ) -> SqlResult<()> {
+        if is_local && self.tx.is_none() {
+            return Ok(());
+        }
+        if let Some(raw) = value {
+            match lower {
+                "kvist.as_of_commit" => {
+                    let target = parse_as_of_commit_setting(raw.trim())?;
+                    if !is_local {
+                        self.as_of_commit = target;
+                    }
+                    if let Some(tx) = self.tx.as_mut() {
+                        tx.as_of_commit = Some(target);
+                    }
+                    let (snap, ver) = self.open_read_snapshot()?;
+                    if let Some(tx) = self.tx.as_mut() {
+                        tx.snapshot = snap;
+                        tx.cat_ver = ver;
+                    }
+                }
+                "kvist.track_reads" => {
+                    let on = parse_bool_setting(raw.trim())?;
+                    if let Some(tx) = self.tx.as_mut() {
+                        tx.track_reads = on;
+                    }
+                    if !is_local {
+                        self.track_reads = on;
+                        if !on {
+                            *self.last_read_set.borrow_mut() = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if lower == "kvist.as_of_commit" {
+            if !is_local {
+                self.as_of_commit = None;
+            }
+            if let Some(tx) = self.tx.as_mut() {
+                tx.as_of_commit = Some(None);
+            }
+        } else if lower == "kvist.track_reads" {
+            if let Some(tx) = self.tx.as_mut() {
+                tx.track_reads = false;
+            }
+            if !is_local {
+                self.track_reads = false;
+                *self.last_read_set.borrow_mut() = None;
+            }
+        }
+        if lower == "search_path" {
+            self.schema_cache.get_mut().1.clear();
+        }
+        let old = match value {
+            None => match default_setting(lower) {
+                Some(v) => self.settings.insert(lower.to_string(), v.into()),
+                None => self.settings.remove(lower),
+            },
+            Some(v) => self.settings.insert(lower.to_string(), v.to_string()),
+        };
+        if let Some(tx) = self.tx.as_mut() {
+            tx.rollback_settings.push((lower.to_string(), old.clone()));
+            if is_local {
+                tx.local_settings.push((lower.to_string(), old));
+            } else {
+                tx.local_settings.retain(|(n, _)| n != lower);
+            }
+        }
+        Ok(())
     }
 
     fn default_isolation_level(&self) -> IsolationLevel {
@@ -1759,6 +1860,7 @@ impl Session {
             self.settings.insert(lower.clone(), value.to_string())
         };
         if let Some(tx) = self.tx.as_mut() {
+            tx.rollback_settings.push((lower.clone(), old.clone()));
             if is_local {
                 tx.local_settings.push((lower, old));
             } else {
@@ -3931,7 +4033,12 @@ impl Session {
             for (p_idx, item) in sel.projection.iter().enumerate() {
                 if let SelectItem::Expr { expr, alias } = item {
                     let rewritten = rewrite_aggregates(expr, &agg_exprs);
-                    let v = self.eval_expr_full(&rewritten, &env, ctes)?;
+                    let v = coerce_coalesce_json(
+                        expr,
+                        self.eval_expr_full(&rewritten, &env, ctes)?,
+                        &col_bindings,
+                        &col_types,
+                    )?;
                     out_cols.push(ColumnInfo {
                         name: alias
                             .clone()
@@ -4127,7 +4234,12 @@ impl Session {
             for (p_idx, item) in sel.projection.iter().enumerate() {
                 if let SelectItem::Expr { expr, alias } = item {
                     let rewritten = rewrite_aggregates(expr, &agg_exprs);
-                    let v = self.eval_expr_full(&rewritten, &env, ctes)?;
+                    let v = coerce_coalesce_json(
+                        expr,
+                        self.eval_expr_full(&rewritten, &env, ctes)?,
+                        &col_bindings,
+                        &col_types,
+                    )?;
                     cols_meta.push(ColumnInfo {
                         name: alias
                             .clone()
@@ -5514,37 +5626,233 @@ impl Session {
                     Value::Null
                 };
                 match v {
+                    Value::Null => Ok(Value::Null),
                     Value::Int64(oid) => {
                         let tbls = self.with_view(|vw| list_tables(vw))?;
-                        if let Some(t) = tbls
-                            .into_iter()
-                            .find(|t| crate::pg_catalog::table_oid(t.id) == oid)
-                        {
-                            let display = if t.schema == "public" {
-                                t.name
-                            } else {
-                                format!("{}.{}", t.schema, t.name)
-                            };
-                            Ok(Value::Text(display))
-                        } else {
-                            Ok(Value::Text(oid.to_string()))
+                        for t in &tbls {
+                            if crate::pg_catalog::table_oid(t.id) == oid {
+                                let name = crate::eval::pg_quote_ident(&t.name);
+                                let display = if t.schema == "public" {
+                                    name
+                                } else {
+                                    format!("{}.{name}", crate::eval::pg_quote_ident(&t.schema))
+                                };
+                                return Ok(Value::Text(display));
+                            }
+                            if !t.primary_key.is_empty()
+                                && crate::pg_catalog::pk_index_oid(t.id) == oid
+                            {
+                                return Ok(Value::Text(t.primary_key_constraint_name()));
+                            }
+                            for idx in &t.indexes {
+                                if crate::pg_catalog::sec_index_oid(t.id, idx.id) == oid {
+                                    return Ok(Value::Text(idx.name.clone()));
+                                }
+                            }
                         }
+                        Ok(Value::Text(oid.to_string()))
                     }
                     other => {
                         let tname = other.to_pg_text();
-                        let trimmed = tname.trim().trim_matches('"');
-                        if let Ok(oid) = trimmed.parse::<i64>() {
+                        let trimmed = tname.trim();
+                        if let Ok(oid) = trimmed.trim_matches('"').parse::<i64>() {
                             return Ok(Value::Int64(oid));
                         }
                         let (sch, tbl) = if let Some((s, t)) = trimmed.split_once('.') {
-                            (Some(s.trim_matches('"')), t.trim_matches('"'))
+                            (Some(s.trim().trim_matches('"')), t.trim().trim_matches('"'))
                         } else {
-                            (None, trimmed)
+                            (None, trimmed.trim_matches('"'))
                         };
                         if let Some(s) = self.resolve_table_cached(sch, tbl)? {
                             Ok(Value::Int64(crate::pg_catalog::table_oid(s.id)))
                         } else {
-                            Ok(Value::Int64(0))
+                            // Verify against actual serial sequences in the catalog.
+                            let tbls = self.with_view(|vw| list_tables(vw))?;
+                            for t in &tbls {
+                                let schema_ok = match sch {
+                                    Some(s) => t.schema.eq_ignore_ascii_case(s),
+                                    None => t.schema.eq_ignore_ascii_case("public"),
+                                };
+                                if !schema_ok {
+                                    continue;
+                                }
+                                for c in &t.columns {
+                                    let seq_raw = format!("{}_{}_seq", t.name, c.name);
+                                    if c.auto_increment && seq_raw.eq_ignore_ascii_case(tbl) {
+                                        let qseq = crate::eval::pg_quote_ident(&seq_raw);
+                                        let display = if t.schema.eq_ignore_ascii_case("public") {
+                                            qseq
+                                        } else {
+                                            format!(
+                                                "{}.{qseq}",
+                                                crate::eval::pg_quote_ident(&t.schema)
+                                            )
+                                        };
+                                        return Ok(Value::Text(display));
+                                    }
+                                }
+                            }
+                            Err(SqlError::Pg {
+                                code: "42P01",
+                                message: format!("relation \"{trimmed}\" does not exist"),
+                            })
+                        }
+                    }
+                }
+            }
+            Expr::Function { name, args, .. }
+                if name == "__kvist_regtype" || name == "__kvist_regtype_array" =>
+            {
+                let v = if let Some(a0) = args.first() {
+                    self.eval_expr_full(a0, env, ctes)?
+                } else {
+                    Value::Null
+                };
+                if v.is_null() {
+                    return Ok(Value::Null);
+                }
+                let enums = self.with_view(|vw| list_enums(vw))?;
+                if name == "__kvist_regtype"
+                    && let Value::Int64(oid) = v
+                {
+                    return Ok(Value::Text(format_pg_type(oid as i32, -1, &enums)));
+                }
+                let parse_regtype_oid = |raw: &str| -> SqlResult<i64> {
+                    let cleaned = raw.trim().trim_matches('"');
+                    if let Ok(oid) = cleaned.parse::<i64>() {
+                        return Ok(oid);
+                    }
+                    let lower = cleaned.to_ascii_lowercase();
+                    let stripped = lower
+                        .strip_prefix("pg_catalog.")
+                        .or_else(|| lower.strip_prefix("public."))
+                        .unwrap_or(&lower)
+                        .trim_matches('"');
+                    let (base, is_arr) = match stripped.strip_suffix("[]") {
+                        Some(b) => (b.trim(), true),
+                        None => (stripped, false),
+                    };
+                    let oid = match (base, is_arr) {
+                        ("bool" | "boolean", false) => 16,
+                        ("bool" | "boolean", true) => 1000,
+                        ("bytea", false) => 17,
+                        ("bytea", true) => 1001,
+                        ("name", false) => 19,
+                        ("int8" | "bigint", false) => 20,
+                        ("int8" | "bigint", true) => 1016,
+                        ("int2" | "smallint", false) => 21,
+                        ("int2" | "smallint", true) => 1005,
+                        ("int2vector", false) => 22,
+                        ("int" | "int4" | "integer", false) => 23,
+                        ("int" | "int4" | "integer", true) => 1007,
+                        ("text", false) => 25,
+                        ("text", true) => 1009,
+                        ("oid", false) => 26,
+                        ("oid", true) => 1028,
+                        ("json", false) => 114,
+                        ("json", true) => 199,
+                        ("float4" | "real", false) => 700,
+                        ("float4" | "real", true) => 1021,
+                        ("float8" | "double precision", false) => 701,
+                        ("float8" | "double precision", true) => 1022,
+                        ("bpchar" | "char" | "character", false) => 1042,
+                        ("varchar" | "character varying", false) => 1043,
+                        ("varchar" | "character varying", true) => 1015,
+                        ("date", false) => 1082,
+                        ("date", true) => 1182,
+                        ("time" | "time without time zone", false) => 1083,
+                        ("timestamp" | "timestamp without time zone", false) => 1114,
+                        ("timestamp" | "timestamp without time zone", true) => 1115,
+                        ("timestamptz" | "timestamp with time zone", false) => 1184,
+                        ("timestamptz" | "timestamp with time zone", true) => 1185,
+                        ("interval", false) => 1186,
+                        ("interval", true) => 1187,
+                        ("timetz" | "time with time zone", false) => 1266,
+                        ("numeric" | "decimal", false) => 1700,
+                        ("numeric" | "decimal", true) => 1231,
+                        ("uuid", false) => 2950,
+                        ("uuid", true) => 2951,
+                        ("jsonb", false) => 3802,
+                        ("jsonb", true) => 3807,
+                        _ => {
+                            if let Some(pos) =
+                                enums.iter().position(|e| e.name.eq_ignore_ascii_case(base))
+                            {
+                                crate::pg_catalog::enum_type_oid(pos)
+                            } else {
+                                return Err(SqlError::Pg {
+                                    code: "42704",
+                                    message: format!("type \"{cleaned}\" does not exist"),
+                                });
+                            }
+                        }
+                    };
+                    Ok(oid)
+                };
+                if name == "__kvist_regtype" {
+                    Ok(Value::Int64(parse_regtype_oid(&v.to_pg_text())?))
+                } else {
+                    let mut items: Vec<Value> = Vec::new();
+                    match v {
+                        Value::Array(arr) => {
+                            for el in arr {
+                                items.push(Value::Int64(parse_regtype_oid(&el.to_pg_text())?));
+                            }
+                        }
+                        other => {
+                            let s = other.to_pg_text();
+                            let inner = s
+                                .trim()
+                                .strip_prefix('{')
+                                .and_then(|x| x.strip_suffix('}'))
+                                .unwrap_or(s.trim());
+                            if !inner.is_empty() {
+                                for part in inner.split(',') {
+                                    items.push(Value::Int64(parse_regtype_oid(part)?));
+                                }
+                            }
+                        }
+                    }
+                    Ok(Value::Array(items))
+                }
+            }
+            Expr::Function { name, args, .. } if name == "__kvist_regnamespace" => {
+                let v = if let Some(a0) = args.first() {
+                    self.eval_expr_full(a0, env, ctes)?
+                } else {
+                    Value::Null
+                };
+                match v {
+                    Value::Null => Ok(Value::Null),
+                    Value::Int64(oid) => Ok(Value::Int64(oid)),
+                    other => {
+                        let s = other.to_pg_text();
+                        let sname = s.trim().trim_matches('"');
+                        if let Ok(oid) = sname.parse::<i64>() {
+                            return Ok(Value::Int64(oid));
+                        }
+                        let oid = self.with_view(|vw| {
+                            if sname.eq_ignore_ascii_case("pg_catalog") {
+                                return Ok(Some(11i64));
+                            }
+                            if sname.eq_ignore_ascii_case("public") {
+                                return Ok(Some(2200i64));
+                            }
+                            if sname.eq_ignore_ascii_case("information_schema") {
+                                return Ok(Some(13000i64));
+                            }
+                            if load_schema(vw, sname)?.is_some() {
+                                Ok(Some(crate::catalog::schema_oid(vw, sname)))
+                            } else {
+                                Ok(None)
+                            }
+                        })?;
+                        match oid {
+                            Some(id) => Ok(Value::Int64(id)),
+                            None => Err(SqlError::Pg {
+                                code: "3F000",
+                                message: format!("schema \"{sname}\" does not exist"),
+                            }),
                         }
                     }
                 }
@@ -5557,11 +5865,13 @@ impl Session {
                     name.to_ascii_lowercase().as_str(),
                     "pg_get_indexdef"
                         | "pg_get_constraintdef"
+                        | "pg_get_serial_sequence"
                         | "format_type"
                         | "current_database"
                         | "current_schema"
                         | "current_schemas"
                         | "current_setting"
+                        | "set_config"
                         | "pg_advisory_lock"
                         | "pg_try_advisory_lock"
                         | "pg_advisory_unlock"
@@ -5581,8 +5891,28 @@ impl Session {
                             .first()
                             .and_then(|v| v.as_i64().ok().flatten())
                             .unwrap_or(0);
-                        let def = self.with_view(|v| crate::pg_catalog::lookup_indexdef(v, oid))?;
+                        let colno = vals
+                            .get(1)
+                            .and_then(|v| v.as_i64().ok().flatten())
+                            .filter(|&n| n > 0)
+                            .map(|n| n as usize);
+                        let def =
+                            self.with_view(|v| crate::pg_catalog::lookup_indexdef(v, oid, colno))?;
                         Ok(def.map(Value::Text).unwrap_or(Value::Null))
+                    }
+                    "pg_get_serial_sequence" => {
+                        let tbl = match vals.first() {
+                            Some(v) if !v.is_null() => v.to_pg_text(),
+                            _ => return Ok(Value::Null),
+                        };
+                        let col = match vals.get(1) {
+                            Some(v) if !v.is_null() => v.to_pg_text(),
+                            _ => return Ok(Value::Null),
+                        };
+                        let seq = self.with_view(|v| {
+                            crate::pg_catalog::lookup_serial_sequence(v, &tbl, &col)
+                        })?;
+                        Ok(seq.map(Value::Text).unwrap_or(Value::Null))
                     }
                     "pg_get_constraintdef" => {
                         let oid = vals
@@ -5624,14 +5954,77 @@ impl Session {
                             .first()
                             .map(|v| v.to_pg_text().to_ascii_lowercase())
                             .unwrap_or_default();
-                        let val = self.settings.get(&key).cloned().unwrap_or_else(|| {
-                            match key.as_str() {
-                                "server_version_num" => "170000".into(),
-                                "server_encoding" => "UTF8".into(),
-                                _ => String::new(),
-                            }
-                        });
+                        let pending_entry = self
+                            .pending_settings
+                            .borrow()
+                            .iter()
+                            .rev()
+                            .find(|(k, _, _)| *k == key)
+                            .map(|(_, v, _)| v.clone());
+                        let val = match pending_entry {
+                            Some(Some(v)) => v,
+                            Some(None) => default_setting(&key).unwrap_or("").to_string(),
+                            None => self.settings.get(&key).cloned().unwrap_or_else(|| {
+                                match key.as_str() {
+                                    "server_version_num" => "170000".into(),
+                                    "server_encoding" => "UTF8".into(),
+                                    _ => String::new(),
+                                }
+                            }),
+                        };
                         Ok(Value::Text(val))
+                    }
+                    "set_config" => {
+                        let Some(key_v) = vals.first().filter(|v| !v.is_null()) else {
+                            return Ok(Value::Null);
+                        };
+                        let key = key_v.to_pg_text().to_ascii_lowercase();
+                        let raw_opt = match vals.get(1) {
+                            Some(v) if !v.is_null() => Some(v.to_pg_text()),
+                            _ => None,
+                        };
+                        let is_local = vals
+                            .get(2)
+                            .and_then(|v| v.as_bool().ok().flatten())
+                            .unwrap_or(false);
+                        // Validate all special settings UPFRONT before any DML commits!
+                        if key == "kvist.branch" {
+                            return Err(SqlError::feature_not_supported(
+                                "a connection cannot change branch; connect to the other branch instead",
+                            ));
+                        }
+                        if let Some(ref raw) = raw_opt {
+                            match key.as_str() {
+                                "statement_timeout" | "lock_timeout" => {
+                                    parse_duration_ms(&key, raw.trim())?;
+                                }
+                                "kvist.as_of_commit" => {
+                                    let target = parse_as_of_commit_setting(raw.trim())?;
+                                    if let Some(cid) = target
+                                        && !self.store.branch_contains_commit(&self.branch, cid)?
+                                    {
+                                        return Err(SqlError::invalid_value(format!(
+                                            "commit {} is not in the history of this branch",
+                                            cid.0
+                                        )));
+                                    }
+                                    self.ensure_tx_can_move("kvist.as_of_commit")?;
+                                }
+                                "kvist.track_reads" => {
+                                    parse_bool_setting(raw.trim())?;
+                                }
+                                _ => {}
+                            }
+                        } else if key == "kvist.as_of_commit" {
+                            self.ensure_tx_can_move("kvist.as_of_commit")?;
+                        }
+                        let returned = raw_opt
+                            .clone()
+                            .unwrap_or_else(|| default_setting(&key).unwrap_or("").to_string());
+                        self.pending_settings
+                            .borrow_mut()
+                            .push((key, raw_opt, is_local));
+                        Ok(Value::Text(returned))
                     }
                     "pg_advisory_lock" => {
                         let (is_two, key) = advisory_lock_key_from_vals(&vals)?;
@@ -5680,6 +6073,52 @@ impl Session {
                     }
                     _ => unreachable!(),
                 }
+            }
+            Expr::Function { name, args, .. }
+                if name.eq_ignore_ascii_case("coalesce") && args.iter().any(contains_subquery) =>
+            {
+                let mut target_dt: Option<DataType> = None;
+                for a in args {
+                    let (v, dt) = if let Expr::Subquery(sq) = a {
+                        let qr = self.exec_subquery(sq, env, ctes)?;
+                        if qr.rows.len() > 1 {
+                            return Err(SqlError::Pg {
+                                code: "21000",
+                                message:
+                                    "more than one row returned by a subquery used as an expression"
+                                        .into(),
+                            });
+                        }
+                        let col_dt = qr.columns.first().map(|c| c.data_type.clone());
+                        let val = qr
+                            .rows
+                            .first()
+                            .and_then(|r| r.first())
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        (val, col_dt)
+                    } else {
+                        (self.eval_expr_full(a, env, ctes)?, None)
+                    };
+                    if target_dt.is_none()
+                        && let Some(d) = dt
+                        && d != DataType::Text
+                    {
+                        target_dt = Some(d);
+                    }
+                    if !v.is_null() {
+                        // PostgreSQL coerces untyped string literals (e.g. Kysely's `coalesce((select json_agg(...)), '[]')`)
+                        // to the type of the preceding COALESCE argument.
+                        if matches!(a, Expr::Literal(Value::Text(_)))
+                            && let Some(ref td) = target_dt
+                            && *td == DataType::Jsonb
+                        {
+                            return v.cast_to(td);
+                        }
+                        return Ok(v);
+                    }
+                }
+                Ok(Value::Null)
             }
             Expr::Function { name, args, .. } if args.iter().any(contains_subquery) => {
                 let mut eval_args = Vec::with_capacity(args.len());
@@ -6289,7 +6728,12 @@ impl Session {
                     }
                     SelectItem::Expr { expr, alias } => {
                         let rewritten = rewrite_aggregates(expr, &agg_exprs);
-                        let v = self.eval_expr_full(&rewritten, &env, ctes)?;
+                        let v = coerce_coalesce_json(
+                            expr,
+                            self.eval_expr_full(&rewritten, &env, ctes)?,
+                            col_bindings,
+                            col_types,
+                        )?;
                         let cname = alias
                             .clone()
                             .unwrap_or_else(|| default_expr_name(expr, p_idx));
@@ -6441,33 +6885,45 @@ impl Session {
             }
         }
 
-        let is_targetlist_srf = |expr: &Expr| -> bool {
-            match expr {
-                Expr::Function { name, .. } => {
-                    name.eq_ignore_ascii_case("unnest")
-                        || name.eq_ignore_ascii_case("generate_subscripts")
-                }
-                Expr::Subscript { index, .. } => matches!(
-                    index.as_ref(),
-                    Expr::Function { name, .. } if name.eq_ignore_ascii_case("generate_subscripts")
-                ),
-                _ => false,
-            }
-        };
         let has_targetlist_srf = projection
             .iter()
-            .any(|it| matches!(it, SelectItem::Expr { expr, .. } if is_targetlist_srf(expr)));
+            .any(|it| matches!(it, SelectItem::Expr { expr, .. } if contains_targetlist_srf(expr)));
 
+        let outer_snap = self.outer_scope.borrow().clone();
+        let aug_names: Vec<(Option<String>, String)> = if outer_snap.is_empty() {
+            Vec::new()
+        } else {
+            let mut n = col_bindings.to_vec();
+            for (on, _) in outer_snap.iter().rev() {
+                n.extend_from_slice(on);
+            }
+            n
+        };
         let mut out_rows = Vec::with_capacity(rows.len());
+        let mut aug_vals: Vec<Value> = Vec::new();
         for r in rows {
-            let env = RowEnv {
-                col_names: col_bindings,
-                values: r,
-                params,
-                active_branch: &self.branch,
+            let env = if outer_snap.is_empty() {
+                RowEnv {
+                    col_names: col_bindings,
+                    values: r,
+                    params,
+                    active_branch: &self.branch,
+                }
+            } else {
+                aug_vals.clear();
+                aug_vals.extend_from_slice(r);
+                for (_, ov) in outer_snap.iter().rev() {
+                    aug_vals.extend_from_slice(ov);
+                }
+                RowEnv {
+                    col_names: &aug_names,
+                    values: &aug_vals,
+                    params,
+                    active_branch: &self.branch,
+                }
             };
             if has_targetlist_srf {
-                // PostgreSQL targetlist SRF expansion: `SELECT col, unnest(arr1), generate_subscripts(arr1, 1) FROM t`
+                // PostgreSQL targetlist SRF expansion: `SELECT col, unnest(arr1), generate_subscripts(arr1, 1) + 1 FROM t`
                 let mut col_vals: Vec<Result<Vec<Value>, Value>> =
                     Vec::with_capacity(out_cols.len());
                 let mut max_expand = 0usize;
@@ -6485,68 +6941,8 @@ impl Session {
                                 }
                             }
                         }
-                        SelectItem::Expr {
-                            expr: Expr::Function { name, args, .. },
-                            ..
-                        } if name.eq_ignore_ascii_case("unnest") && !args.is_empty() => {
-                            let arr_val = self.eval_expr_full(&args[0], &env, ctes)?;
-                            let items = match arr_val {
-                                Value::Array(v) => v,
-                                Value::Null => Vec::new(),
-                                other => vec![other],
-                            };
-                            max_expand = max_expand.max(items.len());
-                            col_vals.push(Ok(items));
-                        }
-                        SelectItem::Expr {
-                            expr: Expr::Function { name, .. },
-                            ..
-                        } if name.eq_ignore_ascii_case("generate_subscripts") => {
-                            let arr_val = self.eval_expr_full(
-                                match item {
-                                    SelectItem::Expr { expr, .. } => expr,
-                                    _ => unreachable!(),
-                                },
-                                &env,
-                                ctes,
-                            )?;
-                            let items = match arr_val {
-                                Value::Array(v) => v,
-                                Value::Null => Vec::new(),
-                                other => vec![other],
-                            };
-                            max_expand = max_expand.max(items.len());
-                            col_vals.push(Ok(items));
-                        }
-                        SelectItem::Expr {
-                            expr: Expr::Subscript { expr: arr_e, index },
-                            ..
-                        } if matches!(
-                            index.as_ref(),
-                            Expr::Function { name, .. } if name.eq_ignore_ascii_case("generate_subscripts")
-                        ) =>
-                        {
-                            let arr_val = self.eval_expr_full(arr_e, &env, ctes)?;
-                            let subs_val = self.eval_expr_full(index, &env, ctes)?;
-                            let items = match (arr_val, subs_val) {
-                                (Value::Array(arr), Value::Array(subs)) => subs
-                                    .into_iter()
-                                    .map(|s| {
-                                        s.as_i64()
-                                            .ok()
-                                            .flatten()
-                                            .and_then(|i| {
-                                                if i >= 1 {
-                                                    arr.get((i - 1) as usize).cloned()
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                            .unwrap_or(Value::Null)
-                                    })
-                                    .collect(),
-                                _ => Vec::new(),
-                            };
+                        SelectItem::Expr { expr, .. } if contains_targetlist_srf(expr) => {
+                            let items = self.eval_targetlist_srf_expr(expr, &env, ctes)?;
                             max_expand = max_expand.max(items.len());
                             col_vals.push(Ok(items));
                         }
@@ -6585,25 +6981,151 @@ impl Session {
                         }
                     }
                     SelectItem::Expr { expr, .. } => {
-                        prow.push(self.eval_expr_full(expr, &env, ctes)?);
+                        let v = coerce_coalesce_json(
+                            expr,
+                            self.eval_expr_full(expr, &env, ctes)?,
+                            col_bindings,
+                            col_types,
+                        )?;
+                        prow.push(v);
                     }
                 }
             }
             out_rows.push(prow);
         }
 
-        // Refine column types from first non-null output row
+        // Refine column types from actual output rows:
+        // - replace placeholder Text with first non-null runtime type
+        // - widen Int2/Int4 to Int8 if any computed row overflows i32 (e.g. `2147483647 + 1`)
         for (ci, col) in out_cols.iter_mut().enumerate() {
-            if let Some(v) = out_rows.iter().find_map(|r| {
-                let val = r.get(ci)?;
-                if val.is_null() { None } else { Some(val) }
-            }) && col.data_type == DataType::Text
+            if col.data_type == DataType::Text
+                && let Some(v) = out_rows.iter().find_map(|r| {
+                    let val = r.get(ci)?;
+                    if val.is_null() { None } else { Some(val) }
+                })
             {
                 col.data_type = v.data_type();
+            } else if matches!(col.data_type, DataType::Int2 | DataType::Int4)
+                && out_rows.iter().any(
+                    |r| matches!(r.get(ci), Some(Value::Int64(n)) if i32::try_from(*n).is_err()),
+                )
+            {
+                col.data_type = DataType::Int8;
             }
         }
 
         Ok((out_cols, out_rows))
+    }
+
+    fn eval_targetlist_srf_expr(
+        &self,
+        expr: &Expr,
+        env: &RowEnv<'_>,
+        ctes: &CteMap,
+    ) -> SqlResult<Vec<Value>> {
+        match expr {
+            Expr::Function { name, args, .. }
+                if name.eq_ignore_ascii_case("unnest") && !args.is_empty() =>
+            {
+                match self.eval_expr_full(&args[0], env, ctes)? {
+                    Value::Array(v) => Ok(v),
+                    Value::Null => Ok(Vec::new()),
+                    other => Ok(vec![other]),
+                }
+            }
+            Expr::Function { name, .. } if name.eq_ignore_ascii_case("generate_subscripts") => {
+                match self.eval_expr_full(expr, env, ctes)? {
+                    Value::Array(v) => Ok(v),
+                    Value::Null => Ok(Vec::new()),
+                    other => Ok(vec![other]),
+                }
+            }
+            Expr::Subscript { expr: arr_e, index } if contains_targetlist_srf(index) => {
+                let arr_val = self.eval_expr_full(arr_e, env, ctes)?;
+                let subs = self.eval_targetlist_srf_expr(index, env, ctes)?;
+                let zero_based = crate::eval::is_pg_zero_based_vector_expr(Some(arr_e));
+                match arr_val {
+                    Value::Array(arr) => Ok(subs
+                        .into_iter()
+                        .map(|s| {
+                            s.as_i64()
+                                .ok()
+                                .flatten()
+                                .and_then(|i| {
+                                    let idx = if zero_based { i } else { i - 1 };
+                                    if idx >= 0 {
+                                        arr.get(idx as usize).cloned()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(Value::Null)
+                        })
+                        .collect()),
+                    Value::Null => Ok(vec![Value::Null; subs.len()]),
+                    _ => Ok(Vec::new()),
+                }
+            }
+            Expr::Binary { left, op, right } => {
+                let left_srf = contains_targetlist_srf(left);
+                let right_srf = contains_targetlist_srf(right);
+                let (lvals, rvals) = match (left_srf, right_srf) {
+                    (true, true) => (
+                        self.eval_targetlist_srf_expr(left, env, ctes)?,
+                        self.eval_targetlist_srf_expr(right, env, ctes)?,
+                    ),
+                    (true, false) => {
+                        let lv = self.eval_targetlist_srf_expr(left, env, ctes)?;
+                        let rv = self.eval_expr_full(right, env, ctes)?;
+                        let n = lv.len();
+                        (lv, vec![rv; n])
+                    }
+                    (false, true) => {
+                        let lv = self.eval_expr_full(left, env, ctes)?;
+                        let rv = self.eval_targetlist_srf_expr(right, env, ctes)?;
+                        let n = rv.len();
+                        (vec![lv; n], rv)
+                    }
+                    (false, false) => {
+                        return Ok(vec![self.eval_expr_full(expr, env, ctes)?]);
+                    }
+                };
+                let n = lvals.len().max(rvals.len());
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    let l = lvals.get(i).cloned().unwrap_or(Value::Null);
+                    let r = rvals.get(i).cloned().unwrap_or(Value::Null);
+                    let bin = Expr::Binary {
+                        left: Box::new(Expr::Literal(l)),
+                        op: *op,
+                        right: Box::new(Expr::Literal(r)),
+                    };
+                    out.push(self.eval_expr_full(&bin, env, ctes)?);
+                }
+                Ok(out)
+            }
+            Expr::Cast {
+                expr: inner,
+                data_type,
+                numeric_precision,
+                numeric_scale,
+            } if contains_targetlist_srf(inner) => {
+                let items = self.eval_targetlist_srf_expr(inner, env, ctes)?;
+                items
+                    .into_iter()
+                    .map(|v| {
+                        let c = Expr::Cast {
+                            expr: Box::new(Expr::Literal(v)),
+                            data_type: data_type.clone(),
+                            numeric_precision: *numeric_precision,
+                            numeric_scale: *numeric_scale,
+                        };
+                        self.eval_expr_full(&c, env, ctes)
+                    })
+                    .collect()
+            }
+            _ => Ok(vec![self.eval_expr_full(expr, env, ctes)?]),
+        }
     }
 
     // ---- EXPLAIN ----
@@ -7628,14 +8150,19 @@ fn contains_subquery(expr: &Expr) -> bool {
             matches!(
                 name.to_ascii_lowercase().as_str(),
                 "__kvist_regclass"
+                    | "__kvist_regtype"
+                    | "__kvist_regtype_array"
+                    | "__kvist_regnamespace"
                     | "__kvist_array_subquery"
                     | "pg_get_indexdef"
                     | "pg_get_constraintdef"
+                    | "pg_get_serial_sequence"
                     | "format_type"
                     | "current_database"
                     | "current_schema"
                     | "current_schemas"
                     | "current_setting"
+                    | "set_config"
                     | "pg_advisory_lock"
                     | "pg_try_advisory_lock"
                     | "pg_advisory_unlock"
@@ -7769,12 +8296,158 @@ fn default_expr_name(expr: &Expr, idx: usize) -> String {
     }
 }
 
+fn coerce_coalesce_json(
+    expr: &Expr,
+    val: Value,
+    bindings: &[(Option<String>, String)],
+    types: &[DataType],
+) -> SqlResult<Value> {
+    if matches!(val, Value::Text(_))
+        && matches!(expr, Expr::Function { name, .. } if name.eq_ignore_ascii_case("coalesce"))
+        && infer_expr_type(expr, &Value::Null, bindings, types) == DataType::Jsonb
+    {
+        return val.cast_to(&DataType::Jsonb);
+    }
+    Ok(val)
+}
+
+fn contains_targetlist_srf(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function { name, .. } => {
+            name.eq_ignore_ascii_case("unnest") || name.eq_ignore_ascii_case("generate_subscripts")
+        }
+        Expr::Subscript { index, .. } => contains_targetlist_srf(index),
+        Expr::Binary { left, right, .. } => {
+            contains_targetlist_srf(left) || contains_targetlist_srf(right)
+        }
+        Expr::Cast { expr, .. } => contains_targetlist_srf(expr),
+        _ => false,
+    }
+}
+
+fn promote_numeric_type(a: DataType, b: DataType) -> Option<DataType> {
+    if a == b {
+        return Some(a);
+    }
+    match (a, b) {
+        (DataType::Int2, DataType::Int4) | (DataType::Int4, DataType::Int2) => Some(DataType::Int4),
+        (DataType::Int2 | DataType::Int4, DataType::Int8)
+        | (DataType::Int8, DataType::Int2 | DataType::Int4) => Some(DataType::Int8),
+        (DataType::Int2 | DataType::Int4 | DataType::Int8, DataType::Numeric)
+        | (DataType::Numeric, DataType::Int2 | DataType::Int4 | DataType::Int8) => {
+            Some(DataType::Numeric)
+        }
+        (
+            DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric | DataType::Float4,
+            DataType::Float4 | DataType::Float8,
+        )
+        | (
+            DataType::Float4 | DataType::Float8,
+            DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric | DataType::Float4,
+        ) => Some(DataType::Float8),
+        _ => None,
+    }
+}
+
+fn infer_promoted_expr_types<'a>(
+    exprs: impl IntoIterator<Item = &'a Expr>,
+    bindings: &[(Option<String>, String)],
+    types: &[DataType],
+) -> Option<DataType> {
+    let mut acc: Option<DataType> = None;
+    for e in exprs {
+        if matches!(e, Expr::Literal(Value::Null)) {
+            continue;
+        }
+        let dt = infer_expr_type(e, &Value::Null, bindings, types);
+        acc = Some(match acc {
+            None => dt,
+            Some(prev) => promote_numeric_type(prev, dt)?,
+        });
+    }
+    acc
+}
+
 fn infer_expr_type(
     expr: &Expr,
     sample: &Value,
     bindings: &[(Option<String>, String)],
     types: &[DataType],
 ) -> DataType {
+    match expr {
+        Expr::Cast { data_type, .. } => return data_type.clone(),
+        Expr::Literal(Value::Int64(n)) => {
+            return if i32::try_from(*n).is_ok() {
+                DataType::Int4
+            } else {
+                DataType::Int8
+            };
+        }
+        Expr::Case {
+            when_then,
+            else_expr,
+            ..
+        } => {
+            let branches = when_then.iter().map(|(_, t)| t).chain(else_expr.as_deref());
+            if let Some(dt) = infer_promoted_expr_types(branches, bindings, types)
+                && matches!(dt, DataType::Int2 | DataType::Int4 | DataType::Float4)
+            {
+                return dt;
+            }
+        }
+        Expr::Binary {
+            left,
+            op:
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr,
+            right,
+        } => {
+            let lt = infer_expr_type(left, &Value::Null, bindings, types);
+            let rt = infer_expr_type(right, &Value::Null, bindings, types);
+            let fits_i32 = match sample {
+                Value::Null => true,
+                Value::Int64(n) => i32::try_from(*n).is_ok(),
+                _ => false,
+            };
+            if fits_i32
+                && matches!(lt, DataType::Int2 | DataType::Int4)
+                && matches!(rt, DataType::Int2 | DataType::Int4)
+            {
+                return DataType::Int4;
+            }
+        }
+        Expr::Identifier(name) => {
+            if let Some(dt) = bindings
+                .iter()
+                .position(|(_, c)| c.eq_ignore_ascii_case(name))
+                .map(|i| &types[i])
+                && matches!(dt, DataType::Int2 | DataType::Int4 | DataType::Float4)
+            {
+                return dt.clone();
+            }
+        }
+        Expr::CompoundIdent(parts) if parts.len() >= 2 => {
+            let q = &parts[parts.len() - 2];
+            let c = &parts[parts.len() - 1];
+            if let Some(dt) = bindings
+                .iter()
+                .position(|(t, cn)| {
+                    t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(q))
+                        && cn.eq_ignore_ascii_case(c)
+                })
+                .map(|i| &types[i])
+                && matches!(dt, DataType::Int2 | DataType::Int4 | DataType::Float4)
+            {
+                return dt.clone();
+            }
+        }
+        _ => {}
+    }
     if !sample.is_null() {
         return sample.data_type();
     }
@@ -7851,6 +8524,24 @@ fn infer_expr_type(
             | "kvist_unregister_read_set" => DataType::Bool,
             "now" => DataType::Timestamptz,
             "gen_random_uuid" | "uuidv7" => DataType::Uuid,
+            "nullif" => args
+                .first()
+                .map(|a| infer_expr_type(a, &Value::Null, bindings, types))
+                .unwrap_or(DataType::Text),
+            "greatest" | "least" | "coalesce" => {
+                // If all non-null arguments share a promotable numeric/identical type, use it;
+                // otherwise if the first argument is JSONB (e.g. `coalesce(json_agg(agg), '[]')`),
+                // preserve JSONB; otherwise fall back to Text so `project_rows` refines from sample.
+                if let Some(dt) = infer_promoted_expr_types(args.iter(), bindings, types) {
+                    dt
+                } else if args.first().is_some_and(|a| {
+                    infer_expr_type(a, &Value::Null, bindings, types) == DataType::Jsonb
+                }) {
+                    DataType::Jsonb
+                } else {
+                    DataType::Text
+                }
+            }
             _ => DataType::Text,
         },
         _ => DataType::Text,

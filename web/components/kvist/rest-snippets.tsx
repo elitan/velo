@@ -41,6 +41,20 @@ function buildEndpoints(origin: string, project: string): Endpoint[] {
       ].join("\n"),
     },
     {
+      id: "connection",
+      method: "GET",
+      path: "/api/v1/branches/{slug}/connection",
+      about: "Fetch the copyable per-branch connection strings and SCRAM-SHA-256 password.",
+      curl: [`curl ${branch("/connection")} \\`, auth].join("\n"),
+    },
+    {
+      id: "rotate-password",
+      method: "POST",
+      path: "/api/v1/branches/{slug}/rotate-password",
+      about: "Rotate a branch's database password and immediately drop open connections.",
+      curl: [`curl -X POST ${branch("/rotate-password")} \\`, auth].join("\n"),
+    },
+    {
       id: "reset",
       method: "POST",
       path: "/api/v1/branches/{slug}/reset",

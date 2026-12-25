@@ -42,11 +42,20 @@ For live queries in React, see the [TypeScript SDK](../packages/README.md).
 These indexes live on the same copy-on-write pages as your tables, so they branch with your data.
 
 ```sql
-CREATE INDEX docs_fts ON docs USING fts(body);
+CREATE INDEX docs_fts ON docs USING bm25(body);
 CREATE INDEX docs_vec ON docs USING hnsw(embedding vector_cosine_ops);
 
+-- Full-text search
 SELECT id, title
 FROM docs
-ORDER BY rrf(bm25_score(body, 'instant branching'), embedding <=> '[0.12, 0.88, 0.10]') DESC
+ORDER BY bm25_score(body, 'instant branching') DESC
+LIMIT 10;
+
+-- Vector search
+SELECT id, title
+FROM docs
+ORDER BY embedding <=> '[0.12, 0.88, 0.10]'
 LIMIT 10;
 ```
+
+To combine both rankings with Reciprocal Rank Fusion, pass their ranks to `rrf_score(rank_a, rank_b)`.

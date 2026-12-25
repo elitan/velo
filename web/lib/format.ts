@@ -114,6 +114,7 @@ const METHOD_LABELS: Record<string, string> = {
   kvistdb_3way_merge: "3-way merge",
   kvistdb_backup: "Page copy",
   kvistdb_backup_restore: "Page copy",
+  scram_sha_256: "SCRAM-SHA-256",
 };
 
 export function strategyLabel(strategy: string): string {

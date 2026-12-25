@@ -34,6 +34,8 @@ jobs:
           tool: just,sqlx-cli
       - name: Install web dependencies
         run: cd web && bun install --frozen-lockfile
+      - name: Install SDK dependencies
+        run: cd packages && bun install --frozen-lockfile
       - name: Verify workspace
         env:
           DATABASE_URL: sqlite:data/ci.db

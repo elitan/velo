@@ -9,7 +9,8 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
   },
   "dependencies": {
     "@kvist/live": "workspace:*"
@@ -18,6 +19,7 @@
     "react": ">=18.2.0"
   },
   "devDependencies": {
+    "@types/bun": "^1.2.0",
     "@types/react": "^19.0.0",
     "react": "^19.0.0",
     "typescript": "^5.8.0"

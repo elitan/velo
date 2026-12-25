@@ -44,7 +44,12 @@ async fn concurrent_open_shares_one_store_and_one_listener() {
     let tasks: Vec<_> = (0..8)
         .map(|_| {
             let mgr = Arc::clone(&mgr);
-            tokio::spawn(async move { mgr.ensure_branch_port("p", "b0", "b0").await.unwrap().0 })
+            tokio::spawn(async move {
+                mgr.ensure_branch_port("p", "b0", "b0", 1, None)
+                    .await
+                    .unwrap()
+                    .0
+            })
         })
         .collect();
     let mut ports = Vec::new();
