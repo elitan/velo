@@ -78,7 +78,7 @@ export function Dashboard({ orgId }: { orgId: string }) {
 A connection never leaves its branch, so the engine opens a separate connection pool for each one. Branches are listed and created outside SQL, over the same socket as the `kvistdb branch` commands:
 
 ```ts
-import { createKvistLive, kvistdbBranches, kyselyAdapter } from "@kvist/live";
+import { createKvistLive, kvistdbBranches, kyselyAdapter, surviveLostConnections } from "@kvist/live";
 
 const branches = kvistdbBranches({ dataDir: "./kvistdb-data" }); // default: same as `kvistdb`
 
@@ -87,8 +87,8 @@ export const kvistLive = createKvistLive({
   connectionString, // `kvistdb branch url main`
   branches,
   connect: (url) => {
-    const pool = new Pool({ connectionString: url });
-    pool.on("error", console.error);
+    // Node would otherwise exit when a branch is deleted while its pool is open.
+    const pool = surviveLostConnections(new Pool({ connectionString: url }));
     return kyselyAdapter(new Kysely<Database>({ dialect: new PostgresDialect({ pool }) }));
   },
 });

@@ -1,5 +1,6 @@
 //! End-to-end tests of the `kvistdb` binary: branch commands and per-branch passwords.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -160,6 +161,14 @@ async fn each_branch_has_its_own_password() {
         assert!(!srv.try_branch(bad).status.success(), "{bad:?}");
     }
 
+    // Other users must not get around the passwords by reading the files.
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&srv.dir), 0o700);
+    for entry in std::fs::read_dir(&srv.dir).unwrap() {
+        let path = entry.unwrap().path();
+        assert_eq!(mode(&path), 0o600, "{}", path.display());
+    }
+
     // A second server must not open the same files.
     let second = Command::new(BIN)
         .args(["--listen", "127.0.0.1:0", "--data-dir"])
@@ -181,6 +190,9 @@ async fn branch_from_the_past_and_no_password_mode() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     main.batch_execute("DELETE FROM t").await.unwrap();
 
+    let too_early = srv.try_branch(&["create", "x", "--at", "-30d"]);
+    assert!(!too_early.status.success());
+    assert!(String::from_utf8_lossy(&too_early.stderr).contains("no history that far back"));
     let before = srv.branch(&["create", "before", "--at", "-1s"]);
     assert_eq!(count(&connect(&before).await.unwrap()).await, 1);
     srv.branch(&["reset", "main", "--from", "before"]);
@@ -299,6 +311,15 @@ async fn live_query_events_stay_on_their_branch() {
         .batch_execute("LISTEN kvist_reactive; LISTEN kvist_branch_agent;")
         .await
         .unwrap();
+
+    // An idle listener is disconnected as soon as its branch is deleted.
+    let doomed = srv.branch(&["create", "Doomed"]);
+    let (doomed, conn) = tokio_postgres::connect(&doomed, NoTls).await.unwrap();
+    let conn = tokio::spawn(conn);
+    doomed.batch_execute("LISTEN kvist_reactive").await.unwrap();
+    srv.branch(&["delete", "Doomed"]);
+    let ended = tokio::time::timeout(Duration::from_secs(5), conn).await;
+    assert!(ended.unwrap().unwrap().is_err());
 
     agent
         .batch_execute("INSERT INTO t VALUES (2)")

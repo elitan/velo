@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::BytesMut;
 use kvist_sql::ast::{BinaryOp, Expr, SelectItem, SetExpr, Statement, TableFactor};
@@ -18,6 +19,7 @@ use kvist_store::{CommitEvent, KvistStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
+use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
@@ -31,6 +33,7 @@ const SSL_REQUEST_CODE: u32 = 80877103;
 const GSS_REQUEST_CODE: u32 = 80877104;
 const CANCEL_REQUEST_CODE: u32 = 80877102;
 const PROTOCOL_V3_0: u32 = 196608;
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
 const BRANCH_DELETED: &str = "this branch was deleted";
 const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 
@@ -122,25 +125,50 @@ impl AsyncWrite for WireStream {
 /// Shared pub/sub notification event `(channel_lowercase, payload, sender_pid)`.
 #[derive(Clone, Debug)]
 struct NotifyMsg {
-    /// Notifications never cross branches.
-    branch: String,
     channel: String,
     payload: String,
     pid: i32,
 }
 
-/// Reusable, cycle-free broadcast hub attached once per `KvistStore` and shared across all
-/// `PgWireServer` branch listeners for that store (zero `Arc` cycles, zero O(branches) amplification!).
-#[derive(Clone)]
+const NOTIFY_QUEUE_LEN: usize = 4096;
+
+/// Delivers notifications to the clients listening on a branch. Shared by all servers of a store.
+///
+/// Every branch has its own queue: notifications never cross branches, and a busy branch cannot
+/// make clients of another one lose events. Queues exist only while someone listens.
+#[derive(Clone, Default)]
 pub struct NotifyHub {
-    tx: broadcast::Sender<NotifyMsg>,
+    queues: Arc<Mutex<HashMap<String, broadcast::Sender<NotifyMsg>>>>,
 }
 
 impl NotifyHub {
     pub fn for_store(store: &KvistStore) -> Self {
-        let (tx, _) = broadcast::channel(4096);
-        attach_store_notifications(store, &tx);
-        Self { tx }
+        let hub = Self::default();
+        attach_store_notifications(store, &hub);
+        hub
+    }
+
+    fn subscribe(&self, branch: &str) -> broadcast::Receiver<NotifyMsg> {
+        let mut queues = self.queues.lock().unwrap();
+        queues.retain(|_, tx| tx.receiver_count() > 0);
+        queues
+            .entry(branch.to_string())
+            .or_insert_with(|| broadcast::channel(NOTIFY_QUEUE_LEN).0)
+            .subscribe()
+    }
+
+    fn queue(&self, branch: &str) -> Option<broadcast::Sender<NotifyMsg>> {
+        let queues = self.queues.lock().unwrap();
+        queues
+            .get(branch)
+            .filter(|tx| tx.receiver_count() > 0)
+            .cloned()
+    }
+
+    fn send(&self, branch: &str, msg: NotifyMsg) {
+        if let Some(tx) = self.queue(branch) {
+            let _ = tx.send(msg);
+        }
     }
 }
 
@@ -188,14 +216,19 @@ fn branch_channel(branch: &str) -> String {
     format!("kvist_branch_{}", branch.to_ascii_lowercase())
 }
 
-fn attach_store_notifications(store: &KvistStore, notify_tx: &broadcast::Sender<NotifyMsg>) {
-    let tx_hook = notify_tx.clone();
+fn attach_store_notifications(store: &KvistStore, hub: &NotifyHub) {
+    // Closing the queue wakes idle listeners, which then see that their branch is gone.
+    let queues = hub.queues.clone();
+    store.on_branch_delete(move |branch| {
+        queues.lock().unwrap().remove(branch);
+    });
+    let hub = hub.clone();
     // Uses `on_commit_event_with_store` so the closure never captures `KvistStore` (zero `Arc` cycle!).
     store.on_commit_event_with_store(move |store_ref, ev| {
-        // Fast-path skip: if no PG wire client is listening, pay ZERO catalog/ReadSet overhead!
-        if tx_hook.receiver_count() == 0 {
+        // Skip the catalog and read-set work if nobody listens on this branch.
+        let Some(queue) = hub.queue(&ev.branch) else {
             return;
-        }
+        };
 
         let (tables, ddl) = extract_changed_tables_and_ddl(store_ref, ev);
 
@@ -210,8 +243,7 @@ fn attach_store_notifications(store: &KvistStore, notify_tx: &broadcast::Sender<
             "resync": ev.full_branch_invalidation,
         })
         .to_string();
-        let _ = tx_hook.send(NotifyMsg {
-            branch: ev.branch.clone(),
+        let _ = queue.send(NotifyMsg {
             channel: branch_channel(&ev.branch),
             payload: branch_payload,
             pid: 0,
@@ -231,8 +263,7 @@ fn attach_store_notifications(store: &KvistStore, notify_tx: &broadcast::Sender<
                 "resync": ev.full_branch_invalidation,
             })
             .to_string();
-            let _ = tx_hook.send(NotifyMsg {
-                branch: ev.branch.clone(),
+            let _ = queue.send(NotifyMsg {
                 channel: REACTIVE_CHANNEL.into(),
                 payload: reactive_payload,
                 pid: 0,
@@ -249,13 +280,12 @@ pub struct PgWireServer {
     resolver: Arc<dyn StoreResolver>,
     auth: AuthMode,
     tls: Option<TlsAcceptor>,
-    notify_tx: broadcast::Sender<NotifyMsg>,
+    hub: NotifyHub,
 }
 
 impl PgWireServer {
     pub fn new(store: KvistStore) -> Self {
-        let (notify_tx, _) = broadcast::channel(4096);
-        attach_store_notifications(&store, &notify_tx);
+        let hub = NotifyHub::for_store(&store);
         Self {
             resolver: Arc::new(SingleStoreResolver {
                 store,
@@ -263,30 +293,30 @@ impl PgWireServer {
             }),
             auth: AuthMode::Trust,
             tls: None,
-            notify_tx,
+            hub,
         }
     }
 
     pub fn with_resolver(resolver: Arc<dyn StoreResolver>) -> Self {
-        let (notify_tx, _) = broadcast::channel(4096);
+        let hub = NotifyHub::default();
         Self {
             resolver,
             auth: AuthMode::Trust,
             tls: None,
-            notify_tx,
+            hub,
         }
     }
 
     /// Wire a shared per-store `NotifyHub` onto this server (avoids duplicate listeners per branch).
     pub fn with_notify_hub(mut self, hub: &NotifyHub) -> Self {
-        self.notify_tx = hub.tx.clone();
+        self.hub = hub.clone();
         self
     }
 
     /// Wire durable CoW commit & reactive ReadSet invalidation notifications from `store`
     /// onto this server's `LISTEN`/`NOTIFY` hub (`kvist_branch_<branch>` and `kvist_reactive`).
     pub fn with_store_notifications(self, store: &KvistStore) -> Self {
-        attach_store_notifications(store, &self.notify_tx);
+        attach_store_notifications(store, &self.hub);
         self
     }
 
@@ -329,10 +359,10 @@ impl PgWireServer {
                     let resolver = Arc::clone(&self.resolver);
                     let auth = self.auth.clone();
                     let tls = self.tls.clone();
-                    let notify_tx = self.notify_tx.clone();
+                    let hub = self.hub.clone();
                     tokio::spawn(async move {
                         if let Err(e) =
-                            handle_connection(stream, resolver, auth, tls, notify_tx).await
+                            handle_connection(stream, resolver, auth, tls, hub).await
                         {
                             debug!(%peer, error = %e, "pgwire connection closed");
                         }
@@ -555,16 +585,26 @@ async fn handle_connection(
     resolver: Arc<dyn StoreResolver>,
     auth: AuthMode,
     tls: Option<TlsAcceptor>,
-    notify_tx: broadcast::Sender<NotifyMsg>,
+    hub: NotifyHub,
 ) -> std::io::Result<()> {
-    let Some((mut stream, database, user, route_token)) = read_startup(tcp, tls).await? else {
+    let login_deadline = Instant::now() + LOGIN_TIMEOUT;
+    let Some((mut stream, database, user, route_token)) =
+        timeout_at(login_deadline, read_startup(tcp, tls)).await??
+    else {
         return Ok(());
     };
 
     let mut out = BytesMut::with_capacity(4096);
     let mut read_buf = BytesMut::with_capacity(16 * 1024);
 
-    let resolved = resolver.resolve(&database, &user, route_token.as_deref());
+    // Read the branch id before the password: if the branch is replaced during the handshake, the
+    // id no longer matches below and the old password does not open the new branch.
+    let resolved = resolver
+        .resolve(&database, &user, route_token.as_deref())
+        .map(|(store, branch)| {
+            let id = store.branch_id(&branch);
+            (store, branch, id)
+        });
 
     // Optional SCRAM-SHA-256 authentication challenge-response (RFC 5802 / PostgreSQL wire standard)
     let expected_pw = match &auth {
@@ -576,7 +616,7 @@ async fn handle_connection(
             resolved
                 .as_ref()
                 .ok()
-                .and_then(|(_, branch)| password_for(branch))
+                .and_then(|(_, branch, _)| password_for(branch))
                 .unwrap_or_else(random_password),
         )),
     };
@@ -594,7 +634,9 @@ async fn handle_connection(
         stream.write_all(&out).await?;
         out.clear();
 
-        let Some((b'p', init_body)) = read_pg_message(&mut stream, &mut read_buf).await? else {
+        let Some((b'p', init_body)) =
+            timeout_at(login_deadline, read_pg_message(&mut stream, &mut read_buf)).await??
+        else {
             return Ok(());
         };
         let (scram, server_first) = match ScramServerState::handle_initial(&expected_pw, &init_body)
@@ -610,7 +652,9 @@ async fn handle_connection(
         stream.write_all(&out).await?;
         out.clear();
 
-        let Some((b'p', final_body)) = read_pg_message(&mut stream, &mut read_buf).await? else {
+        let Some((b'p', final_body)) =
+            timeout_at(login_deadline, read_pg_message(&mut stream, &mut read_buf)).await??
+        else {
             return Ok(());
         };
         let server_final = match scram.handle_final(&final_body) {
@@ -628,8 +672,8 @@ async fn handle_connection(
         write_auth_sasl_final(&mut out, &server_final);
     }
 
-    let (store, branch) = match resolved {
-        Ok(pair) => pair,
+    let (store, branch, branch_id) = match resolved {
+        Ok(found) => found,
         Err(msg) => {
             write_error_response(&mut out, "3D000", &msg);
             stream.write_all(&out).await?;
@@ -637,9 +681,12 @@ async fn handle_connection(
         }
     };
 
-    // A connection belongs to this exact branch, not to a later one with the same name.
-    let created_at = store.branch_created_at(&branch);
     let mut session = Session::new(store, branch);
+    if branch_id.is_none() || session.branch_id() != branch_id {
+        write_error_response(&mut out, "57P01", BRANCH_DELETED);
+        stream.write_all(&out).await?;
+        return Ok(());
+    }
 
     // Send standard PostgreSQL v3 startup sequence
     write_auth_ok(&mut out);
@@ -663,22 +710,15 @@ async fn handle_connection(
     let mut portals: HashMap<String, Portal> = HashMap::new();
     let mut unnamed_portal: Option<Portal> = None;
     let mut listened_channels: HashSet<String> = HashSet::new();
-    let mut notify_rx = notify_tx.subscribe();
+    // Set while the client listens on at least one channel.
+    let mut notify_rx: Option<broadcast::Receiver<NotifyMsg>> = None;
     let mut skip_until_sync = false;
 
     loop {
-        let (msg_type, body) = if listened_channels.is_empty() {
-            match read_pg_message(&mut stream, &mut read_buf).await {
-                Ok(Some(msg)) => msg,
-                Ok(None) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    write_error_response(&mut out, "08P01", "invalid message length");
-                    stream.write_all(&out).await?;
-                    break;
-                }
-                Err(e) => return Err(e),
-            }
-        } else {
+        if listened_channels.is_empty() {
+            notify_rx = None;
+        }
+        let (msg_type, body) = if let Some(notify_rx) = &mut notify_rx {
             tokio::select! {
                 biased;
                 msg_res = read_pg_message(&mut stream, &mut read_buf) => {
@@ -694,16 +734,13 @@ async fn handle_connection(
                     }
                 }
                 notif = notify_rx.recv() => {
-                    if session.store().branch_created_at(session.branch()) != created_at {
+                    if !session.is_branch_current() {
                         write_error_response(&mut out, "57P01", BRANCH_DELETED);
                         stream.write_all(&out).await?;
                         break;
                     }
                     match notif {
-                        Ok(n)
-                            if n.branch == session.branch()
-                                && listened_channels.contains(&n.channel) =>
-                        {
+                        Ok(n) if listened_channels.contains(&n.channel) => {
                             write_notification_response(&mut out, n.pid, &n.channel, &n.payload);
                             stream.write_all(&out).await?;
                             out.clear();
@@ -739,8 +776,21 @@ async fn handle_connection(
                     continue;
                 }
             }
+        } else {
+            match read_pg_message(&mut stream, &mut read_buf).await {
+                Ok(Some(msg)) => msg,
+                Ok(None) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    write_error_response(&mut out, "08P01", "invalid message length");
+                    stream.write_all(&out).await?;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
         };
-        if msg_type != b'X' && session.store().branch_created_at(session.branch()) != created_at {
+        // `out` can hold rows read by an earlier message, possibly after the branch was replaced.
+        if msg_type != b'X' && !session.is_branch_current() {
+            out.clear();
             write_error_response(&mut out, "57P01", BRANCH_DELETED);
             stream.write_all(&out).await?;
             break;
@@ -783,7 +833,8 @@ async fn handle_connection(
                                 let Some((ctype, cbody)) =
                                     read_pg_message(&mut stream, &mut read_buf).await?
                                 else {
-                                    break;
+                                    // The client disconnected before finishing: store nothing.
+                                    return Ok(());
                                 };
                                 match ctype {
                                     b'd' => copy_buf.extend_from_slice(&cbody),
@@ -833,6 +884,7 @@ async fn handle_connection(
                         match st {
                             Statement::Listen { channel } => {
                                 listened_channels.insert(channel.to_ascii_lowercase());
+                                notify_rx.get_or_insert_with(|| hub.subscribe(session.branch()));
                                 write_command_complete(&mut out, "LISTEN");
                             }
                             Statement::Unlisten { channel } => {
@@ -845,12 +897,14 @@ async fn handle_connection(
                                 write_command_complete(&mut out, "UNLISTEN");
                             }
                             Statement::Notify { channel, payload } => {
-                                let _ = notify_tx.send(NotifyMsg {
-                                    branch: session.branch().to_string(),
-                                    channel: channel.to_ascii_lowercase(),
-                                    payload: payload.unwrap_or_default(),
-                                    pid,
-                                });
+                                hub.send(
+                                    session.branch(),
+                                    NotifyMsg {
+                                        channel: channel.to_ascii_lowercase(),
+                                        payload: payload.unwrap_or_default(),
+                                        pid,
+                                    },
+                                );
                                 write_command_complete(&mut out, "NOTIFY");
                             }
                             other => match run_sync(|| session.execute_stmt(&other, &[])) {
@@ -1203,6 +1257,7 @@ async fn handle_connection(
                 match stmt.as_ref() {
                     Statement::Listen { channel } => {
                         listened_channels.insert(channel.to_ascii_lowercase());
+                        notify_rx.get_or_insert_with(|| hub.subscribe(session.branch()));
                         write_command_complete(&mut out, "LISTEN");
                         continue;
                     }
@@ -1217,12 +1272,14 @@ async fn handle_connection(
                         continue;
                     }
                     Statement::Notify { channel, payload } => {
-                        let _ = notify_tx.send(NotifyMsg {
-                            branch: session.branch().to_string(),
-                            channel: channel.to_ascii_lowercase(),
-                            payload: payload.clone().unwrap_or_default(),
-                            pid,
-                        });
+                        hub.send(
+                            session.branch(),
+                            NotifyMsg {
+                                channel: channel.to_ascii_lowercase(),
+                                payload: payload.clone().unwrap_or_default(),
+                                pid,
+                            },
+                        );
                         write_command_complete(&mut out, "NOTIFY");
                         continue;
                     }

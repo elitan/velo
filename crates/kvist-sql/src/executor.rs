@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -297,6 +297,10 @@ impl KvView for OverlayView<'_> {
 pub struct Session {
     store: KvistStore,
     branch: String,
+    /// The exact branch this session belongs to, not a later one with the same name.
+    branch_id: Option<u64>,
+    /// `store.branch_deletes()` when `branch_id` was last known to be current.
+    checked_deletes: Cell<u64>,
     tx: Option<TxState>,
     /// Session-level historical commit pin (`SET kvist.as_of_commit = <id>`).
     as_of_commit: Option<CommitId>,
@@ -323,9 +327,13 @@ impl Session {
         settings.insert("search_path".into(), "public".into());
         let branch = branch.into();
         let ver = store.catalog_version();
+        let checked_deletes = Cell::new(store.branch_deletes());
+        let branch_id = store.branch_id(&branch);
         Self {
             store,
             branch: branch.clone(),
+            branch_id,
+            checked_deletes,
             tx: None,
             as_of_commit: None,
             track_reads: false,
@@ -335,6 +343,26 @@ impl Session {
             schema_cache: RefCell::new((ver, branch, HashMap::new())),
             outer_scope: RefCell::new(Vec::new()),
         }
+    }
+
+    pub fn branch_id(&self) -> Option<u64> {
+        self.branch_id
+    }
+
+    /// False once the session's branch was deleted, even if a new one has the same name.
+    ///
+    /// Ids are never reused, so everything the session read before a `true` came from its own
+    /// branch.
+    pub fn is_branch_current(&self) -> bool {
+        let deletes = self.store.branch_deletes();
+        if self.branch_id.is_none() || deletes == self.checked_deletes.get() {
+            return true;
+        }
+        let current = self.store.branch_id(&self.branch) == self.branch_id;
+        if current {
+            self.checked_deletes.set(deletes);
+        }
+        current
     }
 
     pub fn is_as_of_pinned(&self) -> bool {
@@ -496,6 +524,14 @@ impl Session {
 
     /// Execute a single parsed statement with positional `$1, $2, ...` parameters.
     pub fn execute_stmt(&mut self, stmt: &Statement, params: &[Value]) -> SqlResult<QueryResult> {
+        let result = self.run_stmt(stmt, params)?;
+        if !self.is_branch_current() {
+            return Err(kvist_store::StoreError::BranchNotFound(self.branch.clone()).into());
+        }
+        Ok(result)
+    }
+
+    fn run_stmt(&mut self, stmt: &Statement, params: &[Value]) -> SqlResult<QueryResult> {
         // Handle transaction control first
         match stmt {
             Statement::Empty => return Ok(QueryResult::empty("")),
@@ -580,7 +616,9 @@ impl Session {
                             }
                         }
 
-                        let mut wb = WriteBatch::new(&tx.branch).with_message("sql tx commit");
+                        let mut wb = WriteBatch::new(&tx.branch)
+                            .for_branch_id(self.branch_id)
+                            .with_message("sql tx commit");
                         for (k, v_opt) in tx.overlay {
                             match v_opt {
                                 Some(v) => {
@@ -941,7 +979,7 @@ impl Session {
             }
             Ok(())
         } else {
-            let cid = self.store.commit(batch)?;
+            let cid = self.store.commit(batch.for_branch_id(self.branch_id))?;
             self.last_commit_id = Some(cid);
             Ok(())
         }
@@ -1381,7 +1419,7 @@ impl Session {
                 affected += 1;
             }
             if let Some(b) = wb {
-                self.store.commit(b)?;
+                self.store.commit(b.for_branch_id(self.branch_id))?;
             }
             let mut qr = QueryResult::empty(format!("INSERT 0 {affected}"));
             qr.rows_affected = affected;
@@ -1923,7 +1961,7 @@ impl Session {
         } else {
             let mut wb = WriteBatch::new(&self.branch).with_message("UPDATE");
             wb.put(rk, enc);
-            self.store.commit(wb)?;
+            self.store.commit(wb.for_branch_id(self.branch_id))?;
             drop(autocommit_lock);
         }
         let mut qr = QueryResult::empty("UPDATE 1");

@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import net from "node:net";
 import { Kysely, PostgresDialect, sql, type Transaction } from "kysely";
 import { Pool } from "pg";
-import { createKvistLive, kvistdbBranches, kyselyAdapter, KvistLiveSession } from "@kvist/live";
+import { createKvistLive, kvistdbBranches, kyselyAdapter, KvistLiveSession, surviveLostConnections } from "@kvist/live";
 
 type Sector = "compute" | "energy" | "orbital";
 
@@ -190,8 +190,7 @@ const kvistLive = createKvistLive<Transaction<Database>, { operatorId: string }>
   branches,
   // Every branch has its own connection string, so each gets its own pool.
   connect: (url) => {
-    const pool = new Pool({ connectionString: url, max: 5 });
-    pool.on("error", () => {}); // lost connections are replaced; without this Node exits
+    const pool = surviveLostConnections(new Pool({ connectionString: url, max: 5 }));
     return kyselyAdapter(new Kysely<Database>({ dialect: new PostgresDialect({ pool }) }));
   },
   onFullTableScan: (info) => {

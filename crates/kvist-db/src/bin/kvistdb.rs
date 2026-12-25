@@ -5,9 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use kvist_db::KvistDb;
-use kvist_db::admin::{
-    AdminServer, BranchCommand, BranchPasswords, ensure_not_running, send_command,
-};
+use kvist_db::admin::{AdminServer, BranchCommand, BranchPasswords, lock_data_dir, send_command};
 use kvist_wire::{AuthMode, PgWireServer};
 use tokio::sync::watch;
 
@@ -159,7 +157,7 @@ async fn serve(
     listen: SocketAddr,
     no_password: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    ensure_not_running(&data_dir)?;
+    let _lock = lock_data_dir(&data_dir)?;
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|e| format!("cannot listen on {listen}: {e}"))?;

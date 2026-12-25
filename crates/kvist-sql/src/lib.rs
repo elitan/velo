@@ -908,4 +908,38 @@ mod tests {
         );
         assert!(race_summary.head_commit > race_summary.commit_id);
     }
+
+    #[test]
+    fn a_session_does_not_carry_over_to_a_recreated_branch() {
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let clock = Arc::new(SimClock::new(1_000));
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+        let mut main = Session::new(store.clone(), "main");
+        main.execute_sql("CREATE TABLE t (id INT PRIMARY KEY)")
+            .unwrap();
+        store.create_branch("a", "main").unwrap();
+        let mut idle = Session::new(store.clone(), "a");
+        let mut in_tx = Session::new(store.clone(), "a");
+        in_tx
+            .execute_sql("BEGIN; INSERT INTO t VALUES (2)")
+            .unwrap();
+
+        store.delete_branch("a").unwrap();
+        store.create_branch("a", "main").unwrap();
+        assert!(idle.exec_copy_from_text("t", None, '\t', "1\n").is_err());
+        assert!(idle.execute_sql("INSERT INTO t VALUES (3)").is_err());
+        assert!(idle.execute_sql("SELECT * FROM t").is_err());
+        assert!(in_tx.execute_sql("COMMIT").is_err());
+
+        let mut new = Session::new(store.clone(), "a");
+        assert!(
+            new.execute_sql("SELECT * FROM t").unwrap()[0]
+                .rows
+                .is_empty()
+        );
+        // Deleting some other branch does not disturb a session.
+        store.create_branch("b", "main").unwrap();
+        store.delete_branch("b").unwrap();
+        new.execute_sql("INSERT INTO t VALUES (4)").unwrap();
+    }
 }

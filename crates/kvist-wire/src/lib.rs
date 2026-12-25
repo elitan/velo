@@ -435,4 +435,37 @@ mod tests {
         let _ = tx.send(true);
         let _ = handle.await;
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn old_password_does_not_open_a_branch_replaced_during_login() {
+        let clock = Arc::new(SimClock::new(1_700_000_000_000));
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+        store.create_branch("a", "main").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_tx, mut rx) = watch::channel(false);
+        // Replace the branch at the worst moment: while its password is being looked up.
+        let replace = std::sync::atomic::AtomicBool::new(false);
+        let replace = Arc::new(replace);
+        let (st, flag) = (store.clone(), replace.clone());
+        let auth = AuthMode::PerBranch(Arc::new(move |branch: &str| {
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                st.delete_branch(branch).unwrap();
+                st.create_branch(branch, "main").unwrap();
+            }
+            Some("old-password".to_string())
+        }));
+        let srv = PgWireServer::new(store).with_auth(auth);
+        tokio::spawn(async move { srv.serve_listener(listener, &mut rx).await });
+
+        let url = format!("postgresql://postgres%40a:old-password@127.0.0.1:{port}/postgres");
+        assert!(tokio_postgres::connect(&url, NoTls).await.is_ok());
+        replace.store(true, std::sync::atomic::Ordering::SeqCst);
+        let Err(err) = tokio_postgres::connect(&url, NoTls).await else {
+            panic!("the old password must not open the new branch");
+        };
+        assert_eq!(err.code().map(|c| c.code()), Some("57P01"));
+    }
 }

@@ -101,7 +101,12 @@ interface BranchState<TTx> {
   /** Commits are handled one at a time, in order. */
   queue: Promise<void>;
   closed: boolean;
+  /** Live queries exist from before the branch was closed; they must run again on this one. */
+  revive: boolean;
 }
+
+/** Deleted while connected, wrong password, unknown branch. */
+const BRANCH_GONE = new Set(["57P01", "28P01", "3D000"]);
 
 function toError(err: unknown): Error {
   return err instanceof Error ? err : new Error(String(err));
@@ -285,6 +290,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       highWater: 0,
       queue: Promise.resolve(),
       closed: false,
+      revive: this.liveSubs(name).length > 0,
     };
   }
 
@@ -295,19 +301,26 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
   async openBranch(name: string): Promise<void> {
     const state = await this.branch(sanitizeIdent(name, "branch"));
     if (await this.refreshConnection(state)) {
-      if (state.listener) {
-        const old = state.listener;
-        state.listener = null;
-        await old.end().catch(() => {});
-        try {
-          await this.listen(state);
-        } catch (err) {
-          this.scheduleReconnect(state);
-          throw err;
-        }
-      }
-      await this.enqueue(state, () => this.resync(state));
+      const old = state.listener;
+      state.listener = null;
+      await old?.end().catch(() => {});
+      state.revive = true;
     }
+    await this.ensureLive(state);
+  }
+
+  /** Listen for commits, and re-run live queries that were left without a listener. */
+  private async ensureLive(state: BranchState<TTx>): Promise<void> {
+    if (!this.started) return;
+    try {
+      await this.listen(state);
+    } catch (err) {
+      if (state.revive) this.scheduleReconnect(state);
+      throw err;
+    }
+    if (!state.revive) return;
+    state.revive = false;
+    await this.enqueue(state, () => this.resync(state, true));
   }
 
   /** Returns true if the branch had a new connection string. */
@@ -319,13 +332,22 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     state.connectionString = url;
     state.runner = this.opts.connect!(url);
     void old.close?.().catch(() => {});
+    this.forgetResults(state.name);
     return true;
+  }
+
+  /** A later branch with the same name must not be served results from this one. */
+  private forgetResults(branch: string): void {
+    for (const sub of this.sharedSubs.values()) {
+      if (sub.branch === branch) sub.lastState = undefined;
+    }
   }
 
   private async closeBranch(name: string): Promise<void> {
     const opening = this.openBranches.get(name);
     if (!opening) return;
     this.openBranches.delete(name);
+    this.forgetResults(name);
     const state = await opening.catch(() => null);
     if (!state) return;
     state.closed = true;
@@ -369,7 +391,8 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     };
     client.on("error", (err) => {
       if (state.closed || state.listener !== client) return;
-      this.onError(err);
+      // A deleted branch is reported by the reconnect below.
+      if ((err as { code?: string }).code !== "57P01") this.onError(err);
       lost();
       void client.end().catch(() => {});
     });
@@ -399,11 +422,13 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
             this.onError(new Error(`Branch "${state.name}" was deleted`));
             return;
           }
-          await this.refreshConnection(state);
+          if (await this.refreshConnection(state)) state.revive = true;
         }
         await this.listen(state);
         // Catch up on commits missed while disconnected.
-        await this.enqueue(state, () => this.resync(state));
+        const replaced = state.revive;
+        state.revive = false;
+        await this.enqueue(state, () => this.resync(state, replaced));
       } catch (err) {
         this.onError(toError(err));
         this.scheduleReconnect(state);
@@ -446,7 +471,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     const snapshotCommit = sanitizeCommitId(params.snapshotCommit ?? null);
     const branchState = await this.branch(branch);
     // Listen before the first read so no commit is missed in between.
-    if (this.started && pinnedCommit === null) await this.listen(branchState);
+    if (pinnedCommit === null) await this.ensureLive(branchState);
     // Safe by default: isolate per subscriber unless `authKey` or explicit `shared: true` is configured!
     const authScope = def.authKey
       ? `auth:${def.authKey(params.auth)}`
@@ -489,9 +514,11 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
         this.byKvistSubId.delete(cur.kvistSubId);
         this.clearTagsFor(dedupKey);
         this.metrics.activeSharedSubscriptions = this.sharedSubs.size;
-        if (cur.pinnedCommit === null && !branchState.closed) {
+        // The branch may have been closed and opened again since.
+        const state = await this.openBranches.get(branch)?.catch(() => null);
+        if (cur.pinnedCommit === null && state) {
           try {
-            await branchState.runner.execRaw("SELECT kvist_unregister_read_set($1)", [cur.kvistSubId]);
+            await state.runner.execRaw("SELECT kvist_unregister_read_set($1)", [cur.kvistSubId]);
           } catch {
             // ignore on shutdown
           }
@@ -542,8 +569,20 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     opts?: { branch?: string },
   ): Promise<MutateResult<T>> {
     const branch = sanitizeIdent(opts?.branch ?? this.defaultBranch, "branch");
-    const { runner } = await this.branch(branch);
-    const result = await runner.runInTransaction(({ trx }) => fn(trx));
+    const state = await this.branch(branch);
+    if (state.revive) await this.ensureLive(state);
+    const { runner } = state;
+    let result: T;
+    try {
+      result = await runner.runInTransaction(({ trx }) => fn(trx));
+    } catch (err) {
+      // The branch may have been deleted and created again elsewhere. Reconnect so the next call
+      // works; this one is not repeated because `fn` may have side effects.
+      if (BRANCH_GONE.has((err as { code?: string } | null)?.code ?? "")) {
+        await this.openBranch(branch).catch(() => {});
+      }
+      throw err;
+    }
     const commitId = await this.currentCommit(branch);
     return { result, commitId, branch };
   }
@@ -660,8 +699,11 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     await this.reevaluateAndFanOut(state, commitId, ev.timestampMs ?? Date.now(), affected);
   }
 
-  /** Re-run every live query on the branch at its current head. */
-  private async resync(state: BranchState<TTx>): Promise<void> {
+  /**
+   * Re-run every live query on the branch at its current head. `replaced` means the branch is a
+   * new one with the same name.
+   */
+  private async resync(state: BranchState<TTx>, replaced = false): Promise<void> {
     const head = await this.currentCommit(state.name);
     const subs = this.liveSubs(state.name);
     // Resetting a branch can move it back to an older commit.
@@ -669,7 +711,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     state.highWater = head;
     if (subs.length === 0) return;
     this.metrics.resyncs += 1;
-    await this.reevaluateAndFanOut(state, head, Date.now(), subs, head < seen);
+    await this.reevaluateAndFanOut(state, head, Date.now(), subs, replaced || head < seen);
   }
 
   private async reevaluateAndFanOut(

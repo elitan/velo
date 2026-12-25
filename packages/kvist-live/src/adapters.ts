@@ -130,11 +130,29 @@ export function drizzleAdapter<TTx extends DrizzleTxLike>(
 }
 
 /**
+ * Keep Node running when the database closes a connection, such as when a branch is deleted.
+ *
+ * `pg` reports this with an `error` event on the client while it is in use and on the pool while
+ * it is idle, and Node exits if nobody listens. The query still fails, and the pool opens a new
+ * connection next time. `pgPoolAdapter` does this for you; call it on pools you pass to Kysely or
+ * Drizzle.
+ */
+export function surviveLostConnections(pool: Pool): Pool {
+  const seen = new WeakSet<PoolClient>();
+  pool.on("error", () => {});
+  pool.on("acquire", (client) => {
+    if (seen.has(client)) return;
+    seen.add(client);
+    client.on("error", () => {});
+  });
+  return pool;
+}
+
+/**
  * First-class adapter for raw **`pg.Pool`** (works standalone or wrapped by any custom DAL).
  */
 export function pgPoolAdapter(pool: Pool): TransactionRunner<PoolClient> {
-  // The pool replaces lost connections by itself, but without a listener Node exits on this event.
-  pool.on("error", () => {});
+  surviveLostConnections(pool);
   return {
     async runInTransaction<T>(fn: (ctx: TransactionContext<PoolClient>) => Promise<T>): Promise<T> {
       const client = await pool.connect();

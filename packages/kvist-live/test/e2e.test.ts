@@ -706,9 +706,95 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
       await add(921, "again");
       await waitFor(() => latest("again") === before + 1, 5_000, "update on new branch");
 
+      // Deleting through the engine must not leave cached results for the next "again".
+      await add(922, "again");
+      await waitFor(() => latest("again") === before + 2, 5_000, "second update");
+      await engine.deleteBranch("again");
+      await branches.create("again", { from: "main" });
+      expect((await watch("again")).patch.data).toBe(before);
       await engine.deleteBranch("again");
       await expect(engine.openBranch("again")).rejects.toThrow("not found");
       await engine.close();
+    }, 15_000);
+
+    it("revives live queries when a deleted branch comes back later", async () => {
+      const { engine, errors, watch, latest, add } = await openEngine("later");
+      await branches.create("later", { from: "main" });
+      const before = (await watch("later")).patch.data as number;
+      await add(960, "later");
+      await waitFor(() => latest("later") === before + 1, 5_000, "update");
+
+      // No other traffic: the engine must notice the delete by itself.
+      await branches.delete("later");
+      await waitFor(() => errors.length > 0, 5_000, "delete to be noticed");
+      expect(errors.map((e) => e.message)).toEqual(['Branch "later" was deleted']);
+
+      await branches.create("later", { from: "main" });
+      await engine.openBranch("later");
+      await waitFor(() => latest("later") === before, 5_000, "state of the new branch");
+      await add(961, "later");
+      await waitFor(() => latest("later") === before + 1, 5_000, "update on the new branch");
+      await engine.close();
+      await branches.delete("later");
+    }, 15_000);
+
+    it("lets mutate recover when a branch is recreated outside the engine", async () => {
+      const { engine, add } = await openEngine("outside");
+      await branches.create("outside", { from: "main" });
+      await add(940, "outside");
+      await branches.delete("outside");
+      await branches.create("outside", { from: "main" });
+      await expect(add(941, "outside")).rejects.toThrow("deleted");
+      await add(942, "outside");
+      await engine.deleteBranch("outside");
+      await engine.close();
+    }, 15_000);
+
+    it("shows the right data when a branch is reset while the browser is offline", async () => {
+      const { engine, add } = await openEngine("offline");
+      await branches.create("offline", { from: "main" });
+      const sessions = new WeakMap<object, KvistLiveSession<any, unknown>>();
+      const server = Bun.serve({
+        port: 0,
+        fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+        websocket: {
+          open: (ws) =>
+            void sessions.set(ws, new KvistLiveSession(engine, ws, { auth: null, branch: "offline" })),
+          message: (ws, msg) => void sessions.get(ws)?.handleRawMessage(msg as string),
+          close: (ws) => void sessions.get(ws)?.close(),
+        },
+      });
+      let online = true;
+      let socket: WebSocket | undefined;
+      class Socket extends WebSocket {
+        constructor(url: string) {
+          super(online ? url : "ws://127.0.0.1:1");
+          socket = this;
+        }
+      }
+      const client = new KvistLiveClient({
+        url: `ws://127.0.0.1:${server.port}`,
+        WebSocketImpl: Socket as any,
+      });
+      const unsub = client.subscribeQuery("members", null, () => {});
+      const shown = () => client.getQuerySnapshot<number>("members", null).data;
+      await waitFor(() => shown() !== undefined, 5_000, "first result");
+      const before = shown()!;
+      await add(950, "offline");
+      await waitFor(() => shown() === before + 1, 5_000, "update");
+
+      online = false;
+      socket!.close();
+      await branches.reset("offline", { from: "main" });
+      await Bun.sleep(50);
+      online = true;
+      await waitFor(() => shown() === before, 5_000, "data after the reset");
+
+      unsub();
+      client.close();
+      server.stop(true);
+      await engine.close();
+      await branches.delete("offline");
     }, 15_000);
 
     it("rejects an unknown commit without breaking the session", async () => {
