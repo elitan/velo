@@ -131,17 +131,78 @@ pub fn format_pk_index_def(t: &TableSchema) -> String {
     )
 }
 
-/// Look up `pg_get_indexdef(index_oid)` across all tables in the active database.
-pub fn lookup_indexdef<V: KvView + ?Sized>(view: &V, index_oid: i64) -> SqlResult<Option<String>> {
+/// Look up `pg_get_indexdef(index_oid [, colno])` across all tables in the active database.
+pub fn lookup_indexdef<V: KvView + ?Sized>(
+    view: &V,
+    index_oid: i64,
+    colno: Option<usize>,
+) -> SqlResult<Option<String>> {
     let tables = list_tables(view)?;
     for t in &tables {
         if !t.primary_key.is_empty() && pk_index_oid(t.id) == index_oid {
+            if let Some(pos) = colno {
+                return Ok(t
+                    .primary_key
+                    .get(pos.saturating_sub(1))
+                    .and_then(|&ci| t.columns.get(ci))
+                    .map(|c| c.name.clone()));
+            }
             return Ok(Some(format_pk_index_def(t)));
         }
         for idx in &t.indexes {
             if sec_index_oid(t.id, idx.id) == index_oid {
+                if let Some(pos) = colno {
+                    let item = if !idx.expressions.is_empty() {
+                        idx.expressions
+                            .get(pos.saturating_sub(1))
+                            .map(format_expr_sql)
+                    } else {
+                        idx.columns
+                            .get(pos.saturating_sub(1))
+                            .and_then(|&ci| t.columns.get(ci))
+                            .map(|c| c.name.clone())
+                    };
+                    return Ok(item);
+                }
                 return Ok(Some(format_index_def(t, idx)));
             }
+        }
+    }
+    Ok(None)
+}
+
+/// Look up `pg_get_serial_sequence(table_name, column_name)`.
+pub fn lookup_serial_sequence<V: KvView + ?Sized>(
+    view: &V,
+    table_spec: &str,
+    col_name: &str,
+) -> SqlResult<Option<String>> {
+    let trimmed = table_spec.trim();
+    let (sch, tbl) = if let Some((s, t)) = trimmed.split_once('.') {
+        (Some(s.trim().trim_matches('"')), t.trim().trim_matches('"'))
+    } else {
+        (None, trimmed.trim_matches('"'))
+    };
+    let tables = list_tables(view)?;
+    for t in &tables {
+        let schema_ok = match sch {
+            Some(s) => t.schema.eq_ignore_ascii_case(s),
+            None => t.schema.eq_ignore_ascii_case("public"),
+        };
+        if schema_ok && t.name.eq_ignore_ascii_case(tbl) {
+            if let Some(c) = t
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                && c.auto_increment
+            {
+                return Ok(Some(format!(
+                    "{}.{}",
+                    crate::eval::pg_quote_ident(&t.schema),
+                    crate::eval::pg_quote_ident(&format!("{}_{}_seq", t.name, c.name))
+                )));
+            }
+            return Ok(None);
         }
     }
     Ok(None)
@@ -334,7 +395,13 @@ fn col_default_sql(t: &TableSchema, c: &crate::ast::ColumnDef) -> Option<String>
     if let Some(expr) = &c.default_expr {
         Some(format_expr_sql(expr))
     } else if c.auto_increment {
-        Some(format!("nextval('{}_{}_seq'::regclass)", t.name, c.name))
+        let seq = crate::eval::pg_quote_ident(&format!("{}_{}_seq", t.name, c.name));
+        let qualified = if t.schema.eq_ignore_ascii_case("public") {
+            seq
+        } else {
+            format!("{}.{seq}", crate::eval::pg_quote_ident(&t.schema))
+        };
+        Some(format!("nextval('{qualified}'::regclass)"))
     } else {
         None
     }
@@ -430,10 +497,16 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("udt_name", DataType::Text),
                     col("is_identity", DataType::Text),
                     col("identity_generation", DataType::Text),
+                    col("identity_start", DataType::Text),
+                    col("identity_increment", DataType::Text),
+                    col("identity_maximum", DataType::Text),
+                    col("identity_minimum", DataType::Text),
+                    col("identity_cycle", DataType::Text),
                     col("is_generated", DataType::Text),
                     col("generation_expression", DataType::Text),
                     col("is_updatable", DataType::Text),
                 ];
+                let enums = list_enums(view)?;
                 let mut rows = Vec::new();
                 for t in &tables {
                     for (i, c) in t.columns.iter().enumerate() {
@@ -463,6 +536,38 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         } else {
                             Value::Null
                         };
+                        let matched_enum = c
+                            .type_display
+                            .as_deref()
+                            .and_then(|td| enums.iter().find(|e| e.name.eq_ignore_ascii_case(td)));
+                        let (info_data_type, udt_schema, udt_name) =
+                            if matches!(c.data_type, DataType::Array(_)) {
+                                if let Some(en) = matched_enum {
+                                    (
+                                        "ARRAY".to_string(),
+                                        en.schema.clone(),
+                                        format!("_{}", en.name),
+                                    )
+                                } else {
+                                    (
+                                        "ARRAY".to_string(),
+                                        "pg_catalog".to_string(),
+                                        c.data_type.pg_name(),
+                                    )
+                                }
+                            } else if let Some(en) = matched_enum {
+                                (
+                                    "USER-DEFINED".to_string(),
+                                    en.schema.clone(),
+                                    en.name.clone(),
+                                )
+                            } else {
+                                (
+                                    c.data_type.pg_display_name(),
+                                    "pg_catalog".to_string(),
+                                    c.data_type.pg_name(),
+                                )
+                            };
                         rows.push(vec![
                             Value::Text(active_database.to_string()),
                             Value::Text(t.schema.clone()),
@@ -471,7 +576,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Int64((i + 1) as i64),
                             def_val,
                             Value::Text(if c.nullable { "YES" } else { "NO" }.into()),
-                            Value::Text(c.data_type.pg_display_name()),
+                            Value::Text(info_data_type),
                             Value::Null,
                             Value::Null,
                             num_prec,
@@ -479,9 +584,14 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             num_scale,
                             dt_prec,
                             Value::Text(active_database.to_string()),
-                            Value::Text("pg_catalog".into()),
-                            Value::Text(c.data_type.pg_name()),
+                            Value::Text(udt_schema),
+                            Value::Text(udt_name),
                             Value::Text("NO".into()),
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
+                            Value::Null,
                             Value::Null,
                             Value::Text("NEVER".into()),
                             Value::Null,
@@ -659,6 +769,94 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                                     Value::Int64((pos + 1) as i64),
                                 ]);
                             }
+                        }
+                    }
+                }
+                return Ok(Some(VirtualTable {
+                    columns: cols,
+                    rows,
+                }));
+            }
+            "constraint_column_usage" => {
+                let cols = vec![
+                    col("table_catalog", DataType::Text),
+                    col("table_schema", DataType::Text),
+                    col("table_name", DataType::Text),
+                    col("column_name", DataType::Text),
+                    col("constraint_catalog", DataType::Text),
+                    col("constraint_schema", DataType::Text),
+                    col("constraint_name", DataType::Text),
+                ];
+                let mut rows = Vec::new();
+                for t in &tables {
+                    for &ci in &t.primary_key {
+                        if let Some(c) = t.columns.get(ci) {
+                            rows.push(vec![
+                                Value::Text(active_database.to_string()),
+                                Value::Text(t.schema.clone()),
+                                Value::Text(t.name.clone()),
+                                Value::Text(c.name.clone()),
+                                Value::Text(active_database.to_string()),
+                                Value::Text(t.schema.clone()),
+                                Value::Text(t.primary_key_constraint_name()),
+                            ]);
+                        }
+                    }
+                    for (ui, ucols) in t.unique_constraints.iter().enumerate() {
+                        let uname = t.unique_constraint_name(ui);
+                        for &ci in ucols {
+                            if let Some(c) = t.columns.get(ci) {
+                                rows.push(vec![
+                                    Value::Text(active_database.to_string()),
+                                    Value::Text(t.schema.clone()),
+                                    Value::Text(t.name.clone()),
+                                    Value::Text(c.name.clone()),
+                                    Value::Text(active_database.to_string()),
+                                    Value::Text(t.schema.clone()),
+                                    Value::Text(uname.clone()),
+                                ]);
+                            }
+                        }
+                    }
+                    for fk in &t.foreign_keys {
+                        let fk_name = fk
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("{}_{}_fkey", t.name, fk.ref_table));
+                        let ref_schema = if fk.ref_schema.is_empty() {
+                            t.schema.clone()
+                        } else {
+                            fk.ref_schema.clone()
+                        };
+                        let ref_cols: Vec<String> = if fk.ref_columns.is_empty() {
+                            tables
+                                .iter()
+                                .find(|rt| {
+                                    rt.schema.eq_ignore_ascii_case(&ref_schema)
+                                        && rt.name.eq_ignore_ascii_case(&fk.ref_table)
+                                })
+                                .map(|rt| {
+                                    rt.primary_key
+                                        .iter()
+                                        .filter_map(|&ci| {
+                                            rt.columns.get(ci).map(|c| c.name.clone())
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            fk.ref_columns.clone()
+                        };
+                        for ref_col in &ref_cols {
+                            rows.push(vec![
+                                Value::Text(active_database.to_string()),
+                                Value::Text(ref_schema.clone()),
+                                Value::Text(fk.ref_table.clone()),
+                                Value::Text(ref_col.clone()),
+                                Value::Text(active_database.to_string()),
+                                Value::Text(t.schema.clone()),
+                                Value::Text(fk_name.clone()),
+                            ]);
                         }
                     }
                 }
@@ -1580,14 +1778,17 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     rows,
                 }));
             }
-            "pg_roles" | "pg_user" | "pg_authid" => {
+            "pg_roles" | "pg_authid" => {
                 let cols = vec![
                     col("oid", DataType::Int4),
                     col("rolname", DataType::Text),
                     col("rolsuper", DataType::Bool),
-                    col("rolcanlogin", DataType::Bool),
+                    col("rolinherit", DataType::Bool),
+                    col("rolcreaterole", DataType::Bool),
                     col("rolcreatedb", DataType::Bool),
+                    col("rolcanlogin", DataType::Bool),
                     col("rolreplication", DataType::Bool),
+                    col("rolbypassrls", DataType::Bool),
                     col("rolconnlimit", DataType::Int4),
                 ];
                 let rows = vec![vec![
@@ -1597,7 +1798,38 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     Value::Bool(true),
                     Value::Bool(true),
                     Value::Bool(true),
+                    Value::Bool(true),
+                    Value::Bool(true),
+                    Value::Bool(true),
                     Value::Int64(-1),
+                ]];
+                return Ok(Some(VirtualTable {
+                    columns: cols,
+                    rows,
+                }));
+            }
+            "pg_user" => {
+                let cols = vec![
+                    col("usename", DataType::Text),
+                    col("usesysid", DataType::Int4),
+                    col("usecreatedb", DataType::Bool),
+                    col("usesuper", DataType::Bool),
+                    col("userepl", DataType::Bool),
+                    col("usebypassrls", DataType::Bool),
+                    col("passwd", DataType::Text),
+                    col("valuntil", DataType::Timestamptz),
+                    col("useconfig", DataType::Array(Box::new(DataType::Text))),
+                ];
+                let rows = vec![vec![
+                    Value::Text("postgres".into()),
+                    Value::Int64(10),
+                    Value::Bool(true),
+                    Value::Bool(true),
+                    Value::Bool(true),
+                    Value::Bool(true),
+                    Value::Text("********".into()),
+                    Value::Null,
+                    Value::Null,
                 ]];
                 return Ok(Some(VirtualTable {
                     columns: cols,
@@ -1912,6 +2144,65 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         col("polwithcheck", DataType::Text),
                     ],
                     rows: Vec::new(),
+                }));
+            }
+            "pg_policies" => {
+                return Ok(Some(VirtualTable {
+                    columns: vec![
+                        col("schemaname", DataType::Text),
+                        col("tablename", DataType::Text),
+                        col("policyname", DataType::Text),
+                        col("permissive", DataType::Text),
+                        col("roles", DataType::Array(Box::new(DataType::Text))),
+                        col("cmd", DataType::Text),
+                        col("qual", DataType::Text),
+                        col("with_check", DataType::Text),
+                    ],
+                    rows: Vec::new(),
+                }));
+            }
+            "pg_stat_user_indexes" | "pg_stat_all_indexes" => {
+                let cols = vec![
+                    col("relid", DataType::Int4),
+                    col("indexrelid", DataType::Int4),
+                    col("schemaname", DataType::Text),
+                    col("relname", DataType::Text),
+                    col("indexrelname", DataType::Text),
+                    col("idx_scan", DataType::Int8),
+                    col("idx_tup_read", DataType::Int8),
+                    col("idx_tup_fetch", DataType::Int8),
+                ];
+                let mut rows = Vec::new();
+                for t in &tables {
+                    let toid = table_oid(t.id);
+                    if !t.primary_key.is_empty() {
+                        rows.push(vec![
+                            Value::Int64(toid),
+                            Value::Int64(pk_index_oid(t.id)),
+                            Value::Text(t.schema.clone()),
+                            Value::Text(t.name.clone()),
+                            Value::Text(t.primary_key_constraint_name()),
+                            Value::Int64(0),
+                            Value::Int64(0),
+                            Value::Int64(0),
+                        ]);
+                    }
+                    for idx in &t.indexes {
+                        rows.push(vec![
+                            Value::Int64(toid),
+                            Value::Int64(sec_index_oid(t.id, idx.id)),
+                            Value::Text(t.schema.clone()),
+                            Value::Text(t.name.clone()),
+                            Value::Text(idx.name.clone()),
+                            Value::Int64(0),
+                            Value::Int64(0),
+                            Value::Int64(0),
+                        ]);
+                    }
+                }
+                return Ok(Some(VirtualTable {
+                    columns: cols,
+                    rows,
                 }));
             }
             "pg_rules" => {

@@ -11,13 +11,15 @@ default:
 check:
     @{{ns}} check
 
-# Everything: check + format + lint + tests + offline query cache + frontend build.
+# Everything: check + format + lint + tests + offline query cache + frontend build + SDK/ORM tests.
 verify:
     @{{ns}} check --full
+    @just test-sdk
 
 # CI: like verify, but fails if generated files are stale.
 ci *args:
     @{{ns}} check --ci {{args}}
+    @just test-sdk
 
 # Start local dev environment (api on :3000, proxy on KVIST_PROXY_PORT, Vite on :5173).
 dev *args:
@@ -27,9 +29,10 @@ dev *args:
 logs *args:
     @{{ns}} logs {{args}}
 
-# One-time setup: frontend deps and migrate dev database.
+# One-time setup: frontend + SDK deps and migrate dev database.
 setup:
     cd web && bun install
+    cd packages && bun install
     @{{ns}} migrate
 
 # Scaffold a new feature module.
@@ -55,6 +58,11 @@ kvistdb *args:
 # Run all Rust tests across workspace crates.
 test-rust:
     cargo test --workspace
+
+# Run TypeScript/React SDK typechecks, unit tests, and live ORM compatibility tests.
+test-sdk:
+    cargo build -p kvist-db --bin kvistdb
+    cd packages && bun run typecheck && bun run test
 
 # Build release binary with embedded frontend.
 build:

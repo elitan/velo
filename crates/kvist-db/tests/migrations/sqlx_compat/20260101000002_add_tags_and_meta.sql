@@ -1,0 +1,2 @@
+ALTER TABLE accounts ADD COLUMN tags TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE accounts ADD COLUMN meta JSONB NOT NULL DEFAULT '{}'::jsonb;
