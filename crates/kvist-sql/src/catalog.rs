@@ -1,19 +1,60 @@
-use kvist_store::{ReadSnapshot, WriteBatch};
+use kvist_store::{ReadSnapshot, WriteBatch, next_prefix};
 use serde::{Deserialize, Serialize};
 
-use crate::ast::{ColumnDef, ForeignKeyAction, IndexMethod, Query, TableConstraint};
+use crate::ast::{
+    BinaryOp, ColumnDef, Expr, ForeignKeyAction, IndexMethod, Query, TableConstraint, UnaryOp,
+};
 use crate::error::{SqlError, SqlResult};
 use crate::types::{DataType, Value, encode_sort_key, sort_key_value_len};
 
 pub const PREFIX_CAT_TABLE: &[u8] = b"\x01cat/tbl/";
 pub const PREFIX_CAT_VIEW: &[u8] = b"\x01cat/view/";
 pub const PREFIX_CAT_ENUM: &[u8] = b"\x01cat/enum/";
+pub const PREFIX_CAT_SCHEMA: &[u8] = b"\x01cat/schema/";
+pub const PREFIX_CAT_DB: &[u8] = b"\x01cat/db/";
 pub const PREFIX_CAT_META: &[u8] = b"\x01cat/meta/";
 pub const PREFIX_CAT_SEQ: &[u8] = kvist_store::SEQUENCE_KEY_PREFIX;
 pub const PREFIX_ROW: u8 = 0x02;
 pub const PREFIX_IDX: u8 = 0x03;
 pub const PREFIX_FTS: u8 = 0x04;
 pub const PREFIX_VEC: u8 = 0x05;
+/// Namespace prefix byte for non-default databases (`[0x10, db_name_lower..., 0x00, inner_key...]`).
+pub const PREFIX_DB_NS: u8 = kvist_store::DATABASE_KEY_PREFIX;
+
+pub fn default_public_schema() -> String {
+    "public".to_string()
+}
+
+pub fn is_default_database(db: &str) -> bool {
+    let lower = db.to_ascii_lowercase();
+    lower.is_empty() || lower == "postgres" || lower == "template1"
+}
+
+/// Key namespace prefix for database isolation. Default database `"postgres"` uses empty prefix
+/// so existing stores and OLTP fast paths stay 100% zero-overhead and backwards compatible.
+pub fn db_namespace_prefix(database: &str) -> Vec<u8> {
+    if is_default_database(database) {
+        return Vec::new();
+    }
+    let lower = database.to_ascii_lowercase();
+    let mut out = Vec::with_capacity(2 + lower.len());
+    out.push(PREFIX_DB_NS);
+    out.extend_from_slice(lower.as_bytes());
+    out.push(0x00);
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseMeta {
+    pub id: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchemaMeta {
+    pub id: u32,
+    pub name: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexSchema {
@@ -22,24 +63,62 @@ pub struct IndexSchema {
     pub columns: Vec<usize>,
     pub unique: bool,
     pub method: IndexMethod,
+    #[serde(default)]
+    pub expressions: Vec<Expr>,
+    #[serde(default)]
+    pub where_clause: Option<Expr>,
+}
+
+impl IndexSchema {
+    pub fn is_expression_index(&self) -> bool {
+        !self.expressions.is_empty()
+    }
+
+    /// A unique constraint over plain columns that covers every row.
+    pub fn is_unique_key(&self) -> bool {
+        self.unique
+            && self.method == IndexMethod::BTree
+            && self.expressions.is_empty()
+            && self.where_clause.is_none()
+    }
+
+    /// Number of values at the start of every entry of a B-Tree index.
+    pub fn key_len(&self) -> usize {
+        match self.expressions.len() {
+            0 => self.columns.len(),
+            n => n,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableSchema {
     pub id: u32,
+    #[serde(default = "default_public_schema")]
+    pub schema: String,
     pub name: String,
     pub columns: Vec<ColumnDef>,
     /// Column indices forming the PRIMARY KEY. If empty, an implicit hidden rowid (`u64`) is used.
     pub primary_key: Vec<usize>,
+    #[serde(default)]
+    pub pk_name: Option<String>,
     pub unique_constraints: Vec<Vec<usize>>,
+    #[serde(default)]
+    pub unique_names: Vec<String>,
     pub foreign_keys: Vec<ForeignKeyConstraint>,
-    pub check_constraints: Vec<crate::ast::Expr>,
+    pub check_constraints: Vec<Expr>,
+    #[serde(default)]
+    pub check_names: Vec<String>,
     pub indexes: Vec<IndexSchema>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForeignKeyConstraint {
+    #[serde(default)]
+    pub name: Option<String>,
     pub columns: Vec<usize>,
+    #[serde(default = "default_public_schema")]
+    pub ref_schema: String,
     pub ref_table: String,
     pub ref_columns: Vec<String>,
     #[serde(default)]
@@ -50,14 +129,24 @@ pub struct ForeignKeyConstraint {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewSchema {
+    #[serde(default = "default_public_schema")]
+    pub schema: String,
     pub name: String,
     pub query: Query,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnumSchema {
+    #[serde(default = "default_public_schema")]
+    pub schema: String,
     pub name: String,
     pub variants: Vec<String>,
+}
+
+impl ForeignKeyConstraint {
+    pub fn references(&self, t: &TableSchema) -> bool {
+        t.is_named(&self.ref_schema, &self.ref_table)
+    }
 }
 
 impl TableSchema {
@@ -69,6 +158,16 @@ impl TableSchema {
 
     pub fn from_create(
         id: u32,
+        name: String,
+        columns: Vec<ColumnDef>,
+        table_constraints: Vec<TableConstraint>,
+    ) -> SqlResult<Self> {
+        Self::from_create_in_schema(id, "public".into(), name, columns, table_constraints)
+    }
+
+    pub fn from_create_in_schema(
+        id: u32,
+        schema: String,
         name: String,
         mut columns: Vec<ColumnDef>,
         table_constraints: Vec<TableConstraint>,
@@ -83,15 +182,21 @@ impl TableSchema {
         }
 
         let mut primary_key = Vec::new();
-        let mut parts = NewConstraints::default();
+        let mut pk_name: Option<String> = None;
+        let mut parts = NewConstraints::new(&schema, &name);
         for (idx, col) in columns.iter().enumerate() {
             if col.primary_key {
                 primary_key.push(idx);
             }
-            parts.add_column(idx, col);
+            parts.add_column(idx, col)?;
         }
         for tc in table_constraints {
-            if let TableConstraint::PrimaryKey(cols) = &tc {
+            if let TableConstraint::PrimaryKey {
+                name: cname,
+                columns: cols,
+            } = &tc
+            {
+                pk_name.clone_from(cname);
                 primary_key = column_positions(&columns, cols)?;
                 for &idx in &primary_key {
                     columns[idx].nullable = false;
@@ -103,39 +208,102 @@ impl TableSchema {
 
         // Auto-create B-Tree indexes for every UNIQUE constraint
         let mut indexes: Vec<IndexSchema> = Vec::new();
-        for (id, (given, ucols)) in (1u32..).zip(&parts.unique) {
-            let iname = match given {
-                Some(n) if has_index(&indexes, n) => return Err(SqlError::duplicate_table(n)),
-                Some(n) => n.clone(),
-                None => unique_index_name(&name, &columns, ucols, &indexes),
-            };
+        for (id, (iname, ucols)) in (1u32..).zip(&parts.unique) {
+            if has_index(&indexes, iname) {
+                return Err(SqlError::duplicate_table(iname));
+            }
             indexes.push(IndexSchema {
                 id,
-                name: iname,
+                name: iname.clone(),
                 columns: ucols.clone(),
                 unique: true,
                 method: IndexMethod::BTree,
+                expressions: Vec::new(),
+                where_clause: None,
             });
         }
 
         Ok(Self {
             id,
+            schema,
             name,
             columns,
             primary_key,
+            pk_name,
+            unique_names: parts.unique.iter().map(|(n, _)| n.clone()).collect(),
             unique_constraints: parts.unique.into_iter().map(|(_, cols)| cols).collect(),
             foreign_keys: parts.foreign_keys,
-            check_constraints: parts.checks,
+            check_names: parts.checks.iter().map(|(n, _)| n.clone()).collect(),
+            check_constraints: parts.checks.into_iter().map(|(_, e)| e).collect(),
             indexes,
         })
+    }
+
+    pub fn catalog_key(&self) -> Vec<u8> {
+        table_catalog_key_in_schema(&self.schema, &self.name)
+    }
+
+    pub fn is_named(&self, schema: &str, name: &str) -> bool {
+        self.schema.eq_ignore_ascii_case(schema) && self.name.eq_ignore_ascii_case(name)
+    }
+
+    /// Give every unique and check constraint an explicit name. Tables created by older versions
+    /// have none.
+    pub(crate) fn fill_names(&mut self) {
+        self.unique_names = (0..self.unique_constraints.len())
+            .map(|i| self.unique_constraint_name(i))
+            .collect();
+        self.check_names = (0..self.check_constraints.len())
+            .map(|i| self.check_constraint_name(i))
+            .collect();
+    }
+
+    fn constraint_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.indexes.iter().map(|i| i.name.clone()).collect();
+        if !self.primary_key.is_empty() {
+            out.push(self.primary_key_constraint_name());
+        }
+        out.extend((0..self.unique_constraints.len()).map(|i| self.unique_constraint_name(i)));
+        out.extend((0..self.check_constraints.len()).map(|i| self.check_constraint_name(i)));
+        out.extend(self.foreign_keys.iter().filter_map(|fk| fk.name.clone()));
+        out
     }
 
     pub fn next_index_id(&self) -> u32 {
         self.indexes.iter().map(|i| i.id).max().unwrap_or(0) + 1
     }
+
+    pub fn primary_key_constraint_name(&self) -> String {
+        self.pk_name
+            .clone()
+            .unwrap_or_else(|| format!("{}_pkey", self.name))
+    }
+
+    pub fn unique_constraint_name(&self, idx: usize) -> String {
+        self.unique_names.get(idx).cloned().unwrap_or_else(|| {
+            let cols = self
+                .unique_constraints
+                .get(idx)
+                .map(|c| {
+                    c.iter()
+                        .filter_map(|&ci| self.columns.get(ci).map(|col| col.name.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("_")
+                })
+                .unwrap_or_default();
+            format!("{}_{}_key", self.name, cols)
+        })
+    }
+
+    pub fn check_constraint_name(&self, idx: usize) -> String {
+        self.check_names
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| format!("{}_check{}", self.name, idx + 1))
+    }
 }
 
-fn column_positions(columns: &[ColumnDef], names: &[String]) -> SqlResult<Vec<usize>> {
+pub(crate) fn column_positions(columns: &[ColumnDef], names: &[String]) -> SqlResult<Vec<usize>> {
     names
         .iter()
         .map(|n| {
@@ -150,46 +318,85 @@ pub(crate) fn has_index(indexes: &[IndexSchema], name: &str) -> bool {
     indexes.iter().any(|i| i.name.eq_ignore_ascii_case(name))
 }
 
-/// Name for the index of an unnamed `UNIQUE` constraint, as in PostgreSQL.
-pub(crate) fn unique_index_name(
-    table: &str,
-    columns: &[ColumnDef],
-    cols: &[usize],
-    taken: &[IndexSchema],
-) -> String {
-    let cols: Vec<&str> = cols.iter().map(|&i| columns[i].name.as_str()).collect();
-    let base = format!("{table}_{}_key", cols.join("_"));
-    std::iter::once(base.clone())
-        .chain((1..).map(|n| format!("{base}{n}")))
-        .find(|n| !has_index(taken, n))
-        .unwrap_or(base)
-}
-
-/// Constraints to add to a table, with columns given by position.
+/// Constraints to add to a table, with columns given by position. All of them get a name.
 #[derive(Default)]
 pub(crate) struct NewConstraints {
-    /// Optional name and columns.
-    pub unique: Vec<(Option<String>, Vec<usize>)>,
+    schema: String,
+    table: String,
+    /// Names already used by the table.
+    taken: Vec<String>,
+    pub unique: Vec<(String, Vec<usize>)>,
     pub foreign_keys: Vec<ForeignKeyConstraint>,
-    pub checks: Vec<crate::ast::Expr>,
+    pub checks: Vec<(String, Expr)>,
 }
 
 impl NewConstraints {
+    pub fn new(schema: &str, table: &str) -> Self {
+        Self {
+            schema: schema.to_string(),
+            table: table.to_string(),
+            ..Self::default()
+        }
+    }
+
+    pub fn for_table(t: &TableSchema) -> Self {
+        let mut new = Self::new(&t.schema, &t.name);
+        new.taken = t.constraint_names();
+        new
+    }
+
+    /// The given name, or else `{table}_{suffix}`, with a number if that is taken.
+    fn name(&mut self, given: Option<String>, suffix: &str) -> SqlResult<String> {
+        let taken = |n: &str| self.taken.iter().any(|t| t.eq_ignore_ascii_case(n));
+        let name = match given {
+            Some(n) if taken(&n) => {
+                return Err(SqlError::Pg {
+                    code: "42710",
+                    message: format!(
+                        "constraint \"{n}\" for relation \"{}\" already exists",
+                        self.table
+                    ),
+                });
+            }
+            Some(n) => n,
+            None => {
+                let base = format!("{}_{suffix}", self.table);
+                let mut name = base.clone();
+                let mut n = 0;
+                while taken(&name) {
+                    n += 1;
+                    name = format!("{base}{n}");
+                }
+                name
+            }
+        };
+        self.taken.push(name.clone());
+        Ok(name)
+    }
+
     /// Constraints written directly after a column definition.
-    pub fn add_column(&mut self, idx: usize, col: &ColumnDef) {
+    pub fn add_column(&mut self, idx: usize, col: &ColumnDef) -> SqlResult<()> {
         if col.unique {
-            self.unique.push((None, vec![idx]));
+            let name = self.name(None, &format!("{}_key", col.name))?;
+            self.unique.push((name, vec![idx]));
         }
         if let Some(fk) = &col.references {
+            let name = self.name(None, &format!("{}_fkey", col.name))?;
             self.foreign_keys.push(ForeignKeyConstraint {
+                name: Some(name),
                 columns: vec![idx],
+                ref_schema: fk.schema.clone().unwrap_or_else(|| self.schema.clone()),
                 ref_table: fk.table.clone(),
                 ref_columns: fk.column.iter().cloned().collect(),
                 on_delete: fk.on_delete,
                 on_update: fk.on_update,
             });
         }
-        self.checks.extend(col.check_expr.clone());
+        if let Some(check) = &col.check_expr {
+            let name = self.name(None, &format!("{}_check", col.name))?;
+            self.checks.push((name, check.clone()));
+        }
+        Ok(())
     }
 
     /// Primary keys are up to the caller.
@@ -199,26 +406,38 @@ impl NewConstraints {
         tc: TableConstraint,
     ) -> SqlResult<()> {
         match tc {
-            TableConstraint::PrimaryKey(_) => {}
+            TableConstraint::PrimaryKey { .. } => {}
             TableConstraint::Unique {
                 name,
                 columns: cols,
-            } => self.unique.push((name, column_positions(columns, &cols)?)),
+            } => {
+                let name = self.name(name, &format!("{}_key", cols.join("_")))?;
+                self.unique.push((name, column_positions(columns, &cols)?));
+            }
             TableConstraint::ForeignKey {
+                name,
                 columns: cols,
+                ref_schema,
                 ref_table,
                 ref_columns,
                 on_delete,
                 on_update,
-                ..
-            } => self.foreign_keys.push(ForeignKeyConstraint {
-                columns: column_positions(columns, &cols)?,
-                ref_table,
-                ref_columns,
-                on_delete,
-                on_update,
-            }),
-            TableConstraint::Check { expr, .. } => self.checks.push(expr),
+            } => {
+                let name = self.name(name, &format!("{}_fkey", cols.join("_")))?;
+                self.foreign_keys.push(ForeignKeyConstraint {
+                    name: Some(name),
+                    columns: column_positions(columns, &cols)?,
+                    ref_schema: ref_schema.unwrap_or_else(|| self.schema.clone()),
+                    ref_table,
+                    ref_columns,
+                    on_delete,
+                    on_update,
+                });
+            }
+            TableConstraint::Check { name, expr } => {
+                let name = self.name(name, "check")?;
+                self.checks.push((name, expr));
+            }
         }
         Ok(())
     }
@@ -226,19 +445,58 @@ impl NewConstraints {
 
 /// Key helpers for KvistStore namespaces (all versioned & branchable together!).
 pub fn table_catalog_key(name: &str) -> Vec<u8> {
+    table_catalog_key_in_schema("public", name)
+}
+
+pub fn table_catalog_key_in_schema(schema: &str, name: &str) -> Vec<u8> {
     let mut k = PREFIX_CAT_TABLE.to_vec();
+    let sch = schema.to_ascii_lowercase();
+    if !sch.is_empty() && sch != "public" {
+        k.extend_from_slice(sch.as_bytes());
+        k.push(b'.');
+    }
     k.extend_from_slice(name.to_ascii_lowercase().as_bytes());
     k
 }
 
 pub fn view_catalog_key(name: &str) -> Vec<u8> {
+    view_catalog_key_in_schema("public", name)
+}
+
+pub fn view_catalog_key_in_schema(schema: &str, name: &str) -> Vec<u8> {
     let mut k = PREFIX_CAT_VIEW.to_vec();
+    let sch = schema.to_ascii_lowercase();
+    if !sch.is_empty() && sch != "public" {
+        k.extend_from_slice(sch.as_bytes());
+        k.push(b'.');
+    }
     k.extend_from_slice(name.to_ascii_lowercase().as_bytes());
     k
 }
 
 pub fn enum_catalog_key(name: &str) -> Vec<u8> {
+    enum_catalog_key_in_schema("public", name)
+}
+
+pub fn enum_catalog_key_in_schema(schema: &str, name: &str) -> Vec<u8> {
     let mut k = PREFIX_CAT_ENUM.to_vec();
+    let sch = schema.to_ascii_lowercase();
+    if !sch.is_empty() && sch != "public" {
+        k.extend_from_slice(sch.as_bytes());
+        k.push(b'.');
+    }
+    k.extend_from_slice(name.to_ascii_lowercase().as_bytes());
+    k
+}
+
+pub fn schema_catalog_key(name: &str) -> Vec<u8> {
+    let mut k = PREFIX_CAT_SCHEMA.to_vec();
+    k.extend_from_slice(name.to_ascii_lowercase().as_bytes());
+    k
+}
+
+pub fn db_catalog_key(name: &str) -> Vec<u8> {
+    let mut k = PREFIX_CAT_DB.to_vec();
     k.extend_from_slice(name.to_ascii_lowercase().as_bytes());
     k
 }
@@ -246,6 +504,18 @@ pub fn enum_catalog_key(name: &str) -> Vec<u8> {
 pub fn next_table_id_key() -> Vec<u8> {
     let mut k = PREFIX_CAT_META.to_vec();
     k.extend_from_slice(b"next_table_id");
+    k
+}
+
+pub fn next_schema_id_key() -> Vec<u8> {
+    let mut k = PREFIX_CAT_META.to_vec();
+    k.extend_from_slice(b"next_schema_id");
+    k
+}
+
+pub fn next_db_id_key() -> Vec<u8> {
+    let mut k = PREFIX_CAT_META.to_vec();
+    k.extend_from_slice(b"next_db_id");
     k
 }
 
@@ -384,8 +654,119 @@ impl KvView for ReadSnapshot {
     }
 }
 
+/// Database-scoped `KvView` transparently prefixing every key with `db_prefix`.
+pub struct DbScopedView<'a, V: KvView + ?Sized> {
+    pub inner: &'a V,
+    pub prefix: &'a [u8],
+}
+
+impl<'a, V: KvView + ?Sized> DbScopedView<'a, V> {
+    fn scope_key(&self, key: &[u8]) -> Vec<u8> {
+        if self.prefix.is_empty() {
+            return key.to_vec();
+        }
+        let mut out = Vec::with_capacity(self.prefix.len() + key.len());
+        out.extend_from_slice(self.prefix);
+        out.extend_from_slice(key);
+        out
+    }
+
+    fn unscope_entries(&self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)> {
+        if self.prefix.is_empty() {
+            return entries;
+        }
+        let plen = self.prefix.len();
+        entries
+            .into_iter()
+            .filter_map(|(k, v)| {
+                if k.starts_with(self.prefix) {
+                    Some((k[plen..].to_vec(), v))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+impl<V: KvView + ?Sized> KvView for DbScopedView<'_, V> {
+    fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
+        if self.prefix.is_empty() {
+            self.inner.kv_get(key)
+        } else {
+            self.inner.kv_get(&self.scope_key(key))
+        }
+    }
+
+    fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        if self.prefix.is_empty() {
+            self.inner.kv_scan_prefix(prefix)
+        } else {
+            let scoped = self.scope_key(prefix);
+            let entries = self.inner.kv_scan_prefix(&scoped)?;
+            Ok(self.unscope_entries(entries))
+        }
+    }
+
+    fn kv_range(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        if self.prefix.is_empty() {
+            self.inner.kv_range(start, end)
+        } else {
+            let s = match start {
+                Some(k) => self.scope_key(k),
+                None => self.prefix.to_vec(),
+            };
+            let e = match end {
+                Some(k) => Some(self.scope_key(k)),
+                None => next_prefix(self.prefix),
+            };
+            let entries = self.inner.kv_range(Some(&s), e.as_deref())?;
+            Ok(self.unscope_entries(entries))
+        }
+    }
+
+    fn kv_range_limit(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        if self.prefix.is_empty() {
+            self.inner.kv_range_limit(start, end, limit)
+        } else {
+            let s = match start {
+                Some(k) => self.scope_key(k),
+                None => self.prefix.to_vec(),
+            };
+            let e = match end {
+                Some(k) => Some(self.scope_key(k)),
+                None => next_prefix(self.prefix),
+            };
+            let entries = self.inner.kv_range_limit(Some(&s), e.as_deref(), limit)?;
+            Ok(self.unscope_entries(entries))
+        }
+    }
+}
+
+/// Apply database namespace prefix to every op in a `WriteBatch` before committing to `KvistStore`.
+pub fn scope_write_batch(batch: WriteBatch, db_prefix: &[u8]) -> WriteBatch {
+    batch.with_key_prefix(db_prefix)
+}
+
 pub fn load_view<V: KvView + ?Sized>(view: &V, name: &str) -> SqlResult<Option<ViewSchema>> {
-    let key = view_catalog_key(name);
+    load_view_in_schema(view, "public", name)
+}
+
+pub fn load_view_in_schema<V: KvView + ?Sized>(
+    view: &V,
+    schema: &str,
+    name: &str,
+) -> SqlResult<Option<ViewSchema>> {
+    let key = view_catalog_key_in_schema(schema, name);
     let Some(bytes) = view.kv_get(&key)? else {
         return Ok(None);
     };
@@ -405,14 +786,151 @@ pub fn list_views<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<ViewSchema>> {
     Ok(out)
 }
 
-pub fn load_table<V: KvView + ?Sized>(view: &V, name: &str) -> SqlResult<Option<TableSchema>> {
-    let key = table_catalog_key(name);
+pub fn list_enums<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<EnumSchema>> {
+    let entries = view.kv_scan_prefix(PREFIX_CAT_ENUM)?;
+    let mut out = Vec::with_capacity(entries.len());
+    for (_, bytes) in entries {
+        let es: EnumSchema =
+            serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+        out.push(es);
+    }
+    Ok(out)
+}
+
+pub fn load_enum_in_schema<V: KvView + ?Sized>(
+    view: &V,
+    schema: &str,
+    name: &str,
+) -> SqlResult<Option<EnumSchema>> {
+    let key = enum_catalog_key_in_schema(schema, name);
     let Some(bytes) = view.kv_get(&key)? else {
         return Ok(None);
     };
-    let schema: TableSchema =
+    let es: EnumSchema =
         serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
-    Ok(Some(schema))
+    Ok(Some(es))
+}
+
+pub fn list_schemas<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<SchemaMeta>> {
+    let entries = view.kv_scan_prefix(PREFIX_CAT_SCHEMA)?;
+    let mut out = Vec::with_capacity(entries.len());
+    for (_, bytes) in entries {
+        let sm: SchemaMeta =
+            serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+        out.push(sm);
+    }
+    out.sort_by_key(|s| s.id);
+    Ok(out)
+}
+
+pub fn load_schema<V: KvView + ?Sized>(view: &V, name: &str) -> SqlResult<Option<SchemaMeta>> {
+    if name.eq_ignore_ascii_case("public") {
+        return Ok(Some(SchemaMeta {
+            id: 2200,
+            name: "public".into(),
+        }));
+    }
+    let key = schema_catalog_key(name);
+    let Some(bytes) = view.kv_get(&key)? else {
+        return Ok(None);
+    };
+    let sm: SchemaMeta =
+        serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+    Ok(Some(sm))
+}
+
+pub fn schema_oid<V: KvView + ?Sized>(view: &V, name: &str) -> i64 {
+    match name.to_ascii_lowercase().as_str() {
+        "pg_catalog" => 11,
+        "public" => 2200,
+        "information_schema" => 13000,
+        other => load_schema(view, other)
+            .ok()
+            .flatten()
+            .map(|s| 16000 + s.id as i64)
+            .unwrap_or(2200),
+    }
+}
+
+pub fn list_databases<V: KvView + ?Sized>(root_view: &V) -> SqlResult<Vec<DatabaseMeta>> {
+    let entries = root_view.kv_scan_prefix(PREFIX_CAT_DB)?;
+    let mut out = Vec::with_capacity(entries.len());
+    for (_, bytes) in entries {
+        let dm: DatabaseMeta =
+            serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+        out.push(dm);
+    }
+    out.sort_by_key(|d| d.id);
+    Ok(out)
+}
+
+pub fn load_database<V: KvView + ?Sized>(
+    root_view: &V,
+    name: &str,
+) -> SqlResult<Option<DatabaseMeta>> {
+    if is_default_database(name) {
+        return Ok(Some(DatabaseMeta {
+            id: 1,
+            name: if name.is_empty() {
+                "postgres".into()
+            } else {
+                name.to_ascii_lowercase()
+            },
+        }));
+    }
+    let key = db_catalog_key(name);
+    let Some(bytes) = root_view.kv_get(&key)? else {
+        return Ok(None);
+    };
+    let dm: DatabaseMeta =
+        serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+    Ok(Some(dm))
+}
+
+pub fn load_table<V: KvView + ?Sized>(view: &V, name: &str) -> SqlResult<Option<TableSchema>> {
+    load_table_in_schema(view, "public", name)
+}
+
+pub fn load_table_in_schema<V: KvView + ?Sized>(
+    view: &V,
+    schema: &str,
+    name: &str,
+) -> SqlResult<Option<TableSchema>> {
+    let key = table_catalog_key_in_schema(schema, name);
+    let Some(bytes) = view.kv_get(&key)? else {
+        return Ok(None);
+    };
+    let schema_obj: TableSchema =
+        serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+    Ok(Some(schema_obj))
+}
+
+/// Strip an optional `[PREFIX_DB_NS, db_name..., 0x00]` namespace prefix from a physical key.
+#[inline]
+pub fn strip_db_namespace(key: &[u8]) -> &[u8] {
+    kvist_store::strip_database_prefix(key)
+}
+
+/// Split a physical key into its database prefix and the key inside that database.
+pub(crate) fn split_db_namespace(key: &[u8]) -> (&[u8], &[u8]) {
+    key.split_at(key.len() - strip_db_namespace(key).len())
+}
+
+pub fn resolve_table_in_search_path<V: KvView + ?Sized>(
+    view: &V,
+    schema: Option<&str>,
+    name: &str,
+    search_path: &[String],
+) -> SqlResult<Option<TableSchema>> {
+    if let Some(s) = schema {
+        return load_table_in_schema(view, s, name);
+    }
+    for sp in search_path {
+        if let Some(tbl) = load_table_in_schema(view, sp, name)? {
+            return Ok(Some(tbl));
+        }
+    }
+    Ok(None)
 }
 
 pub fn list_tables<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<TableSchema>> {
@@ -429,7 +947,10 @@ pub fn list_tables<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<TableSchema>> 
 
 pub fn save_table_to_batch(batch: &mut WriteBatch, schema: &TableSchema) -> SqlResult<()> {
     let bytes = serde_json::to_vec(schema).map_err(|e| SqlError::internal(e.to_string()))?;
-    batch.put(table_catalog_key(&schema.name), bytes);
+    batch.put(
+        table_catalog_key_in_schema(&schema.schema, &schema.name),
+        bytes,
+    );
     Ok(())
 }
 
@@ -442,6 +963,265 @@ pub fn decode_u64(b: &[u8]) -> u64 {
         u64::from_le_bytes(b[0..8].try_into().unwrap())
     } else {
         0
+    }
+}
+
+/// Format an AST `Expr` back into PostgreSQL SQL syntax (used by `pg_attrdef`, `pg_get_expr`,
+/// `pg_get_indexdef`, and `pg_get_constraintdef`).
+pub fn format_expr_sql(expr: &Expr) -> String {
+    match expr {
+        Expr::Literal(v) => match v {
+            Value::Null => "NULL".into(),
+            Value::Bool(b) => if *b { "true" } else { "false" }.into(),
+            Value::Int64(i) => i.to_string(),
+            Value::Float64(f) => format!("{f}"),
+            Value::Numeric(n) => n.to_pg_text(),
+            Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
+            Value::Interval(iv) => format!("'{}'::interval", iv.to_pg_text()),
+            other => format!("'{}'", other.to_pg_text().replace('\'', "''")),
+        },
+        Expr::Param(n) => format!("${n}"),
+        Expr::Identifier(id) => id.clone(),
+        Expr::CompoundIdent(parts) => parts.join("."),
+        Expr::Unary { op, expr } => {
+            let s = format_expr_sql(expr);
+            match op {
+                UnaryOp::Not => format!("(NOT {s})"),
+                UnaryOp::Neg => format!("(-{s})"),
+                UnaryOp::Plus => s,
+            }
+        }
+        Expr::Binary { left, op, right } => {
+            let op_str = match op {
+                BinaryOp::Add => "+",
+                BinaryOp::Sub => "-",
+                BinaryOp::Mul => "*",
+                BinaryOp::Div => "/",
+                BinaryOp::Mod => "%",
+                BinaryOp::BitAnd => "&",
+                BinaryOp::BitOr => "|",
+                BinaryOp::Eq => "=",
+                BinaryOp::Neq => "<>",
+                BinaryOp::Lt => "<",
+                BinaryOp::Lte => "<=",
+                BinaryOp::Gt => ">",
+                BinaryOp::Gte => ">=",
+                BinaryOp::And => "AND",
+                BinaryOp::Or => "OR",
+                BinaryOp::Concat => "||",
+                BinaryOp::Like => "LIKE",
+                BinaryOp::ILike => "ILIKE",
+                BinaryOp::RegexMatch => "~",
+                BinaryOp::RegexIMatch => "~*",
+                BinaryOp::RegexNotMatch => "!~",
+                BinaryOp::RegexNotIMatch => "!~*",
+                BinaryOp::JsonGet => "->",
+                BinaryOp::JsonGetText => "->>",
+                BinaryOp::JsonPath => "#>",
+                BinaryOp::JsonPathText => "#>>",
+                BinaryOp::JsonContains => "@>",
+                BinaryOp::ContainedBy => "<@",
+                BinaryOp::ArrayOverlap => "&&",
+                BinaryOp::JsonKeyExists => "?",
+                BinaryOp::JsonKeyAny => "?|",
+                BinaryOp::JsonKeyAll => "?&",
+                BinaryOp::VecL2 => "<->",
+                BinaryOp::VecCosine => "<=>",
+            };
+            format!(
+                "({} {} {})",
+                format_expr_sql(left),
+                op_str,
+                format_expr_sql(right)
+            )
+        }
+        Expr::IsNull { expr, negated } => {
+            if *negated {
+                format!("({} IS NOT NULL)", format_expr_sql(expr))
+            } else {
+                format!("({} IS NULL)", format_expr_sql(expr))
+            }
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let not = if *negated { "NOT " } else { "" };
+            format!(
+                "({} {}BETWEEN {} AND {})",
+                format_expr_sql(expr),
+                not,
+                format_expr_sql(low),
+                format_expr_sql(high)
+            )
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let not = if *negated { "NOT " } else { "" };
+            let items: Vec<String> = list.iter().map(format_expr_sql).collect();
+            format!(
+                "({} {}IN ({}))",
+                format_expr_sql(expr),
+                not,
+                items.join(", ")
+            )
+        }
+        Expr::Cast {
+            expr,
+            data_type,
+            numeric_precision,
+            numeric_scale,
+        } => {
+            let dt = match (data_type, numeric_precision, numeric_scale) {
+                (DataType::Numeric, Some(p), Some(s)) => format!("numeric({p},{s})"),
+                (DataType::Numeric, Some(p), None) => format!("numeric({p})"),
+                _ => data_type.pg_display_name(),
+            };
+            format!("({})::{}", format_expr_sql(expr), dt)
+        }
+        Expr::Function {
+            name,
+            args,
+            distinct,
+            ..
+        } => {
+            let d = if *distinct { "DISTINCT " } else { "" };
+            let a: Vec<String> = args.iter().map(format_expr_sql).collect();
+            format!("{name}({d}{})", a.join(", "))
+        }
+        Expr::ArrayLiteral(items) => {
+            let a: Vec<String> = items.iter().map(format_expr_sql).collect();
+            format!("ARRAY[{}]", a.join(", "))
+        }
+        Expr::Subscript { expr, index } => {
+            format!("{}[{}]", format_expr_sql(expr), format_expr_sql(index))
+        }
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            let mut s = String::from("CASE");
+            if let Some(op) = operand {
+                s.push(' ');
+                s.push_str(&format_expr_sql(op));
+            }
+            for (w, t) in when_then {
+                s.push_str(&format!(
+                    " WHEN {} THEN {}",
+                    format_expr_sql(w),
+                    format_expr_sql(t)
+                ));
+            }
+            if let Some(e) = else_expr {
+                s.push_str(&format!(" ELSE {}", format_expr_sql(e)));
+            }
+            s.push_str(" END");
+            s
+        }
+        Expr::Wildcard => "*".into(),
+        _ => "...".into(),
+    }
+}
+
+/// Format a PostgreSQL `typmod` for `NUMERIC(p, s)` matching Postgres's `((p << 16) | s) + 4`.
+pub fn encode_numeric_typmod(precision: Option<u16>, scale: Option<u16>) -> i32 {
+    match precision {
+        Some(p) => {
+            let s = scale.unwrap_or(0) as i32;
+            (((p as i32) << 16) | (s & 0xFFFF)) + 4
+        }
+        None => -1,
+    }
+}
+
+/// Decode PostgreSQL `format_type(type_oid, typmod)` string.
+pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> String {
+    // Check custom enum OIDs (500_000 + index)
+    if type_oid >= 500_000 {
+        let idx = (type_oid - 500_000) as usize;
+        if let Some(e) = enums.get(idx) {
+            return if e.schema == "public" {
+                e.name.clone()
+            } else {
+                format!("{}.{}", e.schema, e.name)
+            };
+        }
+    }
+    match type_oid {
+        16 => "boolean".into(),
+        17 => "bytea".into(),
+        18 => "\"char\"".into(),
+        19 => "name".into(),
+        20 => "bigint".into(),
+        21 => "smallint".into(),
+        22 => "int2vector".into(),
+        23 => "integer".into(),
+        25 => "text".into(),
+        26 => "oid".into(),
+        30 => "oidvector".into(),
+        114 => "json".into(),
+        700 => "real".into(),
+        701 => "double precision".into(),
+        1000 => "boolean[]".into(),
+        1001 => "bytea[]".into(),
+        1005 => "smallint[]".into(),
+        1007 => "integer[]".into(),
+        1009 => "text[]".into(),
+        1015 => "character varying[]".into(),
+        1016 => "bigint[]".into(),
+        1021 => "real[]".into(),
+        1022 => "double precision[]".into(),
+        1042 => {
+            if typmod > 4 {
+                format!("character({})", typmod - 4)
+            } else {
+                "character".into()
+            }
+        }
+        1043 => {
+            if typmod > 4 {
+                format!("character varying({})", typmod - 4)
+            } else {
+                "character varying".into()
+            }
+        }
+        1082 => "date".into(),
+        1083 => "time without time zone".into(),
+        1114 => "timestamp without time zone".into(),
+        1115 => "timestamp without time zone[]".into(),
+        1182 => "date[]".into(),
+        1184 => "timestamp with time zone".into(),
+        1185 => "timestamp with time zone[]".into(),
+        1186 => "interval".into(),
+        1187 => "interval[]".into(),
+        1231 => "numeric[]".into(),
+        1266 => "time with time zone".into(),
+        1700 => {
+            if typmod > 4 {
+                let raw = typmod - 4;
+                let p = (raw >> 16) & 0xFFFF;
+                let s = (raw & 0xFFFF) as i16;
+                if s != 0 {
+                    format!("numeric({p},{s})")
+                } else {
+                    format!("numeric({p})")
+                }
+            } else {
+                "numeric".into()
+            }
+        }
+        2205 => "regclass".into(),
+        2950 => "uuid".into(),
+        2951 => "uuid[]".into(),
+        3802 => "jsonb".into(),
+        3807 => "jsonb[]".into(),
+        _ => DataType::from_pg_oid(type_oid).pg_display_name(),
     }
 }
 

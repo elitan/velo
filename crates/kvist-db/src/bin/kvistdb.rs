@@ -1,149 +1,250 @@
-//! Standalone single-binary KvistDB PostgreSQL-compatible server.
+//! Standalone single-binary KvistDB PostgreSQL-compatible server, plus its branch commands.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Duration;
 
 use kvist_db::KvistDb;
+use kvist_db::admin::{AdminServer, BranchCommand, BranchPasswords, lock_data_dir, send_command};
 use kvist_store::StoreConfig;
 use kvist_wire::{AuthMode, PgWireServer, load_tls_acceptor};
 use tokio::sync::watch;
 
 const USAGE: &str = "\
-KvistDB — Native Rust Copy-on-Write Branching SQL Database
+Kvist: a Postgres-compatible database that branches instantly
 
-Usage: kvistdb [OPTIONS]
+Start the server:
+  kvistdb [--listen <HOST:PORT>] [--no-password] [--tls-cert <PEM> --tls-key <PEM>]
+          [--retention-hours <N|forever>]
 
-  --data-dir <DIR>            Where to store the database [default: kvistdb-data]
-  --listen <HOST:PORT>        [default: 127.0.0.1:5432]
-  --user <NAME>               Login user when a password is set [default: postgres]
-  --password <PASSWORD>       Require this password. Other local users can see command lines, so
-                              prefer the KVISTDB_PASSWORD environment variable.
-  --tls-cert <PEM> --tls-key <PEM>
-                              Offer TLS to clients
-  --no-auth                   Allow listening beyond loopback without a password
+Manage branches of the running server:
+  kvistdb branch create <NAME> [--from <BRANCH>] [--at <TIME>]
+                                    Create a branch and print its connection string
+  kvistdb branch list               List branches
+  kvistdb branch url <NAME>         Print a branch's connection string
+  kvistdb branch reset <NAME> [--from <BRANCH>]
+                                    Replace a branch with a fresh copy
+  kvistdb branch delete <NAME>      Delete a branch
+
+Options:
+  --data-dir <DIR>   Where the data is stored. Default: ./kvistdb-data if it
+                     exists, otherwise ~/.kvist/data
+  --listen <ADDR>    Address to listen on. Default: 127.0.0.1:5432
+  --no-password      Let anyone who can connect open every branch
+  --tls-cert <PEM>   Offer TLS to clients. Needs --tls-key as well
+  --tls-key <PEM>
   --retention-hours <N|forever>
-                              How far back time travel reaches [default: 168, 7 days]. Older
-                              history is dropped hourly; snapshots and branches are always kept.
-";
+                     How far back --at and time travel reach. Default: 168 (7 days).
+                     Older history is dropped hourly; branches are always kept
+  --from <BRANCH>    Branch to copy. Default: main
+  --at <TIME>        Copy the branch as it was, e.g. -5m, -2h or a timestamp";
 
 const VACUUM_INTERVAL: Duration = Duration::from_secs(3600);
 
-struct Args {
-    data_dir: PathBuf,
+struct ServeOptions {
     listen: SocketAddr,
-    user: String,
-    password: Option<String>,
+    no_password: bool,
+    /// Certificate and key files.
     tls: Option<(PathBuf, PathBuf)>,
+    /// `None` keeps all history.
     retention: Option<Duration>,
 }
 
-/// `Ok(None)` means `--help`.
-fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String> {
-    let mut out = Args {
-        data_dir: "kvistdb-data".into(),
-        listen: SocketAddr::from(([127, 0, 0, 1], 5432)),
-        user: "postgres".into(),
-        password: std::env::var("KVISTDB_PASSWORD").ok(),
-        tls: None,
-        retention: Some(Duration::from_secs(168 * 3600)),
-    };
-    let (mut cert, mut key, mut no_auth) = (None, None, false);
+enum Command {
+    Help,
+    Serve(ServeOptions),
+    Branch(BranchCommand),
+}
+
+fn default_data_dir() -> PathBuf {
+    let local = PathBuf::from("kvistdb-data");
+    match std::env::var_os("HOME") {
+        Some(home) if !local.exists() => PathBuf::from(home).join(".kvist/data"),
+        _ => local,
+    }
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(PathBuf, Command), String> {
+    let mut words = Vec::new();
+    let mut data_dir = None;
+    let mut listen = None;
+    let mut no_password = false;
+    let mut cert = None;
+    let mut key = None;
+    let mut retention = None;
+    let mut from = None;
+    let mut at = None;
+
     let mut args = args.into_iter();
-    while let Some(flag) = args.next() {
-        let mut value = || args.next().ok_or(format!("{flag} needs a value"));
-        match flag.as_str() {
-            "-h" | "--help" => return Ok(None),
-            "--data-dir" => out.data_dir = value()?.into(),
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "-h" | "--help" => return Ok((PathBuf::new(), Command::Help)),
+            "--data-dir" => data_dir = Some(PathBuf::from(value()?)),
             "--listen" => {
-                out.listen = value()?
-                    .parse()
-                    .map_err(|_| "--listen needs an address like 127.0.0.1:5432")?;
+                let v = value()?;
+                listen = Some(v.parse().map_err(|_| format!("invalid address: {v}"))?);
             }
-            "--user" => out.user = value()?,
-            "--password" => out.password = Some(value()?),
-            "--tls-cert" => cert = Some(value()?.into()),
-            "--tls-key" => key = Some(value()?.into()),
-            "--no-auth" => no_auth = true,
-            "--retention-hours" => {
-                out.retention = match value()?.as_str() {
-                    "forever" => None,
-                    n => {
-                        let hours: u32 = n
-                            .parse()
-                            .map_err(|_| "--retention-hours needs a whole number or `forever`")?;
-                        Some(Duration::from_secs(u64::from(hours) * 3600))
-                    }
-                }
-            }
-            _ => return Err(format!("unknown option {flag}")),
+            "--no-password" => no_password = true,
+            "--tls-cert" => cert = Some(PathBuf::from(value()?)),
+            "--tls-key" => key = Some(PathBuf::from(value()?)),
+            "--retention-hours" => retention = Some(parse_retention(&value()?)?),
+            "--from" => from = Some(value()?),
+            "--at" => at = Some(value()?),
+            a if a.starts_with('-') => return Err(format!("unknown option: {a}")),
+            _ => words.push(arg),
         }
     }
-    if out.password.as_deref() == Some("") {
-        return Err("the password must not be empty".into());
+
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let takes_from = matches!(words[..], ["branch", "create" | "reset", _]);
+    let takes_at = matches!(words[..], ["branch", "create", _]);
+    if from.is_some() && !takes_from {
+        return Err("--from only works with branch create and branch reset".into());
     }
-    out.tls = match (cert, key) {
+    if at.is_some() && !takes_at {
+        return Err("--at only works with branch create".into());
+    }
+    let serves = [
+        (listen.is_some(), "--listen"),
+        (no_password, "--no-password"),
+        (cert.is_some(), "--tls-cert"),
+        (key.is_some(), "--tls-key"),
+        (retention.is_some(), "--retention-hours"),
+    ];
+    if let Some((_, flag)) = serves.iter().find(|(given, _)| *given && !words.is_empty()) {
+        return Err(format!("{flag} only works when starting the server"));
+    }
+    let tls = match (cert, key) {
         (Some(c), Some(k)) => Some((c, k)),
         (None, None) => None,
         _ => return Err("--tls-cert and --tls-key must be given together".into()),
     };
-    if out.password.is_none() && !no_auth && !out.listen.ip().is_loopback() {
-        return Err(format!(
-            "refusing to listen on {} without a password: anyone who can reach it could read and \
-             change all data. Set KVISTDB_PASSWORD, or pass --no-auth if that is intended.",
-            out.listen
-        ));
+    let from = from.unwrap_or_else(|| "main".to_string());
+    let command = match words[..] {
+        [] => Command::Serve(ServeOptions {
+            listen: listen.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5432))),
+            no_password,
+            tls,
+            retention: retention.unwrap_or(Some(Duration::from_secs(168 * 3600))),
+        }),
+        ["branch", "create", name] => Command::Branch(BranchCommand::Create {
+            name: name.into(),
+            from,
+            at,
+            at_commit: None,
+        }),
+        ["branch", "list"] => Command::Branch(BranchCommand::List),
+        ["branch", "url", name] => Command::Branch(BranchCommand::Url { name: name.into() }),
+        ["branch", "reset", name] => Command::Branch(BranchCommand::Reset {
+            name: name.into(),
+            from,
+        }),
+        ["branch", "delete", name] => Command::Branch(BranchCommand::Delete { name: name.into() }),
+        _ => return Err(format!("unknown command: {}", words.join(" "))),
+    };
+    Ok((data_dir.unwrap_or_else(default_data_dir), command))
+}
+
+fn parse_retention(value: &str) -> Result<Option<Duration>, String> {
+    if value == "forever" {
+        return Ok(None);
     }
-    Ok(Some(out))
+    let hours: u32 =
+        (value.parse()).map_err(|_| "--retention-hours needs a whole number or `forever`")?;
+    Ok(Some(Duration::from_secs(u64::from(hours) * 3600)))
+}
+
+fn print_reply(reply: &serde_json::Value) {
+    match reply {
+        serde_json::Value::String(s) => println!("{s}"),
+        // `list` is the only command that answers with more than a string.
+        other => {
+            for branch in other.as_array().into_iter().flatten() {
+                println!("{}", branch["name"].as_str().unwrap_or_default());
+            }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let (data_dir, command) = match parse_args(std::env::args().skip(1)) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("{e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = match command {
+        Command::Help => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Command::Branch(cmd) => send_command(&data_dir, &cmd).map(|out| print_reply(&out)),
+        Command::Serve(opts) => serve(data_dir, opts).map_err(|e| e.to_string()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = match parse_args(std::env::args().skip(1)) {
-        Ok(Some(args)) => args,
-        Ok(None) => {
-            print!("{USAGE}");
-            return Ok(());
-        }
-        Err(e) => {
-            eprintln!("kvistdb: {e}\n\n{USAGE}");
-            std::process::exit(2);
-        }
-    };
+async fn serve(data_dir: PathBuf, opts: ServeOptions) -> Result<(), Box<dyn std::error::Error>> {
+    let listen = opts.listen;
+    let _lock = lock_data_dir(&data_dir)?;
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    let listen = listener.local_addr()?;
 
     let config = StoreConfig {
-        history_retention: args.retention,
+        history_retention: opts.retention,
         ..StoreConfig::default()
     };
-    let db = KvistDb::open_with_config(&args.data_dir, config)?;
+    let db = KvistDb::open_with_config(&data_dir, config)?;
     let mut server = PgWireServer::new(db.store().clone());
-    if let Some(password) = &args.password {
-        server = server.with_auth(AuthMode::scram_single(&args.user, password));
-    }
-    if let Some((cert, key)) = &args.tls {
+    if let Some((cert, key)) = &opts.tls {
         server = server.with_tls(load_tls_acceptor(cert, key)?);
     }
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    let listen = listener.local_addr()?;
-    let (tx, mut rx) = watch::channel(false);
+    let passwords = if opts.no_password {
+        None
+    } else {
+        let p = BranchPasswords::load_or_create(&data_dir, db.store().clone())?;
+        let lookup = p.clone();
+        server = server.with_auth(AuthMode::PerBranch(std::sync::Arc::new(move |branch| {
+            lookup.password_for(branch)
+        })));
+        Some(p)
+    };
+
+    let admin =
+        AdminServer::bind(&data_dir, db.store().clone(), passwords, listen).map_err(|e| {
+            format!(
+                "cannot open the branch socket in {}: {e}",
+                data_dir.display()
+            )
+        })?;
+    let admin_task = tokio::spawn(admin.serve());
 
     println!(
-        "KvistDB listening on postgresql://{}@{listen}/postgres (data: {}, password: {}, TLS: {})",
-        args.user,
-        args.data_dir.display(),
-        if args.password.is_some() {
-            "required"
-        } else {
-            "off"
-        },
-        if args.tls.is_some() { "on" } else { "off" },
+        "Kvist is listening on {listen} (data: {})",
+        data_dir.display()
     );
-    match args.retention {
+    println!("Get the connection string with: kvistdb branch url main");
+    match opts.retention {
         Some(d) => println!(
             "Keeping {} hours of history (--retention-hours)",
             d.as_secs() / 3600
         ),
         None => println!("Keeping all history; the data directory will keep growing"),
+    }
+    if opts.no_password && !listen.ip().is_loopback() {
+        eprintln!("Warning: --no-password lets anyone on the network open every branch");
     }
 
     let db_vacuum = db.clone();
@@ -159,14 +260,69 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let (tx, mut rx) = watch::channel(false);
     let db_shutdown = db.clone();
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        println!("\nShutting down KvistDB (checkpointing CoW pages)...");
+        shutdown_signal().await;
+        println!("\nShutting down Kvist...");
         let _ = db_shutdown.checkpoint();
         let _ = tx.send(true);
     });
 
     server.serve_listener(listener, &mut rx).await?;
+    // Dropping the task removes the socket file.
+    admin_task.abort();
+    let _ = admin_task.await;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut term) => {
+            tokio::select! { _ = ctrl_c => {}, _ = term.recv() => {} }
+        }
+        Err(_) => {
+            let _ = ctrl_c.await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(s: &str) -> Result<Command, String> {
+        parse_args(s.split_whitespace().map(String::from)).map(|(_, c)| c)
+    }
+
+    #[test]
+    fn parses_branch_commands_and_rejects_mistakes() {
+        assert!(matches!(
+            parse("branch create a --from b --at -5m"),
+            Ok(Command::Branch(BranchCommand::Create { name, from, at, .. }))
+                if name == "a" && from == "b" && at.as_deref() == Some("-5m")
+        ));
+        assert!(matches!(
+            parse("--listen 127.0.0.1:5433 --retention-hours 2 --tls-cert c --tls-key k"),
+            Ok(Command::Serve(o)) if o.listen.port() == 5433
+                && !o.no_password
+                && o.tls.is_some()
+                && o.retention == Some(Duration::from_secs(7200))
+        ));
+        for bad in [
+            "branch",
+            "branch create",
+            "brnach list",
+            "--password x",
+            "--listen",
+            "branch delete a --from b",
+            "branch list --no-password",
+            "branch list --retention-hours 5",
+            "--retention-hours -1",
+            "--tls-cert c",
+        ] {
+            assert!(parse(bad).is_err(), "{bad} should be rejected");
+        }
+    }
 }

@@ -3,6 +3,8 @@
 mod common;
 
 use common::*;
+use kvist_sql::sql_three_way_merge;
+use kvist_store::MergeStrategy;
 
 #[test]
 fn where_reports_errors_instead_of_dropping_rows() {
@@ -306,13 +308,9 @@ fn concurrent_parent_deletes_leave_no_orphans() {
 /// `setup` runs on main, then `main` and `feat` on their own branches.
 fn diverge(setup: &str, main: &str, feat: &str) -> (kvist_store::KvistStore, kvist_sql::Session) {
     let st = store();
-    let mut s = sess(&st);
-    run(&mut s, setup);
-    run(&mut s, "CREATE BRANCH feat FROM main;");
-    run(&mut s, main);
-    run(&mut s, "USE BRANCH feat;");
-    run(&mut s, feat);
-    run(&mut s, "USE BRANCH main;");
+    let text =
+        format!("{setup}; CREATE BRANCH feat; {main}; USE BRANCH feat; {feat}; USE BRANCH main");
+    let s = script(&st, &text);
     (st, s)
 }
 
@@ -372,11 +370,15 @@ fn merges_report_constraints_that_only_break_together() {
         ),
     ];
     for (i, (want, setup, main, feat)) in cases.into_iter().enumerate() {
-        let (st, mut s) = diverge(setup, main, feat);
+        let (st, _) = diverge(setup, main, feat);
         let head = st.branch_head("main").unwrap();
-        for how in ["", " PREFER SOURCE", " PREFER TARGET"] {
-            let sql = format!("MERGE BRANCH feat INTO main{how}");
-            assert_eq!(code(&mut s, &sql), want, "case {i}{how}");
+        for how in [
+            MergeStrategy::AbortOnConflict,
+            MergeStrategy::SourceWins,
+            MergeStrategy::TargetWins,
+        ] {
+            let e = sql_three_way_merge(&st, "feat", "main", how).unwrap_err();
+            assert_eq!(e.sqlstate(), want, "case {i} {how:?}");
         }
         assert_eq!(st.branch_head("main").unwrap(), head);
         let (_, _, conflicts) = kvist_sql::preview_sql_merge(&st, "feat", "main").unwrap();
@@ -386,7 +388,7 @@ fn merges_report_constraints_that_only_break_together() {
 
 #[test]
 fn merges_that_keep_constraints_still_work() {
-    let (_st, mut s) = diverge(
+    let (st, mut s) = diverge(
         "CREATE TABLE u (id INT PRIMARY KEY, email TEXT UNIQUE);
          INSERT INTO u VALUES (1, 'a'), (2, 'b');
          CREATE TABLE c (id INT PRIMARY KEY, u INT REFERENCES u ON DELETE CASCADE);
@@ -395,7 +397,7 @@ fn merges_that_keep_constraints_still_work() {
         // Takes over the value of a row deleted here as well, and removes a parent with its child.
         "DELETE FROM u; INSERT INTO u VALUES (4, 'a'), (5, NULL); INSERT INTO c VALUES (4, 4);",
     );
-    run(&mut s, "MERGE BRANCH feat INTO main");
+    sql_three_way_merge(&st, "feat", "main", MergeStrategy::AbortOnConflict).unwrap();
     assert_eq!(
         q(&mut s, "SELECT * FROM u ORDER BY id"),
         "3|c;4|a;5|NULL;6|NULL"

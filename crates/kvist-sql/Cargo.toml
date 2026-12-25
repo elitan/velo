@@ -3,7 +3,7 @@ name = "kvist-sql"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "KvistDB native Postgres-dialect & Git-for-Data SQL parser, planner, and HTAP executor"
+description = "KvistDB native Postgres-dialect SQL parser, planner, and HTAP executor"
 
 [dependencies]
 kvist-store.workspace = true

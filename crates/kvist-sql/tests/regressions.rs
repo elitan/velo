@@ -200,7 +200,10 @@ fn alter_table_keeps_indexes_consistent() {
     run(&mut s, "UPDATE t SET d = 5 WHERE a = 2;");
     assert_eq!(q(&mut s, "SELECT a FROM t WHERE d = 5"), "2");
     assert_eq!(q(&mut s, "SELECT a FROM t WHERE d = 2000"), "");
-    assert_eq!(code(&mut s, "ALTER TABLE t DROP COLUMN a"), "0A000");
+    // Without its primary key the table goes back to hidden row ids.
+    run(&mut s, "ALTER TABLE t DROP COLUMN a;");
+    run(&mut s, "INSERT INTO t VALUES (200, 5);");
+    assert_eq!(q(&mut s, "SELECT c, d FROM t WHERE d = 5"), "200|5;200|5");
 }
 
 #[test]
@@ -402,13 +405,12 @@ fn schema_cache_is_not_poisoned_by_old_snapshots() {
 #[test]
 fn tables_created_on_different_branches_do_not_collide() {
     let st = store();
-    let mut s = sess(&st);
-    run(
-        &mut s,
-        "CREATE BRANCH a FROM main; CREATE BRANCH b FROM main;
+    let mut s = script(
+        &st,
+        "CREATE BRANCH a; CREATE BRANCH b;
          USE BRANCH a; CREATE TABLE ta (id INT PRIMARY KEY, x TEXT); INSERT INTO ta VALUES (1, 'a');
          USE BRANCH b; CREATE TABLE tb (id INT PRIMARY KEY, y INT); INSERT INTO tb VALUES (2, 9);
-         USE BRANCH main; MERGE BRANCH a INTO main; MERGE BRANCH b INTO main;",
+         USE BRANCH main; MERGE BRANCH a; MERGE BRANCH b;",
     );
     assert_eq!(q(&mut s, "SELECT * FROM ta"), "1|a");
     assert_eq!(q(&mut s, "SELECT * FROM tb"), "2|9");
@@ -417,17 +419,16 @@ fn tables_created_on_different_branches_do_not_collide() {
 #[test]
 fn merging_different_added_columns_keeps_values_in_their_columns() {
     let st = store();
-    let mut s = sess(&st);
-    run(
-        &mut s,
+    let mut s = script(
+        &st,
         "CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 10);
-         CREATE BRANCH feat FROM main;
+         CREATE BRANCH feat;
          ALTER TABLE t ADD COLUMN x TEXT; UPDATE t SET x = 'x1' WHERE id = 1;
          INSERT INTO t VALUES (2, 20, 'x2');
          USE BRANCH feat;
          ALTER TABLE t ADD COLUMN y TEXT; UPDATE t SET y = 'y1' WHERE id = 1;
          INSERT INTO t VALUES (3, 30, 'y3');
-         USE BRANCH main; MERGE BRANCH feat INTO main;",
+         USE BRANCH main; MERGE BRANCH feat;",
     );
     assert_eq!(
         q(&mut s, "SELECT id, n, x, y FROM t ORDER BY id"),
@@ -438,14 +439,13 @@ fn merging_different_added_columns_keeps_values_in_their_columns() {
 #[test]
 fn merging_a_schema_change_converts_rows_written_on_the_other_side() {
     let st = store();
-    let mut s = sess(&st);
-    run(
-        &mut s,
+    let mut s = script(
+        &st,
         "CREATE TABLE t (id INT PRIMARY KEY, a TEXT, b TEXT); INSERT INTO t VALUES (1, 'a1', 'b1');
-         CREATE BRANCH feat FROM main;
+         CREATE BRANCH feat;
          INSERT INTO t VALUES (2, 'a2', 'b2');
          USE BRANCH feat; ALTER TABLE t DROP COLUMN a; ALTER TABLE t ADD COLUMN c INT DEFAULT 3;
-         USE BRANCH main; MERGE BRANCH feat INTO main;",
+         USE BRANCH main; MERGE BRANCH feat;",
     );
     assert_eq!(q(&mut s, "SELECT * FROM t ORDER BY id"), "1|b1|3;2|b2|3");
 }
@@ -453,19 +453,18 @@ fn merging_a_schema_change_converts_rows_written_on_the_other_side() {
 #[test]
 fn merged_indexes_cover_rows_from_both_branches() {
     let st = store();
-    let mut s = sess(&st);
-    run(
-        &mut s,
+    let mut s = script(
+        &st,
         "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT); CREATE INDEX t_ab ON t (a, b);
          INSERT INTO t VALUES (1, 1, 1);
          CREATE TABLE u (id INT PRIMARY KEY, x INT); INSERT INTO u VALUES (1, 5);
-         CREATE BRANCH feat FROM main;
+         CREATE BRANCH feat;
          UPDATE t SET a = 2 WHERE id = 1; INSERT INTO u VALUES (2, 6);
          USE BRANCH feat;
          UPDATE t SET b = 2 WHERE id = 1;
          CREATE INDEX u_x ON u (x); INSERT INTO u VALUES (3, 7);
          ALTER TABLE u RENAME COLUMN x TO y;
-         USE BRANCH main; MERGE BRANCH feat INTO main;",
+         USE BRANCH main; MERGE BRANCH feat;",
     );
     // Both columns of one row changed on different sides: exactly one index entry must remain.
     assert_eq!(q(&mut s, "SELECT id, a, b FROM t WHERE a = 2"), "1|2|2");
@@ -525,25 +524,6 @@ fn upsert_and_ddl_edge_cases() {
     assert_eq!(code(&mut s, "CREATE UNIQUE INDEX d_x ON d (x)"), "23505");
 }
 
-#[test]
-fn failed_commit_merge_keeps_the_speculative_session() {
-    let st = store();
-    let (mut s, mut o) = (sess(&st), sess(&st));
-    run(
-        &mut s,
-        "CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 1);",
-    );
-    run(
-        &mut s,
-        "BEGIN SPECULATIVE; UPDATE t SET n = 2 WHERE id = 1;",
-    );
-    run(&mut o, "UPDATE t SET n = 3 WHERE id = 1;");
-    assert!(s.execute_sql("COMMIT MERGE").is_err());
-    run(&mut s, "ROLLBACK");
-    assert_eq!(s.branch(), "main");
-    assert_eq!(st.list_branches().len(), 1);
-}
-
 /// A read-tracking transaction keeps one snapshot, so it cannot re-read a row someone else changed.
 #[test]
 fn tracking_transactions_do_not_lose_updates() {
@@ -567,7 +547,6 @@ fn pinned_sessions_cannot_copy_or_move_after_writing() {
     let st = store();
     let mut s = sess(&st);
     q(&mut s, "CREATE TABLE t (id INT PRIMARY KEY)");
-    q(&mut s, "CREATE BRANCH dev FROM main");
     let cid = st.branch_head("main").unwrap().0;
     q(&mut s, "INSERT INTO t VALUES (1)");
     s.execute_sql(&format!("SET kvist.as_of_commit = {cid}"))
@@ -577,10 +556,221 @@ fn pinned_sessions_cannot_copy_or_move_after_writing() {
     s.execute_sql("SET kvist.as_of_commit = latest").unwrap();
     assert_eq!(q(&mut s, "SELECT count(*) FROM t"), "1");
 
-    // `USE` follows the same rules as `SET kvist.branch`.
-    s.execute_sql("BEGIN; USE dev; INSERT INTO t VALUES (5)")
-        .unwrap();
-    assert_eq!(code(&mut s, "USE main"), "25001");
-    s.execute_sql("ROLLBACK; USE dev").unwrap();
-    assert_eq!(q(&mut s, "SELECT count(*) FROM t"), "0");
+    s.execute_sql("BEGIN; INSERT INTO t VALUES (5)").unwrap();
+    let pin = format!("SET kvist.as_of_commit = {cid}");
+    assert_eq!(code(&mut s, &pin), "25001");
+    s.execute_sql("ROLLBACK").unwrap();
+    assert_eq!(q(&mut s, "SELECT count(*) FROM t"), "1");
+}
+
+// ---- NUMERIC, literals and joins, checked against PostgreSQL 18 ----
+
+#[test]
+fn numeric_indexes_and_joins_compare_by_value() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE n (id INT PRIMARY KEY, a NUMERIC(10,2) UNIQUE, i INT, f FLOAT8);
+         CREATE INDEX n_ai ON n (a, i);
+         INSERT INTO n VALUES (1, 1.005, 1, 0.1), (2, 2.50, 2, 2.5), (3, 100, 100, 100),
+                              (4, NULL, 4, 0), (5, -12345.67, 5, -1);",
+    );
+    for (cond, want) in [
+        ("a = 1.01", "1"),
+        ("a = 1.005", ""),
+        ("a = '2.5'", "2"),
+        ("a = 2.5::float8", "2"),
+        ("a > 1.009", "1;2;3"),
+        ("a < 0", "5"),
+        ("a = -12345.67 AND i = 5", "5"),
+        ("id = 1.5", ""),
+        ("id = 2.0", "2"),
+        ("id > 1.5 AND id <= 3.5", "2;3"),
+        ("id < 99999999999999999999", "1;2;3;4;5"),
+    ] {
+        let sql = format!("SELECT id FROM n WHERE {cond} ORDER BY id");
+        assert_eq!(q(&mut s, &sql), want, "{cond}");
+    }
+    for (on, want) in [
+        ("a.i = b.a", "3|3"),
+        ("a.a = b.f", "2|2;3|3"),
+        ("a.i = b.f", "3|3"),
+    ] {
+        let sql = format!("SELECT a.id, b.id FROM n a JOIN n b ON {on} ORDER BY 1, 2");
+        assert_eq!(q(&mut s, &sql), want, "{on}");
+    }
+    assert_eq!(
+        code(&mut s, "UPDATE n SET a = 123456789 WHERE id = 1"),
+        "22003"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT sum(b) FROM (VALUES (9223372036854775807), (1)) v(b)"
+        ),
+        "9223372036854775808"
+    );
+    assert_eq!(
+        q(&mut s, "SELECT 1/2.0, 1000000/3.0, 2/3.0"),
+        "0.50000000000000000000|333333.333333333333|0.66666666666666666667"
+    );
+    assert_eq!(
+        q(&mut s, "SELECT * FROM generate_series(1.0, 2.0, 0.5)"),
+        "1.0;1.5;2.0"
+    );
+    // A reference that would only match after rounding is not a match.
+    run(&mut s, "CREATE TABLE c (a NUMERIC REFERENCES n (id));");
+    assert_eq!(code(&mut s, "INSERT INTO c VALUES (1.5)"), "23503");
+}
+
+/// Large enough to be aggregated on several threads.
+#[test]
+fn distinct_aggregates_are_exact_across_threads() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE n (id INT PRIMARY KEY, g INT, a NUMERIC(10,2));
+         INSERT INTO n SELECT i, i % 2, (i % 100) / 10.0 FROM generate_series(1, 30000) i;",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT sum(DISTINCT a), avg(DISTINCT a), count(DISTINCT a), sum(a) FROM n"
+        ),
+        "495.00|4.9500000000000000|100|148500.00"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT g, sum(DISTINCT a) FROM n GROUP BY g ORDER BY g"
+        ),
+        "0|245.00;1|250.00"
+    );
+}
+
+#[test]
+fn literals_take_the_type_they_are_compared_with() {
+    let st = store();
+    let mut s = sess(&st);
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT '10' > 9, 'true' = true, '1.0' = 1.00, '2024-01-01 10:00' = '2024-01-01T10:00:00Z'::timestamptz"
+        ),
+        "t|t|t|t"
+    );
+    run(
+        &mut s,
+        r#"CREATE TABLE a (v TEXT[], m INT[][]);
+           INSERT INTO a VALUES ('{"a,b",c d,NULL,"q\"x"}', '{{1,2},{3,4}}');"#,
+    );
+    assert_eq!(
+        q(&mut s, "SELECT v, v[1], m FROM a"),
+        r#"{"a,b","c d",NULL,"q\"x"}|a,b|{{1,2},{3,4}}"#
+    );
+    assert_eq!(code(&mut s, "INSERT INTO a VALUES ('{a,}', NULL)"), "22P02");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT v @> '{c d}', '{c d}' <@ v, v && '{zz}', '[1,2]'::jsonb @> '[1]' FROM a"
+        ),
+        "t|t|f|t"
+    );
+}
+
+#[test]
+fn joins_in_update_and_delete_keep_their_condition() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT); CREATE TABLE u (id INT PRIMARY KEY);
+         INSERT INTO t VALUES (1, 1), (2, 2), (3, 3); INSERT INTO u VALUES (3);
+         UPDATE t SET n = 0 FROM t a JOIN u USING (id) WHERE t.id = a.id;",
+    );
+    assert_eq!(q(&mut s, "SELECT n FROM t ORDER BY id"), "1;2;0");
+    run(
+        &mut s,
+        "DELETE FROM t USING t a JOIN u USING (id) WHERE t.id = a.id;",
+    );
+    assert_eq!(q(&mut s, "SELECT id FROM t ORDER BY id"), "1;2");
+    assert_eq!(code(&mut s, "SELECT * FROM t NATURAL JOIN u"), "0A000");
+}
+
+#[test]
+fn alter_table_changes_everything_that_depends_on_a_column() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE p (a INT PRIMARY KEY, b INT UNIQUE, c SERIAL, d SERIAL, CHECK (p.b > 0));
+         CREATE TABLE q (id INT, p INT REFERENCES p, pb INT REFERENCES p (b));
+         INSERT INTO p (a, b) VALUES (1, 1), (2, 2); INSERT INTO q VALUES (1, 1, 2);",
+    );
+    assert_eq!(code(&mut s, "ALTER TABLE p DROP COLUMN a"), "2BP01");
+    // `d` keeps counting although it moved, and one failing action undoes the whole statement.
+    run(
+        &mut s,
+        "ALTER TABLE p DROP COLUMN c, ADD COLUMN e INT DEFAULT 7;",
+    );
+    assert_eq!(
+        code(&mut s, "ALTER TABLE p DROP COLUMN e, DROP COLUMN nope"),
+        "42703"
+    );
+    assert_eq!(
+        q(&mut s, "INSERT INTO p (a, b) VALUES (3, 3) RETURNING *"),
+        "3|3|3|7"
+    );
+    run(
+        &mut s,
+        "ALTER TABLE p RENAME TO pp; ALTER TABLE pp RENAME COLUMN b TO bb;",
+    );
+    assert_eq!(
+        code(&mut s, "INSERT INTO pp (a, bb) VALUES (4, -1)"),
+        "23514"
+    );
+    assert_eq!(code(&mut s, "INSERT INTO q VALUES (2, 3, 9)"), "23503");
+    assert_eq!(
+        code(&mut s, "ALTER TABLE pp DROP CONSTRAINT p_b_key"),
+        "2BP01"
+    );
+    run(&mut s, "ALTER TABLE pp DROP CONSTRAINT p_b_key CASCADE;");
+    run(&mut s, "DELETE FROM pp WHERE a = 2;");
+    assert_eq!(code(&mut s, "DELETE FROM pp"), "23503");
+    run(
+        &mut s,
+        "ALTER TABLE q ALTER COLUMN pb TYPE NUMERIC(5,1) USING pb / 4.0;",
+    );
+    assert_eq!(q(&mut s, "SELECT pb FROM q"), "0.5");
+}
+
+#[test]
+fn databases_do_not_share_rows_or_locks_on_ids() {
+    let st = store();
+    let mut s = sess(&st);
+    let table =
+        "CREATE TABLE t (id SERIAL PRIMARY KEY, v TEXT UNIQUE); INSERT INTO t (v) VALUES ('x');";
+    run(&mut s, table);
+    run(
+        &mut s,
+        "CREATE DATABASE other; CREATE DATABASE copy TEMPLATE postgres;",
+    );
+    let open = |db: &str| kvist_sql::Session::new_for_database(st.clone(), "main", db);
+    let (mut other, mut copy) = (open("other"), open("copy"));
+    run(&mut other, table);
+    assert_eq!(
+        q(&mut other, "UPDATE t SET v = 'other' RETURNING id, v"),
+        "1|other"
+    );
+    assert_eq!(
+        q(&mut copy, "INSERT INTO t (v) VALUES ('y') RETURNING id"),
+        "2"
+    );
+    assert_eq!(q(&mut s, "SELECT * FROM t"), "1|x");
+    drop(other);
+    run(&mut s, "DROP DATABASE other; CREATE DATABASE other;");
+    assert_eq!(code(&mut open("other"), "SELECT * FROM t"), "42P01");
+    assert_eq!(q(&mut copy, "SELECT v FROM t ORDER BY id"), "x;y");
 }

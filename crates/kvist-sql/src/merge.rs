@@ -9,7 +9,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use kvist_store::{CommitId, DiffEntry, KvistStore, MergeStrategy, ReadSnapshot, WriteBatch};
+use kvist_store::{CommitId, DiffEntry, KvistStore, MergeConflict, MergeStrategy, WriteBatch};
 use serde::{Deserialize, Serialize};
 
 use crate::ast::{ColumnDef, IndexMethod};
@@ -18,12 +18,12 @@ use crate::commit::{Effects, diff_key};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::{RowEnv, eval_expr};
 use crate::executor::{
-    OverlayView, copy_ops, delete_all_indexes, delete_index_entries, insert_all_indexes,
-    insert_single_index_entry, unique_prefix, validate_row,
+    OverlayView, coerce_column_value, copy_ops, delete_all_indexes, delete_index_entries,
+    insert_all_indexes, insert_single_index_entry, unique_prefix, validate_row,
 };
 use crate::foreign_keys::missing_references;
 use crate::multimodal::PREFIX_GIN;
-use crate::types::{Value, decode_row, encode_row};
+use crate::types::{DataType, Value, decode_row, encode_row};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SqlDiffRow {
@@ -126,13 +126,9 @@ pub fn compute_sql_diff(
     let snap_a = store.read_branch(branch_a)?;
     let snap_b = store.read_branch(branch_b)?;
 
-    let mut id_to_table: HashMap<u32, TableSchema> = HashMap::new();
-    for t in list_tables(&snap_a)? {
-        id_to_table.insert(t.id, t);
-    }
-    for t in list_tables(&snap_b)? {
-        id_to_table.insert(t.id, t);
-    }
+    // Per database prefix, by table id.
+    let mut tables: HashMap<Vec<u8>, HashMap<u32, TableSchema>> = HashMap::new();
+    let wanted = |name: &str| table_filter.is_none_or(|tf| tf.eq_ignore_ascii_case(name));
 
     let mut out = Vec::new();
     for d in diffs {
@@ -146,9 +142,12 @@ pub fn compute_sql_diff(
             } => (key, "MODIFIED", Some(old_value), Some(new_value)),
         };
 
+        let (prefix, key) = split_db_namespace(&key);
+        let database = database_label(prefix);
         if key.starts_with(PREFIX_CAT_TABLE) {
-            let tname = String::from_utf8_lossy(&key[PREFIX_CAT_TABLE.len()..]).to_string();
-            if table_filter.is_some_and(|tf| !tf.eq_ignore_ascii_case(&tname)) {
+            let tname = String::from_utf8_lossy(&key[PREFIX_CAT_TABLE.len()..]);
+            let tname = format!("{database}{tname}");
+            if !wanted(&tname) {
                 continue;
             }
             out.push(SqlDiffRow {
@@ -159,12 +158,24 @@ pub fn compute_sql_diff(
                 new_value: new_b.as_deref().map(format_schema_summary),
             });
         } else if key.first() == Some(&PREFIX_ROW) && key.len() >= 5 {
+            if !tables.contains_key(prefix) {
+                let mut by_id = HashMap::new();
+                for snap in [&snap_a, &snap_b] {
+                    let view = DbScopedView {
+                        inner: snap,
+                        prefix,
+                    };
+                    by_id.extend(list_tables(&view)?.into_iter().map(|t| (t.id, t)));
+                }
+                tables.insert(prefix.to_vec(), by_id);
+            }
             let tid = u32::from_be_bytes(key[1..5].try_into().unwrap());
-            let schema = id_to_table.get(&tid);
-            let tname = schema
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| format!("table_{tid}"));
-            if table_filter.is_some_and(|tf| !tf.eq_ignore_ascii_case(&tname)) {
+            let schema = tables.get(prefix).and_then(|t| t.get(&tid));
+            let tname = match schema {
+                Some(s) => format!("{database}{}", table_label(s)),
+                None => format!("{database}table_{tid}"),
+            };
+            if !wanted(&tname) {
                 continue;
             }
             out.push(SqlDiffRow {
@@ -179,9 +190,37 @@ pub fn compute_sql_diff(
     Ok(out)
 }
 
+/// `name.` of the database with this key prefix, or nothing for the default one.
+fn database_label(prefix: &[u8]) -> String {
+    match prefix {
+        [_, name @ .., _] => format!("{}.", String::from_utf8_lossy(name)),
+        _ => String::new(),
+    }
+}
+
+/// The table's name, with its schema unless that is `public`.
+fn table_label(t: &TableSchema) -> String {
+    if t.schema.eq_ignore_ascii_case("public") {
+        t.name.clone()
+    } else {
+        format!("{}.{}", t.schema, t.name)
+    }
+}
+
 /// Structural equality (schemas are stored as JSON).
 fn same<T: Serialize>(a: &T, b: &T) -> bool {
     matches!((serde_json::to_value(a), serde_json::to_value(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Do rows of both versions of a table have the same keys?
+fn same_keys(a: &TableSchema, b: &TableSchema) -> bool {
+    let is_int = |t: &DataType| matches!(t, DataType::Int2 | DataType::Int4 | DataType::Int8);
+    a.primary_key.len() == b.primary_key.len()
+        && a.primary_key.iter().zip(&b.primary_key).all(|(&i, &j)| {
+            let (x, y) = (&a.columns[i], &b.columns[j]);
+            (i == j || x.name.eq_ignore_ascii_case(&y.name))
+                && (x.data_type == y.data_type || is_int(&x.data_type) && is_int(&y.data_type))
+        })
 }
 
 /// 3-way merge of two evolutions of one table. Changes made on only one side are always fine as
@@ -192,8 +231,9 @@ fn merge_table_schemas(
     target: &TableSchema,
     source: &TableSchema,
 ) -> Option<TableSchema> {
-    if target.primary_key.is_empty() != source.primary_key.is_empty() {
-        return None; // rows are keyed differently
+    if !same_keys(target, source) || (target.primary_key.is_empty() && !base.primary_key.is_empty())
+    {
+        return None;
     }
     if same(target, base) || same(target, source) {
         return Some(source.clone());
@@ -205,8 +245,12 @@ fn merge_table_schemas(
     // Base columns must remain intact as prefix in both target and source
     for side in [target, source] {
         if side.columns.len() < base.columns.len()
-            || (base.columns.iter().zip(&side.columns))
-                .any(|(b, c)| b.name != c.name || b.data_type != c.data_type)
+            || (base.columns.iter().zip(&side.columns)).any(|(b, c)| {
+                b.name != c.name
+                    || b.data_type != c.data_type
+                    || b.numeric_precision != c.numeric_precision
+                    || b.numeric_scale != c.numeric_scale
+            })
             || side.primary_key != base.primary_key
         {
             return None;
@@ -214,6 +258,17 @@ fn merge_table_schemas(
     }
 
     let mut merged = target.clone();
+    merged.fill_names();
+    // Defaults and NOT NULL may have changed on one side.
+    for (i, b) in base.columns.iter().enumerate() {
+        let (t, s) = (&target.columns[i], &source.columns[i]);
+        if !same(s, b) {
+            if !same(t, b) && !same(t, s) {
+                return None;
+            }
+            merged.columns[i] = s.clone();
+        }
+    }
     if source.name != base.name {
         if target.name != base.name && target.name != source.name {
             return None;
@@ -258,10 +313,32 @@ fn merge_table_schemas(
         }
         merged.indexes.push(idx);
     }
-    for u in &source.unique_constraints {
+    // Constraints dropped by the source.
+    for i in (0..merged.unique_constraints.len()).rev() {
+        let u = &merged.unique_constraints[i];
+        if base.unique_constraints.contains(u) && !source.unique_constraints.contains(u) {
+            merged.unique_constraints.remove(i);
+            merged.unique_names.remove(i);
+        }
+    }
+    for i in (0..merged.check_constraints.len()).rev() {
+        let c = &merged.check_constraints[i];
+        let in_table = |t: &TableSchema| t.check_constraints.iter().any(|x| same(x, c));
+        if in_table(base) && !in_table(source) {
+            merged.check_constraints.remove(i);
+            merged.check_names.remove(i);
+        }
+    }
+    merged.foreign_keys.retain(|fk| {
+        let in_table = |t: &TableSchema| t.foreign_keys.iter().any(|x| same(x, fk));
+        !in_table(base) || in_table(source)
+    });
+
+    for (i, u) in source.unique_constraints.iter().enumerate() {
         let mapped = remap(u)?;
         if !base.unique_constraints.contains(u) && !merged.unique_constraints.contains(&mapped) {
             merged.unique_constraints.push(mapped);
+            merged.unique_names.push(source.unique_constraint_name(i));
         }
     }
     for fk in &source.foreign_keys {
@@ -273,11 +350,12 @@ fn merge_table_schemas(
             merged.foreign_keys.push(mapped);
         }
     }
-    for chk in &source.check_constraints {
+    for (i, chk) in source.check_constraints.iter().enumerate() {
         if !base.check_constraints.iter().any(|c| same(c, chk))
             && !merged.check_constraints.iter().any(|c| same(c, chk))
         {
             merged.check_constraints.push(chk.clone());
+            merged.check_names.push(source.check_constraint_name(i));
         }
     }
     Some(merged)
@@ -287,6 +365,8 @@ fn merge_table_schemas(
 struct RowConverter {
     /// For every output column: its position in the input, or a default value.
     cols: Vec<Result<usize, Value>>,
+    /// Output columns whose type differs from the input.
+    casts: Vec<(usize, ColumnDef)>,
 }
 
 impl RowConverter {
@@ -307,24 +387,37 @@ impl RowConverter {
                 (Some(j), _) => Ok(j),
                 (None, _) if renamed(i, col) => Ok(i),
                 (None, Some(def)) => {
-                    Err(eval_expr(def, &RowEnv::empty(&[], ""))?.cast_to(&col.data_type)?)
+                    let v = eval_expr(def, &RowEnv::empty(&[], ""))?;
+                    Err(coerce_column_value(v, col)?)
                 }
                 (None, None) => Err(Value::Null),
             });
         }
-        Ok(Self { cols })
+        let casts = (cols.iter().zip(&to.columns).enumerate())
+            .filter_map(|(i, (c, col))| {
+                let old = &from.columns[*c.as_ref().ok()?];
+                let changed = old.data_type != col.data_type
+                    || old.numeric_precision != col.numeric_precision
+                    || old.numeric_scale != col.numeric_scale;
+                changed.then(|| (i, col.clone()))
+            })
+            .collect();
+        Ok(Self { cols, casts })
     }
 
     fn convert(&self, raw: &[u8]) -> SqlResult<Vec<Value>> {
         let row = decode_row(raw)?;
-        Ok(self
-            .cols
-            .iter()
+        let mut out: Vec<Value> = (self.cols.iter())
             .map(|c| match c {
                 Ok(i) => row.get(*i).cloned().unwrap_or(Value::Null),
                 Err(default) => default.clone(),
             })
-            .collect())
+            .collect();
+        for (i, col) in &self.casts {
+            let v = std::mem::replace(&mut out[*i], Value::Null);
+            out[*i] = coerce_column_value(v, col)?;
+        }
+        Ok(out)
     }
 }
 
@@ -390,7 +483,7 @@ pub fn sql_three_way_merge(
                 .map(|c| format!("{}:{}", c.kind, c.table_name))
                 .collect();
             return Err(SqlError::invalid_value(format!(
-                "merge conflict ({} conflicts: {}): use PREFER SOURCE or PREFER TARGET to resolve",
+                "merge conflict ({} conflicts: {}): choose whether the source or target branch wins",
                 plan.conflicts.len(),
                 summary.join(", ")
             )));
@@ -489,17 +582,105 @@ fn plan_merge(
         }
     };
     let snap_base = store.read_commit(lca)?;
+    let (diff_tgt, _) = store.diff_commits(lca, snap_tgt.commit_id())?;
 
+    let mut plan = MergePlan {
+        batch: None,
+        source_head: snap_src.commit_id(),
+        target_head: snap_tgt.commit_id(),
+        applied: diff_src.len(),
+        schema_merges: 0,
+        column_merges: 0,
+        conflicts: Vec::new(),
+        broken: Vec::new(),
+    };
+    let mut databases: BTreeMap<Vec<u8>, DatabaseChanges> = BTreeMap::new();
+    for mut d in diff_src {
+        let (DiffEntry::Added { key, .. }
+        | DiffEntry::Removed { key, .. }
+        | DiffEntry::Modified { key, .. }) = &mut d;
+        changes_in(&mut databases, key).source.push(d);
+    }
+    for mut d in diff_tgt {
+        let (DiffEntry::Added { key, .. }
+        | DiffEntry::Removed { key, .. }
+        | DiffEntry::Modified { key, .. }) = &mut d;
+        changes_in(&mut databases, key).target.push(d);
+    }
+    for mut c in raw_conflicts {
+        changes_in(&mut databases, &mut c.key).conflicts.push(c);
+    }
+    if databases.values().all(|d| d.target.is_empty()) {
+        return Ok(plan); // the target has not changed since the branches split
+    }
+
+    let mut batch = WriteBatch::new(target)
+        .with_second_parent(snap_src.commit_id())
+        .with_message(format!("SQL 3-way merge '{source}' into '{target}'"));
+    let mut key_level = true;
+    for (prefix, changes) in databases {
+        let views = [&snap_base, &snap_tgt, &snap_src].map(|inner| DbScopedView {
+            inner,
+            prefix: &prefix,
+        });
+        let [base, tgt, src] = &views;
+        let step = plan_database(
+            &mut plan,
+            [base, tgt, src],
+            changes,
+            strategy,
+            &mut key_level,
+        )?;
+        copy_ops(&step.with_key_prefix(&prefix), &mut batch);
+    }
+    if !key_level {
+        plan.batch = Some(batch);
+    }
+    Ok(plan)
+}
+
+/// What both sides changed in one database, with keys as that database sees them.
+#[derive(Default)]
+struct DatabaseChanges {
+    source: Vec<DiffEntry>,
+    target: Vec<DiffEntry>,
+    conflicts: Vec<MergeConflict>,
+}
+
+/// Entry for the database `key` belongs to. Removes its prefix from the key.
+fn changes_in<'a>(
+    databases: &'a mut BTreeMap<Vec<u8>, DatabaseChanges>,
+    key: &mut Vec<u8>,
+) -> &'a mut DatabaseChanges {
+    let prefix_len = split_db_namespace(key).0.len();
+    let rest = key.split_off(prefix_len);
+    databases.entry(std::mem::replace(key, rest)).or_default()
+}
+
+/// The writes needed to merge one database. Clears `key_level` if a plain merge of all keys would
+/// give a different result.
+fn plan_database(
+    plan: &mut MergePlan,
+    [snap_base, snap_tgt, snap_src]: [&dyn KvView; 3],
+    changes: DatabaseChanges,
+    strategy: MergeStrategy,
+    all_key_level: &mut bool,
+) -> SqlResult<WriteBatch> {
+    let DatabaseChanges {
+        source: diff_src,
+        target: diff_tgt,
+        conflicts: raw_conflicts,
+    } = changes;
     let mut tables: BTreeMap<u32, TableVersions> = BTreeMap::new();
-    for t in list_tables(&snap_base)? {
+    for t in list_tables(snap_base)? {
         let v: &mut TableVersions = tables.entry(t.id).or_default();
         v.base = Some(t);
     }
-    for t in list_tables(&snap_tgt)? {
+    for t in list_tables(snap_tgt)? {
         let v: &mut TableVersions = tables.entry(t.id).or_default();
         v.target = Some(t);
     }
-    for t in list_tables(&snap_src)? {
+    for t in list_tables(snap_src)? {
         let v: &mut TableVersions = tables.entry(t.id).or_default();
         v.source = Some(t);
     }
@@ -515,7 +696,6 @@ fn plan_merge(
         .map(|(id, _)| *id)
         .collect();
     if !logical.is_empty() {
-        let (diff_tgt, _) = store.diff_commits(lca, snap_tgt.commit_id())?;
         let touched = |diffs: &[DiffEntry]| -> HashSet<u32> {
             diffs
                 .iter()
@@ -532,19 +712,8 @@ fn plan_merge(
         });
     }
     let key_level = raw_conflicts.is_empty() && logical.is_empty();
-    let mut batch = WriteBatch::new(target)
-        .with_second_parent(snap_src.commit_id())
-        .with_message(format!("SQL 3-way merge '{source}' into '{target}'"));
-    let mut plan = MergePlan {
-        batch: None,
-        source_head: snap_src.commit_id(),
-        target_head: snap_tgt.commit_id(),
-        applied: diff_src.len(),
-        schema_merges: 0,
-        column_merges: 0,
-        conflicts: Vec::new(),
-        broken: Vec::new(),
-    };
+    *all_key_level &= key_level;
+    let mut batch = WriteBatch::new("");
     // Each branch is consistent by itself, so only a real merge of two sides can break anything.
     let constrained = tables.values().any(|v| {
         [&v.target, &v.source]
@@ -553,14 +722,11 @@ fn plan_merge(
             .any(|t| !t.foreign_keys.is_empty() || t.indexes.iter().any(|i| i.unique))
     });
     let mut changed = ChangedRows::default();
-    if snap_tgt.commit_id() != lca && (constrained || !logical.is_empty()) {
+    if !diff_tgt.is_empty() && (constrained || !logical.is_empty()) {
         changed.source = changed_rows(&diff_src);
-        changed.target = changed_rows(&store.diff_commits(lca, snap_tgt.commit_id())?.0);
+        changed.target = changed_rows(&diff_tgt);
     }
-    if key_level && (changed.source.is_empty() || changed.target.is_empty()) {
-        return Ok(plan);
-    }
-    let mut ov = OverlayView::new(&snap_tgt);
+    let mut ov = OverlayView::new(snap_tgt);
 
     // 1. Apply all non-conflicting source changes, except to tables merged logically below.
     let handled_later: HashSet<Vec<u8>> = raw_conflicts
@@ -571,12 +737,12 @@ fn plan_merge(
             [&v.base, &v.target, &v.source]
                 .into_iter()
                 .flatten()
-                .map(|t| table_catalog_key(&t.name))
+                .map(TableSchema::catalog_key)
                 .collect::<Vec<_>>()
         }))
         .collect();
     let is_logical = |key: &[u8]| data_key_table(key).is_some_and(|id| logical.contains(&id));
-    let mut step = WriteBatch::new(target);
+    let mut step = WriteBatch::new("");
     for d in diff_src {
         if handled_later.contains(diff_key(&d)) || is_logical(diff_key(&d)) {
             continue;
@@ -595,7 +761,7 @@ fn plan_merge(
         if is_logical(&c.key) {
             continue;
         }
-        let mut step = WriteBatch::new(target);
+        let mut step = WriteBatch::new("");
         // Auto-resolve monotonic catalog counters / sequences using max(target, source)
         if is_counter_key(&c.key) {
             let max = [&c.target, &c.source]
@@ -657,7 +823,7 @@ fn plan_merge(
                 delete_row_entries(&mut step, schema, &c.key, row)?;
             }
             apply(&mut ov, &mut batch, step);
-            step = WriteBatch::new(target);
+            step = WriteBatch::new("");
             match merged {
                 Some(row) => {
                     for idx in schema
@@ -665,7 +831,7 @@ fn plan_merge(
                         .iter()
                         .filter(|i| i.method != IndexMethod::Hnsw)
                     {
-                        insert_single_index_entry(&ov, &mut step, tid, idx, &c.key, &row)?;
+                        insert_single_index_entry(&ov, &mut step, schema, idx, &c.key, &row)?;
                     }
                     step.put(c.key, encode_row(&row));
                 }
@@ -693,11 +859,11 @@ fn plan_merge(
     // 3. Tables with diverged schemas
     for id in &logical {
         merge_table(
-            &mut plan,
+            plan,
             &mut batch,
             &mut ov,
             &tables[id],
-            [&snap_base, &snap_tgt, &snap_src],
+            [snap_base, snap_tgt, snap_src],
             strategy,
         )?;
     }
@@ -706,23 +872,22 @@ fn plan_merge(
     for (tid, iid) in rebuild {
         let schema = list_tables(&ov)?.into_iter().find(|t| t.id == tid);
         let Some(schema) = schema else { continue };
-        let mut step = WriteBatch::new(target);
+        let mut step = WriteBatch::new("");
         delete_index_entries(&ov, &mut step, tid, iid)?;
         apply(&mut ov, &mut batch, step);
         if let Some(idx) = schema.indexes.iter().find(|i| i.id == iid) {
             for (rk, rv) in ov.kv_scan_prefix(&row_prefix(tid))? {
-                let mut step = WriteBatch::new(target);
-                insert_single_index_entry(&ov, &mut step, tid, idx, &rk, &decode_row(&rv)?)?;
+                let mut step = WriteBatch::new("");
+                insert_single_index_entry(&ov, &mut step, &schema, idx, &rk, &decode_row(&rv)?)?;
                 apply(&mut ov, &mut batch, step);
             }
         }
     }
-    plan.broken = broken_constraints(&ov, &logical, &changed)?;
-    drop(ov);
-    if !key_level {
-        plan.batch = Some(batch);
+    if !key_level || !(changed.source.is_empty() || changed.target.is_empty()) {
+        plan.broken
+            .extend(broken_constraints(&ov, &logical, &changed)?);
     }
-    Ok(plan)
+    Ok(batch)
 }
 
 /// Keys of the rows each side added, changed or deleted since the branches split.
@@ -782,7 +947,7 @@ fn broken_constraints(
             if all && let Err(e) = validate_row(&t, row, &[], "") {
                 out.push(SqlMergeConflict {
                     kind: "check".into(),
-                    table_name: t.name.clone(),
+                    table_name: table_label(&t),
                     key_desc: format!("{e} ({})", describe(&t.primary_key, row)),
                     base_value: None,
                     target_value: None,
@@ -790,7 +955,7 @@ fn broken_constraints(
                 });
             }
             for idx in &unique {
-                let Some(prefix) = unique_prefix(t.id, idx, row) else {
+                let Some(prefix) = unique_prefix(&t, idx, row)? else {
                     continue;
                 };
                 let hits = view.kv_scan_prefix(&prefix)?;
@@ -799,15 +964,18 @@ fn broken_constraints(
                 }
                 let mut other = None;
                 for (k, _) in &hits {
-                    let k = index_entry_row_key(k, idx.columns.len())?;
+                    let k = index_entry_row_key(k, idx.key_len())?;
                     if k != rk.as_slice() {
                         other = view.kv_get(k)?.map(|v| decode_row(&v)).transpose()?;
                     }
                 }
                 out.push(SqlMergeConflict {
                     kind: "unique".into(),
-                    table_name: t.name.clone(),
-                    key_desc: describe(&idx.columns, row),
+                    table_name: table_label(&t),
+                    key_desc: match idx.expressions.len() {
+                        0 => describe(&idx.columns, row),
+                        _ => idx.name.clone(),
+                    },
                     base_value: None,
                     target_value: other.as_ref().and_then(json),
                     source_value: json(row),
@@ -821,7 +989,7 @@ fn broken_constraints(
             for (i, parent) in missing_references(view, &mut Effects::default(), &t, &rows)? {
                 out.push(SqlMergeConflict {
                     kind: "foreign_key".into(),
-                    table_name: t.name.clone(),
+                    table_name: table_label(&t),
                     key_desc: format!("references a missing row of \"{parent}\""),
                     base_value: None,
                     target_value: None,
@@ -842,7 +1010,7 @@ fn owns_catalog_key(v: &TableVersions, key: &[u8]) -> bool {
     [&v.base, &v.target, &v.source]
         .into_iter()
         .flatten()
-        .any(|t| table_catalog_key(&t.name) == key)
+        .any(|t| t.catalog_key() == key)
 }
 
 /// Delete the index entries of one row version (except vector indexes).
@@ -902,7 +1070,7 @@ impl MergePlan {
         };
         self.conflicts.push(SqlMergeConflict {
             kind: "row".into(),
-            table_name: schema.name.clone(),
+            table_name: table_label(schema),
             key_desc: hex_preview(key.get(5..).unwrap_or_default()),
             base_value: show(base),
             target_value: show(target),
@@ -922,7 +1090,7 @@ fn merge_table(
     batch: &mut WriteBatch,
     ov: &mut OverlayView<'_>,
     versions: &TableVersions,
-    [snap_base, snap_tgt, snap_src]: [&ReadSnapshot; 3],
+    [snap_base, snap_tgt, snap_src]: [&dyn KvView; 3],
     strategy: MergeStrategy,
 ) -> SqlResult<()> {
     let (Some(t), Some(s)) = (&versions.target, &versions.source) else {
@@ -930,9 +1098,9 @@ fn merge_table(
     };
     let id = t.id;
     let merged = (versions.base.as_ref()).and_then(|b| merge_table_schemas(b, t, s));
-    let rows = |snap: &ReadSnapshot, from: &TableSchema, to: &TableSchema| -> SqlResult<RowMap> {
+    let rows = |snap: &dyn KvView, from: &TableSchema, to: &TableSchema| -> SqlResult<RowMap> {
         let conv = RowConverter::new(from, to)?;
-        (snap.scan_prefix(&row_prefix(id))?.into_iter())
+        (snap.kv_scan_prefix(&row_prefix(id))?.into_iter())
             .map(|(k, v)| Ok((k, conv.convert(&v)?)))
             .collect()
     };
@@ -962,7 +1130,7 @@ fn merge_table(
             };
             plan.conflicts.push(SqlMergeConflict {
                 kind: "schema".into(),
-                table_name: t.name.clone(),
+                table_name: table_label(t),
                 key_desc: "table_schema".into(),
                 base_value: versions.base.as_ref().and_then(show),
                 target_value: show(t),
@@ -978,10 +1146,10 @@ fn merge_table(
 
     let mut step = WriteBatch::new("");
     if schema.name != t.name {
-        step.delete(table_catalog_key(&t.name));
+        step.delete(t.catalog_key());
     }
     save_table_to_batch(&mut step, &schema)?;
-    for (k, old) in snap_tgt.scan_prefix(&row_prefix(id))? {
+    for (k, old) in snap_tgt.kv_scan_prefix(&row_prefix(id))? {
         match final_rows.get(&k) {
             Some(row) if encode_row(row) == old => {}
             Some(row) => {
@@ -993,7 +1161,7 @@ fn merge_table(
         }
     }
     for (k, row) in &final_rows {
-        if snap_tgt.get(k)?.is_none() {
+        if snap_tgt.kv_get(k)?.is_none() {
             step.put(k.clone(), encode_row(row));
         }
     }

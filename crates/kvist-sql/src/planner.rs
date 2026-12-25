@@ -138,10 +138,9 @@ pub fn plan_table_scan(
         && matches!(op, BinaryOp::VecL2 | BinaryOp::VecCosine)
         && let Some(col_name) = extract_col_name(left)
         && let Some(col_idx) = schema.col_index(col_name)
-        && let Some(idx) = schema
-            .indexes
-            .iter()
-            .find(|i| i.method == IndexMethod::Hnsw && i.columns == vec![col_idx])
+        && let Some(idx) = schema.indexes.iter().find(|i| {
+            i.method == IndexMethod::Hnsw && i.where_clause.is_none() && i.columns == vec![col_idx]
+        })
     {
         return ScanPlan::HnswVectorScan {
             table: schema.name.clone(),
@@ -165,10 +164,9 @@ pub fn plan_table_scan(
         && args.len() == 2
         && let Some(col_name) = extract_col_name(&args[0])
         && let Some(col_idx) = schema.col_index(col_name)
-        && let Some(idx) = schema
-            .indexes
-            .iter()
-            .find(|i| i.method == IndexMethod::Bm25 && i.columns == vec![col_idx])
+        && let Some(idx) = schema.indexes.iter().find(|i| {
+            i.method == IndexMethod::Bm25 && i.where_clause.is_none() && i.columns == vec![col_idx]
+        })
     {
         return ScanPlan::Bm25FtsScan {
             table: schema.name.clone(),
@@ -200,9 +198,11 @@ pub fn plan_table_scan(
         }
     }
 
-    // 4. Secondary B-Tree equality lookup (single-column OR leading column of composite index)
+    // 4. Secondary B-Tree equality lookup on the leading column (skip partial and expression indexes)
     for idx in &schema.indexes {
         if idx.method == IndexMethod::BTree
+            && idx.where_clause.is_none()
+            && idx.expressions.is_empty()
             && let Some(&first_col) = idx.columns.first()
         {
             let idx_col = &schema.columns[first_col].name;
@@ -223,6 +223,7 @@ pub fn plan_table_scan(
     // 5. CoW GIN JSONB `@>` index lookup
     for idx in &schema.indexes {
         if idx.method == IndexMethod::Gin
+            && idx.where_clause.is_none()
             && let Some(&first_col) = idx.columns.first()
         {
             let idx_col = &schema.columns[first_col].name;
@@ -254,9 +255,11 @@ pub fn plan_table_scan(
         }
     }
 
-    // 7. Secondary B-Tree Range Scan
+    // 7. Secondary B-Tree Range Scan (skip partial & expression indexes)
     for idx in &schema.indexes {
         if idx.method == IndexMethod::BTree
+            && idx.where_clause.is_none()
+            && idx.expressions.is_empty()
             && idx.columns.len() == 1
             && let Some(&cidx) = idx.columns.first()
         {
@@ -296,6 +299,8 @@ pub fn plan_table_scan(
         }
         for idx in &schema.indexes {
             if idx.method == IndexMethod::BTree
+                && idx.where_clause.is_none()
+                && idx.expressions.is_empty()
                 && idx.columns.len() == 1
                 && schema.columns[idx.columns[0]]
                     .name
@@ -470,6 +475,12 @@ pub fn format_explain_query(
         SetExpr::Union { all, .. } => {
             lines.push(format!("  Union (all={all})"));
         }
+        SetExpr::Intersect { all, .. } => {
+            lines.push(format!("  Intersect (all={all})"));
+        }
+        SetExpr::Except { all, .. } => {
+            lines.push(format!("  Except (all={all})"));
+        }
         SetExpr::Values(rows) => {
             lines.push(format!("  ValuesScan (rows={})", rows.len()));
         }
@@ -517,21 +528,13 @@ fn format_explain_select(
     };
     for tf in &sel.from {
         match tf {
-            TableFactor::Table {
-                name,
-                branch,
-                as_of,
-                ..
-            } => {
+            TableFactor::Table { name, as_of, .. } => {
                 let mut desc = if let Some(schema) = lookup_table(name) {
                     plan_table_scan(&schema, sel.where_clause.as_ref(), order_by, lim_hint)
                         .describe()
                 } else {
                     format!("VirtualScan on {name}")
                 };
-                if let Some(b) = branch {
-                    desc.push_str(&format!(" @{b}"));
-                }
                 if let Some(t) = as_of {
                     desc.push_str(&format!(" AS OF '{t}'"));
                 }
@@ -547,6 +550,12 @@ fn format_explain_select(
                 lines.push(format!(
                     "{pad}  -> GenerateSeries ({})",
                     alias.as_deref().unwrap_or("generate_series")
+                ));
+            }
+            TableFactor::Unnest { alias, .. } => {
+                lines.push(format!(
+                    "{pad}  -> Unnest ({})",
+                    alias.as_deref().unwrap_or("unnest")
                 ));
             }
         }

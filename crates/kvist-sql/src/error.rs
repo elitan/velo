@@ -84,6 +84,13 @@ impl SqlError {
         }
     }
 
+    pub fn numeric_overflow(message: String) -> Self {
+        Self::Pg {
+            code: "22003",
+            message,
+        }
+    }
+
     pub fn out_of_range(ty: &str) -> Self {
         Self::Pg {
             code: "22003",
@@ -105,9 +112,9 @@ impl SqlError {
         }
     }
 
-    pub fn duplicate_key(table: &str) -> Self {
+    pub fn duplicate_key(table: &str, constraint: &str) -> Self {
         Self::unique_violation(format!(
-            "duplicate key value violates unique constraint on table \"{table}\""
+            "duplicate key value violates unique constraint \"{constraint}\" on table \"{table}\""
         ))
     }
 

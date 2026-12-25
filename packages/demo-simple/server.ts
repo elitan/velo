@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import net from "node:net";
 import { Kysely, PostgresDialect, sql, type Transaction } from "kysely";
 import { Pool } from "pg";
-import { createKvistLive, kyselyAdapter, KvistLiveSession } from "@kvist/live";
+import { createKvistLive, kvistdbBranches, kyselyAdapter, KvistLiveSession, surviveLostConnections } from "@kvist/live";
 
 interface Database {
   org_members: {
@@ -80,7 +80,8 @@ process.on("SIGTERM", () => {
 
 await waitForPort(dbPort);
 
-const connectionString = `postgresql://postgres@127.0.0.1:${dbPort}/postgres`;
+const branches = kvistdbBranches({ dataDir: tempDir });
+const connectionString = await branches.url("main");
 const pool = new Pool({ connectionString, max: 12 });
 const db = new Kysely<Database>({ dialect: new PostgresDialect({ pool }) });
 
@@ -121,6 +122,12 @@ await pool.query(`
 const kvistLive = createKvistLive<Transaction<Database>, { userId: string }>({
   runner: kyselyAdapter(db),
   connectionString,
+  branches,
+  // Every branch has its own connection string, so each gets its own pool.
+  connect: (url) => {
+    const pool = surviveLostConnections(new Pool({ connectionString: url, max: 5 }));
+    return kyselyAdapter(new Kysely<Database>({ dialect: new PostgresDialect({ pool }) }));
+  },
   warnOnFullTableScan: true,
 });
 

@@ -91,6 +91,27 @@ impl Interrupt {
     }
 }
 
+impl Interrupt {
+    /// To be called now and then while waiting for a lock: fails once the statement has to stop.
+    pub(crate) fn while_waiting(&self) -> impl Fn() -> SqlResult<()> + '_ {
+        let start = Instant::now();
+        let timeout = match self.lock_timeout.load(Ordering::Relaxed) {
+            0 => Duration::MAX,
+            ms => Duration::from_millis(ms),
+        };
+        move || {
+            self.check()?;
+            if start.elapsed() >= timeout {
+                return Err(SqlError::Pg {
+                    code: "55P03",
+                    message: "canceling statement due to lock timeout".into(),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Takes row locks for one session.
 pub(crate) struct Locker<'a> {
     pub store: &'a KvistStore,
@@ -101,21 +122,9 @@ pub(crate) struct Locker<'a> {
 
 impl Locker<'_> {
     pub fn lock(&self, key: &[u8]) -> SqlResult<RowLockGuard> {
-        let start = Instant::now();
-        let timeout = match self.interrupt.lock_timeout.load(Ordering::Relaxed) {
-            0 => Duration::MAX,
-            ms => Duration::from_millis(ms),
-        };
-        self.store.lock_row(self.branch, key, self.owner, || {
-            self.interrupt.check()?;
-            if start.elapsed() >= timeout {
-                return Err(SqlError::Pg {
-                    code: "55P03",
-                    message: "canceling statement due to lock timeout".into(),
-                });
-            }
-            Ok(())
-        })
+        let keep_waiting = self.interrupt.while_waiting();
+        self.store
+            .lock_row(self.branch, key, self.owner, keep_waiting)
     }
 
     pub fn try_lock(&self, key: &[u8]) -> Option<RowLockGuard> {

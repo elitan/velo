@@ -141,14 +141,10 @@ fn for_update_is_rejected_where_it_cannot_lock() {
     let st = store();
     let mut s = sess(&st);
     run(&mut s, JOBS);
-    run(
-        &mut s,
-        "CREATE TABLE nokey (a INT); CREATE VIEW v AS SELECT * FROM jobs;",
-    );
+    run(&mut s, "CREATE VIEW v AS SELECT * FROM jobs;");
     for sql in [
         "SELECT count(*) FROM jobs FOR UPDATE",
         "SELECT DISTINCT state FROM jobs FOR UPDATE",
-        "SELECT * FROM nokey FOR UPDATE",
         "SELECT * FROM v FOR UPDATE",
         "SELECT 1 UNION SELECT 2 FOR UPDATE",
         "SELECT * FROM jobs@main FOR UPDATE",

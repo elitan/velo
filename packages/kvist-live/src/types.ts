@@ -15,7 +15,6 @@ export interface ReadSetSummary {
 
 export interface KvistReactiveNotification {
   branch: string;
-  allBranches?: boolean;
   commit: number;
   commitId?: number;
   timestampMs?: number;
@@ -59,6 +58,8 @@ export interface LiveCommitBatchMessage {
   commitId: number;
   timestampMs: number;
   pinnedCommit: number | null;
+  /** The branch was reset to an older commit: accept this batch even though `commitId` went down. */
+  rewound?: boolean;
   patches: LiveQueryPatch[];
 }
 

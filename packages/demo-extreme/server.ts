@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import net from "node:net";
 import { Kysely, PostgresDialect, sql, type Transaction } from "kysely";
 import { Pool } from "pg";
-import { createKvistLive, kyselyAdapter, KvistLiveSession } from "@kvist/live";
+import { createKvistLive, kvistdbBranches, kyselyAdapter, KvistLiveSession, surviveLostConnections } from "@kvist/live";
 
 type Sector = "compute" | "energy" | "orbital";
 
@@ -95,7 +95,8 @@ process.on("SIGTERM", cleanup);
 
 await waitForPort(dbPort);
 
-const connectionString = `postgresql://postgres@127.0.0.1:${dbPort}/postgres`;
+const branches = kvistdbBranches({ dataDir: tempDir });
+const connectionString = await branches.url("main");
 const pool = new Pool({ connectionString, max: 20 });
 const db = new Kysely<Database>({ dialect: new PostgresDialect({ pool }) });
 
@@ -186,6 +187,12 @@ const fullScanAlerts: Array<{ queryName: string; tables: string[]; at: number }>
 const kvistLive = createKvistLive<Transaction<Database>, { operatorId: string }>({
   runner: kyselyAdapter(db),
   connectionString,
+  branches,
+  // Every branch has its own connection string, so each gets its own pool.
+  connect: (url) => {
+    const pool = surviveLostConnections(new Pool({ connectionString: url, max: 5 }));
+    return kyselyAdapter(new Kysely<Database>({ dialect: new PostgresDialect({ pool }) }));
+  },
   onFullTableScan: (info) => {
     fullScanAlerts.unshift({ queryName: info.queryName, tables: info.tables, at: Date.now() });
     if (fullScanAlerts.length > 10) fullScanAlerts.pop();
@@ -345,7 +352,7 @@ interface AgentRun {
   sector: Sector;
   stepsDone: number;
   maxSteps: number;
-  status: "running" | "ready_to_merge" | "merged" | "discarded";
+  status: "running" | "done";
   log: string[];
   timer?: ReturnType<typeof setInterval>;
 }
@@ -522,11 +529,12 @@ async function spawnOptimizerAgent(sector: Sector): Promise<AgentRun> {
       );
       run.log.unshift(`[#${res.commitId}] ${res.result}`);
       if (run.stepsDone >= run.maxSteps) {
-        run.status = "ready_to_merge";
-        run.log.unshift(`Optimization complete on "${branch}" — ready to MERGE into main!`);
+        run.status = "done";
+        run.log.unshift(`Finished on "${branch}". main never changed.`);
         if (run.timer) clearInterval(run.timer);
       }
     } catch (err) {
+      if (!agents.has(branch)) return; // deleted while working
       run.log.unshift(`Agent step error: ${err instanceof Error ? err.message : String(err)}`);
     }
   }, 650);
@@ -695,16 +703,14 @@ Bun.serve<{ operatorId: string }>({
       return Response.json(pub);
     }
 
-    if (url.pathname === "/api/agent/merge" && req.method === "POST") {
+    if (url.pathname === "/api/agent/delete" && req.method === "POST") {
       const body = (await req.json()) as { branch: string };
       const run = agents.get(body.branch);
       if (!run) return Response.json({ error: "agent branch not found" }, { status: 404 });
       if (run.timer) clearInterval(run.timer);
-      await pool.query(`MERGE BRANCH ${run.branch} INTO main STRATEGY SOURCE_WINS;`);
-      run.status = "merged";
-      run.log.unshift(`Merged "${run.branch}" → main atomically via CoW 3-way merge!`);
-      const head = await kvistLive.currentCommit("main");
-      return Response.json({ merged: true, mainHead: head });
+      agents.delete(run.branch);
+      await kvistLive.deleteBranch(run.branch);
+      return Response.json({ deleted: true });
     }
 
     return new Response("Not Found", { status: 404 });

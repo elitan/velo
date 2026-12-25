@@ -12,8 +12,8 @@ use kvist_store::{
 };
 
 use crate::catalog::{
-    KvView, PREFIX_ROW, PREFIX_VEC, decode_u64, encode_row_key, encode_u64, is_counter_key,
-    row_key_table_id,
+    KvView, PREFIX_ROW, PREFIX_VEC, TableSchema, decode_u64, encode_row_key, encode_u64,
+    is_counter_key, row_key_table_id, strip_db_namespace,
 };
 use crate::error::SqlResult;
 use crate::interrupt::Locker;
@@ -25,11 +25,11 @@ const MAX_LOCKS: usize = 1_000;
 
 pub(crate) type LockSet = BTreeMap<Vec<u8>, RowLockGuard>;
 
-/// What a statement relied on besides the keys it writes.
+/// What a statement relied on besides the keys it writes. Keys are relative to its database.
 #[derive(Default)]
 pub(crate) struct Effects {
-    /// Tables whose schema was used to encode the written rows.
-    pub tables: Vec<String>,
+    /// Catalog entries (mostly table schemas) used to produce the written rows.
+    pub catalog: Vec<Vec<u8>>,
     /// `unique index | value` prefixes for which no other entry may appear.
     pub unique: Vec<Vec<u8>>,
     /// Ids of tables that were read completely (DDL): none of their rows may change.
@@ -38,6 +38,24 @@ pub(crate) struct Effects {
     pub parents: Vec<Vec<u8>>,
     /// Foreign keys to rows that are being deleted or re-keyed: no new references may appear.
     pub children: Vec<ChildRef>,
+}
+
+impl Effects {
+    /// Effects of a statement that writes rows of `schema`.
+    pub fn on(schema: &TableSchema) -> Self {
+        Self {
+            catalog: vec![schema.catalog_key()],
+            ..Self::default()
+        }
+    }
+
+    /// Effects of a statement that changes `schema` itself.
+    pub fn redefining(schema: &TableSchema) -> Self {
+        Self {
+            scanned: vec![schema.id],
+            ..Self::default()
+        }
+    }
 }
 
 /// Rows of table `table_id` whose `columns` hold one of `keys` (see [`ChildRef::matches`]).
@@ -59,6 +77,8 @@ impl ChildRef {
 /// Everything one statement wrote, with the snapshot it was computed from.
 pub(crate) struct WriteSet {
     snapshot: Arc<ReadSnapshot>,
+    /// Key prefix of the database. The keys below include it.
+    db_prefix: Vec<u8>,
     keys: BTreeSet<Vec<u8>>,
     unique: BTreeSet<Vec<u8>>,
     scanned: Vec<u32>,
@@ -67,7 +87,18 @@ pub(crate) struct WriteSet {
 }
 
 impl WriteSet {
-    pub fn new(snapshot: Arc<ReadSnapshot>, batch: &WriteBatch, effects: Effects) -> Self {
+    /// `batch` holds complete keys, that is including `db_prefix`.
+    pub fn new(
+        snapshot: Arc<ReadSnapshot>,
+        db_prefix: &[u8],
+        batch: &WriteBatch,
+        effects: Effects,
+    ) -> Self {
+        let scope = |keys: Vec<Vec<u8>>| -> BTreeSet<Vec<u8>> {
+            (keys.into_iter())
+                .map(|k| [db_prefix, k.as_slice()].concat())
+                .collect()
+        };
         // B-Tree, full-text and GIN entries embed their row key, so checking the row is enough.
         // HNSW nodes and catalog entries are shared between rows.
         let keys = batch
@@ -75,16 +106,18 @@ impl WriteSet {
             .iter()
             .map(op_key)
             .filter(|k| {
+                let k = strip_db_namespace(k);
                 matches!(k.first(), Some(&(0x01 | PREFIX_ROW | PREFIX_VEC))) && !is_counter_key(k)
             })
             .cloned()
             .collect();
         Self {
             snapshot,
+            db_prefix: db_prefix.to_vec(),
             keys,
-            unique: effects.unique.into_iter().collect(),
+            unique: scope(effects.unique),
             scanned: effects.scanned,
-            parents: effects.parents.into_iter().collect(),
+            parents: scope(effects.parents),
             children: effects.children,
         }
     }
@@ -93,6 +126,7 @@ impl WriteSet {
     pub fn locked_rows(snapshot: Arc<ReadSnapshot>, keys: BTreeSet<Vec<u8>>) -> Self {
         Self {
             snapshot,
+            db_prefix: Vec::new(),
             keys,
             unique: BTreeSet::new(),
             scanned: Vec::new(),
@@ -123,8 +157,8 @@ impl WriteSet {
         self.keys
             .iter()
             // One lock per HNSW index: every insert rewrites shared graph nodes.
-            .map(|k| match k.first() {
-                Some(&PREFIX_VEC) => k[..k.len().min(9)].to_vec(),
+            .map(|k| match k.get(self.db_prefix.len()) {
+                Some(&PREFIX_VEC) => k[..k.len().min(self.db_prefix.len() + 9)].to_vec(),
                 _ => k.clone(),
             })
             .chain(self.unique.iter().cloned())
@@ -158,7 +192,8 @@ impl WriteSet {
         }
         let (diffs, _) = store.diff_commits(base.commit_id(), head.commit_id())?;
         for d in &diffs {
-            let Some(tid) = row_key_table_id(diff_key(d)) else {
+            let key = diff_key(d).strip_prefix(self.db_prefix.as_slice());
+            let Some(tid) = key.and_then(row_key_table_id) else {
                 continue;
             };
             if self.scanned.contains(&tid) {
@@ -196,7 +231,7 @@ fn exists(snap: &ReadSnapshot, prefix: &[u8]) -> SqlResult<bool> {
 pub(crate) fn merge_counters(head: &ReadSnapshot, ops: &mut [KvOp]) -> SqlResult<()> {
     for op in ops {
         if let KvOp::Put { key, value } = op
-            && is_counter_key(key)
+            && is_counter_key(strip_db_namespace(key))
             && let Some(cur) = head.get(key)?
         {
             *value = encode_u64(decode_u64(&cur).max(decode_u64(value)));

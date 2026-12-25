@@ -384,6 +384,8 @@ impl CompiledExpr {
                     .map(Value::Int64)
                     .ok_or_else(|| SqlError::out_of_range("bigint")),
                 Value::Float64(f) => Ok(Value::Float64(-f)),
+                Value::Numeric(n) => Ok(Value::Numeric(n.neg())),
+                Value::Interval(iv) => Ok(Value::Interval(iv.neg())),
                 _ => Ok(Value::Null),
             },
             CompiledExpr::IsNull { expr, negated } => {
@@ -504,22 +506,14 @@ fn arith_val(a: Value, b: Value, op: BinaryOp) -> SqlResult<Value> {
             res.map(Value::Int64)
                 .ok_or_else(|| SqlError::out_of_range("bigint"))
         }
-        (x, y) => {
-            let xf = x.as_f64()?.unwrap_or(0.0);
-            let yf = y.as_f64()?.unwrap_or(0.0);
-            Ok(match op {
-                BinaryOp::Add => Value::Float64(xf + yf),
-                BinaryOp::Sub => Value::Float64(xf - yf),
-                BinaryOp::Mul => Value::Float64(xf * yf),
-                BinaryOp::Div => {
-                    if yf == 0.0 {
-                        return Err(SqlError::division_by_zero());
-                    }
-                    Value::Float64(xf / yf)
-                }
-                _ => Value::Null,
-            })
-        }
+        (Value::Numeric(x), Value::Numeric(y)) => match op {
+            BinaryOp::Add => Ok(Value::Numeric(x.add(&y))),
+            BinaryOp::Sub => Ok(Value::Numeric(x.sub(&y))),
+            BinaryOp::Mul => Ok(Value::Numeric(x.mul(&y))),
+            BinaryOp::Div => Ok(Value::Numeric(x.div(&y)?)),
+            _ => Ok(Value::Null),
+        },
+        (x, y) => crate::eval::eval_binary(op, x, y),
     }
 }
 

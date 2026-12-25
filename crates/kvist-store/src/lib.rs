@@ -29,8 +29,9 @@ pub use io::{Clock, OsFileIo, SimClock, SimIo, StorageIo, SystemClock};
 pub use page::{PAGE_SIZE, PageId};
 pub use reactive::{CommitEvent, KeyRange, ReactiveRegistry, ReadSet, RegisterSummary};
 pub use store::{
-    GcPause, KvistStore, MergeReport, ReadSnapshot, RowLockGuard, SEQUENCE_KEY_PREFIX, StoreConfig,
-    StoreStats, VacuumReport, WriteBatch, next_prefix,
+    DATABASE_KEY_PREFIX, GcPause, KvistStore, MergeReport, ReadSnapshot, RowLockGuard,
+    SEQUENCE_KEY_PREFIX, StoreConfig, StoreStats, VacuumReport, WriteBatch, next_prefix,
+    strip_database_prefix,
 };
 pub use wal::KvOp;
 
@@ -40,6 +41,42 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn a_recreated_branch_is_not_the_old_one() {
+        // The clock never moves: ids must not depend on it.
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let clock = Arc::new(SimClock::new(1_000));
+        let open = || {
+            let cfg = StoreConfig::default();
+            KvistStore::open_with_io(data.clone(), wal.clone(), clock.clone(), cfg).unwrap()
+        };
+        let store = open();
+        store.create_branch("a", "main").unwrap();
+        let old = store.branch_id("a");
+        store.delete_branch("a").unwrap();
+        store.create_branch("a", "main").unwrap();
+        let new = store.branch_id("a");
+        assert_ne!(old, new);
+
+        let mut stale = WriteBatch::new("a").for_branch_id(old);
+        stale.put("k", "v");
+        assert!(store.commit(stale).is_err());
+        assert_eq!(store.get("a", b"k").unwrap(), None);
+
+        // Same id after replaying the WAL, and after a checkpoint.
+        let main = store.branch_id("main");
+        drop(store);
+        let store = open();
+        assert_eq!((store.branch_id("a"), store.branch_id("main")), (new, main));
+        store.checkpoint().unwrap();
+        drop(store);
+        let store = open();
+        assert_eq!((store.branch_id("a"), store.branch_id("main")), (new, main));
+        store.delete_branch("a").unwrap();
+        store.create_branch("a", "main").unwrap();
+        assert!(store.branch_id("a") > new);
+    }
 
     #[test]
     fn basic_crud_branching_pitr_diff_merge() {

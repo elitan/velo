@@ -1,7 +1,7 @@
 //! PostgreSQL Wire Protocol v3 message framing and Text/Binary value codecs.
 
 use bytes::{BufMut, BytesMut};
-use kvist_sql::{ColumnInfo, DataType, SqlError, SqlResult, Value};
+use kvist_sql::{ColumnInfo, DataType, PgInterval, PgNumeric, SqlError, SqlResult, Value};
 use uuid::Uuid;
 
 /// Microseconds between UNIX epoch (1970-01-01) and PostgreSQL epoch (2000-01-01).
@@ -30,13 +30,15 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
                     .map_err(|_| SqlError::invalid_value(format!("invalid integer: \"{s}\"")))?;
                 Ok(Value::Int64(n))
             }
-            DataType::Float4 | DataType::Float8 | DataType::Numeric => {
+            DataType::Float4 | DataType::Float8 => {
                 let f = s
                     .trim()
                     .parse::<f64>()
                     .map_err(|_| SqlError::invalid_value(format!("invalid float: \"{s}\"")))?;
                 Ok(Value::Float64(f))
             }
+            DataType::Numeric => PgNumeric::parse(s).map(Value::Numeric),
+            DataType::Interval => PgInterval::parse(s).map(Value::Interval),
             DataType::Bool => match s.trim().to_ascii_lowercase().as_str() {
                 "t" | "true" | "1" | "yes" | "on" => Ok(Value::Bool(true)),
                 "f" | "false" | "0" | "no" | "off" => Ok(Value::Bool(false)),
@@ -91,6 +93,8 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
                 bytes.try_into().unwrap(),
             )))
         }
+        DataType::Numeric => PgNumeric::from_pg_binary(bytes).map(Value::Numeric),
+        DataType::Interval => PgInterval::from_pg_binary(bytes).map(Value::Interval),
         DataType::Bytea => Ok(Value::Bytea(bytes.to_vec())),
         DataType::Uuid => {
             if bytes.len() != 16 {
@@ -123,6 +127,7 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
                 .map_err(|e| SqlError::invalid_value(format!("invalid binary jsonb: {e}")))?;
             Ok(Value::Jsonb(v))
         }
+        DataType::Array(inner) => decode_pg_binary_array(bytes, &inner),
         _ => {
             let s = std::str::from_utf8(bytes)
                 .map_err(|_| SqlError::invalid_value("invalid UTF-8 binary text"))?;
@@ -165,6 +170,18 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> Option<Vec
             let f = val.as_f64().ok().flatten().unwrap_or(0.0);
             Some(f.to_be_bytes().to_vec())
         }
+        DataType::Numeric => match val {
+            Value::Numeric(n) => Some(n.to_pg_binary()),
+            other => other.as_numeric().ok().flatten().map(|n| n.to_pg_binary()),
+        },
+        DataType::Interval => match val {
+            Value::Interval(iv) => Some(iv.to_pg_binary().to_vec()),
+            other => other
+                .as_interval()
+                .ok()
+                .flatten()
+                .map(|iv| iv.to_pg_binary().to_vec()),
+        },
         DataType::Bytea => match val {
             Value::Bytea(b) => Some(b.clone()),
             other => Some(other.to_pg_text().into_bytes()),
@@ -178,11 +195,19 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> Option<Vec
         },
         DataType::Date => match val {
             Value::Date(d) => Some((*d - PG_EPOCH_UNIX_DAYS).to_be_bytes().to_vec()),
-            other => Some(other.to_pg_text().into_bytes()),
+            other => match other.cast_to(&DataType::Date) {
+                Ok(Value::Date(d)) => Some((d - PG_EPOCH_UNIX_DAYS).to_be_bytes().to_vec()),
+                _ => Some(other.to_pg_text().into_bytes()),
+            },
         },
         DataType::Timestamp | DataType::Timestamptz => match val {
             Value::Timestamp(us) => Some((*us - PG_EPOCH_UNIX_MICROS).to_be_bytes().to_vec()),
-            other => Some(other.to_pg_text().into_bytes()),
+            other => match other.cast_to(col_type) {
+                Ok(Value::Timestamp(us)) => {
+                    Some((us - PG_EPOCH_UNIX_MICROS).to_be_bytes().to_vec())
+                }
+                _ => Some(other.to_pg_text().into_bytes()),
+            },
         },
         DataType::Jsonb => {
             let s = val.to_pg_text();
@@ -191,8 +216,103 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> Option<Vec
             out.extend_from_slice(s.as_bytes());
             Some(out)
         }
+        DataType::Array(inner) => match val {
+            Value::Array(items) => Some(encode_pg_binary_array(items, inner)),
+            other => Some(other.to_pg_text().into_bytes()),
+        },
         _ => Some(val.to_pg_text().into_bytes()),
     }
+}
+
+fn decode_pg_binary_array(bytes: &[u8], inner: &DataType) -> SqlResult<Value> {
+    if bytes.len() < 12 {
+        return Err(SqlError::invalid_value("invalid binary array header"));
+    }
+    let ndim = i32::from_be_bytes(bytes[0..4].try_into().unwrap());
+    let _has_null = i32::from_be_bytes(bytes[4..8].try_into().unwrap());
+    let elem_oid = i32::from_be_bytes(bytes[8..12].try_into().unwrap());
+    if ndim == 0 {
+        return Ok(Value::Array(Vec::new()));
+    }
+    if !(1..=6).contains(&ndim) {
+        return Err(SqlError::invalid_value("invalid binary array dimensions"));
+    }
+    let mut pos = 12usize;
+    let mut total_elems = 1usize;
+    for _ in 0..ndim {
+        if pos + 8 > bytes.len() {
+            return Err(SqlError::invalid_value("truncated binary array dimensions"));
+        }
+        let dim_len = i32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        pos += 8; // dim_len + lower_bound
+        if dim_len < 0 {
+            return Err(SqlError::invalid_value("negative array dimension length"));
+        }
+        total_elems = total_elems
+            .checked_mul(dim_len as usize)
+            .ok_or_else(|| SqlError::invalid_value("binary array dimension overflow"))?;
+    }
+    let max_possible = (bytes.len().saturating_sub(pos)) / 4;
+    if total_elems > max_possible {
+        return Err(SqlError::invalid_value(
+            "binary array element count exceeds payload size",
+        ));
+    }
+    let use_oid = if elem_oid != 0 {
+        elem_oid
+    } else {
+        inner.pg_oid()
+    };
+    let mut items = Vec::with_capacity(total_elems);
+    for _ in 0..total_elems {
+        if pos + 4 > bytes.len() {
+            return Err(SqlError::invalid_value("truncated binary array element"));
+        }
+        let elen = i32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        pos += 4;
+        if elen < 0 {
+            items.push(Value::Null);
+        } else {
+            let ulen = elen as usize;
+            if pos + ulen > bytes.len() {
+                return Err(SqlError::invalid_value("truncated binary array payload"));
+            }
+            let elem = decode_param(Some(&bytes[pos..pos + ulen]), 1, use_oid)?;
+            pos += ulen;
+            items.push(elem);
+        }
+    }
+    Ok(Value::Array(items))
+}
+
+fn encode_pg_binary_array(items: &[Value], inner: &DataType) -> Vec<u8> {
+    let has_null = if items.iter().any(Value::is_null) {
+        1i32
+    } else {
+        0i32
+    };
+    let mut out = Vec::with_capacity(20 + items.len() * 8);
+    if items.is_empty() {
+        out.extend_from_slice(&0i32.to_be_bytes()); // ndim = 0
+        out.extend_from_slice(&0i32.to_be_bytes()); // has_null = 0
+        out.extend_from_slice(&inner.pg_oid().to_be_bytes());
+        return out;
+    }
+    out.extend_from_slice(&1i32.to_be_bytes()); // ndim = 1
+    out.extend_from_slice(&has_null.to_be_bytes());
+    out.extend_from_slice(&inner.pg_oid().to_be_bytes());
+    out.extend_from_slice(&(items.len() as i32).to_be_bytes());
+    out.extend_from_slice(&1i32.to_be_bytes()); // lower bound = 1
+    for it in items {
+        match encode_field(it, inner, 1) {
+            None => out.extend_from_slice(&(-1i32).to_be_bytes()),
+            Some(eb) => {
+                out.extend_from_slice(&(eb.len() as i32).to_be_bytes());
+                out.extend_from_slice(&eb);
+            }
+        }
+    }
+    out
 }
 
 // ============================================================================
@@ -316,7 +436,7 @@ pub fn write_data_row(buf: &mut BytesMut, row: &[Value], cols: &[ColumnInfo], fo
                 buf.put_i32(s.len() as i32);
                 buf.extend_from_slice(s);
             }
-            (Value::Text(s), _, _) => {
+            (Value::Text(s), DataType::Text, _) | (Value::Text(s), _, 0) => {
                 let b = s.as_bytes();
                 buf.put_i32(b.len() as i32);
                 buf.extend_from_slice(b);

@@ -41,6 +41,14 @@ pub(crate) fn referenced_columns(
         .collect()
 }
 
+/// Can a foreign key reference `cols`, in any order?
+pub(crate) fn has_unique_key(table: &TableSchema, cols: &[usize]) -> bool {
+    let same = |key: &[usize]| key.len() == cols.len() && cols.iter().all(|c| key.contains(c));
+    !cols.is_empty()
+        && (same(&table.primary_key)
+            || (table.indexes.iter()).any(|i| i.is_unique_key() && same(&i.columns)))
+}
+
 /// Check that a new foreign key references a unique key, and store the names of its columns.
 pub(crate) fn resolve_new_key(
     view: &dyn KvView,
@@ -48,10 +56,10 @@ pub(crate) fn resolve_new_key(
     fk: &mut ForeignKeyConstraint,
 ) -> SqlResult<()> {
     let loaded;
-    let parent = if fk.ref_table.eq_ignore_ascii_case(&schema.name) {
+    let parent = if fk.references(schema) {
         schema
     } else {
-        loaded = load_table(view, &fk.ref_table)?
+        loaded = load_table_in_schema(view, &fk.ref_schema, &fk.ref_table)?
             .ok_or_else(|| SqlError::undefined_table(&fk.ref_table))?;
         &loaded
     };
@@ -62,11 +70,7 @@ pub(crate) fn resolve_new_key(
             message: "number of referencing and referenced columns for foreign key disagree".into(),
         });
     }
-    let same = |key: &[usize]| key.len() == cols.len() && cols.iter().all(|c| key.contains(c));
-    let unique = same(&parent.primary_key)
-        || (parent.indexes.iter())
-            .any(|i| i.unique && i.method == IndexMethod::BTree && same(&i.columns));
-    if cols.is_empty() || !unique {
+    if !has_unique_key(parent, &cols) {
         return Err(SqlError::Pg {
             code: "42830",
             message: format!(
@@ -97,7 +101,9 @@ fn lookup_prefix(table: &TableSchema, cols: &[usize], vals: &[Value]) -> Option<
     table
         .indexes
         .iter()
-        .filter(|i| i.method == IndexMethod::BTree)
+        .filter(|i| {
+            i.method == IndexMethod::BTree && !i.is_expression_index() && i.where_clause.is_none()
+        })
         .find_map(|i| ordered(&i.columns).map(|v| encode_index_lookup_prefix(table.id, i.id, &v)))
 }
 
@@ -158,7 +164,7 @@ pub(crate) fn missing_references<'a>(
 ) -> SqlResult<Vec<(usize, String)>> {
     let mut missing = Vec::new();
     for fk in &schema.foreign_keys {
-        let parent = load_table(view, &fk.ref_table)?
+        let parent = load_table_in_schema(view, &fk.ref_schema, &fk.ref_table)?
             .ok_or_else(|| SqlError::undefined_table(&fk.ref_table))?;
         let ref_cols = referenced_columns(fk, &parent)?;
         let mut seen = HashSet::new();
@@ -167,13 +173,16 @@ pub(crate) fn missing_references<'a>(
                 continue;
             };
             // Compare in the parent's column types.
-            let vals = (vals.iter().zip(&ref_cols))
+            let cast = (vals.iter().zip(&ref_cols))
                 .map(|(v, &c)| v.cast_to(&parent.columns[c].data_type))
                 .collect::<SqlResult<Row>>()?;
-            if !seen.insert(encode_row_key(0, &vals)) {
+            // A value like 1.5 does not fit in an integer column, so no parent can have it.
+            let is_exact = vals == cast;
+            let vals = cast;
+            if !seen.insert(encode_row_key(0, &vals)) && is_exact {
                 continue;
             }
-            if !key_exists(view, &parent, &ref_cols, &vals)? {
+            if !is_exact || !key_exists(view, &parent, &ref_cols, &vals)? {
                 missing.push((i, parent.name.clone()));
             }
             // The parent must not be deleted before this commits.
@@ -181,7 +190,7 @@ pub(crate) fn missing_references<'a>(
                 .parents
                 .extend(lookup_prefix(&parent, &ref_cols, &vals));
         }
-        effects.tables.push(parent.name);
+        effects.catalog.push(parent.catalog_key());
     }
     Ok(missing)
 }
@@ -211,7 +220,7 @@ fn referencing_rows<V>(
                     let Some(idx) = child.indexes.iter().find(|i| i.id == index) else {
                         continue;
                     };
-                    let rk = index_entry_row_key(&k, idx.columns.len())?.to_vec();
+                    let rk = index_entry_row_key(&k, idx.key_len())?.to_vec();
                     if let Some(raw) = view.kv_get(&rk)? {
                         out.push((rk, decode_row(&raw)?, enc.clone()));
                     }
@@ -251,16 +260,16 @@ pub(crate) fn apply_parent_changes(
         return Ok(());
     }
     let tables = list_tables(ov)?;
-    let find = |name: &str| tables.iter().find(|t| t.name.eq_ignore_ascii_case(name));
     // `NO ACTION` is checked last: cascades may remove the reference or restore the key.
     let mut no_action = Vec::new();
     let mut updated_children: Vec<(&TableSchema, Row)> = Vec::new();
     // A work list instead of recursion: cascades can be as long as the table.
-    let mut pending = vec![(find(&parent.name).unwrap_or(parent), changes)];
+    let stored = tables.iter().find(|t| t.id == parent.id);
+    let mut pending = vec![(stored.unwrap_or(parent), changes)];
     while let Some((parent, changes)) = pending.pop() {
         for child in &tables {
             for fk in &child.foreign_keys {
-                if !fk.ref_table.eq_ignore_ascii_case(&parent.name) {
+                if !fk.references(parent) {
                     continue;
                 }
                 let ref_cols = referenced_columns(fk, parent)?;
@@ -284,7 +293,7 @@ pub(crate) fn apply_parent_changes(
                 if keys.is_empty() {
                     continue;
                 }
-                effects.tables.push(child.name.clone());
+                effects.catalog.push(child.catalog_key());
                 effects.children.push(ChildRef {
                     table_id: child.id,
                     columns: fk.columns.clone(),

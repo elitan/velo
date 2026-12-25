@@ -181,33 +181,27 @@ async fn negative_parameter_count_does_not_kill_the_connection() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prepared_point_lookup_follows_the_session_branch() {
+async fn prepared_point_lookup_follows_the_search_path() {
     let srv = start().await;
     let mut c = Raw::connect(srv.port).await;
-    // Same table name on both branches, but `v` is a different column with a different table id.
-    for sql in [
-        "CREATE BRANCH dev FROM main",
-        "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)",
-        "INSERT INTO t VALUES (1, 'main')",
-        "USE dev",
-        "CREATE TABLE t (id INT PRIMARY KEY, x INT, v TEXT)",
-        "INSERT INTO t VALUES (1, 7, 'dev')",
-        "USE main",
-    ] {
-        assert_eq!(c.query(sql).await.0, None, "{sql}");
-    }
+    // Same table name in both schemas, but `v` is a different column with a different table id.
+    let setup = "CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'public');
+                 CREATE SCHEMA dev; SET search_path = dev;
+                 CREATE TABLE t (id INT PRIMARY KEY, x INT, v TEXT);
+                 INSERT INTO t VALUES (1, 7, 'dev'); SET search_path = public;";
+    assert_eq!(c.query(setup).await.0, None);
     c.send(b'P', b"s\0SELECT v FROM t WHERE id = 1\0\0\0").await;
     c.send(b'S', b"").await;
     assert_eq!(c.ready().await.0, None);
-    for branch in ["main", "dev"] {
-        let set = format!("USE {branch}");
+    for schema in ["public", "dev"] {
+        let set = format!("SET search_path = {schema}");
         assert_eq!(c.query(&set).await.0, None);
         c.send(b'B', b"\0s\0\0\0\0\0\0\0").await;
         c.send(b'E', b"\0\0\0\0\0").await;
         c.send(b'S', b"").await;
         let msgs = c.until(b'Z').await;
         let row = &msgs.iter().find(|m| m.0 == b'D').expect("one row").1;
-        assert_eq!(&row[6..], branch.as_bytes());
+        assert_eq!(&row[6..], schema.as_bytes());
     }
 }
 

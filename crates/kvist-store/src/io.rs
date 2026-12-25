@@ -72,14 +72,18 @@ impl OsFileIo {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(path)?;
+        let file = private_file(path.as_ref())?;
         Ok(Self { file })
     }
+}
+
+/// Open or create a file that other users can't read: the store holds every branch.
+fn private_file(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(path)
 }
 
 /// Exclusive claim on a database directory, held against *other processes*.
@@ -96,11 +100,7 @@ impl DirLock {
         if let Some(lock) = held.get(&dir).and_then(Weak::upgrade) {
             return Ok(lock);
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join("kvist.lock"))?;
+        let file = private_file(&dir.join("kvist.lock"))?;
         // A predecessor that is just shutting down gets a moment to let go.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {

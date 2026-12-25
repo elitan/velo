@@ -31,6 +31,9 @@ pub enum StoreError {
     #[error("snapshot already exists: {0}")]
     SnapshotAlreadyExists(String),
 
+    #[error("branch '{branch}' has no history that far back (it starts at {oldest_ms} ms)")]
+    BeforeHistory { branch: String, oldest_ms: u64 },
+
     #[error("commit not found: {0}")]
     CommitNotFound(u64),
 

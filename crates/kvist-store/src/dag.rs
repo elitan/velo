@@ -23,6 +23,8 @@ pub struct BranchInfo {
     pub name: String,
     pub head: CommitId,
     pub created_at_ms: u64,
+    /// Never reused, so it tells a branch apart from a later one with the same name.
+    pub id: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +47,7 @@ pub enum MergeStrategy {
 pub struct DagState {
     pub default_branch: String,
     pub next_commit_id: u64,
+    pub next_branch_id: u64,
     pub commits: BTreeMap<u64, CommitNode>,
     pub branches: BTreeMap<String, BranchInfo>,
     pub snapshots: BTreeMap<String, SnapshotInfo>,
@@ -72,11 +75,13 @@ impl DagState {
                 name: "main".into(),
                 head: CommitId(1),
                 created_at_ms: now_ms,
+                id: 1,
             },
         );
         Self {
             default_branch: "main".into(),
             next_commit_id: 2,
+            next_branch_id: 2,
             commits,
             branches,
             snapshots: BTreeMap::new(),
@@ -302,6 +307,12 @@ impl DagState {
         for &pid in &self.free_pages {
             out.extend_from_slice(&pid.to_le_bytes());
         }
+
+        // Added after the first release, so it goes last: older data simply ends before it.
+        out.extend_from_slice(&self.next_branch_id.to_le_bytes());
+        for b in self.branches.values() {
+            out.extend_from_slice(&b.id.to_le_bytes());
+        }
         out.extend_from_slice(&self.history_floor_ms.to_le_bytes());
         out
     }
@@ -372,6 +383,7 @@ impl DagState {
                     name,
                     head,
                     created_at_ms,
+                    id: 0,
                 },
             );
         }
@@ -397,6 +409,17 @@ impl DagState {
         for _ in 0..n_free {
             free_pages.push(read_u64(&mut pos)?);
         }
+        let mut next_branch_id = 1 + branches.len() as u64;
+        if pos < src.len() {
+            next_branch_id = read_u64(&mut pos)?;
+            for b in branches.values_mut() {
+                b.id = read_u64(&mut pos)?;
+            }
+        } else {
+            for (b, id) in branches.values_mut().zip(1..) {
+                b.id = id;
+            }
+        }
         // Absent in databases written before pruning existed.
         let history_floor_ms = if pos < src.len() {
             read_u64(&mut pos)?
@@ -407,6 +430,7 @@ impl DagState {
         Ok(Self {
             default_branch,
             next_commit_id,
+            next_branch_id,
             commits,
             branches,
             snapshots,
@@ -444,5 +468,29 @@ mod tests {
         dag.prune_history(1_000, &[]);
         assert_eq!(dag.commits.len(), 1);
         assert_eq!(dag.commit(head).unwrap().parent, None);
+    }
+
+    #[test]
+    fn branch_ids_survive_encoding_and_are_assigned_to_older_data() {
+        let mut dag = DagState::initial(5);
+        dag.branches.insert(
+            "agent".into(),
+            BranchInfo {
+                name: "agent".into(),
+                head: CommitId(1),
+                created_at_ms: 5,
+                id: 7,
+            },
+        );
+        dag.next_branch_id = 8;
+        let bytes = dag.encode();
+        let back = DagState::decode(&bytes).unwrap();
+        assert_eq!((back.branches["agent"].id, back.next_branch_id), (7, 8));
+
+        // Data written before branch ids existed ends 8 bytes per branch + 16 bytes earlier.
+        let old = DagState::decode(&bytes[..bytes.len() - 32]).unwrap();
+        assert_eq!(old.branches["agent"].id, 1);
+        assert_eq!(old.branches["main"].id, 2);
+        assert_eq!(old.next_branch_id, 3);
     }
 }
