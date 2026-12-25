@@ -552,6 +552,10 @@ struct TableVersions {
 }
 
 /// Table id in a row or index key (`kind | table id | ...`).
+fn sequence_prefix(table_id: u32) -> Vec<u8> {
+    [PREFIX_CAT_SEQ, &table_id.to_be_bytes()].concat()
+}
+
 fn data_key_table(key: &[u8]) -> Option<u32> {
     if !matches!(key.first(), Some(PREFIX_ROW..=PREFIX_GIN)) {
         return None;
@@ -711,18 +715,54 @@ fn plan_database(
             changed(&v.target, &by_tgt) && changed(&v.source, &by_src)
         });
     }
-    let key_level = raw_conflicts.is_empty() && logical.is_empty();
+    // Tables that one side dropped while the other still changed them. Whoever wins keeps its
+    // whole version.
+    let contested: BTreeSet<u32> = (tables.iter())
+        .filter(|(id, v)| {
+            let (kept, diffs) = match (&v.target, &v.source) {
+                (Some(t), None) => (t, &diff_tgt),
+                (None, Some(s)) => (s, &diff_src),
+                _ => return false,
+            };
+            let writes = |d: &DiffEntry| {
+                !matches!(d, DiffEntry::Removed { .. })
+                    && row_key_table_id(diff_key(d)) == Some(**id)
+            };
+            (v.base.as_ref()).is_some_and(|b| !same(kept, b) || diffs.iter().any(writes))
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    let is_contested = |key: &[u8]| {
+        (contested.iter()).any(|id| {
+            data_key_table(key) == Some(*id)
+                || key.starts_with(&sequence_prefix(*id))
+                || owns_catalog_key(&tables[id], key)
+        })
+    };
+    let key_level = raw_conflicts.is_empty() && logical.is_empty() && contested.is_empty();
     *all_key_level &= key_level;
     let mut batch = WriteBatch::new("");
     // Each branch is consistent by itself, so only a real merge of two sides can break anything.
     let constrained = tables.values().any(|v| {
-        [&v.target, &v.source]
-            .into_iter()
-            .flatten()
-            .any(|t| !t.foreign_keys.is_empty() || t.indexes.iter().any(|i| i.unique))
+        [&v.target, &v.source].into_iter().flatten().any(|t| {
+            !t.foreign_keys.is_empty()
+                || !t.check_constraints.is_empty()
+                || t.indexes.iter().any(|i| i.unique)
+        })
     });
+    // Tables that got a foreign key: rows that did not change may violate it.
+    let new_references: BTreeSet<u32> = (tables.iter())
+        .filter(|(_, v)| {
+            let Some(base) = &v.base else { return false };
+            [&v.target, &v.source].into_iter().flatten().any(|t| {
+                (t.foreign_keys.iter()).any(|fk| !base.foreign_keys.iter().any(|old| same(old, fk)))
+            })
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    let both_changed = !diff_src.is_empty() && !diff_tgt.is_empty();
     let mut changed = ChangedRows::default();
-    if !diff_tgt.is_empty() && (constrained || !logical.is_empty()) {
+    if both_changed && (constrained || !logical.is_empty()) {
         changed.source = changed_rows(&diff_src);
         changed.target = changed_rows(&diff_tgt);
     }
@@ -744,7 +784,8 @@ fn plan_database(
     let is_logical = |key: &[u8]| data_key_table(key).is_some_and(|id| logical.contains(&id));
     let mut step = WriteBatch::new("");
     for d in diff_src {
-        if handled_later.contains(diff_key(&d)) || is_logical(diff_key(&d)) {
+        let key = diff_key(&d);
+        if handled_later.contains(key) || is_logical(key) || is_contested(key) {
             continue;
         }
         match d {
@@ -758,7 +799,7 @@ fn plan_database(
     // 2. Inspect & resolve each key-level conflict
     let mut rebuild: BTreeSet<(u32, u32)> = BTreeSet::new();
     for c in raw_conflicts {
-        if is_logical(&c.key) {
+        if is_logical(&c.key) || is_contested(&c.key) {
             continue;
         }
         let mut step = WriteBatch::new("");
@@ -856,6 +897,44 @@ fn plan_database(
         apply(&mut ov, &mut batch, step);
     }
 
+    for id in &contested {
+        let v = &tables[id];
+        let show = |snap: &dyn KvView, t: &Option<TableSchema>| -> SqlResult<Option<String>> {
+            let Some(t) = t else { return Ok(None) };
+            let raw = snap.kv_get(&t.catalog_key())?;
+            Ok(raw.map(|raw| format_schema_summary(&raw)))
+        };
+        plan.conflicts.push(SqlMergeConflict {
+            kind: "schema".into(),
+            table_name: (v.base.as_ref()).map(table_label).unwrap_or_default(),
+            key_desc: "dropped on one side, changed on the other".into(),
+            base_value: show(snap_base, &v.base)?,
+            target_value: show(snap_tgt, &v.target)?,
+            source_value: show(snap_src, &v.source)?,
+        });
+        if strategy != MergeStrategy::SourceWins {
+            continue;
+        }
+        let mut step = WriteBatch::new("");
+        let data = (PREFIX_ROW..=PREFIX_GIN).map(|p| [&[p][..], &id.to_be_bytes()].concat());
+        for prefix in data.chain([sequence_prefix(*id)]) {
+            for (k, _) in snap_tgt.kv_scan_prefix(&prefix)? {
+                step.delete(k);
+            }
+            for (k, val) in snap_src.kv_scan_prefix(&prefix)? {
+                step.put(k, val);
+            }
+        }
+        for t in [&v.base, &v.target, &v.source].into_iter().flatten() {
+            let key = t.catalog_key();
+            match snap_src.kv_get(&key)? {
+                Some(val) => step.put(key, val),
+                None => step.delete(key),
+            };
+        }
+        apply(&mut ov, &mut batch, step);
+    }
+
     // 3. Tables with diverged schemas
     for id in &logical {
         merge_table(
@@ -883,9 +962,12 @@ fn plan_database(
             }
         }
     }
-    if !key_level || !(changed.source.is_empty() || changed.target.is_empty()) {
-        plan.broken
-            .extend(broken_constraints(&ov, &logical, &changed)?);
+    if !key_level || (both_changed && constrained) {
+        plan.broken.extend(broken_constraints(
+            &ov,
+            (&logical, &new_references),
+            &changed,
+        )?);
     }
     Ok(batch)
 }
@@ -907,14 +989,15 @@ fn changed_rows(diffs: &[DiffEntry]) -> BTreeSet<Vec<u8>> {
 /// Find constraints violated by the merged data in `view`.
 fn broken_constraints(
     view: &dyn KvView,
-    logical: &BTreeSet<u32>,
+    (logical, new_references): (&BTreeSet<u32>, &BTreeSet<u32>),
     changed: &ChangedRows,
 ) -> SqlResult<Vec<SqlMergeConflict>> {
     let mut out = Vec::new();
     for t in list_tables(view)? {
         let all = logical.contains(&t.id);
         let unique: Vec<&IndexSchema> = t.indexes.iter().filter(|i| i.unique).collect();
-        if !all && unique.is_empty() && t.foreign_keys.is_empty() {
+        if !all && unique.is_empty() && t.foreign_keys.is_empty() && t.check_constraints.is_empty()
+        {
             continue;
         }
         let json = |row: &Vec<Value>| Some(format_row_json(Some(&t), &encode_row(row)));
@@ -925,7 +1008,7 @@ fn broken_constraints(
                 .join(", ")
         };
         // If the schema changed, constraints may be new to all rows of the other side.
-        let load = |keys: &BTreeSet<Vec<u8>>| -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
+        let load = |keys: &BTreeSet<Vec<u8>>, all: bool| -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
             if all {
                 return (view.kv_scan_prefix(&row_prefix(t.id))?.into_iter())
                     .map(|(k, v)| Ok((k, decode_row(&v)?)))
@@ -942,9 +1025,12 @@ fn broken_constraints(
 
         // Two rows collide only if each side changed one of them.
         let mut seen = HashSet::new();
-        let rows = load(&changed.source)?;
+        let rows = load(&changed.source, all)?;
         for (rk, row) in &rows {
-            if all && let Err(e) = validate_row(&t, row, &[], "") {
+            // Both sides may have changed different columns of the row.
+            if (all || changed.target.contains(rk))
+                && let Err(e) = validate_row(&t, row, &[], "")
+            {
                 out.push(SqlMergeConflict {
                     kind: "check".into(),
                     table_name: table_label(&t),
@@ -985,7 +1071,8 @@ fn broken_constraints(
 
         if !t.foreign_keys.is_empty() {
             let keys = changed.source.union(&changed.target).cloned().collect();
-            let rows: Vec<Vec<Value>> = load(&keys)?.into_iter().map(|(_, r)| r).collect();
+            let all = all || new_references.contains(&t.id);
+            let rows: Vec<Vec<Value>> = load(&keys, all)?.into_iter().map(|(_, r)| r).collect();
             for (i, parent) in missing_references(view, &mut Effects::default(), &t, &rows)? {
                 out.push(SqlMergeConflict {
                     kind: "foreign_key".into(),

@@ -125,6 +125,8 @@ struct Savepoint {
     name: String,
     overlay: OverlayMap,
     staged: usize,
+    /// The row locks held at that time.
+    locks: HashSet<Vec<u8>>,
 }
 
 impl TxState {
@@ -1010,6 +1012,14 @@ impl Session {
             && !pinned
         {
             let (snap, ver) = self.store.read_branch_versioned(&self.branch)?;
+            if ver != tx.cat_ver {
+                for (key, seen) in &tx.schema_deps {
+                    // Our own rows are still laid out for the old schema.
+                    if snap.kv_get(key)? != *seen {
+                        return Err(SqlError::serialization_failure());
+                    }
+                }
+            }
             tx.snapshot = Arc::new(snap);
             tx.cat_ver = ver;
         }
@@ -1098,6 +1108,8 @@ impl Session {
                     tx.savepoints.truncate(pos + 1);
                     tx.overlay = tx.savepoints[pos].overlay.clone();
                     tx.staged.truncate(tx.savepoints[pos].staged);
+                    let locks = &tx.savepoints[pos].locks;
+                    tx.held_locks.retain(|k, _| locks.contains(k));
                     tx.aborted = false;
                     return Ok(QueryResult::empty("ROLLBACK"));
                 }
@@ -1115,6 +1127,7 @@ impl Session {
                     name: name.clone(),
                     overlay: tx.overlay.clone(),
                     staged: tx.staged.len(),
+                    locks: tx.held_locks.keys().cloned().collect(),
                 });
                 Ok(QueryResult::empty("SAVEPOINT"))
             }
@@ -1160,10 +1173,11 @@ impl Session {
             return Ok(None);
         }
         let mut locks = std::mem::take(&mut tx.held_locks);
-        if tx.isolation != IsolationLevel::ReadCommitted {
+        let locker = self.locker();
+        for ws in &tx.staged {
             // `READ COMMITTED` locked its rows when it wrote them.
-            for ws in &tx.staged {
-                ws.lock(&self.locker(), &mut locks)?;
+            if tx.isolation != IsolationLevel::ReadCommitted || ws.is_bulk() {
+                ws.lock(&locker, &mut locks)?;
             }
         }
         let mut wb = WriteBatch::new(&self.branch)
@@ -1184,7 +1198,7 @@ impl Session {
                     return Err(SqlError::serialization_failure());
                 }
                 for ws in &tx.staged {
-                    if !ws.still_valid(&self.store, head)? {
+                    if ws.is_blocked(&locker) || !ws.still_valid(&self.store, head)? {
                         return Err(SqlError::serialization_failure());
                     }
                 }
@@ -1496,6 +1510,7 @@ impl Session {
         if batch.is_empty() {
             return Ok(());
         }
+        self.interrupt.check()?;
         self.keep_pending_locks(true);
         if self.is_as_of_pinned() {
             return Err(pinned_error());
@@ -1504,18 +1519,21 @@ impl Session {
             return self.stage(batch, effects, db_prefix);
         }
         let (snap, cat_ver) = self.statement_snapshot()?;
-        let ws = WriteSet::new(snap, db_prefix, &batch, effects);
+        let ws = WriteSet::new((snap, cat_ver), db_prefix, &batch, effects);
         let mut locks = std::mem::take(&mut self.statement_locks);
         if !ws.is_locked_by(&locks) {
             // Never wait for a lock while holding others from an earlier attempt.
             locks.clear();
             ws.lock(&self.locker(), &mut locks)?;
         }
-        let (store, retry) = (&self.store, &self.retry);
+        let (store, retry, locker) = (&self.store, &self.retry, self.locker());
         let res = store.commit_validated(
             batch.for_branch_id(self.branch_id),
             |head, ops| {
-                if store.catalog_version() != cat_ver || !ws.still_valid(store, head)? {
+                if store.catalog_version() != cat_ver
+                    || ws.is_blocked(&locker)
+                    || !ws.still_valid(store, head)?
+                {
                     retry.set(true);
                     return Err(SqlError::serialization_failure());
                 }
@@ -1541,7 +1559,8 @@ impl Session {
                 tx.schema_deps.insert(key, seen);
             }
         }
-        let ws = WriteSet::new(Arc::clone(&tx.snapshot), db_prefix, &batch, effects);
+        let base = (Arc::clone(&tx.snapshot), tx.cat_ver);
+        let ws = WriteSet::new(base, db_prefix, &batch, effects);
         if tx.isolation == IsolationLevel::ReadCommitted {
             // Wait for other writers of the same rows, then make sure we computed the new values
             // from their latest committed version (PostgreSQL EvalPlanQual).
@@ -1982,7 +2001,7 @@ impl Session {
             &mut effects,
             schema,
             changes,
-            &self.branch,
+            (&self.branch, &self.interrupt),
         )?;
         check_references(&ov, &mut effects, schema, &written)?;
 
@@ -2427,7 +2446,7 @@ impl Session {
             &mut effects,
             &schema,
             changes,
-            &self.branch,
+            (&self.branch, &self.interrupt),
         )?;
         check_references(&ov, &mut effects, &schema, &written)?;
 
@@ -2502,7 +2521,7 @@ impl Session {
             &mut effects,
             &schema,
             deleted,
-            &self.branch,
+            (&self.branch, &self.interrupt),
         )?;
 
         drop(ov);
@@ -3020,11 +3039,12 @@ impl Session {
         let (limit, offset) = self.limit_and_offset(query, params)?;
         let mut inner = query.clone();
         inner.locking = None;
-        if skip {
-            // The limit counts only rows that could be locked.
-            inner.limit = None;
-            inner.offset = None;
-        }
+        // Rows skipped by `OFFSET` are locked as well. With `SKIP LOCKED`, the limit counts only rows
+        // that could be locked.
+        let wanted = limit.map(|l| l.saturating_add(offset));
+        inner.offset = None;
+        inner.limit = (wanted.filter(|_| !skip))
+            .map(|w| Expr::Literal(Value::Int64(i64::try_from(w).unwrap_or(i64::MAX))));
         if let SetExpr::Select(sel) = &mut inner.body {
             for (qual, _, key) in &tables {
                 for c in key {
@@ -3047,7 +3067,6 @@ impl Session {
         let locker = self.locker();
         let mut locked = BTreeSet::new();
         let mut rows = Vec::new();
-        let wanted = limit.filter(|_| skip).map(|l| l.saturating_add(offset));
         'rows: for mut row in std::mem::take(&mut res.rows) {
             if wanted.is_some_and(|w| rows.len() >= w) {
                 break;
@@ -3094,9 +3113,7 @@ impl Session {
             locked.extend(taken);
             rows.push(row);
         }
-        if skip {
-            rows.drain(..offset.min(rows.len()));
-        }
+        rows.drain(..offset.min(rows.len()));
 
         // The rows may have changed between reading and locking them.
         let base = match &self.tx {
@@ -4245,6 +4262,16 @@ impl Session {
         let synth_using_on: Option<Expr> = if !join.using.is_empty() {
             let mut cond: Option<Expr> = None;
             for ucol in &join.using {
+                for (side, cols) in [("left", &names), ("right", &rnames)] {
+                    if !cols.iter().any(|(_, c)| c.eq_ignore_ascii_case(ucol)) {
+                        return Err(SqlError::Pg {
+                            code: "42703",
+                            message: format!(
+                                "column \"{ucol}\" specified in USING clause does not exist in {side} table"
+                            ),
+                        });
+                    }
+                }
                 let lqual = names
                     .iter()
                     .find(|(_, c)| c.eq_ignore_ascii_case(ucol))

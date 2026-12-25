@@ -115,6 +115,7 @@ impl Session {
         }
         let effects = Effects {
             scanned: tables.iter().map(|t| t.id).collect(),
+            rekeyed: tables.iter().map(|t| t.id).collect(),
             ..Effects::default()
         };
         self.write(wb, effects, &prefix)?;
@@ -373,6 +374,7 @@ impl Session {
         let effects = Effects {
             catalog: tables.iter().map(TableSchema::catalog_key).collect(),
             scanned: tables.iter().map(|t| t.id).collect(),
+            rekeyed: tables.iter().map(|t| t.id).collect(),
             ..Effects::default()
         };
         self.commit_or_stage(wb, effects)?;

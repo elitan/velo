@@ -1719,6 +1719,11 @@ impl KvistStore {
         self.shared.row_locks.try_lock(&key, owner)
     }
 
+    /// Keys of all rows of `branch` that someone other than `owner` has locked.
+    pub fn rows_locked_by_others(&self, branch: &str, owner: u64) -> Vec<Vec<u8>> {
+        self.shared.row_locks.locked_by_others(branch, owner)
+    }
+
     /// Allocate a unique monotonic owner ID for session/transaction advisory locks.
     pub fn next_session_id(&self) -> u64 {
         self.shared.session_id_seq.fetch_add(1, Ordering::Relaxed)

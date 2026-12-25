@@ -272,3 +272,74 @@ fn subqueries_run_once_unless_they_use_the_outer_row() {
     );
     assert_eq!(q(&mut s, "SELECT * FROM t ORDER BY id"), "1|3;2|4;3|0");
 }
+
+/// Writes of many rows take no locks themselves.
+#[test]
+fn bulk_writes_wait_for_row_locks() {
+    let st = store();
+    let mut a = sess(&st);
+    run(
+        &mut a,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT);
+         INSERT INTO t SELECT g, 0 FROM generate_series(1, 1500) g;
+         BEGIN; SELECT * FROM t WHERE id = 7 FOR UPDATE;",
+    );
+    let mut b = sess(&st);
+    run(&mut b, "SET lock_timeout = '50ms'");
+    assert_eq!(code(&mut b, "DELETE FROM t"), "55P03");
+    assert_eq!(code(&mut b, "BEGIN; UPDATE t SET n = 1"), "55P03");
+    run(&mut b, "ROLLBACK; SET lock_timeout = 0");
+    std::thread::scope(|sc| {
+        let other = sc.spawn(move || run(&mut b, "UPDATE t SET n = n + 1"));
+        sleep(ms(100));
+        assert!(!other.is_finished());
+        run(&mut a, "UPDATE t SET n = 10 WHERE id = 7; COMMIT;");
+        other.join().unwrap();
+    });
+    assert_eq!(q(&mut a, "SELECT n FROM t WHERE id = 7"), "11");
+}
+
+#[test]
+fn rolling_back_to_a_savepoint_releases_later_locks() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(&mut a, JOBS);
+    run(
+        &mut a,
+        "BEGIN; SELECT * FROM jobs WHERE id = 1 FOR UPDATE; SAVEPOINT x;
+         SELECT * FROM jobs WHERE id = 2 FOR UPDATE; UPDATE jobs SET state = 'x' WHERE id = 3;
+         ROLLBACK TO x;",
+    );
+    let lock = |id: u32| format!("SELECT * FROM jobs WHERE id = {id} FOR UPDATE NOWAIT");
+    assert_eq!(code(&mut b, &lock(1)), "55P03");
+    assert_eq!(code(&mut b, &lock(2)), "ok");
+    assert_eq!(code(&mut b, &lock(3)), "ok");
+}
+
+#[test]
+fn rows_skipped_by_offset_are_locked() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(&mut a, JOBS);
+    let sql = "SELECT id FROM jobs ORDER BY id LIMIT 1 OFFSET 1 FOR UPDATE";
+    run(&mut a, "BEGIN");
+    assert_eq!(q(&mut a, sql), "2");
+    let free = "SELECT id FROM jobs ORDER BY id FOR UPDATE SKIP LOCKED";
+    assert_eq!(q(&mut b, free), "3;4");
+}
+
+#[test]
+fn cascades_stop_at_the_statement_timeout() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE p (id INT PRIMARY KEY); INSERT INTO p VALUES (1);
+         CREATE TABLE c (id INT PRIMARY KEY, p INT REFERENCES p ON DELETE CASCADE);
+         INSERT INTO c SELECT g, 1 FROM generate_series(1, 20000) g;
+         SET statement_timeout = '5ms'",
+    );
+    assert_eq!(code(&mut s, "DELETE FROM p"), "57014");
+    run(&mut s, "SET statement_timeout = 0");
+    assert_eq!(q(&mut s, "SELECT count(*) FROM c"), "20000");
+}

@@ -368,6 +368,29 @@ fn merges_report_constraints_that_only_break_together() {
             "INSERT INTO c VALUES (2, 2)",
             "DELETE FROM p WHERE id = 2",
         ),
+        // Different columns of the same row.
+        (
+            "23514",
+            "CREATE TABLE r (id INT PRIMARY KEY, x INT, y INT, CHECK (x < y));
+             INSERT INTO r VALUES (1, 0, 10);",
+            "UPDATE r SET x = 8",
+            "UPDATE r SET y = 5",
+        ),
+        // The rows with the new foreign key did not change, on either side of the merge.
+        (
+            "23503",
+            "CREATE TABLE p (id INT PRIMARY KEY); INSERT INTO p VALUES (1);
+             CREATE TABLE c (id INT PRIMARY KEY, p INT); INSERT INTO c VALUES (1, 1);",
+            "DELETE FROM p",
+            "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p",
+        ),
+        (
+            "23503",
+            "CREATE TABLE p (id INT PRIMARY KEY); INSERT INTO p VALUES (1);
+             CREATE TABLE c (id INT PRIMARY KEY, p INT); INSERT INTO c VALUES (1, 1);",
+            "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p",
+            "DELETE FROM p",
+        ),
     ];
     for (i, (want, setup, main, feat)) in cases.into_iter().enumerate() {
         let (st, _) = diverge(setup, main, feat);
@@ -403,4 +426,111 @@ fn merges_that_keep_constraints_still_work() {
         "3|c;4|a;5|NULL;6|NULL"
     );
     assert_eq!(q(&mut s, "SELECT * FROM c ORDER BY id"), "3|3;4|4");
+}
+
+/// Merging used to drop the table along with the new rows, or leave rows without a table.
+#[test]
+fn merging_a_dropped_table_that_the_other_side_changed_is_a_conflict() {
+    use MergeStrategy::{AbortOnConflict, SourceWins, TargetWins};
+    let setup =
+        "CREATE TABLE t (id SERIAL PRIMARY KEY, v TEXT UNIQUE); INSERT INTO t (v) VALUES ('a');";
+    let keep = [
+        "INSERT INTO t (v) VALUES ('b')",
+        "ALTER TABLE t ADD COLUMN w INT",
+        "UPDATE t SET v = 'c'; INSERT INTO t (v) VALUES ('d')",
+    ];
+    for change in keep {
+        for dropped_by_feat in [true, false] {
+            let run_merge = |how| {
+                let (main, feat) = match dropped_by_feat {
+                    true => (change, "DROP TABLE t"),
+                    false => ("DROP TABLE t", change),
+                };
+                let (st, s) = diverge(setup, main, feat);
+                (sql_three_way_merge(&st, "feat", "main", how), s)
+            };
+            assert!(run_merge(AbortOnConflict).0.is_err(), "{change}");
+            for how in [SourceWins, TargetWins] {
+                let (res, mut s) = run_merge(how);
+                assert_eq!(res.unwrap().conflicts.len(), 1, "{change}");
+                if (how == SourceWins) == dropped_by_feat {
+                    assert_eq!(code(&mut s, "SELECT * FROM t"), "42P01", "{change}");
+                    run(&mut s, "CREATE TABLE t (id INT)");
+                    assert_eq!(q(&mut s, "SELECT * FROM t"), "");
+                    continue;
+                }
+                // The table is complete, with its indexes and sequence.
+                let rows = q(&mut s, "SELECT count(*) FROM t");
+                run(&mut s, "INSERT INTO t (v) VALUES ('new')");
+                assert_ne!(q(&mut s, "SELECT count(*) FROM t"), rows);
+                assert_eq!(code(&mut s, "INSERT INTO t (v) VALUES ('new')"), "23505");
+                assert_eq!(q(&mut s, "SELECT v FROM t WHERE v = 'new'"), "new");
+            }
+        }
+    }
+    // Nothing is lost if the other side did not touch the table.
+    let (st, mut s) = diverge(setup, "CREATE TABLE o (id INT)", "DROP TABLE t");
+    sql_three_way_merge(&st, "feat", "main", AbortOnConflict).unwrap();
+    assert_eq!(code(&mut s, "SELECT * FROM t"), "42P01");
+}
+
+#[test]
+fn cascades_only_follow_exact_keys() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE p (i NUMERIC PRIMARY KEY); INSERT INTO p VALUES (1), (1.4), (5000000000);
+         CREATE TABLE c (x INT REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE);
+         INSERT INTO c VALUES (1);",
+    );
+    // These used to be converted to 1 and to an out of range error.
+    run(
+        &mut s,
+        "DELETE FROM p WHERE i = 1.4; DELETE FROM p WHERE i = 5000000000;",
+    );
+    assert_eq!(q(&mut s, "SELECT * FROM c"), "1");
+    assert_eq!(code(&mut s, "UPDATE p SET i = 1.5"), "23503");
+    run(&mut s, "UPDATE p SET i = 2");
+    assert_eq!(q(&mut s, "SELECT * FROM c"), "2");
+}
+
+#[test]
+fn one_row_may_reference_the_same_parent_twice() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE p (id INT PRIMARY KEY); INSERT INTO p VALUES (1);
+         CREATE TABLE c (x INT REFERENCES p ON UPDATE CASCADE, y INT REFERENCES p ON UPDATE CASCADE);
+         INSERT INTO c VALUES (1, 1);
+         UPDATE p SET id = 2;",
+    );
+    assert_eq!(q(&mut s, "SELECT * FROM c"), "2|2");
+}
+
+#[test]
+fn a_new_foreign_key_stops_an_open_delete_of_its_parents() {
+    for (delete, isolation) in [
+        ("DELETE FROM p", "READ COMMITTED"),
+        ("TRUNCATE p", "READ COMMITTED"),
+        ("DELETE FROM p", "REPEATABLE READ"),
+    ] {
+        let st = store();
+        let (mut a, mut b) = (sess(&st), sess(&st));
+        run(
+            &mut a,
+            "CREATE TABLE p (id INT PRIMARY KEY); INSERT INTO p VALUES (1);",
+        );
+        run(
+            &mut a,
+            &format!("BEGIN ISOLATION LEVEL {isolation}; {delete};"),
+        );
+        run(
+            &mut b,
+            "CREATE TABLE c (p INT REFERENCES p); INSERT INTO c VALUES (1);",
+        );
+        assert_eq!(code(&mut a, "COMMIT"), "40001", "{delete} {isolation}");
+        assert_eq!(q(&mut b, "SELECT * FROM p"), "1");
+    }
 }

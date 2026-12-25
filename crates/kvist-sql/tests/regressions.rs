@@ -774,3 +774,43 @@ fn databases_do_not_share_rows_or_locks_on_ids() {
     assert_eq!(code(&mut open("other"), "SELECT * FROM t"), "42P01");
     assert_eq!(q(&mut copy, "SELECT v FROM t ORDER BY id"), "x;y");
 }
+
+#[test]
+fn using_needs_the_column_on_both_sides() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (i INT); INSERT INTO t VALUES (1), (2);
+         CREATE TABLE u (j INT); INSERT INTO u VALUES (3);",
+    );
+    for sql in [
+        "SELECT * FROM t JOIN u USING (i)",
+        "SELECT * FROM u JOIN t USING (i)",
+        // Used to delete every row.
+        "DELETE FROM t USING t a JOIN u USING (i) WHERE t.i = a.i",
+        "UPDATE t SET i = 0 FROM t a JOIN u USING (i) WHERE t.i = a.i",
+    ] {
+        assert_eq!(code(&mut s, sql), "42703", "{sql}");
+    }
+    assert_eq!(q(&mut s, "SELECT * FROM t ORDER BY i"), "1;2");
+}
+
+/// Uncommitted rows used to be read with the new column layout.
+#[test]
+fn a_schema_change_stops_transactions_that_wrote_to_the_table() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(
+        &mut a,
+        "CREATE TABLE t (i INT PRIMARY KEY, x INT); CREATE TABLE o (i INT);
+         INSERT INTO t SELECT g, 0 FROM generate_series(1, 1001) g;",
+    );
+    run(&mut a, "BEGIN; UPDATE t SET x = 1");
+    run(&mut b, "ALTER TABLE o ADD COLUMN y INT");
+    assert_eq!(q(&mut a, "SELECT * FROM t WHERE i = 1"), "1|1");
+    run(&mut b, "ALTER TABLE t ADD COLUMN y INT DEFAULT 7");
+    assert_eq!(code(&mut a, "SELECT y FROM t WHERE i = 1"), "40001");
+    run(&mut a, "ROLLBACK");
+    assert_eq!(q(&mut a, "SELECT * FROM t WHERE i = 1"), "1|0|7");
+}

@@ -109,6 +109,22 @@ impl RowLockTable {
         })
     }
 
+    /// Keys of all rows of `branch` that someone other than `owner` has locked.
+    pub fn locked_by_others(&self, branch: &str, owner: u64) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            for (key, entry) in shard.0.lock().iter() {
+                if entry.owner.is_some_and(|o| o != owner)
+                    && let Some(key) = key.as_bytes().strip_prefix(branch.as_bytes())
+                    && let Some(key) = key.strip_prefix(&[0])
+                {
+                    out.push(key.to_vec());
+                }
+            }
+        }
+        out
+    }
+
     pub fn lock<E: From<StoreError>>(
         self: &Arc<Self>,
         key: LockKey,

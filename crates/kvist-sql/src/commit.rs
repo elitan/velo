@@ -12,15 +12,15 @@ use kvist_store::{
 };
 
 use crate::catalog::{
-    KvView, PREFIX_ROW, PREFIX_VEC, TableSchema, decode_u64, encode_row_key, encode_u64,
-    is_counter_key, row_key_table_id, strip_db_namespace,
+    DbScopedView, KvView, PREFIX_ROW, PREFIX_VEC, TableSchema, decode_u64, encode_row_key,
+    encode_u64, is_counter_key, list_tables, row_key_table_id, strip_db_namespace,
 };
 use crate::error::SqlResult;
 use crate::interrupt::Locker;
 use crate::types::{Value, decode_row};
 
 /// Row locks only avoid needless retries and aborts; correctness comes from `still_valid`.
-/// Bulk writes skip them.
+/// Writes of more rows than this take no locks, but still wait for the locks of others.
 const MAX_LOCKS: usize = 1_000;
 
 pub(crate) type LockSet = BTreeMap<Vec<u8>, RowLockGuard>;
@@ -38,6 +38,8 @@ pub(crate) struct Effects {
     pub parents: Vec<Vec<u8>>,
     /// Foreign keys to rows that are being deleted or re-keyed: no new references may appear.
     pub children: Vec<ChildRef>,
+    /// Ids of tables that lost keys: no new foreign keys may reference them.
+    pub rekeyed: Vec<u32>,
 }
 
 impl Effects {
@@ -77,6 +79,8 @@ impl ChildRef {
 /// Everything one statement wrote, with the snapshot it was computed from.
 pub(crate) struct WriteSet {
     snapshot: Arc<ReadSnapshot>,
+    /// Catalog version of `snapshot`.
+    cat_ver: u64,
     /// Key prefix of the database. The keys below include it.
     db_prefix: Vec<u8>,
     keys: BTreeSet<Vec<u8>>,
@@ -84,12 +88,13 @@ pub(crate) struct WriteSet {
     scanned: Vec<u32>,
     parents: BTreeSet<Vec<u8>>,
     children: Vec<ChildRef>,
+    rekeyed: Vec<u32>,
 }
 
 impl WriteSet {
     /// `batch` holds complete keys, that is including `db_prefix`.
     pub fn new(
-        snapshot: Arc<ReadSnapshot>,
+        (snapshot, cat_ver): (Arc<ReadSnapshot>, u64),
         db_prefix: &[u8],
         batch: &WriteBatch,
         effects: Effects,
@@ -113,12 +118,14 @@ impl WriteSet {
             .collect();
         Self {
             snapshot,
+            cat_ver,
             db_prefix: db_prefix.to_vec(),
             keys,
             unique: scope(effects.unique),
             scanned: effects.scanned,
             parents: scope(effects.parents),
             children: effects.children,
+            rekeyed: effects.rekeyed,
         }
     }
 
@@ -126,18 +133,24 @@ impl WriteSet {
     pub fn locked_rows(snapshot: Arc<ReadSnapshot>, keys: BTreeSet<Vec<u8>>) -> Self {
         Self {
             snapshot,
+            cat_ver: 0,
             db_prefix: Vec::new(),
             keys,
             unique: BTreeSet::new(),
             scanned: Vec::new(),
             parents: BTreeSet::new(),
             children: Vec::new(),
+            rekeyed: Vec::new(),
         }
     }
 
     /// Lock everything this write set touches, in key order. Locks already in `held` are kept.
     pub fn lock(&self, locker: &Locker<'_>, held: &mut LockSet) -> SqlResult<()> {
-        for key in self.lock_keys() {
+        let keys = match self.is_bulk() {
+            true => self.locked_by_others(locker),
+            false => self.lock_keys(),
+        };
+        for key in keys {
             if let Entry::Vacant(e) = held.entry(key) {
                 let guard = locker.lock(e.key())?;
                 e.insert(guard);
@@ -147,13 +160,28 @@ impl WriteSet {
     }
 
     pub fn is_locked_by(&self, held: &LockSet) -> bool {
-        self.lock_keys().iter().all(|k| held.contains_key(k))
+        !self.is_bulk() && self.lock_keys().iter().all(|k| held.contains_key(k))
+    }
+
+    pub fn is_bulk(&self) -> bool {
+        self.keys.len() + self.unique.len() > MAX_LOCKS
+    }
+
+    /// Must a bulk write wait, because someone locked one of its rows since `lock`?
+    pub fn is_blocked(&self, locker: &Locker<'_>) -> bool {
+        self.is_bulk() && !self.locked_by_others(locker).is_empty()
+    }
+
+    fn locked_by_others(&self, locker: &Locker<'_>) -> BTreeSet<Vec<u8>> {
+        let locked = locker
+            .store
+            .rows_locked_by_others(locker.branch, locker.owner);
+        (locked.into_iter())
+            .filter(|k| self.keys.contains(k) || self.unique.contains(k))
+            .collect()
     }
 
     fn lock_keys(&self) -> BTreeSet<Vec<u8>> {
-        if self.keys.len() + self.unique.len() > MAX_LOCKS {
-            return BTreeSet::new();
-        }
         self.keys
             .iter()
             // One lock per HNSW index: every insert rewrites shared graph nodes.
@@ -187,6 +215,12 @@ impl WriteSet {
                 return Ok(false);
             }
         }
+        if !self.rekeyed.is_empty()
+            && self.cat_ver != store.catalog_version()
+            && self.has_new_foreign_key(head)?
+        {
+            return Ok(false);
+        }
         if self.scanned.is_empty() && self.children.is_empty() {
             return Ok(true);
         }
@@ -217,6 +251,29 @@ impl WriteSet {
             }
         }
         Ok(true)
+    }
+}
+
+impl WriteSet {
+    /// Does `head` have foreign keys to `rekeyed` tables that the snapshot lacks?
+    fn has_new_foreign_key(&self, head: &ReadSnapshot) -> SqlResult<bool> {
+        let keys_in = |snap: &ReadSnapshot| -> SqlResult<HashSet<String>> {
+            let tables = list_tables(&DbScopedView {
+                inner: snap,
+                prefix: &self.db_prefix,
+            })?;
+            let parents = tables.iter().filter(|t| self.rekeyed.contains(&t.id));
+            Ok(parents
+                .flat_map(|p| {
+                    tables.iter().flat_map(move |t| {
+                        (t.foreign_keys.iter())
+                            .filter(move |fk| fk.references(p))
+                            .map(move |fk| format!("{} {} {fk:?}", p.id, t.id))
+                    })
+                })
+                .collect())
+        };
+        Ok(!keys_in(head)?.is_subset(&keys_in(&self.snapshot)?))
     }
 }
 
