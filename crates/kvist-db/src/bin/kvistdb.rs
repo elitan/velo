@@ -9,6 +9,7 @@ use kvist_db::KvistDb;
 use kvist_db::admin::{AdminServer, BranchCommand, BranchPasswords, lock_data_dir, send_command};
 use kvist_store::StoreConfig;
 use kvist_wire::{AuthMode, PgWireServer, load_tls_acceptor};
+use tokio::net::TcpSocket;
 use tokio::sync::watch;
 
 const USAGE: &str = "\
@@ -197,10 +198,19 @@ fn main() -> ExitCode {
 async fn serve(data_dir: PathBuf, opts: ServeOptions) -> Result<(), Box<dyn std::error::Error>> {
     let listen = opts.listen;
     let _lock = lock_data_dir(&data_dir)?;
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
-    let listen = listener.local_addr()?;
+    // Clients can connect only after `listen` below, when branches can be managed as well.
+    let bind = || {
+        let socket = match listen {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        socket.set_reuseaddr(true)?;
+        socket.bind(listen)?;
+        Ok(socket)
+    };
+    let cannot_listen = |e: std::io::Error| format!("cannot listen on {listen}: {e}");
+    let socket = bind().map_err(cannot_listen)?;
+    let bound = socket.local_addr()?;
 
     let config = StoreConfig {
         history_retention: opts.retention,
@@ -223,16 +233,17 @@ async fn serve(data_dir: PathBuf, opts: ServeOptions) -> Result<(), Box<dyn std:
     };
 
     let admin =
-        AdminServer::bind(&data_dir, db.store().clone(), passwords, listen).map_err(|e| {
+        AdminServer::bind(&data_dir, db.store().clone(), passwords, bound).map_err(|e| {
             format!(
                 "cannot open the branch socket in {}: {e}",
                 data_dir.display()
             )
         })?;
     let admin_task = tokio::spawn(admin.serve());
+    let listener = socket.listen(1024).map_err(cannot_listen)?;
 
     println!(
-        "Kvist is listening on {listen} (data: {})",
+        "Kvist is listening on {bound} (data: {})",
         data_dir.display()
     );
     println!("Get the connection string with: kvistdb branch url main");
@@ -243,7 +254,7 @@ async fn serve(data_dir: PathBuf, opts: ServeOptions) -> Result<(), Box<dyn std:
         ),
         None => println!("Keeping all history; the data directory will keep growing"),
     }
-    if opts.no_password && !listen.ip().is_loopback() {
+    if opts.no_password && !bound.ip().is_loopback() {
         eprintln!("Warning: --no-password lets anyone on the network open every branch");
     }
 
