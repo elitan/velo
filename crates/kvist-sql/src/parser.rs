@@ -1074,7 +1074,11 @@ impl Parser {
                 let mut row = Vec::new();
                 if !matches!(self.peek(), Token::RParen) {
                     loop {
-                        row.push(self.parse_expr()?);
+                        row.push(if self.eat_kw("DEFAULT") {
+                            Expr::Default
+                        } else {
+                            self.parse_expr()?
+                        });
                         if !self.eat(&Token::Comma) {
                             break;
                         }

@@ -1217,16 +1217,24 @@ impl Session {
             (0..schema.columns.len()).collect()
         };
 
+        // `(row, cell)` positions written as `DEFAULT`; they are handled like omitted columns.
+        let mut default_cells: HashSet<(usize, usize)> = HashSet::new();
+
         // Materialize raw input rows
         let input_rows: Vec<Vec<Value>> = match &ins.source {
             InsertSource::DefaultValues => vec![Vec::new()],
             InsertSource::Values(val_rows) => {
                 let env = RowEnv::empty(params, &self.branch);
                 let mut out = Vec::with_capacity(val_rows.len());
-                for vr in val_rows {
+                for (ri, vr) in val_rows.iter().enumerate() {
                     let mut r = Vec::with_capacity(vr.len());
-                    for e in vr {
-                        r.push(eval_expr(e, &env)?);
+                    for (ci, e) in vr.iter().enumerate() {
+                        if matches!(e, Expr::Default) {
+                            default_cells.insert((ri, ci));
+                            r.push(Value::Null);
+                        } else {
+                            r.push(eval_expr(e, &env)?);
+                        }
                     }
                     out.push(r);
                 }
@@ -1317,6 +1325,7 @@ impl Session {
 
         // Fast Bulk Insert Path: skip per-row OverlayView + step_wb for clean multi-row inserts!
         let fast_bulk = ins.on_conflict.is_none()
+            && default_cells.is_empty()
             && ins.returning.is_empty()
             && schema.indexes.is_empty()
             && schema.unique_constraints.is_empty()
@@ -1412,7 +1421,7 @@ impl Session {
         // Track sequence counters locally during multi-row insert
         let mut seq_cache: HashMap<u32, u64> = HashMap::new();
 
-        for raw in input_rows {
+        for (ri, raw) in input_rows.into_iter().enumerate() {
             if !matches!(ins.source, InsertSource::DefaultValues) && raw.len() != target_cols.len()
             {
                 return Err(SqlError::syntax(format!(
@@ -1424,7 +1433,10 @@ impl Session {
 
             let mut row = vec![Value::Null; schema.columns.len()];
             let mut provided = vec![false; schema.columns.len()];
-            for (&cidx, val) in target_cols.iter().zip(raw) {
+            for (ci, (&cidx, val)) in target_cols.iter().zip(raw).enumerate() {
+                if default_cells.contains(&(ri, ci)) {
+                    continue;
+                }
                 row[cidx] = val.cast_to(&schema.columns[cidx].data_type)?;
                 provided[cidx] = true;
             }

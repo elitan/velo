@@ -473,4 +473,6 @@ pub enum Expr {
     },
     ArrayLiteral(Vec<Expr>),
     Wildcard,
+    /// `DEFAULT` as an `INSERT ... VALUES` cell. The executor treats the column as omitted.
+    Default,
 }
