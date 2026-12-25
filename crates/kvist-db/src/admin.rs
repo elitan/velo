@@ -3,6 +3,9 @@
 //! The server listens on a Unix socket inside its data directory and the `kvistdb branch` commands
 //! talk to it there. Access is controlled by file permissions, so a client that only has a database
 //! connection string cannot create, reset, delete or open other branches.
+//!
+//! The protocol is one line of JSON each way: a [`BranchCommand`], answered by `{"ok": ...}` or
+//! `{"error": "..."}`. The TypeScript SDK (`packages/kvist-live`) uses it too.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -15,8 +18,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use kvist_core::naming::normalize_slug;
+use kvist_sql::commit_touches_catalog;
 use kvist_sql::types::parse_as_of_timestamp_ms;
-use kvist_store::KvistStore;
+use kvist_store::{CommitId, KvistStore};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -27,6 +31,7 @@ use crate::tiering::hmac_sha256;
 const SOCKET_FILE: &str = "kvistdb.sock";
 const SECRET_FILE: &str = "kvistdb.secret";
 const MAX_REQUEST_BYTES: u64 = 16 * 1024;
+const MAX_COMMITS: usize = 500;
 const DEFAULT_BRANCH: &str = "main";
 
 /// One branch command, sent as a single line of JSON.
@@ -37,9 +42,18 @@ pub enum BranchCommand {
         name: String,
         from: String,
         /// Point in the source branch's history: `-5m`, `-2h` or a timestamp.
+        #[serde(default)]
         at: Option<String>,
+        /// Exact commit in the source branch's history. Cannot be combined with `at`.
+        #[serde(default)]
+        at_commit: Option<u64>,
     },
     List,
+    /// The newest commits on one branch.
+    Commits {
+        name: String,
+        limit: usize,
+    },
     Url {
         name: String,
     },
@@ -55,8 +69,28 @@ pub enum BranchCommand {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Reply {
-    Ok(String),
+    Ok(serde_json::Value),
     Error(String),
+}
+
+/// Entry in the reply to [`BranchCommand::List`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchEntry {
+    pub name: String,
+    pub head_commit: u64,
+}
+
+/// Entry in the reply to [`BranchCommand::Commits`], newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitEntry {
+    pub commit_id: u64,
+    pub parent_id: Option<u64>,
+    pub timestamp_ms: u64,
+    pub message: String,
+    /// The commit changed a table, view or enum definition.
+    pub is_ddl: bool,
 }
 
 /// Derives one password per branch from a secret stored next to the data.
@@ -208,29 +242,68 @@ impl AdminServer {
         }
     }
 
-    fn run(&self, cmd: BranchCommand) -> Result<String, String> {
+    fn run(&self, cmd: BranchCommand) -> Result<serde_json::Value, String> {
         match cmd {
-            BranchCommand::Create { name, from, at } => {
+            BranchCommand::Create {
+                name,
+                from,
+                at,
+                at_commit,
+            } => {
                 let name = normalize_slug(&name).map_err(|e| e.to_string())?;
-                match at {
-                    Some(at) => {
-                        let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                match (at, at_commit) {
+                    (Some(_), Some(_)) => return Err("use either at or at_commit".into()),
+                    (Some(at), None) => {
                         let ts = parse_as_of_timestamp_ms(&at, now).map_err(|e| e.to_string())?;
                         self.store.create_branch_at_time(&name, &from, ts)
                     }
-                    None => self.store.create_branch(&name, &from),
+                    (None, Some(commit)) => {
+                        let commit = CommitId(commit);
+                        if !self
+                            .store
+                            .branch_contains_commit(&from, commit)
+                            .map_err(|e| e.to_string())?
+                        {
+                            return Err(format!(
+                                "commit {} is not in the history of {from}",
+                                commit.0
+                            ));
+                        }
+                        self.store.create_branch_at_commit(&name, commit, now)
+                    }
+                    (None, None) => self.store.create_branch(&name, &from),
                 }
                 .map_err(|e| e.to_string())?;
-                self.url(&name)
+                self.url(&name).map(Into::into)
             }
-            BranchCommand::List => Ok(self
-                .store
-                .list_branches()
-                .into_iter()
-                .map(|b| b.name)
-                .collect::<Vec<_>>()
-                .join("\n")),
-            BranchCommand::Url { name } => self.url(&name),
+            BranchCommand::List => to_value(
+                &self
+                    .store
+                    .list_branches()
+                    .into_iter()
+                    .map(|b| BranchEntry {
+                        name: b.name,
+                        head_commit: b.head.0,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            BranchCommand::Commits { name, limit } => to_value(
+                &self
+                    .store
+                    .commit_history(&name, limit.min(MAX_COMMITS))
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|c| CommitEntry {
+                        is_ddl: commit_touches_catalog(&self.store, &c),
+                        commit_id: c.id.0,
+                        parent_id: c.parent.map(|p| p.0),
+                        timestamp_ms: c.timestamp_ms,
+                        message: c.message,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            BranchCommand::Url { name } => self.url(&name).map(Into::into),
             BranchCommand::Reset { name, from } => {
                 if name == from {
                     return Err(format!(
@@ -240,11 +313,11 @@ impl AdminServer {
                 self.store
                     .reset_branch_to_branch(&name, &from)
                     .map_err(|e| e.to_string())?;
-                Ok(format!("Reset {name} to {from}"))
+                Ok(format!("Reset {name} to {from}").into())
             }
             BranchCommand::Delete { name } => {
                 self.store.delete_branch(&name).map_err(|e| e.to_string())?;
-                Ok(format!("Deleted {name}"))
+                Ok(format!("Deleted {name}").into())
             }
         }
     }
@@ -276,6 +349,10 @@ impl AdminServer {
     }
 }
 
+fn to_value<T: Serialize>(v: &T) -> Result<serde_json::Value, String> {
+    serde_json::to_value(v).map_err(|e| e.to_string())
+}
+
 impl Drop for AdminServer {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -283,7 +360,7 @@ impl Drop for AdminServer {
 }
 
 /// Send one command to the server running on `data_dir`.
-pub fn send_command(data_dir: &Path, cmd: &BranchCommand) -> Result<String, String> {
+pub fn send_command(data_dir: &Path, cmd: &BranchCommand) -> Result<serde_json::Value, String> {
     let mut stream = StdUnixStream::connect(data_dir.join(SOCKET_FILE)).map_err(|e| {
         format!(
             "cannot reach kvistdb on {} ({e}). Is the server running? \

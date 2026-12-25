@@ -1,0 +1,876 @@
+/**
+ * KvistLiveEngine — Convex-grade whole-function reactivity over standard PostgreSQL wire.
+ *
+ * Responsibilities:
+ * 1. Keeps one runner and one `pg.Client` listening on `kvist_reactive` per open branch
+ *    (+ auto-reconnect & resync). A connection never leaves its branch.
+ * 2. Deduplicates identical `(queryName, input, authKey, branch, pinnedCommit)` subscriptions across clients.
+ * 3. Runs every live query inside a single pinned KvistDB transaction with:
+ *      - `SET LOCAL kvist.as_of_commit = <commitId>` (atomic snapshot + deterministic `NOW()`)
+ *      - `SET LOCAL kvist.track_reads = on`
+ *      - `SELECT kvist_register_read_set($1)` (unions ALL reads across auth, RBAC, and data queries!)
+ * 4. Hashes serialized results for no-op suppression and fans out ONE atomic `{ commitId, patches }`
+ *    frame per client connection (zero UI tearing).
+ */
+
+import { createHash, randomBytes } from "node:crypto";
+import { Client } from "pg";
+import type { TransactionRunner } from "./adapters";
+import type { KvistBranches } from "./branches";
+import type {
+  KvistBranchInfo,
+  KvistCommitInfo,
+  KvistReactiveNotification,
+  LiveCommitBatchMessage,
+  LiveQueryDefinition,
+  LiveQueryPatch,
+  MutateResult,
+  ReadSetSummary,
+} from "./types";
+
+export interface KvistLiveOptions<TTx, TAuth = unknown> {
+  /** Runs queries on the default branch. Stays yours: the engine never closes it. */
+  runner: TransactionRunner<TTx>;
+  /** Connection string for the same branch as `runner`. */
+  connectionString: string;
+  /** Name of the branch `connectionString` opens (default: `main`). */
+  defaultBranch?: string;
+  /**
+   * Needed to use more than the default branch, and for the commit list in DevTools.
+   * Use `kvistdbBranches()` for a local `kvistdb`.
+   */
+  branches?: KvistBranches;
+  /**
+   * Connect to another branch. Called once per branch with its connection string. The engine
+   * calls `close()` on the result when it is done with the branch.
+   */
+  connect?: (connectionString: string) => TransactionRunner<TTx>;
+  /** Warn in console when a live query performs an unindexed full-table scan. */
+  warnOnFullTableScan?: boolean;
+  onFullTableScan?: (info: { queryName: string; tables: string[]; input: unknown }) => void;
+  onError?: (err: Error) => void;
+  /** Optional default auth extractor if not passed per-session. */
+  defaultAuth?: TAuth;
+}
+
+export interface LiveSubscriber {
+  readonly id: string;
+  readonly sendBatch: (batch: LiveCommitBatchMessage) => void;
+}
+
+interface SubscriberBinding {
+  subscriber: LiveSubscriber;
+  subKey: string;
+}
+
+interface EvaluatedState {
+  status: "ok" | "error";
+  data?: unknown;
+  error?: { message: string; code?: string };
+  hash: string;
+  commitId: number;
+  timestampMs: number;
+  fullTableScans: string[];
+  tags: Set<string>;
+}
+
+interface SharedSubscription<TTx, TAuth> {
+  /** Registered inside KvistDB (`<instanceId>:<dedupKey>`). */
+  kvistSubId: string;
+  dedupKey: string;
+  def: LiveQueryDefinition<TTx, unknown, unknown, TAuth>;
+  input: unknown;
+  auth: TAuth;
+  branch: string;
+  pinnedCommit: number | null;
+  bindings: Map<string, SubscriberBinding>; // `${subscriber.id}:${subKey}` -> binding
+  lastState?: EvaluatedState;
+  inFlight?: Promise<EvaluatedState>;
+}
+
+/** One open branch: how to query it and the socket that reports its commits. */
+interface BranchState<TTx> {
+  readonly name: string;
+  connectionString: string;
+  runner: TransactionRunner<TTx>;
+  listener: Client | null;
+  connecting: Promise<void> | null;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  /** Newest commit seen on the branch. */
+  highWater: number;
+  /** Commits are handled one at a time, in order. */
+  queue: Promise<void>;
+  closed: boolean;
+}
+
+function toError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+export interface EngineMetrics {
+  executions: number;
+  suppressedNoOps: number;
+  batchesSent: number;
+  activeSharedSubscriptions: number;
+  resyncs: number;
+}
+
+function stableStringify(value: unknown): string {
+  if (typeof value === "bigint") {
+    return JSON.stringify(value.toString());
+  }
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (value instanceof Date) {
+    return JSON.stringify(value.toISOString());
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(stableStringify).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(",")}}`;
+}
+
+function hashValue(value: unknown): string {
+  return createHash("sha256").update(stableStringify(value)).digest("hex");
+}
+
+export function sanitizeIdent(value: unknown, label: string): string {
+  if (typeof value !== "string" || !/^[a-zA-Z0-9_.-]{1,128}$/.test(value)) {
+    throw new Error(`Invalid ${label}: "${String(value)}"`);
+  }
+  return value;
+}
+
+/**
+ * Strictly validates a commit ID before any SQL interpolation:
+ * allows ONLY `null` (live HEAD) or a positive safe integer.
+ */
+export function sanitizeCommitId(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`Invalid commitId: expected null or positive integer, got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+function parsePgInt(val: unknown): number {
+  if (typeof val === "number") return val;
+  if (typeof val === "bigint") return Number(val);
+  if (typeof val === "string") return Number.parseInt(val, 10);
+  return 0;
+}
+
+export class KvistLiveEngine<TTx, TAuth = unknown> {
+  readonly defaultBranch: string;
+  private readonly opts: KvistLiveOptions<TTx, TAuth>;
+  private readonly warnOnFullTableScan: boolean;
+  private readonly onFullTableScan?: KvistLiveOptions<TTx, TAuth>["onFullTableScan"];
+  private readonly onError: (err: Error) => void;
+  private readonly instanceId: string;
+
+  private readonly queries = new Map<string, LiveQueryDefinition<TTx, unknown, unknown, TAuth>>();
+  private readonly sharedSubs = new Map<string, SharedSubscription<TTx, TAuth>>(); // dedupKey -> sub
+  private readonly byKvistSubId = new Map<string, SharedSubscription<TTx, TAuth>>(); // kvistSubId -> sub
+  private readonly tagIndex = new Map<string, Set<string>>(); // tag -> Set<dedupKey>
+  private readonly openBranches = new Map<string, Promise<BranchState<TTx>>>();
+
+  private started = false;
+  private closed = false;
+
+  public readonly metrics: EngineMetrics = {
+    executions: 0,
+    suppressedNoOps: 0,
+    batchesSent: 0,
+    activeSharedSubscriptions: 0,
+    resyncs: 0,
+  };
+
+  constructor(opts: KvistLiveOptions<TTx, TAuth>) {
+    if (opts.branches && !opts.connect) {
+      throw new Error("`branches` needs `connect`, so the engine can open each branch");
+    }
+    this.opts = opts;
+    this.defaultBranch = sanitizeIdent(opts.defaultBranch ?? "main", "branch");
+    this.warnOnFullTableScan = opts.warnOnFullTableScan ?? false;
+    this.onFullTableScan = opts.onFullTableScan;
+    this.onError = opts.onError ?? ((err) => console.error("[@kvist/live]", err));
+    this.instanceId = `kl_${randomBytes(6).toString("hex")}`;
+  }
+
+  /** Register a named reactive backend query (auth + permissions + N SQL queries + TS logic). */
+  defineQuery<TInput = void, TOutput = unknown>(
+    name: string,
+    run: (ctx: {
+      trx: TTx;
+      input: TInput;
+      auth: TAuth;
+      branch: string;
+      commitId: number;
+      dependsOn: (tag: string) => void;
+    }) => Promise<TOutput>,
+    opts?: { authKey?: (auth: TAuth) => string; shared?: boolean },
+  ): LiveQueryDefinition<TTx, TInput, TOutput, TAuth> {
+    const def: LiveQueryDefinition<TTx, TInput, TOutput, TAuth> = {
+      name,
+      run,
+      authKey: opts?.authKey,
+      shared: opts?.shared,
+    };
+    this.queries.set(name, def as LiveQueryDefinition<TTx, unknown, unknown, TAuth>);
+    return def;
+  }
+
+  getQuery(name: string): LiveQueryDefinition<TTx, unknown, unknown, TAuth> | undefined {
+    return this.queries.get(name);
+  }
+
+  /** Start listening for commits. */
+  async start(): Promise<void> {
+    if (this.started) return;
+    this.started = true;
+    this.closed = false;
+    try {
+      await this.listen(await this.branch(this.defaultBranch));
+    } catch (err) {
+      this.started = false;
+      throw err;
+    }
+  }
+
+  // ---- Branch connections ----
+
+  /** True if the engine can open, list and create branches other than the default one. */
+  get hasBranches(): boolean {
+    return this.opts.branches !== undefined;
+  }
+
+  private get branchAdmin(): KvistBranches {
+    if (!this.opts.branches) {
+      throw new Error(
+        `Only branch "${this.defaultBranch}" is available: pass \`branches\` and \`connect\` to createKvistLive`,
+      );
+    }
+    return this.opts.branches;
+  }
+
+  private branch(name: string): Promise<BranchState<TTx>> {
+    let state = this.openBranches.get(name);
+    if (!state) {
+      const opening = this.connectBranch(name);
+      this.openBranches.set(name, opening);
+      opening.catch(() => {
+        if (this.openBranches.get(name) === opening) this.openBranches.delete(name);
+      });
+      state = opening;
+    }
+    return state;
+  }
+
+  private async connectBranch(name: string): Promise<BranchState<TTx>> {
+    if (this.closed) throw new Error("The live query engine is closed");
+    const isDefault = name === this.defaultBranch;
+    const connectionString = isDefault
+      ? this.opts.connectionString
+      : await this.branchAdmin.url(name);
+    return {
+      name,
+      connectionString,
+      runner: isDefault ? this.opts.runner : this.opts.connect!(connectionString),
+      listener: null,
+      connecting: null,
+      reconnectTimer: null,
+      highWater: 0,
+      queue: Promise.resolve(),
+      closed: false,
+    };
+  }
+
+  /**
+   * Check that a branch still exists and connect to it. A branch that was deleted and created
+   * again has a new connection string, so this replaces connections to the old one.
+   */
+  async openBranch(name: string): Promise<void> {
+    const state = await this.branch(sanitizeIdent(name, "branch"));
+    if (await this.refreshConnection(state)) {
+      if (state.listener) {
+        const old = state.listener;
+        state.listener = null;
+        await old.end().catch(() => {});
+        try {
+          await this.listen(state);
+        } catch (err) {
+          this.scheduleReconnect(state);
+          throw err;
+        }
+      }
+      await this.enqueue(state, () => this.resync(state));
+    }
+  }
+
+  /** Returns true if the branch had a new connection string. */
+  private async refreshConnection(state: BranchState<TTx>): Promise<boolean> {
+    if (state.name === this.defaultBranch) return false;
+    const url = await this.branchAdmin.url(state.name);
+    if (url === state.connectionString || state.closed) return false;
+    const old = state.runner;
+    state.connectionString = url;
+    state.runner = this.opts.connect!(url);
+    void old.close?.().catch(() => {});
+    return true;
+  }
+
+  private async closeBranch(name: string): Promise<void> {
+    const opening = this.openBranches.get(name);
+    if (!opening) return;
+    this.openBranches.delete(name);
+    const state = await opening.catch(() => null);
+    if (!state) return;
+    state.closed = true;
+    if (state.reconnectTimer) clearTimeout(state.reconnectTimer);
+    const listener = state.listener;
+    state.listener = null;
+    await listener?.end().catch(() => {});
+    // Fails if the database already stopped.
+    await state.runner
+      .execRaw("SELECT kvist_unregister_read_sets_by_prefix($1)", [`${this.instanceId}:`])
+      .catch(() => {});
+    if (name !== this.defaultBranch) await state.runner.close?.().catch(() => {});
+  }
+
+  /** Open the branch's `LISTEN kvist_reactive` socket unless it is already open. */
+  private listen(state: BranchState<TTx>): Promise<void> {
+    if (state.listener) return Promise.resolve();
+    state.connecting ??= this.connectListener(state).finally(() => {
+      state.connecting = null;
+    });
+    return state.connecting;
+  }
+
+  private async connectListener(state: BranchState<TTx>): Promise<void> {
+    const client = new Client({ connectionString: state.connectionString });
+
+    client.on("notification", (msg) => {
+      if (!msg.payload || msg.channel !== "kvist_reactive") return;
+      try {
+        const event = JSON.parse(msg.payload) as KvistReactiveNotification;
+        void this.enqueue(state, () => this.handleReactiveNotification(state, event));
+      } catch (err) {
+        this.onError(toError(err));
+      }
+    });
+
+    const lost = () => {
+      if (state.closed || state.listener !== client) return;
+      state.listener = null;
+      this.scheduleReconnect(state);
+    };
+    client.on("error", (err) => {
+      if (state.closed || state.listener !== client) return;
+      this.onError(err);
+      lost();
+      void client.end().catch(() => {});
+    });
+    client.on("end", lost);
+
+    try {
+      await client.connect();
+      await client.query("LISTEN kvist_reactive");
+      if (state.closed) throw new Error(`Branch "${state.name}" was closed`);
+      state.listener = client;
+    } catch (err) {
+      void client.end().catch(() => {});
+      throw err;
+    }
+  }
+
+  private scheduleReconnect(state: BranchState<TTx>): void {
+    if (state.closed || state.reconnectTimer) return;
+    state.reconnectTimer = setTimeout(async () => {
+      state.reconnectTimer = null;
+      if (state.closed) return;
+      try {
+        if (state.name !== this.defaultBranch) {
+          const branches = await this.branchAdmin.list();
+          if (!branches.some((b) => b.name === state.name)) {
+            await this.closeBranch(state.name);
+            this.onError(new Error(`Branch "${state.name}" was deleted`));
+            return;
+          }
+          await this.refreshConnection(state);
+        }
+        await this.listen(state);
+        // Catch up on commits missed while disconnected.
+        await this.enqueue(state, () => this.resync(state));
+      } catch (err) {
+        this.onError(toError(err));
+        this.scheduleReconnect(state);
+      }
+    }, 250);
+  }
+
+  /** Close every branch connection the engine opened and drop its subscriptions. */
+  async close(): Promise<void> {
+    this.closed = true;
+    this.started = false;
+    await Promise.all([...this.openBranches.keys()].map((name) => this.closeBranch(name)));
+    this.sharedSubs.clear();
+    this.byKvistSubId.clear();
+    this.tagIndex.clear();
+    this.metrics.activeSharedSubscriptions = 0;
+  }
+
+  /**
+   * Subscribe a client to a live query. Evaluates immediately (reusing cached deduplicated state
+   * if an identical live query is already active) and returns an unsubscribe cleanup function.
+   */
+  async subscribe(params: {
+    subscriber: LiveSubscriber;
+    subKey: string;
+    queryName: string;
+    input: unknown;
+    auth: TAuth;
+    branch?: string;
+    pinnedCommit?: number | null;
+    /** Optional snapshot CommitId to evaluate live queries against atomically during rebind. */
+    snapshotCommit?: number | null;
+  }): Promise<{ commitId: number; patch: LiveQueryPatch; unsubscribe: () => Promise<void> }> {
+    const def = this.queries.get(params.queryName);
+    if (!def) {
+      throw new Error(`Unknown live query: "${params.queryName}"`);
+    }
+    const branch = sanitizeIdent(params.branch ?? this.defaultBranch, "branch");
+    const pinnedCommit = sanitizeCommitId(params.pinnedCommit ?? null);
+    const snapshotCommit = sanitizeCommitId(params.snapshotCommit ?? null);
+    const branchState = await this.branch(branch);
+    // Listen before the first read so no commit is missed in between.
+    if (this.started && pinnedCommit === null) await this.listen(branchState);
+    // Safe by default: isolate per subscriber unless `authKey` or explicit `shared: true` is configured!
+    const authScope = def.authKey
+      ? `auth:${def.authKey(params.auth)}`
+      : def.shared
+        ? "__shared__"
+        : `sub:${params.subscriber.id}`;
+    const dedupKey = hashValue([params.queryName, params.input, authScope, branch, pinnedCommit]);
+
+    let shared = this.sharedSubs.get(dedupKey);
+    const bindingKey = `${params.subscriber.id}:${params.subKey}`;
+
+    if (!shared) {
+      const kvistSubId = `${this.instanceId}:${dedupKey.slice(0, 20)}`;
+      shared = {
+        kvistSubId,
+        dedupKey,
+        def,
+        input: params.input,
+        auth: params.auth,
+        branch,
+        pinnedCommit,
+        bindings: new Map(),
+      };
+      this.sharedSubs.set(dedupKey, shared);
+      this.byKvistSubId.set(kvistSubId, shared);
+      this.metrics.activeSharedSubscriptions = this.sharedSubs.size;
+    }
+
+    shared.bindings.set(bindingKey, {
+      subscriber: params.subscriber,
+      subKey: params.subKey,
+    });
+
+    const cleanupBinding = async () => {
+      const cur = this.sharedSubs.get(dedupKey);
+      if (!cur) return;
+      cur.bindings.delete(bindingKey);
+      if (cur.bindings.size === 0) {
+        this.sharedSubs.delete(dedupKey);
+        this.byKvistSubId.delete(cur.kvistSubId);
+        this.clearTagsFor(dedupKey);
+        this.metrics.activeSharedSubscriptions = this.sharedSubs.size;
+        if (cur.pinnedCommit === null && !branchState.closed) {
+          try {
+            await branchState.runner.execRaw("SELECT kvist_unregister_read_set($1)", [cur.kvistSubId]);
+          } catch {
+            // ignore on shutdown
+          }
+        }
+      }
+    };
+
+    let state: EvaluatedState;
+    try {
+      if (shared.lastState && snapshotCommit === null) {
+        state = shared.lastState;
+      } else if (shared.inFlight && snapshotCommit === null) {
+        state = await shared.inFlight;
+      } else {
+        const evalCommit = pinnedCommit ?? snapshotCommit;
+        const p = this.evaluateShared(shared, evalCommit, pinnedCommit === null);
+        shared.inFlight = p;
+        try {
+          state = await p;
+        } finally {
+          if (shared.inFlight === p) shared.inFlight = undefined;
+        }
+      }
+    } catch (err) {
+      await cleanupBinding();
+      throw err;
+    }
+
+    const patch: LiveQueryPatch = {
+      subKey: params.subKey,
+      queryName: def.name,
+      status: state.status,
+      data: state.data,
+      error: state.error,
+      fullTableScans: state.fullTableScans.length > 0 ? state.fullTableScans : undefined,
+    };
+
+    return { commitId: state.commitId, patch, unsubscribe: cleanupBinding };
+  }
+
+  /**
+   * Execute a write mutation inside a transaction and return the resulting KvistDB `CommitId`.
+   * Pass this `commitId` back to React's `useLiveMutation` so optimistic updates clear at the
+   * exact commit boundary with zero flicker!
+   */
+  async mutate<T>(
+    fn: (trx: TTx) => Promise<T>,
+    opts?: { branch?: string },
+  ): Promise<MutateResult<T>> {
+    const branch = sanitizeIdent(opts?.branch ?? this.defaultBranch, "branch");
+    const { runner } = await this.branch(branch);
+    const result = await runner.runInTransaction(({ trx }) => fn(trx));
+    const commitId = await this.currentCommit(branch);
+    return { result, commitId, branch };
+  }
+
+  /** Manually invalidate all live queries that declared `ctx.dependsOn(tag)`. */
+  async invalidateTag(tag: string): Promise<void> {
+    const keys = this.tagIndex.get(tag);
+    if (!keys || keys.size === 0) return;
+    const subs: SharedSubscription<TTx, TAuth>[] = [];
+    for (const k of keys) {
+      const s = this.sharedSubs.get(k);
+      if (s && s.pinnedCommit === null) subs.push(s);
+    }
+    if (subs.length === 0) return;
+
+    const byBranch = new Map<string, SharedSubscription<TTx, TAuth>[]>();
+    for (const s of subs) {
+      const arr = byBranch.get(s.branch) ?? [];
+      arr.push(s);
+      byBranch.set(s.branch, arr);
+    }
+    for (const [branch, branchSubs] of byBranch) {
+      const state = await this.branch(branch);
+      const head = await this.currentCommit(branch);
+      await this.reevaluateAndFanOut(state, head, Date.now(), branchSubs);
+    }
+  }
+
+  // ---- Time-Travel & Branching Introspection Helpers ----
+
+  async currentCommit(branch = this.defaultBranch): Promise<number> {
+    const { runner } = await this.branch(sanitizeIdent(branch, "branch"));
+    const rows = await runner.execRaw("SELECT kvist_current_commit() AS cid");
+    return parsePgInt(rows[0]?.cid ?? rows[0]?.kvist_current_commit);
+  }
+
+  /** Throws unless `commitId` is in the branch's own history. */
+  async assertCommit(branch: string, commitId: number): Promise<void> {
+    const cid = sanitizeCommitId(commitId);
+    const { runner } = await this.branch(sanitizeIdent(branch, "branch"));
+    await runner.runInTransaction(({ execRaw }) =>
+      execRaw(`SET LOCAL kvist.as_of_commit = ${cid ?? "latest"}`),
+    );
+  }
+
+  async listCommits(branch = this.defaultBranch, limit = 50): Promise<KvistCommitInfo[]> {
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    return this.branchAdmin.commits(sanitizeIdent(branch, "branch"), safeLimit);
+  }
+
+  async listBranches(): Promise<KvistBranchInfo[]> {
+    if (this.hasBranches) return this.branchAdmin.list();
+    return [{ name: this.defaultBranch, headCommit: await this.currentCommit() }];
+  }
+
+  /** Create a branch from a commit in the history of `from`. */
+  async forkBranchAtCommit(
+    newBranch: string,
+    commitId: number,
+    from = this.defaultBranch,
+  ): Promise<{ branch: string; commitId: number }> {
+    // kvistdb stores branch names in lower case.
+    const branch = sanitizeIdent(newBranch, "branch").toLowerCase();
+    const atCommit = sanitizeCommitId(commitId);
+    if (atCommit === null) throw new Error("forkBranchAtCommit needs a commitId");
+    await this.branchAdmin.create(branch, { from: sanitizeIdent(from, "branch"), atCommit });
+    return { branch, commitId: atCommit };
+  }
+
+  /** Delete a branch and close the engine's connections to it. */
+  async deleteBranch(name: string): Promise<void> {
+    const branch = sanitizeIdent(name, "branch");
+    await this.branchAdmin.delete(branch);
+    await this.closeBranch(branch);
+  }
+
+  // ---- Internal Reactive Commit Pipeline ----
+
+  private enqueue(state: BranchState<TTx>, job: () => Promise<void>): Promise<void> {
+    state.queue = state.queue
+      .then(() => (state.closed ? undefined : job()))
+      .catch((err) => this.onError(toError(err)));
+    return state.queue;
+  }
+
+  private liveSubs(branch: string): SharedSubscription<TTx, TAuth>[] {
+    return [...this.sharedSubs.values()].filter(
+      (s) => s.branch === branch && s.pinnedCommit === null,
+    );
+  }
+
+  private async handleReactiveNotification(
+    state: BranchState<TTx>,
+    ev: KvistReactiveNotification,
+  ): Promise<void> {
+    if (ev.resync) {
+      await this.resync(state);
+      return;
+    }
+
+    const commitId = Math.max(ev.commitId ?? ev.commit, state.highWater);
+    state.highWater = commitId;
+
+    const affected: SharedSubscription<TTx, TAuth>[] = [];
+    for (const id of ev.invalidated ?? []) {
+      const s = this.byKvistSubId.get(id);
+      if (s && s.pinnedCommit === null) {
+        // Monotonic commit watermark: never rewind a live subscription to an older CommitId!
+        if (s.lastState && commitId <= s.lastState.commitId) continue;
+        affected.push(s);
+      }
+    }
+    if (affected.length === 0) return;
+    await this.reevaluateAndFanOut(state, commitId, ev.timestampMs ?? Date.now(), affected);
+  }
+
+  /** Re-run every live query on the branch at its current head. */
+  private async resync(state: BranchState<TTx>): Promise<void> {
+    const head = await this.currentCommit(state.name);
+    const subs = this.liveSubs(state.name);
+    // Resetting a branch can move it back to an older commit.
+    const seen = Math.max(state.highWater, ...subs.map((s) => s.lastState?.commitId ?? 0));
+    state.highWater = head;
+    if (subs.length === 0) return;
+    this.metrics.resyncs += 1;
+    await this.reevaluateAndFanOut(state, head, Date.now(), subs, head < seen);
+  }
+
+  private async reevaluateAndFanOut(
+    state: BranchState<TTx>,
+    commitId: number,
+    timestampMs: number,
+    affected: SharedSubscription<TTx, TAuth>[],
+    rewound = false,
+  ): Promise<void> {
+    // Evaluate all affected deduplicated queries pinned to the EXACT same `commitId`!
+    const perSubscriber = new Map<
+      string,
+      { subscriber: LiveSubscriber; patches: LiveQueryPatch[] }
+    >();
+
+    await Promise.allSettled(
+      affected.map(async (shared) => {
+        const prevHash = shared.lastState?.hash;
+        try {
+          const nextState = await this.evaluateShared(shared, commitId, true);
+          if (!rewound && prevHash !== undefined && nextState.hash === prevHash) {
+            this.metrics.suppressedNoOps += 1;
+            return;
+          }
+          for (const binding of shared.bindings.values()) {
+            let entry = perSubscriber.get(binding.subscriber.id);
+            if (!entry) {
+              entry = { subscriber: binding.subscriber, patches: [] };
+              perSubscriber.set(binding.subscriber.id, entry);
+            }
+            entry.patches.push({
+              subKey: binding.subKey,
+              queryName: shared.def.name,
+              status: nextState.status,
+              data: nextState.data,
+              error: nextState.error,
+              fullTableScans:
+                nextState.fullTableScans.length > 0 ? nextState.fullTableScans : undefined,
+            });
+          }
+        } catch (err) {
+          this.onError(err instanceof Error ? err : new Error(String(err)));
+        }
+      }),
+    );
+
+    // Emit ONE atomic commit frame per subscriber (zero UI tearing across hooks!)
+    for (const { subscriber, patches } of perSubscriber.values()) {
+      if (patches.length === 0) continue;
+      this.metrics.batchesSent += 1;
+      subscriber.sendBatch({
+        type: "batch",
+        branch: state.name,
+        commitId,
+        timestampMs,
+        pinnedCommit: null,
+        rewound: rewound || undefined,
+        patches,
+      });
+    }
+  }
+
+  private async evaluateShared(
+    shared: SharedSubscription<TTx, TAuth>,
+    pinCommit: number | null,
+    registerReadSet: boolean,
+    retryDepth = 0,
+  ): Promise<EvaluatedState> {
+    const safePin = sanitizeCommitId(pinCommit);
+    this.metrics.executions += 1;
+    const tags = new Set<string>();
+    const dependsOn = (tag: string) => tags.add(tag);
+
+    let effectiveCommitId = safePin ?? 0;
+    let status: "ok" | "error" = "ok";
+    let data: unknown;
+    let error: { message: string; code?: string } | undefined;
+    let fullTableScans: string[] = [];
+    let staleSummary: { stale: boolean; headCommit: number } = { stale: false, headCommit: 0 };
+
+    const { runner } = await this.branch(shared.branch);
+    await runner.runInTransaction(async ({ trx, execRaw }) => {
+      if (safePin !== null) {
+        await execRaw(`SET LOCAL kvist.as_of_commit = ${safePin}`);
+      } else {
+        // Pin all reads in this handler to one consistent CommitId snapshot!
+        const cidRows = await execRaw("SELECT kvist_current_commit() AS cid");
+        effectiveCommitId = parsePgInt(cidRows[0]?.cid ?? cidRows[0]?.kvist_current_commit);
+        if (effectiveCommitId > 0) {
+          await execRaw(`SET LOCAL kvist.as_of_commit = ${effectiveCommitId}`);
+        }
+      }
+      if (registerReadSet) {
+        await execRaw("SET LOCAL kvist.track_reads = on");
+      }
+
+      // Run handler inside a SAVEPOINT so even SQL errors (e.g. missing column / DDL) roll back
+      // cleanly without aborting the tx, letting `kvist_register_read_set` still register!
+      await execRaw("SAVEPOINT kvist_live");
+      try {
+        data = await shared.def.run({
+          trx,
+          input: shared.input,
+          auth: shared.auth,
+          branch: shared.branch,
+          commitId: effectiveCommitId,
+          dependsOn,
+        });
+        await execRaw("RELEASE SAVEPOINT kvist_live");
+      } catch (err) {
+        status = "error";
+        const e = err as { message?: string; code?: string };
+        error = {
+          message: e?.message ?? String(err),
+          code: typeof e?.code === "string" ? e.code : undefined,
+        };
+        await execRaw("ROLLBACK TO SAVEPOINT kvist_live");
+      }
+
+      // Register the ReadSet (propagating unexpected registration errors instead of silently going stale!)
+      if (registerReadSet) {
+        const regRows = await execRaw("SELECT kvist_register_read_set($1) AS summary", [
+          shared.kvistSubId,
+        ]);
+        const rawJson = String(
+          regRows[0]?.summary ?? regRows[0]?.kvist_register_read_set ?? "{}",
+        );
+        const summary = JSON.parse(rawJson) as ReadSetSummary;
+        if (summary.commitId) effectiveCommitId = summary.commitId;
+        fullTableScans = summary.fullTableScans ?? [];
+        if (summary.stale && summary.headCommit && summary.headCommit > effectiveCommitId) {
+          staleSummary = { stale: true, headCommit: summary.headCommit };
+        }
+      }
+    });
+
+    // If last subscriber unsubscribed while this evaluation was in flight, clean up KvistDB ReadSet!
+    if (registerReadSet && !this.sharedSubs.has(shared.dedupKey)) {
+      void runner
+        .execRaw("SELECT kvist_unregister_read_set($1)", [shared.kvistSubId])
+        .catch(() => {});
+    } else if (
+      registerReadSet &&
+      staleSummary.stale &&
+      shared.pinnedCommit === null &&
+      retryDepth < 2
+    ) {
+      // A concurrent commit touched our ReadSet while we were evaluating -> re-evaluate once at new head!
+      return this.evaluateShared(shared, staleSummary.headCommit, true, retryDepth + 1);
+    }
+
+    if (fullTableScans.length > 0) {
+      if (this.onFullTableScan) {
+        this.onFullTableScan({
+          queryName: shared.def.name,
+          tables: fullTableScans,
+          input: shared.input,
+        });
+      } else if (this.warnOnFullTableScan) {
+        console.warn(
+          `[@kvist/live] Live query "${shared.def.name}" performed an unindexed full-table scan on [${fullTableScans.join(", ")}]. Consider adding an index for optimal fan-out scaling.`,
+        );
+      }
+    }
+
+    // Update non-DB dependency tags
+    this.clearTagsFor(shared.dedupKey);
+    for (const t of tags) {
+      let set = this.tagIndex.get(t);
+      if (!set) {
+        set = new Set();
+        this.tagIndex.set(t, set);
+      }
+      set.add(shared.dedupKey);
+    }
+
+    const hash = hashValue(status === "ok" ? { ok: data } : { err: error });
+    const nextState: EvaluatedState = {
+      status,
+      data,
+      error,
+      hash,
+      commitId: effectiveCommitId,
+      timestampMs: Date.now(),
+      fullTableScans,
+      tags,
+    };
+    shared.lastState = nextState;
+    return nextState;
+  }
+
+  private clearTagsFor(dedupKey: string): void {
+    for (const [tag, set] of this.tagIndex) {
+      set.delete(dedupKey);
+      if (set.size === 0) this.tagIndex.delete(tag);
+    }
+  }
+}
+
+export function createKvistLive<TTx, TAuth = unknown>(
+  opts: KvistLiveOptions<TTx, TAuth>,
+): KvistLiveEngine<TTx, TAuth> {
+  return new KvistLiveEngine(opts);
+}

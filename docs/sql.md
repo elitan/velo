@@ -12,6 +12,14 @@ Read the current branch as it was earlier:
 SELECT * FROM users AS OF '-5m';
 ```
 
+Or pin the connection to an exact commit. It is read-only until you set it back:
+
+```sql
+SELECT kvist_current_commit();
+SET kvist.as_of_commit = 42;       -- must be in this branch's history
+SET kvist.as_of_commit = 'latest';
+```
+
 ## Live updates
 
 ```sql
@@ -20,6 +28,8 @@ NOTIFY deploys, 'release-v3.2';
 ```
 
 Notifications stay on their own branch.
+
+For live queries in React, see the [TypeScript SDK](../packages/README.md).
 
 ## Full-text and vector search
 

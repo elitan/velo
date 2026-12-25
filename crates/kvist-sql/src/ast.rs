@@ -73,6 +73,7 @@ pub enum Statement {
     Set {
         name: String,
         value: String,
+        is_local: bool,
     },
     Show {
         name: String,

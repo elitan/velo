@@ -99,6 +99,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(PathBuf, Comman
             name: name.into(),
             from,
             at,
+            at_commit: None,
         }),
         ["branch", "list"] => Command::Branch(BranchCommand::List),
         ["branch", "url", name] => Command::Branch(BranchCommand::Url { name: name.into() }),
@@ -110,6 +111,18 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(PathBuf, Comman
         _ => return Err(format!("unknown command: {}", words.join(" "))),
     };
     Ok((data_dir.unwrap_or_else(default_data_dir), command))
+}
+
+fn print_reply(reply: &serde_json::Value) {
+    match reply {
+        serde_json::Value::String(s) => println!("{s}"),
+        // `list` is the only command that answers with more than a string.
+        other => {
+            for branch in other.as_array().into_iter().flatten() {
+                println!("{}", branch["name"].as_str().unwrap_or_default());
+            }
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -125,7 +138,7 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             Ok(())
         }
-        Command::Branch(cmd) => send_command(&data_dir, &cmd).map(|out| println!("{out}")),
+        Command::Branch(cmd) => send_command(&data_dir, &cmd).map(|out| print_reply(&out)),
         Command::Serve {
             listen,
             no_password,
@@ -223,7 +236,7 @@ mod tests {
     fn parses_branch_commands_and_rejects_mistakes() {
         assert!(matches!(
             parse("branch create a --from b --at -5m"),
-            Ok(Command::Branch(BranchCommand::Create { name, from, at }))
+            Ok(Command::Branch(BranchCommand::Create { name, from, at, .. }))
                 if name == "a" && from == "b" && at.as_deref() == Some("-5m")
         ));
         assert!(matches!(

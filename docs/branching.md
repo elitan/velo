@@ -37,7 +37,7 @@ postgresql://postgres%40agent_1:<password>@127.0.0.1:5433/postgres
 
 - The password for one branch doesn't open any other branch.
 - Resetting a branch keeps its password.
-- If you delete a branch and create a new one with the same name, it gets a new password.
+- If you delete a branch and create a new one with the same name, it gets a new password. Open connections to the old branch stop working.
 
 Neon works in a similar way for [protected branches](https://neon.com/docs/guides/protected-branches): their child branches get new passwords. Kvist does this for every branch.
 

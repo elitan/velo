@@ -1,6 +1,10 @@
 import type { QueryResult } from "northstack";
 
-export type SqlRequest = { sql: string; database: string | undefined };
+export type SqlRequest = {
+  sql: string;
+  database: string | undefined;
+  asOfCommit?: number;
+};
 export type SqlOutput = { request: SqlRequest } & ({ result: QueryResult } | { error: string });
 type Session = {
   sql?: string;

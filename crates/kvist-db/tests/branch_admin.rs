@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use kvist_db::admin::{BranchCommand, BranchEntry, CommitEntry, send_command};
 use tokio_postgres::{AsyncMessage, Client, NoTls};
 
 const BIN: &str = env!("CARGO_BIN_EXE_kvistdb");
@@ -138,10 +139,13 @@ async fn each_branch_has_its_own_password() {
     srv.branch(&["reset", "agent_a"]);
     assert_eq!(count(&connect(&new_a).await.unwrap()).await, 2);
 
-    // A new branch with an old name gets a new password.
+    // A new branch with an old name gets a new password, and open connections don't carry over.
+    let still_open = connect(&new_a).await.unwrap();
+    assert_eq!(count(&still_open).await, 2);
     srv.branch(&["delete", "agent_a"]);
     assert!(connect(&new_a).await.is_err());
     assert_ne!(srv.branch(&["create", "agent_a"]), new_a);
+    assert!(still_open.query("SELECT * FROM t", &[]).await.is_err());
     assert!(connect(&new_a).await.is_err());
 
     for bad in [
@@ -204,4 +208,112 @@ async fn notifications_stay_on_their_branch() {
     main.batch_execute("NOTIFY jobs, 'main'").await.unwrap();
     let got = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
     assert_eq!(got.unwrap().unwrap(), "main");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_from_a_commit_and_list_history() {
+    let srv = Server::start("cm", &[]);
+    let main = connect(&srv.branch(&["url", "main"])).await.unwrap();
+    main.batch_execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);")
+        .await
+        .unwrap();
+    let commits = |name: &str| -> Vec<CommitEntry> {
+        let cmd = BranchCommand::Commits {
+            name: name.into(),
+            limit: 50,
+        };
+        serde_json::from_value(send_command(&srv.dir, &cmd).unwrap()).unwrap()
+    };
+    let create = |name: &str, from: &str, commit: u64| {
+        let cmd = BranchCommand::Create {
+            name: name.into(),
+            from: from.into(),
+            at: None,
+            at_commit: Some(commit),
+        };
+        send_command(&srv.dir, &cmd)
+    };
+
+    let one_row = commits("main")[0].clone();
+    assert!(!one_row.is_ddl);
+    assert!(commits("main")[1].is_ddl);
+    main.batch_execute("DELETE FROM t").await.unwrap();
+    let empty = commits("main")[0].clone();
+    assert_eq!(empty.parent_id, Some(one_row.commit_id));
+
+    let url = create("before", "main", one_row.commit_id).unwrap();
+    let before = connect(url.as_str().unwrap()).await.unwrap();
+    assert_eq!(count(&before).await, 1);
+    assert_eq!(commits("before")[0], one_row);
+
+    // A commit is only reachable through a branch that has it in its history.
+    assert!(create("x", "before", empty.commit_id).is_err());
+    assert!(create("x", "main", 999_999).is_err());
+    let pin = format!("SET kvist.as_of_commit = {}", empty.commit_id);
+    assert!(before.batch_execute(&pin).await.is_err());
+    main.batch_execute(&pin).await.unwrap();
+
+    let list = send_command(&srv.dir, &BranchCommand::List).unwrap();
+    let list: Vec<BranchEntry> = serde_json::from_value(list).unwrap();
+    let heads: Vec<_> = list
+        .iter()
+        .map(|b| (b.name.as_str(), b.head_commit))
+        .collect();
+    assert_eq!(
+        heads,
+        [("before", one_row.commit_id), ("main", empty.commit_id)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_query_events_stay_on_their_branch() {
+    let srv = Server::start("lq", &[]);
+    let main_url = srv.branch(&["url", "main"]);
+    let main = connect(&main_url).await.unwrap();
+    main.batch_execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);")
+        .await
+        .unwrap();
+    let agent = connect(&srv.branch(&["create", "agent"])).await.unwrap();
+
+    // Both branches use the same subscription id.
+    for client in [&main, &agent] {
+        client
+            .batch_execute(
+                "BEGIN; SET LOCAL kvist.track_reads = on; SELECT * FROM t;
+                 SELECT kvist_register_read_set('same_id'); COMMIT;",
+            )
+            .await
+            .unwrap();
+    }
+
+    let (listener, mut conn) = tokio_postgres::connect(&main_url, NoTls).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(Ok(msg)) = std::future::poll_fn(|cx| conn.poll_message(cx)).await {
+            if let AsyncMessage::Notification(n) = msg {
+                let _ = tx.send(n.payload().to_string());
+            }
+        }
+    });
+    listener
+        .batch_execute("LISTEN kvist_reactive; LISTEN kvist_branch_agent;")
+        .await
+        .unwrap();
+
+    agent
+        .batch_execute("INSERT INTO t VALUES (2)")
+        .await
+        .unwrap();
+    // The agent dropping its subscriptions leaves main's in place.
+    agent
+        .batch_execute("SELECT kvist_unregister_read_sets_by_prefix('same_id')")
+        .await
+        .unwrap();
+    main.batch_execute("INSERT INTO t VALUES (3)")
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+    let event: serde_json::Value = serde_json::from_str(&got.unwrap().unwrap()).unwrap();
+    assert_eq!(event["branch"], "main");
+    assert_eq!(event["invalidated"], serde_json::json!(["same_id"]));
 }
