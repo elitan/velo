@@ -1,0 +1,13 @@
+[package]
+name = "kvist-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+ts-rs.workspace = true
+uuid.workspace = true

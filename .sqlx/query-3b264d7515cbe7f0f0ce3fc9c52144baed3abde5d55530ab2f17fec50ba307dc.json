@@ -1,0 +1,146 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO backup_policies\n           (project_id, pitr_retention_hours, backup_retention_days, schedule_interval_hours,\n            snapshot_interval_minutes, s3_enabled, s3_endpoint, s3_bucket, s3_region, s3_prefix, updated_at)\n           VALUES ($1, 168, 365, 24, 15, false, NULL, NULL, 'auto', 'kvist-backups', $2)\n           RETURNING *",
+  "describe": {
+    "columns": [
+      {
+        "name": "project_id",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "backup_policies",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "name": "pitr_retention_hours",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "backup_policies",
+            "name": "pitr_retention_hours"
+          }
+        }
+      },
+      {
+        "name": "backup_retention_days",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "backup_policies",
+            "name": "backup_retention_days"
+          }
+        }
+      },
+      {
+        "name": "schedule_interval_hours",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "backup_policies",
+            "name": "schedule_interval_hours"
+          }
+        }
+      },
+      {
+        "name": "snapshot_interval_minutes",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "backup_policies",
+            "name": "snapshot_interval_minutes"
+          }
+        }
+      },
+      {
+        "name": "s3_enabled",
+        "ordinal": 5,
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "backup_policies",
+            "name": "s3_enabled"
+          }
+        }
+      },
+      {
+        "name": "s3_endpoint",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backup_policies",
+            "name": "s3_endpoint"
+          }
+        }
+      },
+      {
+        "name": "s3_bucket",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backup_policies",
+            "name": "s3_bucket"
+          }
+        }
+      },
+      {
+        "name": "s3_region",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backup_policies",
+            "name": "s3_region"
+          }
+        }
+      },
+      {
+        "name": "s3_prefix",
+        "ordinal": 9,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backup_policies",
+            "name": "s3_prefix"
+          }
+        }
+      },
+      {
+        "name": "updated_at",
+        "ordinal": 10,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "backup_policies",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "3b264d7515cbe7f0f0ce3fc9c52144baed3abde5d55530ab2f17fec50ba307dc"
+}

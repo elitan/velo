@@ -20,7 +20,7 @@ pub struct CreateApiKeyInput {
 #[serde(rename_all = "camelCase")]
 pub struct CreateApiKeyOutput {
     pub key: ApiKey,
-    /// Plaintext secret returned once on creation (`velo_...`).
+    /// Plaintext secret returned once on creation (`kvist_...`).
     pub token: String,
 }
 

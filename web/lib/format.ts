@@ -3,8 +3,10 @@ import type { BranchCloneStrategy, PhaseTimings } from "northstack";
 // Keeps a number and its unit on one line.
 const NBSP = "\u00a0";
 
-/** `1.62 ms`, `22.4 ms`, `184 ms`, `1.24 s`. */
+/** `27 µs`, `1.62 ms`, `22.4 ms`, `184 ms`, `1.24 s`. */
 export function formatMs(ms: number): string {
+  // The native engine is this fast, and "0.03 ms" hides most of the number.
+  if (ms > 0 && ms < 0.1) return `${Number((ms * 1000).toPrecision(2))}${NBSP}µs`;
   if (ms >= 1000) return `${(ms / 1000).toFixed(2)}${NBSP}s`;
   if (ms >= 100) return `${Math.round(ms)}${NBSP}ms`;
   if (ms >= 10) return `${ms.toFixed(1)}${NBSP}ms`;
@@ -93,8 +95,29 @@ const STRATEGY_LABELS: Record<BranchCloneStrategy, string> = {
   crash_cow: "Crash COW",
 };
 
+/** How an operation was done, as the server names it in events and benchmark steps. */
+const METHOD_LABELS: Record<string, string> = {
+  tier1_sigstop: "Tier 1",
+  tier1_sigcont: "Tier 1",
+  tier2_clean_stop: "Tier 2",
+  tier2_cold_start: "Tier 2",
+  snapshot_cow: "COW clone",
+  backup_archive: "Compressed copy",
+  pitr_cow_snapshot: "Snapshot + WAL",
+  pitr_backup_archive: "Backup + WAL",
+  kvistdb_cow_dag: "Commit pointer",
+  kvistdb_cow_snapshot: "Commit pointer",
+  kvistdb_snapshot: "Commit pointer",
+  kvistdb_rollback: "Commit pointer",
+  kvistdb_zero_replay_pitr: "Commit history",
+  kvistdb_merkle_diff: "Page diff",
+  kvistdb_3way_merge: "3-way merge",
+  kvistdb_backup: "Page copy",
+  kvistdb_backup_restore: "Page copy",
+};
+
 export function strategyLabel(strategy: string): string {
-  return STRATEGY_LABELS[strategy as BranchCloneStrategy] ?? strategy;
+  return STRATEGY_LABELS[strategy as BranchCloneStrategy] ?? METHOD_LABELS[strategy] ?? strategy;
 }
 
 /** The phases that took time, e.g. `quiesce 1.20 ms, ready 20.9 ms`. */

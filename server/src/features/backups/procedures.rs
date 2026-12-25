@@ -1,15 +1,15 @@
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use kvist_core::{BranchLifecycleState, ComputeRuntime, normalize_slug};
+use kvist_engine::{
+    PitrAnchor, flush_wal_archive, inspect_wal_archive, query_archiver_stats, sha256_file,
+    verify_archive_sha256,
+};
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use serde_json::json;
 use sqlx::SqlitePool;
 use uuid::Uuid;
-use velo_core::{BranchLifecycleState, ComputeRuntime, normalize_slug};
-use velo_engine::{
-    PitrAnchor, flush_wal_archive, inspect_wal_archive, query_archiver_stats, sha256_file,
-    verify_archive_sha256,
-};
 
 use super::s3::{
     backup_s3_key, delete_backup_from_s3, download_backup_from_s3, hydrate_missing_wal_from_s3,
@@ -22,7 +22,7 @@ use crate::db::{
     Backup, BackupKind, BackupPolicy, BackupStatus, BackupStorage, Branch, BranchCloneStrategy,
     BranchEventType, BranchStatus, Project, Snapshot,
 };
-use crate::errors::map_velo_err;
+use crate::errors::map_kvist_err;
 use crate::features::branches::list_branches_inner;
 use crate::features::snapshots::create_snapshot_inner;
 use crate::features::snapshots::types::CreateSnapshotInput;
@@ -49,7 +49,7 @@ pub async fn ensure_backup_policy(db: &SqlitePool, project_id: Uuid) -> RpcResul
         r#"INSERT INTO backup_policies
            (project_id, pitr_retention_hours, backup_retention_days, schedule_interval_hours,
             snapshot_interval_minutes, s3_enabled, s3_endpoint, s3_bucket, s3_region, s3_prefix, updated_at)
-           VALUES ($1, 168, 365, 24, 15, false, NULL, NULL, 'auto', 'velo-backups', $2)
+           VALUES ($1, 168, 365, 24, 15, false, NULL, NULL, 'auto', 'kvist-backups', $2)
            RETURNING *"#,
         project_id,
         now
@@ -166,11 +166,12 @@ pub async fn status(
 ) -> RpcResult<BackupStatusOutput> {
     require_auth(&ctx).await?;
     let policy = ensure_backup_policy(&ctx.state.db, input.project_id).await?;
-    let wal_dir = ctx
-        .state
-        .engine
-        .project_wal_archive_dir(&input.project_id.to_string());
-    let wal_stats = inspect_wal_archive(&wal_dir).await;
+    let wal_stats = if let Some(eng) = &ctx.state.engine {
+        let wal_dir = eng.project_wal_archive_dir(&input.project_id.to_string());
+        inspect_wal_archive(&wal_dir).await
+    } else {
+        kvist_engine::WalArchiveStats::default()
+    };
 
     let backup_agg = sqlx::query!(
         r#"SELECT
@@ -240,8 +241,8 @@ pub async fn status(
         None
     };
 
-    let archiver = if let Some(bid) = root_branch_id
-        && let Some(h) = ctx.state.engine.get_handle(&bid.to_string())
+    let archiver = if let (Some(bid), Some(eng)) = (root_branch_id, &ctx.state.engine)
+        && let Some(h) = eng.get_handle(&bid.to_string())
         && h.state == BranchLifecycleState::Running
     {
         query_archiver_stats(h.port).await.ok()
@@ -249,7 +250,11 @@ pub async fn status(
         None
     };
 
-    let disk = ctx.state.engine.host_disk_usage().ok();
+    let disk = ctx
+        .state
+        .engine
+        .as_ref()
+        .and_then(|e| e.host_disk_usage().ok());
 
     Ok(BackupStatusOutput {
         policy,
@@ -333,19 +338,84 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
     let kind = input.kind.unwrap_or(BackupKind::Manual);
     let pinned = input.pinned.unwrap_or(false);
 
-    let archive_path = state
-        .engine
-        .backup_archive_path(&input.project_id.to_string(), &backup_id.to_string());
+    if let Some(kdb) = &state.kvistdb {
+        let (archive_path, logical_bytes, compressed_bytes, wal_lsn, duration_ms) = kdb
+            .create_backup(
+                &input.project_id.to_string(),
+                &branch.slug,
+                &backup_id.to_string(),
+            )
+            .map_err(map_kvist_err)?;
+        let archive_path_str = archive_path.to_string_lossy().to_string();
+        let completed_at = Utc::now();
+        let expires_at = if pinned || policy.backup_retention_days <= 0 {
+            None
+        } else {
+            Some(completed_at + ChronoDuration::days(policy.backup_retention_days))
+        };
+        let status = BackupStatus::Ready;
+        let storage = BackupStorage::Local;
+        let logical_i64 = logical_bytes as i64;
+        let compressed_i64 = compressed_bytes as i64;
+        let wal_lsn_opt = Some(wal_lsn);
+        let backup = sqlx::query_as!(
+            Backup,
+            r#"INSERT INTO backups
+               (id, project_id, branch_id, branch_slug, name, kind, status, storage_backend,
+                archive_path, logical_bytes, compressed_bytes, wal_lsn, duration_ms, pinned,
+                error_message, expires_at, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, $15, $16)
+               RETURNING *"#,
+            backup_id,
+            input.project_id,
+            branch.id,
+            branch.slug,
+            name,
+            kind,
+            status,
+            storage,
+            archive_path_str,
+            logical_i64,
+            compressed_i64,
+            wal_lsn_opt,
+            duration_ms,
+            pinned,
+            expires_at,
+            completed_at
+        )
+        .fetch_one(&state.db)
+        .await?;
+        log_branch_event(
+            &state.db,
+            input.project_id,
+            Some(branch.id),
+            &branch.slug,
+            BranchEventType::Snapshotted,
+            Some("kvistdb_backup"),
+            Some(duration_ms),
+            Some(&format!(
+                "Created KvistDB CoW page backup '{}' ({} KB) in {:.2}ms",
+                backup.name,
+                compressed_bytes / 1024,
+                duration_ms
+            )),
+        )
+        .await;
+        return Ok(backup);
+    }
+
+    let eng = state.pg_engine()?;
+    let archive_path =
+        eng.backup_archive_path(&input.project_id.to_string(), &backup_id.to_string());
     let archive_path_str = archive_path.to_string_lossy().to_string();
 
-    let handle = state.engine.get_handle(&branch.id.to_string());
+    let handle = eng.get_handle(&branch.id.to_string());
     let live_state = handle
         .as_ref()
         .map(|h| h.state)
         .unwrap_or_else(|| to_lifecycle_state(branch.status));
 
-    let res = state
-        .engine
+    let res = eng
         .create_backup_archive(
             &branch.slot_id,
             handle
@@ -357,7 +427,7 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
             &archive_path,
         )
         .await
-        .map_err(map_velo_err)?;
+        .map_err(map_kvist_err)?;
 
     // Stamp anchor creation time *after* the checkpoint & copy finish so PITR never selects
     // a backup whose data is newer than a requested recovery target timestamp.
@@ -498,6 +568,13 @@ pub async fn delete(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Delet
     }
 
     let _ = tokio::fs::remove_file(&backup.archive_path).await;
+    let _ = tokio::fs::remove_dir_all(&backup.archive_path).await;
+    if let Some(kdb) = &ctx.state.kvistdb {
+        let _ = kdb.delete_snapshot(
+            &backup.project_id.to_string(),
+            &format!("_bk_{}", backup.id),
+        );
+    }
     let deleted = sqlx::query!(r#"DELETE FROM backups WHERE id = $1"#, backup.id)
         .execute(&ctx.state.db)
         .await?
@@ -523,7 +600,7 @@ pub async fn verify(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Verif
         .ok_or_else(|| RpcError::not_found("backup not found"))?;
 
     let archive_path = ensure_local_backup_archive(&ctx.state, &backup).await?;
-    let actual = sha256_file(&archive_path).await.map_err(map_velo_err)?;
+    let actual = sha256_file(&archive_path).await.map_err(map_kvist_err)?;
     let valid = match backup.sha256.as_deref() {
         Some(expected) if !expected.is_empty() => actual.eq_ignore_ascii_case(expected),
         _ => true,
@@ -658,22 +735,38 @@ pub async fn recover_from_backup(
                 |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
                 "-",
             ))
-            .map_err(map_velo_err)?;
+            .map_err(map_kvist_err)?;
 
             let branch_id = Uuid::now_v7();
-            let created = ctx
-                .state
-                .engine
-                .restore_branch_from_archive_verified(
+            let created = if let Some(kdb) = &ctx.state.kvistdb {
+                let vc = kdb
+                    .restore_backup_to_new_branch(
+                        &project.id.to_string(),
+                        &backup.id.to_string(),
+                        &branch_id.to_string(),
+                        &slug,
+                    )
+                    .await
+                    .map_err(map_kvist_err)?;
+                kvist_engine::BranchCreated {
+                    slot_id: vc.slot_id,
+                    handle: vc.handle,
+                    timings: vc.timings,
+                    storage_usage: Default::default(),
+                }
+            } else {
+                let eng = ctx.state.pg_engine()?;
+                eng.restore_branch_from_archive_verified(
                     &branch_id.to_string(),
                     &archive_path,
                     backup.sha256.as_deref(),
-                    !ctx.state.engine.config().default_child_durable,
+                    !eng.config().default_child_durable,
                     None,
                     to_wal_level(project.wal_level),
                 )
                 .await
-                .map_err(map_velo_err)?;
+                .map_err(map_kvist_err)?
+            };
 
             finalize_new_recovered_branch(
                 &ctx.state,
@@ -694,41 +787,91 @@ pub async fn recover_from_backup(
                 "branch '{}' is protected — unprotect it before restoring in place",
                 target.slug
             );
-            let safety_name = capture_pre_restore_snapshot(&ctx.state, &target).await?;
-            let old_handle = ctx.state.engine.get_handle(&target.id.to_string());
-            let wal_dir = if target.is_root {
-                Some(
-                    ctx.state
-                        .engine
-                        .project_wal_archive_dir(&project.id.to_string()),
+            let res = if let Some(kdb) = &ctx.state.kvistdb {
+                let safety_name = capture_pre_restore_snapshot(&ctx.state, &target).await?;
+                let restore_ms = kdb
+                    .restore_backup_in_place(
+                        &project.id.to_string(),
+                        &backup.id.to_string(),
+                        &target.slug,
+                    )
+                    .map_err(map_kvist_err)?;
+                let (port, _) = kdb
+                    .ensure_branch_port(
+                        &project.id.to_string(),
+                        &target.id.to_string(),
+                        &target.slug,
+                    )
+                    .await
+                    .map_err(map_kvist_err)?;
+                let handle =
+                    kdb.get_handle(&target.id.to_string())
+                        .unwrap_or(kvist_core::ComputeHandle {
+                            branch_id: target.id.to_string(),
+                            pid: std::process::id(),
+                            port,
+                            state: BranchLifecycleState::Running,
+                            pgdata_dir: PathBuf::new(),
+                            socket_dir: PathBuf::new(),
+                            started_at: Utc::now(),
+                        });
+                let created = kvist_engine::BranchCreated {
+                    slot_id: target.slot_id.clone(),
+                    handle,
+                    timings: kvist_core::PhaseTimings {
+                        storage_driver: kdb.driver_name().into(),
+                        strategy: "kvistdb_backup_restore".into(),
+                        quiesce_ms: 0.0,
+                        clone_ms: restore_ms,
+                        prepare_ms: 0.0,
+                        spawn_ms: 0.0,
+                        ready_ms: 0.0,
+                        total_ms: restore_ms,
+                    },
+                    storage_usage: Default::default(),
+                };
+                finalize_in_place_restore(
+                    &ctx.state,
+                    &project,
+                    &target,
+                    None,
+                    created,
+                    safety_name,
+                    anchor_kind,
                 )
+                .await?
             } else {
-                None
-            };
-            let created = ctx
-                .state
-                .engine
-                .restore_branch_from_archive_verified(
-                    &target.id.to_string(),
-                    &archive_path,
-                    backup.sha256.as_deref(),
-                    !target.is_root && !target.durable,
-                    wal_dir,
-                    to_wal_level(project.wal_level),
-                )
-                .await
-                .map_err(map_velo_err)?;
+                let eng = ctx.state.pg_engine()?;
+                let safety_name = capture_pre_restore_snapshot(&ctx.state, &target).await?;
+                let old_handle = eng.get_handle(&target.id.to_string());
+                let wal_dir = if target.is_root {
+                    Some(eng.project_wal_archive_dir(&project.id.to_string()))
+                } else {
+                    None
+                };
+                let created = eng
+                    .restore_branch_from_archive_verified(
+                        &target.id.to_string(),
+                        &archive_path,
+                        backup.sha256.as_deref(),
+                        !target.is_root && !target.durable,
+                        wal_dir,
+                        to_wal_level(project.wal_level),
+                    )
+                    .await
+                    .map_err(map_kvist_err)?;
 
-            let res = finalize_in_place_restore(
-                &ctx.state,
-                &project,
-                &target,
-                old_handle,
-                created,
-                safety_name,
-                anchor_kind,
-            )
-            .await?;
+                finalize_in_place_restore(
+                    &ctx.state,
+                    &project,
+                    &target,
+                    old_handle,
+                    created,
+                    safety_name,
+                    anchor_kind,
+                )
+                .await?
+            };
 
             send_alert(
                 &ctx.state.config,
@@ -804,9 +947,125 @@ pub async fn recover_pitr(
     .await?
     .ok_or_else(|| RpcError::not_found("project has no root branch"))?;
 
+    // Native KvistDB zero-replay PITR: jump directly to ANY historical commit timestamp!
+    if let Some(vdb) = &ctx.state.kvistdb {
+        let target_ms = input.target_time.timestamp_millis().max(0) as u64;
+        let out = match input.mode {
+            RecoveryMode::NewBranch => {
+                let raw_name = input
+                    .new_branch_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("pitr-{}", input.target_time.format("%m%d-%H%M%S")));
+                let slug = normalize_slug(&raw_name.to_ascii_lowercase().replace(
+                    |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
+                    "-",
+                ))
+                .map_err(map_kvist_err)?;
+                let branch_id = Uuid::now_v7();
+                let vc = vdb
+                    .create_branch_pitr(
+                        &project.id.to_string(),
+                        &branch_id.to_string(),
+                        &slug,
+                        &root.slug,
+                        target_ms,
+                    )
+                    .await
+                    .map_err(map_kvist_err)?;
+                let created = kvist_engine::BranchCreated {
+                    slot_id: vc.slot_id,
+                    handle: vc.handle,
+                    timings: vc.timings,
+                    storage_usage: Default::default(),
+                };
+                finalize_new_recovered_branch(
+                    &ctx.state,
+                    &project,
+                    branch_id,
+                    &slug,
+                    &raw_name,
+                    created,
+                    "kvistdb_commit_dag".into(),
+                )
+                .await?
+            }
+            RecoveryMode::RestoreInPlace => {
+                let target =
+                    resolve_target_branch(&ctx.state.db, project.id, input.target_branch_id)
+                        .await?;
+                ensure!(
+                    !target.protected,
+                    "branch '{}' is protected — unprotect it before restoring in place",
+                    target.slug
+                );
+                let safety_name = capture_pre_restore_snapshot(&ctx.state, &target).await?;
+                let restore_ms = vdb
+                    .restore_branch_pitr_in_place(
+                        &project.id.to_string(),
+                        &target.slug,
+                        &root.slug,
+                        target_ms,
+                    )
+                    .map_err(map_kvist_err)?;
+                let (port, _) = vdb
+                    .ensure_branch_port(
+                        &project.id.to_string(),
+                        &target.id.to_string(),
+                        &target.slug,
+                    )
+                    .await
+                    .map_err(map_kvist_err)?;
+                let handle =
+                    vdb.get_handle(&target.id.to_string())
+                        .unwrap_or(kvist_core::ComputeHandle {
+                            branch_id: target.id.to_string(),
+                            pid: std::process::id(),
+                            port,
+                            state: BranchLifecycleState::Running,
+                            pgdata_dir: PathBuf::new(),
+                            socket_dir: PathBuf::new(),
+                            started_at: Utc::now(),
+                        });
+                let created = kvist_engine::BranchCreated {
+                    slot_id: target.slot_id.clone(),
+                    handle,
+                    timings: kvist_core::PhaseTimings {
+                        storage_driver: vdb.driver_name().into(),
+                        strategy: "kvistdb_zero_replay_pitr".into(),
+                        quiesce_ms: 0.0,
+                        clone_ms: restore_ms,
+                        prepare_ms: 0.0,
+                        spawn_ms: 0.0,
+                        ready_ms: 0.0,
+                        total_ms: restore_ms,
+                    },
+                    storage_usage: Default::default(),
+                };
+                finalize_in_place_restore(
+                    &ctx.state,
+                    &project,
+                    &target,
+                    None,
+                    created,
+                    safety_name,
+                    "kvistdb_commit_dag".into(),
+                )
+                .await?
+            }
+        };
+        if let Some(rt) = ctx.realtime() {
+            rt.invalidate_many(["branches", "backups", "snapshots", "system", "explorer"]);
+        }
+        return Ok(out);
+    }
+
+    let eng = ctx.state.pg_engine()?;
     // Flush the active WAL segment on the root branch so recent transactions (plus a NOW() sync
     // marker for quiet databases) are archived on disk before PITR replay starts.
-    if let Some(root_handle) = ctx.state.engine.get_handle(&root.id.to_string())
+    if let Some(root_handle) = eng.get_handle(&root.id.to_string())
         && root_handle.state == BranchLifecycleState::Running
     {
         let _ = flush_wal_archive(root_handle.port).await;
@@ -854,7 +1113,7 @@ pub async fn recover_pitr(
             if let Some(ref expected) = b.sha256 {
                 verify_archive_sha256(&local_archive, expected)
                     .await
-                    .map_err(map_velo_err)?;
+                    .map_err(map_kvist_err)?;
             }
             (
                 PitrAnchor::BackupArchive(local_archive),
@@ -868,10 +1127,7 @@ pub async fn recover_pitr(
         }
     };
 
-    let wal_dir = ctx
-        .state
-        .engine
-        .project_wal_archive_dir(&project.id.to_string());
+    let wal_dir = eng.project_wal_archive_dir(&project.id.to_string());
 
     if policy.s3_enabled
         && let Ok(Some(s3)) = resolve_s3_storage(&policy)
@@ -893,12 +1149,10 @@ pub async fn recover_pitr(
                 |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
                 "-",
             ))
-            .map_err(map_velo_err)?;
+            .map_err(map_kvist_err)?;
 
             let branch_id = Uuid::now_v7();
-            let created = ctx
-                .state
-                .engine
+            let created = eng
                 .restore_branch_pitr(
                     &branch_id.to_string(),
                     anchor,
@@ -909,7 +1163,7 @@ pub async fn recover_pitr(
                     to_wal_level(project.wal_level),
                 )
                 .await
-                .map_err(map_velo_err)?;
+                .map_err(map_kvist_err)?;
 
             finalize_new_recovered_branch(
                 &ctx.state,
@@ -931,15 +1185,13 @@ pub async fn recover_pitr(
                 target.slug
             );
             let safety_name = capture_pre_restore_snapshot(&ctx.state, &target).await?;
-            let old_handle = ctx.state.engine.get_handle(&target.id.to_string());
+            let old_handle = eng.get_handle(&target.id.to_string());
             let new_wal = if target.is_root {
                 Some(wal_dir.clone())
             } else {
                 None
             };
-            let created = ctx
-                .state
-                .engine
+            let created = eng
                 .restore_branch_pitr(
                     &target.id.to_string(),
                     anchor,
@@ -950,7 +1202,7 @@ pub async fn recover_pitr(
                     to_wal_level(project.wal_level),
                 )
                 .await
-                .map_err(map_velo_err)?;
+                .map_err(map_kvist_err)?;
 
             finalize_in_place_restore(
                 &ctx.state,
@@ -1049,7 +1301,7 @@ async fn finalize_new_recovered_branch(
     branch_id: Uuid,
     slug: &str,
     name: &str,
-    created: velo_engine::BranchCreated,
+    created: kvist_engine::BranchCreated,
     anchor_kind: String,
 ) -> RpcResult<RecoveryOutput> {
     let existing = sqlx::query_scalar!(
@@ -1060,10 +1312,15 @@ async fn finalize_new_recovered_branch(
     .fetch_optional(&state.db)
     .await?;
     if existing.is_some() {
-        let _ = state
-            .engine
-            .delete_branch(&branch_id.to_string(), &created.slot_id)
-            .await;
+        if let Some(vdb) = &state.kvistdb {
+            let _ = vdb
+                .delete_branch(&project.id.to_string(), &branch_id.to_string(), slug)
+                .await;
+        } else if let Some(eng) = &state.engine {
+            let _ = eng
+                .delete_branch(&branch_id.to_string(), &created.slot_id)
+                .await;
+        }
         return Err(RpcError::conflict(format!(
             "branch '{slug}' already exists"
         )));
@@ -1143,8 +1400,8 @@ async fn finalize_in_place_restore(
     state: &AppState,
     project: &Project,
     target: &Branch,
-    old_handle: Option<velo_core::ComputeHandle>,
-    created: velo_engine::BranchCreated,
+    old_handle: Option<kvist_core::ComputeHandle>,
+    created: kvist_engine::BranchCreated,
     safety_snapshot_name: String,
     anchor_kind: String,
 ) -> RpcResult<RecoveryOutput> {
@@ -1174,16 +1431,17 @@ async fn finalize_in_place_restore(
     );
 
     // Tear down old slot asynchronously after atomic proxy swap
-    let bg_engine = state.engine.clone();
-    tokio::spawn(async move {
-        if let Some(old_h) = old_handle {
-            let _ = bg_engine.runtime().stop(&old_h).await;
-        }
-        let _ = bg_engine
-            .storage()
-            .remove_dir(&bg_engine.slot_dir_path(&old_slot))
-            .await;
-    });
+    if let Some(bg_engine) = state.engine.clone() {
+        tokio::spawn(async move {
+            if let Some(old_h) = old_handle {
+                let _ = bg_engine.runtime().stop(&old_h).await;
+            }
+            let _ = bg_engine
+                .storage()
+                .remove_dir(&bg_engine.slot_dir_path(&old_slot))
+                .await;
+        });
+    }
 
     log_branch_event(
         &state.db,

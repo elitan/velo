@@ -13,14 +13,14 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hmac::{Hmac, Mac};
+use kvist_engine::{EngineConfig, KvistEngine, MAX_SQL_ROWS, OrphanGcReport};
+use kvist_proxy::BranchRouteTable;
 use northstack::testing::Client;
 use northstack::{ErrorCode, Realtime};
 use serde_json::json;
 use sha2::Sha256;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
-use velo_engine::{EngineConfig, MAX_SQL_ROWS, OrphanGcReport, VeloEngine};
-use velo_proxy::BranchRouteTable;
 
 use server::alerts::{AlertSeverity, send_alert};
 use server::features::backups::types::{CreateBackupOutput, RecoveryOutput, VerifyBackupOutput};
@@ -30,21 +30,21 @@ use server::features::projects::types::CreateProjectOutput;
 use server::features::system::types::{
     AuthStatusOutput, ListAuditLogsOutput, SetupAdminOutput, SystemOverview,
 };
-use server::{AppState, MIGRATOR, VeloRuntimeConfig};
+use server::{AppState, KvistRuntimeConfig, MIGRATOR};
 
 #[tokio::test]
 async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
     let db = northstack::testing::db(&MIGRATOR).await;
     let tmp = tempfile::tempdir().unwrap();
-    let engine = Arc::new(VeloEngine::new(EngineConfig::new(tmp.path())).unwrap());
+    let engine = Arc::new(KvistEngine::new(EngineConfig::new(tmp.path())).unwrap());
     let routes = Arc::new(BranchRouteTable::new());
     let realtime = Realtime::new();
 
-    let cfg = VeloRuntimeConfig {
+    let cfg = KvistRuntimeConfig {
         auth_required: true,
         allow_open_api: false,
         metrics_token: Some("prom-secret-token".into()),
-        ..VeloRuntimeConfig::default()
+        ..KvistRuntimeConfig::default()
     };
 
     let state = AppState::new(
@@ -104,20 +104,20 @@ async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
         .call(
             "system.setupAdmin",
             &json!({
-                "email": "admin@velo.dev",
+                "email": "admin@kvist.dev",
                 "password": "super-secret-password",
-                "name": "Velo Admin"
+                "name": "Kvist Admin"
             }),
         )
         .await
         .unwrap();
-    assert_eq!(admin.email, "admin@velo.dev");
+    assert_eq!(admin.email, "admin@kvist.dev");
 
     let second_admin_err = client
         .call::<_, SetupAdminOutput>(
             "system.setupAdmin",
             &json!({
-                "email": "attacker@velo.dev",
+                "email": "attacker@kvist.dev",
                 "password": "super-secret-password"
             }),
         )
@@ -130,7 +130,7 @@ async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
         .call(
             "auth.login",
             &json!({
-                "email": "admin@velo.dev",
+                "email": "admin@kvist.dev",
                 "password": "super-secret-password"
             }),
         )
@@ -139,7 +139,7 @@ async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
 
     let authed_status: AuthStatusOutput = client.call("system.authStatus", &()).await.unwrap();
     assert!(authed_status.signed_in);
-    assert_eq!(authed_status.user_email.as_deref(), Some("admin@velo.dev"));
+    assert_eq!(authed_status.user_email.as_deref(), Some("admin@kvist.dev"));
 
     let proj: CreateProjectOutput = client
         .call("projects.create", &json!({ "name": "Prod" }))
@@ -372,8 +372,8 @@ async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
         .await
         .unwrap();
     let metrics_text = String::from_utf8_lossy(&metrics_body);
-    assert!(metrics_text.contains("velo_branches_total{state=\"running\"}"));
-    assert!(metrics_text.contains("velo_disk_available_bytes"));
+    assert!(metrics_text.contains("kvist_branches_total{state=\"running\"}"));
+    assert!(metrics_text.contains("kvist_disk_available_bytes"));
 
     let health_resp = router
         .clone()
@@ -405,7 +405,7 @@ async fn alert_webhook_delivers_signed_hmac_payload() {
                 let tx = Arc::clone(&tx);
                 async move {
                     let sig = headers
-                        .get("x-velo-signature-256")
+                        .get("x-kvist-signature-256")
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("")
                         .to_string();
@@ -422,10 +422,10 @@ async fn alert_webhook_delivers_signed_hmac_payload() {
         let _ = axum::serve(listener, app).await;
     });
 
-    let cfg = VeloRuntimeConfig {
+    let cfg = KvistRuntimeConfig {
         alert_webhook_url: Some(format!("http://{addr}/hook")),
         alert_webhook_secret: Some("webhook-signing-secret".into()),
-        ..VeloRuntimeConfig::default()
+        ..KvistRuntimeConfig::default()
     };
 
     send_alert(

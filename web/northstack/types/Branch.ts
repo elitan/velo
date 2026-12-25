@@ -3,6 +3,6 @@ import type { BranchCloneStrategy } from "./BranchCloneStrategy";
 import type { BranchStatus } from "./BranchStatus";
 
 /**
- * A Copy-on-Write PostgreSQL branch served through Velo's single-port proxy.
+ * A Copy-on-Write PostgreSQL branch served through Kvist's single-port proxy.
  */
 export type Branch = { id: string, projectId: string, parentBranchId: string | null, slug: string, name: string, isRoot: boolean, status: BranchStatus, cloneStrategy: BranchCloneStrategy, backendPort: number | null, lastCreateMs: number | null, lastWakeMs: number | null, logicalBytes: number, autoScaleToZero: boolean, expiresAt: string | null, lastActiveAt: string, createdAt: string, updatedAt: string, protected: boolean, durable: boolean, };

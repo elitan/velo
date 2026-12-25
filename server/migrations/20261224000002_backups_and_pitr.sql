@@ -15,7 +15,7 @@ CREATE TABLE backup_policies ( -- Per-project backup schedule, PITR window (0h =
     s3_endpoint TEXT,
     s3_bucket TEXT,
     s3_region TEXT NOT NULL DEFAULT 'auto',
-    s3_prefix TEXT NOT NULL DEFAULT 'velo-backups',
+    s3_prefix TEXT NOT NULL DEFAULT 'kvist-backups',
     updated_at TIMESTAMP NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f+00:00'))
 );
 

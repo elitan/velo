@@ -1,0 +1,13 @@
+[package]
+name = "kvist-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KvistDB Copy-on-Write branching B+Tree storage engine with WAL group commit and DST"
+
+[dependencies]
+thiserror.workspace = true
+rand.workspace = true
+serde.workspace = true
+libc.workspace = true
+parking_lot.workspace = true

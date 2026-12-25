@@ -1,0 +1,106 @@
+//! KvistDB: Embeddable Rust SQL database, standalone Postgres-wire server,
+//! immutable CoW page tiering to S3-compatible object storage, and Kvist control-plane manager.
+
+pub mod cdc;
+pub mod embed;
+pub mod manager;
+pub mod replication;
+pub mod tiering;
+
+pub use cdc::{CdcEvent, CdcHub, CdcOp, poll_cdc_changes};
+pub use embed::KvistDb;
+pub use kvist_sql::{DataType, QueryResult, Session, SqlError, SqlResult, Value};
+pub use kvist_store::{
+    BranchInfo, CommitId, DiffEntry, MergeStrategy, PAGE_SIZE, SnapshotInfo, StoreConfig,
+};
+pub use manager::{KvistDbBenchStep, KvistDbBranchCreated, KvistDbManager};
+pub use replication::{ReplicaSyncReport, ReplicationPrimary, ReplicationReplica};
+pub use tiering::{
+    LocalObjectStore, ObjectStore, RemoteBranchRef, S3Config, S3HttpObjectStore, TierError,
+    TierManifest, TierSyncReport, TieredIoStats, TieredStorageIo, cold_recover_from_object_store,
+    open_lazy_from_object_store, pull_branch_delta, push_branch_delta, push_to_object_store,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn embedded_api_multimodal_branching_and_s3_cold_recovery() {
+        let base = std::env::temp_dir().join(format!("kvistdb-tier-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let obj_dir = base.join("s3-bucket");
+        let recovered_dir = base.join("recovered");
+
+        let db = KvistDb::open(&src_dir).unwrap();
+        db.execute(
+            "CREATE TABLE articles (
+                id SERIAL PRIMARY KEY,
+                title TEXT NOT NULL,
+                tags JSONB,
+                emb VECTOR(4)
+             );
+             CREATE INDEX idx_art_fts ON articles USING bm25 (title);
+             CREATE INDEX idx_art_vec ON articles USING hnsw (emb);
+             INSERT INTO articles (title, tags, emb) VALUES
+                ('Instant Rust Database Branching', '{\"topic\":\"db\",\"star\":true}', '[1.0, 0.0, 0.0, 0.0]'),
+                ('Zero Copy Vector Search', '{\"topic\":\"ai\",\"star\":true}', '[0.0, 1.0, 0.0, 0.0]');",
+        )
+        .unwrap();
+
+        // Branch containing Relational + JSONB + BM25 FTS + HNSW Vectors in microseconds!
+        let t0 = Instant::now();
+        db.create_branch("ai-agent-1", "main").unwrap();
+        let br_us = t0.elapsed().as_micros();
+        assert!(br_us < 50_000, "branching should be fast (took {br_us} us)");
+
+        db.execute_on(
+            "ai-agent-1",
+            "INSERT INTO articles (title, tags, emb) VALUES
+                ('Agent Experimental Embedding', '{\"topic\":\"agent\"}', '[0.98, 0.02, 0.0, 0.0]');",
+        )
+        .unwrap();
+
+        // Push immutable 4KB CoW pages to S3-compatible object store
+        let bucket = LocalObjectStore::new(&obj_dir).unwrap();
+        let rep1 = push_to_object_store(db.store(), &src_dir, "prod-db", &bucket).unwrap();
+        assert!(rep1.uploaded_pages > 0);
+
+        // Second sync with zero changes skips 100% of immutable pages!
+        let rep2 = push_to_object_store(db.store(), &src_dir, "prod-db", &bucket).unwrap();
+        assert_eq!(rep2.uploaded_pages, 0);
+        assert!(rep2.skipped_immutable_pages > 0);
+
+        // Cold-recover entire multi-branch, multi-modal database from object store into fresh dir!
+        let recovered_store =
+            cold_recover_from_object_store("prod-db", &bucket, &recovered_dir).unwrap();
+
+        let mut s_main = Session::new(recovered_store.clone(), "main");
+        let cnt_main = s_main
+            .execute_sql("SELECT COUNT(*) FROM articles;")
+            .unwrap();
+        assert_eq!(cnt_main[0].rows[0][0], Value::Int64(2));
+
+        let mut s_agent = Session::new(recovered_store, "ai-agent-1");
+        let cnt_agent = s_agent
+            .execute_sql("SELECT COUNT(*) FROM articles;")
+            .unwrap();
+        assert_eq!(cnt_agent[0].rows[0][0], Value::Int64(3));
+
+        // Verify HNSW vector index survived cold recovery intact on the agent branch!
+        let nn = s_agent
+            .execute_sql(
+                "SELECT title FROM articles ORDER BY emb <-> '[0.97, 0.03, 0.0, 0.0]' LIMIT 1;",
+            )
+            .unwrap();
+        assert_eq!(
+            nn[0].rows[0][0],
+            Value::Text("Agent Experimental Embedding".into())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

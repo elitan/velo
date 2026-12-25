@@ -9,10 +9,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use chrono::{DateTime, Utc};
+use kvist_core::BranchLifecycleState;
+use kvist_engine::inspect_wal_archive;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use velo_core::BranchLifecycleState;
-use velo_engine::inspect_wal_archive;
 
 use crate::AppState;
 use crate::db::{Branch, Project};
@@ -92,7 +92,7 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
     if !authorize_metrics(&state, &headers).await {
         return (
             StatusCode::UNAUTHORIZED,
-            "Unauthorized: provide Authorization: Bearer <METRICS_TOKEN or Velo API key>",
+            "Unauthorized: provide Authorization: Bearer <METRICS_TOKEN or Kvist API key>",
         )
             .into_response();
     }
@@ -113,27 +113,27 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
     {
         let _ = writeln!(
             out,
-            "# HELP velo_branches_total Number of Postgres branches by lifecycle state."
+            "# HELP kvist_branches_total Number of Postgres branches by lifecycle state."
         );
-        let _ = writeln!(out, "# TYPE velo_branches_total gauge");
+        let _ = writeln!(out, "# TYPE kvist_branches_total gauge");
         let _ = writeln!(
             out,
-            "velo_branches_total{{state=\"running\"}} {}",
+            "kvist_branches_total{{state=\"running\"}} {}",
             counts.running
         );
         let _ = writeln!(
             out,
-            "velo_branches_total{{state=\"frozen\"}} {}",
+            "kvist_branches_total{{state=\"frozen\"}} {}",
             counts.frozen
         );
         let _ = writeln!(
             out,
-            "velo_branches_total{{state=\"stopped\"}} {}",
+            "kvist_branches_total{{state=\"stopped\"}} {}",
             counts.stopped
         );
         let _ = writeln!(
             out,
-            "velo_branches_total{{state=\"error\"}} {}",
+            "kvist_branches_total{{state=\"error\"}} {}",
             counts.error
         );
     }
@@ -142,16 +142,16 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
     let stats = state.routes.all_stats();
     let _ = writeln!(
         out,
-        "# HELP velo_proxy_active_connections Active client connections per branch."
+        "# HELP kvist_proxy_active_connections Active client connections per branch."
     );
-    let _ = writeln!(out, "# TYPE velo_proxy_active_connections gauge");
+    let _ = writeln!(out, "# TYPE kvist_proxy_active_connections gauge");
     for s in &stats {
         if let Some(route) = state.routes.get_by_id(&s.branch_id) {
             let p = escape_label(&route.project_slug);
             let b = escape_label(&route.branch_slug);
             let _ = writeln!(
                 out,
-                "velo_proxy_active_connections{{project=\"{p}\",branch=\"{b}\"}} {}",
+                "kvist_proxy_active_connections{{project=\"{p}\",branch=\"{b}\"}} {}",
                 s.active_connections
             );
         }
@@ -159,16 +159,16 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
 
     let _ = writeln!(
         out,
-        "# HELP velo_proxy_total_connections Cumulative client connections per branch."
+        "# HELP kvist_proxy_total_connections Cumulative client connections per branch."
     );
-    let _ = writeln!(out, "# TYPE velo_proxy_total_connections counter");
+    let _ = writeln!(out, "# TYPE kvist_proxy_total_connections counter");
     for s in &stats {
         if let Some(route) = state.routes.get_by_id(&s.branch_id) {
             let p = escape_label(&route.project_slug);
             let b = escape_label(&route.branch_slug);
             let _ = writeln!(
                 out,
-                "velo_proxy_total_connections{{project=\"{p}\",branch=\"{b}\"}} {}",
+                "kvist_proxy_total_connections{{project=\"{p}\",branch=\"{b}\"}} {}",
                 s.total_connections
             );
         }
@@ -176,16 +176,16 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
 
     let _ = writeln!(
         out,
-        "# HELP velo_proxy_wakes_total Total scale-to-zero wakes per branch."
+        "# HELP kvist_proxy_wakes_total Total scale-to-zero wakes per branch."
     );
-    let _ = writeln!(out, "# TYPE velo_proxy_wakes_total counter");
+    let _ = writeln!(out, "# TYPE kvist_proxy_wakes_total counter");
     for s in &stats {
         if let Some(route) = state.routes.get_by_id(&s.branch_id) {
             let p = escape_label(&route.project_slug);
             let b = escape_label(&route.branch_slug);
             let _ = writeln!(
                 out,
-                "velo_proxy_wakes_total{{project=\"{p}\",branch=\"{b}\"}} {}",
+                "kvist_proxy_wakes_total{{project=\"{p}\",branch=\"{b}\"}} {}",
                 s.wake_count
             );
         }
@@ -193,16 +193,16 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
 
     let _ = writeln!(
         out,
-        "# HELP velo_proxy_last_wake_ms Last wake latency in milliseconds."
+        "# HELP kvist_proxy_last_wake_ms Last wake latency in milliseconds."
     );
-    let _ = writeln!(out, "# TYPE velo_proxy_last_wake_ms gauge");
+    let _ = writeln!(out, "# TYPE kvist_proxy_last_wake_ms gauge");
     for s in &stats {
         if let (Some(ms), Some(route)) = (s.last_wake_ms, state.routes.get_by_id(&s.branch_id)) {
             let p = escape_label(&route.project_slug);
             let b = escape_label(&route.branch_slug);
             let _ = writeln!(
                 out,
-                "velo_proxy_last_wake_ms{{project=\"{p}\",branch=\"{b}\"}} {ms:.3}"
+                "kvist_proxy_last_wake_ms{{project=\"{p}\",branch=\"{b}\"}} {ms:.3}"
             );
         }
     }
@@ -216,24 +216,24 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
         let now = Utc::now();
         let _ = writeln!(
             out,
-            "# HELP velo_backups_ready_total Number of ready full backups per project."
+            "# HELP kvist_backups_ready_total Number of ready full backups per project."
         );
-        let _ = writeln!(out, "# TYPE velo_backups_ready_total gauge");
+        let _ = writeln!(out, "# TYPE kvist_backups_ready_total gauge");
         let _ = writeln!(
             out,
-            "# HELP velo_backup_latest_age_seconds Age in seconds of newest ready backup."
+            "# HELP kvist_backup_latest_age_seconds Age in seconds of newest ready backup."
         );
-        let _ = writeln!(out, "# TYPE velo_backup_latest_age_seconds gauge");
+        let _ = writeln!(out, "# TYPE kvist_backup_latest_age_seconds gauge");
         let _ = writeln!(
             out,
-            "# HELP velo_wal_archive_files Number of archived WAL segments per project."
+            "# HELP kvist_wal_archive_files Number of archived WAL segments per project."
         );
-        let _ = writeln!(out, "# TYPE velo_wal_archive_files gauge");
+        let _ = writeln!(out, "# TYPE kvist_wal_archive_files gauge");
         let _ = writeln!(
             out,
-            "# HELP velo_wal_archive_bytes Total bytes of archived WAL segments per project."
+            "# HELP kvist_wal_archive_bytes Total bytes of archived WAL segments per project."
         );
-        let _ = writeln!(out, "# TYPE velo_wal_archive_bytes gauge");
+        let _ = writeln!(out, "# TYPE kvist_wal_archive_bytes gauge");
 
         for proj in projects {
             let p = escape_label(&proj.slug);
@@ -247,61 +247,65 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
             {
                 let _ = writeln!(
                     out,
-                    "velo_backups_ready_total{{project=\"{p}\"}} {}",
+                    "kvist_backups_ready_total{{project=\"{p}\"}} {}",
                     agg.count
                 );
                 if let Some(latest) = agg.latest {
                     let age = (now - latest).num_seconds().max(0);
                     let _ = writeln!(
                         out,
-                        "velo_backup_latest_age_seconds{{project=\"{p}\"}} {age}"
+                        "kvist_backup_latest_age_seconds{{project=\"{p}\"}} {age}"
                     );
                 }
             }
-            let wal_dir = state.engine.project_wal_archive_dir(&proj.id.to_string());
-            let wal = inspect_wal_archive(&wal_dir).await;
-            let _ = writeln!(
-                out,
-                "velo_wal_archive_files{{project=\"{p}\"}} {}",
-                wal.file_count
-            );
-            let _ = writeln!(
-                out,
-                "velo_wal_archive_bytes{{project=\"{p}\"}} {}",
-                wal.total_bytes
-            );
+            if let Some(ref eng) = state.engine {
+                let wal_dir = eng.project_wal_archive_dir(&proj.id.to_string());
+                let wal = inspect_wal_archive(&wal_dir).await;
+                let _ = writeln!(
+                    out,
+                    "kvist_wal_archive_files{{project=\"{p}\"}} {}",
+                    wal.file_count
+                );
+                let _ = writeln!(
+                    out,
+                    "kvist_wal_archive_bytes{{project=\"{p}\"}} {}",
+                    wal.total_bytes
+                );
+            }
         }
     }
 
-    // 4. Host disk headroom
-    if let Ok(disk) = state.engine.host_disk_usage() {
-        let _ = writeln!(
-            out,
-            "# HELP velo_disk_available_bytes Available bytes on VELO_DATA_DIR filesystem."
-        );
-        let _ = writeln!(out, "# TYPE velo_disk_available_bytes gauge");
-        let _ = writeln!(out, "velo_disk_available_bytes {}", disk.available_bytes);
-        let _ = writeln!(
-            out,
-            "# HELP velo_disk_total_bytes Total bytes on VELO_DATA_DIR filesystem."
-        );
-        let _ = writeln!(out, "# TYPE velo_disk_total_bytes gauge");
-        let _ = writeln!(out, "velo_disk_total_bytes {}", disk.total_bytes);
-        let _ = writeln!(
-            out,
-            "# HELP velo_disk_used_percent Percentage of VELO_DATA_DIR filesystem used."
-        );
-        let _ = writeln!(out, "# TYPE velo_disk_used_percent gauge");
-        let _ = writeln!(out, "velo_disk_used_percent {:.1}", disk.used_percent);
-    }
+    // 4. Host disk headroom & warm pool (Postgres engine mode)
+    if let Some(ref eng) = state.engine {
+        if let Ok(disk) = eng.host_disk_usage() {
+            let _ = writeln!(
+                out,
+                "# HELP kvist_disk_available_bytes Available bytes on KVIST_DATA_DIR filesystem."
+            );
+            let _ = writeln!(out, "# TYPE kvist_disk_available_bytes gauge");
+            let _ = writeln!(out, "kvist_disk_available_bytes {}", disk.available_bytes);
+            let _ = writeln!(
+                out,
+                "# HELP kvist_disk_total_bytes Total bytes on KVIST_DATA_DIR filesystem."
+            );
+            let _ = writeln!(out, "# TYPE kvist_disk_total_bytes gauge");
+            let _ = writeln!(out, "kvist_disk_total_bytes {}", disk.total_bytes);
+            let _ = writeln!(
+                out,
+                "# HELP kvist_disk_used_percent Percentage of KVIST_DATA_DIR filesystem used."
+            );
+            let _ = writeln!(out, "# TYPE kvist_disk_used_percent gauge");
+            let _ = writeln!(out, "kvist_disk_used_percent {:.1}", disk.used_percent);
+        }
 
-    let warm = state.engine.warm_pool_status();
-    let _ = writeln!(
-        out,
-        "# HELP velo_warm_standbys_ready Pre-warmed streaming standbys ready."
-    );
-    let _ = writeln!(out, "# TYPE velo_warm_standbys_ready gauge");
-    let _ = writeln!(out, "velo_warm_standbys_ready {}", warm.ready_standbys);
+        let warm = eng.warm_pool_status();
+        let _ = writeln!(
+            out,
+            "# HELP kvist_warm_standbys_ready Pre-warmed streaming standbys ready."
+        );
+        let _ = writeln!(out, "# TYPE kvist_warm_standbys_ready gauge");
+        let _ = writeln!(out, "kvist_warm_standbys_ready {}", warm.ready_standbys);
+    }
 
     (
         StatusCode::OK,
@@ -321,15 +325,23 @@ async fn deep_health(State(state): State<AppState>) -> Response {
 
     let mut healthy_roots = 0usize;
     for b in &root_branches {
-        if let Some(h) = state.engine.get_handle(&b.id.to_string())
+        if let Some(ref kdb) = state.kvistdb {
+            if kdb.get_handle(&b.id.to_string()).is_some() {
+                healthy_roots += 1;
+            }
+        } else if let Some(ref eng) = state.engine
+            && let Some(h) = eng.get_handle(&b.id.to_string())
             && h.state == BranchLifecycleState::Running
         {
             healthy_roots += 1;
         }
     }
 
-    let disk = state.engine.host_disk_usage().ok();
-    let disk_ok = state.engine.check_disk_headroom().is_ok();
+    let disk = state.engine.as_ref().and_then(|e| e.host_disk_usage().ok());
+    let disk_ok = state
+        .engine
+        .as_ref()
+        .is_none_or(|e| e.check_disk_headroom().is_ok());
     let active_connections: u32 = state
         .routes
         .all_stats()

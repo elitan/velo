@@ -1,4 +1,4 @@
-# Velo v3 — Rust + northstack workspace commands.
+# Kvist v3 — Rust + northstack workspace commands.
 
 set dotenv-load := true
 
@@ -19,7 +19,7 @@ verify:
 ci *args:
     @{{ns}} check --ci {{args}}
 
-# Start local dev environment (api on :3000, proxy on VELO_PROXY_PORT, Vite on :5173).
+# Start local dev environment (api on :3000, proxy on KVIST_PROXY_PORT, Vite on :5173).
 dev *args:
     @{{ns}} dev {{args}}
 
@@ -50,7 +50,7 @@ db-reset:
 
 # Run branching engine + proxy benchmarks against real PostgreSQL.
 bench *args:
-    cargo run --release -p velo-engine --example bench_branching -- {{args}}
+    cargo run --release -p kvist-engine --example bench_branching -- {{args}}
 
 # Run all Rust tests across workspace crates.
 test-rust:

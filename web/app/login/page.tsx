@@ -5,8 +5,8 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { VeloMark } from "@/components/velo/brand";
-import { FormError } from "@/components/velo/confirm-dialog";
+import { KvistMark } from "@/components/kvist/brand";
+import { FormError } from "@/components/kvist/confirm-dialog";
 import LoadingPage from "../loading";
 
 export default function LoginPage() {
@@ -74,15 +74,15 @@ function LoginBody() {
       <div className="w-full max-w-sm rounded-xl border bg-card p-6 shadow-sm">
         <div className="mb-6 flex flex-col gap-2">
           <div className="flex items-center gap-2 font-semibold tracking-tight">
-            <VeloMark className="size-5" />
-            Velo
+            <KvistMark className="size-5" />
+            Kvist
           </div>
           <h1 className="text-lg font-semibold tracking-tight">
             {isFirstRun ? "Create administrator account" : "Sign in"}
           </h1>
           <p className="text-xs text-muted-foreground">
             {isFirstRun
-              ? "Set up the initial admin account to lock down this Velo control plane."
+              ? "Set up the initial admin account to lock down this Kvist control plane."
               : "Authenticate to access branches, SQL editor, backups, and settings."}
           </p>
         </div>

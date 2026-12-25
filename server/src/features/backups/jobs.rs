@@ -1,8 +1,8 @@
 use chrono::{Duration as ChronoDuration, Utc};
+use kvist_core::BranchLifecycleState;
+use kvist_engine::{prune_wal_archive_before, query_archiver_stats};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use velo_core::BranchLifecycleState;
-use velo_engine::{prune_wal_archive_before, query_archiver_stats};
 
 use super::procedures::{create_backup_inner, ensure_backup_policy};
 use super::s3::{delete_backup_from_s3, resolve_s3_storage, sync_wal_dir_to_s3};
@@ -104,10 +104,8 @@ pub async fn run_backup_maintenance(
         } else {
             None
         };
-        if let Some(ref s3) = s3_storage {
-            let wal_dir = state
-                .engine
-                .project_wal_archive_dir(&project.id.to_string());
+        if let (Some(s3), Some(eng)) = (&s3_storage, &state.engine) {
+            let wal_dir = eng.project_wal_archive_dir(&project.id.to_string());
             if let Err(err) = sync_wal_dir_to_s3(s3, project.id, &wal_dir).await {
                 tracing::warn!(project = %project.slug, error = %err, "WAL S3 sync failed");
                 send_alert(
@@ -122,8 +120,8 @@ pub async fn run_backup_maintenance(
         }
 
         // 1c. Check root branch pg_stat_archiver health
-        if let Some(ref root_branch) = root
-            && let Some(h) = state.engine.get_handle(&root_branch.id.to_string())
+        if let (Some(root_branch), Some(eng)) = (&root, &state.engine)
+            && let Some(h) = eng.get_handle(&root_branch.id.to_string())
             && h.state == BranchLifecycleState::Running
             && let Ok(archiver) = query_archiver_stats(h.port).await
             && archiver.failed_count > 0
@@ -229,7 +227,11 @@ pub async fn run_backup_maintenance(
             .await?;
 
             for snap in stale_anchors {
-                let _ = state.engine.delete_snapshot(&snap.slot_id).await;
+                if let Some(vdb) = &state.kvistdb {
+                    let _ = vdb.delete_snapshot(&project.id.to_string(), &snap.slot_id);
+                } else if let Some(eng) = &state.engine {
+                    let _ = eng.delete_snapshot(&snap.slot_id).await;
+                }
                 let _ = sqlx::query!(r#"DELETE FROM snapshots WHERE id = $1"#, snap.id)
                     .execute(&state.db)
                     .await;
@@ -237,11 +239,10 @@ pub async fn run_backup_maintenance(
         }
 
         // 5. Prune WAL files older than the earliest anchor needed to cover `pitr_floor`
-        //    (with a 1h safety buffer), so the oldest part of the PITR window always has
-        //    unbroken WAL from its base backup/snapshot.
-        let wal_dir = state
-            .engine
-            .project_wal_archive_dir(&project.id.to_string());
+        let Some(eng) = &state.engine else {
+            continue;
+        };
+        let wal_dir = eng.project_wal_archive_dir(&project.id.to_string());
         if policy.pitr_retention_hours <= 0 {
             let _ = prune_wal_archive_before(&wal_dir, now).await;
         } else {
@@ -282,13 +283,15 @@ pub async fn run_backup_maintenance(
     }
 
     // Check host disk headroom and alert if low
-    if let Err(err) = state.engine.check_disk_headroom() {
+    if let Some(ref eng) = state.engine
+        && let Err(err) = eng.check_disk_headroom()
+    {
         send_alert(
             &state.config,
             AlertSeverity::Critical,
             "system.low_disk_space",
             &err.to_string(),
-            json!({ "dataDir": state.engine.data_dir().display().to_string() }),
+            json!({ "dataDir": eng.data_dir().display().to_string() }),
         )
         .await;
     }

@@ -1,0 +1,418 @@
+use serde::{Deserialize, Serialize};
+
+use crate::dag::{CommitId, MergeStrategy};
+use crate::error::{Result, StoreError};
+use crate::io::StorageIo;
+use crate::page::checksum64;
+
+pub const WAL_MAGIC: [u8; 4] = *b"VLWL";
+pub const WAL_HEADER_SIZE: usize = 24;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum KvOp {
+    Put { key: Vec<u8>, value: Vec<u8> },
+    Delete { key: Vec<u8> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WalOp {
+    CommitBatch {
+        branch: String,
+        ops: Vec<KvOp>,
+        timestamp_ms: u64,
+        message: String,
+    },
+    CreateBranch {
+        name: String,
+        from_commit: CommitId,
+        timestamp_ms: u64,
+    },
+    DeleteBranch {
+        name: String,
+    },
+    ResetBranch {
+        name: String,
+        to_commit: CommitId,
+    },
+    CreateSnapshot {
+        name: String,
+        commit: CommitId,
+        timestamp_ms: u64,
+    },
+    DeleteSnapshot {
+        name: String,
+    },
+    RestoreSnapshot {
+        snapshot: String,
+        target_branch: String,
+    },
+    MergeBranch {
+        source: String,
+        target: String,
+        strategy: MergeStrategy,
+        timestamp_ms: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct WalRecord {
+    pub lsn: u64,
+    pub op: WalOp,
+}
+
+/// Binary codec for `WalOp` (compact, zero external serializer needed beyond our own framing).
+fn encode_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+fn encode_str(out: &mut Vec<u8>, s: &str) {
+    encode_bytes(out, s.as_bytes());
+}
+
+fn decode_u8(src: &[u8], pos: &mut usize) -> Result<u8> {
+    if *pos + 1 > src.len() {
+        return Err(StoreError::Serialization(
+            "unexpected EOF reading u8".into(),
+        ));
+    }
+    let v = src[*pos];
+    *pos += 1;
+    Ok(v)
+}
+
+fn decode_u32(src: &[u8], pos: &mut usize) -> Result<u32> {
+    if *pos + 4 > src.len() {
+        return Err(StoreError::Serialization(
+            "unexpected EOF reading u32".into(),
+        ));
+    }
+    let v = u32::from_le_bytes(src[*pos..*pos + 4].try_into().unwrap());
+    *pos += 4;
+    Ok(v)
+}
+
+fn decode_u64(src: &[u8], pos: &mut usize) -> Result<u64> {
+    if *pos + 8 > src.len() {
+        return Err(StoreError::Serialization(
+            "unexpected EOF reading u64".into(),
+        ));
+    }
+    let v = u64::from_le_bytes(src[*pos..*pos + 8].try_into().unwrap());
+    *pos += 8;
+    Ok(v)
+}
+
+fn decode_bytes(src: &[u8], pos: &mut usize) -> Result<Vec<u8>> {
+    let len = decode_u32(src, pos)? as usize;
+    if *pos + len > src.len() {
+        return Err(StoreError::Serialization(
+            "unexpected EOF reading bytes".into(),
+        ));
+    }
+    let v = src[*pos..*pos + len].to_vec();
+    *pos += len;
+    Ok(v)
+}
+
+fn decode_str(src: &[u8], pos: &mut usize) -> Result<String> {
+    let b = decode_bytes(src, pos)?;
+    String::from_utf8(b).map_err(|e| StoreError::Serialization(e.to_string()))
+}
+
+pub fn encode_wal_op(op: &WalOp) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    match op {
+        WalOp::CommitBatch {
+            branch,
+            ops,
+            timestamp_ms,
+            message,
+        } => {
+            out.push(1);
+            encode_str(&mut out, branch);
+            out.extend_from_slice(&timestamp_ms.to_le_bytes());
+            encode_str(&mut out, message);
+            out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
+            for kv in ops {
+                match kv {
+                    KvOp::Put { key, value } => {
+                        out.push(1);
+                        encode_bytes(&mut out, key);
+                        encode_bytes(&mut out, value);
+                    }
+                    KvOp::Delete { key } => {
+                        out.push(2);
+                        encode_bytes(&mut out, key);
+                    }
+                }
+            }
+        }
+        WalOp::CreateBranch {
+            name,
+            from_commit,
+            timestamp_ms,
+        } => {
+            out.push(2);
+            encode_str(&mut out, name);
+            out.extend_from_slice(&from_commit.0.to_le_bytes());
+            out.extend_from_slice(&timestamp_ms.to_le_bytes());
+        }
+        WalOp::DeleteBranch { name } => {
+            out.push(3);
+            encode_str(&mut out, name);
+        }
+        WalOp::ResetBranch { name, to_commit } => {
+            out.push(4);
+            encode_str(&mut out, name);
+            out.extend_from_slice(&to_commit.0.to_le_bytes());
+        }
+        WalOp::CreateSnapshot {
+            name,
+            commit,
+            timestamp_ms,
+        } => {
+            out.push(5);
+            encode_str(&mut out, name);
+            out.extend_from_slice(&commit.0.to_le_bytes());
+            out.extend_from_slice(&timestamp_ms.to_le_bytes());
+        }
+        WalOp::DeleteSnapshot { name } => {
+            out.push(6);
+            encode_str(&mut out, name);
+        }
+        WalOp::RestoreSnapshot {
+            snapshot,
+            target_branch,
+        } => {
+            out.push(7);
+            encode_str(&mut out, snapshot);
+            encode_str(&mut out, target_branch);
+        }
+        WalOp::MergeBranch {
+            source,
+            target,
+            strategy,
+            timestamp_ms,
+        } => {
+            out.push(8);
+            encode_str(&mut out, source);
+            encode_str(&mut out, target);
+            let s = match strategy {
+                MergeStrategy::AbortOnConflict => 0u8,
+                MergeStrategy::SourceWins => 1u8,
+                MergeStrategy::TargetWins => 2u8,
+            };
+            out.push(s);
+            out.extend_from_slice(&timestamp_ms.to_le_bytes());
+        }
+    }
+    out
+}
+
+pub fn decode_wal_op(src: &[u8]) -> Result<WalOp> {
+    let mut pos = 0;
+    let tag = decode_u8(src, &mut pos)?;
+    let op = match tag {
+        1 => {
+            let branch = decode_str(src, &mut pos)?;
+            let timestamp_ms = decode_u64(src, &mut pos)?;
+            let message = decode_str(src, &mut pos)?;
+            let n = decode_u32(src, &mut pos)? as usize;
+            let mut ops = Vec::with_capacity(n);
+            for _ in 0..n {
+                match decode_u8(src, &mut pos)? {
+                    1 => {
+                        let key = decode_bytes(src, &mut pos)?;
+                        let value = decode_bytes(src, &mut pos)?;
+                        ops.push(KvOp::Put { key, value });
+                    }
+                    2 => {
+                        let key = decode_bytes(src, &mut pos)?;
+                        ops.push(KvOp::Delete { key });
+                    }
+                    other => {
+                        return Err(StoreError::Serialization(format!(
+                            "unknown KvOp tag {other}"
+                        )));
+                    }
+                }
+            }
+            WalOp::CommitBatch {
+                branch,
+                ops,
+                timestamp_ms,
+                message,
+            }
+        }
+        2 => WalOp::CreateBranch {
+            name: decode_str(src, &mut pos)?,
+            from_commit: CommitId(decode_u64(src, &mut pos)?),
+            timestamp_ms: decode_u64(src, &mut pos)?,
+        },
+        3 => WalOp::DeleteBranch {
+            name: decode_str(src, &mut pos)?,
+        },
+        4 => WalOp::ResetBranch {
+            name: decode_str(src, &mut pos)?,
+            to_commit: CommitId(decode_u64(src, &mut pos)?),
+        },
+        5 => WalOp::CreateSnapshot {
+            name: decode_str(src, &mut pos)?,
+            commit: CommitId(decode_u64(src, &mut pos)?),
+            timestamp_ms: decode_u64(src, &mut pos)?,
+        },
+        6 => WalOp::DeleteSnapshot {
+            name: decode_str(src, &mut pos)?,
+        },
+        7 => WalOp::RestoreSnapshot {
+            snapshot: decode_str(src, &mut pos)?,
+            target_branch: decode_str(src, &mut pos)?,
+        },
+        8 => {
+            let source = decode_str(src, &mut pos)?;
+            let target = decode_str(src, &mut pos)?;
+            let strategy = match decode_u8(src, &mut pos)? {
+                0 => MergeStrategy::AbortOnConflict,
+                1 => MergeStrategy::SourceWins,
+                2 => MergeStrategy::TargetWins,
+                other => {
+                    return Err(StoreError::Serialization(format!(
+                        "unknown MergeStrategy {other}"
+                    )));
+                }
+            };
+            let timestamp_ms = decode_u64(src, &mut pos)?;
+            WalOp::MergeBranch {
+                source,
+                target,
+                strategy,
+                timestamp_ms,
+            }
+        }
+        other => {
+            return Err(StoreError::Serialization(format!(
+                "unknown WalOp tag {other}"
+            )));
+        }
+    };
+    Ok(op)
+}
+
+/// Sequential checksummed Write-Ahead Log with batched group-commit writes.
+pub struct Wal {
+    next_lsn: u64,
+    write_offset: u64,
+}
+
+impl Wal {
+    pub fn new(next_lsn: u64, write_offset: u64) -> Self {
+        Self {
+            next_lsn,
+            write_offset,
+        }
+    }
+
+    pub fn current_lsn(&self) -> u64 {
+        self.next_lsn.saturating_sub(1)
+    }
+
+    pub fn write_offset(&self) -> u64 {
+        self.write_offset
+    }
+
+    /// Append a batch of operations (group commit) in a single sequential write + optional sync.
+    pub fn append_batch(&mut self, io: &dyn StorageIo, ops: &[WalOp], sync: bool) -> Result<u64> {
+        if ops.is_empty() {
+            return Ok(self.current_lsn());
+        }
+        let mut frame_buf = Vec::new();
+        let mut last_lsn = self.current_lsn();
+        for op in ops {
+            let lsn = self.next_lsn;
+            self.next_lsn += 1;
+            last_lsn = lsn;
+
+            let payload = encode_wal_op(op);
+            let mut hdr = [0u8; WAL_HEADER_SIZE];
+            hdr[0..4].copy_from_slice(&WAL_MAGIC);
+            hdr[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            hdr[8..16].copy_from_slice(&lsn.to_le_bytes());
+
+            let mut csum_input = Vec::with_capacity(16 + payload.len());
+            csum_input.extend_from_slice(&hdr[0..16]);
+            csum_input.extend_from_slice(&payload);
+            let csum = checksum64(&csum_input);
+            hdr[16..24].copy_from_slice(&csum.to_le_bytes());
+
+            frame_buf.extend_from_slice(&hdr);
+            frame_buf.extend_from_slice(&payload);
+        }
+
+        io.write_at(self.write_offset, &frame_buf)?;
+        self.write_offset += frame_buf.len() as u64;
+        if sync {
+            io.sync()?;
+        }
+        Ok(last_lsn)
+    }
+
+    /// Truncate WAL after a successful dual-superblock checkpoint.
+    pub fn reset_after_checkpoint(&mut self, io: &dyn StorageIo) -> Result<()> {
+        io.truncate(0)?;
+        io.sync()?;
+        self.write_offset = 0;
+        Ok(())
+    }
+
+    /// Scan all valid records from offset 0, stopping cleanly at any torn/corrupt tail.
+    /// Returns `(valid_records, valid_end_offset)`.
+    pub fn recover(io: &dyn StorageIo) -> Result<(Vec<WalRecord>, u64)> {
+        let total_len = io.len()?;
+        let mut records = Vec::new();
+        let mut off = 0u64;
+        let mut hdr = [0u8; WAL_HEADER_SIZE];
+
+        while off + WAL_HEADER_SIZE as u64 <= total_len {
+            let n = io.read_at(off, &mut hdr)?;
+            if n < WAL_HEADER_SIZE || hdr[0..4] != WAL_MAGIC {
+                break;
+            }
+            let payload_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+            let lsn = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+            let stored_csum = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+
+            if off + WAL_HEADER_SIZE as u64 + payload_len as u64 > total_len {
+                // Torn tail record — stop cleanly.
+                break;
+            }
+            let mut payload = vec![0u8; payload_len];
+            let pn = io.read_at(off + WAL_HEADER_SIZE as u64, &mut payload)?;
+            if pn < payload_len {
+                break;
+            }
+
+            let mut csum_input = Vec::with_capacity(16 + payload_len);
+            csum_input.extend_from_slice(&hdr[0..16]);
+            csum_input.extend_from_slice(&payload);
+            if checksum64(&csum_input) != stored_csum {
+                // Corrupt/torn tail record — stop cleanly.
+                break;
+            }
+
+            let Ok(op) = decode_wal_op(&payload) else {
+                break;
+            };
+            records.push(WalRecord { lsn, op });
+            off += WAL_HEADER_SIZE as u64 + payload_len as u64;
+        }
+
+        // Truncate any torn bytes beyond the last valid record so future appends stay aligned.
+        if off < total_len {
+            io.truncate(off)?;
+            io.sync()?;
+        }
+
+        Ok((records, off))
+    }
+}

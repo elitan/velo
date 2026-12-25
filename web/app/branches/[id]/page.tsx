@@ -1,42 +1,74 @@
+import { useEffect, useRef } from "react";
 import { api, navigate, type PageProps } from "northstack";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { BranchHeader } from "@/components/velo/branch-header";
-import { EventStream } from "@/components/velo/events";
-import { MonitoringTab } from "@/components/velo/monitoring-tab";
-import { OverviewTab } from "@/components/velo/overview-tab";
-import { PanelBoundary, SkeletonRows } from "@/components/velo/panel-boundary";
-import { RolesTab } from "@/components/velo/roles-tab";
-import { SchemaDiffTab } from "@/components/velo/schema-diff-tab";
-import { Page } from "@/components/velo/section";
-import { SnapshotsTab } from "@/components/velo/snapshots-tab";
-import { SqlTab } from "@/components/velo/sql-tab";
-import { TablesTab } from "@/components/velo/tables-tab";
+import { BranchHeader } from "@/components/kvist/branch-header";
+import { EventStream } from "@/components/kvist/events";
+import { GitStudioTab } from "@/components/kvist/git-studio-tab";
+import { MonitoringTab } from "@/components/kvist/monitoring-tab";
+import { OverviewTab } from "@/components/kvist/overview-tab";
+import { PanelBoundary, SkeletonRows } from "@/components/kvist/panel-boundary";
+import { RolesTab } from "@/components/kvist/roles-tab";
+import { SchemaDiffTab } from "@/components/kvist/schema-diff-tab";
+import { Page } from "@/components/kvist/section";
+import { SnapshotsTab } from "@/components/kvist/snapshots-tab";
+import { SqlTab } from "@/components/kvist/sql-tab";
+import { TablesTab } from "@/components/kvist/tables-tab";
 
+// Work with the data, compare it, then run it.
 const TABS = [
   { id: "overview", label: "Overview" },
   { id: "sql", label: "SQL editor" },
   { id: "tables", label: "Tables" },
-  { id: "monitoring", label: "Monitoring" },
+  { id: "git-studio", label: "Git for Data" },
   { id: "schema-diff", label: "Schema diff" },
-  { id: "roles", label: "Roles & DBs" },
   { id: "snapshots", label: "Snapshots" },
+  { id: "monitoring", label: "Monitoring" },
+  { id: "roles", label: "Roles & DBs" },
   { id: "events", label: "Events" },
 ];
+
+// Each tab keeps its place, such as the open table, until the page is reloaded.
+const places = new Map<string, string>();
 
 export default function BranchPage({ params, searchParams }: PageProps<{ id: string }>) {
   const view = api.branches.get.useQuery({ id: params.id });
   const tab = TABS.some((t) => t.id === searchParams.tab) ? searchParams.tab : "overview";
+  const tabBar = useRef<HTMLDivElement>(null);
+
+  useEffect(
+    function revealTab() {
+      // On a small screen the tab from the link can be scrolled out of sight.
+      const bar = tabBar.current;
+      const active = bar?.querySelector<HTMLElement>("[aria-selected=true]");
+      if (bar && active) {
+        bar.scrollTo({ left: active.offsetLeft - (bar.clientWidth - active.offsetWidth) / 2 });
+      }
+    },
+    [tab],
+  );
+
+  function switchTo(next: string) {
+    // Ask the URL, not `tab`: the page can still be rendering the last switch.
+    const from = new URLSearchParams(location.search).get("tab") ?? "overview";
+    // A click reports twice, once for the press and once for the focus.
+    if (next === from) return;
+    places.set(`${params.id} ${from}`, location.search);
+    navigate(places.get(`${params.id} ${next}`) || `?tab=${next}`, { replace: true });
+  }
 
   return (
     <Page>
-      <title>{`${view.branch.name} · Velo`}</title>
+      <title>{`${view.branch.name} · Kvist`}</title>
       <BranchHeader view={view} />
       <Tabs
         value={tab}
-        onValueChange={(next) => navigate(`?tab=${next}`, { replace: true })}
+        onValueChange={switchTo}
         className="gap-6"
       >
-        <div className="-mx-4 overflow-x-auto border-b px-4 pb-[5px] sm:-mx-6 sm:px-6 lg:mx-0 lg:px-0">
+        <div
+          ref={tabBar}
+          className="sticky top-14 z-20 -mx-4 overflow-x-auto border-b bg-background px-4 pb-[5px] sm:-mx-6 sm:px-6 lg:top-0 lg:mx-0 lg:px-0"
+        >
           <TabsList variant="line" className="gap-4">
             {TABS.map(({ id, label }) => (
               <TabsTrigger key={id} value={id} className="px-0.5">
@@ -54,7 +86,7 @@ export default function BranchPage({ params, searchParams }: PageProps<{ id: str
           <OverviewTab view={view} />
         </TabsContent>
         <TabsContent value="sql">
-          <SqlTab view={view} />
+          <SqlTab key={view.branch.id} view={view} />
         </TabsContent>
         <TabsContent value="tables">
           <TablesTab
@@ -72,6 +104,9 @@ export default function BranchPage({ params, searchParams }: PageProps<{ id: str
             view={view}
             location={{ view: searchParams.view, database: searchParams.database }}
           />
+        </TabsContent>
+        <TabsContent value="git-studio">
+          <GitStudioTab view={view} location={{ into: searchParams.into }} />
         </TabsContent>
         <TabsContent value="schema-diff">
           <PanelBoundary fallback={<SkeletonRows rows={6} />}>

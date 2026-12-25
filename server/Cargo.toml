@@ -10,9 +10,10 @@ path = "src/main.rs"
 
 [dependencies]
 northstack.workspace = true
-velo-core.workspace = true
-velo-engine.workspace = true
-velo-proxy.workspace = true
+kvist-core.workspace = true
+kvist-db.workspace = true
+kvist-engine.workspace = true
+kvist-proxy.workspace = true
 
 anyhow.workspace = true
 argon2 = "0.5"

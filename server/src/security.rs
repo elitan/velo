@@ -16,7 +16,7 @@ const MAX_PASSWORD_LEN: usize = 128;
 
 /// Enforce authentication on RPC procedures when `state.config.auth_required` is enabled.
 /// Accepts either a valid `northstack` session cookie (`ctx.user()`) or an active
-/// `Authorization: Bearer velo_...` API key. Returns the actor identifier for audit logs.
+/// `Authorization: Bearer kvist_...` API key. Returns the actor identifier for audit logs.
 pub async fn require_auth(ctx: &Ctx<AppState>) -> RpcResult<String> {
     if let Some(user) = ctx.user() {
         return Ok(user.email.clone());
@@ -36,7 +36,7 @@ pub async fn require_auth(ctx: &Ctx<AppState>) -> RpcResult<String> {
     }
 
     Err(RpcError::unauthorized(
-        "Authentication required. Sign in to Velo first.",
+        "Authentication required. Sign in to Kvist first.",
     ))
 }
 
@@ -140,20 +140,20 @@ pub async fn setup_first_admin(
         &email,
         "auth.setup_admin",
         &email,
-        Some("Created initial Velo administrator account"),
+        Some("Created initial Kvist administrator account"),
     )
     .await;
 
     Ok(email)
 }
 
-/// Optional headless bootstrap: if `VELO_ADMIN_EMAIL` and `VELO_ADMIN_PASSWORD` are set
+/// Optional headless bootstrap: if `KVIST_ADMIN_EMAIL` and `KVIST_ADMIN_PASSWORD` are set
 /// and no users exist yet, seed the initial admin account on startup.
 pub async fn seed_admin_from_env(db: &SqlitePool) -> anyhow::Result<()> {
-    let Ok(email) = std::env::var("VELO_ADMIN_EMAIL") else {
+    let Ok(email) = std::env::var("KVIST_ADMIN_EMAIL") else {
         return Ok(());
     };
-    let Ok(password) = std::env::var("VELO_ADMIN_PASSWORD") else {
+    let Ok(password) = std::env::var("KVIST_ADMIN_PASSWORD") else {
         return Ok(());
     };
     if email.trim().is_empty() || password.is_empty() {
@@ -163,13 +163,13 @@ pub async fn seed_admin_from_env(db: &SqlitePool) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let name = std::env::var("VELO_ADMIN_NAME").ok();
+    let name = std::env::var("KVIST_ADMIN_NAME").ok();
     match setup_first_admin(db, &email, &password, name.as_deref()).await {
         Ok(created) => {
-            tracing::info!(email = %created, "seeded initial admin account from VELO_ADMIN_EMAIL");
+            tracing::info!(email = %created, "seeded initial admin account from KVIST_ADMIN_EMAIL");
             Ok(())
         }
-        Err(err) => anyhow::bail!("failed seeding VELO_ADMIN_EMAIL: {err}"),
+        Err(err) => anyhow::bail!("failed seeding KVIST_ADMIN_EMAIL: {err}"),
     }
 }
 

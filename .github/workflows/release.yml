@@ -47,13 +47,13 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            artifact: velo-linux-x86_64
+            artifact: kvist-linux-x86_64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            artifact: velo-linux-aarch64
+            artifact: kvist-linux-aarch64
           - os: macos-14
             target: aarch64-apple-darwin
-            artifact: velo-macos-aarch64
+            artifact: kvist-macos-aarch64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

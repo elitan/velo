@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
 use chrono::{Duration as ChronoDuration, Utc};
+use kvist_core::{BranchLifecycleState, ComputeRuntime, normalize_slug};
+use kvist_engine::BranchCreateOptions;
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use uuid::Uuid;
-use velo_core::{BranchLifecycleState, ComputeRuntime, normalize_slug};
-use velo_engine::BranchCreateOptions;
 
 use super::types::*;
 use crate::AppState;
@@ -12,7 +12,7 @@ use crate::db::{
     Branch, BranchCloneStrategy, BranchEvent, BranchEventType, BranchStatus, Project,
     ProjectWalLevel, Snapshot,
 };
-use crate::errors::map_velo_err;
+use crate::errors::map_kvist_err;
 use crate::ops::{
     build_branch_route, build_connection_info, ensure_branch_running, from_clone_strategy,
     is_default_project, log_branch_event, to_clone_strategy, to_lifecycle_state, to_wal_level,
@@ -66,14 +66,18 @@ pub async fn list_branches_inner(
         .map(|r| (r.branch_id, r.count))
         .collect();
 
-    let proxy_stats: HashMap<String, velo_proxy::ProxyStats> = state
+    let proxy_stats: HashMap<String, kvist_proxy::ProxyStats> = state
         .routes
         .all_stats()
         .into_iter()
         .map(|s| (s.branch_id.clone(), s))
         .collect();
 
-    let warm_pool = state.engine.warm_pool_status();
+    let warm_pool_parents = state
+        .engine
+        .as_ref()
+        .map(|e| e.warm_pool_status().parent_slot_ids)
+        .unwrap_or_default();
 
     let mut out = Vec::with_capacity(branches.len());
     for branch in branches {
@@ -86,7 +90,7 @@ pub async fn list_branches_inner(
             .and_then(|pid| slug_by_id.get(&pid).cloned());
         let stats = proxy_stats.get(&branch.id.to_string());
         let snapshot_count = snap_counts.get(&branch.id).copied().unwrap_or(0);
-        let warm_standby_ready = warm_pool.parent_slot_ids.contains(&branch.slot_id);
+        let warm_standby_ready = warm_pool_parents.contains(&branch.slot_id);
         let connection = build_connection_info(
             &state.config,
             &project.slug,
@@ -145,7 +149,7 @@ pub async fn create_branch_inner(
         |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
         "-",
     ))
-    .map_err(map_velo_err)?;
+    .map_err(map_kvist_err)?;
 
     let project = sqlx::query_as!(
         Project,
@@ -185,9 +189,12 @@ pub async fn create_branch_inner(
     let auto_scale = input
         .auto_scale_to_zero
         .unwrap_or(project.auto_scale_to_zero);
-    let durable = input
-        .durable
-        .unwrap_or(state.engine.config().default_child_durable);
+    let durable = input.durable.unwrap_or_else(|| {
+        state
+            .engine
+            .as_ref()
+            .is_none_or(|e| e.config().default_child_durable)
+    });
 
     let engine_wal_level = to_wal_level(project.wal_level);
 
@@ -210,16 +217,34 @@ pub async fn create_branch_inner(
         .fetch_optional(&state.db)
         .await?;
 
-        let created = state
-            .engine
-            .create_branch_from_snapshot(
-                &branch_id.to_string(),
-                &snapshot.slot_id,
-                !durable,
-                engine_wal_level,
-            )
-            .await
-            .map_err(map_velo_err)?;
+        let created = if let Some(vdb) = &state.kvistdb {
+            let vc = vdb
+                .create_branch_from_snapshot(
+                    &project.id.to_string(),
+                    &branch_id.to_string(),
+                    &slug,
+                    &snapshot.slot_id,
+                )
+                .await
+                .map_err(map_kvist_err)?;
+            kvist_engine::BranchCreated {
+                slot_id: vc.slot_id,
+                handle: vc.handle,
+                timings: vc.timings,
+                storage_usage: Default::default(),
+            }
+        } else {
+            state
+                .pg_engine()?
+                .create_branch_from_snapshot(
+                    &branch_id.to_string(),
+                    &snapshot.slot_id,
+                    !durable,
+                    engine_wal_level,
+                )
+                .await
+                .map_err(map_kvist_err)?
+        };
         (parent, created)
     } else {
         let parent = match input.parent_branch_id {
@@ -242,51 +267,70 @@ pub async fn create_branch_inner(
             .ok_or_else(|| RpcError::not_found("project has no root branch"))?,
         };
 
-        let strategy = input.strategy.unwrap_or(if project.warm_pool_enabled {
-            BranchCloneStrategy::WarmStandby
+        let created = if let Some(vdb) = &state.kvistdb {
+            let vc = vdb
+                .create_branch(
+                    &project.id.to_string(),
+                    &branch_id.to_string(),
+                    &slug,
+                    &parent.slug,
+                )
+                .await
+                .map_err(map_kvist_err)?;
+            kvist_engine::BranchCreated {
+                slot_id: vc.slot_id,
+                handle: vc.handle,
+                timings: vc.timings,
+                storage_usage: Default::default(),
+            }
         } else {
-            BranchCloneStrategy::CheckpointCow
-        });
+            let eng = state.pg_engine()?;
+            let strategy = input.strategy.unwrap_or(if project.warm_pool_enabled {
+                BranchCloneStrategy::WarmStandby
+            } else {
+                BranchCloneStrategy::CheckpointCow
+            });
 
-        let parent_handle = state.engine.get_handle(&parent.id.to_string());
-        let parent_state = parent_handle
-            .as_ref()
-            .map(|h| h.state)
-            .unwrap_or_else(|| to_lifecycle_state(parent.status));
+            let parent_handle = eng.get_handle(&parent.id.to_string());
+            let parent_state = parent_handle
+                .as_ref()
+                .map(|h| h.state)
+                .unwrap_or_else(|| to_lifecycle_state(parent.status));
 
-        let created = state
-            .engine
-            .create_branch(BranchCreateOptions {
-                branch_id: branch_id.to_string(),
-                parent_slot_id: parent.slot_id.clone(),
-                parent_port: parent_handle
+            let created = eng
+                .create_branch(BranchCreateOptions {
+                    branch_id: branch_id.to_string(),
+                    parent_slot_id: parent.slot_id.clone(),
+                    parent_port: parent_handle
+                        .as_ref()
+                        .map(|h| h.port)
+                        .or_else(|| parent.backend_port.map(|p| p as u16)),
+                    parent_pid: parent_handle.as_ref().map(|h| h.pid),
+                    parent_state,
+                    strategy: to_clone_strategy(strategy),
+                    ephemeral_tuning: !durable,
+                    wal_level: engine_wal_level,
+                })
+                .await
+                .map_err(map_kvist_err)?;
+
+            // Replenish parent's warm standby asynchronously off the critical path!
+            if project.warm_pool_enabled
+                && parent_state == BranchLifecycleState::Running
+                && let Some(p_port) = parent_handle
                     .as_ref()
                     .map(|h| h.port)
-                    .or_else(|| parent.backend_port.map(|p| p as u16)),
-                parent_pid: parent_handle.as_ref().map(|h| h.pid),
-                parent_state,
-                strategy: to_clone_strategy(strategy),
-                ephemeral_tuning: !durable,
-                wal_level: engine_wal_level,
-            })
-            .await
-            .map_err(map_velo_err)?;
-
-        // Replenish parent's warm standby asynchronously off the critical path!
-        if project.warm_pool_enabled
-            && parent_state == BranchLifecycleState::Running
-            && let Some(p_port) = parent_handle
-                .as_ref()
-                .map(|h| h.port)
-                .or_else(|| parent.backend_port.map(|p| p as u16))
-        {
-            state.engine.spawn_warm_standby_replenish(
-                parent.slot_id.clone(),
-                p_port,
-                parent_handle.as_ref().map(|h| h.pid),
-                engine_wal_level,
-            );
-        }
+                    .or_else(|| parent.backend_port.map(|p| p as u16))
+            {
+                eng.spawn_warm_standby_replenish(
+                    parent.slot_id.clone(),
+                    p_port,
+                    parent_handle.as_ref().map(|h| h.pid),
+                    engine_wal_level,
+                );
+            }
+            created
+        };
 
         (Some(parent), created)
     };
@@ -355,11 +399,20 @@ pub async fn create_branch_inner(
 
     // Measure logical disk usage asynchronously off the hot path
     let bg_engine = state.engine.clone();
+    let bg_kvistdb = state.kvistdb.clone();
     let bg_db = state.db.clone();
     let bg_slot = branch.slot_id.clone();
+    let bg_pid = project.id.to_string();
     let bg_bid = branch.id;
     tokio::spawn(async move {
-        if let Ok(usage) = bg_engine.disk_usage(&bg_slot).await {
+        let usage = if let Some(vdb) = bg_kvistdb {
+            Some(vdb.disk_usage(&bg_pid))
+        } else if let Some(eng) = bg_engine {
+            eng.disk_usage(&bg_slot).await.ok()
+        } else {
+            None
+        };
+        if let Some(usage) = usage {
             let bytes = usage.logical_bytes as i64;
             let _ = sqlx::query!(
                 r#"UPDATE branches SET logical_bytes = $1 WHERE id = $2"#,
@@ -387,11 +440,13 @@ pub async fn freeze(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<Branc
     ensure!(!branch.is_root, "cannot freeze the root branch");
 
     let started = std::time::Instant::now();
-    ctx.state
-        .engine
-        .freeze_branch(&branch.id.to_string())
-        .await
-        .map_err(map_velo_err)?;
+    if ctx.state.kvistdb.is_none() {
+        ctx.state
+            .pg_engine()?
+            .freeze_branch(&branch.id.to_string())
+            .await
+            .map_err(map_kvist_err)?;
+    }
     let freeze_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
     let now = Utc::now();
@@ -432,7 +487,7 @@ pub async fn wake(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<WakeBra
     let started = std::time::Instant::now();
     let _port = ensure_branch_running(&ctx.state, input.id)
         .await
-        .map_err(map_velo_err)?;
+        .map_err(map_kvist_err)?;
     let wake_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
     let view = build_branch_view(&ctx.state, input.id).await?;
     Ok(WakeBranchOutput {
@@ -450,11 +505,15 @@ pub async fn stop(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<BranchV
     ensure!(!branch.is_root, "cannot stop the root branch");
 
     let started = std::time::Instant::now();
-    ctx.state
-        .engine
-        .stop_branch(&branch.id.to_string())
-        .await
-        .map_err(map_velo_err)?;
+    if let Some(vdb) = &ctx.state.kvistdb {
+        vdb.stop_listener(&branch.id.to_string());
+    } else {
+        ctx.state
+            .pg_engine()?
+            .stop_branch(&branch.id.to_string())
+            .await
+            .map_err(map_kvist_err)?;
+    }
     let stop_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
 
     let now = Utc::now();
@@ -527,9 +586,73 @@ pub async fn reset_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<
         .await?
         .ok_or_else(|| RpcError::not_found("parent branch not found"))?;
 
+    if let Some(vdb) = &state.kvistdb {
+        let reset_ms = vdb
+            .reset_branch(&branch.project_id.to_string(), &branch.slug, &parent.slug)
+            .await
+            .map_err(map_kvist_err)?;
+        let (port, _) = vdb
+            .ensure_branch_port(
+                &branch.project_id.to_string(),
+                &branch.id.to_string(),
+                &branch.slug,
+            )
+            .await
+            .map_err(map_kvist_err)?;
+        let now = Utc::now();
+        let status = BranchStatus::Running;
+        let port_i64 = i64::from(port);
+        sqlx::query!(
+            r#"UPDATE branches
+           SET slot_id = $1, status = $2, backend_port = $3, last_create_ms = $4,
+               last_active_at = $5, updated_at = $5
+           WHERE id = $6"#,
+            branch.slot_id,
+            status,
+            port_i64,
+            reset_ms,
+            now,
+            branch.id
+        )
+        .execute(&state.db)
+        .await?;
+        state.routes.update_backend(
+            &branch.id.to_string(),
+            port,
+            BranchLifecycleState::Running,
+            None,
+        );
+        log_branch_event(
+            &state.db,
+            branch.project_id,
+            Some(branch.id),
+            &branch.slug,
+            BranchEventType::Reset,
+            Some("kvistdb_cow_dag"),
+            Some(reset_ms),
+            Some(&format!(
+                "Atomically reset '{}' to '{}' in {:.3}ms (O(1) DAG pointer swap)",
+                branch.slug, parent.slug, reset_ms
+            )),
+        )
+        .await;
+        let view = build_branch_view(state, branch.id).await?;
+        return Ok(ResetBranchOutput {
+            branch: view,
+            timings: kvist_core::PhaseTimings {
+                storage_driver: vdb.driver_name().into(),
+                strategy: "kvistdb_cow_dag".into(),
+                clone_ms: reset_ms,
+                total_ms: reset_ms,
+                ..Default::default()
+            },
+        });
+    }
+
+    let eng = state.pg_engine()?;
     let old_slot = branch.slot_id.clone();
-    let old_handle = state.engine.get_handle(&branch.id.to_string());
-    let parent_handle = state.engine.get_handle(&parent.id.to_string());
+    let old_handle = eng.get_handle(&branch.id.to_string());
+    let parent_handle = eng.get_handle(&parent.id.to_string());
     let parent_state = parent_handle
         .as_ref()
         .map(|h| h.state)
@@ -545,8 +668,7 @@ pub async fn reset_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<
     let engine_wal_level = to_wal_level(project_wal_level);
 
     // Boot replacement slot FIRST, then atomically swap SQLite + proxy route!
-    let created = state
-        .engine
+    let created = eng
         .create_branch(BranchCreateOptions {
             branch_id: branch.id.to_string(),
             parent_slot_id: parent.slot_id.clone(),
@@ -556,12 +678,12 @@ pub async fn reset_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<
                 .or_else(|| parent.backend_port.map(|p| p as u16)),
             parent_pid: parent_handle.as_ref().map(|h| h.pid),
             parent_state,
-            strategy: velo_core::CloneStrategy::WarmStandby,
+            strategy: kvist_core::CloneStrategy::WarmStandby,
             ephemeral_tuning: !branch.durable,
             wal_level: engine_wal_level,
         })
         .await
-        .map_err(map_velo_err)?;
+        .map_err(map_kvist_err)?;
 
     let now = Utc::now();
     let status = BranchStatus::Running;
@@ -590,7 +712,7 @@ pub async fn reset_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<
     );
 
     // Tear down old slot asynchronously after proxy swap is complete
-    let bg_engine = state.engine.clone();
+    let bg_engine = eng.clone();
     tokio::spawn(async move {
         if let Some(old_h) = old_handle {
             let _ = bg_engine.runtime().stop(&old_h).await;
@@ -608,7 +730,7 @@ pub async fn reset_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<
             .map(|h| h.port)
             .or_else(|| parent.backend_port.map(|p| p as u16))
     {
-        state.engine.spawn_warm_standby_replenish(
+        eng.spawn_warm_standby_replenish(
             parent.slot_id.clone(),
             p_port,
             parent_handle.as_ref().map(|h| h.pid),
@@ -724,11 +846,12 @@ pub async fn set_durable(
     .execute(&ctx.state.db)
     .await?;
 
-    // If the branch is currently running, restart it cleanly so `fsync` takes effect immediately.
-    if let Some(h) = ctx.state.engine.get_handle(&branch.id.to_string())
+    // If the branch is currently running on external Postgres, restart it cleanly so `fsync` takes effect immediately.
+    if let Some(ref eng) = ctx.state.engine
+        && let Some(h) = eng.get_handle(&branch.id.to_string())
         && h.state == BranchLifecycleState::Running
     {
-        let _ = ctx.state.engine.stop_branch(&branch.id.to_string()).await;
+        let _ = eng.stop_branch(&branch.id.to_string()).await;
         let _ = ensure_branch_running(&ctx.state, branch.id).await;
     }
 
@@ -795,14 +918,25 @@ pub async fn delete_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult
     .await?;
 
     state.routes.remove(&branch.id.to_string());
-    state
-        .engine
-        .delete_branch(&branch.id.to_string(), &branch.slot_id)
+    if let Some(vdb) = &state.kvistdb {
+        vdb.delete_branch(
+            &branch.project_id.to_string(),
+            &branch.id.to_string(),
+            &branch.slug,
+        )
         .await
-        .map_err(map_velo_err)?;
-
-    for snap in snaps {
-        let _ = state.engine.delete_snapshot(&snap.slot_id).await;
+        .map_err(map_kvist_err)?;
+        for snap in snaps {
+            let _ = vdb.delete_snapshot(&branch.project_id.to_string(), &snap.slot_id);
+        }
+    } else {
+        let eng = state.pg_engine()?;
+        eng.delete_branch(&branch.id.to_string(), &branch.slot_id)
+            .await
+            .map_err(map_kvist_err)?;
+        for snap in snaps {
+            let _ = eng.delete_snapshot(&snap.slot_id).await;
+        }
     }
 
     let deleted = sqlx::query!(r#"DELETE FROM branches WHERE id = $1"#, branch.id)
@@ -899,11 +1033,11 @@ async fn build_branch_view(state: &AppState, branch_id: Uuid) -> RpcResult<Branc
         .all_stats()
         .into_iter()
         .find(|s| s.branch_id == branch.id.to_string());
-    let warm_standby_ready = state
-        .engine
-        .warm_pool_status()
-        .parent_slot_ids
-        .contains(&branch.slot_id);
+    let warm_standby_ready = state.engine.as_ref().is_some_and(|e| {
+        e.warm_pool_status()
+            .parent_slot_ids
+            .contains(&branch.slot_id)
+    });
     let connection = build_connection_info(
         &state.config,
         &project.slug,
@@ -922,5 +1056,213 @@ async fn build_branch_view(state: &AppState, branch_id: Uuid) -> RpcResult<Branc
         warm_standby_ready,
         connection,
         branch,
+    })
+}
+
+pub async fn commit_dag(ctx: Ctx<AppState>, input: CommitDagInput) -> RpcResult<CommitDagOutput> {
+    require_auth(&ctx).await?;
+    let Some(vdb) = ctx.state.kvistdb.as_ref() else {
+        return Ok(CommitDagOutput {
+            available: false,
+            commits: Vec::new(),
+        });
+    };
+    let (commits, branches) = vdb
+        .commit_dag(&input.project_id.to_string())
+        .map_err(map_kvist_err)?;
+
+    let mut heads_by_commit: HashMap<u64, Vec<String>> = HashMap::new();
+    for b in branches {
+        heads_by_commit.entry(b.head.0).or_default().push(b.name);
+    }
+    let mut views: Vec<DagCommitView> = commits
+        .into_iter()
+        .map(|c| {
+            let mut heads = heads_by_commit.remove(&c.id.0).unwrap_or_default();
+            heads.sort();
+            DagCommitView {
+                id: c.id.0 as i64,
+                parent: c.parent.map(|p| p.0 as i64),
+                second_parent: c.second_parent.map(|p| p.0 as i64),
+                timestamp_ms: c.timestamp_ms as i64,
+                message: c.message,
+                branch_heads: heads,
+            }
+        })
+        .collect();
+    views.sort_by_key(|v| std::cmp::Reverse(v.id));
+    views.truncate(80);
+
+    Ok(CommitDagOutput {
+        available: true,
+        commits: views,
+    })
+}
+
+pub async fn data_diff(ctx: Ctx<AppState>, input: DataDiffInput) -> RpcResult<DataDiffOutput> {
+    require_auth(&ctx).await?;
+    let src = sqlx::query_as!(
+        Branch,
+        r#"SELECT * FROM branches WHERE id = $1"#,
+        input.source_branch_id
+    )
+    .fetch_optional(&ctx.state.db)
+    .await?
+    .ok_or_else(|| RpcError::not_found("source branch not found"))?;
+    let tgt = sqlx::query_as!(
+        Branch,
+        r#"SELECT * FROM branches WHERE id = $1"#,
+        input.target_branch_id
+    )
+    .fetch_optional(&ctx.state.db)
+    .await?
+    .ok_or_else(|| RpcError::not_found("target branch not found"))?;
+    ensure!(
+        src.project_id == tgt.project_id,
+        "branches must belong to the same project"
+    );
+
+    let Some(vdb) = ctx.state.kvistdb.as_ref() else {
+        return Ok(DataDiffOutput {
+            available: false,
+            source_slug: src.slug,
+            target_slug: tgt.slug,
+            duration_ms: 0.0,
+            rows: Vec::new(),
+            schema_merges: 0,
+            column_merges: 0,
+            conflicts: Vec::new(),
+        });
+    };
+
+    let t0 = std::time::Instant::now();
+    let pid = src.project_id.to_string();
+    let rows = vdb
+        .sql_data_diff(&pid, &tgt.slug, &src.slug)
+        .map_err(map_kvist_err)?;
+    let (schema_merges, column_merges, conflicts) = vdb
+        .preview_sql_merge(&pid, &src.slug, &tgt.slug)
+        .map_err(map_kvist_err)?;
+    let duration_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+
+    Ok(DataDiffOutput {
+        available: true,
+        source_slug: src.slug,
+        target_slug: tgt.slug,
+        duration_ms,
+        rows: rows
+            .into_iter()
+            .take(500)
+            .map(|r| DataDiffRowView {
+                kind: r.kind,
+                table_name: r.table_name,
+                change: r.change,
+                old_value: r.old_value,
+                new_value: r.new_value,
+            })
+            .collect(),
+        schema_merges: schema_merges as i64,
+        column_merges: column_merges as i64,
+        conflicts: conflicts
+            .into_iter()
+            .map(|c| MergeConflictView {
+                kind: c.kind,
+                table_name: c.table_name,
+                key_desc: c.key_desc,
+                base_value: c.base_value,
+                target_value: c.target_value,
+                source_value: c.source_value,
+            })
+            .collect(),
+    })
+}
+
+pub async fn merge(ctx: Ctx<AppState>, input: MergeBranchInput) -> RpcResult<MergeBranchOutput> {
+    let actor = require_auth(&ctx).await?;
+    let src = sqlx::query_as!(
+        Branch,
+        r#"SELECT * FROM branches WHERE id = $1"#,
+        input.source_branch_id
+    )
+    .fetch_optional(&ctx.state.db)
+    .await?
+    .ok_or_else(|| RpcError::not_found("source branch not found"))?;
+    let tgt = sqlx::query_as!(
+        Branch,
+        r#"SELECT * FROM branches WHERE id = $1"#,
+        input.target_branch_id
+    )
+    .fetch_optional(&ctx.state.db)
+    .await?
+    .ok_or_else(|| RpcError::not_found("target branch not found"))?;
+    ensure!(
+        src.project_id == tgt.project_id,
+        "branches must belong to the same project"
+    );
+    ensure!(src.id != tgt.id, "cannot merge a branch into itself");
+
+    let vdb = ctx.state.kvistdb.as_ref().ok_or_else(|| {
+        RpcError::bad_request("native 3-way branch merge requires KVIST_ENGINE=kvistdb")
+    })?;
+
+    let strategy = match input.strategy.as_deref().unwrap_or("abort") {
+        "source" => kvist_db::MergeStrategy::SourceWins,
+        "target" => kvist_db::MergeStrategy::TargetWins,
+        _ => kvist_db::MergeStrategy::AbortOnConflict,
+    };
+
+    let t0 = std::time::Instant::now();
+    let rep = vdb
+        .sql_merge(&src.project_id.to_string(), &src.slug, &tgt.slug, strategy)
+        .map_err(map_kvist_err)?;
+    let duration_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+
+    let detail = format!(
+        "3-way merged '{}' into '{}' ({} changes, {} schema merges, {} column merges)",
+        src.slug, tgt.slug, rep.applied, rep.schema_merges, rep.column_merges
+    );
+    log_branch_event(
+        &ctx.state.db,
+        tgt.project_id,
+        Some(tgt.id),
+        &tgt.slug,
+        BranchEventType::Reset,
+        Some("kvistdb_3way_merge"),
+        Some(duration_ms),
+        Some(&detail),
+    )
+    .await;
+
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "branches.merge",
+        &tgt.slug,
+        Some(&format!("from={}", src.slug)),
+    )
+    .await;
+
+    if let Some(rt) = ctx.realtime() {
+        rt.invalidate_many(["branches", "projects", "system"]);
+    }
+
+    Ok(MergeBranchOutput {
+        new_commit: rep.new_commit as i64,
+        applied: rep.applied as i64,
+        schema_merges: rep.schema_merges as i64,
+        column_merges: rep.column_merges as i64,
+        conflicts: rep
+            .conflicts
+            .into_iter()
+            .map(|c| MergeConflictView {
+                kind: c.kind,
+                table_name: c.table_name,
+                key_desc: c.key_desc,
+                base_value: c.base_value,
+                target_value: c.target_value,
+                source_value: c.source_value,
+            })
+            .collect(),
+        duration_ms,
     })
 }

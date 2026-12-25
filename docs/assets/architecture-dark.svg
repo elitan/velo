@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="470" viewBox="0 0 960 470" role="img" aria-label="Architecture: clients reach one Velo process, which routes to one Postgres process per branch, all on shared copy-on-write storage." font-family="-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,&quot;Noto Sans&quot;,Helvetica,Arial,sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="470" viewBox="0 0 960 470" role="img" aria-label="Architecture: clients reach one Kvist process, which routes to one Postgres process per branch, all on shared copy-on-write storage." font-family="-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,&quot;Noto Sans&quot;,Helvetica,Arial,sans-serif">
 <text x="0" y="14" fill="#9aa4af" font-size="13" text-anchor="start" font-weight="400">Clients</text>
-<text x="270" y="14" fill="#9aa4af" font-size="13" text-anchor="start" font-weight="400">One Velo process</text>
+<text x="270" y="14" fill="#9aa4af" font-size="13" text-anchor="start" font-weight="400">One Kvist process</text>
 <text x="680" y="14" fill="#9aa4af" font-size="13" text-anchor="start" font-weight="400">One Postgres per branch</text>
 <rect x="0.5" y="60.5" width="179" height="75" rx="8" fill="#12171f" stroke="#2b323c" />
 <text x="18" y="92" fill="#f0f3f6" font-size="14" text-anchor="start" font-weight="600">Any Postgres client</text>

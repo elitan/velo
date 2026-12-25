@@ -5,8 +5,8 @@ import { Suspense } from "react";
 import type { LayoutProps } from "northstack";
 import { Toaster } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { AppShell } from "@/components/velo/app-shell";
-import { DialogProvider } from "@/components/velo/dialogs";
+import { AppShell } from "@/components/kvist/app-shell";
+import { DialogProvider } from "@/components/kvist/dialogs";
 import LoadingPage from "./loading";
 
 export default function RootLayout({ children }: LayoutProps) {

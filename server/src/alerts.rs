@@ -8,7 +8,7 @@ use hmac::{Hmac, Mac};
 use serde::Serialize;
 use sha2::Sha256;
 
-use crate::state::VeloRuntimeConfig;
+use crate::state::KvistRuntimeConfig;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -31,10 +31,10 @@ struct AlertPayload<'a> {
     metadata: serde_json::Value,
 }
 
-/// Send an operational alert to `VELO_ALERT_WEBHOOK_URL` if configured.
-/// Signs the JSON body with `X-Velo-Signature-256: sha256=<hex>` when `VELO_ALERT_WEBHOOK_SECRET` is set.
+/// Send an operational alert to `KVIST_ALERT_WEBHOOK_URL` if configured.
+/// Signs the JSON body with `X-Kvist-Signature-256: sha256=<hex>` when `KVIST_ALERT_WEBHOOK_SECRET` is set.
 pub async fn send_alert(
-    config: &VeloRuntimeConfig,
+    config: &KvistRuntimeConfig,
     severity: AlertSeverity,
     event: &str,
     message: &str,
@@ -46,7 +46,7 @@ pub async fn send_alert(
 
     let payload = AlertPayload {
         timestamp: Utc::now().to_rfc3339(),
-        service: "velo",
+        service: "kvist",
         severity,
         event,
         message,
@@ -67,14 +67,14 @@ pub async fn send_alert(
     let mut req = client
         .post(url)
         .header("content-type", "application/json")
-        .header("user-agent", "velo-alerts/0.3");
+        .header("user-agent", "kvist-alerts/0.3");
 
     if let Some(ref secret) = config.alert_webhook_secret
         && let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes())
     {
         mac.update(&body);
         let sig = hex::encode(mac.finalize().into_bytes());
-        req = req.header("x-velo-signature-256", format!("sha256={sig}"));
+        req = req.header("x-kvist-signature-256", format!("sha256={sig}"));
     }
 
     match req.body(body).send().await {

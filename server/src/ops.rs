@@ -1,18 +1,21 @@
-//! Shared control-plane orchestration bridging SQLite, `VeloEngine`, and `velo-proxy`.
+//! Shared control-plane orchestration bridging SQLite, `KvistEngine`, and `kvist-proxy`.
 
 use std::collections::HashSet;
 
 use chrono::Utc;
+use kvist_core::{
+    BranchLifecycleState, CloneStrategy, ComputeRuntime, KvistError, Result, WalLevel,
+};
+use kvist_proxy::BranchRoute;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use ts_rs::TS;
 use uuid::Uuid;
-use velo_core::{BranchLifecycleState, CloneStrategy, ComputeRuntime, Result, VeloError, WalLevel};
-use velo_proxy::BranchRoute;
 
 use crate::db::{
     Branch, BranchCloneStrategy, BranchEventType, BranchStatus, Project, ProjectWalLevel,
 };
+use crate::state::{AppState, KvistRuntimeConfig};
 
 pub fn to_wal_level(level: ProjectWalLevel) -> WalLevel {
     match level {
@@ -20,7 +23,6 @@ pub fn to_wal_level(level: ProjectWalLevel) -> WalLevel {
         ProjectWalLevel::Logical => WalLevel::Logical,
     }
 }
-use crate::state::{AppState, VeloRuntimeConfig};
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -37,7 +39,7 @@ pub struct BranchConnectionInfo {
 }
 
 pub fn build_connection_info(
-    config: &VeloRuntimeConfig,
+    config: &KvistRuntimeConfig,
     project_slug: &str,
     branch_slug: &str,
     database: &str,
@@ -143,10 +145,31 @@ pub async fn is_default_project(db: &SqlitePool, project_id: Uuid) -> bool {
 pub async fn ensure_branch_running(state: &AppState, branch_id: Uuid) -> Result<u16> {
     let bid = branch_id.to_string();
 
+    if let Some(vdb) = &state.kvistdb {
+        if let Some(handle) = vdb.get_handle(&bid) {
+            return Ok(handle.port);
+        }
+        let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, branch_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| KvistError::Runtime(format!("db error: {e}")))?
+            .ok_or_else(|| KvistError::NotFound(format!("branch {branch_id} not found")))?;
+        let (port, wake_ms) = vdb
+            .ensure_branch_port(&branch.project_id.to_string(), &bid, &branch.slug)
+            .await?;
+        mark_branch_running(state, branch_id, port, Some(wake_ms), true).await?;
+        return Ok(port);
+    }
+
+    let engine = state
+        .engine
+        .as_ref()
+        .ok_or_else(|| KvistError::Runtime("no database engine configured".into()))?;
+
     // Fast path: already running and alive
-    if let Some(handle) = state.engine.get_handle(&bid)
+    if let Some(handle) = engine.get_handle(&bid)
         && handle.state == BranchLifecycleState::Running
-        && state.engine.runtime().is_alive(&handle).await
+        && engine.runtime().is_alive(&handle).await
     {
         return Ok(handle.port);
     }
@@ -158,16 +181,14 @@ pub async fn ensure_branch_running(state: &AppState, branch_id: Uuid) -> Result<
     };
 
     // Re-check under per-branch wake lock in case another caller just woke it
-    if let Some(handle) = state.engine.get_handle(&bid) {
-        if handle.state == BranchLifecycleState::Running
-            && state.engine.runtime().is_alive(&handle).await
+    if let Some(handle) = engine.get_handle(&bid) {
+        if handle.state == BranchLifecycleState::Running && engine.runtime().is_alive(&handle).await
         {
             return Ok(handle.port);
         }
-        if handle.state == BranchLifecycleState::Frozen
-            && state.engine.runtime().is_alive(&handle).await
+        if handle.state == BranchLifecycleState::Frozen && engine.runtime().is_alive(&handle).await
         {
-            let (thawed, wake_ms) = state.engine.thaw_branch(&bid).await?;
+            let (thawed, wake_ms) = engine.thaw_branch(&bid).await?;
             mark_branch_running(state, branch_id, thawed.port, Some(wake_ms), true).await?;
             return Ok(thawed.port);
         }
@@ -176,8 +197,8 @@ pub async fn ensure_branch_running(state: &AppState, branch_id: Uuid) -> Result<
     let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, branch_id)
         .fetch_optional(&state.db)
         .await
-        .map_err(|e| VeloError::Runtime(format!("db error: {e}")))?
-        .ok_or_else(|| VeloError::NotFound(format!("branch {branch_id} not found")))?;
+        .map_err(|e| KvistError::Runtime(format!("db error: {e}")))?
+        .ok_or_else(|| KvistError::NotFound(format!("branch {branch_id} not found")))?;
 
     let wal_level = sqlx::query_scalar!(
         r#"SELECT wal_level AS "wal_level: ProjectWalLevel" FROM projects WHERE id = $1"#,
@@ -185,22 +206,17 @@ pub async fn ensure_branch_running(state: &AppState, branch_id: Uuid) -> Result<
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(|e| VeloError::Runtime(format!("db error: {e}")))?
+    .map_err(|e| KvistError::Runtime(format!("db error: {e}")))?
     .unwrap_or(ProjectWalLevel::Replica);
 
     let wal_dir = if branch.is_root {
-        Some(
-            state
-                .engine
-                .project_wal_archive_dir(&branch.project_id.to_string()),
-        )
+        Some(engine.project_wal_archive_dir(&branch.project_id.to_string()))
     } else {
         None
     };
 
     let ephemeral = !branch.is_root && !branch.durable;
-    let (handle, wake_ms) = state
-        .engine
+    let (handle, wake_ms) = engine
         .start_existing_branch_with_wal(
             &bid,
             &branch.slot_id,
@@ -237,7 +253,7 @@ async fn mark_branch_running(
     )
     .execute(&state.db)
     .await
-    .map_err(|e| VeloError::Runtime(format!("db error updating branch state: {e}")))?;
+    .map_err(|e| KvistError::Runtime(format!("db error updating branch state: {e}")))?;
 
     state.routes.update_backend(
         &branch_id.to_string(),
@@ -315,11 +331,84 @@ pub async fn log_branch_event(
 /// On server startup:
 /// 1. Ensure the template PostgreSQL cluster exists (once per PG version).
 /// 2. If no project exists yet, create a ready-to-use `default` project with a live `main` branch.
-/// 3. Reconcile persisted branches into `velo-proxy`'s in-memory route table:
+/// 3. Reconcile persisted branches into `kvist-proxy`'s in-memory route table:
 ///    - Root branches boot immediately so the primary DB is always warm & streaming a warm standby.
 ///    - Non-root branches start in `stopped` state (scale-to-zero) and auto-wake in ~20ms on first SQL/proxy hit!
 pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
-    state.engine.ensure_template_cluster().await?;
+    if let Some(vdb) = &state.kvistdb {
+        let projects =
+            sqlx::query_as!(Project, r#"SELECT * FROM projects ORDER BY created_at ASC"#)
+                .fetch_all(&state.db)
+                .await?;
+
+        if projects.is_empty() {
+            tracing::info!("bootstrapping initial default project and main branch on KvistDB");
+            let _ = crate::features::projects::create_project_inner(
+                state,
+                "Default",
+                Some("default"),
+                true,
+                ProjectWalLevel::Replica,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        for (idx, project) in projects.iter().enumerate() {
+            let is_default = idx == 0;
+            let branches = sqlx::query_as!(
+                Branch,
+                r#"SELECT * FROM branches WHERE project_id = $1 ORDER BY is_root DESC, created_at ASC"#,
+                project.id
+            )
+            .fetch_all(&state.db)
+            .await?;
+
+            for mut branch in branches {
+                match vdb
+                    .ensure_branch_port(
+                        &project.id.to_string(),
+                        &branch.id.to_string(),
+                        &branch.slug,
+                    )
+                    .await
+                {
+                    Ok((port, wake_ms)) => {
+                        branch.status = BranchStatus::Running;
+                        branch.backend_port = Some(i64::from(port));
+                        let status = BranchStatus::Running;
+                        let port_i64 = i64::from(port);
+                        let now = Utc::now();
+                        let _ = sqlx::query!(
+                            r#"UPDATE branches SET status = $1, backend_port = $2, last_wake_ms = $3, updated_at = $4 WHERE id = $5"#,
+                            status,
+                            port_i64,
+                            wake_ms,
+                            now,
+                            branch.id
+                        )
+                        .execute(&state.db)
+                        .await;
+                        let route = build_branch_route(project, &branch, is_default);
+                        state.routes.upsert(route);
+                        if is_default && branch.is_root {
+                            state.routes.set_default_branch(Some(branch.id.to_string()));
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(branch = %branch.slug, error = %err, "failed opening KvistDB branch on startup");
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let engine = state
+        .engine
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("no database engine configured"))?;
+    engine.ensure_template_cluster().await?;
 
     let projects = sqlx::query_as!(Project, r#"SELECT * FROM projects ORDER BY created_at ASC"#)
         .fetch_all(&state.db)
@@ -349,7 +438,7 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
         .await?;
 
         for mut branch in branches {
-            let slot_exists = state.engine.slot_pgdata_path(&branch.slot_id).exists();
+            let slot_exists = engine.slot_pgdata_path(&branch.slot_id).exists();
             if !slot_exists {
                 let status = BranchStatus::Error;
                 let now = Utc::now();
@@ -365,12 +454,9 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
             }
 
             if branch.is_root {
-                let wal_dir = state
-                    .engine
-                    .project_wal_archive_dir(&project.id.to_string());
+                let wal_dir = engine.project_wal_archive_dir(&project.id.to_string());
                 let wal_level = to_wal_level(project.wal_level);
-                match state
-                    .engine
+                match engine
                     .start_existing_branch_with_wal(
                         &branch.id.to_string(),
                         &branch.slot_id,
@@ -405,7 +491,7 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
                         }
 
                         if project.warm_pool_enabled {
-                            state.engine.spawn_warm_standby_replenish(
+                            engine.spawn_warm_standby_replenish(
                                 branch.slot_id.clone(),
                                 handle.port,
                                 Some(handle.pid),
@@ -452,10 +538,7 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
         .unwrap_or_default()
         .into_iter()
         .collect();
-    let gc = state
-        .engine
-        .gc_orphan_storage(&live_slots, &live_snapshots)
-        .await;
+    let gc = engine.gc_orphan_storage(&live_slots, &live_snapshots).await;
     if gc.removed_slots > 0 || gc.removed_snapshots > 0 {
         tracing::info!(
             removed_slots = gc.removed_slots,

@@ -1,4 +1,4 @@
-//! Bearer API key management for Velo's public `/api/v1` REST API.
+//! Bearer API key management for Kvist's public `/api/v1` REST API.
 
 mod procedures;
 pub mod types;

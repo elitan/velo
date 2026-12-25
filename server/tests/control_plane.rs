@@ -1,15 +1,15 @@
 //! End-to-end HTTP control-plane integration tests through the real `northstack` router
-//! backed by real PostgreSQL 18 branches via `velo-engine` and `velo-proxy`.
+//! backed by real PostgreSQL 18 branches via `kvist-engine` and `kvist-proxy`.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use kvist_engine::{EngineConfig, KvistEngine};
+use kvist_proxy::BranchRouteTable;
 use northstack::Realtime;
 use northstack::testing::{Client, TestDb};
 use serde_json::json;
 use tempfile::TempDir;
-use velo_engine::{EngineConfig, VeloEngine};
-use velo_proxy::BranchRouteTable;
 
 use server::db::ProjectWalLevel;
 use server::features::api_keys::types::CreateApiKeyOutput;
@@ -22,19 +22,19 @@ use server::features::projects::types::{
 };
 use server::features::snapshots::types::{CreateSnapshotOutput, RollbackSnapshotOutput};
 use server::features::system::types::{BenchmarkResult, SystemOverview};
-use server::{AppState, MIGRATOR, VeloRuntimeConfig};
+use server::{AppState, KvistRuntimeConfig, MIGRATOR};
 
 struct Harness {
     _db: TestDb,
     _tmp: TempDir,
-    engine: Arc<VeloEngine>,
+    engine: Arc<KvistEngine>,
     client: Client,
 }
 
 async fn setup() -> Harness {
     let db = northstack::testing::db(&MIGRATOR).await;
     let tmp = tempfile::tempdir().unwrap();
-    let engine = Arc::new(VeloEngine::new(EngineConfig::new(tmp.path())).unwrap());
+    let engine = Arc::new(KvistEngine::new(EngineConfig::new(tmp.path())).unwrap());
     let routes = Arc::new(BranchRouteTable::new());
     let realtime = Realtime::new().allow_anonymous();
     let state = AppState::new(
@@ -42,7 +42,7 @@ async fn setup() -> Harness {
         Arc::clone(&engine),
         routes,
         realtime.clone(),
-        VeloRuntimeConfig::default(),
+        KvistRuntimeConfig::default(),
     );
     let router =
         server::build_with_realtime(realtime).router(state, db.pool(), Duration::from_secs(30));
@@ -240,7 +240,7 @@ async fn full_branching_snapshot_sql_and_benchmark_lifecycle() {
         .call("apiKeys.create", &json!({ "name": "GitHub Actions" }))
         .await
         .unwrap();
-    assert!(key.token.starts_with("velo_"));
+    assert!(key.token.starts_with("kvist_"));
 
     let overview: SystemOverview = h.client.call("system.overview", &()).await.unwrap();
     assert_eq!(overview.project_count, 1);

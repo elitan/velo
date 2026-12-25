@@ -1,5 +1,5 @@
 //! Public versioned REST API (`/api/v1/*`) + OpenAPI document for CI, CLI, and AI agents.
-//! Authenticated via `Authorization: Bearer velo_...` API keys (or open on loopback if no keys exist).
+//! Authenticated via `Authorization: Bearer kvist_...` API keys (or open on loopback if no keys exist).
 
 use axum::Router;
 use axum::extract::{Path, Query, State};
@@ -65,7 +65,7 @@ async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Response
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({
-                "error": "No API keys configured. Create an API key in the Velo dashboard (or set VELO_ALLOW_OPEN_API=1 for local dev)."
+                "error": "No API keys configured. Create an API key in the Kvist dashboard (or set KVIST_ALLOW_OPEN_API=1 for local dev)."
             })),
         )
             .into_response());
@@ -508,9 +508,44 @@ async fn get_schema_diff(
             .into_response();
     };
 
+    if let Some(vdb) = &state.kvistdb {
+        let Ok(store) = vdb.get_or_open_store(&target.project_id.to_string()) else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed opening KvistDB store" })),
+            )
+                .into_response();
+        };
+        match store.diff_branches(&base.slug, &target.slug) {
+            Ok((diffs, _)) => {
+                return Json(json!({
+                    "base_branch": base.slug,
+                    "target_branch": target.slug,
+                    "has_changes": !diffs.is_empty(),
+                    "change_count": diffs.len(),
+                }))
+                .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let Ok(eng) = state.pg_engine() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "engine unavailable" })),
+        )
+            .into_response();
+    };
     let db = query.database.as_deref().unwrap_or("postgres");
-    match velo_engine::compute_schema_diff(
-        state.engine.runtime().binaries(),
+    match kvist_engine::compute_schema_diff(
+        eng.runtime().binaries(),
         base_port,
         &base.slug,
         target_port,
@@ -548,7 +583,7 @@ async fn get_metrics(
         )
             .into_response();
     };
-    match velo_engine::collect_branch_observability(port, "postgres").await {
+    match kvist_engine::collect_branch_observability(port, "postgres").await {
         Ok(m) => Json(m).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -571,11 +606,11 @@ async fn get_logs(
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let log_path = state
-        .engine
-        .slot_dir_path(&branch.slot_id)
-        .join("postgres.log");
-    let entries = velo_engine::read_postgres_logs(&log_path, None, None, 150).await;
+    let Some(eng) = &state.engine else {
+        return Json(json!({ "entries": [] })).into_response();
+    };
+    let log_path = eng.slot_dir_path(&branch.slot_id).join("postgres.log");
+    let entries = kvist_engine::read_postgres_logs(&log_path, None, None, 150).await;
     Json(json!({ "entries": entries })).into_response()
 }
 
@@ -599,7 +634,7 @@ async fn get_roles(
         )
             .into_response();
     };
-    match velo_engine::list_roles(port).await {
+    match kvist_engine::list_roles(port).await {
         Ok(roles) => Json(json!({ "roles": roles })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -629,7 +664,7 @@ async fn get_databases(
         )
             .into_response();
     };
-    match velo_engine::list_databases_detailed(port).await {
+    match kvist_engine::list_databases_detailed(port).await {
         Ok(databases) => Json(json!({ "databases": databases })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -643,7 +678,7 @@ async fn openapi_spec() -> Json<serde_json::Value> {
     Json(json!({
         "openapi": "3.1.0",
         "info": {
-            "title": "Velo v3 API",
+            "title": "Kvist v3 API",
             "version": "0.3.0",
             "description": "High-speed self-hosted Copy-on-Write PostgreSQL branching API."
         },

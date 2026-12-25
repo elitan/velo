@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use northstack::Realtime;
+use kvist_db::KvistDbManager;
+use kvist_engine::KvistEngine;
+use kvist_proxy::{BranchRouteTable, ProxyTlsConfig};
+use northstack::{Realtime, RpcError, RpcResult};
 use sqlx::SqlitePool;
-use velo_engine::VeloEngine;
-use velo_proxy::{BranchRouteTable, ProxyTlsConfig};
 
 fn env_bool(key: &str, default: bool) -> bool {
     match std::env::var(key) {
@@ -23,9 +24,40 @@ fn env_non_empty(key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Runtime configuration for the Velo control plane & embedded Postgres wire proxy.
+/// Which database engine backs Kvist's control plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineMode {
+    /// Traditional PostgreSQL process orchestration (`KVIST_ENGINE=postgres`).
+    Postgres,
+    /// Native Rust KvistDB CoW branching engine (`KVIST_ENGINE=kvistdb`, zero Postgres required!).
+    KvistDb,
+}
+
+impl EngineMode {
+    pub fn from_env() -> Option<Self> {
+        match std::env::var("KVIST_ENGINE")
+            .ok()?
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "kvistdb" | "native" | "kvist" => Some(Self::KvistDb),
+            "postgres" | "pg" => Some(Self::Postgres),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::KvistDb => "kvistdb",
+        }
+    }
+}
+
+/// Runtime configuration for the Kvist control plane & embedded Postgres wire proxy.
 #[derive(Debug, Clone)]
-pub struct VeloRuntimeConfig {
+pub struct KvistRuntimeConfig {
     pub proxy_host: String,
     pub proxy_port: u16,
     pub freeze_timeout_secs: u64,
@@ -45,7 +77,7 @@ pub struct VeloRuntimeConfig {
     pub allow_signup: bool,
     /// Optional webhook URL for backup/archiver/disk/restore operational alerts.
     pub alert_webhook_url: Option<String>,
-    /// Optional HMAC-SHA256 signing secret for `X-Velo-Signature-256` on alert webhooks.
+    /// Optional HMAC-SHA256 signing secret for `X-Kvist-Signature-256` on alert webhooks.
     pub alert_webhook_secret: Option<String>,
     /// Optional static bearer token for Prometheus `/metrics`.
     pub metrics_token: Option<String>,
@@ -53,48 +85,48 @@ pub struct VeloRuntimeConfig {
     pub public_metrics: bool,
 }
 
-impl VeloRuntimeConfig {
+impl KvistRuntimeConfig {
     /// Load production-safe defaults from environment variables (used by the `app` binary).
     pub fn from_env() -> Self {
         Self {
-            proxy_host: env_non_empty("VELO_PROXY_HOST").unwrap_or_else(|| "127.0.0.1".into()),
-            proxy_port: std::env::var("VELO_PROXY_PORT")
+            proxy_host: env_non_empty("KVIST_PROXY_HOST").unwrap_or_else(|| "127.0.0.1".into()),
+            proxy_port: std::env::var("KVIST_PROXY_PORT")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(54320),
-            freeze_timeout_secs: std::env::var("VELO_FREEZE_TIMEOUT_SECS")
+            freeze_timeout_secs: std::env::var("KVIST_FREEZE_TIMEOUT_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(60),
-            idle_timeout_secs: std::env::var("VELO_IDLE_TIMEOUT_SECS")
+            idle_timeout_secs: std::env::var("KVIST_IDLE_TIMEOUT_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(300),
-            proxy_max_connections: std::env::var("VELO_PROXY_MAX_CONNECTIONS")
+            proxy_max_connections: std::env::var("KVIST_PROXY_MAX_CONNECTIONS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1024),
             proxy_max_connections_per_branch: std::env::var(
-                "VELO_PROXY_MAX_CONNECTIONS_PER_BRANCH",
+                "KVIST_PROXY_MAX_CONNECTIONS_PER_BRANCH",
             )
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(256),
-            proxy_tls_cert: env_non_empty("VELO_PROXY_TLS_CERT").map(PathBuf::from),
-            proxy_tls_key: env_non_empty("VELO_PROXY_TLS_KEY").map(PathBuf::from),
-            proxy_require_tls: env_bool("VELO_PROXY_REQUIRE_TLS", false),
-            proxy_sni_base_domain: env_non_empty("VELO_PROXY_SNI_DOMAIN"),
-            shutdown_drain_secs: std::env::var("VELO_SHUTDOWN_DRAIN_SECS")
+            proxy_tls_cert: env_non_empty("KVIST_PROXY_TLS_CERT").map(PathBuf::from),
+            proxy_tls_key: env_non_empty("KVIST_PROXY_TLS_KEY").map(PathBuf::from),
+            proxy_require_tls: env_bool("KVIST_PROXY_REQUIRE_TLS", false),
+            proxy_sni_base_domain: env_non_empty("KVIST_PROXY_SNI_DOMAIN"),
+            shutdown_drain_secs: std::env::var("KVIST_SHUTDOWN_DRAIN_SECS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(5),
-            auth_required: !env_bool("VELO_AUTH_DISABLED", false),
-            allow_open_api: env_bool("VELO_ALLOW_OPEN_API", false),
-            allow_signup: env_bool("VELO_ALLOW_SIGNUP", false),
-            alert_webhook_url: env_non_empty("VELO_ALERT_WEBHOOK_URL"),
-            alert_webhook_secret: env_non_empty("VELO_ALERT_WEBHOOK_SECRET"),
+            auth_required: !env_bool("KVIST_AUTH_DISABLED", false),
+            allow_open_api: env_bool("KVIST_ALLOW_OPEN_API", false),
+            allow_signup: env_bool("KVIST_ALLOW_SIGNUP", false),
+            alert_webhook_url: env_non_empty("KVIST_ALERT_WEBHOOK_URL"),
+            alert_webhook_secret: env_non_empty("KVIST_ALERT_WEBHOOK_SECRET"),
             metrics_token: env_non_empty("METRICS_TOKEN"),
-            public_metrics: env_bool("VELO_PUBLIC_METRICS", false),
+            public_metrics: env_bool("KVIST_PUBLIC_METRICS", false),
         }
     }
 
@@ -114,9 +146,9 @@ impl VeloRuntimeConfig {
     }
 }
 
-impl Default for VeloRuntimeConfig {
+impl Default for KvistRuntimeConfig {
     /// Local / integration-test defaults (auth disabled unless opted in).
-    /// Production binaries should use [`VeloRuntimeConfig::from_env`].
+    /// Production binaries should use [`KvistRuntimeConfig::from_env`].
     fn default() -> Self {
         let mut cfg = Self::from_env();
         cfg.auth_required = false;
@@ -128,26 +160,60 @@ impl Default for VeloRuntimeConfig {
 #[derive(Clone)]
 pub struct AppState {
     pub db: SqlitePool,
-    pub engine: Arc<VeloEngine>,
+    pub engine: Option<Arc<KvistEngine>>,
+    pub kvistdb: Option<Arc<KvistDbManager>>,
+    pub engine_mode: EngineMode,
     pub routes: Arc<BranchRouteTable>,
     pub realtime: Realtime,
-    pub config: VeloRuntimeConfig,
+    pub config: KvistRuntimeConfig,
 }
 
 impl AppState {
+    /// Construct AppState backed by PostgreSQL (`KvistEngine`).
     pub fn new(
         db: SqlitePool,
-        engine: Arc<VeloEngine>,
+        engine: Arc<KvistEngine>,
         routes: Arc<BranchRouteTable>,
         realtime: Realtime,
-        config: VeloRuntimeConfig,
+        config: KvistRuntimeConfig,
     ) -> Self {
         Self {
             db,
-            engine,
+            engine: Some(engine),
+            kvistdb: None,
+            engine_mode: EngineMode::Postgres,
             routes,
             realtime,
             config,
         }
+    }
+
+    /// Construct AppState backed by native Rust KvistDB (`KvistDbManager`, zero Postgres needed).
+    pub fn new_kvistdb(
+        db: SqlitePool,
+        kvistdb: Arc<KvistDbManager>,
+        routes: Arc<BranchRouteTable>,
+        realtime: Realtime,
+        config: KvistRuntimeConfig,
+    ) -> Self {
+        Self {
+            db,
+            engine: None,
+            kvistdb: Some(kvistdb),
+            engine_mode: EngineMode::KvistDb,
+            routes,
+            realtime,
+            config,
+        }
+    }
+
+    pub fn is_kvistdb(&self) -> bool {
+        self.kvistdb.is_some()
+    }
+
+    pub fn pg_engine(&self) -> RpcResult<&Arc<KvistEngine>> {
+        self.engine.as_ref().ok_or_else(|| {
+            RpcError::bad_request("This operation is only available in KVIST_ENGINE=postgres mode")
+        })
     }
 }

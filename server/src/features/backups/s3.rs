@@ -24,13 +24,13 @@ fn env_first(keys: &[&str]) -> Option<String> {
 /// Returns true when S3 access key & secret key are configured in environment variables.
 pub fn s3_credentials_configured() -> bool {
     env_first(&[
-        "VELO_S3_ACCESS_KEY_ID",
+        "KVIST_S3_ACCESS_KEY_ID",
         "S3_ACCESS_KEY_ID",
         "AWS_ACCESS_KEY_ID",
     ])
     .is_some()
         && env_first(&[
-            "VELO_S3_SECRET_ACCESS_KEY",
+            "KVIST_S3_SECRET_ACCESS_KEY",
             "S3_SECRET_ACCESS_KEY",
             "AWS_SECRET_ACCESS_KEY",
         ])
@@ -73,22 +73,22 @@ pub fn resolve_s3_storage(policy: &BackupPolicy) -> Result<Option<Storage>, Stri
     };
 
     let access_key_id = env_first(&[
-        "VELO_S3_ACCESS_KEY_ID",
+        "KVIST_S3_ACCESS_KEY_ID",
         "S3_ACCESS_KEY_ID",
         "AWS_ACCESS_KEY_ID",
     ])
     .ok_or_else(|| {
-        "Missing S3 access key: set VELO_S3_ACCESS_KEY_ID (or S3_ACCESS_KEY_ID / AWS_ACCESS_KEY_ID)"
+        "Missing S3 access key: set KVIST_S3_ACCESS_KEY_ID (or S3_ACCESS_KEY_ID / AWS_ACCESS_KEY_ID)"
             .to_string()
     })?;
 
     let secret_access_key = env_first(&[
-        "VELO_S3_SECRET_ACCESS_KEY",
+        "KVIST_S3_SECRET_ACCESS_KEY",
         "S3_SECRET_ACCESS_KEY",
         "AWS_SECRET_ACCESS_KEY",
     ])
     .ok_or_else(|| {
-        "Missing S3 secret key: set VELO_S3_SECRET_ACCESS_KEY (or S3_SECRET_ACCESS_KEY / AWS_SECRET_ACCESS_KEY)"
+        "Missing S3 secret key: set KVIST_S3_SECRET_ACCESS_KEY (or S3_SECRET_ACCESS_KEY / AWS_SECRET_ACCESS_KEY)"
             .to_string()
     })?;
 

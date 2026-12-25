@@ -1,4 +1,4 @@
-//! Velo v3 — Single-binary Rust + northstack PostgreSQL branching control plane.
+//! Kvist v3 — Single-binary Rust + northstack PostgreSQL branching control plane.
 
 pub mod alerts;
 pub mod controller;
@@ -10,7 +10,7 @@ pub mod ops;
 pub mod security;
 pub mod state;
 
-pub use state::{AppState, VeloRuntimeConfig};
+pub use state::{AppState, KvistRuntimeConfig};
 
 use northstack::{Admin, App, Auth, BackupConfig, Realtime};
 use sqlx::migrate::Migrator;
@@ -26,7 +26,7 @@ struct Assets;
 /// Wire up every feature, authentication, realtime hub, background jobs, cron,
 /// automated SQLite backups, admin panel, Prometheus `/metrics`, and REST API.
 pub fn build() -> App<AppState> {
-    let runtime_cfg = VeloRuntimeConfig::from_env();
+    let runtime_cfg = KvistRuntimeConfig::from_env();
     let realtime = if runtime_cfg.auth_required {
         Realtime::new()
     } else {
@@ -36,7 +36,7 @@ pub fn build() -> App<AppState> {
 }
 
 pub fn build_with_realtime(realtime: Realtime) -> App<AppState> {
-    let allow_signup = std::env::var("VELO_ALLOW_SIGNUP")
+    let allow_signup = std::env::var("KVIST_ALLOW_SIGNUP")
         .ok()
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
         .unwrap_or(false);
@@ -46,7 +46,7 @@ pub fn build_with_realtime(realtime: Realtime) -> App<AppState> {
 pub fn build_with_options(realtime: Realtime, allow_signup: bool) -> App<AppState> {
     let mut admin = Admin::new().allow(|_| true);
     if matches!(
-        std::env::var("VELO_ADMIN_ALLOW_LOCALHOST")
+        std::env::var("KVIST_ADMIN_ALLOW_LOCALHOST")
             .ok()
             .as_deref()
             .map(str::trim),
