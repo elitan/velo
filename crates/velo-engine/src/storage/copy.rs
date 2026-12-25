@@ -33,6 +33,10 @@ pub(crate) fn copy_dir_recursive_sync(src: &Path, dst: &Path) -> Result<()> {
         {
             return Ok(());
         }
+        // Clean up any partial copy before falling back to the Rust copier.
+        if dst.exists() {
+            let _ = std::fs::remove_dir_all(dst);
+        }
     }
 
     std::fs::create_dir_all(dst)?;
@@ -44,20 +48,41 @@ pub(crate) fn copy_dir_recursive_sync(src: &Path, dst: &Path) -> Result<()> {
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
 
     while let Some((from_dir, to_dir)) = stack.pop() {
-        for entry in std::fs::read_dir(&from_dir)? {
-            let entry = entry?;
-            let ty = entry.file_type()?;
+        let entries = match std::fs::read_dir(&from_dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let ty = match entry.file_type() {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
             let from_path = entry.path();
             let to_path = to_dir.join(entry.file_name());
             if ty.is_dir() {
                 std::fs::create_dir_all(&to_path)?;
                 stack.push((from_path, to_path));
             } else if ty.is_file() {
-                std::fs::copy(&from_path, &to_path)?;
+                match std::fs::copy(&from_path, &to_path) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                }
             } else if ty.is_symlink() {
                 #[cfg(unix)]
                 {
-                    let link_target = std::fs::read_link(&from_path)?;
+                    let link_target = match std::fs::read_link(&from_path) {
+                        Ok(t) => t,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e.into()),
+                    };
                     std::os::unix::fs::symlink(link_target, &to_path)?;
                 }
             }
