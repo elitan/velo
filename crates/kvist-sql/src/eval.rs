@@ -76,10 +76,13 @@ impl<'a> RowEnv<'a> {
         }
         // Whole-row alias reference (e.g. Kysely `json_agg(agg)` or `to_json(t)`):
         // if `name` matches a table/subquery alias in scope, materialize its row as a JSONB object!
+        // Inner scope precedes outer scope in `col_names`, so never overwrite an inner column
+        // when an outer query shares the same table alias.
         let mut obj = serde_json::Map::new();
         for ((tbl, col), val) in self.col_names.iter().zip(self.values.iter()) {
             if col != "ctid" && tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(name)) {
-                obj.insert(col.clone(), value_to_json(val.clone()));
+                obj.entry(col.clone())
+                    .or_insert_with(|| value_to_json(val.clone()));
             }
         }
         if !obj.is_empty() {
@@ -243,10 +246,12 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
             match base {
                 Value::Array(items) => {
                     let i = idx.as_i64()?.unwrap_or(0);
-                    if i < 1 || (i as usize) > items.len() {
+                    let zero_based = is_pg_zero_based_vector_expr(Some(expr));
+                    let pos = if zero_based { i } else { i - 1 };
+                    if pos < 0 || (pos as usize) >= items.len() {
                         Ok(Value::Null)
                     } else {
-                        Ok(items[(i - 1) as usize].clone())
+                        Ok(items[pos as usize].clone())
                     }
                 }
                 Value::Jsonb(j) => Ok(jsonb_get(&j, &idx).map(Value::Jsonb).unwrap_or(Value::Null)),
@@ -1038,8 +1043,20 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }
             Ok(best.unwrap_or(Value::Null))
         }
-        "pg_type_is_visible" | "pg_function_is_visible" | "pg_collation_is_visible" => {
-            Ok(Value::Bool(true))
+        "pg_type_is_visible"
+        | "pg_function_is_visible"
+        | "pg_collation_is_visible"
+        | "has_schema_privilege"
+        | "has_table_privilege"
+        | "has_database_privilege"
+        | "has_sequence_privilege"
+        | "has_function_privilege" => Ok(Value::Bool(true)),
+        "quote_ident" => {
+            let v = eval_arg(args, 0, env)?;
+            if v.is_null() {
+                return Ok(Value::Null);
+            }
+            Ok(Value::Text(pg_quote_ident(&v.to_pg_text())))
         }
         "obj_description" | "col_description" | "shobj_description" => Ok(Value::Null),
         "format_type" => {
@@ -1069,14 +1086,21 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         }
         "pg_get_triggerdef" | "pg_get_statisticsobjdef_columns" => Ok(Value::Null),
         "pg_relation_is_publishable" => Ok(Value::Bool(false)),
-        "array_upper" => match eval_arg(args, 0, env)? {
-            Value::Array(items) => Ok(if items.is_empty() {
-                Value::Null
-            } else {
-                Value::Int64(items.len() as i64)
-            }),
-            _ => Ok(Value::Null),
-        },
+        "array_upper" => {
+            let zero_based = is_pg_zero_based_vector_expr(args.first());
+            match eval_arg(args, 0, env)? {
+                Value::Array(items) => Ok(if items.is_empty() {
+                    Value::Null
+                } else {
+                    Value::Int64(if zero_based {
+                        (items.len() - 1) as i64
+                    } else {
+                        items.len() as i64
+                    })
+                }),
+                _ => Ok(Value::Null),
+            }
+        }
         "array_lower" => {
             let zero_based = is_pg_zero_based_vector_expr(args.first());
             match eval_arg(args, 0, env)? {
@@ -1216,11 +1240,13 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             if let Expr::Identifier(alias) = a0 {
                 let mut obj = serde_json::Map::new();
                 for ((tbl, col), val) in env.col_names.iter().zip(env.values.iter()) {
-                    if tbl
-                        .as_deref()
-                        .is_some_and(|t| t.eq_ignore_ascii_case(alias))
+                    if col != "ctid"
+                        && tbl
+                            .as_deref()
+                            .is_some_and(|t| t.eq_ignore_ascii_case(alias))
                     {
-                        obj.insert(col.clone(), value_to_json(val.clone()));
+                        obj.entry(col.clone())
+                            .or_insert_with(|| value_to_json(val.clone()));
                     }
                 }
                 if !obj.is_empty() {
@@ -1667,6 +1693,131 @@ fn regex_dp(tc: &[char], pc: &[char], ti: usize, pi: usize, must_end: bool) -> b
         }
         _ => ti < tc.len() && match_one(tc[ti]) && regex_dp(tc, pc, ti + 1, next_pi, must_end),
     }
+}
+
+/// Quote a PostgreSQL identifier when it contains uppercase/special characters or is a reserved keyword.
+pub(crate) fn pg_quote_ident(s: &str) -> String {
+    let simple = !s.is_empty()
+        && s.bytes().enumerate().all(|(i, b)| {
+            if i == 0 {
+                b.is_ascii_lowercase() || b == b'_'
+            } else {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
+            }
+        })
+        && !is_pg_reserved_keyword(s);
+    if simple {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+}
+
+fn is_pg_reserved_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "all"
+            | "analyse"
+            | "analyze"
+            | "and"
+            | "any"
+            | "array"
+            | "as"
+            | "asc"
+            | "asymmetric"
+            | "authorization"
+            | "binary"
+            | "both"
+            | "case"
+            | "cast"
+            | "check"
+            | "collate"
+            | "collation"
+            | "column"
+            | "concurrently"
+            | "constraint"
+            | "create"
+            | "cross"
+            | "current_catalog"
+            | "current_date"
+            | "current_role"
+            | "current_schema"
+            | "current_time"
+            | "current_timestamp"
+            | "current_user"
+            | "default"
+            | "deferrable"
+            | "desc"
+            | "distinct"
+            | "do"
+            | "else"
+            | "end"
+            | "except"
+            | "false"
+            | "fetch"
+            | "for"
+            | "foreign"
+            | "freeze"
+            | "from"
+            | "full"
+            | "grant"
+            | "group"
+            | "having"
+            | "ilike"
+            | "in"
+            | "initially"
+            | "inner"
+            | "intersect"
+            | "into"
+            | "is"
+            | "isnull"
+            | "join"
+            | "lateral"
+            | "leading"
+            | "left"
+            | "like"
+            | "limit"
+            | "localtime"
+            | "localtimestamp"
+            | "natural"
+            | "not"
+            | "notnull"
+            | "null"
+            | "offset"
+            | "on"
+            | "only"
+            | "or"
+            | "order"
+            | "outer"
+            | "overlaps"
+            | "placing"
+            | "primary"
+            | "references"
+            | "returning"
+            | "right"
+            | "select"
+            | "session_user"
+            | "similar"
+            | "some"
+            | "symmetric"
+            | "system_user"
+            | "table"
+            | "tablesample"
+            | "then"
+            | "to"
+            | "trailing"
+            | "true"
+            | "union"
+            | "unique"
+            | "user"
+            | "using"
+            | "variadic"
+            | "verbose"
+            | "when"
+            | "where"
+            | "window"
+            | "with"
+    )
 }
 
 /// PostgreSQL catalog `int2vector` / `oidvector` columns have 0-based array subscripts

@@ -206,12 +206,25 @@ impl Session {
     pub fn stage_commit(&mut self) -> SqlResult<(&'static str, Option<WalSyncFuture>)> {
         // Before `SET LOCAL` timeouts are undone: this can wait for row locks.
         let started = self.start_interrupt();
-        let res = match self.end_tx() {
+        let res = match self.tx.take() {
             None => Ok(("COMMIT", None)),
-            Some(tx) if tx.aborted => Ok(("ROLLBACK", None)),
-            Some(tx) => started
-                .and_then(|()| self.commit_state(tx, "sql tx commit", None))
-                .map(|staged| ("COMMIT", staged)),
+            Some(tx) if tx.aborted => {
+                self.restore_tx_settings(tx, true);
+                Ok(("ROLLBACK", None))
+            }
+            Some(mut tx) => {
+                let local_settings = std::mem::take(&mut tx.local_settings);
+                let rollback_settings = std::mem::take(&mut tx.rollback_settings);
+                let r = started
+                    .and_then(|()| self.commit_state(tx, "sql tx commit", None))
+                    .map(|staged| ("COMMIT", staged));
+                if r.is_ok() {
+                    self.restore_setting_entries(local_settings);
+                } else {
+                    self.restore_setting_entries(rollback_settings);
+                }
+                r
+            }
         };
         self.interrupt.finish();
         self.store.advisory_unlock_xact_all(self.session_id);

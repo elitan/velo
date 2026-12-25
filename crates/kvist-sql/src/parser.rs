@@ -1020,7 +1020,7 @@ impl Parser {
                 }
                 DataType::Vector(dim)
             }
-            "oid" | "regclass" => DataType::Int4,
+            "oid" | "regclass" | "regtype" | "regnamespace" => DataType::Int4,
             other => {
                 self.skip_type_modifiers();
                 type_display = Some(other.to_string());
@@ -1392,7 +1392,7 @@ impl Parser {
         };
 
         let returning = if self.eat_kw("RETURNING") {
-            self.parse_select_items()?
+            self.parse_select_items(false)?
         } else {
             Vec::new()
         };
@@ -1455,7 +1455,7 @@ impl Parser {
             None
         };
         let returning = if self.eat_kw("RETURNING") {
-            self.parse_select_items()?
+            self.parse_select_items(false)?
         } else {
             Vec::new()
         };
@@ -1504,7 +1504,7 @@ impl Parser {
             None
         };
         let returning = if self.eat_kw("RETURNING") {
-            self.parse_select_items()?
+            self.parse_select_items(false)?
         } else {
             Vec::new()
         };
@@ -1693,7 +1693,7 @@ impl Parser {
             let _ = self.eat_kw("ALL");
         }
 
-        let projection = self.parse_select_items()?;
+        let projection = self.parse_select_items(true)?;
 
         let mut from = Vec::new();
         let mut joins = Vec::new();
@@ -1754,8 +1754,28 @@ impl Parser {
         })))
     }
 
-    fn parse_select_items(&mut self) -> SqlResult<Vec<SelectItem>> {
+    fn parse_select_items(&mut self, allow_empty: bool) -> SqlResult<Vec<SelectItem>> {
         let mut items = Vec::new();
+        // PostgreSQL allows an empty SELECT target list (e.g., `EXISTS (SELECT FROM tbl WHERE ...)`),
+        // but NOT an empty RETURNING list.
+        if allow_empty
+            && (matches!(self.peek(), Token::RParen | Token::Semi | Token::Eof)
+                || self.is_kw("FROM")
+                || self.is_kw("WHERE")
+                || self.is_kw("GROUP")
+                || self.is_kw("HAVING")
+                || self.is_kw("WINDOW")
+                || self.is_kw("UNION")
+                || self.is_kw("INTERSECT")
+                || self.is_kw("EXCEPT")
+                || self.is_kw("ORDER")
+                || self.is_kw("LIMIT")
+                || self.is_kw("OFFSET")
+                || self.is_kw("FETCH")
+                || self.is_kw("FOR"))
+        {
+            return Ok(items);
+        }
         loop {
             if self.eat(&Token::Star) {
                 items.push(SelectItem::Wildcard);
@@ -2229,6 +2249,34 @@ impl Parser {
                 if tname.eq_ignore_ascii_case("regclass") {
                     lhs = Expr::Function {
                         name: "__kvist_regclass".into(),
+                        args: vec![lhs],
+                        distinct: false,
+                        over: None,
+                        filter: None,
+                        order_by: Vec::new(),
+                    };
+                } else if tname.eq_ignore_ascii_case("regtype") {
+                    let is_array = if self.eat(&Token::LBracket) {
+                        self.expect(&Token::RBracket)?;
+                        true
+                    } else {
+                        false
+                    };
+                    lhs = Expr::Function {
+                        name: if is_array {
+                            "__kvist_regtype_array".into()
+                        } else {
+                            "__kvist_regtype".into()
+                        },
+                        args: vec![lhs],
+                        distinct: false,
+                        over: None,
+                        filter: None,
+                        order_by: Vec::new(),
+                    };
+                } else if tname.eq_ignore_ascii_case("regnamespace") {
+                    lhs = Expr::Function {
+                        name: "__kvist_regnamespace".into(),
                         args: vec![lhs],
                         distinct: false,
                         over: None,
