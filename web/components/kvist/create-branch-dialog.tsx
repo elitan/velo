@@ -33,6 +33,7 @@ import { cn } from "@/lib/utils";
 import { FormError } from "./confirm-dialog";
 import { TTL_PRESETS } from "./expiry-dialog";
 import { StatusDot } from "./status";
+import { useIsNativeEngine } from "./use-native-engine";
 
 const STRATEGIES: Array<{
   value: BranchCloneStrategy;
@@ -75,6 +76,7 @@ export function CreateBranchDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
+  const isNative = useIsNativeEngine();
   const branches = api.branches.list
     .useQuery({})
     .branches.filter((b) => b.branch.projectId === projectId);
@@ -110,12 +112,16 @@ export function CreateBranchDialog({
       name: name.trim(),
       ttlHours: ttl === NO_TTL ? undefined : Number(ttl),
       autoScaleToZero,
-      durable: durable || undefined,
+      durable: isNative ? undefined : durable || undefined,
     };
     create.mutate(
       snapshot
         ? { ...options, fromSnapshotId: snapshot.id }
-        : { ...options, parentBranchId: parent || undefined, strategy },
+        : {
+            ...options,
+            parentBranchId: parent || undefined,
+            strategy: isNative ? undefined : strategy,
+          },
     );
   }
 
@@ -158,7 +164,7 @@ export function CreateBranchDialog({
             <div className="flex items-center justify-between gap-4 rounded-md border bg-muted/40 px-3 py-2 text-sm">
               <span className="truncate font-mono text-xs">{snapshot.name}</span>
               <span className="font-mono text-xs whitespace-nowrap text-muted-foreground tabular-nums">
-                clean clone ~28 ms
+                {isNative ? "instant CoW" : "clean clone ~28 ms"}
               </span>
             </div>
           ) : (
@@ -179,7 +185,9 @@ export function CreateBranchDialog({
                   </SelectContent>
                 </Select>
               </div>
-              <StrategyPicker value={strategy} onChange={setStrategy} parent={selectedParent} />
+              {isNative ? null : (
+                <StrategyPicker value={strategy} onChange={setStrategy} parent={selectedParent} />
+              )}
             </>
           )}
 
@@ -204,7 +212,9 @@ export function CreateBranchDialog({
               <div>
                 <Label htmlFor="branch-scale">Scale to zero</Label>
                 <p id="branch-scale-hint" className="mt-1 text-xs text-muted-foreground">
-                  Freeze, then stop, when idle.
+                  {isNative
+                    ? "Close the idle wire listener and wake on the next connection."
+                    : "Freeze, then stop, when idle."}
                 </p>
               </div>
               <Switch
@@ -216,20 +226,22 @@ export function CreateBranchDialog({
             </div>
           </div>
 
-          <div className="flex items-start justify-between gap-3 rounded-md border px-3 py-2.5">
-            <div>
-              <Label htmlFor="branch-durable">Crash-safe durability (fsync)</Label>
-              <p id="branch-durable-hint" className="mt-1 text-xs text-muted-foreground">
-                Keep fsync &amp; autovacuum enabled for long-lived staging branches.
-              </p>
+          {isNative ? null : (
+            <div className="flex items-start justify-between gap-3 rounded-md border px-3 py-2.5">
+              <div>
+                <Label htmlFor="branch-durable">Crash-safe durability (fsync)</Label>
+                <p id="branch-durable-hint" className="mt-1 text-xs text-muted-foreground">
+                  Keep fsync enabled for long-lived staging branches.
+                </p>
+              </div>
+              <Switch
+                id="branch-durable"
+                aria-describedby="branch-durable-hint"
+                checked={durable}
+                onCheckedChange={setDurable}
+              />
             </div>
-            <Switch
-              id="branch-durable"
-              aria-describedby="branch-durable-hint"
-              checked={durable}
-              onCheckedChange={setDurable}
-            />
-          </div>
+          )}
 
           <FormError message={create.error?.message} />
           <DialogFooter>

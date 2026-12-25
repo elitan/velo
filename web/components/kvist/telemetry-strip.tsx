@@ -9,10 +9,19 @@ import { Stat } from "./section";
 export function TelemetryStrip() {
   const o = api.system.overview.useQuery(null);
   const proxy = `${o.proxyHost}:${o.proxyPort}`;
+  const isNative = o.storageDriver.startsWith("kvistdb");
+  const showWarmPool = !isNative || o.warmPoolEnabled;
   return (
-    <dl className="grid grid-cols-2 gap-px bg-border md:grid-cols-3 xl:grid-cols-6">
-      <Stat label="Postgres" detail={plural(o.projectCount, "project")}>
-        <span className="font-mono tabular-nums">{shortPgVersion(o.pgVersion)}</span>
+    <dl
+      className={cn(
+        "grid grid-cols-2 gap-px bg-border md:grid-cols-3",
+        showWarmPool ? "xl:grid-cols-6" : "xl:grid-cols-5",
+      )}
+    >
+      <Stat label={isNative ? "Wire protocol" : "Postgres"} detail={plural(o.projectCount, "project")}>
+        <span className="font-mono tabular-nums">
+          {isNative ? `PG ${shortPgVersion(o.pgVersion)}` : shortPgVersion(o.pgVersion)}
+        </span>
       </Stat>
       <Stat label="Storage" detail={o.isCow ? "Copy-on-write" : "Full copies, slower clones"}>
         <span className="font-mono">{o.storageDriver}</span>
@@ -26,18 +35,20 @@ export function TelemetryStrip() {
           <CopyButton value={proxy} label="proxy address" className="size-6" />
         </span>
       </Stat>
-      <Stat
-        label="Warm standbys"
-        detail={o.warmPoolEnabled ? "Ready to promote" : "Pool is off"}
-      >
-        <span className="flex items-center gap-1.5">
-          <ZapIcon
-            aria-hidden="true"
-            className={cn("size-3.5", o.warmStandbysReady > 0 ? "text-live" : "text-idle")}
-          />
-          <span className="tabular-nums">{o.warmStandbysReady} ready</span>
-        </span>
-      </Stat>
+      {showWarmPool ? (
+        <Stat
+          label="Warm standbys"
+          detail={o.warmPoolEnabled ? "Ready to promote" : "Pool is off"}
+        >
+          <span className="flex items-center gap-1.5">
+            <ZapIcon
+              aria-hidden="true"
+              className={cn("size-3.5", o.warmStandbysReady > 0 ? "text-live" : "text-idle")}
+            />
+            <span className="tabular-nums">{o.warmStandbysReady} ready</span>
+          </span>
+        </Stat>
+      ) : null}
       <Stat label="Average create" detail={<MicroBar value={o.avgBranchCreateMs} />}>
         <Ms value={o.avgBranchCreateMs} />
       </Stat>

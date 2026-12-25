@@ -19,8 +19,7 @@ export default function BranchesPage() {
       <Page>
         <title>Kvist</title>
         <NoProject heading="h1">
-          A project is one Postgres cluster with a main branch. Every branch after that takes
-          milliseconds.
+          A project is one database with a main branch. Every branch after that takes microseconds.
         </NoProject>
       </Page>
     );
@@ -36,7 +35,7 @@ export default function BranchesPage() {
         title={project.name}
         description={
           <span className="tabular-nums">
-            {plural(active.branchCount, "branch", "branches")} on Postgres {project.pgVersion}
+            {plural(active.branchCount, "branch", "branches")} · PG {project.pgVersion}
           </span>
         }
         actions={

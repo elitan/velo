@@ -175,10 +175,6 @@ function PostgresEngine() {
             </li>
           ))}
         </ul>
-        <p className="border-t px-4 py-3 text-xs text-muted-foreground">
-          The native KvistDB engine branches in microseconds instead. Start Kvist with{" "}
-          <code className="font-mono text-foreground">KVIST_ENGINE=kvistdb</code> to try it.
-        </p>
       </Section>
       <Section
         title="Scale to zero"
