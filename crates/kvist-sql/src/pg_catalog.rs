@@ -440,27 +440,21 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         let def_val = col_default_sql(t, c)
                             .map(Value::Text)
                             .unwrap_or(Value::Null);
-                        let num_prec = c
-                            .numeric_precision
-                            .map(|p| Value::Int64(p as i64))
-                            .unwrap_or(Value::Null);
-                        let num_scale = c
-                            .numeric_scale
-                            .map(|s| Value::Int64(s as i64))
-                            .unwrap_or(Value::Null);
-                        let num_radix = if matches!(
-                            c.data_type,
-                            DataType::Numeric
-                                | DataType::Int2
-                                | DataType::Int4
-                                | DataType::Int8
-                                | DataType::Float4
-                                | DataType::Float8
-                        ) {
-                            Value::Int64(10)
-                        } else {
-                            Value::Null
+                        let (prec, radix, scale) = match c.data_type {
+                            DataType::Int2 => (Some(16), Some(2), Some(0)),
+                            DataType::Int4 => (Some(32), Some(2), Some(0)),
+                            DataType::Int8 => (Some(64), Some(2), Some(0)),
+                            DataType::Float4 => (Some(24), Some(2), None),
+                            DataType::Float8 => (Some(53), Some(2), None),
+                            DataType::Numeric => {
+                                let prec = c.numeric_precision;
+                                let scale = c.numeric_scale.or(prec.map(|_| 0));
+                                (prec, Some(10), scale)
+                            }
+                            _ => (None, None, None),
                         };
+                        let [num_prec, num_radix, num_scale] = [prec, radix, scale]
+                            .map(|n| n.map_or(Value::Null, |n| Value::Int64(i64::from(n))));
                         let dt_prec = if matches!(
                             c.data_type,
                             DataType::Timestamp | DataType::Timestamptz | DataType::Interval

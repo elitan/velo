@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use kvist_sql::{QueryResult, Session, SqlResult};
 use kvist_store::{
-    BranchInfo, CommitId, DiffEntry, DiffStats, KvistStore, MergeReport, MergeStrategy, SimClock,
-    SimIo, SnapshotInfo, StoreConfig, StoreStats,
+    BranchInfo, CommitId, DiffEntry, DiffStats, KvistStore, MergeReport, MergeStrategy, SimIo,
+    SnapshotInfo, StoreConfig, StoreStats, SystemClock, VacuumReport,
 };
 use kvist_wire::PgWireServer;
 use tokio::sync::watch;
@@ -37,12 +37,7 @@ impl KvistDb {
     pub fn open_in_memory() -> kvist_store::Result<Self> {
         let data = Arc::new(SimIo::new());
         let wal = Arc::new(SimIo::new());
-        let clock = Arc::new(SimClock::new(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
-        ));
+        let clock = Arc::new(SystemClock);
         let store = KvistStore::open_with_io(
             data,
             wal,
@@ -125,6 +120,11 @@ impl KvistDb {
 
     pub fn gc_pages(&self, prune_history: bool) -> kvist_store::Result<usize> {
         self.store.gc_pages(prune_history)
+    }
+
+    /// Drop history older than [`StoreConfig::history_retention`] and reuse its space.
+    pub fn vacuum(&self) -> kvist_store::Result<VacuumReport> {
+        self.store.vacuum()
     }
 
     pub fn stats(&self) -> StoreStats {

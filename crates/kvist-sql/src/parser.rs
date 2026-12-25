@@ -7,7 +7,12 @@ type ParsedDataType = (DataType, bool, Option<u16>, Option<u16>, Option<String>)
 
 pub fn parse_sql(sql: &str) -> SqlResult<Vec<Statement>> {
     let tokens = tokenize(sql)?;
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+        height: 0,
+    };
     let mut stmts = Vec::new();
     while !p.at_eof() {
         while p.eat(&Token::Semi) {}
@@ -28,12 +33,45 @@ pub fn parse_one(sql: &str) -> SqlResult<Statement> {
     Ok(stmts.remove(0))
 }
 
+/// How deeply expressions and subqueries may be nested, e.g. `((((1))))`.
+/// Unoptimized builds use several times more stack per level.
+const MAX_NESTING: usize = if cfg!(debug_assertions) { 32 } else { 64 };
+/// Maximum height of the syntax tree. Long operator chains (`a OR b OR ...`) are parsed in a loop
+/// but still build a tree that is evaluated and dropped recursively.
+const MAX_TREE_HEIGHT: usize = if cfg!(debug_assertions) { 250 } else { 1_000 };
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// Active `nested` calls.
+    depth: usize,
+    /// Height of the tallest syntax tree built so far inside the innermost `nested` call.
+    height: usize,
 }
 
 impl Parser {
+    /// Run a recursive production, failing cleanly instead of overflowing the thread's stack.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
+        if self.depth >= MAX_NESTING {
+            return Err(SqlError::too_complex());
+        }
+        self.depth += 1;
+        let outer = std::mem::take(&mut self.height);
+        let res = f(self).and_then(|v| self.grow().map(|()| v));
+        self.height = self.height.max(outer);
+        self.depth -= 1;
+        res
+    }
+
+    /// The tree under construction got one level taller.
+    fn grow(&mut self) -> SqlResult<()> {
+        self.height += 1;
+        if self.height > MAX_TREE_HEIGHT {
+            return Err(SqlError::too_complex());
+        }
+        Ok(())
+    }
+
     fn peek(&self) -> &Token {
         self.tokens.get(self.pos).unwrap_or(&Token::Eof)
     }
@@ -133,6 +171,10 @@ impl Parser {
         }
     }
 
+    fn parse_statement(&mut self) -> SqlResult<Statement> {
+        self.nested(Self::parse_statement_inner)
+    }
+
     /// Branches are managed outside SQL so a connection can never leave its own branch.
     /// Reject the old branch commands explicitly: several of them (`SHOW BRANCHES`,
     /// `RESET BRANCH x`, `BEGIN SPECULATIVE`) would otherwise parse as ordinary Postgres statements.
@@ -167,7 +209,7 @@ impl Parser {
         }
     }
 
-    fn parse_statement(&mut self) -> SqlResult<Statement> {
+    fn parse_statement_inner(&mut self) -> SqlResult<Statement> {
         self.reject_branch_sql()?;
         if self.is_kw("WITH") {
             return self.parse_with_statement();
@@ -202,10 +244,12 @@ impl Parser {
                     break;
                 }
             }
+            let mut cascade = false;
             while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
+                cascade |= self.is_kw_at(0, "CASCADE");
                 self.next();
             }
-            return Ok(Statement::Truncate { tables });
+            return Ok(Statement::Truncate { tables, cascade });
         }
         if self.eat_kw("COPY") {
             let (schema, table) = self.parse_object_name()?;
@@ -226,6 +270,13 @@ impl Parser {
                     {
                         delimiter = ch;
                     }
+                } else if (self.eat_kw("FORMAT") && !self.is_kw("TEXT"))
+                    || self.is_kw("CSV")
+                    || self.is_kw("BINARY")
+                {
+                    return Err(SqlError::feature_not_supported(
+                        "COPY supports only the text format",
+                    ));
                 } else {
                     self.next();
                 }
@@ -404,7 +455,18 @@ impl Parser {
                     if_exists,
                 });
             }
-            // Standard PG RESET <param>
+            // `RESET ALL` keeps the settings of this connection.
+            if !self.is_kw("ALL") {
+                let mut name = self.parse_ident()?;
+                if self.eat(&Token::Dot) {
+                    name = format!("{name}.{}", self.parse_ident()?);
+                }
+                return Ok(Statement::Set {
+                    name,
+                    value: "default".into(),
+                    is_local: false,
+                });
+            }
             while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
                 self.next();
             }
@@ -579,14 +641,9 @@ impl Parser {
             } else {
                 None
             };
-            let final_name = if name.is_empty() {
-                format!("{table}_idx")
-            } else {
-                name
-            };
             return Ok(Statement::CreateIndex(CreateIndexStmt {
                 schema,
-                name: final_name,
+                name,
                 table,
                 columns,
                 expressions,
@@ -727,37 +784,7 @@ impl Parser {
             } else {
                 Vec::new()
             };
-            let mut on_delete = ForeignKeyAction::NoAction;
-            let mut on_update = ForeignKeyAction::NoAction;
-            while self.eat_kw("ON") {
-                let is_del = self.eat_kw("DELETE");
-                let is_upd = if !is_del {
-                    self.eat_kw("UPDATE")
-                } else {
-                    false
-                };
-                let act = if self.eat_kw("CASCADE") {
-                    ForeignKeyAction::Cascade
-                } else if self.eat_kw("RESTRICT") {
-                    ForeignKeyAction::Restrict
-                } else if self.eat_kw("SET") {
-                    let _ = self.eat_kw("NULL") || self.eat_kw("DEFAULT");
-                    ForeignKeyAction::SetNull
-                } else {
-                    let _ = self.eat_kw("NO") && self.eat_kw("ACTION");
-                    ForeignKeyAction::NoAction
-                };
-                if is_del {
-                    on_delete = act;
-                } else if is_upd {
-                    on_update = act;
-                }
-            }
-            // Consume optional DEFERRABLE / NOT DEFERRABLE / INITIALLY ...
-            let _ = self.eat_kw("NOT");
-            if self.eat_kw("DEFERRABLE") && self.eat_kw("INITIALLY") {
-                let _ = self.eat_kw("DEFERRED") || self.eat_kw("IMMEDIATE");
-            }
+            let (on_delete, on_update) = self.parse_fk_actions()?;
             Ok(TableConstraint::ForeignKey {
                 name,
                 columns: cols,
@@ -778,6 +805,46 @@ impl Parser {
                 self.peek()
             )))
         }
+    }
+
+    /// `[ON DELETE action] [ON UPDATE action] [DEFERRABLE ...]`. Foreign keys are always checked at
+    /// the end of each statement, so a deferred one may only fail earlier than asked for.
+    fn parse_fk_actions(&mut self) -> SqlResult<(ForeignKeyAction, ForeignKeyAction)> {
+        let mut on_delete = ForeignKeyAction::NoAction;
+        let mut on_update = ForeignKeyAction::NoAction;
+        while self.eat_kw("ON") {
+            let slot = if self.eat_kw("DELETE") {
+                &mut on_delete
+            } else {
+                self.expect_kw("UPDATE")?;
+                &mut on_update
+            };
+            *slot = if self.eat_kw("CASCADE") {
+                ForeignKeyAction::Cascade
+            } else if self.eat_kw("RESTRICT") {
+                ForeignKeyAction::Restrict
+            } else if self.eat_kw("SET") {
+                if self.eat_kw("DEFAULT") {
+                    return Err(SqlError::feature_not_supported(
+                        "foreign key action SET DEFAULT is not supported",
+                    ));
+                }
+                self.expect_kw("NULL")?;
+                ForeignKeyAction::SetNull
+            } else {
+                self.expect_kw("NO")?;
+                self.expect_kw("ACTION")?;
+                ForeignKeyAction::NoAction
+            };
+        }
+        if (self.is_kw("NOT") && self.is_kw_at(1, "DEFERRABLE")) || self.is_kw("DEFERRABLE") {
+            let _ = self.eat_kw("NOT");
+            self.next();
+        }
+        if self.eat_kw("INITIALLY") {
+            let _ = self.eat_kw("DEFERRED") || self.eat_kw("IMMEDIATE");
+        }
+        Ok((on_delete, on_update))
     }
 
     fn parse_column_def(&mut self) -> SqlResult<ColumnDef> {
@@ -818,36 +885,11 @@ impl Parser {
                 let ref_col = if self.eat(&Token::LParen) {
                     let c = self.parse_ident()?;
                     self.expect(&Token::RParen)?;
-                    c
+                    Some(c)
                 } else {
-                    "id".into()
+                    None
                 };
-                let mut on_delete = ForeignKeyAction::NoAction;
-                let mut on_update = ForeignKeyAction::NoAction;
-                while self.eat_kw("ON") {
-                    let is_del = self.eat_kw("DELETE");
-                    let is_upd = if !is_del {
-                        self.eat_kw("UPDATE")
-                    } else {
-                        false
-                    };
-                    let act = if self.eat_kw("CASCADE") {
-                        ForeignKeyAction::Cascade
-                    } else if self.eat_kw("RESTRICT") {
-                        ForeignKeyAction::Restrict
-                    } else if self.eat_kw("SET") {
-                        let _ = self.eat_kw("NULL") || self.eat_kw("DEFAULT");
-                        ForeignKeyAction::SetNull
-                    } else {
-                        let _ = self.eat_kw("NO") && self.eat_kw("ACTION");
-                        ForeignKeyAction::NoAction
-                    };
-                    if is_del {
-                        on_delete = act;
-                    } else if is_upd {
-                        on_update = act;
-                    }
-                }
+                let (on_delete, on_update) = self.parse_fk_actions()?;
                 references = Some(ForeignKeyRef {
                     schema: ref_schema,
                     table: ref_table,
@@ -1080,16 +1122,13 @@ impl Parser {
             while self.eat(&Token::Comma) {
                 names.push(self.parse_object_name()?);
             }
-            let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
-            if names.len() == 1 {
-                let (schema, name) = names.pop().unwrap();
-                return Ok(Statement::DropTable {
-                    schema,
-                    name,
-                    if_exists,
-                });
-            }
-            return Ok(Statement::DropTables { names, if_exists });
+            let cascade = self.eat_kw("CASCADE");
+            let _ = !cascade && self.eat_kw("RESTRICT");
+            return Ok(Statement::DropTables {
+                names,
+                if_exists,
+                cascade,
+            });
         }
         if self.eat_kw("INDEX") {
             let _ = self.eat_kw("CONCURRENTLY");
@@ -1173,19 +1212,23 @@ impl Parser {
             if self.eat_kw("CONSTRAINT") {
                 let if_exists = self.parse_if_exists()?;
                 let cname = self.parse_ident()?;
-                let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
+                let cascade = self.eat_kw("CASCADE");
+                let _ = !cascade && self.eat_kw("RESTRICT");
                 return Ok(AlterTableAction::DropConstraint {
                     name: cname,
                     if_exists,
+                    cascade,
                 });
             }
             let _ = self.eat_kw("COLUMN");
             let if_exists = self.parse_if_exists()?;
             let col_name = self.parse_ident()?;
-            let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
+            let cascade = self.eat_kw("CASCADE");
+            let _ = !cascade && self.eat_kw("RESTRICT");
             return Ok(AlterTableAction::DropColumn {
                 name: col_name,
                 if_exists,
+                cascade,
             });
         }
         if self.eat_kw("ALTER") {
@@ -1321,6 +1364,11 @@ impl Parser {
                 OnConflictAction::DoNothing
             } else {
                 self.expect_kw("UPDATE")?;
+                if constraint_name.is_none() && target_columns.is_empty() {
+                    return Err(SqlError::syntax(
+                        "ON CONFLICT DO UPDATE requires inference specification or constraint name",
+                    ));
+                }
                 self.expect_kw("SET")?;
                 let assignments = self.parse_assignments()?;
                 let where_clause = if self.eat_kw("WHERE") {
@@ -1474,43 +1522,31 @@ impl Parser {
     }
 
     fn parse_query(&mut self) -> SqlResult<Query> {
+        self.nested(Self::parse_query_inner)
+    }
+
+    fn parse_query_inner(&mut self) -> SqlResult<Query> {
         let (with, recursive) = self.parse_with_clauses()?;
         self.parse_query_after_with(with, recursive)
     }
 
     fn parse_query_after_with(&mut self, with: Vec<Cte>, recursive: bool) -> SqlResult<Query> {
-        let mut body = self.parse_set_expr_atom()?;
+        let mut body = self.parse_intersect()?;
         loop {
-            if self.eat_kw("UNION") {
-                let all = self.eat_kw("ALL");
-                let _ = self.eat_kw("DISTINCT");
-                let right = self.parse_set_expr_atom()?;
-                body = SetExpr::Union {
-                    left: Box::new(body),
-                    right: Box::new(right),
-                    all,
-                };
-            } else if self.eat_kw("INTERSECT") {
-                let all = self.eat_kw("ALL");
-                let _ = self.eat_kw("DISTINCT");
-                let right = self.parse_set_expr_atom()?;
-                body = SetExpr::Intersect {
-                    left: Box::new(body),
-                    right: Box::new(right),
-                    all,
-                };
-            } else if self.eat_kw("EXCEPT") {
-                let all = self.eat_kw("ALL");
-                let _ = self.eat_kw("DISTINCT");
-                let right = self.parse_set_expr_atom()?;
-                body = SetExpr::Except {
-                    left: Box::new(body),
-                    right: Box::new(right),
-                    all,
-                };
-            } else {
+            let union = self.eat_kw("UNION");
+            if !union && !self.eat_kw("EXCEPT") {
                 break;
             }
+            self.grow()?;
+            let all = self.eat_kw("ALL");
+            let _ = self.eat_kw("DISTINCT");
+            let left = Box::new(body);
+            let right = Box::new(self.parse_intersect()?);
+            body = if union {
+                SetExpr::Union { left, right, all }
+            } else {
+                SetExpr::Except { left, right, all }
+            };
         }
 
         let order_by = if self.eat_kw("ORDER") {
@@ -1569,6 +1605,11 @@ impl Parser {
                 } else {
                     LockWaitPolicy::Wait
                 };
+                if locking.is_some() {
+                    return Err(SqlError::feature_not_supported(
+                        "more than one FOR UPDATE / FOR SHARE clause is not supported",
+                    ));
+                }
                 locking = Some(LockClause {
                     mode,
                     of_tables,
@@ -1587,7 +1628,24 @@ impl Parser {
             limit,
             offset,
             locking,
+            id: QueryId::default(),
         })
+    }
+
+    /// `INTERSECT` binds tighter than `UNION` and `EXCEPT`.
+    fn parse_intersect(&mut self) -> SqlResult<SetExpr> {
+        let mut body = self.parse_set_expr_atom()?;
+        while self.eat_kw("INTERSECT") {
+            self.grow()?;
+            let all = self.eat_kw("ALL");
+            let _ = self.eat_kw("DISTINCT");
+            body = SetExpr::Intersect {
+                left: Box::new(body),
+                right: Box::new(self.parse_set_expr_atom()?),
+                all,
+            };
+        }
+        Ok(body)
     }
 
     fn parse_set_expr_atom(&mut self) -> SqlResult<SetExpr> {
@@ -1747,6 +1805,10 @@ impl Parser {
     }
 
     fn parse_table_factor(&mut self) -> SqlResult<TableFactor> {
+        self.nested(Self::parse_table_factor_inner)
+    }
+
+    fn parse_table_factor_inner(&mut self) -> SqlResult<TableFactor> {
         let lateral = self.eat_kw("LATERAL");
         if self.eat(&Token::LParen) {
             if self.is_kw("SELECT") || self.is_kw("WITH") || self.is_kw("VALUES") {
@@ -1825,6 +1887,7 @@ impl Parser {
                 limit: None,
                 offset: None,
                 locking: None,
+                id: QueryId::default(),
             };
             return Ok(TableFactor::Subquery {
                 query: Box::new(synth),
@@ -2006,6 +2069,7 @@ impl Parser {
             "GROUP",
             "HAVING",
             "ORDER",
+            "FOR",
             "LIMIT",
             "OFFSET",
             "UNION",
@@ -2078,6 +2142,12 @@ impl Parser {
             return Ok(Some(self.parse_ident()?));
         }
         match self.peek() {
+            // Would otherwise turn into an alias and a join without a condition.
+            Token::Ident(s) if s.eq_ignore_ascii_case("NATURAL") => {
+                Err(SqlError::feature_not_supported(
+                    "NATURAL JOIN is not supported: use JOIN ... USING (columns)",
+                ))
+            }
             Token::Ident(s) => {
                 if stop_kws.iter().any(|kw| s.eq_ignore_ascii_case(kw)) {
                     Ok(None)
@@ -2129,9 +2199,15 @@ impl Parser {
     }
 
     fn parse_expr_bp(&mut self, min_bp: u8) -> SqlResult<Expr> {
+        self.nested(|p| p.parse_expr_bp_inner(min_bp))
+    }
+
+    fn parse_expr_bp_inner(&mut self, min_bp: u8) -> SqlResult<Expr> {
         let mut lhs = self.parse_prefix_expr()?;
 
         loop {
+            // Every round wraps `lhs` in one more node.
+            self.grow()?;
             // Postfix array subscript `expr[idx]`
             if self.eat(&Token::LBracket) {
                 let index = self.parse_expr()?;
@@ -2731,6 +2807,69 @@ impl Parser {
         }
     }
 
+    fn parse_window_frame(&mut self) -> SqlResult<Option<Box<WindowFrame>>> {
+        let by_rows = self.eat_kw("ROWS");
+        if !by_rows && !self.eat_kw("RANGE") {
+            if self.is_kw("GROUPS") {
+                return Err(SqlError::feature_not_supported("GROUPS in a window frame"));
+            }
+            return Ok(None);
+        }
+        let (start, end) = if self.eat_kw("BETWEEN") {
+            let start = self.parse_frame_bound(by_rows)?;
+            self.expect_kw("AND")?;
+            (start, self.parse_frame_bound(by_rows)?)
+        } else {
+            (self.parse_frame_bound(by_rows)?, FrameBound::CurrentRow)
+        };
+        let order = |b: &FrameBound| match b {
+            FrameBound::UnboundedPreceding => 0,
+            FrameBound::Preceding(_) => 1,
+            FrameBound::CurrentRow => 2,
+            FrameBound::Following(_) => 3,
+            FrameBound::UnboundedFollowing => 4,
+        };
+        if order(&start) == 4 || order(&end) == 0 || order(&start) > order(&end) {
+            return Err(SqlError::Pg {
+                code: "42P20",
+                message: "window frame ends before it starts".into(),
+            });
+        }
+        if self.is_kw("EXCLUDE") {
+            return Err(SqlError::feature_not_supported("EXCLUDE in a window frame"));
+        }
+        Ok(Some(Box::new(WindowFrame {
+            by_rows,
+            start,
+            end,
+        })))
+    }
+
+    fn parse_frame_bound(&mut self, by_rows: bool) -> SqlResult<FrameBound> {
+        if self.eat_kw("CURRENT") {
+            self.expect_kw("ROW")?;
+            return Ok(FrameBound::CurrentRow);
+        }
+        if self.eat_kw("UNBOUNDED") {
+            if self.eat_kw("PRECEDING") {
+                return Ok(FrameBound::UnboundedPreceding);
+            }
+            self.expect_kw("FOLLOWING")?;
+            return Ok(FrameBound::UnboundedFollowing);
+        }
+        if !by_rows {
+            return Err(SqlError::feature_not_supported(
+                "RANGE with an offset in a window frame",
+            ));
+        }
+        let offset = Box::new(self.parse_expr()?);
+        if self.eat_kw("PRECEDING") {
+            return Ok(FrameBound::Preceding(offset));
+        }
+        self.expect_kw("FOLLOWING")?;
+        Ok(FrameBound::Following(offset))
+    }
+
     fn parse_function_call(&mut self, name: String) -> SqlResult<Expr> {
         let mut distinct = false;
         let mut args = Vec::new();
@@ -2786,14 +2925,12 @@ impl Parser {
                 self.expect_kw("BY")?;
                 win_order_by = self.parse_order_by_list()?;
             }
-            // Consume optional ROWS/RANGE frame clauses
-            while !matches!(self.peek(), Token::RParen | Token::Eof) {
-                self.next();
-            }
+            let frame = self.parse_window_frame()?;
             self.expect(&Token::RParen)?;
             Some(WindowSpec {
                 partition_by,
                 order_by: win_order_by,
+                frame,
             })
         } else {
             None

@@ -37,6 +37,9 @@ pub enum StoreError {
     #[error("commit not found: {0}")]
     CommitNotFound(u64),
 
+    #[error("history before timestamp {floor_ms} (ms) has been pruned; {target_ms} is too old")]
+    HistoryPruned { target_ms: u64, floor_ms: u64 },
+
     #[error("no common ancestor between commits {0} and {1}")]
     NoCommonAncestor(u64, u64),
 
@@ -48,6 +51,12 @@ pub enum StoreError {
 
     #[error("serialization error: {0}")]
     Serialization(String),
+
+    #[error("database is read-only after an I/O failure ({0}); restart to recover")]
+    Poisoned(String),
+
+    #[error("database directory is in use by another process: {0}")]
+    Locked(String),
 
     #[error("deadlock detected while waiting for row lock")]
     Deadlock,

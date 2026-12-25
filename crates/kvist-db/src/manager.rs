@@ -10,13 +10,13 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
+use dashmap::{DashMap, Entry};
 use kvist_core::{
     BranchLifecycleState, ComputeHandle, KvistError, PhaseTimings, Result, StorageUsage,
 };
-use kvist_store::{KvistStore, MergeStrategy, StoreConfig};
+use kvist_store::{KvistStore, MergeStrategy, StoreConfig, VacuumReport};
 use kvist_wire::{NotifyHub, PgWireServer, SingleStoreResolver};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -54,6 +54,8 @@ pub struct KvistDbManager {
     notify_hubs: DashMap<String, NotifyHub>,
     /// `branch_id` -> live in-process PG wire listener
     listeners: DashMap<String, BranchListener>,
+    /// `project_id` -> when its store was last vacuumed
+    last_vacuum: DashMap<String, Instant>,
     /// Optional reactive commit hook invoked whenever any branch advances to a new CommitId.
     commit_hook: Option<ManagerCommitHook>,
 }
@@ -67,6 +69,7 @@ impl KvistDbManager {
             stores: DashMap::new(),
             notify_hubs: DashMap::new(),
             listeners: DashMap::new(),
+            last_vacuum: DashMap::new(),
             commit_hook: None,
         })
     }
@@ -252,6 +255,11 @@ impl KvistDbManager {
         if let Some(s) = self.stores.get(project_id) {
             return Ok(s.clone());
         }
+        // Hold the entry while opening, so concurrent callers share one store per directory.
+        let slot = match self.stores.entry(project_id.to_string()) {
+            Entry::Occupied(e) => return Ok(e.get().clone()),
+            Entry::Vacant(e) => e,
+        };
         let dir = self.project_dir(project_id);
         let store = KvistStore::open(&dir, StoreConfig::default())
             .map_err(|e| KvistError::Storage(format!("failed opening KvistDB store: {e}")))?;
@@ -262,9 +270,9 @@ impl KvistDbManager {
                 hook(&pid, branch, cid);
             });
         }
-        let hub = NotifyHub::for_store(&store);
-        self.notify_hubs.insert(project_id.to_string(), hub);
-        self.stores.insert(project_id.to_string(), store.clone());
+        self.notify_hubs
+            .insert(project_id.to_string(), NotifyHub::for_store(&store));
+        slot.insert(store.clone());
         Ok(store)
     }
 
@@ -296,6 +304,22 @@ impl KvistDbManager {
             .map_err(|e| KvistError::Runtime(e.to_string()))?
             .port();
 
+        let slot = match self.listeners.entry(branch_id.to_string()) {
+            // Another caller bound this branch while we were binding: use theirs.
+            Entry::Occupied(e) => {
+                return Ok(ComputeHandle {
+                    branch_id: branch_id.to_string(),
+                    pid: std::process::id(),
+                    port: e.get().port,
+                    state: BranchLifecycleState::Running,
+                    pgdata_dir: self.project_dir(project_id),
+                    socket_dir: self.project_dir(project_id),
+                    started_at: e.get().started_at,
+                });
+            }
+            Entry::Vacant(e) => e,
+        };
+
         let (tx, mut rx) = watch::channel(false);
         let hub = self
             .notify_hubs
@@ -312,15 +336,12 @@ impl KvistDbManager {
         });
 
         let now = chrono::Utc::now();
-        self.listeners.insert(
-            branch_id.to_string(),
-            BranchListener {
-                port,
-                project_id: project_id.to_string(),
-                started_at: now,
-                shutdown_tx: tx,
-            },
-        );
+        slot.insert(BranchListener {
+            port,
+            project_id: project_id.to_string(),
+            started_at: now,
+            shutdown_tx: tx,
+        });
 
         Ok(ComputeHandle {
             branch_id: branch_id.to_string(),
@@ -596,6 +617,31 @@ impl KvistDbManager {
         Ok(round4(t0.elapsed().as_secs_f64() * 1000.0))
     }
 
+    /// Apply a project's history retention and vacuum it if the last time was a while ago.
+    /// Returns `None` when it was not due yet. Blocks, possibly for long on large projects.
+    pub fn maintain_history(
+        &self,
+        project_id: &str,
+        retention: Duration,
+    ) -> Result<Option<VacuumReport>> {
+        const VACUUM_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+        let store = self.get_or_open_store(project_id)?;
+        store.set_history_retention(Some(retention));
+        if self
+            .last_vacuum
+            .get(project_id)
+            .is_some_and(|t| t.elapsed() < VACUUM_INTERVAL)
+        {
+            return Ok(None);
+        }
+        let report = store
+            .vacuum()
+            .map_err(|e| KvistError::Storage(e.to_string()))?;
+        self.last_vacuum
+            .insert(project_id.to_string(), Instant::now());
+        Ok(Some(report))
+    }
+
     pub fn disk_usage(&self, project_id: &str) -> StorageUsage {
         let dir = self.project_dir(project_id);
         let data_bytes = dir_size(&dir);
@@ -792,8 +838,7 @@ impl KvistDbManager {
         let vault_dir = self.backup_vault_dir(project_id, backup_id);
         let bucket = crate::tiering::LocalObjectStore::new(&vault_dir)
             .map_err(|e| KvistError::Storage(e.to_string()))?;
-        let src_dir = self.project_dir(project_id);
-        let _report = crate::tiering::push_to_object_store(&store, &src_dir, backup_id, &bucket)
+        let _report = crate::tiering::push_to_object_store(&store, backup_id, &bucket)
             .map_err(|e| KvistError::Storage(e.to_string()))?;
 
         let st = store.stats();

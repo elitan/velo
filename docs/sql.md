@@ -12,6 +12,8 @@ Read the current branch as it was earlier:
 SELECT * FROM users AS OF '-5m';
 ```
 
+This reaches back [7 days by default](self-hosting.md#the-kvistdb-server).
+
 Or pin the connection to an exact commit. It is read-only until you set it back:
 
 ```sql
@@ -19,6 +21,10 @@ SELECT kvist_current_commit();
 SET kvist.as_of_commit = 42;       -- must be in this branch's history
 SET kvist.as_of_commit = 'latest';
 ```
+
+## Row locks and timeouts
+
+`SELECT ... FOR UPDATE` locks rows until the transaction ends, with `NOWAIT` and `SKIP LOCKED` for job queues. It waits as long as needed unless you set `lock_timeout`. `statement_timeout` and Ctrl-C in `psql` stop a running query.
 
 ## Live updates
 

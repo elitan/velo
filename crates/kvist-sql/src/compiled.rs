@@ -4,7 +4,7 @@
 //! by compiling AST expressions ONCE into tight integer-indexed bytecode over `&[Value]`.
 
 use crate::ast::{BinaryOp, Expr, UnaryOp};
-use crate::error::SqlResult;
+use crate::error::{SqlError, SqlResult};
 use crate::types::Value;
 
 #[derive(Debug, Clone)]
@@ -222,114 +222,57 @@ impl CompiledExpr {
         }
     }
 
-    /// Ultra-fast boolean predicate evaluation (returns `true` ONLY for SQL `TRUE`).
+    /// Is this predicate SQL `TRUE` for `row`? Errors (e.g. division by zero) are reported, not
+    /// treated as "no match".
     #[inline]
-    pub fn eval_bool(&self, row: &[Value]) -> bool {
-        match self {
-            CompiledExpr::And(a, b) => a.eval_bool(row) && b.eval_bool(row),
-            CompiledExpr::Or(a, b) => a.eval_bool(row) || b.eval_bool(row),
-            CompiledExpr::Not(a) => matches!(a.eval_val(row), Ok(Value::Bool(false))),
-            CompiledExpr::IsNull { expr, negated } => {
-                let is_n = matches!(expr.eval_val(row), Ok(Value::Null));
-                if *negated { !is_n } else { is_n }
+    pub fn eval_bool(&self, row: &[Value]) -> SqlResult<bool> {
+        // Integer and text comparisons first, without cloning values.
+        let ints = |a: &Self, b: &Self| Some((a.eval_i64(row)?, b.eval_i64(row)?));
+        let strs = |a: &Self, b: &Self| a.eval_str(row).zip(b.eval_str(row)).map(|(x, y)| x == y);
+        let fast = match self {
+            Self::And(a, b) => return Ok(a.eval_bool(row)? && b.eval_bool(row)?),
+            Self::Or(a, b) => return Ok(a.eval_bool(row)? || b.eval_bool(row)?),
+            Self::Eq(a, b) => (ints(a, b).map(|(x, y)| x == y)).or_else(|| strs(a, b)),
+            Self::NotEq(a, b) => {
+                (ints(a, b).map(|(x, y)| x != y)).or_else(|| strs(a, b).map(|eq| !eq))
             }
-            CompiledExpr::Eq(a, b) => {
-                if let (Some(x), Some(y)) = (a.eval_i64(row), b.eval_i64(row)) {
-                    return x == y;
-                }
-                if let (Some(x), Some(y)) = (a.eval_str(row), b.eval_str(row)) {
-                    return x == y;
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
-            }
-            CompiledExpr::NotEq(a, b) => {
-                if let (Some(x), Some(y)) = (a.eval_i64(row), b.eval_i64(row)) {
-                    return x != y;
-                }
-                if let (Some(x), Some(y)) = (a.eval_str(row), b.eval_str(row)) {
-                    return x != y;
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
-            }
-            CompiledExpr::Lt(a, b) => {
-                if let (Some(x), Some(y)) = (a.eval_i64(row), b.eval_i64(row)) {
-                    return x < y;
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
-            }
-            CompiledExpr::LtEq(a, b) => {
-                if let (Some(x), Some(y)) = (a.eval_i64(row), b.eval_i64(row)) {
-                    return x <= y;
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
-            }
-            CompiledExpr::Gt(a, b) => {
-                if let (Some(x), Some(y)) = (a.eval_i64(row), b.eval_i64(row)) {
-                    return x > y;
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
-            }
-            CompiledExpr::GtEq(a, b) => {
-                if let (Some(x), Some(y)) = (a.eval_i64(row), b.eval_i64(row)) {
-                    return x >= y;
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
-            }
-            CompiledExpr::Between {
+            Self::Lt(a, b) => ints(a, b).map(|(x, y)| x < y),
+            Self::LtEq(a, b) => ints(a, b).map(|(x, y)| x <= y),
+            Self::Gt(a, b) => ints(a, b).map(|(x, y)| x > y),
+            Self::GtEq(a, b) => ints(a, b).map(|(x, y)| x >= y),
+            Self::Between {
                 expr,
                 low,
                 high,
                 negated,
-            } => {
-                if let (Some(v), Some(lo), Some(hi)) =
-                    (expr.eval_i64(row), low.eval_i64(row), high.eval_i64(row))
-                {
-                    let inside = v >= lo && v <= hi;
-                    return if *negated { !inside } else { inside };
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
-            }
-            CompiledExpr::InList {
+            } => match (expr.eval_i64(row), low.eval_i64(row), high.eval_i64(row)) {
+                (Some(v), Some(lo), Some(hi)) => Some((lo..=hi).contains(&v) != *negated),
+                _ => None,
+            },
+            Self::InList {
                 expr,
                 list,
                 negated,
             } => {
-                if let Some(s) = expr.eval_str(row) {
-                    let mut hit = false;
-                    let mut saw_null = false;
-                    for item in list {
-                        match item.eval_str(row) {
-                            Some(cand) if cand == s => {
-                                hit = true;
-                                break;
-                            }
-                            None => saw_null = true,
-                            _ => {}
-                        }
-                    }
-                    return if *negated { !hit && !saw_null } else { hit };
-                }
-                if let Some(v) = expr.eval_i64(row) {
-                    let mut hit = false;
-                    let mut saw_null = false;
-                    for item in list {
-                        match item.eval_i64(row) {
-                            Some(cand) if cand == v => {
-                                hit = true;
-                                break;
-                            }
-                            None => saw_null = true,
-                            _ => {}
-                        }
-                    }
-                    return if *negated { !hit && !saw_null } else { hit };
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
+                // `None` if any item needs the general comparison (another type, NULL, error).
+                let hit = if let Some(s) = expr.eval_str(row) {
+                    any_of(list, |i| i.eval_str(row).map(|c| c == s))
+                } else if let Some(v) = expr.eval_i64(row) {
+                    any_of(list, |i| i.eval_i64(row).map(|c| c == v))
+                } else {
+                    None
+                };
+                hit.map(|h| h != *negated)
             }
-            _ => matches!(self.eval_val(row), Ok(Value::Bool(true))),
+            _ => None,
+        };
+        match fast {
+            Some(b) => Ok(b),
+            None => Ok(self.eval_val(row)?.as_bool()? == Some(true)),
         }
     }
 
+    /// `None` on overflow or division by zero: `eval_val` then reports the error.
     /// Zero-allocation `i64` arithmetic fast path (used by TPC-H Q1/Q3/Q6/Q10/Q12!).
     #[inline]
     pub fn eval_i64(&self, row: &[Value]) -> Option<i64> {
@@ -339,25 +282,22 @@ impl CompiledExpr {
                 _ => None,
             },
             CompiledExpr::Lit(Value::Int64(n)) => Some(*n),
-            CompiledExpr::Add(a, b) => Some(a.eval_i64(row)?.wrapping_add(b.eval_i64(row)?)),
-            CompiledExpr::Sub(a, b) => Some(a.eval_i64(row)?.wrapping_sub(b.eval_i64(row)?)),
-            CompiledExpr::Mul(a, b) => Some(a.eval_i64(row)?.wrapping_mul(b.eval_i64(row)?)),
+            CompiledExpr::Add(a, b) => a.eval_i64(row)?.checked_add(b.eval_i64(row)?),
+            CompiledExpr::Sub(a, b) => a.eval_i64(row)?.checked_sub(b.eval_i64(row)?),
+            CompiledExpr::Mul(a, b) => a.eval_i64(row)?.checked_mul(b.eval_i64(row)?),
             CompiledExpr::Div(a, b) => {
                 let d = b.eval_i64(row)?;
-                if d == 0 {
-                    None
-                } else {
-                    Some(a.eval_i64(row)? / d)
-                }
+                a.eval_i64(row)?.checked_div(d)
             }
-            CompiledExpr::Neg(a) => Some(a.eval_i64(row)?.wrapping_neg()),
+            CompiledExpr::Neg(a) => a.eval_i64(row)?.checked_neg(),
             CompiledExpr::Case {
                 operand: None,
                 when_then,
                 else_result,
             } => {
                 for (w, t) in when_then {
-                    if w.eval_bool(row) {
+                    // On an error `eval_val` runs next and reports it.
+                    if w.eval_bool(row).ok()? {
                         return t.eval_i64(row);
                     }
                 }
@@ -411,6 +351,9 @@ impl CompiledExpr {
             }
             CompiledExpr::And(a, b) => {
                 let la = a.eval_val(row)?.as_bool()?;
+                if la == Some(false) {
+                    return Ok(Value::Bool(false));
+                }
                 let rb = b.eval_val(row)?.as_bool()?;
                 Ok(match (la, rb) {
                     (Some(false), _) | (_, Some(false)) => Value::Bool(false),
@@ -420,6 +363,9 @@ impl CompiledExpr {
             }
             CompiledExpr::Or(a, b) => {
                 let la = a.eval_val(row)?.as_bool()?;
+                if la == Some(true) {
+                    return Ok(Value::Bool(true));
+                }
                 let rb = b.eval_val(row)?.as_bool()?;
                 Ok(match (la, rb) {
                     (Some(true), _) | (_, Some(true)) => Value::Bool(true),
@@ -433,7 +379,10 @@ impl CompiledExpr {
                 .map(|b| Value::Bool(!b))
                 .unwrap_or(Value::Null)),
             CompiledExpr::Neg(a) => match a.eval_val(row)? {
-                Value::Int64(n) => Ok(Value::Int64(-n)),
+                Value::Int64(n) => n
+                    .checked_neg()
+                    .map(Value::Int64)
+                    .ok_or_else(|| SqlError::out_of_range("bigint")),
                 Value::Float64(f) => Ok(Value::Float64(-f)),
                 Value::Numeric(n) => Ok(Value::Numeric(n.neg())),
                 Value::Interval(iv) => Ok(Value::Interval(iv.neg())),
@@ -516,7 +465,7 @@ impl CompiledExpr {
                     }
                 } else {
                     for (w, t) in when_then {
-                        if w.eval_bool(row) {
+                        if w.eval_bool(row)? {
                             return t.eval_val(row);
                         }
                     }
@@ -530,23 +479,33 @@ impl CompiledExpr {
     }
 }
 
+/// Does any item match? `None` as soon as `eq` cannot decide for an item before the first match.
+fn any_of(list: &[CompiledExpr], eq: impl Fn(&CompiledExpr) -> Option<bool>) -> Option<bool> {
+    for item in list {
+        if eq(item)? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 fn arith_val(a: Value, b: Value, op: BinaryOp) -> SqlResult<Value> {
     if a.is_null() || b.is_null() {
         return Ok(Value::Null);
     }
     match (a, b) {
-        (Value::Int64(x), Value::Int64(y)) => Ok(match op {
-            BinaryOp::Add => Value::Int64(x.wrapping_add(y)),
-            BinaryOp::Sub => Value::Int64(x.wrapping_sub(y)),
-            BinaryOp::Mul => Value::Int64(x.wrapping_mul(y)),
-            BinaryOp::Div => {
-                if y == 0 {
-                    return Err(crate::error::SqlError::division_by_zero());
-                }
-                Value::Int64(x / y)
-            }
-            _ => Value::Null,
-        }),
+        (Value::Int64(x), Value::Int64(y)) => {
+            let res = match op {
+                BinaryOp::Add => x.checked_add(y),
+                BinaryOp::Sub => x.checked_sub(y),
+                BinaryOp::Mul => x.checked_mul(y),
+                BinaryOp::Div if y == 0 => return Err(SqlError::division_by_zero()),
+                BinaryOp::Div => x.checked_div(y),
+                _ => return Ok(Value::Null),
+            };
+            res.map(Value::Int64)
+                .ok_or_else(|| SqlError::out_of_range("bigint"))
+        }
         (Value::Numeric(x), Value::Numeric(y)) => match op {
             BinaryOp::Add => Ok(Value::Numeric(x.add(&y))),
             BinaryOp::Sub => Ok(Value::Numeric(x.sub(&y))),
@@ -554,85 +513,7 @@ fn arith_val(a: Value, b: Value, op: BinaryOp) -> SqlResult<Value> {
             BinaryOp::Div => Ok(Value::Numeric(x.div(&y)?)),
             _ => Ok(Value::Null),
         },
-        (Value::Numeric(x), Value::Int64(y)) => {
-            let yn = crate::numeric::PgNumeric::from_i64(y);
-            arith_val(Value::Numeric(x), Value::Numeric(yn), op)
-        }
-        (Value::Int64(x), Value::Numeric(y)) => {
-            let xn = crate::numeric::PgNumeric::from_i64(x);
-            arith_val(Value::Numeric(xn), Value::Numeric(y), op)
-        }
-        (Value::Interval(a), Value::Interval(b)) => match op {
-            BinaryOp::Add => Ok(Value::Interval(a.add(b))),
-            BinaryOp::Sub => Ok(Value::Interval(a.sub(b))),
-            _ => Ok(Value::Null),
-        },
-        (Value::Interval(iv), Value::Int64(n)) | (Value::Int64(n), Value::Interval(iv))
-            if op == BinaryOp::Mul =>
-        {
-            Ok(Value::Interval(iv.scale(n as f64)?))
-        }
-        (Value::Interval(iv), Value::Float64(f)) | (Value::Float64(f), Value::Interval(iv))
-            if op == BinaryOp::Mul =>
-        {
-            Ok(Value::Interval(iv.scale(f)?))
-        }
-        (Value::Interval(iv), Value::Numeric(n)) | (Value::Numeric(n), Value::Interval(iv))
-            if op == BinaryOp::Mul =>
-        {
-            Ok(Value::Interval(iv.scale(n.to_f64())?))
-        }
-        (Value::Interval(iv), Value::Int64(n)) if op == BinaryOp::Div => {
-            if n == 0 {
-                return Err(crate::error::SqlError::division_by_zero());
-            }
-            Ok(Value::Interval(iv.scale(1.0 / (n as f64))?))
-        }
-        (Value::Timestamp(ts), Value::Interval(iv)) => match op {
-            BinaryOp::Add => Ok(Value::Timestamp(iv.add_to_timestamp_us(ts)?)),
-            BinaryOp::Sub => Ok(Value::Timestamp(iv.sub_from_timestamp_us(ts)?)),
-            _ => Ok(Value::Null),
-        },
-        (Value::Interval(iv), Value::Timestamp(ts)) if op == BinaryOp::Add => {
-            Ok(Value::Timestamp(iv.add_to_timestamp_us(ts)?))
-        }
-        (Value::Timestamp(a), Value::Timestamp(b)) if op == BinaryOp::Sub => Ok(Value::Interval(
-            crate::interval::PgInterval::new(0, 0, a.saturating_sub(b)),
-        )),
-        (Value::Date(d), Value::Interval(iv)) => {
-            let ts = (d as i64).saturating_mul(86_400_000_000);
-            match op {
-                BinaryOp::Add => Ok(Value::Timestamp(iv.add_to_timestamp_us(ts)?)),
-                BinaryOp::Sub => Ok(Value::Timestamp(iv.sub_from_timestamp_us(ts)?)),
-                _ => Ok(Value::Null),
-            }
-        }
-        (Value::Interval(iv), Value::Date(d)) if op == BinaryOp::Add => {
-            let ts = (d as i64).saturating_mul(86_400_000_000);
-            Ok(Value::Timestamp(iv.add_to_timestamp_us(ts)?))
-        }
-        (Value::Date(d), Value::Int64(n)) => match op {
-            BinaryOp::Add => Ok(Value::Date(d.saturating_add(n as i32))),
-            BinaryOp::Sub => Ok(Value::Date(d.saturating_sub(n as i32))),
-            _ => Ok(Value::Null),
-        },
-        (Value::Date(a), Value::Date(b)) if op == BinaryOp::Sub => Ok(Value::Int64((a - b) as i64)),
-        (x, y) => {
-            let xf = x.as_f64()?.unwrap_or(0.0);
-            let yf = y.as_f64()?.unwrap_or(0.0);
-            Ok(match op {
-                BinaryOp::Add => Value::Float64(xf + yf),
-                BinaryOp::Sub => Value::Float64(xf - yf),
-                BinaryOp::Mul => Value::Float64(xf * yf),
-                BinaryOp::Div => {
-                    if yf == 0.0 {
-                        return Err(crate::error::SqlError::division_by_zero());
-                    }
-                    Value::Float64(xf / yf)
-                }
-                _ => Value::Null,
-            })
-        }
+        (x, y) => crate::eval::eval_binary(op, x, y),
     }
 }
 

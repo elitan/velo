@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +52,8 @@ pub struct DagState {
     pub branches: BTreeMap<String, BranchInfo>,
     pub snapshots: BTreeMap<String, SnapshotInfo>,
     pub free_pages: Vec<PageId>,
+    /// Commits before this time may have been pruned, so time travel cannot go back further.
+    pub history_floor_ms: u64,
 }
 
 impl DagState {
@@ -84,6 +86,7 @@ impl DagState {
             branches,
             snapshots: BTreeMap::new(),
             free_pages: Vec::new(),
+            history_floor_ms: 0,
         }
     }
 
@@ -125,56 +128,25 @@ impl DagState {
 
     /// Find the Lowest Common Ancestor (LCA) of two commits in the Commit DAG.
     pub fn find_lca(&self, a: CommitId, b: CommitId) -> Result<CommitId> {
-        if a == b {
-            return Ok(a);
-        }
-        // BFS from `a` to collect all ancestors and their distance.
-        let mut anc_a: HashMap<CommitId, usize> = HashMap::new();
-        let mut q = VecDeque::new();
-        q.push_back((a, 0usize));
-        anc_a.insert(a, 0);
-        while let Some((cur, d)) = q.pop_front() {
-            if let Some(node) = self.commits.get(&cur.0) {
-                for p in [node.parent, node.second_parent].into_iter().flatten() {
-                    if let std::collections::hash_map::Entry::Vacant(e) = anc_a.entry(p) {
-                        e.insert(d + 1);
-                        q.push_back((p, d + 1));
-                    }
-                }
-            }
-        }
-
-        // BFS from `b` to find closest shared ancestor (prefer highest commit id on ties).
-        let mut visited_b: HashSet<CommitId> = HashSet::new();
-        let mut qb = VecDeque::new();
-        qb.push_back((b, 0usize));
-        visited_b.insert(b);
-        let mut best: Option<(usize, CommitId)> = None;
-        while let Some((cur, db)) = qb.pop_front() {
-            if let Some(&da) = anc_a.get(&cur) {
-                let score = da + db;
-                match best {
-                    None => best = Some((score, cur)),
-                    Some((bs, bid)) if score < bs || (score == bs && cur > bid) => {
-                        best = Some((score, cur));
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(node) = self.commits.get(&cur.0) {
-                for p in [node.parent, node.second_parent].into_iter().flatten() {
-                    if visited_b.insert(p) {
-                        qb.push_back((p, db + 1));
-                    }
-                }
-            }
-        }
-        best.map(|(_, id)| id)
+        // Commit ids only grow along parent links, so the largest shared id is a lowest common
+        // ancestor. (Shortest-path would pick ancient commits reached through merge shortcuts.)
+        let anc_a = self.ancestors([a]);
+        self.ancestors([b])
+            .into_iter()
+            .filter(|c| anc_a.contains(c))
+            .max()
             .ok_or(StoreError::NoCommonAncestor(a.0, b.0))
     }
 
     /// Zero-replay PITR: find the newest commit on `branch`'s lineage with `timestamp_ms <= target_ms`.
+    /// Fails for times whose commits may have been pruned.
     pub fn commit_at(&self, branch: &str, target_ms: u64) -> Result<CommitId> {
+        if target_ms < self.history_floor_ms {
+            return Err(StoreError::HistoryPruned {
+                target_ms,
+                floor_ms: self.history_floor_ms,
+            });
+        }
         let mut cur = Some(self.branch(branch)?.head);
         let mut oldest = self.branch(branch)?.head;
         while let Some(cid) = cur {
@@ -190,24 +162,108 @@ impl DagState {
 
     /// Return all commits reachable from live branches, snapshots, and pinned reader commits.
     pub fn reachable_commits(&self, pinned: &[CommitId]) -> HashSet<CommitId> {
-        let mut seen = HashSet::new();
-        let mut stack: Vec<CommitId> = self
-            .branches
+        self.ancestors(
+            self.branches
+                .values()
+                .map(|b| b.head)
+                .chain(self.snapshots.values().map(|s| s.commit))
+                .chain(pinned.iter().copied()),
+        )
+    }
+
+    /// Forget history older than `cutoff_ms` and return how many commits were dropped.
+    ///
+    /// Kept are: all commits since the cutoff, every branch head, snapshot and pinned commit, the
+    /// state of each branch *at* the cutoff, and the points where histories fork or join. The
+    /// last group keeps [`Self::find_lca`] exact: a dropped commit always has one parent and one
+    /// child, so whatever descends from it also descends from that child.
+    pub fn prune_history(&mut self, cutoff_ms: u64, pinned: &[CommitId]) -> usize {
+        let before = self.commits.len();
+        let mut keep: HashSet<CommitId> = self
+            .commits
             .values()
-            .map(|b| b.head)
+            .filter(|c| c.timestamp_ms >= cutoff_ms)
+            .map(|c| c.id)
+            .chain(self.branches.values().map(|b| b.head))
             .chain(self.snapshots.values().map(|s| s.commit))
             .chain(pinned.iter().copied())
             .collect();
+
+        // `commit_at(branch, cutoff_ms)` for every branch. Lineages overlap; walk each part once.
+        let mut walked = HashSet::new();
+        for b in self.branches.values() {
+            let mut cur = Some(b.head);
+            while let Some(node) = cur.and_then(|c| self.commits.get(&c.0)) {
+                if !walked.insert(node.id) {
+                    break;
+                }
+                if node.timestamp_ms <= cutoff_ms {
+                    keep.insert(node.id);
+                    break;
+                }
+                cur = node.parent;
+            }
+        }
+
+        let live = self.ancestors(keep.iter().copied());
+        self.commits.retain(|id, _| live.contains(&CommitId(*id)));
+
+        // Collapse linear stretches. That can turn a fork and its merge into a new linear stretch,
+        // so repeat until nothing changes.
+        loop {
+            let mut children: HashMap<CommitId, u32> = HashMap::new();
+            for c in self.commits.values_mut() {
+                if c.second_parent == c.parent {
+                    c.second_parent = None;
+                }
+                for p in [c.parent, c.second_parent].into_iter().flatten() {
+                    *children.entry(p).or_default() += 1;
+                }
+            }
+            // Dropped commit -> its nearest surviving ancestor. Parents have smaller ids, so they
+            // are always resolved first.
+            let mut dropped: HashMap<CommitId, Option<CommitId>> = HashMap::new();
+            let resolve = |dropped: &HashMap<CommitId, Option<CommitId>>, p: Option<CommitId>| {
+                p.and_then(|p| dropped.get(&p).copied().unwrap_or(Some(p)))
+            };
+            for c in self.commits.values() {
+                if !keep.contains(&c.id)
+                    && c.second_parent.is_none()
+                    && children.get(&c.id) == Some(&1)
+                {
+                    dropped.insert(c.id, resolve(&dropped, c.parent));
+                }
+            }
+            if dropped.is_empty() {
+                break;
+            }
+            self.commits
+                .retain(|id, _| !dropped.contains_key(&CommitId(*id)));
+            for c in self.commits.values_mut() {
+                c.parent = resolve(&dropped, c.parent);
+                c.second_parent = resolve(&dropped, c.second_parent);
+                if c.parent.is_none() {
+                    c.parent = c.second_parent.take();
+                }
+            }
+        }
+
+        let removed = before - self.commits.len();
+        if removed > 0 {
+            self.history_floor_ms = self.history_floor_ms.max(cutoff_ms);
+        }
+        removed
+    }
+
+    /// All commits reachable through parent links from `start`, including `start` itself.
+    fn ancestors(&self, start: impl IntoIterator<Item = CommitId>) -> HashSet<CommitId> {
+        let mut seen = HashSet::new();
+        let mut stack: Vec<CommitId> = start.into_iter().collect();
         while let Some(cid) = stack.pop() {
             if seen.insert(cid)
                 && let Some(node) = self.commits.get(&cid.0)
             {
-                if let Some(p) = node.parent {
-                    stack.push(p);
-                }
-                if let Some(p2) = node.second_parent {
-                    stack.push(p2);
-                }
+                stack.extend([node.parent, node.second_parent].into_iter().flatten());
             }
         }
         seen
@@ -257,6 +313,7 @@ impl DagState {
         for b in self.branches.values() {
             out.extend_from_slice(&b.id.to_le_bytes());
         }
+        out.extend_from_slice(&self.history_floor_ms.to_le_bytes());
         out
     }
 
@@ -352,7 +409,6 @@ impl DagState {
         for _ in 0..n_free {
             free_pages.push(read_u64(&mut pos)?);
         }
-
         let mut next_branch_id = 1 + branches.len() as u64;
         if pos < src.len() {
             next_branch_id = read_u64(&mut pos)?;
@@ -364,6 +420,12 @@ impl DagState {
                 b.id = id;
             }
         }
+        // Absent in databases written before pruning existed.
+        let history_floor_ms = if pos < src.len() {
+            read_u64(&mut pos)?
+        } else {
+            0
+        };
 
         Ok(Self {
             default_branch,
@@ -373,6 +435,7 @@ impl DagState {
             branches,
             snapshots,
             free_pages,
+            history_floor_ms,
         })
     }
 }
@@ -380,6 +443,32 @@ impl DagState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_states_written_before_pruning_existed() {
+        let mut dag = DagState::initial(5);
+        dag.free_pages = vec![7, 9];
+        dag.history_floor_ms = 42;
+        let bytes = dag.encode();
+        assert_eq!(DagState::decode(&bytes).unwrap().history_floor_ms, 42);
+        let old = DagState::decode(&bytes[..bytes.len() - 8]).unwrap();
+        assert_eq!((old.history_floor_ms, old.free_pages), (0, vec![7, 9]));
+    }
+
+    #[test]
+    fn repeated_merges_collapse() {
+        let mut dag = DagState::initial(0);
+        let mut head = CommitId(1);
+        for t in 1..50 {
+            let side = dag.add_commit(Some(head), None, 0, t, String::new());
+            let other = dag.add_commit(Some(head), None, 0, t, String::new());
+            head = dag.add_commit(Some(other), Some(side), 0, t, String::new());
+        }
+        dag.branches.get_mut("main").unwrap().head = head;
+        dag.prune_history(1_000, &[]);
+        assert_eq!(dag.commits.len(), 1);
+        assert_eq!(dag.commit(head).unwrap().parent, None);
+    }
 
     #[test]
     fn branch_ids_survive_encoding_and_are_assigned_to_older_data() {
@@ -398,8 +487,8 @@ mod tests {
         let back = DagState::decode(&bytes).unwrap();
         assert_eq!((back.branches["agent"].id, back.next_branch_id), (7, 8));
 
-        // Data written before branch ids existed ends 8 bytes per branch + 8 bytes earlier.
-        let old = DagState::decode(&bytes[..bytes.len() - 24]).unwrap();
+        // Data written before branch ids existed ends 8 bytes per branch + 16 bytes earlier.
+        let old = DagState::decode(&bytes[..bytes.len() - 32]).unwrap();
         assert_eq!(old.branches["agent"].id, 1);
         assert_eq!(old.branches["main"].id, 2);
         assert_eq!(old.next_branch_id, 3);

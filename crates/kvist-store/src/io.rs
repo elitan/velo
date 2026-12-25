@@ -1,13 +1,14 @@
-use std::fs::{File, OpenOptions};
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::Rng;
 
-use crate::error::Result;
+use crate::error::{Result, StoreError};
 
 /// Abstract random-access block/file storage for Deterministic Simulation Testing (DST).
 pub trait StorageIo: Send + Sync {
@@ -76,14 +77,65 @@ impl OsFileIo {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let mut opts = OpenOptions::new();
-        opts.create(true).read(true).write(true).truncate(false);
-        // The files hold every branch, so other users must not read them.
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let file = opts.open(path)?;
+        let file = private_file(path.as_ref())?;
         Ok(Self { file })
     }
+}
+
+/// Open or create a file that other users can't read: the store holds every branch.
+fn private_file(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(path)
+}
+
+/// Exclusive claim on a database directory, held against *other processes*.
+/// Stores opened by this process share it (a replica reopens its directory after a full sync).
+pub(crate) struct DirLock {
+    _file: File,
+}
+
+impl DirLock {
+    pub(crate) fn acquire(dir: &Path) -> Result<Arc<Self>> {
+        static HELD: Mutex<BTreeMap<PathBuf, Weak<DirLock>>> = Mutex::new(BTreeMap::new());
+        let dir = dir.canonicalize()?;
+        let mut held = HELD.lock().unwrap();
+        if let Some(lock) = held.get(&dir).and_then(Weak::upgrade) {
+            return Ok(lock);
+        }
+        let file = private_file(&dir.join("kvist.lock"))?;
+        // A predecessor that is just shutting down gets a moment to let go.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(StoreError::Locked(dir.display().to_string()));
+                }
+                // Some network filesystems have no locks; keep working there.
+                Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => break,
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        let lock = Arc::new(Self { _file: file });
+        held.retain(|_, l| l.strong_count() > 0);
+        held.insert(dir, Arc::downgrade(&lock));
+        Ok(lock)
+    }
+}
+
+/// Make newly created directory entries durable.
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 #[cfg(unix)]

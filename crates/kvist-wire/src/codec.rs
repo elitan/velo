@@ -137,14 +137,18 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
                 return Err(SqlError::invalid_value("invalid binary date length"));
             }
             let pg_days = i32::from_be_bytes(bytes.try_into().unwrap());
-            Ok(Value::Date(pg_days + PG_EPOCH_UNIX_DAYS))
+            (pg_days.checked_add(PG_EPOCH_UNIX_DAYS))
+                .map(Value::Date)
+                .ok_or_else(|| SqlError::out_of_range("date"))
         }
         DataType::Timestamp | DataType::Timestamptz => {
             if bytes.len() != 8 {
                 return Err(SqlError::invalid_value("invalid binary timestamp length"));
             }
             let pg_us = i64::from_be_bytes(bytes.try_into().unwrap());
-            Ok(Value::Timestamp(pg_us + PG_EPOCH_UNIX_MICROS))
+            (pg_us.checked_add(PG_EPOCH_UNIX_MICROS))
+                .map(Value::Timestamp)
+                .ok_or_else(|| SqlError::out_of_range("timestamp"))
         }
         DataType::Jsonb => {
             let slice = if bytes.first() == Some(&1) {
@@ -223,18 +227,26 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> Option<Vec
                 .or_else(|| Some(other.to_pg_text().into_bytes())),
         },
         DataType::Date => match val {
-            Value::Date(d) => Some((*d - PG_EPOCH_UNIX_DAYS).to_be_bytes().to_vec()),
+            Value::Date(d) => Some(d.saturating_sub(PG_EPOCH_UNIX_DAYS).to_be_bytes().to_vec()),
             other => match other.cast_to(&DataType::Date) {
-                Ok(Value::Date(d)) => Some((d - PG_EPOCH_UNIX_DAYS).to_be_bytes().to_vec()),
+                Ok(Value::Date(d)) => {
+                    Some(d.saturating_sub(PG_EPOCH_UNIX_DAYS).to_be_bytes().to_vec())
+                }
                 _ => Some(other.to_pg_text().into_bytes()),
             },
         },
         DataType::Timestamp | DataType::Timestamptz => match val {
-            Value::Timestamp(us) => Some((*us - PG_EPOCH_UNIX_MICROS).to_be_bytes().to_vec()),
+            Value::Timestamp(us) => Some(
+                us.saturating_sub(PG_EPOCH_UNIX_MICROS)
+                    .to_be_bytes()
+                    .to_vec(),
+            ),
             other => match other.cast_to(col_type) {
-                Ok(Value::Timestamp(us)) => {
-                    Some((us - PG_EPOCH_UNIX_MICROS).to_be_bytes().to_vec())
-                }
+                Ok(Value::Timestamp(us)) => Some(
+                    us.saturating_sub(PG_EPOCH_UNIX_MICROS)
+                        .to_be_bytes()
+                        .to_vec(),
+                ),
                 _ => Some(other.to_pg_text().into_bytes()),
             },
         },
@@ -408,7 +420,7 @@ pub fn write_command_complete(buf: &mut BytesMut, tag: &str) {
 
 pub fn write_parameter_description(buf: &mut BytesMut, oids: &[i32]) {
     let mut p = Vec::with_capacity(2 + oids.len() * 4);
-    p.extend_from_slice(&(oids.len() as i16).to_be_bytes());
+    p.extend_from_slice(&(oids.len() as u16).to_be_bytes());
     for &oid in oids {
         p.extend_from_slice(&oid.to_be_bytes());
     }

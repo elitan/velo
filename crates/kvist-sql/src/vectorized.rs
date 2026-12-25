@@ -6,6 +6,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::error::SqlResult;
+use crate::interrupt::Interrupt;
+use crate::numeric::PgNumeric;
 use crate::types::{DataType, Value};
 
 pub const CHUNK_SIZE: usize = 1024;
@@ -235,35 +238,65 @@ impl HashableValue {
         match v {
             Value::Null => Self::Null,
             Value::Bool(b) => Self::Bool(*b),
-            Value::Int64(i) => {
-                // Canonical numeric key so `int = numeric` matches in Hash Joins, GROUP BY, UNION, INTERSECT
-                let mut k = Vec::new();
-                crate::numeric::PgNumeric::from_i64(*i).encode_sort_key(&mut k);
-                Self::Bytes(k)
-            }
+            Value::Int64(i) => Self::Int64(*i),
             Value::Float64(f) => {
                 // Normalize -0.0 to +0.0
-                let norm = if *f == 0.0 { 0.0f64 } else { *f };
+                let norm = match *f {
+                    0.0 => 0.0,
+                    f if f.is_nan() => f64::NAN,
+                    f => f,
+                };
                 Self::FloatBits(norm.to_bits())
             }
-            Value::Numeric(n) => {
-                let mut k = Vec::new();
-                n.encode_sort_key(&mut k);
-                Self::Bytes(k)
-            }
+            // Whole numbers get the key of the equal integer.
+            Value::Numeric(n) => match n.to_i64() {
+                Ok(i) if PgNumeric::from_i64(i) == *n => Self::Int64(i),
+                _ => {
+                    let mut k = Vec::new();
+                    n.encode_sort_key(&mut k);
+                    Self::Bytes(k)
+                }
+            },
             Value::Interval(iv) => Self::Bytes(iv.total_micros_for_cmp().to_be_bytes().to_vec()),
             Value::Text(s) => Self::Text(s.clone()),
             Value::Bytea(b) => Self::Bytes(b.clone()),
             Value::Uuid(u) => Self::Bytes(u.as_bytes().to_vec()),
             Value::Timestamp(us) => Self::Int64(*us),
-            Value::Date(d) => Self::Int64(*d as i64),
+            Value::Date(d) => Self::Int64(i64::from(*d) * 86_400_000_000),
             other => Self::Text(other.to_pg_text()),
+        }
+    }
+}
+
+/// Hash keys for `=` between two columns. PostgreSQL compares as floats when either side is one.
+pub struct JoinKeys {
+    as_float: bool,
+}
+
+impl JoinKeys {
+    pub fn new<'a>(values: impl IntoIterator<Item = &'a Value>) -> Self {
+        let mut values = values.into_iter();
+        Self {
+            as_float: values.any(|v| matches!(v, Value::Float64(_))),
+        }
+    }
+
+    pub fn key(&self, v: &Value) -> HashableValue {
+        match v {
+            Value::Int64(i) if self.as_float => {
+                HashableValue::from_value(&Value::Float64(*i as f64))
+            }
+            Value::Numeric(n) if self.as_float => {
+                HashableValue::from_value(&Value::Float64(n.to_f64()))
+            }
+            _ => HashableValue::from_value(v),
         }
     }
 }
 
 /// Vectorized Hash Join for equi-join predicates (`left_key_col = right_key_col`).
 /// Builds hash table on the smaller side and probes in 1,024-row batches!
+#[allow(clippy::too_many_arguments)]
 pub fn vectorized_hash_join(
     left_rows: &[Vec<Value>],
     right_rows: &[Vec<Value>],
@@ -272,7 +305,8 @@ pub fn vectorized_hash_join(
     left_width: usize,
     right_width: usize,
     join_type: crate::ast::JoinType,
-) -> Vec<Vec<Value>> {
+    interrupt: &Interrupt,
+) -> SqlResult<Vec<Vec<Value>>> {
     use crate::ast::JoinType;
 
     // Fast Int64 Inner Join path: ALWAYS build the hash table on the SMALLER side!
@@ -297,6 +331,7 @@ pub fn vectorized_hash_join(
                     && let Some(l_indices) = ht.get(&k)
                 {
                     for &li in l_indices {
+                        interrupt.tick()?;
                         let mut combined = Vec::with_capacity(left_width + right_width);
                         combined.extend_from_slice(&left_rows[li]);
                         combined.extend_from_slice(rrow);
@@ -304,7 +339,7 @@ pub fn vectorized_hash_join(
                     }
                 }
             }
-            return out;
+            return Ok(out);
         } else {
             let mut ht: HashMap<i64, Vec<usize>> = HashMap::with_capacity(right_rows.len());
             for (ri, rrow) in right_rows.iter().enumerate() {
@@ -318,6 +353,7 @@ pub fn vectorized_hash_join(
                     && let Some(r_indices) = ht.get(&k)
                 {
                     for &ri in r_indices {
+                        interrupt.tick()?;
                         let mut combined = Vec::with_capacity(left_width + right_width);
                         combined.extend_from_slice(lrow);
                         combined.extend_from_slice(&right_rows[ri]);
@@ -325,18 +361,20 @@ pub fn vectorized_hash_join(
                     }
                 }
             }
-            return out;
+            return Ok(out);
         }
     }
 
+    let keys = JoinKeys::new(
+        (left_rows.iter().map(|r| &r[left_key_idx]))
+            .chain(right_rows.iter().map(|r| &r[right_key_idx])),
+    );
     // Build hash table on right side: key -> Vec<right_row_idx>
     let mut ht: HashMap<HashableValue, Vec<usize>> = HashMap::with_capacity(right_rows.len());
     for (r_idx, r) in right_rows.iter().enumerate() {
         let v = &r[right_key_idx];
         if !v.is_null() {
-            ht.entry(HashableValue::from_value(v))
-                .or_default()
-                .push(r_idx);
+            ht.entry(keys.key(v)).or_default().push(r_idx);
         }
     }
 
@@ -349,9 +387,10 @@ pub fn vectorized_hash_join(
             let lv = &lrow[left_key_idx];
             let mut matched = false;
             if !lv.is_null()
-                && let Some(r_indices) = ht.get(&HashableValue::from_value(lv))
+                && let Some(r_indices) = ht.get(&keys.key(lv))
             {
                 for &ri in r_indices {
+                    interrupt.tick()?;
                     matched = true;
                     matched_right[ri] = true;
                     let mut combined = Vec::with_capacity(left_width + right_width);
@@ -379,7 +418,7 @@ pub fn vectorized_hash_join(
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Stateful accumulator for vectorized hash aggregation.
@@ -391,28 +430,23 @@ pub enum AggState {
         distinct: Option<HashSet<HashableValue>>,
     },
     Sum {
-        int_sum: i64,
+        int_sum: i128,
         float_sum: f64,
-        numeric_sum: Option<crate::numeric::PgNumeric>,
+        numeric_sum: Option<PgNumeric>,
         is_float: bool,
         has_val: bool,
-        distinct: Option<HashSet<HashableValue>>,
     },
     Avg {
         sum: f64,
-        numeric_sum: Option<crate::numeric::PgNumeric>,
+        numeric_sum: Option<PgNumeric>,
         count: i64,
-        distinct: Option<HashSet<HashableValue>>,
     },
     Min(Option<Value>),
     Max(Option<Value>),
     BoolAnd(Option<bool>),
     BoolOr(Option<bool>),
     ArrayAgg(Vec<Value>),
-    JsonAgg {
-        items: Vec<serde_json::Value>,
-        distinct: Option<HashSet<HashableValue>>,
-    },
+    JsonAgg(Vec<serde_json::Value>),
     JsonObjectAgg {
         map: serde_json::Map<String, serde_json::Value>,
     },
@@ -420,15 +454,27 @@ pub enum AggState {
         parts: Vec<String>,
         delim: String,
     },
+    /// `agg(DISTINCT x)`: hands each distinct value to `inner` once.
+    Distinct {
+        seen: HashSet<HashableValue>,
+        values: Vec<Value>,
+        inner: Box<AggState>,
+    },
 }
 
 impl AggState {
     pub fn new(name: &str, distinct: bool, delim: Option<String>) -> Option<Self> {
-        let dset = if distinct { Some(HashSet::new()) } else { None };
+        if distinct && name != "count" {
+            return Some(Self::Distinct {
+                seen: HashSet::new(),
+                values: Vec::new(),
+                inner: Box::new(Self::new(name, false, delim)?),
+            });
+        }
         match name {
             "count" => Some(Self::Count {
                 count: 0,
-                distinct: dset,
+                distinct: distinct.then(HashSet::new),
             }),
             "sum" => Some(Self::Sum {
                 int_sum: 0,
@@ -436,23 +482,18 @@ impl AggState {
                 numeric_sum: None,
                 is_float: false,
                 has_val: false,
-                distinct: dset,
             }),
             "avg" => Some(Self::Avg {
                 sum: 0.0,
                 numeric_sum: None,
                 count: 0,
-                distinct: dset,
             }),
             "min" => Some(Self::Min(None)),
             "max" => Some(Self::Max(None)),
             "bool_and" => Some(Self::BoolAnd(None)),
             "bool_or" => Some(Self::BoolOr(None)),
             "array_agg" => Some(Self::ArrayAgg(Vec::new())),
-            "json_agg" | "jsonb_agg" => Some(Self::JsonAgg {
-                items: Vec::new(),
-                distinct: dset,
-            }),
+            "json_agg" | "jsonb_agg" => Some(Self::JsonAgg(Vec::new())),
             "json_object_agg" | "jsonb_object_agg" => Some(Self::JsonObjectAgg {
                 map: serde_json::Map::new(),
             }),
@@ -491,25 +532,19 @@ impl AggState {
                 numeric_sum,
                 is_float,
                 has_val,
-                distinct,
             } => {
                 if val.is_null() {
-                    return;
-                }
-                if let Some(set) = distinct
-                    && !set.insert(HashableValue::from_value(val))
-                {
                     return;
                 }
                 match val {
                     Value::Int64(i) => {
                         *has_val = true;
                         if let Some(ns) = numeric_sum {
-                            *ns = ns.add(&crate::numeric::PgNumeric::from_i64(*i));
+                            *ns = ns.add(&PgNumeric::from_i64(*i));
                         } else if *is_float {
                             *float_sum += *i as f64;
                         } else {
-                            *int_sum = int_sum.wrapping_add(*i);
+                            *int_sum = int_sum.saturating_add(i128::from(*i));
                         }
                     }
                     Value::Numeric(n) => {
@@ -519,7 +554,7 @@ impl AggState {
                         } else if let Some(ns) = numeric_sum {
                             *ns = ns.add(n);
                         } else {
-                            let base = crate::numeric::PgNumeric::from_i64(*int_sum);
+                            let base = PgNumeric::from_i128(*int_sum);
                             *numeric_sum = Some(base.add(n));
                         }
                     }
@@ -542,20 +577,14 @@ impl AggState {
                 sum,
                 numeric_sum,
                 count,
-                distinct,
             } => {
                 if val.is_null() {
-                    return;
-                }
-                if let Some(set) = distinct
-                    && !set.insert(HashableValue::from_value(val))
-                {
                     return;
                 }
                 match val {
                     Value::Int64(i) => {
                         if let Some(ns) = numeric_sum {
-                            *ns = ns.add(&crate::numeric::PgNumeric::from_i64(*i));
+                            *ns = ns.add(&PgNumeric::from_i64(*i));
                         } else {
                             *sum += *i as f64;
                         }
@@ -602,13 +631,16 @@ impl AggState {
                 }
             }
             Self::ArrayAgg(v) => v.push(val.clone()),
-            Self::JsonAgg { items, distinct } => {
-                if let Some(set) = distinct
-                    && !set.insert(HashableValue::from_value(val))
-                {
-                    return;
+            Self::JsonAgg(items) => items.push(crate::eval::value_to_json(val.clone())),
+            Self::Distinct {
+                seen,
+                values,
+                inner,
+            } => {
+                if seen.insert(HashableValue::from_value(val)) {
+                    values.push(val.clone());
+                    inner.update(val);
                 }
-                items.push(crate::eval::value_to_json(val.clone()));
             }
             Self::JsonObjectAgg { .. } => {}
             Self::StringAgg { parts, .. } => {
@@ -647,7 +679,6 @@ impl AggState {
                     numeric_sum: na,
                     is_float: isfa,
                     has_val: hva,
-                    distinct: da,
                 },
                 Self::Sum {
                     int_sum: ib,
@@ -655,36 +686,9 @@ impl AggState {
                     numeric_sum: nb,
                     is_float: isfb,
                     has_val: hvb,
-                    distinct: db,
                 },
             ) => {
                 if !hvb {
-                    return;
-                }
-                if let (Some(sa), Some(sb)) = (da, db) {
-                    for item in sb {
-                        if sa.insert(item.clone()) {
-                            match item {
-                                HashableValue::Int64(n) => {
-                                    *hva = true;
-                                    if *isfa {
-                                        *fa += n as f64;
-                                    } else {
-                                        *ia = ia.wrapping_add(n);
-                                    }
-                                }
-                                HashableValue::FloatBits(bits) => {
-                                    *hva = true;
-                                    if !*isfa {
-                                        *fa = *ia as f64;
-                                        *isfa = true;
-                                    }
-                                    *fa += f64::from_bits(bits);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
                     return;
                 }
                 *hva = true;
@@ -699,13 +703,11 @@ impl AggState {
                         nb.map(|n| n.to_f64()).unwrap_or(ib as f64)
                     };
                 } else if na.is_some() || nb.is_some() {
-                    let a_n = na
-                        .take()
-                        .unwrap_or_else(|| crate::numeric::PgNumeric::from_i64(*ia));
-                    let b_n = nb.unwrap_or_else(|| crate::numeric::PgNumeric::from_i64(ib));
+                    let a_n = na.take().unwrap_or_else(|| PgNumeric::from_i128(*ia));
+                    let b_n = nb.unwrap_or_else(|| PgNumeric::from_i128(ib));
                     *na = Some(a_n.add(&b_n));
                 } else {
-                    *ia = ia.wrapping_add(ib);
+                    *ia = ia.saturating_add(ib);
                 }
             }
             (
@@ -713,32 +715,14 @@ impl AggState {
                     sum: sa,
                     numeric_sum: na,
                     count: ca,
-                    distinct: da,
                 },
                 Self::Avg {
                     sum: sb,
                     numeric_sum: nb,
                     count: cb,
-                    distinct: db,
                 },
             ) => {
-                if let (Some(seta), Some(setb)) = (da, db) {
-                    for item in setb {
-                        if seta.insert(item.clone()) {
-                            match item {
-                                HashableValue::Int64(n) => {
-                                    *sa += n as f64;
-                                    *ca += 1;
-                                }
-                                HashableValue::FloatBits(bits) => {
-                                    *sa += f64::from_bits(bits);
-                                    *ca += 1;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                } else if cb == 0 {
+                if cb == 0 {
                     // Nothing to merge from empty chunk
                 } else if *ca == 0 {
                     *na = nb;
@@ -768,7 +752,10 @@ impl AggState {
             (Self::BoolAnd(a), Self::BoolAnd(Some(b))) => *a = Some(a.unwrap_or(true) && b),
             (Self::BoolOr(a), Self::BoolOr(Some(b))) => *a = Some(a.unwrap_or(false) || b),
             (Self::ArrayAgg(a), Self::ArrayAgg(b)) => a.extend(b),
-            (Self::JsonAgg { items: a, .. }, Self::JsonAgg { items: b, .. }) => a.extend(b),
+            (Self::JsonAgg(a), Self::JsonAgg(b)) => a.extend(b),
+            (a @ Self::Distinct { .. }, Self::Distinct { values, .. }) => {
+                values.iter().for_each(|v| a.update(v));
+            }
             (Self::JsonObjectAgg { map: a }, Self::JsonObjectAgg { map: b }) => a.extend(b),
             (Self::StringAgg { parts: a, .. }, Self::StringAgg { parts: b, .. }) => a.extend(b),
             _ => {}
@@ -784,7 +771,6 @@ impl AggState {
                 numeric_sum,
                 is_float,
                 has_val,
-                ..
             } => {
                 if !has_val {
                     Value::Null
@@ -793,28 +779,32 @@ impl AggState {
                 } else if let Some(ns) = numeric_sum {
                     Value::Numeric(ns)
                 } else {
-                    Value::Int64(int_sum)
+                    i64::try_from(int_sum).map_or_else(
+                        |_| Value::Numeric(PgNumeric::from_i128(int_sum)),
+                        Value::Int64,
+                    )
                 }
             }
             Self::Avg {
                 sum,
                 numeric_sum,
                 count,
-                ..
             } => {
                 if count == 0 {
                     Value::Null
                 } else if let Some(ns) = numeric_sum {
-                    let denom = crate::numeric::PgNumeric::from_i64(count);
+                    let denom = PgNumeric::from_i64(count);
                     ns.div(&denom).map(Value::Numeric).unwrap_or(Value::Null)
                 } else {
                     Value::Float64(sum / count as f64)
                 }
             }
             Self::Min(v) | Self::Max(v) => v.unwrap_or(Value::Null),
+            Self::Distinct { inner, .. } => inner.finalize(),
             Self::BoolAnd(b) | Self::BoolOr(b) => b.map(Value::Bool).unwrap_or(Value::Null),
+            Self::ArrayAgg(v) if v.is_empty() => Value::Null,
             Self::ArrayAgg(v) => Value::Array(v),
-            Self::JsonAgg { items, .. } => {
+            Self::JsonAgg(items) => {
                 if items.is_empty() {
                     Value::Null
                 } else {

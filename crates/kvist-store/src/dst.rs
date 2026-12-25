@@ -6,14 +6,18 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use crate::btree::DiffEntry;
 use crate::dag::MergeStrategy;
-use crate::io::{SimClock, SimIo};
+use crate::io::{Clock, SimClock, SimIo};
 use crate::store::{KvistStore, StoreConfig, WriteBatch};
+
+/// Short enough that every vacuum drops something.
+const HISTORY_RETENTION: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct DstReport {
@@ -38,6 +42,7 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
         cache_pages: 128, // Small cache forces heavy eviction + disk reads!
         sync_wal_on_commit: true,
         auto_checkpoint_wal_bytes: 32 * 1024, // Frequent checkpoints
+        history_retention: Some(HISTORY_RETENTION),
     };
 
     let mut store = KvistStore::open_with_io(
@@ -238,8 +243,36 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
                     report.merges += 1;
                 }
             }
-            // 87..92: Explicit checkpoint + Epoch GC
-            87..92 => {
+            // 87..90: Vacuum. Must not change merge bases or time travel within the retention.
+            87..90 => {
+                let now = clock.now_ms();
+                let window = HISTORY_RETENTION.as_millis() as u64;
+                let times: Vec<u64> = (0..4)
+                    .map(|_| now - rng.random_range(0..=window))
+                    .chain([now - window])
+                    .collect();
+                let observe = || {
+                    let mut seen = Vec::new();
+                    for a in &branch_names {
+                        for b in &branch_names {
+                            seen.push(store.merge_base(a, b).unwrap());
+                        }
+                        for &t in &times {
+                            seen.push(store.read_branch_as_of(a, t).unwrap().commit_id());
+                        }
+                    }
+                    seen
+                };
+                let before = observe();
+                let vacuumed = store
+                    .vacuum()
+                    .unwrap_or_else(|e| panic!("seed={seed} step={step}: vacuum: {e}"));
+                assert_eq!(before, observe(), "seed={seed} step={step}: vacuum");
+                report.pages_reclaimed += vacuumed.pages_freed;
+                report.checkpoints += 1;
+            }
+            // 90..92: Explicit checkpoint + Epoch GC
+            90..92 => {
                 let reclaimed = store
                     .gc_pages(true)
                     .unwrap_or_else(|e| panic!("seed={seed} step={step}: gc_pages: {e}"));

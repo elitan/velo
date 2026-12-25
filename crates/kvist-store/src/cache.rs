@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::RwLock;
 
@@ -81,6 +81,9 @@ struct TlsSlot {
     page_id: PageId,
     page: Option<Arc<Page>>,
 }
+
+/// Neighbouring pages are written together, up to this many.
+const MAX_WRITE_PAGES: usize = 64;
 
 struct TlsInternalCache {
     store_id: u64,
@@ -184,6 +187,7 @@ pub struct PageCache {
     shards: Vec<PaddedShard>,
     shard_hits: Vec<PaddedCounter>,
     misses: AtomicU64,
+    dirty: AtomicUsize,
 }
 
 impl PageCache {
@@ -201,6 +205,7 @@ impl PageCache {
             shards,
             shard_hits,
             misses: AtomicU64::new(0),
+            dirty: AtomicUsize::new(0),
         }
     }
 
@@ -241,75 +246,58 @@ impl PageCache {
     ) -> Result<R> {
         let epoch = self.gc_epoch.load(Ordering::Acquire);
         let tls_idx = TlsInternalCache::slot_idx(page_id);
-        let mut f_opt = Some(f);
+        let mut visit = Some(f);
 
         // Fast path: thread-local immutable internal-page hit (0 locks, 0 atomic RMWs!).
-        // Use a shared `borrow()` when calling `func` so re-entrant lookups can never panic.
-        let tls_hit = TLS_INTERNAL.with(|cell| {
-            let needs_reset = {
-                let tls = cell.borrow();
-                tls.store_id != self.store_id || tls.gc_epoch != epoch
-            };
-            if needs_reset {
-                cell.borrow_mut().ensure_valid(self.store_id, epoch);
+        let hit = TLS_INTERNAL.with(|cell| {
+            let tls = cell.try_borrow().ok()?;
+            if tls.store_id != self.store_id || tls.gc_epoch != epoch {
                 return None;
             }
-            let tls = cell.borrow();
             let slot = &tls.slots[tls_idx];
-            if slot.page_id == page_id
-                && let Some(ref p) = slot.page
-            {
-                let func = f_opt.take().unwrap();
-                return Some(func(p));
-            }
-            None
+            let page = slot.page.as_ref().filter(|_| slot.page_id == page_id)?;
+            Some(visit.take()?(page))
         });
-        if let Some(res) = tls_hit {
+        if let Some(res) = hit {
             return Ok(res);
         }
 
-        // Shard lookup (FxHash, zero SipHash)
-        let sidx = Self::shard_idx(page_id);
-        let shard_lock = &self.shards[sidx].0;
-        let mut cache_internal: Option<Arc<Page>> = None;
-        let mut out: Option<R> = None;
-        {
-            let shard = shard_lock.read();
-            if let Some(entry) = shard.pages.get(&page_id) {
+        // Shard lookup, without touching the reference count of leaf pages.
+        let mut internal = None;
+        let res = {
+            let shard = self.shard(page_id).read();
+            shard.pages.get(&page_id).and_then(|entry| {
                 if entry.page.kind() == PageKind::Internal {
-                    cache_internal = Some(Arc::clone(&entry.page));
+                    internal = Some(Arc::clone(&entry.page));
                 }
-                let func = f_opt.take().unwrap();
-                out = Some(func(&entry.page));
+                Some(visit.take()?(&entry.page))
+            })
+        };
+        let res = match (res, visit) {
+            (Some(res), _) => res,
+            (None, visit) => {
+                let page = self.get(io, page_id)?;
+                let visit = visit.expect("the page was not visited yet");
+                let res = visit(&page);
+                if page.kind() == PageKind::Internal {
+                    internal = Some(page);
+                }
+                res
             }
-        }
-        if let Some(res) = out {
-            // Re-verify gc_epoch before installing into TLS so a concurrent GC can never leave a stale entry.
-            if let Some(ip) = cache_internal
-                && self.gc_epoch.load(Ordering::Acquire) == epoch
-            {
-                TLS_INTERNAL.with(|cell| {
-                    let mut tls = cell.borrow_mut();
+        };
+        // Check the epoch again, so that a concurrent GC can never leave a stale entry behind.
+        if let Some(page) = internal
+            && self.gc_epoch.load(Ordering::Acquire) == epoch
+        {
+            TLS_INTERNAL.with(|cell| {
+                // Busy if `f` was called by another `with_page`.
+                if let Ok(mut tls) = cell.try_borrow_mut() {
                     tls.ensure_valid(self.store_id, epoch);
                     tls.slots[tls_idx] = TlsSlot {
                         page_id,
-                        page: Some(ip),
+                        page: Some(page),
                     };
-                });
-            }
-            return Ok(res);
-        }
-
-        let page = self.get(io, page_id)?;
-        let res = (f_opt.take().unwrap())(&page);
-        if page.kind() == PageKind::Internal && self.gc_epoch.load(Ordering::Acquire) == epoch {
-            TLS_INTERNAL.with(|cell| {
-                let mut tls = cell.borrow_mut();
-                tls.ensure_valid(self.store_id, epoch);
-                tls.slots[tls_idx] = TlsSlot {
-                    page_id,
-                    page: Some(page),
-                };
+                }
             });
         }
         Ok(res)
@@ -380,7 +368,9 @@ impl PageCache {
         {
             let mut shard = shard_lock.write();
             if let Some(entry) = shard.pages.remove(&page_id) {
-                if !entry.dirty {
+                if entry.dirty {
+                    self.dirty.fetch_sub(1, Ordering::Relaxed);
+                } else {
                     shard.clean_count = shard.clean_count.saturating_sub(1);
                 }
                 self.shard_hits[sidx].0.fetch_add(1, Ordering::Relaxed);
@@ -402,12 +392,14 @@ impl PageCache {
         if let Some(existing) = shard.pages.get_mut(&page_id) {
             if !existing.dirty {
                 shard.clean_count = shard.clean_count.saturating_sub(1);
+                self.dirty.fetch_add(1, Ordering::Relaxed);
             }
             existing.page = arc;
             existing.dirty = true;
             return;
         }
         shard.maybe_evict();
+        self.dirty.fetch_add(1, Ordering::Relaxed);
         shard.pages.insert(
             page_id,
             CachedPage {
@@ -419,48 +411,55 @@ impl PageCache {
 
     pub fn remove(&self, page_id: PageId) {
         let mut shard = self.shard(page_id).write();
-        if let Some(entry) = shard.pages.remove(&page_id)
-            && !entry.dirty
-        {
-            shard.clean_count = shard.clean_count.saturating_sub(1);
+        match shard.pages.remove(&page_id) {
+            Some(entry) if entry.dirty => {
+                self.dirty.fetch_sub(1, Ordering::Relaxed);
+            }
+            Some(_) => shard.clean_count = shard.clean_count.saturating_sub(1),
+            None => {}
         }
     }
 
     pub fn dirty_count(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.0.read().pages.values().filter(|p| p.dirty).count())
-            .sum()
+        self.dirty.load(Ordering::Relaxed)
     }
 
-    /// Flush all dirty pages to the data file in sorted PageId order (sealing checksums on flush).
+    /// Write all dirty pages to the data file, in the order of their ids. Pages may change in the
+    /// meantime, and then stay dirty, but only one thread at a time may call this.
     pub fn flush_dirty(&self, io: &dyn StorageIo) -> Result<usize> {
-        let mut dirty_ids: Vec<PageId> = Vec::new();
+        let mut dirty: Vec<(PageId, Arc<Page>)> = Vec::new();
         for s in &self.shards {
-            let guard = s.0.read();
-            for (&id, e) in &guard.pages {
-                if e.dirty {
-                    dirty_ids.push(id);
-                }
-            }
+            let shard = s.0.read();
+            let pages = shard.pages.iter().filter(|(_, e)| e.dirty);
+            dirty.extend(pages.map(|(&id, e)| (id, Arc::clone(&e.page))));
         }
-        dirty_ids.sort_unstable();
-        for &id in &dirty_ids {
-            let mut shard = self.shard(id).write();
-            if let Some(entry) = shard.pages.get_mut(&id)
-                && entry.dirty
-            {
-                let page_mut = Arc::make_mut(&mut entry.page);
-                page_mut.seal_checksum();
-                io.write_at(id * PAGE_SIZE as u64, &*page_mut.data)?;
-                entry.dirty = false;
-                shard.clean_count += 1;
-                shard.evict_queue.push_back(id);
+        dirty.sort_unstable_by_key(|(id, _)| *id);
+
+        let mut buf = Vec::with_capacity(MAX_WRITE_PAGES * PAGE_SIZE);
+        for run in dirty.chunk_by(|(a, _), (b, _)| a + 1 == *b) {
+            for run in run.chunks(MAX_WRITE_PAGES) {
+                buf.clear();
+                for (_, page) in run {
+                    page.write_sealed(&mut buf);
+                }
+                io.write_at(run[0].0 * PAGE_SIZE as u64, &buf)?;
+                for (id, page) in run {
+                    let mut shard = self.shard(*id).write();
+                    if let Some(entry) = shard.pages.get_mut(id)
+                        && entry.dirty
+                        && Arc::ptr_eq(&entry.page, page)
+                    {
+                        entry.dirty = false;
+                        self.dirty.fetch_sub(1, Ordering::Relaxed);
+                        shard.clean_count += 1;
+                        shard.evict_queue.push_back(*id);
+                    }
+                }
             }
         }
         for s in &self.shards {
             s.0.write().maybe_evict();
         }
-        Ok(dirty_ids.len())
+        Ok(dirty.len())
     }
 }

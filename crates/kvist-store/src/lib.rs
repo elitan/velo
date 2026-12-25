@@ -15,23 +15,30 @@ pub mod cache;
 pub mod dag;
 pub mod dst;
 pub mod error;
+mod flush;
 pub mod io;
+mod locks;
 pub mod page;
 pub mod reactive;
 pub mod store;
 pub mod superblock;
 pub mod wal;
+mod writeback;
 
 pub use btree::{BTreeCursor, DiffEntry, DiffStats, MergeConflict};
 pub use dag::{BranchInfo, CommitId, CommitNode, MergeStrategy, SnapshotInfo};
 pub use error::{Result, StoreError};
 pub use io::{Clock, OsFileIo, SimClock, SimIo, StorageIo, SystemClock};
+pub use locks::{LOCK_POLL, RowLockFuture, RowLockGuard};
 pub use page::{PAGE_SIZE, PageId};
 pub use reactive::{CommitEvent, KeyRange, ReactiveRegistry, ReadSet, RegisterSummary};
 pub use store::{
-    KvistStore, MergeReport, ReadSnapshot, RowLockFuture, RowLockGuard, StoreConfig, StoreStats,
-    WalSyncFuture, WriteBatch, next_prefix,
+    CheckpointReader, DATABASE_KEY_PREFIX, KvistStore, MergeReport, ReadSnapshot,
+    SEQUENCE_KEY_PREFIX, StoreConfig, StoreStats, VacuumReport, WalSyncFuture, WriteBatch,
+    next_prefix, strip_database_prefix,
 };
+pub use superblock::FIRST_DATA_PAGE;
+pub use wal::KvOp;
 
 #[cfg(test)]
 mod tests {

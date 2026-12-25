@@ -388,29 +388,19 @@ pub struct RemoteBranchRef {
 /// Pages already present by content hash are skipped (deduplicated!).
 pub fn push_to_object_store(
     store: &KvistStore,
-    store_dir: &Path,
     db_id: &str,
     object_store: &dyn ObjectStore,
 ) -> TierResult<TierSyncReport> {
-    let pre_stats = store.stats();
-    if pre_stats.dirty_pages > 0 || pre_stats.wal_bytes > 0 {
-        store.checkpoint()?;
-    }
-    let stats = store.stats();
-    let data_path = store_dir.join("kvist.data");
-    let mut file = File::open(&data_path)?;
-    let file_len = file.metadata()?.len();
-    let total_pages = file_len / PAGE_SIZE as u64;
+    let checkpoint = store.read_checkpoint()?;
+    let (generation, total_pages) = (checkpoint.generation(), checkpoint.total_pages());
 
     let mut uploaded = 0usize;
     let mut skipped = 0usize;
     let mut entries = Vec::with_capacity(total_pages as usize);
     let mut seen_keys: HashSet<String> = HashSet::new();
-    let mut buf = [0u8; PAGE_SIZE];
 
     for pid in 0..total_pages {
-        file.seek(SeekFrom::Start(pid * PAGE_SIZE as u64))?;
-        file.read_exact(&mut buf)?;
+        let buf = checkpoint.read_page(pid)?;
         let hash = sha256_hex(&buf);
         let obj_key = format!("{db_id}/pages/{}.pg", &hash[..32]);
         if !seen_keys.contains(&obj_key) && !object_store.exists(&obj_key)? {
@@ -429,7 +419,7 @@ pub fn push_to_object_store(
 
     let manifest = TierManifest {
         db_id: db_id.to_string(),
-        generation: stats.checkpoint_generation,
+        generation,
         total_pages,
         pages: entries,
     };
@@ -438,7 +428,7 @@ pub fn push_to_object_store(
     object_store.put_object(&format!("{db_id}/manifest.json"), &manifest_bytes)?;
 
     Ok(TierSyncReport {
-        generation: stats.checkpoint_generation,
+        generation,
         total_pages,
         uploaded_pages: uploaded,
         skipped_immutable_pages: skipped,
@@ -456,6 +446,11 @@ pub fn cold_recover_from_object_store(
         serde_json::from_slice(&manifest_bytes).map_err(|e| TierError::Manifest(e.to_string()))?;
 
     fs::create_dir_all(target_dir)?;
+    // A WAL left over from an earlier database here must not be replayed onto the restored pages.
+    match fs::remove_file(target_dir.join("kvist.wal")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     let data_path = target_dir.join("kvist.data");
     let mut file = File::create(&data_path)?;
     file.set_len(manifest.total_pages * PAGE_SIZE as u64)?;
@@ -648,13 +643,12 @@ pub fn open_lazy_from_object_store(
 /// and publishes the branch ref (`<db_id>/refs/branches/<branch>.json`) to `object_store`!
 pub fn push_branch_delta(
     store: &KvistStore,
-    store_dir: &Path,
     db_id: &str,
     branch: &str,
     object_store: &dyn ObjectStore,
 ) -> TierResult<(TierSyncReport, RemoteBranchRef)> {
     let head: CommitId = store.branch_head(branch)?;
-    let report = push_to_object_store(store, store_dir, db_id, object_store)?;
+    let report = push_to_object_store(store, db_id, object_store)?;
     let bref = RemoteBranchRef {
         db_id: db_id.to_string(),
         branch: branch.to_string(),
@@ -826,7 +820,7 @@ mod tests {
         }
         let obj_store = Arc::new(LocalObjectStore::new(&obj_dir).unwrap());
         let (push1, _ref1) =
-            push_branch_delta(&store_a, &src_dir, "prod", "main", obj_store.as_ref()).unwrap();
+            push_branch_delta(&store_a, "prod", "main", obj_store.as_ref()).unwrap();
         assert!(
             push1.total_pages >= 20,
             "expected multi-page B+Tree, got {} pages",
@@ -843,7 +837,7 @@ mod tests {
             .unwrap();
         }
         let (push2, bref) =
-            push_branch_delta(&store_a, &src_dir, "prod", "feat-sync", obj_store.as_ref()).unwrap();
+            push_branch_delta(&store_a, "prod", "feat-sync", obj_store.as_ref()).unwrap();
         assert_eq!(bref.branch, "feat-sync");
         assert!(
             push2.skipped_immutable_pages >= push1.total_pages as usize - 5,

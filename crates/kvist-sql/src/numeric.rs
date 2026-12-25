@@ -111,15 +111,15 @@ impl PgNumeric {
     }
 
     pub fn from_i64(n: i64) -> Self {
+        Self::from_i128(i128::from(n))
+    }
+
+    pub fn from_i128(n: i128) -> Self {
         if n == 0 {
             return Self::zero();
         }
         let neg = n < 0;
-        let mut u: u128 = if neg {
-            (n as i128).unsigned_abs()
-        } else {
-            n as u128
-        };
+        let mut u = n.unsigned_abs();
         let mut rev = Vec::new();
         while u > 0 {
             rev.push((u % NBASE as u128) as u16);
@@ -540,14 +540,18 @@ impl PgNumeric {
             _ => {}
         }
 
-        // PostgreSQL select_div_scale rule:
-        // Ensure at least 16 significant digits even when |self| << |other| (e.g. 1 / 1e20).
-        let qweight = self.weight as i32 - other.weight as i32;
-        let min_sig_scale = if qweight < 0 { 16 + (-qweight) * 4 } else { 16 };
-        let rscale = min_sig_scale
+        // PostgreSQL's `select_div_scale`: at least 16 significant digits.
+        let first = |n: &Self| (n.weight as i32, n.digits.first().copied().unwrap_or(0));
+        let ((w1, d1), (w2, d2)) = if self.is_zero() {
+            ((0, 0), first(other))
+        } else {
+            (first(self), first(other))
+        };
+        let qweight = w1 - w2 - i32::from(d1 <= d2);
+        let rscale = (16 - qweight * 4)
             .max(self.dscale as i32)
             .max(other.dscale as i32)
-            .clamp(16, 1000) as u16;
+            .clamp(0, 1000) as u16;
 
         self.div_with_scale(other, rscale)
     }
@@ -899,7 +903,7 @@ impl PgNumeric {
             if !rounded.is_zero() {
                 let int_digits = rounded.integer_digit_count();
                 if int_digits > max_int_digits {
-                    return Err(SqlError::invalid_value(format!(
+                    return Err(SqlError::numeric_overflow(format!(
                         "numeric field overflow: A field with precision {p}, scale {s} must round to an absolute value less than 10^{max_int_digits}"
                     )));
                 }

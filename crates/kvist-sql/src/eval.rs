@@ -119,7 +119,7 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
                 },
                 UnaryOp::Neg => match v {
                     Value::Null => Ok(Value::Null),
-                    Value::Int64(i) => Ok(Value::Int64(-i)),
+                    Value::Int64(i) => i.checked_neg().map(Value::Int64).ok_or_else(int_range),
                     Value::Float64(f) => Ok(Value::Float64(-f)),
                     Value::Numeric(n) => Ok(Value::Numeric(n.neg())),
                     Value::Interval(iv) => Ok(Value::Interval(iv.neg())),
@@ -335,17 +335,17 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                 Ok(Value::Timestamp(iv.add_to_timestamp_us(ts)?))
             }
             (Value::Date(d), Value::Int64(delta)) | (Value::Int64(delta), Value::Date(d)) => {
-                Ok(Value::Date(d.saturating_add(delta as i32)))
+                shift_date(d, Some(delta))
             }
             (Value::Interval(a), Value::Interval(b)) => Ok(Value::Interval(a.add(b))),
             (Value::Timestamp(us), Value::Int64(delta))
-            | (Value::Int64(delta), Value::Timestamp(us)) => {
-                Ok(Value::Timestamp(us.wrapping_add(delta)))
-            }
+            | (Value::Int64(delta), Value::Timestamp(us)) => Ok(Value::Timestamp(
+                us.checked_add(delta).ok_or_else(ts_range)?,
+            )),
             (l, r) => numeric_bin(
                 l,
                 r,
-                |a, b| Ok(a.wrapping_add(b)),
+                |a, b| a.checked_add(b).ok_or_else(int_range),
                 |a, b| Ok(a + b),
                 |a, b| Ok(a.add(&b)),
             ),
@@ -358,16 +358,14 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                 let ts = (d as i64) * crate::interval::MICROS_PER_DAY;
                 Ok(Value::Timestamp(iv.sub_from_timestamp_us(ts)?))
             }
-            (Value::Date(d), Value::Int64(delta)) => {
-                Ok(Value::Date(d.saturating_sub(delta as i32)))
-            }
-            (Value::Date(a), Value::Date(b)) => Ok(Value::Int64((a - b) as i64)),
+            (Value::Date(d), Value::Int64(delta)) => shift_date(d, delta.checked_neg()),
+            (Value::Date(a), Value::Date(b)) => Ok(Value::Int64(a as i64 - b as i64)),
             (Value::Interval(a), Value::Interval(b)) => Ok(Value::Interval(a.sub(b))),
-            (Value::Timestamp(us), Value::Int64(delta)) => {
-                Ok(Value::Timestamp(us.wrapping_sub(delta)))
-            }
+            (Value::Timestamp(us), Value::Int64(delta)) => Ok(Value::Timestamp(
+                us.checked_sub(delta).ok_or_else(ts_range)?,
+            )),
             (Value::Timestamp(a), Value::Timestamp(b)) => {
-                let diff_us = a.wrapping_sub(b);
+                let diff_us = a.checked_sub(b).ok_or_else(ts_range)?;
                 let days = (diff_us / crate::interval::MICROS_PER_DAY) as i32;
                 let rem = diff_us % crate::interval::MICROS_PER_DAY;
                 Ok(Value::Interval(crate::interval::PgInterval::new(
@@ -377,7 +375,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
             (l, r) => numeric_bin(
                 l,
                 r,
-                |a, b| Ok(a.wrapping_sub(b)),
+                |a, b| a.checked_sub(b).ok_or_else(int_range),
                 |a, b| Ok(a - b),
                 |a, b| Ok(a.sub(&b)),
             ),
@@ -390,7 +388,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
             (l, r) => numeric_bin(
                 l,
                 r,
-                |a, b| Ok(a.wrapping_mul(b)),
+                |a, b| a.checked_mul(b).ok_or_else(int_range),
                 |a, b| Ok(a * b),
                 |a, b| Ok(a.mul(&b)),
             ),
@@ -407,7 +405,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                     if b == 0 {
                         Err(SqlError::division_by_zero())
                     } else {
-                        Ok(a / b)
+                        a.checked_div(b).ok_or_else(int_range)
                     }
                 },
                 |a, b| {
@@ -427,7 +425,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                 if b == 0 {
                     Err(SqlError::division_by_zero())
                 } else {
-                    Ok(a % b)
+                    Ok(a.wrapping_rem(b))
                 }
             },
             |a, b| {
@@ -541,11 +539,11 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                 Some(other) => Value::Text(other.to_string()),
             })
         }
-        BinaryOp::JsonContains => match (&lv, &rv) {
+        BinaryOp::JsonContains => match &array_operands(lv, rv)? {
             (Value::Array(la), Value::Array(ra)) => {
                 Ok(Value::Bool(ra.iter().all(|x| la.iter().any(|y| y == x))))
             }
-            _ => {
+            (lv, rv) => {
                 let lj = match lv.cast_to(&DataType::Jsonb)? {
                     Value::Jsonb(v) => v,
                     _ => return Ok(Value::Bool(false)),
@@ -557,11 +555,11 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                 Ok(Value::Bool(jsonb_contains(&lj, &rj)))
             }
         },
-        BinaryOp::ContainedBy => match (&lv, &rv) {
+        BinaryOp::ContainedBy => match &array_operands(lv, rv)? {
             (Value::Array(la), Value::Array(ra)) => {
                 Ok(Value::Bool(la.iter().all(|x| ra.iter().any(|y| y == x))))
             }
-            _ => {
+            (lv, rv) => {
                 let lj = match lv.cast_to(&DataType::Jsonb)? {
                     Value::Jsonb(v) => v,
                     _ => return Ok(Value::Bool(false)),
@@ -573,7 +571,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                 Ok(Value::Bool(jsonb_contains(&rj, &lj)))
             }
         },
-        BinaryOp::ArrayOverlap => match (&lv, &rv) {
+        BinaryOp::ArrayOverlap => match &array_operands(lv, rv)? {
             (Value::Array(la), Value::Array(ra)) => {
                 Ok(Value::Bool(la.iter().any(|x| ra.iter().any(|y| y == x))))
             }
@@ -695,6 +693,33 @@ pub fn eval_any_all(op: BinaryOp, all: bool, lv: Value, rv: Value) -> SqlResult<
     } else {
         Ok(Value::Bool(all))
     }
+}
+
+fn int_range() -> SqlError {
+    SqlError::out_of_range("bigint")
+}
+
+fn ts_range() -> SqlError {
+    SqlError::out_of_range("timestamp")
+}
+
+fn shift_date(d: i32, days: Option<i64>) -> SqlResult<Value> {
+    days.and_then(|n| i32::try_from(n).ok())
+        .and_then(|n| d.checked_add(n))
+        .map(Value::Date)
+        .ok_or_else(|| SqlError::out_of_range("date"))
+}
+
+/// An untyped literal next to an array is an array of the same type.
+fn array_operands(l: Value, r: Value) -> SqlResult<(Value, Value)> {
+    Ok(match (&l, &r) {
+        (Value::Array(_), Value::Text(_)) => {
+            let r = r.cast_to(&l.data_type())?;
+            (l, r)
+        }
+        (Value::Text(_), Value::Array(_)) => (l.cast_to(&r.data_type())?, r),
+        _ => (l, r),
+    })
 }
 
 fn numeric_bin<FI, FF, FN>(lv: Value, rv: Value, fi: FI, ff: FF, fn_num: FN) -> SqlResult<Value>
@@ -923,7 +948,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         }
         "abs" => match eval_arg(args, 0, env)? {
             Value::Null => Ok(Value::Null),
-            Value::Int64(i) => Ok(Value::Int64(i.abs())),
+            Value::Int64(i) => (i.checked_abs().map(Value::Int64)).ok_or_else(int_range),
             Value::Numeric(n) => Ok(Value::Numeric(n.abs())),
             Value::Float64(f) => Ok(Value::Float64(f.abs())),
             other => Ok(Value::Float64(other.as_f64()?.unwrap_or(0.0).abs())),
@@ -1512,13 +1537,16 @@ pub fn sql_like(text: &str, pattern: &str, case_insensitive: bool) -> bool {
     let mut star_ti = 0usize;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
-            ti += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '%' {
+        // `\` takes the next character literally.
+        let escaped = p.get(pi) == Some(&'\\');
+        let wanted = p.get(pi + usize::from(escaped));
+        if !escaped && wanted == Some(&'%') {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
+        } else if (!escaped && wanted == Some(&'_')) || wanted == Some(&t[ti]) {
+            ti += 1;
+            pi += 1 + usize::from(escaped);
         } else if let Some(sp) = star_pi {
             pi = sp + 1;
             star_ti += 1;

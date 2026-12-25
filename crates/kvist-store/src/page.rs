@@ -203,9 +203,11 @@ impl Page {
         a ^ b.rotate_left(13)
     }
 
-    pub fn seal_checksum(&mut self) {
-        let c = self.compute_checksum();
-        self.data[56..64].copy_from_slice(&c.to_le_bytes());
+    /// Append the page to `out`, with its checksum.
+    pub fn write_sealed(&self, out: &mut Vec<u8>) {
+        let at = out.len();
+        out.extend_from_slice(&*self.data);
+        out[at + 56..at + 64].copy_from_slice(&self.compute_checksum().to_le_bytes());
     }
 
     #[inline]
@@ -546,7 +548,7 @@ impl Page {
         let mut fresh = Page::new(PageKind::Leaf, tx);
         for (k, v) in &entries {
             let ok = fresh.leaf_put(k, v);
-            debug_assert!(ok, "compacted leaf must fit existing entries");
+            assert!(ok, "compacted leaf must fit existing entries");
         }
         self.data = fresh.data;
     }
@@ -555,7 +557,7 @@ impl Page {
         let mut p = Page::new(PageKind::Leaf, tx_id);
         for (k, v) in entries {
             let ok = p.leaf_put(k, v);
-            debug_assert!(ok, "rebuild_leaf overflow");
+            assert!(ok, "rebuild_leaf overflow");
         }
         p
     }
@@ -664,7 +666,7 @@ impl Page {
         p.set_extra(rightmost);
         for (i, (k, c)) in entries.iter().enumerate() {
             let ok = p.internal_insert_at(i, k, *c);
-            debug_assert!(ok, "rebuild_internal overflow");
+            assert!(ok, "rebuild_internal overflow");
         }
         p
     }

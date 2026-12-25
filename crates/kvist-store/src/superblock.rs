@@ -89,22 +89,43 @@ impl Superblock {
     }
 
     /// Load the highest-generation valid superblock from Page 1 or Page 2.
-    /// Returns `Ok(None)` if neither superblock exists (fresh database).
+    /// Returns `Ok(None)` only for a fresh database. Damaged or newer-format superblocks are an
+    /// error: treating them as "fresh" would overwrite existing data.
     pub fn load_latest(io: &dyn StorageIo) -> Result<Option<Self>> {
         if io.len()? < (SUPERBLOCK_A_PAGE + 1) * PAGE_SIZE as u64 {
             return Ok(None);
         }
         let mut candidates = Vec::new();
+        let mut slot_a_written = false;
         for pid in [SUPERBLOCK_A_PAGE, SUPERBLOCK_B_PAGE] {
             let mut buf = [0u8; PAGE_SIZE];
             let n = io.read_at(pid * PAGE_SIZE as u64, &mut buf)?;
-            if n == PAGE_SIZE
-                && let Ok(sb) = Self::decode(&buf)
-            {
-                candidates.push(sb);
+            // The first checkpoint ever writes slot B, so a torn slot B with an all-zero slot A
+            // is still a fresh database.
+            if pid == SUPERBLOCK_A_PAGE {
+                slot_a_written = buf.iter().any(|&b| b != 0);
             }
+            if n < PAGE_SIZE {
+                continue;
+            }
+            match Self::decode(&buf) {
+                Ok(sb) => candidates.push(sb),
+                Err(e) if Self::is_intact(&buf) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        if candidates.is_empty() && slot_a_written {
+            return Err(StoreError::CorruptSuperblock(
+                "no valid superblock found in a non-empty data file".into(),
+            ));
         }
         candidates.sort_by_key(|s| s.generation);
         Ok(candidates.pop())
+    }
+
+    /// Magic and checksum match, i.e. the page was fully written (possibly by a newer version).
+    fn is_intact(buf: &[u8; PAGE_SIZE]) -> bool {
+        buf[0..8] == SUPERBLOCK_MAGIC
+            && u64::from_le_bytes(buf[64..72].try_into().unwrap()) == checksum64(&buf[0..64])
     }
 }

@@ -198,12 +198,11 @@ pub fn plan_table_scan(
         }
     }
 
-    // 4. Secondary B-Tree single-column equality lookup (skip partial, expression, and composite indexes)
+    // 4. Secondary B-Tree equality lookup on the leading column (skip partial and expression indexes)
     for idx in &schema.indexes {
         if idx.method == IndexMethod::BTree
             && idx.where_clause.is_none()
             && idx.expressions.is_empty()
-            && idx.columns.len() == 1
             && let Some(&first_col) = idx.columns.first()
         {
             let idx_col = &schema.columns[first_col].name;
@@ -282,6 +281,7 @@ pub fn plan_table_scan(
         && let (Some(first_ord), Some(lim)) = (order_by.first(), limit_hint)
         && order_by.len() == 1
         && first_ord.asc
+        && first_ord.nulls_first != Some(true)
         && let Some(col_name) = extract_col_name(&first_ord.expr)
     {
         if schema.primary_key.len() == 1

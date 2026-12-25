@@ -54,17 +54,14 @@ pub enum Statement {
         cascade: bool,
     },
     CreateTable(CreateTableStmt),
-    DropTable {
-        schema: Option<String>,
-        name: String,
-        if_exists: bool,
-    },
     DropTables {
         names: Vec<(Option<String>, String)>,
         if_exists: bool,
+        cascade: bool,
     },
     Truncate {
         tables: Vec<(Option<String>, String)>,
+        cascade: bool,
     },
     CopyFromStdin {
         schema: Option<String>,
@@ -185,7 +182,8 @@ pub struct ForeignKeyRef {
     #[serde(default)]
     pub schema: Option<String>,
     pub table: String,
-    pub column: String,
+    /// `None` is the primary key of `table`.
+    pub column: Option<String>,
     #[serde(default)]
     pub on_delete: ForeignKeyAction,
     #[serde(default)]
@@ -230,6 +228,7 @@ pub enum AlterTableAction {
     DropColumn {
         name: String,
         if_exists: bool,
+        cascade: bool,
     },
     RenameColumn {
         old: String,
@@ -256,6 +255,7 @@ pub enum AlterTableAction {
     DropConstraint {
         name: String,
         if_exists: bool,
+        cascade: bool,
     },
 }
 
@@ -384,6 +384,19 @@ pub struct Query {
     pub offset: Option<Expr>,
     #[serde(default)]
     pub locking: Option<LockClause>,
+    #[serde(skip)]
+    pub id: QueryId,
+}
+
+/// Unique per parsed query. Copies share it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QueryId(u64);
+
+impl Default for QueryId {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -537,6 +550,25 @@ pub enum UnaryOp {
 pub struct WindowSpec {
     pub partition_by: Vec<Expr>,
     pub order_by: Vec<OrderByExpr>,
+    #[serde(default)]
+    pub frame: Option<Box<WindowFrame>>,
+}
+
+/// `ROWS BETWEEN start AND end`, or `RANGE`, where rows that sort the same belong together.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowFrame {
+    pub by_rows: bool,
+    pub start: FrameBound,
+    pub end: FrameBound,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FrameBound {
+    UnboundedPreceding,
+    Preceding(Box<Expr>),
+    CurrentRow,
+    Following(Box<Expr>),
+    UnboundedFollowing,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

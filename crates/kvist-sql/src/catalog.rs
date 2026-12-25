@@ -5,7 +5,7 @@ use crate::ast::{
     BinaryOp, ColumnDef, Expr, ForeignKeyAction, IndexMethod, Query, TableConstraint, UnaryOp,
 };
 use crate::error::{SqlError, SqlResult};
-use crate::types::{DataType, Value, encode_sort_key};
+use crate::types::{DataType, Value, encode_sort_key, sort_key_value_len};
 
 pub const PREFIX_CAT_TABLE: &[u8] = b"\x01cat/tbl/";
 pub const PREFIX_CAT_VIEW: &[u8] = b"\x01cat/view/";
@@ -13,13 +13,13 @@ pub const PREFIX_CAT_ENUM: &[u8] = b"\x01cat/enum/";
 pub const PREFIX_CAT_SCHEMA: &[u8] = b"\x01cat/schema/";
 pub const PREFIX_CAT_DB: &[u8] = b"\x01cat/db/";
 pub const PREFIX_CAT_META: &[u8] = b"\x01cat/meta/";
-pub const PREFIX_CAT_SEQ: &[u8] = b"\x01cat/seq/";
+pub const PREFIX_CAT_SEQ: &[u8] = kvist_store::SEQUENCE_KEY_PREFIX;
 pub const PREFIX_ROW: u8 = 0x02;
 pub const PREFIX_IDX: u8 = 0x03;
 pub const PREFIX_FTS: u8 = 0x04;
 pub const PREFIX_VEC: u8 = 0x05;
 /// Namespace prefix byte for non-default databases (`[0x10, db_name_lower..., 0x00, inner_key...]`).
-pub const PREFIX_DB_NS: u8 = 0x10;
+pub const PREFIX_DB_NS: u8 = kvist_store::DATABASE_KEY_PREFIX;
 
 pub fn default_public_schema() -> String {
     "public".to_string()
@@ -72,6 +72,22 @@ pub struct IndexSchema {
 impl IndexSchema {
     pub fn is_expression_index(&self) -> bool {
         !self.expressions.is_empty()
+    }
+
+    /// A unique constraint over plain columns that covers every row.
+    pub fn is_unique_key(&self) -> bool {
+        self.unique
+            && self.method == IndexMethod::BTree
+            && self.expressions.is_empty()
+            && self.where_clause.is_none()
+    }
+
+    /// Number of values at the start of every entry of a B-Tree index.
+    pub fn key_len(&self) -> usize {
+        match self.expressions.len() {
+            0 => self.columns.len(),
+            n => n,
+        }
     }
 }
 
@@ -127,6 +143,12 @@ pub struct EnumSchema {
     pub variants: Vec<String>,
 }
 
+impl ForeignKeyConstraint {
+    pub fn references(&self, t: &TableSchema) -> bool {
+        t.is_named(&self.ref_schema, &self.ref_table)
+    }
+}
+
 impl TableSchema {
     pub fn col_index(&self, name: &str) -> Option<usize> {
         self.columns
@@ -161,126 +183,38 @@ impl TableSchema {
 
         let mut primary_key = Vec::new();
         let mut pk_name: Option<String> = None;
-        let mut unique_constraints = Vec::new();
-        let mut unique_names = Vec::new();
-        let mut foreign_keys = Vec::new();
-        let mut check_constraints = Vec::new();
-        let mut check_names = Vec::new();
-
+        let mut parts = NewConstraints::new(&schema, &name);
         for (idx, col) in columns.iter().enumerate() {
             if col.primary_key {
                 primary_key.push(idx);
             }
-            if col.unique {
-                unique_constraints.push(vec![idx]);
-                unique_names.push(format!("{name}_{}_key", col.name));
-            }
-            if let Some(fk) = &col.references {
-                foreign_keys.push(ForeignKeyConstraint {
-                    name: Some(format!("{name}_{}_fkey", col.name)),
-                    columns: vec![idx],
-                    ref_schema: fk.schema.clone().unwrap_or_else(|| schema.clone()),
-                    ref_table: fk.table.clone(),
-                    ref_columns: vec![fk.column.clone()],
-                    on_delete: fk.on_delete,
-                    on_update: fk.on_update,
-                });
-            }
-            if let Some(chk) = &col.check_expr {
-                check_constraints.push(chk.clone());
-                check_names.push(format!("{name}_{}_check", col.name));
-            }
+            parts.add_column(idx, col)?;
         }
-
         for tc in table_constraints {
-            match tc {
-                TableConstraint::PrimaryKey {
-                    name: cname,
-                    columns: cols,
-                } => {
-                    primary_key.clear();
-                    if cname.is_some() {
-                        pk_name = cname;
-                    }
-                    for col_name in cols {
-                        let idx = columns
-                            .iter()
-                            .position(|c| c.name.eq_ignore_ascii_case(&col_name))
-                            .ok_or_else(|| SqlError::undefined_column(&col_name))?;
-                        columns[idx].nullable = false;
-                        columns[idx].primary_key = true;
-                        primary_key.push(idx);
-                    }
-                }
-                TableConstraint::Unique {
-                    name: cname,
-                    columns: cols,
-                } => {
-                    let mut idxs = Vec::new();
-                    for col_name in &cols {
-                        let idx = columns
-                            .iter()
-                            .position(|c| c.name.eq_ignore_ascii_case(col_name))
-                            .ok_or_else(|| SqlError::undefined_column(col_name))?;
-                        idxs.push(idx);
-                    }
-                    let uname = cname.unwrap_or_else(|| format!("{name}_{}_key", cols.join("_")));
-                    unique_constraints.push(idxs);
-                    unique_names.push(uname);
-                }
-                TableConstraint::ForeignKey {
-                    name: cname,
-                    columns: cols,
-                    ref_schema,
-                    ref_table,
-                    ref_columns,
-                    on_delete,
-                    on_update,
-                } => {
-                    let mut idxs = Vec::new();
-                    for col_name in &cols {
-                        let idx = columns
-                            .iter()
-                            .position(|c| c.name.eq_ignore_ascii_case(col_name))
-                            .ok_or_else(|| SqlError::undefined_column(col_name))?;
-                        idxs.push(idx);
-                    }
-                    let fk_name =
-                        cname.unwrap_or_else(|| format!("{name}_{}_fkey", cols.join("_")));
-                    foreign_keys.push(ForeignKeyConstraint {
-                        name: Some(fk_name),
-                        columns: idxs,
-                        ref_schema: ref_schema.unwrap_or_else(|| schema.clone()),
-                        ref_table,
-                        ref_columns,
-                        on_delete,
-                        on_update,
-                    });
-                }
-                TableConstraint::Check { name: cname, expr } => {
-                    let idx_n = check_constraints.len() + 1;
-                    let chk_name = cname.unwrap_or_else(|| format!("{name}_check{idx_n}"));
-                    check_constraints.push(expr);
-                    check_names.push(chk_name);
+            if let TableConstraint::PrimaryKey {
+                name: cname,
+                columns: cols,
+            } = &tc
+            {
+                pk_name.clone_from(cname);
+                primary_key = column_positions(&columns, cols)?;
+                for &idx in &primary_key {
+                    columns[idx].nullable = false;
+                    columns[idx].primary_key = true;
                 }
             }
+            parts.add_table_constraint(&columns, tc)?;
         }
 
         // Auto-create B-Tree indexes for every UNIQUE constraint
-        let mut indexes = Vec::new();
-        for (i, ucols) in unique_constraints.iter().enumerate() {
-            let next_idx_id = (i + 1) as u32;
-            let iname = unique_names.get(i).cloned().unwrap_or_else(|| {
-                let cname = ucols
-                    .iter()
-                    .map(|&ci| columns[ci].name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("_");
-                format!("{name}_{cname}_key")
-            });
+        let mut indexes: Vec<IndexSchema> = Vec::new();
+        for (id, (iname, ucols)) in (1u32..).zip(&parts.unique) {
+            if has_index(&indexes, iname) {
+                return Err(SqlError::duplicate_table(iname));
+            }
             indexes.push(IndexSchema {
-                id: next_idx_id,
-                name: iname,
+                id,
+                name: iname.clone(),
                 columns: ucols.clone(),
                 unique: true,
                 method: IndexMethod::BTree,
@@ -296,13 +230,43 @@ impl TableSchema {
             columns,
             primary_key,
             pk_name,
-            unique_constraints,
-            unique_names,
-            foreign_keys,
-            check_constraints,
-            check_names,
+            unique_names: parts.unique.iter().map(|(n, _)| n.clone()).collect(),
+            unique_constraints: parts.unique.into_iter().map(|(_, cols)| cols).collect(),
+            foreign_keys: parts.foreign_keys,
+            check_names: parts.checks.iter().map(|(n, _)| n.clone()).collect(),
+            check_constraints: parts.checks.into_iter().map(|(_, e)| e).collect(),
             indexes,
         })
+    }
+
+    pub fn catalog_key(&self) -> Vec<u8> {
+        table_catalog_key_in_schema(&self.schema, &self.name)
+    }
+
+    pub fn is_named(&self, schema: &str, name: &str) -> bool {
+        self.schema.eq_ignore_ascii_case(schema) && self.name.eq_ignore_ascii_case(name)
+    }
+
+    /// Give every unique and check constraint an explicit name. Tables created by older versions
+    /// have none.
+    pub(crate) fn fill_names(&mut self) {
+        self.unique_names = (0..self.unique_constraints.len())
+            .map(|i| self.unique_constraint_name(i))
+            .collect();
+        self.check_names = (0..self.check_constraints.len())
+            .map(|i| self.check_constraint_name(i))
+            .collect();
+    }
+
+    fn constraint_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.indexes.iter().map(|i| i.name.clone()).collect();
+        if !self.primary_key.is_empty() {
+            out.push(self.primary_key_constraint_name());
+        }
+        out.extend((0..self.unique_constraints.len()).map(|i| self.unique_constraint_name(i)));
+        out.extend((0..self.check_constraints.len()).map(|i| self.check_constraint_name(i)));
+        out.extend(self.foreign_keys.iter().filter_map(|fk| fk.name.clone()));
+        out
     }
 
     pub fn next_index_id(&self) -> u32 {
@@ -336,6 +300,146 @@ impl TableSchema {
             .get(idx)
             .cloned()
             .unwrap_or_else(|| format!("{}_check{}", self.name, idx + 1))
+    }
+}
+
+pub(crate) fn column_positions(columns: &[ColumnDef], names: &[String]) -> SqlResult<Vec<usize>> {
+    names
+        .iter()
+        .map(|n| {
+            (columns.iter())
+                .position(|c| c.name.eq_ignore_ascii_case(n))
+                .ok_or_else(|| SqlError::undefined_column(n))
+        })
+        .collect()
+}
+
+pub(crate) fn has_index(indexes: &[IndexSchema], name: &str) -> bool {
+    indexes.iter().any(|i| i.name.eq_ignore_ascii_case(name))
+}
+
+/// Constraints to add to a table, with columns given by position. All of them get a name.
+#[derive(Default)]
+pub(crate) struct NewConstraints {
+    schema: String,
+    table: String,
+    /// Names already used by the table.
+    taken: Vec<String>,
+    pub unique: Vec<(String, Vec<usize>)>,
+    pub foreign_keys: Vec<ForeignKeyConstraint>,
+    pub checks: Vec<(String, Expr)>,
+}
+
+impl NewConstraints {
+    pub fn new(schema: &str, table: &str) -> Self {
+        Self {
+            schema: schema.to_string(),
+            table: table.to_string(),
+            ..Self::default()
+        }
+    }
+
+    pub fn for_table(t: &TableSchema) -> Self {
+        let mut new = Self::new(&t.schema, &t.name);
+        new.taken = t.constraint_names();
+        new
+    }
+
+    /// The given name, or else `{table}_{suffix}`, with a number if that is taken.
+    fn name(&mut self, given: Option<String>, suffix: &str) -> SqlResult<String> {
+        let taken = |n: &str| self.taken.iter().any(|t| t.eq_ignore_ascii_case(n));
+        let name = match given {
+            Some(n) if taken(&n) => {
+                return Err(SqlError::Pg {
+                    code: "42710",
+                    message: format!(
+                        "constraint \"{n}\" for relation \"{}\" already exists",
+                        self.table
+                    ),
+                });
+            }
+            Some(n) => n,
+            None => {
+                let base = format!("{}_{suffix}", self.table);
+                let mut name = base.clone();
+                let mut n = 0;
+                while taken(&name) {
+                    n += 1;
+                    name = format!("{base}{n}");
+                }
+                name
+            }
+        };
+        self.taken.push(name.clone());
+        Ok(name)
+    }
+
+    /// Constraints written directly after a column definition.
+    pub fn add_column(&mut self, idx: usize, col: &ColumnDef) -> SqlResult<()> {
+        if col.unique {
+            let name = self.name(None, &format!("{}_key", col.name))?;
+            self.unique.push((name, vec![idx]));
+        }
+        if let Some(fk) = &col.references {
+            let name = self.name(None, &format!("{}_fkey", col.name))?;
+            self.foreign_keys.push(ForeignKeyConstraint {
+                name: Some(name),
+                columns: vec![idx],
+                ref_schema: fk.schema.clone().unwrap_or_else(|| self.schema.clone()),
+                ref_table: fk.table.clone(),
+                ref_columns: fk.column.iter().cloned().collect(),
+                on_delete: fk.on_delete,
+                on_update: fk.on_update,
+            });
+        }
+        if let Some(check) = &col.check_expr {
+            let name = self.name(None, &format!("{}_check", col.name))?;
+            self.checks.push((name, check.clone()));
+        }
+        Ok(())
+    }
+
+    /// Primary keys are up to the caller.
+    pub fn add_table_constraint(
+        &mut self,
+        columns: &[ColumnDef],
+        tc: TableConstraint,
+    ) -> SqlResult<()> {
+        match tc {
+            TableConstraint::PrimaryKey { .. } => {}
+            TableConstraint::Unique {
+                name,
+                columns: cols,
+            } => {
+                let name = self.name(name, &format!("{}_key", cols.join("_")))?;
+                self.unique.push((name, column_positions(columns, &cols)?));
+            }
+            TableConstraint::ForeignKey {
+                name,
+                columns: cols,
+                ref_schema,
+                ref_table,
+                ref_columns,
+                on_delete,
+                on_update,
+            } => {
+                let name = self.name(name, &format!("{}_fkey", cols.join("_")))?;
+                self.foreign_keys.push(ForeignKeyConstraint {
+                    name: Some(name),
+                    columns: column_positions(columns, &cols)?,
+                    ref_schema: ref_schema.unwrap_or_else(|| self.schema.clone()),
+                    ref_table,
+                    ref_columns,
+                    on_delete,
+                    on_update,
+                });
+            }
+            TableConstraint::Check { name, expr } => {
+                let name = self.name(name, "check")?;
+                self.checks.push((name, expr));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -474,6 +578,30 @@ pub fn encode_index_key(
     let mut k = encode_index_lookup_prefix(table_id, index_id, idx_values);
     k.extend_from_slice(row_key);
     k
+}
+
+/// Split the row key off a B-Tree index entry (`prefix | value per column | row key`).
+pub fn index_entry_row_key(entry: &[u8], columns: usize) -> SqlResult<&[u8]> {
+    let mut rest = entry.get(9..).unwrap_or_default();
+    for _ in 0..columns {
+        let len =
+            sort_key_value_len(rest).ok_or_else(|| SqlError::internal("corrupt index entry"))?;
+        rest = &rest[len..];
+    }
+    Ok(rest)
+}
+
+/// Counters that only ever grow. Concurrent writers never conflict on them: the larger value wins.
+pub fn is_counter_key(key: &[u8]) -> bool {
+    key.starts_with(PREFIX_CAT_SEQ) || key == next_table_id_key()
+}
+
+/// Table id embedded in a row key.
+pub fn row_key_table_id(key: &[u8]) -> Option<u32> {
+    if key.first() != Some(&PREFIX_ROW) {
+        return None;
+    }
+    Some(u32::from_be_bytes(key.get(1..5)?.try_into().ok()?))
 }
 
 /// Abstract read/write overlay so both autocommit and explicit MVCC transactions share one code path.
@@ -780,14 +908,12 @@ pub fn load_table_in_schema<V: KvView + ?Sized>(
 /// Strip an optional `[PREFIX_DB_NS, db_name..., 0x00]` namespace prefix from a physical key.
 #[inline]
 pub fn strip_db_namespace(key: &[u8]) -> &[u8] {
-    if key.first() == Some(&PREFIX_DB_NS) {
-        match key[1..].iter().position(|&b| b == 0x00) {
-            Some(pos) => &key[pos + 2..],
-            None => key,
-        }
-    } else {
-        key
-    }
+    kvist_store::strip_database_prefix(key)
+}
+
+/// Split a physical key into its database prefix and the key inside that database.
+pub(crate) fn split_db_namespace(key: &[u8]) -> (&[u8], &[u8]) {
+    key.split_at(key.len() - strip_db_namespace(key).len())
 }
 
 pub fn resolve_table_in_search_path<V: KvView + ?Sized>(

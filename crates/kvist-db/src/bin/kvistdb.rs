@@ -3,17 +3,21 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use kvist_db::KvistDb;
 use kvist_db::admin::{AdminServer, BranchCommand, BranchPasswords, lock_data_dir, send_command};
-use kvist_wire::{AuthMode, PgWireServer};
+use kvist_store::StoreConfig;
+use kvist_wire::{AuthMode, PgWireServer, load_tls_acceptor};
+use tokio::net::TcpSocket;
 use tokio::sync::watch;
 
 const USAGE: &str = "\
 Kvist: a Postgres-compatible database that branches instantly
 
 Start the server:
-  kvistdb [--listen <HOST:PORT>] [--no-password]
+  kvistdb [--listen <HOST:PORT>] [--no-password] [--tls-cert <PEM> --tls-key <PEM>]
+          [--retention-hours <N|forever>]
 
 Manage branches of the running server:
   kvistdb branch create <NAME> [--from <BRANCH>] [--at <TIME>]
@@ -29,15 +33,28 @@ Options:
                      exists, otherwise ~/.kvist/data
   --listen <ADDR>    Address to listen on. Default: 127.0.0.1:5432
   --no-password      Let anyone who can connect open every branch
+  --tls-cert <PEM>   Offer TLS to clients. Needs --tls-key as well
+  --tls-key <PEM>
+  --retention-hours <N|forever>
+                     How far back --at and time travel reach. Default: 168 (7 days).
+                     Older history is dropped hourly; branches are always kept
   --from <BRANCH>    Branch to copy. Default: main
   --at <TIME>        Copy the branch as it was, e.g. -5m, -2h or a timestamp";
 
+const VACUUM_INTERVAL: Duration = Duration::from_secs(3600);
+
+struct ServeOptions {
+    listen: SocketAddr,
+    no_password: bool,
+    /// Certificate and key files.
+    tls: Option<(PathBuf, PathBuf)>,
+    /// `None` keeps all history.
+    retention: Option<Duration>,
+}
+
 enum Command {
     Help,
-    Serve {
-        listen: SocketAddr,
-        no_password: bool,
-    },
+    Serve(ServeOptions),
     Branch(BranchCommand),
 }
 
@@ -54,6 +71,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(PathBuf, Comman
     let mut data_dir = None;
     let mut listen = None;
     let mut no_password = false;
+    let mut cert = None;
+    let mut key = None;
+    let mut retention = None;
     let mut from = None;
     let mut at = None;
 
@@ -68,6 +88,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(PathBuf, Comman
                 listen = Some(v.parse().map_err(|_| format!("invalid address: {v}"))?);
             }
             "--no-password" => no_password = true,
+            "--tls-cert" => cert = Some(PathBuf::from(value()?)),
+            "--tls-key" => key = Some(PathBuf::from(value()?)),
+            "--retention-hours" => retention = Some(parse_retention(&value()?)?),
             "--from" => from = Some(value()?),
             "--at" => at = Some(value()?),
             a if a.starts_with('-') => return Err(format!("unknown option: {a}")),
@@ -84,15 +107,29 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(PathBuf, Comman
     if at.is_some() && !takes_at {
         return Err("--at only works with branch create".into());
     }
-    if !words.is_empty() && (listen.is_some() || no_password) {
-        return Err("--listen and --no-password only work when starting the server".into());
+    let serves = [
+        (listen.is_some(), "--listen"),
+        (no_password, "--no-password"),
+        (cert.is_some(), "--tls-cert"),
+        (key.is_some(), "--tls-key"),
+        (retention.is_some(), "--retention-hours"),
+    ];
+    if let Some((_, flag)) = serves.iter().find(|(given, _)| *given && !words.is_empty()) {
+        return Err(format!("{flag} only works when starting the server"));
     }
+    let tls = match (cert, key) {
+        (Some(c), Some(k)) => Some((c, k)),
+        (None, None) => None,
+        _ => return Err("--tls-cert and --tls-key must be given together".into()),
+    };
     let from = from.unwrap_or_else(|| "main".to_string());
     let command = match words[..] {
-        [] => Command::Serve {
+        [] => Command::Serve(ServeOptions {
             listen: listen.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5432))),
             no_password,
-        },
+            tls,
+            retention: retention.unwrap_or(Some(Duration::from_secs(168 * 3600))),
+        }),
         ["branch", "create", name] => Command::Branch(BranchCommand::Create {
             name: name.into(),
             from,
@@ -109,6 +146,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(PathBuf, Comman
         _ => return Err(format!("unknown command: {}", words.join(" "))),
     };
     Ok((data_dir.unwrap_or_else(default_data_dir), command))
+}
+
+fn parse_retention(value: &str) -> Result<Option<Duration>, String> {
+    if value == "forever" {
+        return Ok(None);
+    }
+    let hours: u32 =
+        (value.parse()).map_err(|_| "--retention-hours needs a whole number or `forever`")?;
+    Ok(Some(Duration::from_secs(u64::from(hours) * 3600)))
 }
 
 fn print_reply(reply: &serde_json::Value) {
@@ -137,10 +183,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Command::Branch(cmd) => send_command(&data_dir, &cmd).map(|out| print_reply(&out)),
-        Command::Serve {
-            listen,
-            no_password,
-        } => serve(data_dir, listen, no_password).map_err(|e| e.to_string()),
+        Command::Serve(opts) => serve(data_dir, opts).map_err(|e| e.to_string()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -152,20 +195,33 @@ fn main() -> ExitCode {
 }
 
 #[tokio::main]
-async fn serve(
-    data_dir: PathBuf,
-    listen: SocketAddr,
-    no_password: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn serve(data_dir: PathBuf, opts: ServeOptions) -> Result<(), Box<dyn std::error::Error>> {
+    let listen = opts.listen;
     let _lock = lock_data_dir(&data_dir)?;
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
-    let listen = listener.local_addr()?;
+    // Clients can connect only after `listen` below, when branches can be managed as well.
+    let bind = || {
+        let socket = match listen {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        socket.set_reuseaddr(true)?;
+        socket.bind(listen)?;
+        Ok(socket)
+    };
+    let cannot_listen = |e: std::io::Error| format!("cannot listen on {listen}: {e}");
+    let socket = bind().map_err(cannot_listen)?;
+    let bound = socket.local_addr()?;
 
-    let db = KvistDb::open(&data_dir)?;
+    let config = StoreConfig {
+        history_retention: opts.retention,
+        ..StoreConfig::default()
+    };
+    let db = KvistDb::open_with_config(&data_dir, config)?;
     let mut server = PgWireServer::new(db.store().clone());
-    let passwords = if no_password {
+    if let Some((cert, key)) = &opts.tls {
+        server = server.with_tls(load_tls_acceptor(cert, key)?);
+    }
+    let passwords = if opts.no_password {
         None
     } else {
         let p = BranchPasswords::load_or_create(&data_dir, db.store().clone())?;
@@ -177,22 +233,43 @@ async fn serve(
     };
 
     let admin =
-        AdminServer::bind(&data_dir, db.store().clone(), passwords, listen).map_err(|e| {
+        AdminServer::bind(&data_dir, db.store().clone(), passwords, bound).map_err(|e| {
             format!(
                 "cannot open the branch socket in {}: {e}",
                 data_dir.display()
             )
         })?;
     let admin_task = tokio::spawn(admin.serve());
+    let listener = socket.listen(1024).map_err(cannot_listen)?;
 
     println!(
-        "Kvist is listening on {listen} (data: {})",
+        "Kvist is listening on {bound} (data: {})",
         data_dir.display()
     );
     println!("Get the connection string with: kvistdb branch url main");
-    if no_password && !listen.ip().is_loopback() {
+    match opts.retention {
+        Some(d) => println!(
+            "Keeping {} hours of history (--retention-hours)",
+            d.as_secs() / 3600
+        ),
+        None => println!("Keeping all history; the data directory will keep growing"),
+    }
+    if opts.no_password && !bound.ip().is_loopback() {
         eprintln!("Warning: --no-password lets anyone on the network open every branch");
     }
+
+    let db_vacuum = db.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(VACUUM_INTERVAL).await;
+            let db = db_vacuum.clone();
+            match tokio::task::spawn_blocking(move || db.vacuum()).await {
+                Ok(Ok(r)) => tracing::debug!(?r, "vacuumed"),
+                Ok(Err(e)) => eprintln!("kvistdb: vacuum failed: {e}"),
+                Err(e) => eprintln!("kvistdb: vacuum failed: {e}"),
+            }
+        }
+    });
 
     let (tx, mut rx) = watch::channel(false);
     let db_shutdown = db.clone();
@@ -238,8 +315,11 @@ mod tests {
                 if name == "a" && from == "b" && at.as_deref() == Some("-5m")
         ));
         assert!(matches!(
-            parse("--listen 127.0.0.1:5433"),
-            Ok(Command::Serve { listen, no_password: false }) if listen.port() == 5433
+            parse("--listen 127.0.0.1:5433 --retention-hours 2 --tls-cert c --tls-key k"),
+            Ok(Command::Serve(o)) if o.listen.port() == 5433
+                && !o.no_password
+                && o.tls.is_some()
+                && o.retention == Some(Duration::from_secs(7200))
         ));
         for bad in [
             "branch",
@@ -249,6 +329,9 @@ mod tests {
             "--listen",
             "branch delete a --from b",
             "branch list --no-password",
+            "branch list --retention-hours 5",
+            "--retention-hours -1",
+            "--tls-cert c",
         ] {
             assert!(parse(bad).is_err(), "{bad} should be rejected");
         }

@@ -3,9 +3,11 @@
 pub mod auth;
 pub mod codec;
 pub mod server;
+mod tls;
 
 pub use auth::AuthMode;
 pub use server::{NotifyHub, PgWireServer, SingleStoreResolver, StoreResolver};
+pub use tls::load_tls_acceptor;
 
 #[cfg(test)]
 mod tests {

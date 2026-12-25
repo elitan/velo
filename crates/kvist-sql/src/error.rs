@@ -84,6 +84,40 @@ impl SqlError {
         }
     }
 
+    pub fn numeric_overflow(message: String) -> Self {
+        Self::Pg {
+            code: "22003",
+            message,
+        }
+    }
+
+    pub fn out_of_range(ty: &str) -> Self {
+        Self::Pg {
+            code: "22003",
+            message: format!("{ty} out of range"),
+        }
+    }
+
+    pub fn too_complex() -> Self {
+        Self::Pg {
+            code: "54001",
+            message: "statement is nested too deeply".into(),
+        }
+    }
+
+    pub fn serialization_failure() -> Self {
+        Self::Pg {
+            code: "40001",
+            message: "could not serialize access due to concurrent update".into(),
+        }
+    }
+
+    pub fn duplicate_key(table: &str, constraint: &str) -> Self {
+        Self::unique_violation(format!(
+            "duplicate key value violates unique constraint \"{constraint}\" on table \"{table}\""
+        ))
+    }
+
     pub fn division_by_zero() -> Self {
         Self::Pg {
             code: "22012",
@@ -121,6 +155,9 @@ impl SqlError {
             Self::Store(
                 StoreError::BranchAlreadyExists(_) | StoreError::SnapshotAlreadyExists(_),
             ) => "42P04",
+            Self::Store(StoreError::KeyTooLarge { .. }) => "54000",
+            Self::Store(StoreError::Poisoned(_)) => "58030",
+            Self::Store(StoreError::HistoryPruned { .. }) => "72000",
             Self::Store(_) => "XX000",
         }
     }

@@ -299,6 +299,33 @@ impl Value {
         }
     }
 
+    /// Integer value for a cast. Unlike [`Self::as_i64`], floats round to the nearest integer
+    /// (ties to even, as in PostgreSQL) and out-of-range values are an error.
+    fn cast_i64(&self) -> SqlResult<i64> {
+        if let Self::Float64(f) = self {
+            let r = f.round_ties_even();
+            // `i64::MAX as f64` rounds up to 2^63, which is already out of range.
+            if !(r >= i64::MIN as f64 && r < i64::MAX as f64) {
+                return Err(SqlError::out_of_range("bigint"));
+            }
+            return Ok(r as i64);
+        }
+        Ok(self.as_i64()?.unwrap_or_default())
+    }
+
+    /// Like [`Self::cast_to`], but moves values that already have the right type.
+    pub fn into_type(self, target: &DataType) -> SqlResult<Value> {
+        match (&self, target) {
+            (Self::Int64(_), DataType::Int8)
+            | (Self::Float64(_), DataType::Float4 | DataType::Float8)
+            | (Self::Numeric(_), DataType::Numeric)
+            | (Self::Bool(_), DataType::Bool)
+            | (Self::Text(_), DataType::Text)
+            | (Self::Timestamp(_), DataType::Timestamp | DataType::Timestamptz) => Ok(self),
+            _ => self.cast_to(target),
+        }
+    }
+
     /// Coerce a value to the target column `DataType`.
     pub fn cast_to(&self, target: &DataType) -> SqlResult<Value> {
         if self.is_null() {
@@ -307,20 +334,20 @@ impl Value {
         match target {
             DataType::Bool => Ok(Value::Bool(self.as_bool()?.unwrap())),
             DataType::Int2 => {
-                let v = self.as_i64()?.unwrap();
+                let v = self.cast_i64()?;
                 if !(i16::MIN as i64..=i16::MAX as i64).contains(&v) {
-                    return Err(SqlError::invalid_value("smallint out of range"));
+                    return Err(SqlError::out_of_range("smallint"));
                 }
                 Ok(Value::Int64(v))
             }
             DataType::Int4 => {
-                let v = self.as_i64()?.unwrap();
+                let v = self.cast_i64()?;
                 if !(i32::MIN as i64..=i32::MAX as i64).contains(&v) {
-                    return Err(SqlError::invalid_value("integer out of range"));
+                    return Err(SqlError::out_of_range("integer"));
                 }
                 Ok(Value::Int64(v))
             }
-            DataType::Int8 => Ok(Value::Int64(self.as_i64()?.unwrap())),
+            DataType::Int8 => Ok(Value::Int64(self.cast_i64()?)),
             DataType::Float4 | DataType::Float8 => Ok(Value::Float64(self.as_f64()?.unwrap())),
             DataType::Numeric => Ok(Value::Numeric(self.as_numeric()?.unwrap())),
             DataType::Interval => Ok(Value::Interval(self.as_interval()?.unwrap())),
@@ -345,7 +372,7 @@ impl Value {
             },
             DataType::Date => match self {
                 Self::Date(d) => Ok(Self::Date(*d)),
-                Self::Timestamp(us) => Ok(Self::Date((*us / 86_400_000_000) as i32)),
+                Self::Timestamp(us) => Ok(Self::Date(us.div_euclid(86_400_000_000) as i32)),
                 Self::Text(s) => parse_date(s).map(Self::Date),
                 _ => Err(SqlError::invalid_value("cannot cast to date")),
             },
@@ -399,7 +426,13 @@ impl Value {
                 Self::Array(items) => {
                     let mut out = Vec::with_capacity(items.len());
                     for it in items {
-                        out.push(it.cast_to(inner)?);
+                        // `INT[]` holds arrays of any depth.
+                        out.push(match (it, inner.as_ref()) {
+                            (Self::Array(_), t) if !matches!(t, DataType::Array(_)) => {
+                                it.cast_to(target)?
+                            }
+                            _ => it.cast_to(inner)?,
+                        });
                     }
                     Ok(Self::Array(out))
                 }
@@ -450,10 +483,8 @@ impl Value {
                     .iter()
                     .map(|it| match it {
                         Self::Null => "NULL".into(),
-                        Self::Text(s) => {
-                            format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
-                        }
-                        other => other.to_pg_text(),
+                        Self::Array(_) => it.to_pg_text(),
+                        other => quote_array_item(other.to_pg_text()),
                     })
                     .collect();
                 format!("{{{}}}", parts.join(","))
@@ -469,14 +500,14 @@ impl Value {
         match (self, other) {
             (Self::Bool(a), Self::Bool(b)) => Some(a.cmp(b)),
             (Self::Int64(a), Self::Int64(b)) => Some(a.cmp(b)),
-            (Self::Float64(a), Self::Float64(b)) => a.partial_cmp(b),
-            (Self::Int64(a), Self::Float64(b)) => (*a as f64).partial_cmp(b),
-            (Self::Float64(a), Self::Int64(b)) => a.partial_cmp(&(*b as f64)),
+            (Self::Float64(a), Self::Float64(b)) => Some(cmp_f64(*a, *b)),
+            (Self::Int64(a), Self::Float64(b)) => Some(cmp_f64(*a as f64, *b)),
+            (Self::Float64(a), Self::Int64(b)) => Some(cmp_f64(*a, *b as f64)),
             (Self::Numeric(a), Self::Numeric(b)) => Some(a.cmp(b)),
             (Self::Numeric(a), Self::Int64(b)) => Some(a.cmp(&PgNumeric::from_i64(*b))),
             (Self::Int64(a), Self::Numeric(b)) => Some(PgNumeric::from_i64(*a).cmp(b)),
-            (Self::Numeric(a), Self::Float64(b)) => a.to_f64().partial_cmp(b),
-            (Self::Float64(a), Self::Numeric(b)) => a.partial_cmp(&b.to_f64()),
+            (Self::Numeric(a), Self::Float64(b)) => Some(cmp_f64(a.to_f64(), *b)),
+            (Self::Float64(a), Self::Numeric(b)) => Some(cmp_f64(*a, b.to_f64())),
             (Self::Interval(a), Self::Interval(b)) => Some(a.cmp(b)),
             (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
             (Self::Bytea(a), Self::Bytea(b)) => Some(a.cmp(b)),
@@ -484,9 +515,35 @@ impl Value {
             (Self::Timestamp(a), Self::Timestamp(b)) => Some(a.cmp(b)),
             (Self::Date(a), Self::Date(b)) => Some(a.cmp(b)),
             (Self::Jsonb(a), Self::Jsonb(b)) => Some(a.to_string().cmp(&b.to_string())),
-            (Self::Text(a), Self::Uuid(b)) => Some(a.as_str().cmp(&b.to_string())),
-            (Self::Uuid(a), Self::Text(b)) => Some(a.to_string().cmp(b)),
+            (Self::Text(a), b) => b.cmp_literal(a).map(Ordering::reverse),
+            (a, Self::Text(b)) => a.cmp_literal(b),
             _ => Some(self.to_pg_text().cmp(&other.to_pg_text())),
+        }
+    }
+}
+
+/// PostgreSQL's order: NaN equals itself and is larger than anything else.
+fn cmp_f64(a: f64, b: f64) -> Ordering {
+    (a.partial_cmp(&b)).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+}
+
+impl Value {
+    /// Compare with a string like PostgreSQL does with an untyped literal: as this value's type.
+    fn cmp_literal(&self, literal: &str) -> Option<Ordering> {
+        let text = || Self::Text(literal.to_string());
+        let parsed = match self {
+            Self::Int64(_) | Self::Numeric(_) => PgNumeric::parse(literal).map(Self::Numeric),
+            Self::Float64(_)
+            | Self::Bool(_)
+            | Self::Uuid(_)
+            | Self::Date(_)
+            | Self::Timestamp(_)
+            | Self::Interval(_) => text().cast_to(&self.data_type()),
+            _ => Ok(text()),
+        };
+        match parsed {
+            Ok(v) if !matches!(v, Self::Text(_)) => self.cmp_sql(&v),
+            _ => Some(self.to_pg_text().as_str().cmp(literal)),
         }
     }
 }
@@ -605,6 +662,39 @@ fn encode_escaped_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(0x00);
 }
 
+/// Length of the first value in `key`, as written by [`encode_sort_key`].
+pub fn sort_key_value_len(key: &[u8]) -> Option<usize> {
+    let len = match key.first()? {
+        0xFF => 1,
+        0x01 => 2,
+        0x07 => 5,
+        0x02 | 0x03 | 0x08 => 9,
+        0x06 => 17,
+        0x0A => match key.get(1)? {
+            // Weight and digits, up to the end mark.
+            tag @ (0x10 | 0x30) => {
+                let end = if *tag == 0x30 { [0; 2] } else { [0xFF; 2] };
+                let digits = key.get(4..)?.as_chunks::<2>().0;
+                4 + 2 * (digits.iter().take_while(|d| **d != end).count() + 1)
+            }
+            _ => 2,
+        },
+        0x0B => 17,
+        0x04 | 0x05 | 0x09 => {
+            let mut i = 1;
+            loop {
+                match (key.get(i)?, key.get(i + 1)) {
+                    (0x00, Some(0x00)) => break i + 2,
+                    (0x00, _) => i += 2,
+                    _ => i += 1,
+                }
+            }
+        }
+        _ => return None,
+    };
+    (len <= key.len()).then_some(len)
+}
+
 /// Fast binary row encoding stored as the B+Tree leaf value.
 pub fn encode_row(values: &[Value]) -> Vec<u8> {
     let mut out = Vec::with_capacity(values.len() * 12);
@@ -670,23 +760,17 @@ pub fn decode_row_single(src: &[u8], target_idx: usize) -> SqlResult<Value> {
     decode_value(src, &mut pos)
 }
 
-/// Enforce PostgreSQL integer range bounds (SQLSTATE `22003` on out-of-range `INT2`/`INT4`).
-#[inline]
+/// Fails with SQLSTATE `22003` if `val` does not fit into an `INT2` or `INT4`.
 pub fn check_int_range(val: i64, dt: &DataType) -> SqlResult<()> {
-    match dt {
-        DataType::Int2 if !(i16::MIN as i64..=i16::MAX as i64).contains(&val) => {
-            Err(SqlError::Pg {
-                code: "22003",
-                message: "smallint out of range".into(),
-            })
-        }
-        DataType::Int4 if !(i32::MIN as i64..=i32::MAX as i64).contains(&val) => {
-            Err(SqlError::Pg {
-                code: "22003",
-                message: "integer out of range".into(),
-            })
-        }
-        _ => Ok(()),
+    let fits = match dt {
+        DataType::Int2 => i16::try_from(val).is_ok(),
+        DataType::Int4 => i32::try_from(val).is_ok(),
+        _ => true,
+    };
+    if fits {
+        Ok(())
+    } else {
+        Err(SqlError::out_of_range(&dt.pg_display_name()))
     }
 }
 
@@ -726,10 +810,7 @@ pub fn patch_row_i64(
         } else {
             cur.checked_add(rhs)
         }
-        .ok_or_else(|| SqlError::Pg {
-            code: "22003",
-            message: "bigint out of range".into(),
-        })?
+        .ok_or_else(|| SqlError::out_of_range("bigint"))?
     } else {
         rhs
     };
@@ -782,12 +863,18 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
         } // Vector
         11 => {
             if *pos + 4 > src.len() {
-                return Err(SqlError::internal("truncated array"));
+                return Err(SqlError::internal("truncated row value"));
             }
             let len = u32::from_le_bytes(src[*pos..*pos + 4].try_into().unwrap()) as usize;
             *pos += 4;
-            for _ in 0..len {
-                skip_value(src, pos)?;
+            match tag {
+                10 => *pos += len * 4, // Vector
+                11 => {
+                    for _ in 0..len {
+                        skip_value(src, pos)?;
+                    }
+                } // Array
+                _ => *pos += len,      // Text | Bytea | Jsonb
             }
             Ok(())
         } // Array
@@ -974,21 +1061,18 @@ pub fn parse_timestamp(s: &str) -> SqlResult<i64> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
         return Ok(dt.timestamp_micros());
     }
-    for fmt in [
-        "%Y-%m-%d %H:%M:%S%.f%#z",
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d",
-    ] {
-        if let Ok(dt) = DateTime::parse_from_str(t, fmt) {
+    let local = t.strip_suffix(['Z', 'z']).or_else(|| t.strip_suffix("UTC"));
+    let local = local.unwrap_or(t).trim_end().replacen('T', " ", 1);
+    // The seconds are optional.
+    for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M"] {
+        if let Ok(dt) = DateTime::parse_from_str(&local, &format!("{fmt}%#z")) {
             return Ok(dt.timestamp_micros());
         }
-        if let Ok(ndt) = NaiveDateTime::parse_from_str(t, fmt) {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(&local, fmt) {
             return Ok(ndt.and_utc().timestamp_micros());
         }
     }
-    if let Ok(d) = NaiveDate::parse_from_str(t, "%Y-%m-%d") {
+    if let Ok(d) = NaiveDate::parse_from_str(&local, "%Y-%m-%d") {
         return Ok(d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_micros());
     }
     Err(SqlError::invalid_value(format!(
@@ -1011,25 +1095,84 @@ pub fn parse_vector_text(s: &str) -> SqlResult<Vec<f32>> {
     Ok(out)
 }
 
-fn parse_pg_array_text(s: &str, inner: &DataType) -> SqlResult<Value> {
-    let trimmed = s.trim();
-    let body = trimmed
-        .strip_prefix('{')
-        .and_then(|x| x.strip_suffix('}'))
-        .ok_or_else(|| SqlError::invalid_value(format!("invalid array literal: \"{s}\"")))?;
-    if body.is_empty() {
-        return Ok(Value::Array(Vec::new()));
+fn quote_array_item(item: String) -> String {
+    let special = |c: char| matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_whitespace();
+    if !item.is_empty() && !item.contains(special) && !item.eq_ignore_ascii_case("NULL") {
+        return item;
     }
-    let mut items = Vec::new();
-    for part in body.split(',') {
-        let p = part.trim().trim_matches('"');
-        if p.eq_ignore_ascii_case("NULL") {
-            items.push(Value::Null);
-        } else {
-            items.push(Value::Text(p.to_string()).cast_to(inner)?);
+    format!("\"{}\"", item.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Parse an array literal like `{1,NULL,"a,b"}`, which may contain other arrays.
+fn parse_pg_array_text(s: &str, inner: &DataType) -> SqlResult<Value> {
+    let bad = || SqlError::invalid_value(format!("malformed array literal: \"{s}\""));
+    let mut item_type = inner;
+    while let DataType::Array(t) = item_type {
+        item_type = t;
+    }
+    let mut chars = s.trim().chars().peekable();
+    if chars.next() != Some('{') {
+        return Err(bad());
+    }
+    // Arrays that are still open, innermost last.
+    let mut open: Vec<Vec<Value>> = vec![Vec::new()];
+    loop {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        let items = open.last_mut().ok_or_else(bad)?;
+        match chars.peek().ok_or_else(bad)? {
+            '{' => {
+                chars.next();
+                open.push(Vec::new());
+                continue;
+            }
+            // Only an empty array can end right here: a comma needs an item after it.
+            '}' if items.is_empty() => {}
+            '"' => {
+                chars.next();
+                let mut item = String::new();
+                loop {
+                    match chars.next().ok_or_else(bad)? {
+                        '"' => break,
+                        '\\' => item.push(chars.next().ok_or_else(bad)?),
+                        c => item.push(c),
+                    }
+                }
+                items.push(Value::Text(item).cast_to(item_type)?);
+            }
+            _ => {
+                let mut item = String::new();
+                while let Some(c) = chars.next_if(|c| !matches!(c, ',' | '{' | '}' | '"')) {
+                    item.push(if c == '\\' {
+                        chars.next().ok_or_else(bad)?
+                    } else {
+                        c
+                    });
+                }
+                let item = item.trim();
+                items.push(match item {
+                    "" => return Err(bad()),
+                    _ if item.eq_ignore_ascii_case("NULL") => Value::Null,
+                    _ => Value::Text(item.to_string()).cast_to(item_type)?,
+                });
+            }
+        }
+        // After an item: a comma, or the end of one or more arrays.
+        loop {
+            while chars.next_if(|c| c.is_whitespace()).is_some() {}
+            match chars.next().ok_or_else(bad)? {
+                ',' => break,
+                '}' => {
+                    let done = Value::Array(open.pop().ok_or_else(bad)?);
+                    match open.last_mut() {
+                        Some(outer) => outer.push(done),
+                        None if chars.next().is_none() => return Ok(done),
+                        None => return Err(bad()),
+                    }
+                }
+                _ => return Err(bad()),
+            }
         }
     }
-    Ok(Value::Array(items))
 }
 
 /// Parse relative time expressions like `'-5m'`, `'-30s'`, `'-2h'`, `'-1d'` or ISO timestamps

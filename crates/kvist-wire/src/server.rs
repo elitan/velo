@@ -1,23 +1,29 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, BytesMut};
-use kvist_sql::ast::{BinaryOp, Expr, InsertSource, SelectItem, SetExpr, Statement, TableFactor};
+use kvist_sql::ast::{
+    BinaryOp, ColumnDef, Expr, InsertSource, InsertStmt, Query, SelectItem, SetExpr, Statement,
+    TableFactor, UpdateStmt,
+};
 use kvist_sql::catalog::{
     PREFIX_CAT_ENUM, PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW, encode_row_key_i64_stack,
 };
 use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single};
-use kvist_sql::{ColumnInfo, DataType, Session, SqlError, Value, list_tables, parse_one};
-use kvist_store::{CommitEvent, KvistStore};
+use kvist_sql::{
+    ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate, QueryResult, Session, SqlError,
+    SqlResult, TableSchema, Value, list_tables, parse_one,
+};
+use kvist_store::{CommitEvent, KvistStore, LOCK_POLL};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
-use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
@@ -31,7 +37,6 @@ const SSL_REQUEST_CODE: u32 = 80877103;
 const GSS_REQUEST_CODE: u32 = 80877104;
 const CANCEL_REQUEST_CODE: u32 = 80877102;
 const PROTOCOL_V3_0: u32 = 196608;
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
 const BRANCH_DELETED: &str = "this branch was deleted";
 const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 
@@ -290,7 +295,34 @@ pub struct PgWireServer {
     resolver: Arc<dyn StoreResolver>,
     auth: AuthMode,
     tls: Option<TlsAcceptor>,
+    login_timeout: Duration,
     hub: NotifyHub,
+}
+
+/// Same as PostgreSQL's default `authentication_timeout`.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Running sessions by the key that lets a client cancel their statements.
+static CANCEL_KEYS: LazyLock<Mutex<CancelKeys>> = LazyLock::new(Mutex::default);
+
+type CancelKeys = HashMap<(i32, i32), Arc<Interrupt>>;
+
+struct CancelKey(i32, i32);
+
+impl CancelKey {
+    fn register(session: &Session) -> Self {
+        let pid = NEXT_BACKEND_PID.fetch_add(1, Ordering::Relaxed);
+        let key = Self(pid, rand::random());
+        let mut keys = CANCEL_KEYS.lock().unwrap();
+        keys.insert((key.0, key.1), session.interrupt());
+        key
+    }
+}
+
+impl Drop for CancelKey {
+    fn drop(&mut self) {
+        CANCEL_KEYS.lock().unwrap().remove(&(self.0, self.1));
+    }
 }
 
 impl PgWireServer {
@@ -303,6 +335,7 @@ impl PgWireServer {
             }),
             auth: AuthMode::Trust,
             tls: None,
+            login_timeout: LOGIN_TIMEOUT,
             hub,
         }
     }
@@ -313,6 +346,7 @@ impl PgWireServer {
             resolver,
             auth: AuthMode::Trust,
             tls: None,
+            login_timeout: LOGIN_TIMEOUT,
             hub,
         }
     }
@@ -342,6 +376,12 @@ impl PgWireServer {
         self
     }
 
+    /// How long a client may take to log in before it is disconnected.
+    pub fn with_login_timeout(mut self, timeout: Duration) -> Self {
+        self.login_timeout = timeout;
+        self
+    }
+
     pub async fn bind_and_serve(
         &self,
         addr: SocketAddr,
@@ -358,22 +398,37 @@ impl PgWireServer {
     ) -> std::io::Result<()> {
         loop {
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                changed = shutdown.changed() => {
+                    // A dropped sender can never signal again; treat it as a shutdown.
+                    if changed.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
                 accept_res = listener.accept() => {
-                    let (stream, peer) = accept_res?;
+                    let (stream, peer) = match accept_res {
+                        Ok(conn) => conn,
+                        // Transient (client reset, out of file descriptors): keep serving.
+                        Err(e) => {
+                            warn!(error = %e, "pgwire accept failed");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    };
                     let _ = stream.set_nodelay(true);
                     let resolver = Arc::clone(&self.resolver);
                     let auth = self.auth.clone();
                     let tls = self.tls.clone();
+                    let login_timeout = self.login_timeout;
                     let hub = self.hub.clone();
                     tokio::spawn(async move {
-                        if let Err(e) =
-                            handle_connection(stream, resolver, auth, tls, hub).await
-                        {
+                        let login = log_in(stream, resolver, auth, tls);
+                        let res = match tokio::time::timeout(login_timeout, login).await {
+                            Ok(Ok(Some(client))) => handle_connection(client, hub).await,
+                            Ok(Ok(None)) => Ok(()),
+                            Ok(Err(e)) => Err(e),
+                            Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+                        };
+                        if let Err(e) = res {
                             debug!(%peer, error = %e, "pgwire connection closed");
                         }
                     });
@@ -384,84 +439,424 @@ impl PgWireServer {
     }
 }
 
-/// Pre-compiled physical plan for zero-alloc OLTP prepared PK point lookups!
-/// Validated against `(KvistStore::catalog_version(), session.branch())` in 1 ns on every `Execute`.
-#[derive(Clone)]
-struct FastPkSelectPlan {
+/// What a statement was compiled for: table ids and columns depend on the schema version, the
+/// branch, and the search path.
+struct PlanScope {
     catalog_ver: u64,
     branch: String,
-    search_path: String,
+    search_path: Option<String>,
+}
+
+impl PlanScope {
+    /// Take this before looking up tables: a concurrent DDL statement then invalidates the plan
+    /// instead of being missed. `None` if the session sees tables that no version describes.
+    fn of(session: &Session) -> Option<Self> {
+        if session.has_staged_ddl() || session.is_as_of_pinned() {
+            return None;
+        }
+        Some(Self {
+            catalog_ver: session.visible_catalog_version(),
+            branch: session.branch().to_string(),
+            search_path: session.setting("search_path").map(str::to_string),
+        })
+    }
+
+    fn matches(&self, session: &Session) -> bool {
+        self.catalog_ver == session.visible_catalog_version()
+            && self.branch == session.branch()
+            && self.search_path.as_deref() == session.setting("search_path")
+            && !session.has_staged_ddl()
+            && !session.is_as_of_pinned()
+    }
+}
+
+/// An integer in a statement.
+#[derive(Clone, Copy)]
+enum IntArg {
+    /// 0-based parameter index (`$1` => `0`).
+    Param(usize),
+    Literal(i64),
+}
+
+impl IntArg {
+    fn of(expr: &Expr) -> Option<Self> {
+        match expr {
+            Expr::Param(n) if (1..=8).contains(n) => Some(Self::Param(*n - 1)),
+            Expr::Literal(Value::Int64(v)) => Some(Self::Literal(*v)),
+            _ => None,
+        }
+    }
+
+    /// `None` if this is not an integer after all.
+    fn get(self, portal: Option<&Portal>) -> Option<i64> {
+        match self {
+            Self::Param(i) => portal?.int_param(i)?,
+            Self::Literal(v) => Some(v),
+        }
+    }
+
+    fn is_null(self, portal: &Portal) -> bool {
+        matches!(self, Self::Param(i) if portal.int_param(i) == Some(None))
+    }
+}
+
+/// `SELECT columns FROM t WHERE pk = $1`
+struct PkSelectPlan {
+    scope: PlanScope,
     table_id: u32,
     num_cols: usize,
-    /// 0-based parameter index (`$1` => `0`) for integer PK equality, or fixed literal PK.
-    pk_param_idx: Option<usize>,
-    pk_literal: Option<i64>,
-    expected_params: usize,
-    proj_cols: Vec<(usize, DataType)>,
+    pk: IntArg,
+    proj_cols: Vec<usize>,
     col_infos: Vec<ColumnInfo>,
 }
 
-/// Pre-compiled physical plan for zero-decode OLTP PK integer `UPDATE` (`SET col = col +/- $p1 WHERE pk = $p2`).
-#[derive(Clone)]
-struct FastPkUpdateI64Plan {
-    catalog_ver: u64,
-    branch: String,
-    search_path: String,
+/// `UPDATE t SET col = $1 WHERE pk = $2`, or `SET col = col +/- $1`
+struct PkUpdatePlan {
+    scope: PlanScope,
+    catalog_key: Vec<u8>,
     table_id: u32,
-    pk_param_idx: Option<usize>,
-    pk_literal: Option<i64>,
-    col_idx: usize,
-    col_dt: DataType,
-    rhs_param_idx: Option<usize>,
-    rhs_literal: Option<i64>,
-    expected_params: usize,
+    pk: IntArg,
+    column: usize,
+    data_type: DataType,
+    value: IntArg,
     is_add: bool,
-    negate_rhs: bool,
+    negate: bool,
 }
 
-#[derive(Clone)]
-enum InsertColSource {
-    ParamI64 {
-        param_idx: usize,
+enum InsertCol {
+    Int {
+        arg: IntArg,
         nullable: bool,
-        dt: DataType,
+        data_type: DataType,
     },
-    LiteralI64(i64),
-    NowTimestamp,
+    Now,
     Null,
 }
 
-/// Pre-compiled physical plan for keyless append-only `INSERT` (e.g. `pgbench_history`).
-#[derive(Clone)]
-struct FastKeylessInsertPlan {
-    catalog_ver: u64,
-    branch: String,
-    search_path: String,
+/// `INSERT INTO t VALUES (...)` into a table without a key (e.g. `pgbench_history`).
+struct KeylessInsertPlan {
+    scope: PlanScope,
+    catalog_key: Vec<u8>,
     table_id: u32,
-    expected_params: usize,
-    col_sources: Vec<InsertColSource>,
+    cols: Vec<InsertCol>,
 }
 
-#[derive(Clone)]
+/// Prepared statements that need no planning. Anything unusual about the session or the
+/// parameters makes them go through `Session::execute_stmt` instead.
 enum FastPlan {
-    PkSelect(FastPkSelectPlan),
-    PkUpdateI64(FastPkUpdateI64Plan),
-    KeylessInsert(FastKeylessInsertPlan),
-    BeginDefault,
-    Commit,
+    PkSelect(PkSelectPlan),
+    PkUpdate(PkUpdatePlan),
+    KeylessInsert(KeylessInsertPlan),
+}
+
+impl FastPlan {
+    fn compile(session: &Session, stmt: &Statement) -> Option<Self> {
+        match stmt {
+            Statement::Query(q) => compile_pk_select(session, q).map(Self::PkSelect),
+            Statement::Update(upd) => compile_pk_update(session, upd).map(Self::PkUpdate),
+            Statement::Insert(ins) => compile_keyless_insert(session, ins).map(Self::KeylessInsert),
+            _ => None,
+        }
+    }
+
+    fn scope(&self) -> &PlanScope {
+        match self {
+            Self::PkSelect(p) => &p.scope,
+            Self::PkUpdate(p) => &p.scope,
+            Self::KeylessInsert(p) => &p.scope,
+        }
+    }
+
+    /// Writes the result to `out`, or returns `false` if this takes `Session::execute_stmt`.
+    async fn run(
+        &self,
+        session: &mut Session,
+        portal: &Portal,
+        out: &mut BytesMut,
+    ) -> SqlResult<bool> {
+        if !session.allows_fast_path() || !self.scope().matches(session) {
+            return Ok(false);
+        }
+        let written = match self {
+            Self::PkSelect(plan) => return plan.run(session, portal, out),
+            Self::PkUpdate(plan) => (plan.run(session, Some(portal)).await?).map(|n| ("UPDATE", n)),
+            Self::KeylessInsert(plan) => plan.run(session, portal)?.map(|n| ("INSERT 0", n)),
+        };
+        if let Some((tag, n)) = written {
+            write_command_complete(out, &format!("{tag} {n}"));
+        }
+        Ok(written.is_some())
+    }
+}
+
+impl PkSelectPlan {
+    fn run(&self, session: &mut Session, portal: &Portal, out: &mut BytesMut) -> SqlResult<bool> {
+        let Some(pk) = self.pk.get(Some(portal)) else {
+            return Ok(false);
+        };
+        let key = encode_row_key_i64_stack(self.table_id, pk);
+        let ver = self.scope.catalog_ver;
+        let found = if let [col] = self.proj_cols[..] {
+            let Some(row) = session.fast_read(&key, ver, |raw| decode_row_single(raw, col))? else {
+                return Ok(false);
+            };
+            row.map(|val| {
+                let fmt = *portal.result_formats.first().unwrap_or(&0);
+                write_single_col_data_row(out, &val?, &self.col_infos[0].data_type, fmt);
+                Ok(())
+            })
+        } else {
+            let Some(row) = session.fast_read(&key, ver, |raw| self.decode(raw))? else {
+                return Ok(false);
+            };
+            row.map(|row| {
+                write_data_row(out, &row?, &self.col_infos, &portal.result_formats);
+                Ok(())
+            })
+        };
+        let tag = match found {
+            Some(Ok(())) => "SELECT 1",
+            None => "SELECT 0",
+            Some(Err(e)) => {
+                session.fail_transaction();
+                return Err(e);
+            }
+        };
+        write_command_complete(out, tag);
+        Ok(true)
+    }
+
+    fn decode(&self, raw: &[u8]) -> SqlResult<Vec<Value>> {
+        let mut mask = [false; 64];
+        let mut max_col = 0;
+        for &ci in &self.proj_cols {
+            mask[ci] = true;
+            max_col = max_col.max(ci + 1);
+        }
+        let mut buf = vec![Value::Null; self.num_cols];
+        decode_row_into_mask(raw, &mask[..self.num_cols], max_col, &mut buf)?;
+        Ok(self.proj_cols.iter().map(|&ci| buf[ci].clone()).collect())
+    }
+}
+
+impl PkUpdatePlan {
+    async fn run(&self, session: &mut Session, portal: Option<&Portal>) -> SqlResult<Option<u64>> {
+        let (Some(pk), Some(value)) = (self.pk.get(portal), self.value.get(portal)) else {
+            return Ok(None);
+        };
+        let key = encode_row_key_i64_stack(self.table_id, pk);
+        if let Err(e) = lock_row(session, &key).await {
+            session.fail_transaction();
+            return Err(e);
+        }
+        let table = CompiledFor {
+            catalog_key: &self.catalog_key,
+            catalog_ver: self.scope.catalog_ver,
+        };
+        let update = PkUpdate {
+            table_id: self.table_id,
+            pk,
+            column: self.column,
+            data_type: &self.data_type,
+            value,
+            is_add: self.is_add,
+            negate: self.negate,
+        };
+        run_write(session, |s| s.fast_update(&table, &update))
+    }
+}
+
+impl KeylessInsertPlan {
+    fn run(&self, session: &mut Session, portal: &Portal) -> SqlResult<Option<u64>> {
+        let mut row = Vec::with_capacity(2 + self.cols.len() * 9);
+        row.extend_from_slice(&(self.cols.len() as u16).to_le_bytes());
+        let now = now_epoch_us();
+        for col in &self.cols {
+            let (tag, val) = match col {
+                InsertCol::Int {
+                    arg,
+                    nullable,
+                    data_type,
+                } => match arg.get(Some(portal)) {
+                    Some(v) if check_int_range(v, data_type).is_ok() => (2, v),
+                    None if *nullable && arg.is_null(portal) => {
+                        row.push(0);
+                        continue;
+                    }
+                    // The general executor has the right error for this.
+                    _ => return Ok(None),
+                },
+                InsertCol::Now => (7, now),
+                InsertCol::Null => {
+                    row.push(0);
+                    continue;
+                }
+            };
+            row.push(tag);
+            row.extend_from_slice(&val.to_le_bytes());
+        }
+        let table = CompiledFor {
+            catalog_key: &self.catalog_key,
+            catalog_ver: self.scope.catalog_ver,
+        };
+        run_write(session, |s| s.fast_insert(&table, self.table_id, &row))
+    }
+}
+
+/// Lock a row for the next statement, without blocking the thread.
+async fn lock_row(session: &mut Session, key: &[u8]) -> SqlResult<()> {
+    let Some(mut wait) = session.fast_lock(key)? else {
+        return Ok(());
+    };
+    let guard = loop {
+        match tokio::time::timeout(LOCK_POLL, &mut wait.lock).await {
+            Ok(guard) => break guard,
+            Err(_) => wait.check()?,
+        }
+    };
+    drop(wait);
+    session.adopt_lock(key, guard);
+    Ok(())
+}
+
+/// Run a small write. It only waits for the disk outside of a transaction block.
+fn run_write<R>(session: &mut Session, f: impl FnOnce(&mut Session) -> R) -> R {
+    if session.tx_status_byte() == b'T' {
+        f(session)
+    } else {
+        run_sync(|| f(session))
+    }
+}
+
+async fn commit(session: &mut Session) -> SqlResult<&'static str> {
+    let (tag, synced) = if session.commit_may_block() {
+        run_sync(|| session.stage_commit())?
+    } else {
+        session.stage_commit()?
+    };
+    if let Some(synced) = synced {
+        synced.await?;
+    }
+    Ok(tag)
+}
+
+/// Run any statement. Those that may take a while give their thread up first, so that other
+/// connections and cancel requests are still served.
+async fn run_statement(
+    session: &mut Session,
+    stmt: &Statement,
+    params: &[Value],
+) -> SqlResult<QueryResult> {
+    match stmt {
+        Statement::Commit => Ok(QueryResult::empty(commit(session).await?)),
+        Statement::Begin { .. }
+        | Statement::Rollback { .. }
+        | Statement::Savepoint(_)
+        | Statement::ReleaseSavepoint(_)
+        | Statement::Set { .. }
+        | Statement::Show { .. } => session.execute_stmt(stmt, params),
+        _ => run_sync(|| session.execute_stmt(stmt, params)),
+    }
+}
+
+/// The channels a connection listens on.
+struct Listener {
+    hub: NotifyHub,
+    pid: i32,
+    channels: HashSet<String>,
+    /// Set while there is at least one channel.
+    rx: Option<broadcast::Receiver<NotifyMsg>>,
+}
+
+impl Listener {
+    /// Returns `None` if this is not `LISTEN`, `UNLISTEN` or `NOTIFY`.
+    fn execute(&mut self, session: &Session, stmt: &Statement) -> SqlResult<Option<&'static str>> {
+        let tag = match stmt {
+            Statement::Listen { .. } => "LISTEN",
+            Statement::Unlisten { .. } => "UNLISTEN",
+            Statement::Notify { .. } => "NOTIFY",
+            _ => return Ok(None),
+        };
+        session.check_not_aborted()?;
+        match stmt {
+            Statement::Listen { channel } => {
+                self.channels.insert(channel.to_ascii_lowercase());
+                (self.rx).get_or_insert_with(|| self.hub.subscribe(session.branch()));
+            }
+            Statement::Unlisten { channel: Some(ch) } => {
+                self.channels.remove(&ch.to_ascii_lowercase());
+            }
+            Statement::Unlisten { channel: None } => self.channels.clear(),
+            Statement::Notify { channel, payload } => self.hub.send(
+                session.branch(),
+                NotifyMsg {
+                    channel: channel.to_ascii_lowercase(),
+                    payload: payload.clone().unwrap_or_default(),
+                    pid: self.pid,
+                },
+            ),
+            _ => {}
+        }
+        if self.channels.is_empty() {
+            self.rx = None;
+        }
+        Ok(Some(tag))
+    }
+}
+
+/// The columns a statement returns, as long as `scope` matches.
+struct DescribeCache {
+    scope: PlanScope,
+    /// Encoded `'T'` (RowDescription) or `'n'` (NoData) message for text results.
+    text_wire: BytesMut,
+    cols: Vec<ColumnInfo>,
+}
+
+impl DescribeCache {
+    fn new(session: &Session, stmt: &Statement) -> Option<Self> {
+        let scope = PlanScope::of(session)?;
+        let cols = describe_statement_columns(session, stmt);
+        let mut text_wire = BytesMut::new();
+        write_description(&mut text_wire, &cols, &[0]);
+        Some(Self {
+            scope,
+            text_wire,
+            cols,
+        })
+    }
+}
+
+fn write_description(out: &mut BytesMut, cols: &[ColumnInfo], formats: &[i16]) {
+    if cols.is_empty() {
+        write_no_data(out);
+    } else {
+        write_row_description(out, cols, formats);
+    }
 }
 
 struct PreparedStmt {
-    stmt: Arc<Statement>,
+    stmt: Statement,
     param_oids: Vec<i32>,
-    fast_plan: Option<Arc<FastPlan>>,
-    /// Pre-encoded `'T'` (RowDescription) or `'n'` (NoData) for default text format (`[0]`),
-    /// validated in 1 ns via `describe_cat_ver`, `describe_branch`, and `describe_search_path`.
-    describe_cat_ver: u64,
-    describe_branch: String,
-    describe_search_path: String,
-    describe_text_wire: Vec<u8>,
-    describe_cols: Vec<ColumnInfo>,
+    fast_plan: Option<FastPlan>,
+    describe: Option<DescribeCache>,
+}
+
+impl PreparedStmt {
+    fn describe(&self, session: &Session, formats: &[i16], out: &mut BytesMut) {
+        match &self.describe {
+            Some(cache) if cache.scope.matches(session) => {
+                if formats.iter().all(|&f| f == 0) {
+                    out.extend_from_slice(&cache.text_wire);
+                } else {
+                    write_description(out, &cache.cols, formats);
+                }
+            }
+            _ => {
+                let cols = describe_statement_columns(session, &self.stmt);
+                write_description(out, &cols, formats);
+            }
+        }
+    }
 }
 
 struct Portal {
@@ -476,129 +871,129 @@ struct Portal {
     fast_i64_valid: bool,
 }
 
-fn compile_fast_pk_update(session: &Session, stmt: &Statement) -> Option<FastPkUpdateI64Plan> {
-    if !session.is_default_database() || session.has_staged_ddl() || session.is_as_of_pinned() {
-        return None;
+impl Portal {
+    /// `Some(None)` is NULL, `None` is a missing parameter or not an integer.
+    fn int_param(&self, i: usize) -> Option<Option<i64>> {
+        if i >= self.param_count {
+            None
+        } else if self.fast_i64_valid {
+            self.fast_i64_params.get(i).copied()
+        } else {
+            match self.params.get(i)? {
+                Value::Int64(n) => Some(Some(*n)),
+                Value::Null => Some(None),
+                _ => None,
+            }
+        }
     }
-    let Statement::Update(upd) = stmt else {
+
+    fn params(&self) -> Cow<'_, [Value]> {
+        if !self.fast_i64_valid {
+            return Cow::Borrowed(&self.params);
+        }
+        let ints = &self.fast_i64_params[..self.param_count];
+        ints.iter()
+            .map(|n| n.map_or(Value::Null, Value::Int64))
+            .collect()
+    }
+}
+
+fn is_int(dt: &DataType) -> bool {
+    matches!(dt, DataType::Int2 | DataType::Int4 | DataType::Int8)
+}
+
+/// The value of an integer primary key if the condition is `pk = value`.
+fn int_pk_lookup(schema: &TableSchema, qual: &str, cond: Option<&Expr>) -> Option<IntArg> {
+    let [pk_idx] = schema.primary_key[..] else {
         return None;
     };
-    if upd.schema.is_some()
-        || !upd.with.is_empty()
-        || !upd.from.is_empty()
-        || !upd.returning.is_empty()
-        || upd.assignments.len() != 1
-    {
+    let pk = &schema.columns[pk_idx];
+    if !is_int(&pk.data_type) {
         return None;
     }
-    let schema = session.load_table_cached(&upd.table).ok()??;
-    if schema.primary_key.len() != 1
-        || !schema.indexes.is_empty()
-        || !schema.unique_constraints.is_empty()
-        || !schema.foreign_keys.is_empty()
-        || !schema.check_constraints.is_empty()
-    {
-        return None;
-    }
-    let pk_idx = schema.primary_key[0];
-    let pk_col = &schema.columns[pk_idx];
-    if !matches!(
-        pk_col.data_type,
-        DataType::Int2 | DataType::Int4 | DataType::Int8
-    ) {
-        return None;
-    }
-    let Some(Expr::Binary {
+    let Expr::Binary {
         left,
         op: BinaryOp::Eq,
         right,
-    }) = &upd.where_clause
+    } = cond?
     else {
         return None;
     };
-    let qual = upd.alias.as_deref().unwrap_or(&schema.name);
     let is_pk_ref = |e: &Expr| match e {
-        Expr::Identifier(c) => c.eq_ignore_ascii_case(&pk_col.name),
+        Expr::Identifier(c) => c.eq_ignore_ascii_case(&pk.name),
         Expr::CompoundIdent(parts) if parts.len() == 2 => {
-            parts[0].eq_ignore_ascii_case(qual) && parts[1].eq_ignore_ascii_case(&pk_col.name)
+            parts[0].eq_ignore_ascii_case(qual) && parts[1].eq_ignore_ascii_case(&pk.name)
         }
         _ => false,
     };
-    let val_expr = if is_pk_ref(left) {
-        right.as_ref()
+    if is_pk_ref(left) {
+        IntArg::of(right)
     } else if is_pk_ref(right) {
-        left.as_ref()
+        IntArg::of(left)
     } else {
-        return None;
-    };
-    let (pk_param_idx, pk_literal) = match val_expr {
-        Expr::Param(n) if *n >= 1 && *n <= 8 => (Some(*n - 1), None),
-        Expr::Literal(Value::Int64(v)) => (None, Some(*v)),
-        _ => return None,
-    };
+        None
+    }
+}
 
-    let (cname, expr) = &upd.assignments[0];
-    let col_idx = schema.col_index(cname)?;
-    if col_idx == pk_idx
-        || !matches!(
-            schema.columns[col_idx].data_type,
-            DataType::Int2 | DataType::Int4 | DataType::Int8
-        )
+/// Does writing a row of this table take nothing but storing the row?
+fn is_plain_table(schema: &TableSchema) -> bool {
+    schema.indexes.is_empty()
+        && schema.unique_constraints.is_empty()
+        && schema.foreign_keys.is_empty()
+        && schema.check_constraints.is_empty()
+}
+
+fn compile_pk_update(session: &Session, upd: &UpdateStmt) -> Option<PkUpdatePlan> {
+    let scope = PlanScope::of(session)?;
+    if !session.is_default_database()
+        || upd.schema.is_some()
+        || !upd.with.is_empty()
+        || !upd.from.is_empty()
+        || !upd.returning.is_empty()
     {
         return None;
     }
-    let col_name = &schema.columns[col_idx].name;
-    let (rhs_param_idx, rhs_literal, is_add, negate_rhs) = match expr {
+    let [(col_name, expr)] = &upd.assignments[..] else {
+        return None;
+    };
+    let schema = session.load_table_cached(&upd.table).ok()??;
+    if !is_plain_table(&schema) {
+        return None;
+    }
+    let qual = upd.alias.as_deref().unwrap_or(&schema.name);
+    let pk = int_pk_lookup(&schema, qual, upd.where_clause.as_ref())?;
+    let column = schema.col_index(col_name)?;
+    let data_type = schema.columns[column].data_type.clone();
+    if schema.primary_key.contains(&column) || !is_int(&data_type) {
+        return None;
+    }
+    let (value, is_add, negate) = match expr {
         Expr::Binary {
             left,
             op: op @ (BinaryOp::Add | BinaryOp::Sub),
             right,
         } if matches!(left.as_ref(), Expr::Identifier(c) if c.eq_ignore_ascii_case(col_name)) => {
-            let neg = matches!(op, BinaryOp::Sub);
-            match right.as_ref() {
-                Expr::Param(n) if *n >= 1 && *n <= 8 => (Some(*n - 1), None, true, neg),
-                Expr::Literal(Value::Int64(v)) => (None, Some(*v), true, neg),
-                _ => return None,
-            }
+            (IntArg::of(right)?, true, *op == BinaryOp::Sub)
         }
-        Expr::Param(n) if *n >= 1 && *n <= 8 => (Some(*n - 1), None, false, false),
-        Expr::Literal(Value::Int64(v)) => (None, Some(*v), false, false),
-        _ => return None,
+        _ => (IntArg::of(expr)?, false, false),
     };
-
-    let expected_params = pk_param_idx
-        .map(|i| i + 1)
-        .unwrap_or(0)
-        .max(rhs_param_idx.map(|i| i + 1).unwrap_or(0));
-
-    Some(FastPkUpdateI64Plan {
-        catalog_ver: session.store().catalog_version(),
-        branch: session.branch().to_string(),
-        search_path: session.search_path_raw().to_string(),
+    Some(PkUpdatePlan {
+        scope,
+        catalog_key: schema.catalog_key(),
         table_id: schema.id,
-        pk_param_idx,
-        pk_literal,
-        col_idx,
-        col_dt: schema.columns[col_idx].data_type.clone(),
-        rhs_param_idx,
-        rhs_literal,
-        expected_params,
+        pk,
+        column,
+        data_type,
+        value,
         is_add,
-        negate_rhs,
+        negate,
     })
 }
 
-fn compile_fast_keyless_insert(
-    session: &Session,
-    stmt: &Statement,
-) -> Option<FastKeylessInsertPlan> {
-    if !session.is_default_database() || session.has_staged_ddl() || session.is_as_of_pinned() {
-        return None;
-    }
-    let Statement::Insert(ins) = stmt else {
-        return None;
-    };
-    if ins.schema.is_some()
+fn compile_keyless_insert(session: &Session, ins: &InsertStmt) -> Option<KeylessInsertPlan> {
+    let scope = PlanScope::of(session)?;
+    if !session.is_default_database()
+        || ins.schema.is_some()
         || !ins.with.is_empty()
         || ins.on_conflict.is_some()
         || !ins.returning.is_empty()
@@ -608,64 +1003,31 @@ fn compile_fast_keyless_insert(
     let InsertSource::Values(rows) = &ins.source else {
         return None;
     };
-    if rows.len() != 1 {
+    let [exprs] = &rows[..] else {
         return None;
-    }
+    };
     let schema = session.load_table_cached(&ins.table).ok()??;
-    if !schema.primary_key.is_empty()
-        || !schema.indexes.is_empty()
-        || !schema.unique_constraints.is_empty()
-        || !schema.foreign_keys.is_empty()
-        || !schema.check_constraints.is_empty()
-        || schema
-            .columns
-            .iter()
-            .any(|c| c.auto_increment || c.default_expr.is_some())
+    if !is_plain_table(&schema)
+        || !schema.primary_key.is_empty()
+        || (schema.columns.iter()).any(|c| c.auto_increment || c.default_expr.is_some())
     {
         return None;
     }
-    let target_cols: Vec<usize> = if let Some(cols) = &ins.columns {
-        let mut out = Vec::with_capacity(cols.len());
-        for cname in cols {
-            out.push(schema.col_index(cname)?);
+    let targets: Vec<usize> = match &ins.columns {
+        Some(names) => {
+            (names.iter().map(|n| schema.col_index(n))).collect::<Option<Vec<usize>>>()?
         }
-        out
-    } else {
-        (0..schema.columns.len()).collect()
+        None => (0..schema.columns.len()).collect(),
     };
-    let exprs = &rows[0];
-    if exprs.len() != target_cols.len() {
+    if exprs.len() != targets.len() || targets.iter().collect::<HashSet<_>>().len() != targets.len()
+    {
         return None;
     }
-    let mut col_sources = vec![InsertColSource::Null; schema.columns.len()];
-    let mut expected_params = 0usize;
-    for (&cidx, expr) in target_cols.iter().zip(exprs.iter()) {
-        let col = &schema.columns[cidx];
-        let src = match expr {
-            Expr::Param(n)
-                if *n >= 1
-                    && *n <= 8
-                    && matches!(
-                        col.data_type,
-                        DataType::Int2 | DataType::Int4 | DataType::Int8
-                    ) =>
-            {
-                expected_params = expected_params.max(*n);
-                InsertColSource::ParamI64 {
-                    param_idx: *n - 1,
-                    nullable: col.nullable,
-                    dt: col.data_type.clone(),
-                }
-            }
-            Expr::Literal(Value::Int64(v))
-                if matches!(
-                    col.data_type,
-                    DataType::Int2 | DataType::Int4 | DataType::Int8
-                ) && check_int_range(*v, &col.data_type).is_ok() =>
-            {
-                InsertColSource::LiteralI64(*v)
-            }
-            Expr::Literal(Value::Null) if col.nullable => InsertColSource::Null,
+    let mut cols: Vec<InsertCol> = schema.columns.iter().map(|_| InsertCol::Null).collect();
+    for (&ci, expr) in targets.iter().zip(exprs) {
+        let col = &schema.columns[ci];
+        cols[ci] = match expr {
+            Expr::Literal(Value::Null) => InsertCol::Null,
             Expr::Function {
                 name,
                 args,
@@ -678,73 +1040,27 @@ fn compile_fast_keyless_insert(
                 && order_by.is_empty()
                 && matches!(col.data_type, DataType::Timestamp | DataType::Timestamptz) =>
             {
-                InsertColSource::NowTimestamp
+                InsertCol::Now
             }
+            _ if is_int(&col.data_type) => InsertCol::Int {
+                arg: IntArg::of(expr)?,
+                nullable: col.nullable,
+                data_type: col.data_type.clone(),
+            },
             _ => return None,
         };
-        col_sources[cidx] = src;
     }
-    // Verify all unprovided columns are nullable
-    for (cidx, col) in schema.columns.iter().enumerate() {
-        if matches!(col_sources[cidx], InsertColSource::Null) && !col.nullable {
-            return None;
-        }
+    let missing =
+        |(col, src): (&ColumnDef, &InsertCol)| matches!(src, InsertCol::Null) && !col.nullable;
+    if schema.columns.iter().zip(&cols).any(missing) {
+        return None;
     }
-    Some(FastKeylessInsertPlan {
-        catalog_ver: session.store().catalog_version(),
-        branch: session.branch().to_string(),
-        search_path: session.search_path_raw().to_string(),
+    Some(KeylessInsertPlan {
+        scope,
+        catalog_key: schema.catalog_key(),
         table_id: schema.id,
-        expected_params,
-        col_sources,
+        cols,
     })
-}
-
-fn compile_fast_plan(session: &Session, stmt: &Statement) -> Option<Arc<FastPlan>> {
-    match stmt {
-        Statement::Begin { isolation: None } => Some(Arc::new(FastPlan::BeginDefault)),
-        Statement::Commit => Some(Arc::new(FastPlan::Commit)),
-        Statement::Query(_) => {
-            compile_fast_pk_select(session, stmt).map(|p| Arc::new(FastPlan::PkSelect(p)))
-        }
-        Statement::Update(_) => {
-            compile_fast_pk_update(session, stmt).map(|p| Arc::new(FastPlan::PkUpdateI64(p)))
-        }
-        Statement::Insert(_) => {
-            compile_fast_keyless_insert(session, stmt).map(|p| Arc::new(FastPlan::KeylessInsert(p)))
-        }
-        _ => None,
-    }
-}
-
-fn build_describe_cache(
-    session: &Session,
-    stmt: &Statement,
-) -> (u64, String, String, Vec<u8>, Vec<ColumnInfo>) {
-    let cacheable = !session.has_staged_ddl() && !session.is_as_of_pinned();
-    let ver = if cacheable {
-        session.store().catalog_version()
-    } else {
-        u64::MAX
-    };
-    let branch = if cacheable {
-        session.branch().to_string()
-    } else {
-        String::new()
-    };
-    let search_path = if cacheable {
-        session.search_path_raw().to_string()
-    } else {
-        String::new()
-    };
-    let cols = describe_statement_columns(session, stmt);
-    let mut wire = BytesMut::with_capacity(if cols.is_empty() { 8 } else { 64 });
-    if cols.is_empty() {
-        write_no_data(&mut wire);
-    } else {
-        write_row_description(&mut wire, &cols, &[0]);
-    }
-    (ver, branch, search_path, wire.to_vec(), cols)
 }
 
 #[inline]
@@ -755,14 +1071,10 @@ fn now_epoch_us() -> i64 {
         .unwrap_or(0)
 }
 
-fn compile_fast_pk_select(session: &Session, stmt: &Statement) -> Option<FastPkSelectPlan> {
-    if !session.is_default_database() || session.has_staged_ddl() || session.is_as_of_pinned() {
-        return None;
-    }
-    let Statement::Query(q) = stmt else {
-        return None;
-    };
-    if !q.with.is_empty()
+fn compile_pk_select(session: &Session, q: &Query) -> Option<PkSelectPlan> {
+    let scope = PlanScope::of(session)?;
+    if !session.is_default_database()
+        || !q.with.is_empty()
         || !q.order_by.is_empty()
         || q.limit.is_some()
         || q.offset.is_some()
@@ -773,119 +1085,59 @@ fn compile_fast_pk_select(session: &Session, stmt: &Statement) -> Option<FastPkS
     let SetExpr::Select(sel) = &q.body else {
         return None;
     };
-    if sel.distinct
-        || !sel.group_by.is_empty()
-        || sel.having.is_some()
-        || sel.from.len() != 1
-        || !sel.joins.is_empty()
-    {
+    if sel.distinct || !sel.group_by.is_empty() || sel.having.is_some() || !sel.joins.is_empty() {
         return None;
     }
-    let TableFactor::Table {
-        schema: None,
-        name: tbl_name,
-        as_of: None,
-        alias,
-    } = &sel.from[0]
-    else {
-        return None;
-    };
-    let Some(Expr::Binary {
-        left,
-        op: BinaryOp::Eq,
-        right,
-    }) = &sel.where_clause
+    let [
+        TableFactor::Table {
+            schema: None,
+            name: tbl_name,
+            as_of: None,
+            alias,
+        },
+    ] = &sel.from[..]
     else {
         return None;
     };
     let schema = session.load_table_cached(tbl_name).ok()??;
-    if schema.primary_key.len() != 1 {
-        return None;
-    }
-    let pk_idx = schema.primary_key[0];
-    let pk_col = &schema.columns[pk_idx];
-    if !matches!(
-        pk_col.data_type,
-        DataType::Int2 | DataType::Int4 | DataType::Int8
-    ) {
-        return None;
-    }
     let qual = alias.as_deref().unwrap_or(&schema.name);
-    let is_pk_ref = |e: &Expr| match e {
-        Expr::Identifier(c) => c.eq_ignore_ascii_case(&pk_col.name),
-        Expr::CompoundIdent(parts) if parts.len() == 2 => {
-            parts[0].eq_ignore_ascii_case(qual) && parts[1].eq_ignore_ascii_case(&pk_col.name)
-        }
-        _ => false,
-    };
-    let val_expr = if is_pk_ref(left) {
-        right.as_ref()
-    } else if is_pk_ref(right) {
-        left.as_ref()
-    } else {
-        return None;
-    };
-    let (pk_param_idx, pk_literal) = match val_expr {
-        Expr::Param(n) if *n >= 1 && *n <= 8 => (Some(*n - 1), None),
-        Expr::Literal(Value::Int64(v)) => (None, Some(*v)),
-        _ => return None,
-    };
+    let pk = int_pk_lookup(&schema, qual, sel.where_clause.as_ref())?;
 
     let mut proj_cols = Vec::with_capacity(sel.projection.len());
     let mut col_infos = Vec::with_capacity(sel.projection.len());
+    let mut project = |ci: usize, name: Option<&String>| {
+        let col = &schema.columns[ci];
+        proj_cols.push(ci);
+        col_infos.push(ColumnInfo {
+            name: name.unwrap_or(&col.name).clone(),
+            data_type: col.data_type.clone(),
+        });
+    };
     for item in &sel.projection {
         match item {
-            SelectItem::Wildcard => {
-                for (i, c) in schema.columns.iter().enumerate() {
-                    proj_cols.push((i, c.data_type.clone()));
-                    col_infos.push(ColumnInfo {
-                        name: c.name.clone(),
-                        data_type: c.data_type.clone(),
-                    });
-                }
-            }
+            SelectItem::Wildcard => (0..schema.columns.len()).for_each(|ci| project(ci, None)),
             SelectItem::Expr {
                 expr: Expr::Identifier(c),
-                alias: col_alias,
-            } => {
-                let ci = schema.col_index(c)?;
-                let dt = schema.columns[ci].data_type.clone();
-                proj_cols.push((ci, dt.clone()));
-                col_infos.push(ColumnInfo {
-                    name: col_alias
-                        .clone()
-                        .unwrap_or_else(|| schema.columns[ci].name.clone()),
-                    data_type: dt,
-                });
-            }
+                alias,
+            } => project(schema.col_index(c)?, alias.as_ref()),
             SelectItem::Expr {
                 expr: Expr::CompoundIdent(parts),
-                alias: col_alias,
+                alias,
             } if parts.len() == 2 && parts[0].eq_ignore_ascii_case(qual) => {
-                let ci = schema.col_index(&parts[1])?;
-                let dt = schema.columns[ci].data_type.clone();
-                proj_cols.push((ci, dt.clone()));
-                col_infos.push(ColumnInfo {
-                    name: col_alias
-                        .clone()
-                        .unwrap_or_else(|| schema.columns[ci].name.clone()),
-                    data_type: dt,
-                });
+                project(schema.col_index(&parts[1])?, alias.as_ref())
             }
             _ => return None,
         }
     }
-
-    let expected_params = pk_param_idx.map(|i| i + 1).unwrap_or(0);
-    Some(FastPkSelectPlan {
-        catalog_ver: session.store().catalog_version(),
-        branch: session.branch().to_string(),
-        search_path: session.search_path_raw().to_string(),
+    // `PkSelectPlan::decode` handles 64 columns.
+    if proj_cols.len() != 1 && schema.columns.len() > 64 {
+        return None;
+    }
+    Some(PkSelectPlan {
+        scope,
         table_id: schema.id,
         num_cols: schema.columns.len(),
-        pk_param_idx,
-        pk_literal,
-        expected_params,
+        pk,
         proj_cols,
         col_infos,
     })
@@ -982,18 +1234,31 @@ async fn read_pg_message(
     }
 }
 
-async fn handle_connection(
+/// A client that passed authentication.
+struct Client {
+    stream: WireStream,
+    /// Bytes received but not handled yet.
+    read_buf: BytesMut,
+    session: Session,
+    user: String,
+}
+
+/// Startup and authentication. `None` if the client was turned away or only sent a cancel request.
+async fn log_in(
     tcp: TcpStream,
     resolver: Arc<dyn StoreResolver>,
     auth: AuthMode,
     tls: Option<TlsAcceptor>,
-    hub: NotifyHub,
-) -> std::io::Result<()> {
-    let login_deadline = Instant::now() + LOGIN_TIMEOUT;
-    let Some((mut stream, database, user, route_token)) =
-        timeout_at(login_deadline, read_startup(tcp, tls)).await??
+) -> std::io::Result<Option<Client>> {
+    let Some(Startup {
+        mut stream,
+        database,
+        user,
+        route: route_token,
+        settings,
+    }) = read_startup(tcp, tls).await?
     else {
-        return Ok(());
+        return Ok(None);
     };
 
     let mut out = BytesMut::with_capacity(4096);
@@ -1030,16 +1295,14 @@ async fn handle_connection(
                 &format!("password authentication failed for user \"{user}\""),
             );
             stream.write_all(&out).await?;
-            return Ok(());
+            return Ok(None);
         };
         write_auth_sasl(&mut out);
         stream.write_all(&out).await?;
         out.clear();
 
-        let Some((b'p', init_body)) =
-            timeout_at(login_deadline, read_pg_message(&mut stream, &mut read_buf)).await??
-        else {
-            return Ok(());
+        let Some((b'p', init_body)) = read_pg_message(&mut stream, &mut read_buf).await? else {
+            return Ok(None);
         };
         let (scram, server_first) = match ScramServerState::handle_initial(&expected_pw, &init_body)
         {
@@ -1047,17 +1310,15 @@ async fn handle_connection(
             Err(msg) => {
                 write_error_response(&mut out, "28P01", &msg);
                 stream.write_all(&out).await?;
-                return Ok(());
+                return Ok(None);
             }
         };
         write_auth_sasl_continue(&mut out, &server_first);
         stream.write_all(&out).await?;
         out.clear();
 
-        let Some((b'p', final_body)) =
-            timeout_at(login_deadline, read_pg_message(&mut stream, &mut read_buf)).await??
-        else {
-            return Ok(());
+        let Some((b'p', final_body)) = read_pg_message(&mut stream, &mut read_buf).await? else {
+            return Ok(None);
         };
         let server_final = match scram.handle_final(&final_body) {
             Ok(sf) => sf,
@@ -1068,7 +1329,7 @@ async fn handle_connection(
                     &format!("password authentication failed for user \"{user}\""),
                 );
                 stream.write_all(&out).await?;
-                return Ok(());
+                return Ok(None);
             }
         };
         write_auth_sasl_final(&mut out, &server_final);
@@ -1079,7 +1340,7 @@ async fn handle_connection(
         Err(msg) => {
             write_error_response(&mut out, "3D000", &msg);
             stream.write_all(&out).await?;
-            return Ok(());
+            return Ok(None);
         }
     };
 
@@ -1108,7 +1369,7 @@ async fn handle_connection(
                 &format!("database \"{database}\" does not exist"),
             );
             stream.write_all(&out).await?;
-            return Ok(());
+            return Ok(None);
         }
     };
 
@@ -1116,11 +1377,184 @@ async fn handle_connection(
     if branch_id.is_none() || session.branch_id() != branch_id {
         write_error_response(&mut out, "57P01", BRANCH_DELETED);
         stream.write_all(&out).await?;
+        return Ok(None);
+    }
+    for (name, value) in settings {
+        let set = Statement::Set {
+            name,
+            value,
+            is_local: false,
+        };
+        if let Err(e) = session.execute_stmt(&set, &[]) {
+            write_error_response(&mut out, e.sqlstate(), &e.to_string());
+            stream.write_all(&out).await?;
+            return Ok(None);
+        }
+    }
+    write_auth_ok(&mut out);
+    stream.write_all(&out).await?;
+    Ok(Some(Client {
+        stream,
+        read_buf,
+        session,
+        user,
+    }))
+}
+
+/// Run one statement of a simple query and write its result as text.
+async fn run_simple(
+    session: &mut Session,
+    listener: &mut Listener,
+    stmt: &Statement,
+    out: &mut BytesMut,
+) -> SqlResult<()> {
+    if let Some(tag) = listener.execute(session, stmt)? {
+        write_command_complete(out, tag);
         return Ok(());
     }
+    if let Statement::Update(upd) = stmt
+        && session.allows_fast_path()
+        && let Some(plan) = compile_pk_update(session, upd)
+        && let Some(n) = plan.run(session, None).await?
+    {
+        write_command_complete(out, &format!("UPDATE {n}"));
+        return Ok(());
+    }
+    let qr = run_statement(session, stmt, &[]).await?;
+    if !qr.columns.is_empty() {
+        write_row_description(out, &qr.columns, &[0]);
+    }
+    write_result(out, &qr, &qr.columns, &[0]);
+    Ok(())
+}
+
+/// Run a bound statement of the extended protocol.
+async fn run_portal(
+    session: &mut Session,
+    listener: &mut Listener,
+    portal: &Portal,
+    out: &mut BytesMut,
+) -> SqlResult<()> {
+    let ps = &portal.ps;
+    if let Some(plan) = &ps.fast_plan
+        && plan.run(session, portal, out).await?
+    {
+        return Ok(());
+    }
+    if let Some(tag) = listener.execute(session, &ps.stmt)? {
+        write_command_complete(out, tag);
+        return Ok(());
+    }
+    let formats = &portal.result_formats;
+    let qr = run_statement(session, &ps.stmt, &portal.params()).await?;
+    // Binary values are encoded as the types that Describe promised.
+    let described = (formats.contains(&1))
+        .then(|| describe_statement_columns(session, &ps.stmt))
+        .filter(|d| d.len() == qr.columns.len());
+    write_result(
+        out,
+        &qr,
+        described.as_deref().unwrap_or(&qr.columns),
+        formats,
+    );
+    Ok(())
+}
+
+fn write_result(out: &mut BytesMut, qr: &QueryResult, cols: &[ColumnInfo], formats: &[i16]) {
+    for row in &qr.rows {
+        write_data_row(out, row, cols, formats);
+    }
+    if !qr.command_tag.is_empty() {
+        write_command_complete(out, &qr.command_tag);
+    } else if qr.columns.is_empty() {
+        write_empty_query(out);
+    }
+}
+
+/// `COPY ... FROM STDIN`. Returns `None` if the client disconnected before it was done.
+async fn copy_in(
+    (stream, read_buf, read_pos): (&mut WireStream, &mut BytesMut, &mut usize),
+    session: &mut Session,
+    stmt: &Statement,
+    out: &mut BytesMut,
+) -> std::io::Result<Option<SqlResult<()>>> {
+    let Statement::CopyFromStdin {
+        schema,
+        table,
+        columns,
+        delimiter,
+    } = stmt
+    else {
+        return Ok(Some(Err(SqlError::internal("not a COPY statement"))));
+    };
+    let found = session
+        .check_not_aborted()
+        .and_then(|()| session.resolve_table_cached(schema.as_deref(), table))
+        .and_then(|t| {
+            t.ok_or_else(|| SqlError::Pg {
+                code: "42P01",
+                message: format!("relation \"{table}\" does not exist"),
+            })
+        });
+    let ncols = match found {
+        Ok(t) => columns.as_ref().map_or(t.columns.len(), Vec::len),
+        Err(e) => {
+            session.fail_transaction();
+            return Ok(Some(Err(e)));
+        }
+    };
+    write_copy_in_response(out, ncols);
+    stream.write_all(out).await?;
+    out.clear();
+
+    let mut data = Vec::with_capacity(64 * 1024);
+    let error = loop {
+        let Some((kind, start, end)) = next_pg_frame(stream, read_buf, read_pos).await? else {
+            return Ok(None);
+        };
+        match kind {
+            b'd' => data.extend_from_slice(&read_buf[start..end]),
+            b'c' => break None,
+            b'f' => {
+                let (msg, _) = read_cstr_ref(&read_buf[start..end], 0);
+                break Some(("57014", format!("COPY from stdin failed: {msg}")));
+            }
+            // Including the Sync that extended protocol clients send right after Execute.
+            _ => {}
+        }
+    };
+    let text = match (error, std::str::from_utf8(&data)) {
+        (None, Ok(text)) => text,
+        (error, _) => {
+            let (code, message) = error.unwrap_or_else(|| {
+                (
+                    "22021",
+                    "invalid byte sequence for encoding \"UTF8\"".into(),
+                )
+            });
+            session.fail_transaction();
+            return Ok(Some(Err(SqlError::Pg { code, message })));
+        }
+    };
+    let copied = run_sync(|| {
+        let (schema, columns) = (schema.as_deref(), columns.as_deref());
+        session.exec_copy_from_text_in_schema(schema, table, columns, *delimiter, text)
+    });
+    Ok(Some(copied.map(|n| {
+        write_command_complete(out, &format!("COPY {n}"));
+    })))
+}
+
+async fn handle_connection(client: Client, hub: NotifyHub) -> std::io::Result<()> {
+    let Client {
+        mut stream,
+        mut read_buf,
+        mut session,
+        user,
+    } = client;
+    let mut out = BytesMut::with_capacity(4096);
 
     // Send standard PostgreSQL v3 startup sequence
-    write_auth_ok(&mut out);
     write_parameter_status(&mut out, "server_version", "17.0 (KvistDB)");
     write_parameter_status(&mut out, "server_encoding", "UTF8");
     write_parameter_status(&mut out, "client_encoding", "UTF8");
@@ -1131,8 +1565,9 @@ async fn handle_connection(
     write_parameter_status(&mut out, "is_superuser", "on");
     write_parameter_status(&mut out, "session_authorization", &user);
     write_parameter_status(&mut out, "kvist.branch", session.branch());
-    let pid = NEXT_BACKEND_PID.fetch_add(1, Ordering::Relaxed);
-    write_backend_key_data(&mut out, pid, 0x4b56_5354);
+    let cancel_key = CancelKey::register(&session);
+    let pid = cancel_key.0;
+    write_backend_key_data(&mut out, pid, cancel_key.1);
     write_ready_for_query(&mut out, b'I');
     stream.write_all(&out).await?;
     out.clear();
@@ -1142,17 +1577,17 @@ async fn handle_connection(
     let mut last_stmt: Option<Arc<PreparedStmt>> = None;
     let mut portals: HashMap<String, Portal> = HashMap::new();
     let mut unnamed_portal: Option<Portal> = None;
-    let mut listened_channels: HashSet<String> = HashSet::new();
-    // Set while the client listens on at least one channel.
-    let mut notify_rx: Option<broadcast::Receiver<NotifyMsg>> = None;
+    let mut listener = Listener {
+        hub,
+        pid,
+        channels: HashSet::new(),
+        rx: None,
+    };
     let mut skip_until_sync = false;
     let mut read_pos: usize = 0;
 
     loop {
-        if listened_channels.is_empty() {
-            notify_rx = None;
-        }
-        let (msg_type, body_start, body_end) = if let Some(notify_rx) = &mut notify_rx {
+        let (msg_type, body_start, body_end) = if let Some(notify_rx) = &mut listener.rx {
             tokio::select! {
                 biased;
                 msg_res = next_pg_frame(&mut stream, &mut read_buf, &mut read_pos) => {
@@ -1174,7 +1609,7 @@ async fn handle_connection(
                         break;
                     }
                     match notif {
-                        Ok(n) if listened_channels.contains(&n.channel) => {
+                        Ok(n) if listener.channels.contains(&n.channel) => {
                             write_notification_response(&mut out, n.pid, &n.channel, &n.payload);
                             stream.write_all(&out).await?;
                             out.clear();
@@ -1196,7 +1631,7 @@ async fn handle_connection(
                             })
                             .to_string();
                             for ch in [branch_channel(branch), REACTIVE_CHANNEL.to_string()] {
-                                if listened_channels.contains(&ch) {
+                                if listener.channels.contains(&ch) {
                                     write_notification_response(&mut out, 0, &ch, &payload);
                                 }
                             }
@@ -1240,344 +1675,33 @@ async fn handle_connection(
 
             // Simple Query
             b'Q' => {
-                skip_until_sync = false;
-                let (sql_ref, _) = read_cstr_ref(&read_buf[body_start..body_end], 0);
-                let trimmed = sql_ref.trim_start();
-                if trimmed.is_empty() {
-                    write_empty_query(&mut out);
-                } else {
-                    let is_copy_prefix = trimmed.len() >= 4
-                        && trimmed[..4].eq_ignore_ascii_case("COPY")
-                        && trimmed
-                            .as_bytes()
-                            .get(4)
-                            .is_none_or(|b| b.is_ascii_whitespace());
-                    if is_copy_prefix
-                        && let Ok(Statement::CopyFromStdin {
-                            schema: copy_schema,
-                            table,
-                            columns,
-                            delimiter,
-                        }) = parse_one(sql_ref)
-                    {
-                        // Native PostgreSQL Wire Protocol v3 `COPY ... FROM STDIN` streaming ingest!
-                        match session.resolve_table_cached(copy_schema.as_deref(), &table) {
-                            Ok(Some(schema)) => {
-                                let ncols = columns
-                                    .as_ref()
-                                    .map(|c| c.len())
-                                    .unwrap_or(schema.columns.len());
-                                write_copy_in_response(&mut out, ncols);
-                                stream.write_all(&out).await?;
-                                out.clear();
-
-                                let mut copy_buf = Vec::with_capacity(64 * 1024);
-                                let mut failed_msg: Option<String> = None;
-                                loop {
-                                    let Some((ctype, cs, ce)) =
-                                        next_pg_frame(&mut stream, &mut read_buf, &mut read_pos)
-                                            .await?
-                                    else {
-                                        // The client disconnected before finishing: store nothing.
-                                        return Ok(());
-                                    };
-                                    match ctype {
-                                        b'd' => copy_buf.extend_from_slice(&read_buf[cs..ce]),
-                                        b'c' => break,
-                                        b'f' => {
-                                            failed_msg = Some(read_cstr(&read_buf[cs..ce], 0).0);
-                                            break;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                if let Some(msg) = failed_msg {
-                                    write_error_response(&mut out, "57014", &msg);
-                                } else {
-                                    let text = String::from_utf8_lossy(&copy_buf);
-                                    match run_sync(|| {
-                                        session.exec_copy_from_text_in_schema(
-                                            copy_schema.as_deref(),
-                                            &table,
-                                            columns.as_deref(),
-                                            delimiter,
-                                            &text,
-                                        )
-                                    }) {
-                                        Ok(n) => {
-                                            write_command_complete(&mut out, &format!("COPY {n}"))
-                                        }
-                                        Err(e) => write_error_response(
-                                            &mut out,
-                                            e.sqlstate(),
-                                            &e.to_string(),
-                                        ),
-                                    }
-                                }
-                            }
-                            Ok(None) => write_error_response(
-                                &mut out,
-                                "42P01",
-                                &format!("relation \"{table}\" does not exist"),
-                            ),
-                            Err(e) => write_error_response(&mut out, e.sqlstate(), &e.to_string()),
-                        }
+                if std::mem::take(&mut skip_until_sync) {
+                    session.fail_transaction();
+                }
+                let (sql, _) = read_cstr_ref(&read_buf[body_start..body_end], 0);
+                let stmts = match kvist_sql::parse_sql(sql) {
+                    Ok(stmts) if stmts.is_empty() => vec![Statement::Empty],
+                    Ok(stmts) => stmts,
+                    Err(e) => {
+                        session.fail_transaction();
+                        write_error_response(&mut out, e.sqlstate(), &e.to_string());
+                        vec![]
+                    }
+                };
+                for stmt in &stmts {
+                    let res = if let Statement::CopyFromStdin { .. } = stmt {
+                        let frames = (&mut stream, &mut read_buf, &mut read_pos);
+                        let Some(res) = copy_in(frames, &mut session, stmt, &mut out).await? else {
+                            // The client disconnected before finishing: store nothing.
+                            return Ok(());
+                        };
+                        res
                     } else {
-                        // Parse ONCE (instead of 3x!) and avoid `block_in_place` on non-blocking statements!
-                        match kvist_sql::parse_sql(sql_ref) {
-                            Ok(stmts) if stmts.is_empty() => write_empty_query(&mut out),
-                            Ok(stmts) => {
-                                for st in stmts {
-                                    match st {
-                                        Statement::Empty => write_empty_query(&mut out),
-                                        Statement::Listen { channel } => {
-                                            if session.tx_status_byte() == b'E' {
-                                                write_error_response(
-                                                    &mut out,
-                                                    "25P02",
-                                                    "current transaction is aborted, commands ignored until end of transaction block",
-                                                );
-                                                break;
-                                            }
-                                            listened_channels.insert(channel.to_ascii_lowercase());
-                                            notify_rx.get_or_insert_with(|| {
-                                                hub.subscribe(session.branch())
-                                            });
-                                            write_command_complete(&mut out, "LISTEN");
-                                        }
-                                        Statement::Unlisten { channel } => {
-                                            if session.tx_status_byte() == b'E' {
-                                                write_error_response(
-                                                    &mut out,
-                                                    "25P02",
-                                                    "current transaction is aborted, commands ignored until end of transaction block",
-                                                );
-                                                break;
-                                            }
-                                            match channel {
-                                                Some(ch) => {
-                                                    listened_channels
-                                                        .remove(&ch.to_ascii_lowercase());
-                                                }
-                                                None => listened_channels.clear(),
-                                            }
-                                            if listened_channels.is_empty() {
-                                                notify_rx = None;
-                                            }
-                                            write_command_complete(&mut out, "UNLISTEN");
-                                        }
-                                        Statement::Notify { channel, payload } => {
-                                            if session.tx_status_byte() == b'E' {
-                                                write_error_response(
-                                                    &mut out,
-                                                    "25P02",
-                                                    "current transaction is aborted, commands ignored until end of transaction block",
-                                                );
-                                                break;
-                                            }
-                                            hub.send(
-                                                session.branch(),
-                                                NotifyMsg {
-                                                    channel: channel.to_ascii_lowercase(),
-                                                    payload: payload.unwrap_or_default(),
-                                                    pid,
-                                                },
-                                            );
-                                            write_command_complete(&mut out, "NOTIFY");
-                                        }
-                                        Statement::Commit => match session.commit_stage_async() {
-                                            Ok((tag, Some(fut))) => match fut.await {
-                                                Ok(cid) => {
-                                                    session.record_last_commit_id(cid);
-                                                    write_command_complete(&mut out, tag);
-                                                }
-                                                Err(e) => {
-                                                    let se = SqlError::from(e);
-                                                    write_error_response(
-                                                        &mut out,
-                                                        se.sqlstate(),
-                                                        &se.to_string(),
-                                                    );
-                                                    break;
-                                                }
-                                            },
-                                            Ok((tag, None)) => {
-                                                write_command_complete(&mut out, tag);
-                                            }
-                                            Err(e) => {
-                                                write_error_response(
-                                                    &mut out,
-                                                    e.sqlstate(),
-                                                    &e.to_string(),
-                                                );
-                                                break;
-                                            }
-                                        },
-                                        other => {
-                                            // Async zero-`block_in_place` fast path for Simple Query PK integer UPDATE!
-                                            if matches!(other, Statement::Update(_))
-                                                && session.is_fast_read_committed_or_idle()
-                                                && !session.has_staged_ddl()
-                                                && let Some(plan) =
-                                                    compile_fast_pk_update(&session, &other)
-                                                && let (Some(pk_i64), Some(raw_rhs)) =
-                                                    (plan.pk_literal, plan.rhs_literal)
-                                            {
-                                                let rk =
-                                                    encode_row_key_i64_stack(plan.table_id, pk_i64);
-                                                let in_tx = session.tx_status_byte() == b'T';
-                                                let acquired_lock = if in_tx
-                                                    && session.tx_holds_row_lock(&rk)
-                                                {
-                                                    Ok(None)
-                                                } else if let Some(g) = session
-                                                    .store()
-                                                    .try_lock_row(session.branch(), &rk)
-                                                {
-                                                    Ok(Some(g))
-                                                } else {
-                                                    match tokio::time::timeout(
-                                                        Duration::from_secs(2),
-                                                        session
-                                                            .store()
-                                                            .lock_row_async(session.branch(), &rk),
-                                                    )
-                                                    .await
-                                                    {
-                                                        Ok(Ok(g)) => Ok(Some(g)),
-                                                        Ok(Err(e)) => Err(SqlError::from(e)),
-                                                        Err(_) => Err(SqlError::from(
-                                                            kvist_store::StoreError::Deadlock,
-                                                        )),
-                                                    }
-                                                };
-                                                match acquired_lock {
-                                                    Ok(guard_opt) => {
-                                                        let upd_res = if in_tx {
-                                                            session.fast_pk_update_i64_with_lock(
-                                                                plan.table_id,
-                                                                pk_i64,
-                                                                plan.col_idx,
-                                                                raw_rhs,
-                                                                plan.is_add,
-                                                                plan.negate_rhs,
-                                                                &plan.col_dt,
-                                                                guard_opt,
-                                                            )
-                                                        } else {
-                                                            run_sync(|| {
-                                                                session
-                                                                    .fast_pk_update_i64_with_lock(
-                                                                        plan.table_id,
-                                                                        pk_i64,
-                                                                        plan.col_idx,
-                                                                        raw_rhs,
-                                                                        plan.is_add,
-                                                                        plan.negate_rhs,
-                                                                        &plan.col_dt,
-                                                                        guard_opt,
-                                                                    )
-                                                            })
-                                                        };
-                                                        match upd_res {
-                                                            Ok(Some(n)) => {
-                                                                write_command_complete(
-                                                                    &mut out,
-                                                                    &format!("UPDATE {n}"),
-                                                                );
-                                                                continue;
-                                                            }
-                                                            Err(e) => {
-                                                                session.mark_tx_aborted();
-                                                                write_error_response(
-                                                                    &mut out,
-                                                                    e.sqlstate(),
-                                                                    &e.to_string(),
-                                                                );
-                                                                break;
-                                                            }
-                                                            Ok(None) => {}
-                                                        }
-                                                    }
-                                                    Err(e) => {
-                                                        session.mark_tx_aborted();
-                                                        write_error_response(
-                                                            &mut out,
-                                                            e.sqlstate(),
-                                                            &e.to_string(),
-                                                        );
-                                                        break;
-                                                    }
-                                                }
-                                            }
-
-                                            let needs_blocking =
-                                                matches!(
-                                                    other,
-                                                    Statement::Commit
-                                                        | Statement::CreateTable(_)
-                                                        | Statement::DropTable { .. }
-                                                        | Statement::DropTables { .. }
-                                                        | Statement::AlterTable { .. }
-                                                        | Statement::CreateIndex(_)
-                                                        | Statement::DropIndex { .. }
-                                                        | Statement::Truncate { .. }
-                                                        | Statement::Update(_)
-                                                        | Statement::Delete(_)
-                                                ) || (matches!(other, Statement::Insert(_))
-                                                    && session.tx_status_byte() == b'I');
-                                            let res = if needs_blocking {
-                                                run_sync(|| session.execute_stmt(&other, &[]))
-                                            } else {
-                                                session.execute_stmt(&other, &[])
-                                            };
-                                            match res {
-                                                Ok(qr) => {
-                                                    if qr.command_tag.is_empty()
-                                                        && qr.columns.is_empty()
-                                                    {
-                                                        write_empty_query(&mut out);
-                                                        continue;
-                                                    }
-                                                    if !qr.columns.is_empty() {
-                                                        write_row_description(
-                                                            &mut out,
-                                                            &qr.columns,
-                                                            &[0],
-                                                        );
-                                                        for row in &qr.rows {
-                                                            write_data_row(
-                                                                &mut out,
-                                                                row,
-                                                                &qr.columns,
-                                                                &[0],
-                                                            );
-                                                        }
-                                                    }
-                                                    if !qr.command_tag.is_empty() {
-                                                        write_command_complete(
-                                                            &mut out,
-                                                            &qr.command_tag,
-                                                        );
-                                                    }
-                                                }
-                                                Err(e) => {
-                                                    write_error_response(
-                                                        &mut out,
-                                                        e.sqlstate(),
-                                                        &e.to_string(),
-                                                    );
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                write_error_response(&mut out, e.sqlstate(), &e.to_string());
-                            }
-                        }
+                        run_simple(&mut session, &mut listener, stmt, &mut out).await
+                    };
+                    if let Err(e) = res {
+                        write_error_response(&mut out, e.sqlstate(), &e.to_string());
+                        break;
                     }
                 }
                 write_ready_for_query(&mut out, session.tx_status_byte());
@@ -1591,7 +1715,7 @@ async fn handle_connection(
                 let (stmt_name, pos) = read_cstr(body, 0);
                 let (sql, pos) = read_cstr(body, pos);
                 let n_oids = if pos + 2 <= body.len() {
-                    i16::from_be_bytes([body[pos], body[pos + 1]]) as usize
+                    i16::from_be_bytes([body[pos], body[pos + 1]]).max(0) as usize
                 } else {
                     0
                 };
@@ -1611,23 +1735,11 @@ async fn handle_connection(
                             oids.resize(max_param, 0);
                         }
                         fill_inferred_param_oids(&session, &stmt, &mut oids);
-                        let fast_plan = compile_fast_plan(&session, &stmt);
-                        let (
-                            describe_cat_ver,
-                            describe_branch,
-                            describe_search_path,
-                            describe_text_wire,
-                            describe_cols,
-                        ) = build_describe_cache(&session, &stmt);
                         let ps = Arc::new(PreparedStmt {
-                            stmt: Arc::new(stmt),
+                            fast_plan: FastPlan::compile(&session, &stmt),
+                            describe: DescribeCache::new(&session, &stmt),
+                            stmt,
                             param_oids: oids,
-                            fast_plan,
-                            describe_cat_ver,
-                            describe_branch,
-                            describe_search_path,
-                            describe_text_wire,
-                            describe_cols,
                         });
                         prepared.insert(stmt_name.clone(), Arc::clone(&ps));
                         last_stmt_name = stmt_name;
@@ -1697,7 +1809,7 @@ async fn handle_connection(
                         &pfmts_vec
                     };
 
-                    let n_params = read_i16(body, &mut pos)?.max(0) as usize;
+                    let n_params = usize::from(read_i16(body, &mut pos)? as u16);
                     let use_fast_i64 = ps.fast_plan.is_some()
                         && n_params <= 8
                         && n_params <= ps.param_oids.len()
@@ -1888,27 +2000,11 @@ async fn handle_connection(
                 }
                 let kind = body[0];
                 let (name, _) = read_cstr_ref(body, 1);
-                let cur_cat_ver = session.store().catalog_version();
-                let cur_branch = session.branch();
-                let cur_search_path = session.search_path_raw();
-                let can_use_desc_cache = !session.has_staged_ddl() && !session.is_as_of_pinned();
+                session.refresh_catalog();
                 if kind == b'S' {
                     if let Some(ps) = prepared.get(name) {
                         write_parameter_description(&mut out, &ps.param_oids);
-                        if can_use_desc_cache
-                            && ps.describe_cat_ver == cur_cat_ver
-                            && ps.describe_branch == cur_branch
-                            && ps.describe_search_path == cur_search_path
-                        {
-                            out.extend_from_slice(&ps.describe_text_wire);
-                        } else {
-                            let cols = describe_statement_columns(&session, &ps.stmt);
-                            if cols.is_empty() {
-                                write_no_data(&mut out);
-                            } else {
-                                write_row_description(&mut out, &cols, &[0]);
-                            }
-                        }
+                        ps.describe(&session, &[0], &mut out);
                     } else {
                         write_error_response(
                             &mut out,
@@ -1924,33 +2020,9 @@ async fn handle_connection(
                         portals.get(name)
                     };
                     if let Some(portal) = portal_opt {
-                        let ps = &portal.ps;
-                        let all_text = portal.result_formats.is_empty()
-                            || portal.result_formats.iter().all(|&f| f == 0);
-                        let cache_valid = can_use_desc_cache
-                            && ps.describe_cat_ver == cur_cat_ver
-                            && ps.describe_branch == cur_branch
-                            && ps.describe_search_path == cur_search_path;
-                        if cache_valid && all_text {
-                            out.extend_from_slice(&ps.describe_text_wire);
-                        } else if cache_valid {
-                            if ps.describe_cols.is_empty() {
-                                write_no_data(&mut out);
-                            } else {
-                                write_row_description(
-                                    &mut out,
-                                    &ps.describe_cols,
-                                    &portal.result_formats,
-                                );
-                            }
-                        } else {
-                            let cols = describe_statement_columns(&session, &ps.stmt);
-                            if cols.is_empty() {
-                                write_no_data(&mut out);
-                            } else {
-                                write_row_description(&mut out, &cols, &portal.result_formats);
-                            }
-                        }
+                        portal
+                            .ps
+                            .describe(&session, &portal.result_formats, &mut out);
                     } else {
                         write_error_response(
                             &mut out,
@@ -1981,463 +2053,19 @@ async fn handle_connection(
                     continue;
                 };
 
-                let ps = &portal.ps;
-                let active_plan: Option<&FastPlan> = ps.fast_plan.as_deref();
-                let active_stmt: &Statement = ps.stmt.as_ref();
-
-                // ZERO-ALLOCATION, ZERO-`block_in_place` PRE-COMPILED OLTP FAST PATHS!
-                let cur_cat_ver = session.store().catalog_version();
-                let can_use_dml_fast =
-                    session.is_fast_read_committed_or_idle() && !session.has_staged_ddl();
-                if let Some(plan) = active_plan {
-                    match plan {
-                        FastPlan::BeginDefault => {
-                            match session.execute_stmt(active_stmt, &[]) {
-                                Ok(qr) => write_command_complete(&mut out, &qr.command_tag),
-                                Err(e) => {
-                                    write_error_response(&mut out, e.sqlstate(), &e.to_string());
-                                    skip_until_sync = true;
-                                }
-                            }
-                            continue;
-                        }
-                        FastPlan::Commit => {
-                            match session.commit_stage_async() {
-                                Ok((tag, Some(fut))) => match fut.await {
-                                    Ok(cid) => {
-                                        session.record_last_commit_id(cid);
-                                        write_command_complete(&mut out, tag);
-                                    }
-                                    Err(e) => {
-                                        let se = SqlError::from(e);
-                                        write_error_response(
-                                            &mut out,
-                                            se.sqlstate(),
-                                            &se.to_string(),
-                                        );
-                                        skip_until_sync = true;
-                                    }
-                                },
-                                Ok((tag, None)) => write_command_complete(&mut out, tag),
-                                Err(e) => {
-                                    write_error_response(&mut out, e.sqlstate(), &e.to_string());
-                                    skip_until_sync = true;
-                                }
-                            }
-                            continue;
-                        }
-                        FastPlan::PkSelect(plan)
-                            if can_use_dml_fast
-                                && cur_cat_ver == plan.catalog_ver
-                                && plan.branch == session.branch()
-                                && plan.search_path == session.search_path_raw()
-                                && portal.param_count >= plan.expected_params =>
-                        {
-                            let pk_i64_opt = if let Some(pidx) = plan.pk_param_idx {
-                                if portal.fast_i64_valid {
-                                    portal.fast_i64_params[pidx]
-                                } else {
-                                    match portal.params.get(pidx) {
-                                        Some(Value::Int64(n)) => Some(*n),
-                                        _ => None,
-                                    }
-                                }
-                            } else {
-                                plan.pk_literal
-                            };
-                            if let Some(pk_i64) = pk_i64_opt {
-                                let rk = encode_row_key_i64_stack(plan.table_id, pk_i64);
-                                if plan.proj_cols.len() == 1 {
-                                    let (cidx, ref cdt) = plan.proj_cols[0];
-                                    let fmt = *portal.result_formats.first().unwrap_or(&0);
-                                    match session
-                                        .get_row_with(&rk, |raw| decode_row_single(raw, cidx))
-                                    {
-                                        Ok(Some(Ok(val))) => {
-                                            write_single_col_data_row(&mut out, &val, cdt, fmt);
-                                            write_command_complete(&mut out, "SELECT 1");
-                                            continue;
-                                        }
-                                        Ok(None) => {
-                                            write_command_complete(&mut out, "SELECT 0");
-                                            continue;
-                                        }
-                                        Ok(Some(Err(e))) | Err(e) => {
-                                            session.mark_tx_aborted();
-                                            write_error_response(
-                                                &mut out,
-                                                e.sqlstate(),
-                                                &e.to_string(),
-                                            );
-                                            skip_until_sync = true;
-                                            continue;
-                                        }
-                                    }
-                                } else if plan.num_cols <= 64 {
-                                    let res = session.get_row_with(&rk, |raw| {
-                                        let mut mask = [false; 64];
-                                        let mut max_col = 0usize;
-                                        for (ci, _) in &plan.proj_cols {
-                                            if *ci < 64 {
-                                                mask[*ci] = true;
-                                                max_col = max_col.max(*ci + 1);
-                                            }
-                                        }
-                                        let mut buf = vec![Value::Null; plan.num_cols];
-                                        decode_row_into_mask(
-                                            raw,
-                                            &mask[..plan.num_cols],
-                                            max_col,
-                                            &mut buf,
-                                        )?;
-                                        let mut row = Vec::with_capacity(plan.proj_cols.len());
-                                        for (ci, _) in &plan.proj_cols {
-                                            row.push(buf.get(*ci).cloned().unwrap_or(Value::Null));
-                                        }
-                                        Ok::<Vec<Value>, SqlError>(row)
-                                    });
-                                    match res {
-                                        Ok(Some(Ok(row))) => {
-                                            write_data_row(
-                                                &mut out,
-                                                &row,
-                                                &plan.col_infos,
-                                                &portal.result_formats,
-                                            );
-                                            write_command_complete(&mut out, "SELECT 1");
-                                            continue;
-                                        }
-                                        Ok(None) => {
-                                            write_command_complete(&mut out, "SELECT 0");
-                                            continue;
-                                        }
-                                        Ok(Some(Err(e))) | Err(e) => {
-                                            session.mark_tx_aborted();
-                                            write_error_response(
-                                                &mut out,
-                                                e.sqlstate(),
-                                                &e.to_string(),
-                                            );
-                                            skip_until_sync = true;
-                                            continue;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        FastPlan::PkUpdateI64(plan)
-                            if can_use_dml_fast
-                                && cur_cat_ver == plan.catalog_ver
-                                && plan.branch == session.branch()
-                                && plan.search_path == session.search_path_raw()
-                                && portal.param_count >= plan.expected_params =>
-                        {
-                            let pk_opt = if let Some(pidx) = plan.pk_param_idx {
-                                if portal.fast_i64_valid {
-                                    portal.fast_i64_params[pidx]
-                                } else {
-                                    match portal.params.get(pidx) {
-                                        Some(Value::Int64(n)) => Some(*n),
-                                        _ => None,
-                                    }
-                                }
-                            } else {
-                                plan.pk_literal
-                            };
-                            let rhs_opt = if let Some(pidx) = plan.rhs_param_idx {
-                                if portal.fast_i64_valid {
-                                    portal.fast_i64_params[pidx]
-                                } else {
-                                    match portal.params.get(pidx) {
-                                        Some(Value::Int64(n)) => Some(*n),
-                                        _ => None,
-                                    }
-                                }
-                            } else {
-                                plan.rhs_literal
-                            };
-                            if let (Some(pk_i64), Some(raw_rhs)) = (pk_opt, rhs_opt) {
-                                let in_tx = session.tx_status_byte() == b'T';
-                                let rk = encode_row_key_i64_stack(plan.table_id, pk_i64);
-                                // Zero-`block_in_place` async lock acquisition!
-                                let acquired_lock = if in_tx && session.tx_holds_row_lock(&rk) {
-                                    Ok(None)
-                                } else if let Some(g) =
-                                    session.store().try_lock_row(session.branch(), &rk)
-                                {
-                                    Ok(Some(g))
-                                } else {
-                                    match tokio::time::timeout(
-                                        Duration::from_secs(2),
-                                        session.store().lock_row_async(session.branch(), &rk),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(g)) => Ok(Some(g)),
-                                        Ok(Err(e)) => Err(SqlError::from(e)),
-                                        Err(_) => {
-                                            Err(SqlError::from(kvist_store::StoreError::Deadlock))
-                                        }
-                                    }
-                                };
-                                let final_res = match acquired_lock {
-                                    Ok(guard_opt) => {
-                                        if in_tx {
-                                            session.fast_pk_update_i64_with_lock(
-                                                plan.table_id,
-                                                pk_i64,
-                                                plan.col_idx,
-                                                raw_rhs,
-                                                plan.is_add,
-                                                plan.negate_rhs,
-                                                &plan.col_dt,
-                                                guard_opt,
-                                            )
-                                        } else {
-                                            run_sync(|| {
-                                                session.fast_pk_update_i64_with_lock(
-                                                    plan.table_id,
-                                                    pk_i64,
-                                                    plan.col_idx,
-                                                    raw_rhs,
-                                                    plan.is_add,
-                                                    plan.negate_rhs,
-                                                    &plan.col_dt,
-                                                    guard_opt,
-                                                )
-                                            })
-                                        }
-                                    }
-                                    Err(e) => Err(e),
-                                };
-                                match final_res {
-                                    Ok(Some(1)) => {
-                                        write_command_complete(&mut out, "UPDATE 1");
-                                        continue;
-                                    }
-                                    Ok(Some(0)) => {
-                                        write_command_complete(&mut out, "UPDATE 0");
-                                        continue;
-                                    }
-                                    Ok(Some(n)) => {
-                                        write_command_complete(&mut out, &format!("UPDATE {n}"));
-                                        continue;
-                                    }
-                                    Err(e) => {
-                                        session.mark_tx_aborted();
-                                        write_error_response(
-                                            &mut out,
-                                            e.sqlstate(),
-                                            &e.to_string(),
-                                        );
-                                        skip_until_sync = true;
-                                        continue;
-                                    }
-                                    Ok(None) => {} // Fall through to general executor
-                                }
-                            }
-                        }
-                        FastPlan::KeylessInsert(plan)
-                            if can_use_dml_fast
-                                && cur_cat_ver == plan.catalog_ver
-                                && plan.branch == session.branch()
-                                && plan.search_path == session.search_path_raw()
-                                && portal.param_count >= plan.expected_params =>
-                        {
-                            let mut enc = Vec::with_capacity(2 + plan.col_sources.len() * 9);
-                            enc.extend_from_slice(&(plan.col_sources.len() as u16).to_le_bytes());
-                            let mut ok = true;
-                            let mut range_err: Option<SqlError> = None;
-                            let mut now_us_cached: Option<i64> = None;
-                            for src in &plan.col_sources {
-                                match src {
-                                    InsertColSource::ParamI64 {
-                                        param_idx,
-                                        nullable,
-                                        dt,
-                                    } => {
-                                        let v_opt = if portal.fast_i64_valid {
-                                            Some(portal.fast_i64_params[*param_idx])
-                                        } else {
-                                            match portal.params.get(*param_idx) {
-                                                Some(Value::Int64(n)) => Some(Some(*n)),
-                                                Some(Value::Null) => Some(None),
-                                                _ => None,
-                                            }
-                                        };
-                                        match v_opt {
-                                            Some(Some(n)) => {
-                                                if let Err(e) = check_int_range(n, dt) {
-                                                    range_err = Some(e);
-                                                    break;
-                                                }
-                                                enc.push(2);
-                                                enc.extend_from_slice(&n.to_le_bytes());
-                                            }
-                                            Some(None) if *nullable => enc.push(0),
-                                            _ => {
-                                                ok = false;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    InsertColSource::LiteralI64(n) => {
-                                        enc.push(2);
-                                        enc.extend_from_slice(&n.to_le_bytes());
-                                    }
-                                    InsertColSource::NowTimestamp => {
-                                        let us = *now_us_cached.get_or_insert_with(now_epoch_us);
-                                        enc.push(7);
-                                        enc.extend_from_slice(&us.to_le_bytes());
-                                    }
-                                    InsertColSource::Null => enc.push(0),
-                                }
-                            }
-                            if let Some(e) = range_err {
-                                session.mark_tx_aborted();
-                                write_error_response(&mut out, e.sqlstate(), &e.to_string());
-                                skip_until_sync = true;
-                                continue;
-                            }
-                            if ok {
-                                let res = if session.tx_status_byte() == b'T' {
-                                    session.fast_keyless_insert_row(plan.table_id, enc)
-                                } else {
-                                    run_sync(|| session.fast_keyless_insert_row(plan.table_id, enc))
-                                };
-                                match res {
-                                    Ok(1) => {
-                                        write_command_complete(&mut out, "INSERT 0 1");
-                                        continue;
-                                    }
-                                    Ok(n) => {
-                                        write_command_complete(&mut out, &format!("INSERT 0 {n}"));
-                                        continue;
-                                    }
-                                    Err(e) => {
-                                        session.mark_tx_aborted();
-                                        write_error_response(
-                                            &mut out,
-                                            e.sqlstate(),
-                                            &e.to_string(),
-                                        );
-                                        skip_until_sync = true;
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                let stmt = Arc::clone(&ps.stmt);
-                let params: Vec<Value> = if portal.fast_i64_valid {
-                    (0..portal.param_count)
-                        .map(|i| match portal.fast_i64_params.get(i).copied().flatten() {
-                            Some(n) => Value::Int64(n),
-                            None => Value::Null,
-                        })
-                        .collect()
+                let ps = Arc::clone(&portal.ps);
+                let res = if let Statement::CopyFromStdin { .. } = &ps.stmt {
+                    let frames = (&mut stream, &mut read_buf, &mut read_pos);
+                    let Some(res) = copy_in(frames, &mut session, &ps.stmt, &mut out).await? else {
+                        return Ok(());
+                    };
+                    res
                 } else {
-                    portal.params.clone()
+                    run_portal(&mut session, &mut listener, portal, &mut out).await
                 };
-                let rfmts = portal.result_formats.clone();
-
-                // Intercept Extended Query LISTEN / UNLISTEN / NOTIFY
-                match stmt.as_ref() {
-                    Statement::Listen { channel } => {
-                        if session.tx_status_byte() == b'E' {
-                            write_error_response(
-                                &mut out,
-                                "25P02",
-                                "current transaction is aborted, commands ignored until end of transaction block",
-                            );
-                            skip_until_sync = true;
-                            continue;
-                        }
-                        listened_channels.insert(channel.to_ascii_lowercase());
-                        notify_rx.get_or_insert_with(|| hub.subscribe(session.branch()));
-                        write_command_complete(&mut out, "LISTEN");
-                        continue;
-                    }
-                    Statement::Unlisten { channel } => {
-                        if session.tx_status_byte() == b'E' {
-                            write_error_response(
-                                &mut out,
-                                "25P02",
-                                "current transaction is aborted, commands ignored until end of transaction block",
-                            );
-                            skip_until_sync = true;
-                            continue;
-                        }
-                        match channel {
-                            Some(ch) => {
-                                listened_channels.remove(&ch.to_ascii_lowercase());
-                            }
-                            None => listened_channels.clear(),
-                        }
-                        if listened_channels.is_empty() {
-                            notify_rx = None;
-                        }
-                        write_command_complete(&mut out, "UNLISTEN");
-                        continue;
-                    }
-                    Statement::Notify { channel, payload } => {
-                        if session.tx_status_byte() == b'E' {
-                            write_error_response(
-                                &mut out,
-                                "25P02",
-                                "current transaction is aborted, commands ignored until end of transaction block",
-                            );
-                            skip_until_sync = true;
-                            continue;
-                        }
-                        hub.send(
-                            session.branch(),
-                            NotifyMsg {
-                                channel: channel.to_ascii_lowercase(),
-                                payload: payload.clone().unwrap_or_default(),
-                                pid,
-                            },
-                        );
-                        write_command_complete(&mut out, "NOTIFY");
-                        continue;
-                    }
-                    _ => {}
-                }
-
-                let res = if matches!(stmt.as_ref(), Statement::Query(_)) {
-                    session.execute_stmt(&stmt, &params)
-                } else {
-                    run_sync(|| session.execute_stmt(&stmt, &params))
-                };
-                match res {
-                    Ok(qr) => {
-                        if qr.command_tag.is_empty() && qr.columns.is_empty() {
-                            write_empty_query(&mut out);
-                        } else {
-                            let desc_cols = if rfmts.contains(&1) {
-                                let d = describe_statement_columns(&session, &stmt);
-                                if d.len() == qr.columns.len() {
-                                    Some(d)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-                            let encode_cols = desc_cols.as_deref().unwrap_or(&qr.columns);
-                            for row in &qr.rows {
-                                write_data_row(&mut out, row, encode_cols, &rfmts);
-                            }
-                            write_command_complete(&mut out, &qr.command_tag);
-                        }
-                    }
-                    Err(e) => {
-                        write_error_response(&mut out, e.sqlstate(), &e.to_string());
-                        skip_until_sync = true;
-                    }
+                if let Err(e) = res {
+                    write_error_response(&mut out, e.sqlstate(), &e.to_string());
+                    skip_until_sync = true;
                 }
             }
 
@@ -2472,7 +2100,9 @@ async fn handle_connection(
 
             // Sync ('S')
             b'S' => {
-                skip_until_sync = false;
+                if std::mem::take(&mut skip_until_sync) {
+                    session.fail_transaction();
+                }
                 write_ready_for_query(&mut out, session.tx_status_byte());
                 stream.write_all(&out).await?;
                 out.clear();
@@ -2495,10 +2125,21 @@ async fn handle_connection(
     Ok(())
 }
 
+struct Startup {
+    stream: WireStream,
+    database: String,
+    user: String,
+    route: Option<String>,
+    settings: Vec<(String, String)>,
+}
+
+/// Settings a client can choose when it connects.
+const STARTUP_SETTINGS: [&str; 2] = ["statement_timeout", "lock_timeout"];
+
 async fn read_startup(
     tcp: TcpStream,
     tls: Option<TlsAcceptor>,
-) -> std::io::Result<Option<(WireStream, String, String, Option<String>)>> {
+) -> std::io::Result<Option<Startup>> {
     let mut stream = WireStream::Plain(tcp);
     for _ in 0..4 {
         let mut len_buf = [0u8; 4];
@@ -2536,12 +2177,25 @@ async fn read_startup(
                 stream.write_all(b"N").await?;
                 continue;
             }
-            CANCEL_REQUEST_CODE => return Ok(None),
+            CANCEL_REQUEST_CODE => {
+                let int = |at: usize| {
+                    let b = body.get(at..at + 4)?;
+                    Some(i32::from_be_bytes(b.try_into().ok()?))
+                };
+                // PostgreSQL never tells the client whether the key was right either.
+                if let (Some(pid), Some(secret)) = (int(4), int(8))
+                    && let Some(i) = CANCEL_KEYS.lock().unwrap().get(&(pid, secret))
+                {
+                    i.cancel();
+                }
+                return Ok(None);
+            }
             PROTOCOL_V3_0 => {
                 let mut pos = 4;
                 let mut user = "postgres".to_string();
                 let mut database = "postgres".to_string();
                 let mut route: Option<String> = None;
+                let mut settings = Vec::new();
 
                 while pos < body.len() && body[pos] != 0 {
                     let (k, p2) = read_cstr(&body, pos);
@@ -2571,12 +2225,26 @@ async fn read_startup(
                                 {
                                     route = Some(br.to_string());
                                 }
+                                // `-c name=value`, `-cname=value` or `--name=value`
+                                let opt = tok.trim_start_matches("--").trim_start_matches("-c");
+                                if let Some((name, value)) = opt.split_once('=')
+                                    && STARTUP_SETTINGS.contains(&name)
+                                {
+                                    settings.push((name.to_string(), value.to_string()));
+                                }
                             }
                         }
+                        k if STARTUP_SETTINGS.contains(&k) => settings.push((k.to_string(), v)),
                         _ => {}
                     }
                 }
-                return Ok(Some((stream, database, user, route)));
+                return Ok(Some(Startup {
+                    stream,
+                    database,
+                    user,
+                    route,
+                    settings,
+                }));
             }
             _ => return Ok(None),
         }
@@ -2655,92 +2323,107 @@ fn describe_query_columns(
                     prefix: &db_pref,
                 };
                 let mut tbl_cols: Vec<(String, DataType)> = Vec::new();
-                let mut push_factor = |tf: &TableFactor| match tf {
-                    TableFactor::Table { schema, name, .. } => {
-                        if schema.is_none()
-                            && let Some(cc) = cte_schemas.get(&name.to_ascii_lowercase())
-                        {
-                            for c in cc {
-                                tbl_cols.push((c.name.clone(), c.data_type.clone()));
-                            }
-                        } else if let Ok(Some(vt)) = kvist_sql::pg_catalog::resolve_virtual_table(
-                            &scoped,
-                            snap,
-                            schema.as_deref(),
-                            name,
-                            session.database(),
-                        ) {
-                            for c in vt.columns {
-                                tbl_cols.push((c.name, c.data_type));
-                            }
-                        } else if let Ok(Some(t)) =
-                            session.resolve_table_cached(schema.as_deref(), name)
-                        {
-                            for c in &t.columns {
-                                tbl_cols.push((c.name.clone(), c.data_type.clone()));
-                            }
-                        }
-                    }
-                    TableFactor::Subquery {
-                        query: sq,
-                        col_aliases,
-                        ..
-                    } => {
-                        let scols = describe_query_columns(session, snap, sq);
-                        for (i, c) in scols.into_iter().enumerate() {
-                            let cname = col_aliases.get(i).cloned().unwrap_or(c.name);
-                            tbl_cols.push((cname, c.data_type));
-                        }
-                    }
-                    TableFactor::GenerateSeries { start, alias, .. } => {
-                        let start_dt = infer_describe_type(session, snap, start, &[]);
-                        let out_dt = match start_dt {
-                            DataType::Timestamp | DataType::Timestamptz | DataType::Date => {
-                                DataType::Timestamptz
-                            }
-                            _ => DataType::Int8,
-                        };
-                        tbl_cols.push((
-                            alias.clone().unwrap_or_else(|| "generate_series".into()),
-                            out_dt,
-                        ));
-                    }
-                    TableFactor::Unnest {
-                        exprs,
-                        with_ordinality,
-                        alias,
-                        col_aliases,
-                        ..
-                    } => {
-                        for (i, expr) in exprs.iter().enumerate() {
-                            let cname = col_aliases.get(i).cloned().unwrap_or_else(|| {
-                                if exprs.len() == 1 {
-                                    alias.clone().unwrap_or_else(|| "unnest".into())
-                                } else {
-                                    format!("unnest{}", i + 1)
-                                }
-                            });
-                            let elem_dt = match infer_describe_type(session, snap, expr, &tbl_cols)
+                let push_factor =
+                    |tf: &TableFactor, tbl_cols: &mut Vec<(String, DataType)>| match tf {
+                        TableFactor::Table { schema, name, .. } => {
+                            if schema.is_none()
+                                && let Some(cc) = cte_schemas.get(&name.to_ascii_lowercase())
                             {
-                                DataType::Array(inner) => *inner,
-                                other => other,
+                                for c in cc {
+                                    tbl_cols.push((c.name.clone(), c.data_type.clone()));
+                                }
+                            } else if let Ok(Some(vt)) =
+                                kvist_sql::pg_catalog::resolve_virtual_table(
+                                    &scoped,
+                                    snap,
+                                    schema.as_deref(),
+                                    name,
+                                    session.database(),
+                                )
+                            {
+                                for c in vt.columns {
+                                    tbl_cols.push((c.name, c.data_type));
+                                }
+                            } else if let Ok(Some(t)) =
+                                session.resolve_table_cached(schema.as_deref(), name)
+                            {
+                                for c in &t.columns {
+                                    tbl_cols.push((c.name.clone(), c.data_type.clone()));
+                                }
+                            }
+                        }
+                        TableFactor::Subquery {
+                            query: sq,
+                            col_aliases,
+                            ..
+                        } => {
+                            let scols = describe_query_columns(session, snap, sq);
+                            for (i, c) in scols.into_iter().enumerate() {
+                                let cname = col_aliases.get(i).cloned().unwrap_or(c.name);
+                                tbl_cols.push((cname, c.data_type));
+                            }
+                        }
+                        TableFactor::GenerateSeries { start, alias, .. } => {
+                            let start_dt = infer_describe_type(session, snap, start, &[]);
+                            let out_dt = match start_dt {
+                                DataType::Timestamp | DataType::Timestamptz | DataType::Date => {
+                                    DataType::Timestamptz
+                                }
+                                _ => DataType::Int8,
                             };
-                            tbl_cols.push((cname, elem_dt));
+                            tbl_cols.push((
+                                alias.clone().unwrap_or_else(|| "generate_series".into()),
+                                out_dt,
+                            ));
                         }
-                        if *with_ordinality {
-                            let cname = col_aliases
-                                .get(exprs.len())
-                                .cloned()
-                                .unwrap_or_else(|| "ordinality".into());
-                            tbl_cols.push((cname, DataType::Int8));
+                        TableFactor::Unnest {
+                            exprs,
+                            with_ordinality,
+                            alias,
+                            col_aliases,
+                            ..
+                        } => {
+                            for (i, expr) in exprs.iter().enumerate() {
+                                let cname = col_aliases.get(i).cloned().unwrap_or_else(|| {
+                                    if exprs.len() == 1 {
+                                        alias.clone().unwrap_or_else(|| "unnest".into())
+                                    } else {
+                                        format!("unnest{}", i + 1)
+                                    }
+                                });
+                                let elem_dt =
+                                    match infer_describe_type(session, snap, expr, tbl_cols) {
+                                        DataType::Array(inner) => *inner,
+                                        other => other,
+                                    };
+                                tbl_cols.push((cname, elem_dt));
+                            }
+                            if *with_ordinality {
+                                let cname = col_aliases
+                                    .get(exprs.len())
+                                    .cloned()
+                                    .unwrap_or_else(|| "ordinality".into());
+                                tbl_cols.push((cname, DataType::Int8));
+                            }
                         }
-                    }
-                };
+                    };
                 for tf in &sel.from {
-                    push_factor(tf);
+                    push_factor(tf, &mut tbl_cols);
                 }
                 for j in &sel.joins {
-                    push_factor(&j.right);
+                    let left = tbl_cols.len();
+                    push_factor(&j.right, &mut tbl_cols);
+                    // Columns merged by `USING` come first, and only once.
+                    for (i, name) in j.using.iter().enumerate() {
+                        let named = |c: &(String, DataType)| c.0.eq_ignore_ascii_case(name);
+                        if let Some(l) = tbl_cols[..left].iter().position(named)
+                            && let Some(r) = tbl_cols[left..].iter().position(named)
+                        {
+                            tbl_cols.remove(left + r);
+                            let col = tbl_cols.remove(l);
+                            tbl_cols.insert(i, col);
+                        }
+                    }
                 }
                 return resolve_projection_schema(session, snap, &sel.projection, &tbl_cols);
             }
@@ -2938,6 +2621,7 @@ fn infer_describe_type(
             | "row_number"
             | "rank"
             | "dense_rank"
+            | "ntile"
             | "pg_database_size"
             | "pg_total_relation_size"
             | "pg_relation_size"
@@ -2972,7 +2656,7 @@ fn infer_describe_type(
                 Some(DataType::Numeric) => DataType::Numeric,
                 _ => DataType::Int8,
             },
-            "min" | "max" => args
+            "min" | "max" | "first_value" | "last_value" | "nth_value" | "lag" | "lead" => args
                 .first()
                 .map(|a| infer_describe_type(session, snap, a, tbl_cols))
                 .unwrap_or(DataType::Text),
@@ -2997,9 +2681,8 @@ fn infer_describe_type(
                     _ => DataType::Float8,
                 }
             }
-            "bm25_score" | "rrf_score" | "sqrt" | "random" | "extract" | "date_part" => {
-                DataType::Float8
-            }
+            "bm25_score" | "rrf_score" | "sqrt" | "random" | "extract" | "date_part"
+            | "percent_rank" | "cume_dist" => DataType::Float8,
             "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg"
             | "json_build_object" | "jsonb_build_object" | "json_build_array"
             | "jsonb_build_array" | "to_json" | "to_jsonb" | "row_to_json" => DataType::Jsonb,

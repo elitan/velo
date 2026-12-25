@@ -14,7 +14,10 @@ KvistDB targets the **80% of PostgreSQL that powers ~95% of modern applications*
 
 ## Known gaps
 
-- **`UPDATE ... FROM`** is not supported yet.
+- **`NATURAL JOIN`** is not supported, and `SELECT *` shows the columns of `JOIN ... USING` twice.
+- **`COPY`** only reads the text format, not CSV or binary.
+- **`DEFERRABLE INITIALLY DEFERRED`** constraints are checked at the end of each statement, not at commit.
+- **`FOR SHARE`** locks rows as strictly as `FOR UPDATE`.
 - **`pg_sleep()`** and other less common built-in functions may be missing.
 
 Found something else? [Open an issue](https://github.com/elitan/kvist/issues) with the query.
