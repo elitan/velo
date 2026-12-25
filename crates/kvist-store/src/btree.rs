@@ -1,9 +1,9 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::cache::PageCache;
+use crate::cache::{FxBuildHasher, FxHashMap, FxHashSet, PageCache};
 use crate::dag::MergeStrategy;
 use crate::error::{Result, StoreError};
 use crate::io::StorageIo;
@@ -76,9 +76,10 @@ pub struct PageAlloc<'a> {
     pub next_page_id: &'a mut PageId,
     pub free_pages: &'a mut Vec<PageId>,
     pub tx_id: u64,
-    pub owned_in_tx: HashSet<PageId>,
-    pub staged: HashMap<PageId, Page>,
+    pub owned_in_tx: FxHashSet<PageId>,
+    pub staged: FxHashMap<PageId, Page>,
     pub defer_hashes: bool,
+    pub skip_hashes: bool,
 }
 
 impl<'a> PageAlloc<'a> {
@@ -95,9 +96,10 @@ impl<'a> PageAlloc<'a> {
             next_page_id,
             free_pages,
             tx_id,
-            owned_in_tx: HashSet::new(),
-            staged: HashMap::new(),
+            owned_in_tx: FxHashSet::with_hasher(FxBuildHasher),
+            staged: FxHashMap::with_hasher(FxBuildHasher),
             defer_hashes: false,
+            skip_hashes: false,
         }
     }
 
@@ -122,7 +124,10 @@ impl<'a> PageAlloc<'a> {
 
     #[inline]
     pub fn store_page(&mut self, pid: PageId, mut page: Page) -> Result<()> {
-        if self.defer_hashes {
+        if self.defer_hashes || self.skip_hashes {
+            if self.skip_hashes {
+                page.set_subtree_hash(Hash128(0, 0));
+            }
             self.staged.insert(pid, page);
             return Ok(());
         }
@@ -146,20 +151,21 @@ impl<'a> PageAlloc<'a> {
             let page = self.cache.take_mut(self.io, pid)?;
             Ok((pid, page))
         } else {
-            let mut page = (*self.cache.get(self.io, pid)?).clone();
+            let mut page = self.cache.with_page(self.io, pid, |p| p.clone())?;
             let new_id = self.alloc_page();
             page.set_tx_id(self.tx_id);
             Ok((new_id, page))
         }
     }
 
-    /// Compute Merkle-lite subtree hashes ONCE bottom-up for all staged pages reachable from `root`,
-    /// then flush all staged pages into the shared `PageCache`.
+    /// Compute Merkle-lite subtree hashes ONCE bottom-up for all staged pages reachable from `root`
+    /// (skipped when `skip_hashes` is set for OLTP fast commits), then flush all staged pages into
+    /// the shared `PageCache`.
     pub fn finish_batch(&mut self, root: PageId) -> Result<()> {
         if self.staged.is_empty() {
             return Ok(());
         }
-        if root != 0 {
+        if !self.skip_hashes && root != 0 {
             self.rehash_staged_recursive(root)?;
         }
         for (pid, page) in self.staged.drain() {
@@ -196,16 +202,27 @@ impl<'a> PageAlloc<'a> {
                 };
                 let mut h = Hasher128::new(0x107e_20a1);
                 h.update_u64(children.len() as u64);
+                let mut any_unhashed = false;
                 for (sep, child) in seps.iter().zip(children.iter()) {
                     h.update_bytes(sep);
                     let ch = self.rehash_staged_recursive(*child)?;
+                    if ch == Hash128(0, 0) {
+                        any_unhashed = true;
+                    }
                     h.update_u64(ch.0);
                     h.update_u64(ch.1);
                 }
                 let rh = self.rehash_staged_recursive(right)?;
+                if rh == Hash128(0, 0) {
+                    any_unhashed = true;
+                }
                 h.update_u64(rh.0);
                 h.update_u64(rh.1);
-                let out = h.finish();
+                let out = if any_unhashed {
+                    Hash128(0, 0)
+                } else {
+                    h.finish()
+                };
                 self.staged.get_mut(&pid).unwrap().set_subtree_hash(out);
                 Ok(out)
             }
@@ -318,11 +335,17 @@ fn compute_internal_hash(io: &dyn StorageIo, cache: &PageCache, page: &Page) -> 
         let (sep, child) = page.internal_entry(i);
         h.update_bytes(sep);
         let ch = cache.get_subtree_hash(io, child)?;
+        if ch == Hash128(0, 0) {
+            return Ok(Hash128(0, 0));
+        }
         h.update_u64(ch.0);
         h.update_u64(ch.1);
     }
     let right = page.extra();
     let rh = cache.get_subtree_hash(io, right)?;
+    if rh == Hash128(0, 0) {
+        return Ok(Hash128(0, 0));
+    }
     h.update_u64(rh.0);
     h.update_u64(rh.1);
     Ok(h.finish())
@@ -813,11 +836,11 @@ pub fn btree_put(
             max: MAX_KEY_LEN,
         });
     }
-    let val_owned = if value.len() <= MAX_INLINE_VAL_LEN {
-        LeafValueOwned::Inline(value.to_vec())
+    let val_ref = if value.len() <= MAX_INLINE_VAL_LEN {
+        LeafValueRef::Inline(value)
     } else {
         let first_page = alloc.write_overflow(value);
-        LeafValueOwned::Overflow {
+        LeafValueRef::Overflow {
             total_len: value.len() as u32,
             first_page,
         }
@@ -826,13 +849,13 @@ pub fn btree_put(
     if root == 0 {
         let pid = alloc.alloc_page();
         let mut leaf = Page::new(PageKind::Leaf, alloc.tx_id);
-        let ok = leaf.leaf_put(key, &val_owned);
+        let ok = leaf.leaf_put_ref(key, val_ref);
         debug_assert!(ok);
         alloc.store_page(pid, leaf)?;
         return Ok(pid);
     }
 
-    match put_recursive(alloc, root, key, &val_owned)? {
+    match put_recursive(alloc, root, key, val_ref)? {
         PutResult::Updated(new_root) => Ok(new_root),
         PutResult::Split {
             left,
@@ -1196,20 +1219,30 @@ fn put_recursive(
     alloc: &mut PageAlloc<'_>,
     pid: PageId,
     key: &[u8],
-    val: &LeafValueOwned,
+    val: LeafValueRef<'_>,
 ) -> Result<PutResult> {
     let (new_pid, mut page) = alloc.cow_page(pid)?;
     match page.kind() {
         PageKind::Leaf => {
-            if page.leaf_put(key, val) {
+            if page.leaf_put_ref(key, val.clone()) {
                 alloc.store_page(new_pid, page)?;
                 return Ok(PutResult::Updated(new_pid));
             }
             // Split leaf by byte weight so variable-sized cells always fit cleanly!
+            let val_owned = match val {
+                LeafValueRef::Inline(b) => LeafValueOwned::Inline(b.to_vec()),
+                LeafValueRef::Overflow {
+                    total_len,
+                    first_page,
+                } => LeafValueOwned::Overflow {
+                    total_len,
+                    first_page,
+                },
+            };
             let mut entries = page.leaf_entries_owned();
             match entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
-                Ok(i) => entries[i].1 = val.clone(),
-                Err(i) => entries.insert(i, (key.to_vec(), val.clone())),
+                Ok(i) => entries[i].1 = val_owned,
+                Err(i) => entries.insert(i, (key.to_vec(), val_owned)),
             }
             let total_bytes: usize = entries
                 .iter()
@@ -1622,7 +1655,8 @@ fn diff_collect(
     stats.pages_visited += 2;
     let pa = cache.get(io, pid_a)?;
     let pb = cache.get(io, pid_b)?;
-    if pa.subtree_hash() == pb.subtree_hash() && pa.kind() == pb.kind() {
+    let ha = pa.subtree_hash();
+    if ha != Hash128(0, 0) && ha == pb.subtree_hash() && pa.kind() == pb.kind() {
         stats.subtrees_skipped += 1;
         return Ok(());
     }

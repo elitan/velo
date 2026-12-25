@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use kvist_store::{
-    CommitId, DiffEntry, KvistStore, ReadSet, ReadSnapshot, RowLockGuard, WriteBatch, next_prefix,
+    CommitId, DiffEntry, KvistStore, ReadSet, ReadSnapshot, RowLockGuard, WalSyncFuture,
+    WriteBatch, next_prefix,
 };
 
 use crate::ast::*;
@@ -23,7 +24,7 @@ use crate::pg_catalog::resolve_virtual_table;
 use crate::planner::{BoundExpr, ScanPlan, format_explain_query, plan_table_scan};
 use crate::types::{
     DataType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_row,
-    parse_as_of_timestamp_ms,
+    parse_as_of_timestamp_ms, patch_row_i64,
 };
 use crate::vectorized::{AggState, GroupKey, HashableValue, vectorized_hash_join};
 
@@ -65,9 +66,13 @@ type OuterScopeStack = Vec<(Vec<(Option<String>, String)>, Vec<Value>)>;
 /// per-row locks for `READ COMMITTED` EvalPlanQual concurrency, and read-set / range-set
 /// tracking for full Serializable Snapshot Isolation (SSI) & Convex-style reactive queries!
 struct TxState {
+    store: KvistStore,
     branch: String,
     isolation: IsolationLevel,
-    snapshot: ReadSnapshot,
+    /// Pinned MVCC snapshot for `REPEATABLE READ` / `SERIALIZABLE` / `AS OF` / `track_reads`,
+    /// and lazily populated on the first multi-read `KvView` call in a `READ COMMITTED` statement
+    /// so every single statement observes one consistent snapshot while OLTP fast paths stay lock-free!
+    snapshot: RefCell<Option<ReadSnapshot>>,
     /// Optional transaction-local override for `kvist.as_of_commit`:
     /// `None` = inherit session setting, `Some(None)` = explicit `latest`, `Some(Some(cid))` = pinned commit.
     as_of_commit: Option<Option<CommitId>>,
@@ -90,6 +95,24 @@ struct TxState {
     aborted: bool,
 }
 
+impl TxState {
+    /// Ensure a statement-consistent `ReadSnapshot` is pinned for any general `KvView` read!
+    #[inline]
+    fn with_pinned_snapshot<T>(
+        &self,
+        f: impl FnOnce(&ReadSnapshot) -> SqlResult<T>,
+    ) -> SqlResult<T> {
+        {
+            let mut slot = self.snapshot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(self.store.read_branch(&self.branch)?);
+            }
+        }
+        let guard = self.snapshot.borrow();
+        f(guard.as_ref().unwrap())
+    }
+}
+
 impl KvView for TxState {
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
         if self.track_reads
@@ -100,7 +123,7 @@ impl KvView for TxState {
         if let Some(ov) = self.overlay.get(key) {
             return Ok(ov.clone());
         }
-        self.snapshot.kv_get(key)
+        self.with_pinned_snapshot(|snap| snap.kv_get(key))
     }
 
     fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -124,7 +147,7 @@ impl KvView for TxState {
                 .borrow_mut()
                 .push((start.map(Vec::from), end.map(Vec::from)));
         }
-        let base = self.snapshot.kv_range(start, end)?;
+        let base = self.with_pinned_snapshot(|snap| snap.kv_range(start, end))?;
         let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = base.into_iter().collect();
         for (k, v_opt) in &self.overlay {
             if let Some(s) = start
@@ -164,7 +187,7 @@ impl KvView for TxState {
                     .borrow_mut()
                     .push((start.map(Vec::from), end.map(Vec::from)));
             }
-            return self.snapshot.kv_range_limit(start, end, limit);
+            return self.with_pinned_snapshot(|snap| snap.kv_range_limit(start, end, limit));
         }
         let mut res = self.kv_range(start, end)?;
         if let Some(l) = limit {
@@ -365,7 +388,11 @@ impl Session {
 
     pub fn active_commit_id(&self) -> SqlResult<CommitId> {
         if let Some(tx) = &self.tx {
-            Ok(tx.snapshot.commit_id())
+            if let Some(ref snap) = *tx.snapshot.borrow() {
+                Ok(snap.commit_id())
+            } else {
+                Ok(self.store.branch_head(&tx.branch)?)
+            }
         } else if let Some(cid) = self.as_of_commit {
             Ok(cid)
         } else {
@@ -416,7 +443,11 @@ impl Session {
 
     fn snapshot_current_read_set(&self) -> SqlResult<ReadSet> {
         if let Some(tx) = &self.tx {
-            let mut rs = ReadSet::new(tx.branch.clone(), tx.snapshot.commit_id());
+            let cid = match tx.snapshot.borrow().as_ref() {
+                Some(snap) => snap.commit_id(),
+                None => self.store.branch_head(&tx.branch)?,
+            };
+            let mut rs = ReadSet::new(tx.branch.clone(), cid);
             for k in tx.read_keys.borrow().iter() {
                 rs.record_key(k.clone());
             }
@@ -496,6 +527,363 @@ impl Session {
         }
     }
 
+    /// Returns `true` when the session is idle or inside a non-aborted `READ COMMITTED` transaction
+    /// with neither `kvist.as_of_commit` nor `kvist.track_reads` active.
+    #[inline]
+    pub fn is_fast_read_committed_or_idle(&self) -> bool {
+        if self.is_as_of_pinned() || self.is_tracking_reads() {
+            return false;
+        }
+        match &self.tx {
+            None => true,
+            Some(tx) => !tx.aborted && tx.isolation == IsolationLevel::ReadCommitted,
+        }
+    }
+
+    #[inline]
+    pub fn record_last_commit_id(&mut self, cid: CommitId) {
+        self.last_commit_id = Some(cid);
+    }
+
+    /// Mark an active transaction as aborted (SQLSTATE `25P02` for subsequent statements until ROLLBACK).
+    /// Must be called by wire fast paths whenever an error occurs outside `execute_stmt`.
+    #[inline]
+    pub fn mark_tx_aborted(&mut self) {
+        if let Some(tx) = self.tx.as_mut() {
+            tx.aborted = true;
+        }
+    }
+
+    /// Returns `true` if the active transaction has staged uncommitted catalog/DDL mutations (`0x01`).
+    #[inline]
+    pub fn has_staged_ddl(&self) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.overlay.keys().any(|k| k.first() == Some(&0x01)))
+    }
+
+    /// Returns `true` when the session is inside a transaction that has staged writes to commit.
+    #[inline]
+    pub fn tx_has_pending_writes(&self) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| !tx.aborted && !tx.overlay.is_empty())
+    }
+
+    /// Zero-copy point lookup honoring an active transaction's read-your-own-writes overlay!
+    /// Hits `tx.overlay` directly without touching the B+Tree when reading a row updated earlier
+    /// in the same transaction (e.g. TPC-B `UPDATE accounts` followed by `SELECT abalance`).
+    #[inline]
+    pub fn get_row_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> R) -> SqlResult<Option<R>> {
+        if let Some(tx) = &self.tx {
+            if tx.aborted {
+                return Err(SqlError::Pg {
+                    code: "25P02",
+                    message:
+                        "current transaction is aborted, commands ignored until end of transaction block"
+                            .into(),
+                });
+            }
+            if tx.track_reads
+                || (tx.isolation == IsolationLevel::Serializable
+                    && key.first() == Some(&PREFIX_ROW))
+            {
+                tx.read_keys.borrow_mut().insert(key.to_vec());
+            }
+            if let Some(ov) = tx.overlay.get(key) {
+                return Ok(ov.as_deref().map(f));
+            }
+            if let Some(ref snap) = *tx.snapshot.borrow() {
+                return Ok(snap.get(key)?.as_deref().map(f));
+            }
+            return Ok(self.store.get_with(&tx.branch, key, f)?);
+        }
+        Ok(self.store.get_with(&self.branch, key, f)?)
+    }
+
+    /// Pre-compiled zero-decode OLTP PK `UPDATE tbl SET col = col +/- $rhs (or $rhs) WHERE pk = $pk`.
+    /// When `allow_blocking_lock` is `false` and the target row is currently locked by another
+    /// transaction, returns `Ok(None)` so the async wire layer can retry asynchronously!
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_pk_update_i64(
+        &mut self,
+        table_id: u32,
+        pk_i64: i64,
+        col_idx: usize,
+        rhs: i64,
+        is_add: bool,
+        negate_rhs: bool,
+        col_dt: &DataType,
+        allow_blocking_lock: bool,
+    ) -> SqlResult<Option<u64>> {
+        if let Some(tx) = &self.tx
+            && tx.aborted
+        {
+            return Err(SqlError::Pg {
+                code: "25P02",
+                message:
+                    "current transaction is aborted, commands ignored until end of transaction block"
+                        .into(),
+            });
+        }
+
+        let rk_stack = encode_row_key_i64_stack(table_id, pk_i64);
+        let mut autocommit_lock: Option<RowLockGuard> = None;
+
+        if let Some(tx) = self.tx.as_mut() {
+            if tx.isolation == IsolationLevel::ReadCommitted && !tx.track_reads {
+                *tx.snapshot.borrow_mut() = None;
+                if !tx.held_locks.contains_key(rk_stack.as_slice()) {
+                    let guard = if let Some(g) = self.store.try_lock_row(&tx.branch, &rk_stack) {
+                        g
+                    } else if allow_blocking_lock {
+                        self.store.lock_row(&tx.branch, &rk_stack)?
+                    } else {
+                        return Ok(None);
+                    };
+                    tx.held_locks.insert(rk_stack.to_vec(), guard);
+                }
+            }
+        } else {
+            let guard = if let Some(g) = self.store.try_lock_row(&self.branch, &rk_stack) {
+                g
+            } else if allow_blocking_lock {
+                self.store.lock_row(&self.branch, &rk_stack)?
+            } else {
+                return Ok(None);
+            };
+            autocommit_lock = Some(guard);
+        }
+
+        let patched_res: Option<SqlResult<Option<Vec<u8>>>> = if let Some(tx) = &self.tx {
+            if let Some(ov) = tx.overlay.get(rk_stack.as_slice()) {
+                ov.as_deref()
+                    .map(|raw| patch_row_i64(raw, col_idx, rhs, is_add, negate_rhs, col_dt))
+            } else if let Some(ref snap) = *tx.snapshot.borrow() {
+                snap.get(&rk_stack)?
+                    .as_deref()
+                    .map(|raw| patch_row_i64(raw, col_idx, rhs, is_add, negate_rhs, col_dt))
+            } else {
+                self.store.get_with(&tx.branch, &rk_stack, |raw| {
+                    patch_row_i64(raw, col_idx, rhs, is_add, negate_rhs, col_dt)
+                })?
+            }
+        } else {
+            self.store.get_with(&self.branch, &rk_stack, |raw| {
+                patch_row_i64(raw, col_idx, rhs, is_add, negate_rhs, col_dt)
+            })?
+        };
+
+        let Some(patched_inner) = patched_res else {
+            return Ok(Some(0));
+        };
+        let Some(new_bytes) = patched_inner? else {
+            // Column was NULL or non-Int64 — fall back to general executor
+            return Ok(None);
+        };
+
+        if let Some(tx) = self.tx.as_mut() {
+            tx.overlay.insert(rk_stack.to_vec(), Some(new_bytes));
+        } else {
+            let mut wb = WriteBatch::new(&self.branch).with_message("UPDATE");
+            wb.put(rk_stack.to_vec(), new_bytes);
+            let new_cid = self.store.commit_with_elr(wb, || {
+                drop(autocommit_lock.take());
+            })?;
+            self.last_commit_id = Some(new_cid);
+        }
+        Ok(Some(1))
+    }
+
+    /// Returns `true` if the active `READ COMMITTED` tx already holds the exclusive lock on `rk`.
+    #[inline]
+    pub fn tx_holds_row_lock(&self, rk: &[u8]) -> bool {
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.held_locks.contains_key(rk))
+    }
+
+    /// Complete a pre-compiled OLTP PK `i64` UPDATE given an already-acquired `RowLockGuard`
+    /// (acquired asynchronously via `store.lock_row_async(...).await` with zero `block_in_place`!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fast_pk_update_i64_with_lock(
+        &mut self,
+        table_id: u32,
+        pk_i64: i64,
+        col_idx: usize,
+        rhs: i64,
+        is_add: bool,
+        negate_rhs: bool,
+        col_dt: &DataType,
+        acquired_lock: Option<RowLockGuard>,
+    ) -> SqlResult<Option<u64>> {
+        if let Some(tx) = &self.tx
+            && tx.aborted
+        {
+            return Err(SqlError::Pg {
+                code: "25P02",
+                message:
+                    "current transaction is aborted, commands ignored until end of transaction block"
+                        .into(),
+            });
+        }
+        let rk_stack = encode_row_key_i64_stack(table_id, pk_i64);
+        let mut autocommit_lock = None;
+        if let Some(tx) = self.tx.as_mut() {
+            if tx.isolation == IsolationLevel::ReadCommitted && !tx.track_reads {
+                *tx.snapshot.borrow_mut() = None;
+                if let Some(guard) = acquired_lock {
+                    tx.held_locks.insert(rk_stack.to_vec(), guard);
+                }
+            }
+        } else {
+            autocommit_lock = acquired_lock;
+        }
+
+        let patched_res: Option<SqlResult<Option<Vec<u8>>>> = if let Some(tx) = &self.tx {
+            if let Some(ov) = tx.overlay.get(rk_stack.as_slice()) {
+                ov.as_deref()
+                    .map(|raw| patch_row_i64(raw, col_idx, rhs, is_add, negate_rhs, col_dt))
+            } else if let Some(ref snap) = *tx.snapshot.borrow() {
+                snap.get(&rk_stack)?
+                    .as_deref()
+                    .map(|raw| patch_row_i64(raw, col_idx, rhs, is_add, negate_rhs, col_dt))
+            } else {
+                self.store.get_with(&tx.branch, &rk_stack, |raw| {
+                    patch_row_i64(raw, col_idx, rhs, is_add, negate_rhs, col_dt)
+                })?
+            }
+        } else {
+            self.store.get_with(&self.branch, &rk_stack, |raw| {
+                patch_row_i64(raw, col_idx, rhs, is_add, negate_rhs, col_dt)
+            })?
+        };
+
+        let Some(patched_inner) = patched_res else {
+            return Ok(Some(0));
+        };
+        let Some(new_bytes) = patched_inner? else {
+            return Ok(None);
+        };
+
+        if let Some(tx) = self.tx.as_mut() {
+            tx.overlay.insert(rk_stack.to_vec(), Some(new_bytes));
+        } else {
+            let mut wb = WriteBatch::new(&self.branch).with_message("UPDATE");
+            wb.put(rk_stack.to_vec(), new_bytes);
+            let new_cid = self.store.commit_with_elr(wb, || {
+                drop(autocommit_lock.take());
+            })?;
+            self.last_commit_id = Some(new_cid);
+        }
+        Ok(Some(1))
+    }
+
+    /// Zero-blocking async `COMMIT` staging: validates SI/SSI conflicts, applies the CoW B+Tree
+    /// batch, buffers WAL bytes, releases all row locks immediately (ELR!), and returns
+    /// `(command_tag, Option<WalSyncFuture>)` so async wire servers await WAL durability without
+    /// calling `tokio::task::block_in_place`!
+    pub fn commit_stage_async(&mut self) -> SqlResult<(&'static str, Option<WalSyncFuture>)> {
+        let Some(tx) = self.tx.take() else {
+            return Ok(("COMMIT", None));
+        };
+        if let Some(orig_branch) = tx.saved_branch {
+            self.branch = orig_branch;
+        }
+        if tx.aborted {
+            return Ok(("ROLLBACK", None));
+        }
+        let mut locks = Some(tx.held_locks);
+        if !tx.overlay.is_empty() {
+            if tx.isolation != IsolationLevel::ReadCommitted {
+                let cur_head = self.store.branch_head(&tx.branch)?;
+                let base_cid = tx.snapshot.borrow().as_ref().unwrap().commit_id();
+                if cur_head != base_cid {
+                    let (concurrent_diffs, _) = self.store.diff_commits(base_cid, cur_head)?;
+                    let rkeys = tx.read_keys.borrow();
+                    let rranges = tx.read_ranges.borrow();
+                    for d in concurrent_diffs {
+                        let k = match d {
+                            DiffEntry::Added { key, .. }
+                            | DiffEntry::Removed { key, .. }
+                            | DiffEntry::Modified { key, .. } => key,
+                        };
+                        let ww_conflict = tx.overlay.contains_key(&k);
+                        let rw_conflict = tx.isolation == IsolationLevel::Serializable
+                            && k.first() == Some(&PREFIX_ROW)
+                            && (rkeys.contains(&k)
+                                || rranges.iter().any(|(s, e)| {
+                                    s.as_deref().is_none_or(|sv| k.as_slice() >= sv)
+                                        && e.as_deref().is_none_or(|ev| k.as_slice() < ev)
+                                }));
+                        if ww_conflict || rw_conflict {
+                            return Err(SqlError::Pg {
+                                code: "40001",
+                                message: "could not serialize access due to concurrent update"
+                                    .into(),
+                            });
+                        }
+                    }
+                }
+            }
+            let mut wb = WriteBatch::new(&tx.branch).with_message("sql tx commit");
+            for (k, v_opt) in tx.overlay {
+                match v_opt {
+                    Some(v) => {
+                        wb.put(k, v);
+                    }
+                    None => {
+                        wb.delete(k);
+                    }
+                }
+            }
+            match self.store.commit_with_elr_async(wb, || {
+                drop(locks.take());
+            })? {
+                Ok(new_cid) => {
+                    self.last_commit_id = Some(new_cid);
+                    return Ok(("COMMIT", None));
+                }
+                Err(fut) => return Ok(("COMMIT", Some(fut))),
+            }
+        }
+        drop(locks);
+        Ok(("COMMIT", None))
+    }
+
+    /// Pre-compiled zero-AST keyless table `INSERT` (e.g. `pgbench_history`).
+    #[inline]
+    pub fn fast_keyless_insert_row(
+        &mut self,
+        table_id: u32,
+        encoded_row: Vec<u8>,
+    ) -> SqlResult<u64> {
+        if let Some(tx) = &self.tx
+            && tx.aborted
+        {
+            return Err(SqlError::Pg {
+                code: "25P02",
+                message:
+                    "current transaction is aborted, commands ignored until end of transaction block"
+                        .into(),
+            });
+        }
+        let rid = self.store.next_implicit_rowid();
+        let rk = encode_row_key_i64_stack(table_id, rid as i64).to_vec();
+        if let Some(tx) = self.tx.as_mut() {
+            if tx.isolation == IsolationLevel::ReadCommitted && !tx.track_reads {
+                *tx.snapshot.borrow_mut() = None;
+            }
+            tx.overlay.insert(rk, Some(encoded_row));
+        } else {
+            let mut wb = WriteBatch::new(&self.branch).with_message("INSERT");
+            wb.put(rk, encoded_row);
+            let new_cid = self.store.commit(wb)?;
+            self.last_commit_id = Some(new_cid);
+        }
+        Ok(1)
+    }
+
     /// Parse and execute one or more semicolon-separated SQL statements.
     pub fn execute_sql(&mut self, sql: &str) -> SqlResult<Vec<QueryResult>> {
         let stmts = parse_sql(sql)?;
@@ -528,14 +916,17 @@ impl Session {
                     }
                 });
                 let snap = if let Some(cid) = self.as_of_commit {
-                    self.store.read_commit(cid)?
+                    Some(self.store.read_commit(cid)?)
+                } else if iso != IsolationLevel::ReadCommitted || self.track_reads {
+                    Some(self.store.read_branch(&self.branch)?)
                 } else {
-                    self.store.read_branch(&self.branch)?
+                    None
                 };
                 self.tx = Some(TxState {
+                    store: self.store.clone(),
                     branch: self.branch.clone(),
                     isolation: iso,
-                    snapshot: snap,
+                    snapshot: RefCell::new(snap),
                     as_of_commit: None,
                     track_reads: self.track_reads,
                     saved_branch: None,
@@ -606,7 +997,7 @@ impl Session {
                             // Snapshot Isolation (REPEATABLE READ) & Full Serializable SSI:
                             // detect Write-Write (G0/P4) AND Read-Write anti-dependencies (G2-item)!
                             let cur_head = self.store.branch_head(&tx.branch)?;
-                            let base_cid = tx.snapshot.commit_id();
+                            let base_cid = tx.snapshot.borrow().as_ref().unwrap().commit_id();
                             if cur_head != base_cid {
                                 let (concurrent_diffs, _) =
                                     self.store.diff_commits(base_cid, cur_head)?;
@@ -729,12 +1120,13 @@ impl Session {
             }
             // PostgreSQL `READ COMMITTED`: each statement sees the latest committed snapshot
             // UNLESS pinned to a historical CommitId OR tracking reads (multi-query ReadSets must be atomic!).
+            // Keep `tx.snapshot = None` in unpinned/untracked READ COMMITTED so OLTP fast paths stay lock-free.
             let pinned = match tx.as_of_commit {
                 Some(o) => o.is_some(),
                 None => self.as_of_commit.is_some(),
             };
             if tx.isolation == IsolationLevel::ReadCommitted && !pinned && !tx.track_reads {
-                tx.snapshot = self.store.read_branch(&tx.branch)?;
+                *tx.snapshot.borrow_mut() = None;
             }
         }
 
@@ -811,7 +1203,14 @@ impl Session {
                             tx.branch = clean.to_string();
                             let effective_pin = tx.as_of_commit.unwrap_or(self.as_of_commit);
                             if effective_pin.is_none() {
-                                tx.snapshot = self.store.read_branch(&tx.branch)?;
+                                *tx.snapshot.borrow_mut() = if tx.isolation
+                                    == IsolationLevel::ReadCommitted
+                                    && !tx.track_reads
+                                {
+                                    None
+                                } else {
+                                    Some(self.store.read_branch(&tx.branch)?)
+                                };
                             }
                         } else {
                             self.set_branch(clean)?;
@@ -819,7 +1218,14 @@ impl Session {
                                 tx.branch = clean.to_string();
                                 let effective_pin = tx.as_of_commit.unwrap_or(self.as_of_commit);
                                 if effective_pin.is_none() {
-                                    tx.snapshot = self.store.read_branch(&tx.branch)?;
+                                    *tx.snapshot.borrow_mut() = if tx.isolation
+                                        == IsolationLevel::ReadCommitted
+                                        && !tx.track_reads
+                                    {
+                                        None
+                                    } else {
+                                        Some(self.store.read_branch(&tx.branch)?)
+                                    };
                                 }
                             }
                         }
@@ -841,17 +1247,27 @@ impl Session {
                         }
                         if *is_local && let Some(tx) = self.tx.as_mut() {
                             tx.as_of_commit = Some(target);
-                            tx.snapshot = match target {
-                                Some(cid) => self.store.read_commit(cid)?,
-                                None => self.store.read_branch(&tx.branch)?,
+                            *tx.snapshot.borrow_mut() = match target {
+                                Some(cid) => Some(self.store.read_commit(cid)?),
+                                None if tx.isolation == IsolationLevel::ReadCommitted
+                                    && !tx.track_reads =>
+                                {
+                                    None
+                                }
+                                None => Some(self.store.read_branch(&tx.branch)?),
                             };
                         } else {
                             self.as_of_commit = target;
                             if let Some(tx) = self.tx.as_mut() {
                                 tx.as_of_commit = Some(target);
-                                tx.snapshot = match target {
-                                    Some(cid) => self.store.read_commit(cid)?,
-                                    None => self.store.read_branch(&tx.branch)?,
+                                *tx.snapshot.borrow_mut() = match target {
+                                    Some(cid) => Some(self.store.read_commit(cid)?),
+                                    None if tx.isolation == IsolationLevel::ReadCommitted
+                                        && !tx.track_reads =>
+                                    {
+                                        None
+                                    }
+                                    None => Some(self.store.read_branch(&tx.branch)?),
                                 };
                             }
                         }
@@ -860,10 +1276,18 @@ impl Session {
                         let on = parse_bool_setting(clean)?;
                         if *is_local && let Some(tx) = self.tx.as_mut() {
                             tx.track_reads = on;
+                            if on && tx.snapshot.borrow().is_none() {
+                                *tx.snapshot.borrow_mut() =
+                                    Some(self.store.read_branch(&tx.branch)?);
+                            }
                         } else {
                             self.track_reads = on;
                             if let Some(tx) = self.tx.as_mut() {
                                 tx.track_reads = on;
+                                if on && tx.snapshot.borrow().is_none() {
+                                    *tx.snapshot.borrow_mut() =
+                                        Some(self.store.read_branch(&tx.branch)?);
+                                }
                             }
                             if !on {
                                 *self.last_read_set.borrow_mut() = None;
@@ -1669,7 +2093,8 @@ impl Session {
                 affected += 1;
             }
             if let Some(b) = wb {
-                self.store.commit(b)?;
+                let new_cid = self.store.commit(b)?;
+                self.last_commit_id = Some(new_cid);
             }
             let mut qr = QueryResult::empty(format!("INSERT 0 {affected}"));
             qr.rows_affected = affected;
@@ -2018,7 +2443,9 @@ impl Session {
         upd: &UpdateStmt,
         params: &[Value],
     ) -> SqlResult<Option<QueryResult>> {
-        if schema.primary_key.len() != 1
+        if self.is_tracking_reads()
+            || self.is_as_of_pinned()
+            || schema.primary_key.len() != 1
             || !schema.indexes.is_empty()
             || !schema.unique_constraints.is_empty()
             || !schema.foreign_keys.is_empty()
@@ -2101,14 +2528,74 @@ impl Session {
             .is_some_and(|tx| tx.isolation == IsolationLevel::ReadCommitted);
         if is_read_committed {
             let tx = self.tx.as_mut().unwrap();
+            *tx.snapshot.borrow_mut() = None;
             if !tx.held_locks.contains_key(&rk) {
                 let guard = self.store.lock_row(&tx.branch, &rk)?;
                 tx.held_locks.insert(rk.clone(), guard);
-                // Refresh snapshot after acquiring lock so we see the commit that just released it!
-                tx.snapshot = self.store.read_branch(&tx.branch)?;
             }
         } else if self.tx.is_none() {
             autocommit_lock = Some(self.store.lock_row(&self.branch, &rk)?);
+        }
+
+        // Zero-decode fast path for single-column `col = col +/- $p` or `col = $p` integer updates!
+        if assign_cols.len() == 1 {
+            let (cidx, expr) = assign_cols[0];
+            let col_dt = &schema.columns[cidx].data_type;
+            if matches!(col_dt, DataType::Int2 | DataType::Int4 | DataType::Int8) {
+                let col_name = &schema.columns[cidx].name;
+                let patch_spec: Option<(i64, bool, bool)> = match expr {
+                    Expr::Binary {
+                        left,
+                        op: op @ (BinaryOp::Add | BinaryOp::Sub),
+                        right,
+                    } if matches!(left.as_ref(), Expr::Identifier(c) if c.eq_ignore_ascii_case(col_name)) =>
+                    {
+                        let rv = match right.as_ref() {
+                            Expr::Param(n) if *n >= 1 => params.get(*n - 1),
+                            Expr::Literal(v) => Some(v),
+                            _ => None,
+                        };
+                        rv.and_then(|v| v.as_i64().ok().flatten())
+                            .map(|d| (d, true, matches!(op, BinaryOp::Sub)))
+                    }
+                    Expr::Param(n) if *n >= 1 => params
+                        .get(*n - 1)
+                        .and_then(|v| v.as_i64().ok().flatten())
+                        .map(|v| (v, false, false)),
+                    Expr::Literal(v) => v.as_i64().ok().flatten().map(|v| (v, false, false)),
+                    _ => None,
+                };
+                if let Some((rhs, is_add, negate_rhs)) = patch_spec {
+                    let patched_opt = self.get_row_with(&rk, |raw| {
+                        patch_row_i64(raw, cidx, rhs, is_add, negate_rhs, col_dt)
+                    })?;
+                    match patched_opt {
+                        None => {
+                            let mut qr = QueryResult::empty("UPDATE 0");
+                            qr.rows_affected = 0;
+                            return Ok(Some(qr));
+                        }
+                        Some(res) => {
+                            if let Some(enc) = res? {
+                                if let Some(tx) = &mut self.tx {
+                                    tx.overlay.insert(rk, Some(enc));
+                                } else {
+                                    let mut wb =
+                                        WriteBatch::new(&self.branch).with_message("UPDATE");
+                                    wb.put(rk, enc);
+                                    let new_cid = self.store.commit_with_elr(wb, || {
+                                        drop(autocommit_lock.take());
+                                    })?;
+                                    self.last_commit_id = Some(new_cid);
+                                }
+                                let mut qr = QueryResult::empty("UPDATE 1");
+                                qr.rows_affected = 1;
+                                return Ok(Some(qr));
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let old_raw = if let Some(tx) = &self.tx {
@@ -2207,7 +2694,8 @@ impl Session {
         } else {
             let mut wb = WriteBatch::new(&self.branch).with_message("UPDATE");
             wb.put(rk, enc);
-            self.store.commit(wb)?;
+            let new_cid = self.store.commit(wb)?;
+            self.last_commit_id = Some(new_cid);
             drop(autocommit_lock);
         }
         let mut qr = QueryResult::empty("UPDATE 1");
@@ -2594,10 +3082,7 @@ impl Session {
                 decode_row_into_mask(raw, &mask, max_col, &mut buf)?;
                 let mut out_row = Vec::with_capacity(proj_indices.len());
                 for (ci, _) in &proj_indices {
-                    out_row.push(std::mem::replace(
-                        buf.get_mut(*ci).unwrap_or(&mut Value::Null),
-                        Value::Null,
-                    ));
+                    out_row.push(buf.get(*ci).cloned().unwrap_or(Value::Null));
                 }
                 Ok(out_row)
             }
