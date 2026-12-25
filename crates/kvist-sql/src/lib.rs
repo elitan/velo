@@ -8,9 +8,11 @@ pub mod compiled;
 pub mod error;
 pub mod eval;
 pub mod executor;
+pub mod interval;
 pub mod lexer;
 pub mod merge;
 pub mod multimodal;
+pub mod numeric;
 pub mod parser;
 pub mod pg_catalog;
 pub mod planner;
@@ -20,10 +22,12 @@ pub mod vectorized;
 pub use catalog::{ColumnInfo, TableSchema, list_tables, load_table};
 pub use error::{SqlError, SqlResult};
 pub use executor::{QueryResult, Session};
+pub use interval::PgInterval;
 pub use merge::{
     SqlDiffRow, SqlMergeConflict, SqlMergeReport, compute_sql_diff, preview_sql_merge,
     sql_three_way_merge,
 };
+pub use numeric::PgNumeric;
 pub use parser::{parse_one, parse_sql};
 pub use types::{DataType, Value};
 

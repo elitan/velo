@@ -435,6 +435,8 @@ impl CompiledExpr {
             CompiledExpr::Neg(a) => match a.eval_val(row)? {
                 Value::Int64(n) => Ok(Value::Int64(-n)),
                 Value::Float64(f) => Ok(Value::Float64(-f)),
+                Value::Numeric(n) => Ok(Value::Numeric(n.neg())),
+                Value::Interval(iv) => Ok(Value::Interval(iv.neg())),
                 _ => Ok(Value::Null),
             },
             CompiledExpr::IsNull { expr, negated } => {
@@ -545,6 +547,21 @@ fn arith_val(a: Value, b: Value, op: BinaryOp) -> SqlResult<Value> {
             }
             _ => Value::Null,
         }),
+        (Value::Numeric(x), Value::Numeric(y)) => match op {
+            BinaryOp::Add => Ok(Value::Numeric(x.add(&y))),
+            BinaryOp::Sub => Ok(Value::Numeric(x.sub(&y))),
+            BinaryOp::Mul => Ok(Value::Numeric(x.mul(&y))),
+            BinaryOp::Div => Ok(Value::Numeric(x.div(&y)?)),
+            _ => Ok(Value::Null),
+        },
+        (Value::Numeric(x), Value::Int64(y)) => {
+            let yn = crate::numeric::PgNumeric::from_i64(y);
+            arith_val(Value::Numeric(x), Value::Numeric(yn), op)
+        }
+        (Value::Int64(x), Value::Numeric(y)) => {
+            let xn = crate::numeric::PgNumeric::from_i64(x);
+            arith_val(Value::Numeric(xn), Value::Numeric(y), op)
+        }
         (x, y) => {
             let xf = x.as_f64()?.unwrap_or(0.0);
             let yf = y.as_f64()?.unwrap_or(0.0);

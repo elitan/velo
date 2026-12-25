@@ -26,3 +26,6 @@ chrono.workspace = true
 
 [dev-dependencies]
 tokio-postgres.workspace = true
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "chrono", "uuid", "json", "rust_decimal", "migrate"] }
+rust_decimal = "1"
+uuid.workspace = true

@@ -200,9 +200,11 @@ pub fn plan_table_scan(
         }
     }
 
-    // 4. Secondary B-Tree equality lookup (single-column OR leading column of composite index)
+    // 4. Secondary B-Tree equality lookup (skip partial & expression indexes unless matched explicitly)
     for idx in &schema.indexes {
         if idx.method == IndexMethod::BTree
+            && idx.where_clause.is_none()
+            && idx.expressions.is_empty()
             && let Some(&first_col) = idx.columns.first()
         {
             let idx_col = &schema.columns[first_col].name;
@@ -469,6 +471,12 @@ pub fn format_explain_query(
         SetExpr::Union { all, .. } => {
             lines.push(format!("  Union (all={all})"));
         }
+        SetExpr::Intersect { all, .. } => {
+            lines.push(format!("  Intersect (all={all})"));
+        }
+        SetExpr::Except { all, .. } => {
+            lines.push(format!("  Except (all={all})"));
+        }
         SetExpr::Values(rows) => {
             lines.push(format!("  ValuesScan (rows={})", rows.len()));
         }
@@ -546,6 +554,12 @@ fn format_explain_select(
                 lines.push(format!(
                     "{pad}  -> GenerateSeries ({})",
                     alias.as_deref().unwrap_or("generate_series")
+                ));
+            }
+            TableFactor::Unnest { alias, .. } => {
+                lines.push(format!(
+                    "{pad}  -> Unnest ({})",
+                    alias.as_deref().unwrap_or("unnest")
                 ));
             }
         }
