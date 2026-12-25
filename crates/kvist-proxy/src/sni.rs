@@ -84,13 +84,16 @@ pub fn route_key_from_sni(hostname: &str, base_domain: Option<&str>) -> Option<S
     }
     let prefix = match base_domain {
         Some(base) => {
-            let suffix = format!(
-                ".{}",
-                base.trim().trim_start_matches('.').to_ascii_lowercase()
-            );
+            let trimmed = base.trim().trim_start_matches('.').to_ascii_lowercase();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let suffix = format!(".{trimmed}");
             host.strip_suffix(&suffix)?
         }
-        None => host.split('.').next()?,
+        // Without a configured base domain, an arbitrary TLS hostname (e.g. `db.example.com`)
+        // must not be misinterpreted as a branch route key.
+        None => return None,
     };
     if prefix.is_empty() {
         return None;

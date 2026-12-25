@@ -27,12 +27,16 @@ use crate::multimodal::{
 use crate::numeric::PgNumeric;
 use crate::parser::parse_sql;
 use crate::pg_catalog::resolve_virtual_table;
-use crate::planner::{BoundExpr, ScanPlan, format_explain_query, plan_table_scan};
+use crate::planner::{
+    BoundExpr, ScanPlan, extract_col_for_scan, format_explain_query, plan_table_scan,
+};
 use crate::types::{
     DataType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_row,
     encode_sort_key, parse_as_of_timestamp_ms,
 };
-use crate::vectorized::{AggState, GroupKey, HashableValue, JoinKeys, vectorized_hash_join};
+use crate::vectorized::{
+    AggState, GroupKey, HashableValue, JoinKeys, vectorized_hash_join_multi,
+};
 
 mod ddl;
 mod fast;
@@ -99,6 +103,7 @@ type OuterScopeStack = Vec<(Vec<(Option<String>, String)>, Vec<Value>)>;
 /// All keys are complete, that is, they include the prefix of the session's database.
 struct TxState {
     isolation: IsolationLevel,
+    read_only: bool,
     /// A statement other than `SET` or `SHOW` has run, so the isolation level is fixed.
     used: bool,
     snapshot: Arc<ReadSnapshot>,
@@ -136,16 +141,22 @@ struct Savepoint {
     staged: usize,
     /// The row locks held at that time.
     locks: HashSet<Vec<u8>>,
+    local_settings_len: usize,
+    as_of_commit: Option<Option<CommitId>>,
+    track_reads: bool,
+    read_only: bool,
 }
 
 impl TxState {
     fn new(
         isolation: IsolationLevel,
+        read_only: bool,
         (snapshot, cat_ver): (Arc<ReadSnapshot>, u64),
         track_reads: bool,
     ) -> Self {
         Self {
             isolation,
+            read_only,
             used: false,
             snapshot,
             cat_ver,
@@ -487,6 +498,8 @@ pub struct Session {
     view_depth: Cell<usize>,
     /// Results of subqueries that do not depend on an outer row, or `None` for those that do.
     subquery_cache: RefCell<HashMap<QueryId, Option<Arc<QueryResult>>>>,
+    /// Hashed first-column value sets for uncorrelated `IN (SELECT ...)` subqueries (O(1) probe).
+    in_subquery_cache: RefCell<HashMap<QueryId, Arc<(JoinKeys, HashSet<HashableValue>, bool)>>>,
     /// Rows locked by `SELECT ... FOR UPDATE` in the running statement.
     pending_locks: RefCell<PendingLocks>,
     /// The running query needs the `ctid` of every row to lock it.
@@ -514,8 +527,38 @@ fn default_setting(name: &str) -> Option<&'static str> {
         "standard_conforming_strings" => "on",
         "timezone" => "UTC",
         "search_path" => "public",
+        "default_transaction_isolation" => "read committed",
+        "default_transaction_read_only" => "off",
         _ => return None,
     })
+}
+
+fn isolation_name(iso: IsolationLevel) -> &'static str {
+    match iso {
+        IsolationLevel::ReadCommitted => "read committed",
+        IsolationLevel::RepeatableRead => "repeatable read",
+        IsolationLevel::Serializable => "serializable",
+    }
+}
+
+fn parse_isolation_level(s: &str) -> Option<IsolationLevel> {
+    let lower = s.trim().trim_matches('\'').to_ascii_lowercase();
+    if lower.contains("serializable") {
+        Some(IsolationLevel::Serializable)
+    } else if lower.contains("repeatable read") {
+        Some(IsolationLevel::RepeatableRead)
+    } else if lower.contains("read committed") || lower.contains("read uncommitted") {
+        Some(IsolationLevel::ReadCommitted)
+    } else {
+        None
+    }
+}
+
+fn read_only_error() -> SqlError {
+    SqlError::Pg {
+        code: "25006",
+        message: "cannot execute write statement in a read-only transaction".into(),
+    }
 }
 
 fn pinned_error() -> SqlError {
@@ -549,6 +592,8 @@ impl Session {
             "standard_conforming_strings",
             "timezone",
             "search_path",
+            "default_transaction_isolation",
+            "default_transaction_read_only",
         ]
         .into_iter()
         .filter_map(|n| Some((n.to_string(), default_setting(n)?.to_string())))
@@ -579,6 +624,7 @@ impl Session {
             retry: Cell::new(false),
             view_depth: Cell::new(0),
             subquery_cache: RefCell::default(),
+            in_subquery_cache: RefCell::default(),
             pending_locks: RefCell::default(),
             needs_ctid: Cell::new(false),
             lock_owner: KvistStore::new_lock_owner(),
@@ -923,6 +969,7 @@ impl Session {
                 self.undo_statement(staged);
             }
             self.subquery_cache.get_mut().clear();
+            self.in_subquery_cache.get_mut().clear();
             self.retry.set(false);
             self.needs_ctid.set(false);
             self.outer_scope.get_mut().clear();
@@ -941,6 +988,7 @@ impl Session {
         };
         self.interrupt.finish();
         self.subquery_cache.get_mut().clear();
+        self.in_subquery_cache.get_mut().clear();
         *self.statement.get_mut() = StatementState::default();
         self.statement_locks.clear();
         if self.tx.is_none() {
@@ -1096,25 +1144,18 @@ impl Session {
         // Handle transaction control first
         match stmt {
             Statement::Empty => Ok(QueryResult::empty("")),
-            Statement::Begin { isolation } => {
+            Statement::Begin {
+                isolation,
+                read_only,
+            } => {
                 self.check_not_aborted()?;
                 if self.tx.is_some() {
                     return Ok(QueryResult::empty("BEGIN"));
                 }
-                let iso = isolation.unwrap_or_else(|| {
-                    match self
-                        .settings
-                        .get("default_transaction_isolation")
-                        .map(|s| s.trim_matches('\'').to_ascii_lowercase())
-                        .as_deref()
-                    {
-                        Some("serializable") => IsolationLevel::Serializable,
-                        Some("repeatable read") => IsolationLevel::RepeatableRead,
-                        _ => IsolationLevel::ReadCommitted,
-                    }
-                });
+                let iso = isolation.unwrap_or_else(|| self.default_isolation_level());
+                let ro = read_only.unwrap_or_else(|| self.default_read_only());
                 let snapshot = self.open_read_snapshot()?;
-                self.tx = Some(TxState::new(iso, snapshot, self.track_reads));
+                self.tx = Some(TxState::new(iso, ro, snapshot, self.track_reads));
                 Ok(QueryResult::empty("BEGIN"))
             }
             Statement::Commit => {
@@ -1141,11 +1182,38 @@ impl Session {
                     .rposition(|sp| sp.name.eq_ignore_ascii_case(sp_name))
                 {
                     tx.savepoints.truncate(pos + 1);
-                    tx.overlay = tx.savepoints[pos].overlay.clone();
-                    tx.staged.truncate(tx.savepoints[pos].staged);
-                    let locks = &tx.savepoints[pos].locks;
+                    let sp = &tx.savepoints[pos];
+                    tx.overlay = sp.overlay.clone();
+                    tx.staged.truncate(sp.staged);
+                    let locks = sp.locks.clone();
+                    let local_settings_len = sp.local_settings_len;
+                    let saved_as_of = sp.as_of_commit;
+                    let saved_track = sp.track_reads;
+                    let saved_ro = sp.read_only;
                     tx.held_locks.retain(|k, _| locks.contains(k));
+                    let as_of_changed = tx.as_of_commit != saved_as_of;
+                    tx.as_of_commit = saved_as_of;
+                    tx.track_reads = saved_track;
+                    tx.read_only = saved_ro;
                     tx.aborted = false;
+                    let undone: Vec<(String, Option<String>)> =
+                        tx.local_settings.drain(local_settings_len..).collect();
+                    for (name, old) in undone.into_iter().rev() {
+                        if name == "search_path" {
+                            self.schema_cache.get_mut().1.clear();
+                        }
+                        match old {
+                            Some(v) => self.settings.insert(name, v),
+                            None => self.settings.remove(&name),
+                        };
+                    }
+                    if as_of_changed {
+                        let (snap, ver) = self.open_read_snapshot()?;
+                        if let Some(tx) = self.tx.as_mut() {
+                            tx.snapshot = snap;
+                            tx.cat_ver = ver;
+                        }
+                    }
                     return Ok(QueryResult::empty("ROLLBACK"));
                 }
                 Err(SqlError::invalid_tx_state(format!(
@@ -1164,6 +1232,10 @@ impl Session {
                     overlay: tx.overlay.clone(),
                     staged: tx.staged.len(),
                     locks: tx.held_locks.keys().cloned().collect(),
+                    local_settings_len: tx.local_settings.len(),
+                    as_of_commit: tx.as_of_commit,
+                    track_reads: tx.track_reads,
+                    read_only: tx.read_only,
                 });
                 Ok(QueryResult::empty("SAVEPOINT"))
             }
@@ -1273,8 +1345,16 @@ impl Session {
         if self.is_as_of_pinned() {
             return Err(pinned_error());
         }
+        if self.is_read_only_tx() {
+            return Err(read_only_error());
+        }
         let snapshot = self.statement_snapshot()?;
-        self.tx = Some(TxState::new(IsolationLevel::ReadCommitted, snapshot, false));
+        self.tx = Some(TxState::new(
+            IsolationLevel::ReadCommitted,
+            false,
+            snapshot,
+            false,
+        ));
         let res = f(self);
         self.keep_pending_locks(res.is_ok());
         let Some(tx) = self.tx.take() else {
@@ -1308,6 +1388,9 @@ impl Session {
         if is_write_stmt && self.is_as_of_pinned() {
             return Err(pinned_error());
         }
+        if is_write_stmt && self.is_read_only_tx() {
+            return Err(read_only_error());
+        }
         if let Some(tx) = &mut self.tx {
             tx.used |= !matches!(stmt, Statement::Set { .. } | Statement::Show { .. });
         }
@@ -1328,6 +1411,27 @@ impl Session {
                         .unwrap_or_else(|| "latest".into())
                 } else if lower == "kvist.track_reads" {
                     if self.is_tracking_reads() {
+                        "on".into()
+                    } else {
+                        "off".into()
+                    }
+                } else if lower == "transaction_isolation" {
+                    let iso = self
+                        .tx
+                        .as_ref()
+                        .map(|tx| tx.isolation)
+                        .unwrap_or_else(|| self.default_isolation_level());
+                    isolation_name(iso).into()
+                } else if lower == "default_transaction_isolation" {
+                    isolation_name(self.default_isolation_level()).into()
+                } else if lower == "transaction_read_only" {
+                    if self.is_read_only_tx() {
+                        "on".into()
+                    } else {
+                        "off".into()
+                    }
+                } else if lower == "default_transaction_read_only" {
+                    if self.default_read_only() {
                         "on".into()
                     } else {
                         "off".into()
@@ -1435,6 +1539,27 @@ impl Session {
         }
     }
 
+    fn default_isolation_level(&self) -> IsolationLevel {
+        self.settings
+            .get("default_transaction_isolation")
+            .and_then(|s| parse_isolation_level(s))
+            .unwrap_or(IsolationLevel::ReadCommitted)
+    }
+
+    fn default_read_only(&self) -> bool {
+        self.settings
+            .get("default_transaction_read_only")
+            .and_then(|s| parse_bool_setting(s.trim().trim_matches('\'')).ok())
+            .unwrap_or(false)
+    }
+
+    fn is_read_only_tx(&self) -> bool {
+        self.tx
+            .as_ref()
+            .map(|tx| tx.read_only)
+            .unwrap_or_else(|| self.default_read_only())
+    }
+
     fn exec_set(&mut self, name: &str, value: &str, is_local: bool) -> SqlResult<QueryResult> {
         // PostgreSQL semantics: `SET LOCAL` outside a transaction block is a no-op
         // (never leaks to session state on pooled connections!).
@@ -1444,21 +1569,67 @@ impl Session {
         let lower = name.to_ascii_lowercase();
         let clean = value.trim().trim_matches('\'').trim();
         match lower.as_str() {
+            "characteristics" => {
+                // `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL ..., READ ONLY/WRITE`
+                let lower_val = clean.to_ascii_lowercase();
+                if let Some(iso) = parse_isolation_level(&lower_val) {
+                    self.settings.insert(
+                        "default_transaction_isolation".into(),
+                        isolation_name(iso).into(),
+                    );
+                }
+                if lower_val.contains("read only") {
+                    self.settings
+                        .insert("default_transaction_read_only".into(), "on".into());
+                } else if lower_val.contains("read write") {
+                    self.settings
+                        .insert("default_transaction_read_only".into(), "off".into());
+                }
+                return Ok(QueryResult::empty("SET"));
+            }
             "transaction" => {
-                let level = clean.to_ascii_lowercase();
-                let isolation = if level.contains("serializable") {
-                    IsolationLevel::Serializable
-                } else if level.contains("repeatable read") {
-                    IsolationLevel::RepeatableRead
-                } else if level.contains("read committed") || level.contains("read uncommitted") {
-                    IsolationLevel::ReadCommitted
-                } else {
-                    return Ok(QueryResult::empty("SET"));
-                };
-                if let Some(tx) = self.tx.as_mut()
+                let lower_val = clean.to_ascii_lowercase();
+                if let Some(isolation) = parse_isolation_level(&lower_val)
+                    && let Some(tx) = self.tx.as_mut()
                     && tx.isolation != isolation
                 {
-                    // Earlier reads were not tracked for the new level.
+                    if tx.used {
+                        return Err(SqlError::Pg {
+                            code: "25001",
+                            message:
+                                "SET TRANSACTION ISOLATION LEVEL must be called before any query"
+                                    .into(),
+                        });
+                    }
+                    tx.isolation = isolation;
+                }
+                let ro_change = if lower_val.contains("read only") {
+                    Some(true)
+                } else if lower_val.contains("read write") {
+                    Some(false)
+                } else {
+                    None
+                };
+                if let Some(ro) = ro_change
+                    && let Some(tx) = self.tx.as_mut()
+                    && tx.read_only != ro
+                {
+                    if tx.used {
+                        return Err(SqlError::Pg {
+                            code: "25001",
+                            message: "SET TRANSACTION READ ONLY/WRITE must be called before any query"
+                                .into(),
+                        });
+                    }
+                    tx.read_only = ro;
+                }
+                return Ok(QueryResult::empty("SET"));
+            }
+            "transaction_isolation" => {
+                if let Some(isolation) = parse_isolation_level(clean)
+                    && let Some(tx) = self.tx.as_mut()
+                    && tx.isolation != isolation
+                {
                     if tx.used {
                         return Err(SqlError::Pg {
                             code: "25001",
@@ -1470,6 +1641,64 @@ impl Session {
                     tx.isolation = isolation;
                 }
                 return Ok(QueryResult::empty("SET"));
+            }
+            "transaction_read_only" => {
+                let ro = parse_bool_setting(clean)?;
+                if let Some(tx) = self.tx.as_mut()
+                    && tx.read_only != ro
+                {
+                    if tx.used {
+                        return Err(SqlError::Pg {
+                            code: "25001",
+                            message: "SET TRANSACTION READ ONLY must be called before any query"
+                                .into(),
+                        });
+                    }
+                    tx.read_only = ro;
+                }
+                return Ok(QueryResult::empty("SET"));
+            }
+            "default_transaction_isolation" => {
+                if !clean.eq_ignore_ascii_case("default") {
+                    let Some(iso) = parse_isolation_level(clean) else {
+                        return Err(SqlError::invalid_value(format!(
+                            "invalid value for parameter \"default_transaction_isolation\": \"{clean}\""
+                        )));
+                    };
+                    let old = self.settings.insert(
+                        "default_transaction_isolation".into(),
+                        isolation_name(iso).into(),
+                    );
+                    if let Some(tx) = self.tx.as_mut() {
+                        if is_local {
+                            tx.local_settings
+                                .push(("default_transaction_isolation".into(), old));
+                        } else {
+                            tx.local_settings
+                                .retain(|(n, _)| n != "default_transaction_isolation");
+                        }
+                    }
+                    return Ok(QueryResult::empty("SET"));
+                }
+            }
+            "default_transaction_read_only" => {
+                if !clean.eq_ignore_ascii_case("default") {
+                    let ro = parse_bool_setting(clean)?;
+                    let old = self.settings.insert(
+                        "default_transaction_read_only".into(),
+                        if ro { "on" } else { "off" }.into(),
+                    );
+                    if let Some(tx) = self.tx.as_mut() {
+                        if is_local {
+                            tx.local_settings
+                                .push(("default_transaction_read_only".into(), old));
+                        } else {
+                            tx.local_settings
+                                .retain(|(n, _)| n != "default_transaction_read_only");
+                        }
+                    }
+                    return Ok(QueryResult::empty("SET"));
+                }
             }
             "kvist.branch" => {
                 return Err(SqlError::feature_not_supported(
@@ -1557,6 +1786,9 @@ impl Session {
         self.keep_pending_locks(true);
         if self.is_as_of_pinned() {
             return Err(pinned_error());
+        }
+        if self.is_read_only_tx() {
+            return Err(read_only_error());
         }
         if self.tx.is_some() {
             return self.stage(batch, effects, db_prefix);
@@ -2059,15 +2291,16 @@ impl Session {
 
         drop(ov);
         drop(base);
-        self.commit_or_stage(total_wb, effects)?;
-        self.returning(
+        let qr = self.returning(
             schema,
             &ins.returning,
             &returned_rows,
             params,
             "INSERT 0",
             affected,
-        )
+        )?;
+        self.commit_or_stage(total_wb, effects)?;
+        Ok(qr)
     }
 
     /// Result of a writing statement.
@@ -2505,15 +2738,16 @@ impl Session {
 
         drop(ov);
         drop(base);
-        self.commit_or_stage(total_wb, effects)?;
-        self.returning(
+        let qr = self.returning(
             &schema,
             &upd.returning,
             &returned_rows,
             params,
             "UPDATE",
             affected,
-        )
+        )?;
+        self.commit_or_stage(total_wb, effects)?;
+        Ok(qr)
     }
 
     fn exec_delete(&mut self, del: &DeleteStmt, params: &[Value]) -> SqlResult<QueryResult> {
@@ -2579,15 +2813,16 @@ impl Session {
 
         drop(ov);
         drop(base);
-        self.commit_or_stage(total_wb, effects)?;
-        self.returning(
+        let qr = self.returning(
             &schema,
             &del.returning,
             &returned_rows,
             params,
             "DELETE",
             affected,
-        )
+        )?;
+        self.commit_or_stage(total_wb, effects)?;
+        Ok(qr)
     }
 
     /// Rows to update or delete, each followed by the first matching row of `FROM` / `USING`.
@@ -2639,6 +2874,7 @@ impl Session {
         let candidates = scan_table_candidates(
             &base,
             schema,
+            alias,
             // The planner only knows about conditions on this table.
             where_clause.filter(|_| others.is_none()),
             &[],
@@ -2925,6 +3161,7 @@ impl Session {
             step_ctes.insert(cte_key.clone(), (cols.clone(), working));
             // Subqueries may read the working table, which is different every time.
             self.subquery_cache.borrow_mut().clear();
+            self.in_subquery_cache.borrow_mut().clear();
             (_, working, _) = self.exec_set_expr(rec_expr, params, &step_ctes, &[], None)?;
             working.retain(&mut is_new);
             all_rows.extend_from_slice(&working);
@@ -3473,6 +3710,10 @@ impl Session {
                 Ok((lcols, out, None))
             }
             SetExpr::Select(sel) => self.exec_select(sel, params, ctes, order_by, limit_hint),
+            SetExpr::Query(q) => {
+                let qr = self.exec_query_with_ctes(q, params, ctes)?;
+                Ok((qr.columns, qr.rows, None))
+            }
         }
     }
 
@@ -4143,6 +4384,13 @@ impl Session {
             });
             let can_pushdown_left =
                 !sel.joins.is_empty() && sel.joins.iter().all(|j| j.join_type == JoinType::Inner);
+            // Resolve bare ORDER BY aliases against the projection list before scan planning so
+            // `SELECT v AS id FROM t ORDER BY id LIMIT 1` never pushes LIMIT down on `t.id`.
+            let scan_order_by: Vec<OrderByExpr> = if can_use_order_limit_hint {
+                resolve_scan_order_by(order_by, &sel.projection)
+            } else {
+                Vec::new()
+            };
             let (mut names, mut types, mut cur_rows) = if can_pushdown_left
                 && let Some(fast_l) = self.try_streaming_filtered_scan(
                     &sel.from[0],
@@ -4161,7 +4409,7 @@ impl Session {
                         None
                     },
                     if can_use_order_limit_hint {
-                        order_by
+                        &scan_order_by
                     } else {
                         &[]
                     },
@@ -4175,7 +4423,7 @@ impl Session {
                 )?
             };
 
-            for join in &sel.joins {
+            for (join_idx, join) in sel.joins.iter().enumerate() {
                 let is_lateral = matches!(
                     &join.right,
                     TableFactor::Subquery { lateral: true, .. }
@@ -4191,7 +4439,14 @@ impl Session {
                     continue;
                 }
 
+                // Never push WHERE filters or equijoins below a subsequent RIGHT or FULL join,
+                // which would later re-introduce rows that WHERE was supposed to eliminate.
+                let has_later_right_or_full = sel.joins[join_idx + 1..]
+                    .iter()
+                    .any(|j| matches!(j.join_type, JoinType::Right | JoinType::Full));
+
                 let (rnames, rtypes, rrows) = if join.join_type == JoinType::Inner
+                    && !has_later_right_or_full
                     && join.using.is_empty()
                     && let Some(fast_r) = self.try_streaming_filtered_scan(
                         &join.right,
@@ -4204,9 +4459,38 @@ impl Session {
                 } else {
                     self.scan_table_factor(&join.right, None, &[], None, params, ctes)?
                 };
+                // For comma joins (Cross) and Inner joins with no later RIGHT/FULL join, extract
+                // WHERE equi-join predicates (`a.k = b.k`) into the hash join for O(N+M) speed!
+                let mut extra_eq_pairs = Vec::new();
+                if matches!(join.join_type, JoinType::Inner | JoinType::Cross)
+                    && !has_later_right_or_full
+                    && join.using.is_empty()
+                {
+                    for (ci, c_expr) in conjuncts.iter().enumerate() {
+                        if used_conjuncts[ci] {
+                            continue;
+                        }
+                        if let Expr::Binary {
+                            left,
+                            op: BinaryOp::Eq,
+                            right,
+                        } = c_expr
+                            && let Some(pair) = resolve_equi_join_cols(&names, &rnames, left, right)
+                        {
+                            extra_eq_pairs.push(pair);
+                            used_conjuncts[ci] = true;
+                        }
+                    }
+                }
                 let right = (rnames, rtypes, rrows);
-                (names, types, cur_rows) =
-                    self.apply_join((names, types, cur_rows), right, join, params, ctes)?;
+                (names, types, cur_rows) = self.apply_join_with_extra(
+                    (names, types, cur_rows),
+                    right,
+                    join,
+                    &extra_eq_pairs,
+                    params,
+                    ctes,
+                )?;
             }
             (names, types, cur_rows)
         };
@@ -4354,6 +4638,18 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Relation> {
+        self.apply_join_with_extra(left, right, join, &[], params, ctes)
+    }
+
+    fn apply_join_with_extra(
+        &self,
+        left: Relation,
+        right: Relation,
+        join: &Join,
+        extra_eq_pairs: &[(usize, usize)],
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Relation> {
         let (mut names, mut types, mut cur_rows) = left;
         let (rnames, rtypes, rrows) = right;
         let lwidth = names.len();
@@ -4409,26 +4705,46 @@ impl Session {
         };
         let effective_on = join.on.as_ref().or(synth_using_on.as_ref());
 
-        // Check for Equi-Join fast path -> Vectorized Hash Join (1,024-row batches)!
+        // Check for single- or multi-key Equi-Join fast path -> Vectorized Hash Join!
+        let mut eq_pairs: Vec<(usize, usize)> = extra_eq_pairs.to_vec();
+        let mut residual_on: Vec<&Expr> = Vec::new();
+        if let Some(on_expr) = effective_on {
+            let mut on_conjuncts = Vec::new();
+            split_and_conjuncts(on_expr, &mut on_conjuncts);
+            for c in on_conjuncts {
+                if let Expr::Binary {
+                    left,
+                    op: BinaryOp::Eq,
+                    right,
+                } = c
+                    && let Some(pair) = resolve_equi_join_cols(&names, &rnames, left, right)
+                {
+                    if !eq_pairs.contains(&pair) {
+                        eq_pairs.push(pair);
+                    }
+                } else {
+                    residual_on.push(c);
+                }
+            }
+        }
+        let eff_join_type = if join.join_type == JoinType::Cross && !eq_pairs.is_empty() {
+            JoinType::Inner
+        } else {
+            join.join_type
+        };
+        let can_hash_join = !eq_pairs.is_empty()
+            && !matches!(eff_join_type, JoinType::Cross)
+            && (residual_on.is_empty() || eff_join_type == JoinType::Inner);
+
         let mut used_hash_join = false;
-        if let Some(Expr::Binary {
-            left,
-            op: BinaryOp::Eq,
-            right,
-        }) = effective_on
-            && let (Some((li, ri)), true) = (
-                resolve_equi_join_cols(&names, &rnames, left, right),
-                !matches!(join.join_type, JoinType::Cross),
-            )
-        {
-            cur_rows = vectorized_hash_join(
+        if can_hash_join {
+            cur_rows = vectorized_hash_join_multi(
                 &cur_rows,
                 &rrows,
-                li,
-                ri,
+                &eq_pairs,
                 lwidth,
                 rwidth,
-                join.join_type,
+                eff_join_type,
                 &self.interrupt,
             )?;
             used_hash_join = true;
@@ -4440,7 +4756,31 @@ impl Session {
         if let Some(on) = &join.on {
             check_unambiguous(on, &names)?;
         }
-        if !used_hash_join {
+        if used_hash_join {
+            if !residual_on.is_empty() {
+                let mut kept = Vec::with_capacity(cur_rows.len());
+                for r in cur_rows {
+                    self.interrupt.tick()?;
+                    let env = RowEnv {
+                        col_names: &names,
+                        values: &r,
+                        params,
+                        active_branch: &self.branch,
+                    };
+                    let mut ok = true;
+                    for pred in &residual_on {
+                        if self.eval_expr_full(pred, &env, ctes)?.as_bool()? != Some(true) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        kept.push(r);
+                    }
+                }
+                cur_rows = kept;
+            }
+        } else {
             cur_rows = self.nested_loop_join(
                 &cur_rows,
                 &rrows,
@@ -4827,11 +5167,23 @@ impl Session {
 
                 let tbl = resolve_table_in_search_path(&scoped_view, schema.as_deref(), name, &sp)?
                     .ok_or_else(|| SqlError::undefined_table(name))?;
+                // Bind outer-row column values (for correlated subqueries / LATERAL) into literals
+                // so `plan_table_scan` can use PK/secondary indexes instead of O(N*M) SeqScans.
+                let substituted_where = where_clause.and_then(|w| {
+                    let outer = self.outer_scope.borrow();
+                    if outer.is_empty() {
+                        None
+                    } else {
+                        Some(bind_outer_refs(w, &tbl, alias.as_deref(), &outer))
+                    }
+                });
+                let effective_where = substituted_where.as_ref().or(where_clause);
                 let mut was_full_scan = false;
                 let scanned = scan_table_candidates(
                     &scoped_view,
                     &tbl,
-                    where_clause,
+                    alias.as_deref(),
+                    effective_where,
                     order_by,
                     limit_hint,
                     params,
@@ -5034,12 +5386,68 @@ impl Session {
                 if v.is_null() && !qr.rows.is_empty() {
                     return Ok(Value::Null);
                 }
+                // Fast O(1) hash probe for uncorrelated `IN (SELECT ...)` subqueries!
+                let is_uncorrelated = self
+                    .subquery_cache
+                    .borrow()
+                    .get(&subquery.id)
+                    .is_some_and(|e| e.is_some());
+                if is_uncorrelated && !qr.rows.is_empty() {
+                    let cached_set = {
+                        let existing = self.in_subquery_cache.borrow().get(&subquery.id).cloned();
+                        if let Some(s) = existing {
+                            s
+                        } else {
+                            let keys = JoinKeys::new(
+                                qr.rows
+                                    .iter()
+                                    .filter_map(|r| r.first())
+                                    .filter(|x| !x.is_null()),
+                            );
+                            let mut set = HashSet::with_capacity(qr.rows.len());
+                            let mut saw_null = false;
+                            for r in &qr.rows {
+                                match r.first() {
+                                    Some(item) if !item.is_null() => {
+                                        set.insert(keys.key(item));
+                                    }
+                                    _ => saw_null = true,
+                                }
+                            }
+                            let arc = Arc::new((keys, set, saw_null));
+                            self.in_subquery_cache
+                                .borrow_mut()
+                                .insert(subquery.id, Arc::clone(&arc));
+                            arc
+                        }
+                    };
+                    let (ref keys, ref set, saw_null) = *cached_set;
+                    let probe_compatible = !v.is_null()
+                        && (set.is_empty()
+                            || qr
+                                .rows
+                                .iter()
+                                .find_map(|r| r.first().filter(|x| !x.is_null()))
+                                .is_some_and(|sample| {
+                                    std::mem::discriminant(sample) == std::mem::discriminant(&v)
+                                }));
+                    if probe_compatible {
+                        if set.contains(&keys.key(&v)) {
+                            return Ok(Value::Bool(!negated));
+                        }
+                        return Ok(if saw_null {
+                            Value::Null
+                        } else {
+                            Value::Bool(*negated)
+                        });
+                    }
+                }
                 let mut saw_null = false;
                 for r in &qr.rows {
                     let item = r.first().cloned().unwrap_or(Value::Null);
                     if item.is_null() {
                         saw_null = true;
-                    } else if v == item {
+                    } else if v.cmp_sql(&item) == Some(Ordering::Equal) {
                         return Ok(Value::Bool(!negated));
                     }
                 }
@@ -5234,6 +5642,7 @@ impl Session {
                         let (is_two, key) = advisory_lock_key_from_vals(&vals)?;
                         Ok(Value::Bool(self.store.try_advisory_lock(
                             self.session_id,
+                            &self.branch,
                             &self.database,
                             is_two,
                             key,
@@ -5243,6 +5652,7 @@ impl Session {
                         let (is_two, key) = advisory_lock_key_from_vals(&vals)?;
                         Ok(Value::Bool(self.store.advisory_unlock(
                             self.session_id,
+                            &self.branch,
                             &self.database,
                             is_two,
                             key,
@@ -5261,6 +5671,7 @@ impl Session {
                         let (is_two, key) = advisory_lock_key_from_vals(&vals)?;
                         let ok = self.store.try_advisory_lock_xact(
                             self.session_id,
+                            &self.branch,
                             &self.database,
                             is_two,
                             key,
@@ -5421,7 +5832,10 @@ impl Session {
                         Ok(v.as_bool()?.map(|b| Value::Bool(!b)).unwrap_or(Value::Null))
                     }
                     UnaryOp::Neg => match v {
-                        Value::Int64(i) => Ok(Value::Int64(-i)),
+                        Value::Int64(i) => i
+                            .checked_neg()
+                            .map(Value::Int64)
+                            .ok_or_else(|| SqlError::out_of_range("bigint")),
                         Value::Float64(f) => Ok(Value::Float64(-f)),
                         Value::Numeric(n) => Ok(Value::Numeric(n.neg())),
                         Value::Interval(iv) => Ok(Value::Interval(iv.neg())),
@@ -5436,7 +5850,7 @@ impl Session {
 
     fn advisory_lock(&self, is_two_key: bool, key: i64, is_xact: bool) -> SqlResult<()> {
         let keep_waiting = self.interrupt.while_waiting();
-        let lock = (self.database.as_str(), is_two_key, key);
+        let lock = (self.branch.as_str(), self.database.as_str(), is_two_key, key);
         (self.store).advisory_lock(self.session_id, lock, is_xact, keep_waiting)
     }
 
@@ -6237,6 +6651,7 @@ impl Session {
 fn scan_table_candidates(
     view: &dyn KvView,
     schema: &TableSchema,
+    alias: Option<&str>,
     where_clause: Option<&Expr>,
     order_by: &[OrderByExpr],
     limit_hint: Option<usize>,
@@ -6244,7 +6659,7 @@ fn scan_table_candidates(
     branch: &str,
     was_full_scan: &mut bool,
 ) -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
-    let plan = plan_table_scan(schema, where_clause, order_by, limit_hint);
+    let plan = plan_table_scan(schema, alias, where_clause, order_by, limit_hint);
     let env = RowEnv::empty(params, branch);
 
     match plan {
@@ -6368,17 +6783,22 @@ fn scan_table_candidates(
             k,
             ..
         } => {
+            if where_clause.is_some() {
+                // Selective WHERE predicates can eliminate all top-K ANN candidates; scan all
+                // table rows so WHERE + exact distance ORDER BY LIMIT never misses live matches.
+                *was_full_scan = true;
+                let raw = view.kv_scan_prefix(&row_prefix(schema.id))?;
+                let mut out = Vec::with_capacity(raw.len());
+                for (rk, rv) in raw {
+                    out.push((rk, decode_row(&rv)?));
+                }
+                return Ok(out);
+            }
             let qv = eval_expr(&query_expr, &env)?.cast_to(&DataType::Vector(0))?;
             let Value::Vector(vec) = qv else {
                 return Ok(Vec::new());
             };
-            // Fetch extra candidates if WHERE clause may filter some out
-            let fetch_k = if where_clause.is_some() {
-                (k * 4).max(32)
-            } else {
-                k
-            };
-            let hits = hnsw_search(view, schema.id, index_id, &vec, fetch_k, metric)?;
+            let hits = hnsw_search(view, schema.id, index_id, &vec, k, metric)?;
             let mut out = Vec::with_capacity(hits.len());
             for (rk, _) in hits {
                 if let Some(rv) = view.kv_get(&rk)? {
@@ -6393,13 +6813,17 @@ fn scan_table_candidates(
             k,
             ..
         } => {
+            if where_clause.is_some() {
+                *was_full_scan = true;
+                let raw = view.kv_scan_prefix(&row_prefix(schema.id))?;
+                let mut out = Vec::with_capacity(raw.len());
+                for (rk, rv) in raw {
+                    out.push((rk, decode_row(&rv)?));
+                }
+                return Ok(out);
+            }
             let q = eval_expr(&query_expr, &env)?.to_pg_text();
-            let fetch_k = if where_clause.is_some() {
-                (k * 4).max(32)
-            } else {
-                k
-            };
-            let hits = fts_bm25_search(view, schema.id, index_id, &q, fetch_k)?;
+            let hits = fts_bm25_search(view, schema.id, index_id, &q, k)?;
             let mut out = Vec::with_capacity(hits.len());
             for (rk, _) in hits {
                 if let Some(rv) = view.kv_get(&rk)? {
@@ -6668,6 +7092,7 @@ fn set_expr_references_table(se: &SetExpr, target: &str) -> bool {
         | SetExpr::Except { left, right, .. } => {
             set_expr_references_table(left, target) || set_expr_references_table(right, target)
         }
+        SetExpr::Query(q) => set_expr_references_table(&q.body, target),
         SetExpr::Values(_) => false,
     }
 }
@@ -6682,12 +7107,21 @@ fn table_factor_references(tf: &TableFactor, target: &str) -> bool {
     }
 }
 
-/// Convert a value to a column's type, including `NUMERIC(precision, scale)`.
+/// Convert a value to a column's type, including `NUMERIC(precision, scale)` and `VARCHAR(n)`.
 pub(crate) fn coerce_column_value(val: Value, col: &ColumnDef) -> SqlResult<Value> {
     if val.is_null() {
         return Ok(Value::Null);
     }
     let casted = val.into_type(&col.data_type)?;
+    if let Value::Text(ref s) = casted
+        && let Some(max_len) = col.char_max_length
+        && s.chars().count() > max_len as usize
+    {
+        return Err(SqlError::Pg {
+            code: "22001",
+            message: format!("value too long for type character varying({max_len})"),
+        });
+    }
     if let Value::Numeric(ref n) = casted
         && (col.numeric_precision.is_some() || col.numeric_scale.is_some())
     {
@@ -6697,6 +7131,125 @@ pub(crate) fn coerce_column_value(val: Value, col: &ColumnDef) -> SqlResult<Valu
         )?));
     }
     Ok(casted)
+}
+
+/// Resolve bare `ORDER BY` aliases against projection items before physical scan planning so
+/// `SELECT v AS id FROM t ORDER BY id LIMIT 1` plans against `v`, not the shadowed column `id`.
+fn resolve_scan_order_by(
+    order_by: &[OrderByExpr],
+    projection: &[SelectItem],
+) -> Vec<OrderByExpr> {
+    order_by
+        .iter()
+        .map(|ob| {
+            let resolved = match &ob.expr {
+                Expr::Identifier(name) => projection
+                    .iter()
+                    .find_map(|item| match item {
+                        SelectItem::Expr {
+                            expr,
+                            alias: Some(a),
+                        } if a.eq_ignore_ascii_case(name) => Some(expr.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| ob.expr.clone()),
+                Expr::Literal(Value::Int64(pos)) if *pos >= 1 => {
+                    let idx = (*pos - 1) as usize;
+                    match projection.get(idx) {
+                        Some(SelectItem::Expr { expr, .. }) => expr.clone(),
+                        _ => ob.expr.clone(),
+                    }
+                }
+                _ => ob.expr.clone(),
+            };
+            OrderByExpr {
+                expr: resolved,
+                asc: ob.asc,
+                nulls_first: ob.nulls_first,
+            }
+        })
+        .collect()
+}
+
+/// Substitute bound outer-scope column values into `expr` (leaving references to `schema`/`alias`
+/// untouched) so the physical planner can use indexes for correlated subqueries (`WHERE o.uid = u.id`).
+fn bind_outer_refs(
+    expr: &Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    outer: &OuterScopeStack,
+) -> Expr {
+    if extract_col_for_scan(expr, schema, alias).is_some() {
+        return expr.clone();
+    }
+    let lookup_outer = |qual: Option<&str>, col: &str| -> Option<Value> {
+        for (names, vals) in outer.iter().rev() {
+            let mut found = None;
+            let mut count = 0usize;
+            for ((t, c), v) in names.iter().zip(vals.iter()) {
+                let name_ok = c.eq_ignore_ascii_case(col);
+                let qual_ok = match qual {
+                    Some(q) => t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(q)),
+                    None => true,
+                };
+                if name_ok && qual_ok {
+                    found = Some(v.clone());
+                    count += 1;
+                }
+            }
+            if count == 1 {
+                return found;
+            }
+            if count > 1 {
+                return None;
+            }
+        }
+        None
+    };
+    match expr {
+        Expr::Identifier(c) => lookup_outer(None, c)
+            .filter(|v| !v.is_null())
+            .map(Expr::Literal)
+            .unwrap_or_else(|| expr.clone()),
+        Expr::CompoundIdent(parts) if parts.len() == 2 => {
+            lookup_outer(Some(&parts[0]), &parts[1])
+                .filter(|v| !v.is_null())
+                .map(Expr::Literal)
+                .unwrap_or_else(|| expr.clone())
+        }
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(bind_outer_refs(left, schema, alias, outer)),
+            op: *op,
+            right: Box::new(bind_outer_refs(right, schema, alias, outer)),
+        },
+        Expr::Unary { op, expr: inner } => Expr::Unary {
+            op: *op,
+            expr: Box::new(bind_outer_refs(inner, schema, alias, outer)),
+        },
+        Expr::Cast {
+            expr: inner,
+            data_type,
+            numeric_precision,
+            numeric_scale,
+        } => Expr::Cast {
+            expr: Box::new(bind_outer_refs(inner, schema, alias, outer)),
+            data_type: data_type.clone(),
+            numeric_precision: *numeric_precision,
+            numeric_scale: *numeric_scale,
+        },
+        Expr::Between {
+            expr: e,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            expr: Box::new(bind_outer_refs(e, schema, alias, outer)),
+            low: Box::new(bind_outer_refs(low, schema, alias, outer)),
+            high: Box::new(bind_outer_refs(high, schema, alias, outer)),
+            negated: *negated,
+        },
+        _ => expr.clone(),
+    }
 }
 
 /// Evaluate an index expression or predicate.

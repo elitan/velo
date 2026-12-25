@@ -265,6 +265,28 @@ impl Session {
 
     // ---- Tables ----
 
+    fn validate_column_type(&self, col: &ColumnDef) -> SqlResult<()> {
+        let Some(ref td) = col.type_display else {
+            return Ok(());
+        };
+        let sp = self.search_path();
+        let exists = self.with_view(|v| {
+            for s in &sp {
+                if load_enum_in_schema(v, s, td)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })?;
+        if !exists {
+            return Err(SqlError::Pg {
+                code: "42704",
+                message: format!("type \"{td}\" does not exist"),
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn exec_create_table(&mut self, ct: &CreateTableStmt) -> SqlResult<QueryResult> {
         let mut effects = Effects::default();
         let in_schema = self.schema_for_new(ct.schema.as_deref(), &mut effects)?;
@@ -273,6 +295,9 @@ impl Session {
                 return Ok(QueryResult::empty("CREATE TABLE"));
             }
             return Err(SqlError::duplicate_table(&ct.name));
+        }
+        for col in &ct.columns {
+            self.validate_column_type(col)?;
         }
         let mut wb = WriteBatch::new(&self.branch)
             .with_message(format!("CREATE TABLE {in_schema}.{}", ct.name));
@@ -355,6 +380,7 @@ impl Session {
         }
         let effects = Effects {
             scanned: dropped.iter().map(|t| t.id).collect(),
+            rekeyed: dropped.iter().map(|t| t.id).collect(),
             ..Effects::default()
         };
         self.commit_or_stage(wb, effects)?;
@@ -576,6 +602,7 @@ impl Session {
                 numeric_precision,
                 numeric_scale,
                 type_display,
+                char_max_length,
                 using,
             } => {
                 let c = column(schema, name)?;
@@ -584,6 +611,8 @@ impl Session {
                 col.numeric_precision = *numeric_precision;
                 col.numeric_scale = *numeric_scale;
                 col.type_display.clone_from(type_display);
+                col.char_max_length = *char_max_length;
+                self.validate_column_type(&col)?;
                 self.change_column_type(wb, effects, schema, c, col, using.as_ref(), params)
             }
         }
@@ -597,6 +626,7 @@ impl Session {
         col: &ColumnDef,
         params: &[Value],
     ) -> SqlResult<()> {
+        self.validate_column_type(col)?;
         if col.primary_key && !schema.primary_key.is_empty() {
             return Err(multiple_primary_keys(schema));
         }

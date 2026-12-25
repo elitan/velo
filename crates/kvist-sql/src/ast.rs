@@ -108,6 +108,7 @@ pub enum Statement {
     Delete(DeleteStmt),
     Begin {
         isolation: Option<IsolationLevel>,
+        read_only: Option<bool>,
     },
     Commit,
     Rollback {
@@ -166,6 +167,8 @@ pub struct ColumnDef {
     pub numeric_scale: Option<u16>,
     #[serde(default)]
     pub type_display: Option<String>,
+    #[serde(default)]
+    pub char_max_length: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -249,6 +252,7 @@ pub enum AlterTableAction {
         numeric_precision: Option<u16>,
         numeric_scale: Option<u16>,
         type_display: Option<String>,
+        char_max_length: Option<u32>,
         using: Option<Expr>,
     },
     AddConstraint(TableConstraint),
@@ -402,6 +406,7 @@ impl Default for QueryId {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SetExpr {
     Select(Box<SelectStmt>),
+    Query(Box<Query>),
     Union {
         left: Box<SetExpr>,
         right: Box<SetExpr>,

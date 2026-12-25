@@ -483,26 +483,26 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
             &rv.to_pg_text(),
             true,
         ))),
-        BinaryOp::RegexMatch => Ok(Value::Bool(pg_regex_match(
+        BinaryOp::RegexMatch => Ok(Value::Bool(crate::regex_engine::pg_regex_match(
             &lv.to_pg_text(),
             &rv.to_pg_text(),
             false,
-        ))),
-        BinaryOp::RegexIMatch => Ok(Value::Bool(pg_regex_match(
+        )?)),
+        BinaryOp::RegexIMatch => Ok(Value::Bool(crate::regex_engine::pg_regex_match(
             &lv.to_pg_text(),
             &rv.to_pg_text(),
             true,
-        ))),
-        BinaryOp::RegexNotMatch => Ok(Value::Bool(!pg_regex_match(
+        )?)),
+        BinaryOp::RegexNotMatch => Ok(Value::Bool(!crate::regex_engine::pg_regex_match(
             &lv.to_pg_text(),
             &rv.to_pg_text(),
             false,
-        ))),
-        BinaryOp::RegexNotIMatch => Ok(Value::Bool(!pg_regex_match(
+        )?)),
+        BinaryOp::RegexNotIMatch => Ok(Value::Bool(!crate::regex_engine::pg_regex_match(
             &lv.to_pg_text(),
             &rv.to_pg_text(),
             true,
-        ))),
+        )?)),
         BinaryOp::JsonGet => {
             let j = match lv.cast_to(&DataType::Jsonb)? {
                 Value::Jsonb(v) => v,
@@ -704,10 +704,16 @@ fn ts_range() -> SqlError {
 }
 
 fn shift_date(d: i32, days: Option<i64>) -> SqlResult<Value> {
-    days.and_then(|n| i32::try_from(n).ok())
-        .and_then(|n| d.checked_add(n))
-        .map(Value::Date)
-        .ok_or_else(|| SqlError::out_of_range("date"))
+    let total = days
+        .and_then(|n| (d as i64).checked_add(n))
+        .and_then(|sum| i32::try_from(sum).ok())
+        .filter(|&sum| {
+            let base = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+            base.checked_add_signed(chrono::Duration::days(sum as i64))
+                .is_some()
+        })
+        .ok_or_else(|| SqlError::out_of_range("date"))?;
+    Ok(Value::Date(total))
 }
 
 /// An untyped literal next to an array is an array of the same type.
@@ -857,13 +863,57 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             Value::Bytea(b) => Ok(Value::Int64(b.len() as i64)),
             other => Ok(Value::Int64(other.to_pg_text().len() as i64)),
         },
-        "trim" | "btrim" => Ok(map_text(eval_arg(args, 0, env)?, |s| s.trim().to_string())),
-        "ltrim" => Ok(map_text(eval_arg(args, 0, env)?, |s| {
-            s.trim_start().to_string()
-        })),
-        "rtrim" => Ok(map_text(eval_arg(args, 0, env)?, |s| {
-            s.trim_end().to_string()
-        })),
+        "trim" | "btrim" => {
+            let s = eval_arg(args, 0, env)?;
+            if args.len() >= 2 {
+                let chars = eval_arg(args, 1, env)?;
+                if s.is_null() || chars.is_null() {
+                    return Ok(Value::Null);
+                }
+                let set: Vec<char> = chars.to_pg_text().chars().collect();
+                Ok(Value::Text(
+                    s.to_pg_text()
+                        .trim_matches(|c| set.contains(&c))
+                        .to_string(),
+                ))
+            } else {
+                Ok(map_text(s, |st| st.trim().to_string()))
+            }
+        }
+        "ltrim" => {
+            let s = eval_arg(args, 0, env)?;
+            if args.len() >= 2 {
+                let chars = eval_arg(args, 1, env)?;
+                if s.is_null() || chars.is_null() {
+                    return Ok(Value::Null);
+                }
+                let set: Vec<char> = chars.to_pg_text().chars().collect();
+                Ok(Value::Text(
+                    s.to_pg_text()
+                        .trim_start_matches(|c| set.contains(&c))
+                        .to_string(),
+                ))
+            } else {
+                Ok(map_text(s, |st| st.trim_start().to_string()))
+            }
+        }
+        "rtrim" => {
+            let s = eval_arg(args, 0, env)?;
+            if args.len() >= 2 {
+                let chars = eval_arg(args, 1, env)?;
+                if s.is_null() || chars.is_null() {
+                    return Ok(Value::Null);
+                }
+                let set: Vec<char> = chars.to_pg_text().chars().collect();
+                Ok(Value::Text(
+                    s.to_pg_text()
+                        .trim_end_matches(|c| set.contains(&c))
+                        .to_string(),
+                ))
+            } else {
+                Ok(map_text(s, |st| st.trim_end().to_string()))
+            }
+        }
         "concat" => {
             let mut out = String::new();
             for a in args {
@@ -920,31 +970,77 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         }
         "left" => {
             let s = eval_arg(args, 0, env)?;
-            let n = eval_arg(args, 1, env)?.as_i64()?.unwrap_or(0).max(0) as usize;
-            Ok(map_text(s, |st| st.chars().take(n).collect()))
+            let n_val = eval_arg(args, 1, env)?;
+            if s.is_null() || n_val.is_null() {
+                return Ok(Value::Null);
+            }
+            let n = n_val.as_i64()?.unwrap_or(0);
+            Ok(map_text(s, |st| {
+                if n >= 0 {
+                    st.chars().take(n as usize).collect()
+                } else {
+                    let chars: Vec<char> = st.chars().collect();
+                    let drop_n = usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX);
+                    let keep = chars.len().saturating_sub(drop_n);
+                    chars[..keep].iter().collect()
+                }
+            }))
         }
         "right" => {
             let s = eval_arg(args, 0, env)?;
-            let n = eval_arg(args, 1, env)?.as_i64()?.unwrap_or(0).max(0) as usize;
+            let n_val = eval_arg(args, 1, env)?;
+            if s.is_null() || n_val.is_null() {
+                return Ok(Value::Null);
+            }
+            let n = n_val.as_i64()?.unwrap_or(0);
             Ok(map_text(s, |st| {
                 let chars: Vec<char> = st.chars().collect();
-                chars[chars.len().saturating_sub(n)..].iter().collect()
+                if n >= 0 {
+                    let take_n = usize::try_from(n as u64).unwrap_or(usize::MAX);
+                    chars[chars.len().saturating_sub(take_n)..].iter().collect()
+                } else {
+                    let skip_n = usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX);
+                    chars[skip_n.min(chars.len())..].iter().collect()
+                }
             }))
         }
         "split_part" => {
             let s = eval_arg(args, 0, env)?;
             let delim = eval_arg(args, 1, env)?;
-            let field = eval_arg(args, 2, env)?.as_i64()?.unwrap_or(1);
-            if s.is_null() || delim.is_null() {
+            let field_val = eval_arg(args, 2, env)?;
+            if s.is_null() || delim.is_null() || field_val.is_null() {
                 return Ok(Value::Null);
+            }
+            let field = field_val.as_i64()?.unwrap_or(0);
+            if field == 0 {
+                return Err(SqlError::Pg {
+                    code: "22023",
+                    message: "field position must not be zero".into(),
+                });
             }
             let text = s.to_pg_text();
             let sep = delim.to_pg_text();
-            let parts: Vec<&str> = text.split(&sep).collect();
-            let idx = (field - 1) as usize;
-            Ok(Value::Text(
-                parts.get(idx).copied().unwrap_or("").to_string(),
-            ))
+            let parts: Vec<&str> = if sep.is_empty() {
+                if text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![text.as_str()]
+                }
+            } else {
+                text.split(&sep).collect()
+            };
+            let picked = if field > 0 {
+                usize::try_from((field - 1) as u64)
+                    .ok()
+                    .and_then(|idx| parts.get(idx).copied())
+            } else {
+                let from_end = usize::try_from(field.unsigned_abs()).unwrap_or(usize::MAX);
+                parts
+                    .len()
+                    .checked_sub(from_end)
+                    .and_then(|idx| parts.get(idx).copied())
+            };
+            Ok(Value::Text(picked.unwrap_or("").to_string()))
         }
         "abs" => match eval_arg(args, 0, env)? {
             Value::Null => Ok(Value::Null),
@@ -1310,10 +1406,22 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                     .unwrap()
                     .and_hms_opt(0, 0, 0)
                     .unwrap(),
+                "quarter" => {
+                    let q_month = ((naive.month() - 1) / 3) * 3 + 1;
+                    chrono::NaiveDate::from_ymd_opt(naive.year(), q_month, 1)
+                        .unwrap()
+                        .and_hms_opt(0, 0, 0)
+                        .unwrap()
+                }
                 "month" => chrono::NaiveDate::from_ymd_opt(naive.year(), naive.month(), 1)
                     .unwrap()
                     .and_hms_opt(0, 0, 0)
                     .unwrap(),
+                "week" => {
+                    let back = naive.weekday().num_days_from_monday() as i64;
+                    let monday = naive.date() - chrono::Duration::days(back);
+                    monday.and_hms_opt(0, 0, 0).unwrap()
+                }
                 "day" => naive.date().and_hms_opt(0, 0, 0).unwrap(),
                 "hour" => naive.date().and_hms_opt(naive.hour(), 0, 0).unwrap(),
                 "minute" => naive
@@ -1324,7 +1432,20 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                     .date()
                     .and_hms_opt(naive.hour(), naive.minute(), naive.second())
                     .unwrap(),
-                _ => naive,
+                "milliseconds" | "millisecond" => {
+                    let ms = (naive.and_utc().timestamp_subsec_micros() / 1_000) * 1_000;
+                    naive
+                        .date()
+                        .and_hms_micro_opt(naive.hour(), naive.minute(), naive.second(), ms)
+                        .unwrap()
+                }
+                "microseconds" | "microsecond" => naive,
+                other => {
+                    return Err(SqlError::Pg {
+                        code: "22023",
+                        message: format!("timestamp units \"{other}\" not recognized"),
+                    });
+                }
             };
             Ok(Value::Timestamp(truncated.and_utc().timestamp_micros()))
         }
@@ -1448,15 +1569,30 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             let dt = DateTime::<Utc>::from_timestamp_micros(us).unwrap_or_default();
             let out = match field.as_str() {
                 "year" => dt.year() as f64,
+                "isoyear" => dt.iso_week().year() as f64,
+                "quarter" => (((dt.month() - 1) / 3) + 1) as f64,
                 "month" => dt.month() as f64,
+                "week" => dt.iso_week().week() as f64,
                 "day" => dt.day() as f64,
+                "doy" => dt.ordinal() as f64,
                 "hour" => dt.hour() as f64,
                 "minute" => dt.minute() as f64,
-                "second" => dt.second() as f64,
+                "second" => dt.second() as f64 + (dt.timestamp_subsec_micros() as f64 / 1_000_000.0),
+                "milliseconds" | "millisecond" => {
+                    (dt.second() as f64) * 1_000.0 + (dt.timestamp_subsec_micros() as f64 / 1_000.0)
+                }
+                "microseconds" | "microsecond" => {
+                    (dt.second() as f64) * 1_000_000.0 + (dt.timestamp_subsec_micros() as f64)
+                }
                 "isodow" => dt.weekday().number_from_monday() as f64,
                 "dow" => dt.weekday().num_days_from_sunday() as f64,
                 "epoch" => us as f64 / 1_000_000.0,
-                _ => 0.0,
+                other => {
+                    return Err(SqlError::Pg {
+                        code: "22023",
+                        message: format!("timestamp units \"{other}\" not recognized"),
+                    });
+                }
             };
             Ok(Value::Float64(out))
         }
@@ -1559,114 +1695,6 @@ pub fn sql_like(text: &str, pattern: &str, case_insensitive: bool) -> bool {
         pi += 1;
     }
     pi == p.len()
-}
-
-/// Lightweight POSIX/PostgreSQL regex matcher for `~`, `~*`, `!~`, `!~*` (supports `^`, `$`,
-/// `(...)`, `|`, `.`, `.*`, `.+`, `?`, `\\`, and unanchored substring matching).
-fn pg_regex_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
-    let t = if case_insensitive {
-        text.to_ascii_lowercase()
-    } else {
-        text.to_string()
-    };
-    let p = if case_insensitive {
-        pattern.to_ascii_lowercase()
-    } else {
-        pattern.to_string()
-    };
-    let anchored_start = p.starts_with('^');
-    let anchored_end = p.ends_with('$') && !p.ends_with("\\$");
-    let mut core = p.as_str();
-    if anchored_start {
-        core = &core[1..];
-    }
-    if anchored_end && !core.is_empty() {
-        core = &core[..core.len() - 1];
-    }
-    if core.starts_with('(') && core.ends_with(')') && core.len() >= 2 {
-        core = &core[1..core.len() - 1];
-    }
-    for alt in core.split('|') {
-        if anchored_start && anchored_end {
-            if regex_atoms_match(&t, alt, true) {
-                return true;
-            }
-        } else if anchored_start {
-            if regex_atoms_match(&t, alt, false) {
-                return true;
-            }
-        } else if anchored_end {
-            for (idx, _) in t.char_indices() {
-                if regex_atoms_match(&t[idx..], alt, true) {
-                    return true;
-                }
-            }
-            if regex_atoms_match("", alt, true) {
-                return true;
-            }
-        } else {
-            for (idx, _) in t.char_indices() {
-                if regex_atoms_match(&t[idx..], alt, false) {
-                    return true;
-                }
-            }
-            if regex_atoms_match("", alt, false) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn regex_atoms_match(text: &str, pat: &str, must_end: bool) -> bool {
-    let tc: Vec<char> = text.chars().collect();
-    let pc: Vec<char> = pat.chars().collect();
-    regex_dp(&tc, &pc, 0, 0, must_end)
-}
-
-fn regex_dp(tc: &[char], pc: &[char], ti: usize, pi: usize, must_end: bool) -> bool {
-    if pi >= pc.len() {
-        return !must_end || ti == tc.len();
-    }
-    let (atom_char, next_pi, escaped) = if pc[pi] == '\\' && pi + 1 < pc.len() {
-        (pc[pi + 1], pi + 2, true)
-    } else {
-        (pc[pi], pi + 1, false)
-    };
-    let quant = pc.get(next_pi).copied();
-    let match_one = |c: char| (!escaped && atom_char == '.') || c == atom_char;
-    match quant {
-        Some('*') => {
-            if regex_dp(tc, pc, ti, next_pi + 1, must_end) {
-                return true;
-            }
-            let mut k = ti;
-            while k < tc.len() && match_one(tc[k]) {
-                k += 1;
-                if regex_dp(tc, pc, k, next_pi + 1, must_end) {
-                    return true;
-                }
-            }
-            false
-        }
-        Some('+') => {
-            let mut k = ti;
-            while k < tc.len() && match_one(tc[k]) {
-                k += 1;
-                if regex_dp(tc, pc, k, next_pi + 1, must_end) {
-                    return true;
-                }
-            }
-            false
-        }
-        Some('?') => {
-            regex_dp(tc, pc, ti, next_pi + 1, must_end)
-                || (ti < tc.len()
-                    && match_one(tc[ti])
-                    && regex_dp(tc, pc, ti + 1, next_pi + 1, must_end))
-        }
-        _ => ti < tc.len() && match_one(tc[ti]) && regex_dp(tc, pc, ti + 1, next_pi, must_end),
-    }
 }
 
 /// PostgreSQL catalog `int2vector` / `oidvector` columns have 0-based array subscripts

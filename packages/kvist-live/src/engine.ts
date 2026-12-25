@@ -184,6 +184,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
 
   private started = false;
   private closed = false;
+  private nextKvistSubSeq = 0;
 
   public readonly metrics: EngineMetrics = {
     executions: 0,
@@ -484,7 +485,9 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     const bindingKey = `${params.subscriber.id}:${params.subKey}`;
 
     if (!shared) {
-      const kvistSubId = `${this.instanceId}:${dedupKey.slice(0, 20)}`;
+      // Unique ID per subscription instance so a late async unregister from an earlier
+      // unsubscribed instance with the same dedupKey can never remove the new ReadSet.
+      const kvistSubId = `${this.instanceId}:${++this.nextKvistSubSeq}:${dedupKey.slice(0, 16)}`;
       shared = {
         kvistSubId,
         dedupKey,
@@ -573,8 +576,15 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     if (state.revive) await this.ensureLive(state);
     const { runner } = state;
     let result: T;
+    let exactCommitId: number | null = null;
     try {
-      result = await runner.runInTransaction(({ trx }) => fn(trx));
+      if (runner.runMutation) {
+        const mut = await runner.runMutation(({ trx }) => fn(trx));
+        result = mut.result;
+        exactCommitId = mut.commitId;
+      } else {
+        result = await runner.runInTransaction(({ trx }) => fn(trx));
+      }
     } catch (err) {
       // The branch may have been deleted and created again elsewhere. Reconnect so the next call
       // works; this one is not repeated because `fn` may have side effects.
@@ -583,7 +593,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       }
       throw err;
     }
-    const commitId = await this.currentCommit(branch);
+    const commitId = exactCommitId ?? (await this.currentCommit(branch));
     return { result, commitId, branch };
   }
 
@@ -722,25 +732,42 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     rewound = false,
   ): Promise<void> {
     // Evaluate all affected deduplicated queries pinned to the EXACT same `commitId`!
+    // Never retry an individual query at a newer head inside this batch (which would mix
+    // commits inside one atomic frame); instead track any newer stale head and queue a follow-up.
     const perSubscriber = new Map<
       string,
       { subscriber: LiveSubscriber; patches: LiveQueryPatch[] }
     >();
+    const staleFollowUp: { headCommit: number; subs: SharedSubscription<TTx, TAuth>[] } = {
+      headCommit: commitId,
+      subs: [],
+    };
 
     await Promise.allSettled(
       affected.map(async (shared) => {
         const prevHash = shared.lastState?.hash;
         try {
-          const nextState = await this.evaluateShared(shared, commitId, true);
-          if (!rewound && prevHash !== undefined && nextState.hash === prevHash) {
-            this.metrics.suppressedNoOps += 1;
-            return;
+          const { state: nextState, staleHead } = await this.evaluateSharedInner(
+            shared,
+            commitId,
+            true,
+            0,
+            false,
+          );
+          if (staleHead !== null && staleHead > commitId) {
+            if (staleHead > staleFollowUp.headCommit) staleFollowUp.headCommit = staleHead;
+            staleFollowUp.subs.push(shared);
           }
+          // Ensure every subscriber whose ReadSet was invalidated receives at least a commit
+          // watermark frame (`patches: []`) so optimistic overlays for no-op mutations clear.
           for (const binding of shared.bindings.values()) {
             let entry = perSubscriber.get(binding.subscriber.id);
             if (!entry) {
               entry = { subscriber: binding.subscriber, patches: [] };
               perSubscriber.set(binding.subscriber.id, entry);
+            }
+            if (!rewound && prevHash !== undefined && nextState.hash === prevHash) {
+              continue;
             }
             entry.patches.push({
               subKey: binding.subKey,
@@ -752,15 +779,19 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
                 nextState.fullTableScans.length > 0 ? nextState.fullTableScans : undefined,
             });
           }
+          if (!rewound && prevHash !== undefined && nextState.hash === prevHash) {
+            this.metrics.suppressedNoOps += 1;
+          }
         } catch (err) {
           this.onError(err instanceof Error ? err : new Error(String(err)));
         }
       }),
     );
 
-    // Emit ONE atomic commit frame per subscriber (zero UI tearing across hooks!)
+    // Emit ONE atomic commit frame per subscriber (zero UI tearing across hooks!).
+    // Even when all patches were no-op suppressed, emit the commit watermark (`patches: []`)
+    // so clients advance `serverCommitId` and release confirmed optimistic overlays.
     for (const { subscriber, patches } of perSubscriber.values()) {
-      if (patches.length === 0) continue;
       this.metrics.batchesSent += 1;
       subscriber.sendBatch({
         type: "batch",
@@ -772,6 +803,16 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
         patches,
       });
     }
+
+    if (staleFollowUp.subs.length > 0 && staleFollowUp.headCommit > commitId && !this.closed) {
+      await this.reevaluateAndFanOut(
+        state,
+        staleFollowUp.headCommit,
+        Date.now(),
+        staleFollowUp.subs,
+        false,
+      );
+    }
   }
 
   private async evaluateShared(
@@ -780,6 +821,23 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     registerReadSet: boolean,
     retryDepth = 0,
   ): Promise<EvaluatedState> {
+    const { state } = await this.evaluateSharedInner(
+      shared,
+      pinCommit,
+      registerReadSet,
+      retryDepth,
+      true,
+    );
+    return state;
+  }
+
+  private async evaluateSharedInner(
+    shared: SharedSubscription<TTx, TAuth>,
+    pinCommit: number | null,
+    registerReadSet: boolean,
+    retryDepth: number,
+    allowStaleRetry: boolean,
+  ): Promise<{ state: EvaluatedState; staleHead: number | null }> {
     const safePin = sanitizeCommitId(pinCommit);
     this.metrics.executions += 1;
     const tags = new Set<string>();
@@ -854,13 +912,20 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
         .execRaw("SELECT kvist_unregister_read_set($1)", [shared.kvistSubId])
         .catch(() => {});
     } else if (
+      allowStaleRetry &&
       registerReadSet &&
       staleSummary.stale &&
       shared.pinnedCommit === null &&
       retryDepth < 2
     ) {
       // A concurrent commit touched our ReadSet while we were evaluating -> re-evaluate once at new head!
-      return this.evaluateShared(shared, staleSummary.headCommit, true, retryDepth + 1);
+      return this.evaluateSharedInner(
+        shared,
+        staleSummary.headCommit,
+        true,
+        retryDepth + 1,
+        true,
+      );
     }
 
     if (fullTableScans.length > 0) {
@@ -900,7 +965,10 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       tags,
     };
     shared.lastState = nextState;
-    return nextState;
+    return {
+      state: nextState,
+      staleHead: staleSummary.stale ? staleSummary.headCommit : null,
+    };
   }
 
   private clearTagsFor(dedupKey: string): void {

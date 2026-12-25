@@ -6,10 +6,11 @@
 //! **zero WAL replay, microsecond catch-up, and instant multi-branch visibility on every replica!**
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use kvist_store::{FIRST_DATA_PAGE, KvistStore, PAGE_SIZE, PageId, StoreConfig};
@@ -23,6 +24,10 @@ use crate::tiering::hmac_sha256;
 const REPL_MAGIC: &[u8; 4] = b"KREP";
 /// A peer that does not finish the handshake in time is dropped.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Post-handshake read timeout to prevent Slowloris connections on the primary.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on `known_count` sent by a replica (64 GiB of 4KB pages).
+const MAX_KNOWN_PAGES: usize = 16_777_216;
 
 /// Proof of knowing the shared secret, bound to both nonces and to who is speaking.
 fn handshake_mac(secret: &str, role: &[u8], server: &[u8; 32], client: &[u8; 32]) -> [u8; 32] {
@@ -138,14 +143,27 @@ async fn handle_replica_conn(
         .await?;
 
     // Request format: [4B known_count] { [8B page_id] [32B sha256] }*
-    let known_count = stream.read_u32().await? as usize;
-    let mut known: HashMap<PageId, [u8; 32]> = HashMap::with_capacity(known_count.min(65_536));
-    for _ in 0..known_count {
-        let pid = stream.read_u64().await?;
-        let mut hash = [0u8; 32];
-        stream.read_exact(&mut hash).await?;
-        known.insert(pid, hash);
-    }
+    let max_allowed = (store.stats().next_page_id as usize)
+        .saturating_add(65_536)
+        .min(MAX_KNOWN_PAGES);
+    let known = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        let known_count = stream.read_u32().await? as usize;
+        if known_count > max_allowed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("replica known_count {known_count} exceeds limit {max_allowed}"),
+            ));
+        }
+        let mut known: HashMap<PageId, [u8; 32]> = HashMap::with_capacity(known_count.min(65_536));
+        for _ in 0..known_count {
+            let pid = stream.read_u64().await?;
+            let mut hash = [0u8; 32];
+            stream.read_exact(&mut hash).await?;
+            known.insert(pid, hash);
+        }
+        Ok(known)
+    })
+    .await??;
 
     let (generation, total_pages, delta_pages) =
         tokio::task::spawn_blocking(move || read_delta(&store, &known)).await??;
@@ -169,8 +187,13 @@ type Delta = (u64, u64, Vec<(PageId, [u8; PAGE_SIZE])>);
 fn read_delta(store: &KvistStore, known: &HashMap<PageId, [u8; 32]>) -> std::io::Result<Delta> {
     let other = |e: kvist_store::StoreError| std::io::Error::other(e.to_string());
     let checkpoint = store.read_checkpoint().map_err(other)?;
+    let active_sb = checkpoint.active_superblock_page();
     let mut delta_pages = Vec::new();
     for pid in 0..checkpoint.total_pages() {
+        // Never overwrite the replica's inactive superblock slot with zeros.
+        if pid < FIRST_DATA_PAGE && pid != active_sb {
+            continue;
+        }
         let page = checkpoint.read_page(pid).map_err(other)?;
         let hash: [u8; 32] = Sha256::digest(page).into();
         if known.get(&pid) != Some(&hash) {
@@ -261,33 +284,71 @@ impl ReplicationReplica {
             delta.push((pid, page));
         }
 
-        // Until all pages are written, nothing is known about the local file.
-        let mut known = std::mem::take(&mut self.known_hashes);
-        self.store = None;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(self.local_dir.join("kvist.data"))?;
-        file.set_len(total_pages * PAGE_SIZE as u64)?;
-        // The superblocks go last, as they refer to the other pages.
-        let (superblocks, data): (Vec<&(PageId, _)>, Vec<_>) =
-            delta.iter().partition(|d| d.0 < FIRST_DATA_PAGE);
-        for pages in [data, superblocks] {
-            for (pid, page) in pages {
-                file.seek(SeekFrom::Start(pid * PAGE_SIZE as u64))?;
-                file.write_all(page)?;
-                known.insert(*pid, Sha256::digest(page).into());
-            }
-            file.sync_data()?;
-        }
-        drop(file);
-        self.known_hashes = known;
+        // Stage the new generation into a private temporary file so:
+        // 1. A crash mid-write never corrupts the existing `kvist.data` or its dual superblocks.
+        // 2. Cloned `KvistStore` handles keep reading their previous inode untouched.
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let data_path = self.local_dir.join("kvist.data");
+        let staged_path = self
+            .local_dir
+            .join(format!("kvist.data.sync.{}.{}.tmp", std::process::id(), seq));
 
-        // Open fresh read-ready KvistStore pointing at the newly replicated dual-superblock!
-        let reopened = KvistStore::open(&self.local_dir, StoreConfig::default())
+        let mut known = self.known_hashes.clone();
+        let stage_res: std::io::Result<()> = (|| {
+            let mut opts = OpenOptions::new();
+            opts.create(true).read(true).write(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            let mut file = opts.open(&staged_path)?;
+
+            if data_path.exists() {
+                let mut existing = File::open(&data_path)?;
+                std::io::copy(&mut existing, &mut file)?;
+            }
+            file.set_len(total_pages * PAGE_SIZE as u64)?;
+
+            // Write data pages first, then active superblock page(s). Never zero an inactive slot.
+            let (superblocks, data): (Vec<&(PageId, _)>, Vec<_>) =
+                delta.iter().partition(|d| d.0 < FIRST_DATA_PAGE);
+            for pages in [data, superblocks] {
+                for (pid, page) in pages {
+                    if *pid < FIRST_DATA_PAGE && page.iter().all(|&b| b == 0) {
+                        continue;
+                    }
+                    file.seek(SeekFrom::Start(pid * PAGE_SIZE as u64))?;
+                    file.write_all(page)?;
+                    known.insert(*pid, Sha256::digest(page).into());
+                }
+                file.sync_all()?;
+            }
+            known.retain(|&pid, _| pid < total_pages);
+            Ok(())
+        })();
+
+        if let Err(e) = stage_res {
+            let _ = fs::remove_file(&staged_path);
+            return Err(e);
+        }
+
+        // Atomically install the synced generation and remove any stale local WAL.
+        if let Err(e) = fs::rename(&staged_path, &data_path) {
+            let _ = fs::remove_file(&staged_path);
+            return Err(e);
+        }
+        match fs::remove_file(self.local_dir.join("kvist.wal")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        #[cfg(unix)]
+        if let Ok(dir) = File::open(&self.local_dir) {
+            let _ = dir.sync_all();
+        }
+
+        // Open fresh read-only KvistStore pointing at the newly replicated inode!
+        let reopened = KvistStore::open_read_only(&self.local_dir, StoreConfig::default())
             .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.known_hashes = known;
         self.store = Some(reopened);
 
         Ok(ReplicaSyncReport {

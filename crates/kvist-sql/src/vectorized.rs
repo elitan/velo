@@ -421,6 +421,113 @@ pub fn vectorized_hash_join(
     Ok(out)
 }
 
+/// Multi-key vectorized hash join for equi-joins with 1 or more equality column pairs
+/// (`ON a.k1 = b.k1 AND a.k2 = b.k2`, or comma-join `WHERE` equalities).
+#[allow(clippy::too_many_arguments)]
+pub fn vectorized_hash_join_multi(
+    left_rows: &[Vec<Value>],
+    right_rows: &[Vec<Value>],
+    key_pairs: &[(usize, usize)],
+    left_width: usize,
+    right_width: usize,
+    join_type: crate::ast::JoinType,
+    interrupt: &Interrupt,
+) -> SqlResult<Vec<Vec<Value>>> {
+    use crate::ast::JoinType;
+    if key_pairs.len() == 1 {
+        let (li, ri) = key_pairs[0];
+        return vectorized_hash_join(
+            left_rows,
+            right_rows,
+            li,
+            ri,
+            left_width,
+            right_width,
+            join_type,
+            interrupt,
+        );
+    }
+    let key_schemas: Vec<JoinKeys> = key_pairs
+        .iter()
+        .map(|&(li, ri)| {
+            JoinKeys::new(
+                left_rows
+                    .iter()
+                    .map(move |r| &r[li])
+                    .chain(right_rows.iter().map(move |r| &r[ri])),
+            )
+        })
+        .collect();
+
+    let mut ht: HashMap<Vec<HashableValue>, Vec<usize>> = HashMap::with_capacity(right_rows.len());
+    for (r_idx, r) in right_rows.iter().enumerate() {
+        let mut any_null = false;
+        let mut k = Vec::with_capacity(key_pairs.len());
+        for (pos, &(_, ri)) in key_pairs.iter().enumerate() {
+            let v = &r[ri];
+            if v.is_null() {
+                any_null = true;
+                break;
+            }
+            k.push(key_schemas[pos].key(v));
+        }
+        if !any_null {
+            ht.entry(k).or_default().push(r_idx);
+        }
+    }
+
+    let mut matched_right = vec![false; right_rows.len()];
+    let mut out = Vec::with_capacity(left_rows.len());
+    let mut probe_key = Vec::with_capacity(key_pairs.len());
+
+    for chunk in left_rows.chunks(CHUNK_SIZE) {
+        for lrow in chunk {
+            probe_key.clear();
+            let mut any_null = false;
+            for (pos, &(li, _)) in key_pairs.iter().enumerate() {
+                let v = &lrow[li];
+                if v.is_null() {
+                    any_null = true;
+                    break;
+                }
+                probe_key.push(key_schemas[pos].key(v));
+            }
+            let mut matched = false;
+            if !any_null
+                && let Some(r_indices) = ht.get(&probe_key)
+            {
+                for &ri in r_indices {
+                    interrupt.tick()?;
+                    matched = true;
+                    matched_right[ri] = true;
+                    let mut combined = Vec::with_capacity(left_width + right_width);
+                    combined.extend_from_slice(lrow);
+                    combined.extend_from_slice(&right_rows[ri]);
+                    out.push(combined);
+                }
+            }
+            if !matched && matches!(join_type, JoinType::Left | JoinType::Full) {
+                let mut combined = Vec::with_capacity(left_width + right_width);
+                combined.extend_from_slice(lrow);
+                combined.resize(left_width + right_width, Value::Null);
+                out.push(combined);
+            }
+        }
+    }
+
+    if matches!(join_type, JoinType::Right | JoinType::Full) {
+        for (ri, rrow) in right_rows.iter().enumerate() {
+            if !matched_right[ri] {
+                let mut combined = vec![Value::Null; left_width];
+                combined.extend_from_slice(rrow);
+                out.push(combined);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 /// Stateful accumulator for vectorized hash aggregation.
 #[derive(Debug, Clone)]
 pub enum AggState {
@@ -433,12 +540,14 @@ pub enum AggState {
         int_sum: i128,
         float_sum: f64,
         numeric_sum: Option<PgNumeric>,
+        interval_sum: Option<crate::interval::PgInterval>,
         is_float: bool,
         has_val: bool,
     },
     Avg {
         sum: f64,
         numeric_sum: Option<PgNumeric>,
+        interval_sum: Option<crate::interval::PgInterval>,
         count: i64,
     },
     Min(Option<Value>),
@@ -480,12 +589,14 @@ impl AggState {
                 int_sum: 0,
                 float_sum: 0.0,
                 numeric_sum: None,
+                interval_sum: None,
                 is_float: false,
                 has_val: false,
             }),
             "avg" => Some(Self::Avg {
                 sum: 0.0,
                 numeric_sum: None,
+                interval_sum: None,
                 count: 0,
             }),
             "min" => Some(Self::Min(None)),
@@ -530,6 +641,7 @@ impl AggState {
                 int_sum,
                 float_sum,
                 numeric_sum,
+                interval_sum,
                 is_float,
                 has_val,
             } => {
@@ -570,12 +682,20 @@ impl AggState {
                         }
                         *float_sum += *f;
                     }
+                    Value::Interval(iv) => {
+                        *has_val = true;
+                        *interval_sum = Some(match interval_sum {
+                            Some(cur) => cur.add(*iv),
+                            None => *iv,
+                        });
+                    }
                     _ => {}
                 }
             }
             Self::Avg {
                 sum,
                 numeric_sum,
+                interval_sum,
                 count,
             } => {
                 if val.is_null() {
@@ -605,6 +725,13 @@ impl AggState {
                             *sum = ns.to_f64();
                         }
                         *sum += *f;
+                        *count += 1;
+                    }
+                    Value::Interval(iv) => {
+                        *interval_sum = Some(match interval_sum {
+                            Some(cur) => cur.add(*iv),
+                            None => *iv,
+                        });
                         *count += 1;
                     }
                     _ => {}
@@ -677,6 +804,7 @@ impl AggState {
                     int_sum: ia,
                     float_sum: fa,
                     numeric_sum: na,
+                    interval_sum: iva,
                     is_float: isfa,
                     has_val: hva,
                 },
@@ -684,6 +812,7 @@ impl AggState {
                     int_sum: ib,
                     float_sum: fb,
                     numeric_sum: nb,
+                    interval_sum: ivb,
                     is_float: isfb,
                     has_val: hvb,
                 },
@@ -692,7 +821,12 @@ impl AggState {
                     return;
                 }
                 *hva = true;
-                if *isfa || isfb {
+                if let Some(b_iv) = ivb {
+                    *iva = Some(match iva {
+                        Some(a_iv) => a_iv.add(b_iv),
+                        None => b_iv,
+                    });
+                } else if *isfa || isfb {
                     if !*isfa {
                         *fa = na.take().map(|n| n.to_f64()).unwrap_or(*ia as f64);
                         *isfa = true;
@@ -714,11 +848,13 @@ impl AggState {
                 Self::Avg {
                     sum: sa,
                     numeric_sum: na,
+                    interval_sum: iva,
                     count: ca,
                 },
                 Self::Avg {
                     sum: sb,
                     numeric_sum: nb,
+                    interval_sum: ivb,
                     count: cb,
                 },
             ) => {
@@ -726,8 +862,15 @@ impl AggState {
                     // Nothing to merge from empty chunk
                 } else if *ca == 0 {
                     *na = nb;
+                    *iva = ivb;
                     *sa = sb;
                     *ca = cb;
+                } else if let Some(b_iv) = ivb {
+                    *iva = Some(match iva {
+                        Some(a_iv) => a_iv.add(b_iv),
+                        None => b_iv,
+                    });
+                    *ca += cb;
                 } else if let (Some(a_n), Some(b_n)) = (na.as_mut(), nb) {
                     *a_n = a_n.add(&b_n);
                     *ca += cb;
@@ -769,11 +912,14 @@ impl AggState {
                 int_sum,
                 float_sum,
                 numeric_sum,
+                interval_sum,
                 is_float,
                 has_val,
             } => {
                 if !has_val {
                     Value::Null
+                } else if let Some(iv) = interval_sum {
+                    Value::Interval(iv)
                 } else if is_float {
                     Value::Float64(float_sum)
                 } else if let Some(ns) = numeric_sum {
@@ -788,10 +934,15 @@ impl AggState {
             Self::Avg {
                 sum,
                 numeric_sum,
+                interval_sum,
                 count,
             } => {
                 if count == 0 {
                     Value::Null
+                } else if let Some(iv) = interval_sum {
+                    iv.div_scalar(count as f64)
+                        .map(Value::Interval)
+                        .unwrap_or(Value::Null)
                 } else if let Some(ns) = numeric_sum {
                     let denom = PgNumeric::from_i64(count);
                     ns.div(&denom).map(Value::Numeric).unwrap_or(Value::Null)

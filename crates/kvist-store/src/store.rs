@@ -105,6 +105,7 @@ impl PointReads {
 pub struct CheckpointReader<'a> {
     data_io: &'a dyn StorageIo,
     superblock: Superblock,
+    branch_heads: BTreeMap<String, CommitId>,
     /// While held, no page of the checkpoint is reused.
     _no_gc: RwLockReadGuard<'a, ()>,
 }
@@ -116,6 +117,17 @@ impl CheckpointReader<'_> {
 
     pub fn total_pages(&self) -> u64 {
         self.superblock.next_page_id
+    }
+
+    pub fn active_superblock_page(&self) -> PageId {
+        self.superblock.slot_page_id()
+    }
+
+    pub fn branch_head(&self, branch: &str) -> Result<CommitId> {
+        self.branch_heads
+            .get(branch)
+            .copied()
+            .ok_or_else(|| StoreError::BranchNotFound(branch.to_string()))
     }
 
     pub fn read_page(&self, pid: PageId) -> Result<[u8; PAGE_SIZE]> {
@@ -149,9 +161,9 @@ struct WriteState {
     free_pages: Vec<PageId>,
 }
 
-type AdvisoryLockMap = HashMap<(String, bool, i64), (u64, u32, u32)>;
+type AdvisoryLockMap = HashMap<(String, String, bool, i64), (u64, u32, u32)>;
 
-/// Re-entrant PostgreSQL advisory lock table keyed by `(database, is_two_key, key: i64)`
+/// Re-entrant PostgreSQL advisory lock table keyed by `(branch, database, is_two_key, key: i64)`
 /// with per-session owner tracking and separate session/transaction reference counts.
 struct AdvisoryLockTable {
     state: Mutex<AdvisoryLockMap>,
@@ -174,11 +186,11 @@ impl AdvisoryLockTable {
     fn lock<E: From<StoreError>>(
         &self,
         owner: u64,
-        (database, is_two_key, key): (&str, bool, i64),
+        (branch, database, is_two_key, key): (&str, &str, bool, i64),
         is_xact: bool,
         mut keep_waiting: impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        let lk = (database.to_ascii_lowercase(), is_two_key, key);
+        let lk = (branch.to_string(), database.to_ascii_lowercase(), is_two_key, key);
         self.used_by_tx.fetch_or(is_xact, Ordering::Relaxed);
         let mut map = self.state.lock();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -211,12 +223,13 @@ impl AdvisoryLockTable {
     fn try_lock(
         &self,
         owner: u64,
+        branch: &str,
         database: &str,
         is_two_key: bool,
         key: i64,
         is_xact: bool,
     ) -> bool {
-        let lk = (database.to_ascii_lowercase(), is_two_key, key);
+        let lk = (branch.to_string(), database.to_ascii_lowercase(), is_two_key, key);
         self.used_by_tx.fetch_or(is_xact, Ordering::Relaxed);
         let mut map = self.state.lock();
         match map.get_mut(&lk) {
@@ -237,8 +250,15 @@ impl AdvisoryLockTable {
         }
     }
 
-    fn unlock_session(&self, owner: u64, database: &str, is_two_key: bool, key: i64) -> bool {
-        let lk = (database.to_ascii_lowercase(), is_two_key, key);
+    fn unlock_session(
+        &self,
+        owner: u64,
+        branch: &str,
+        database: &str,
+        is_two_key: bool,
+        key: i64,
+    ) -> bool {
+        let lk = (branch.to_string(), database.to_ascii_lowercase(), is_two_key, key);
         let mut map = self.state.lock();
         if let Some((cur_owner, sess_cnt, xact_cnt)) = map.get_mut(&lk)
             && *cur_owner == owner
@@ -252,6 +272,15 @@ impl AdvisoryLockTable {
             return true;
         }
         false
+    }
+
+    fn prune_branch(&self, branch: &str) {
+        let mut map = self.state.lock();
+        let before = map.len();
+        map.retain(|(b, _, _, _), _| b != branch);
+        if map.len() != before {
+            self.cvar.notify_all();
+        }
     }
 
     fn unlock_session_all(&self, owner: u64) {
@@ -504,10 +533,15 @@ impl StoreShared {
     fn pin(self: &Arc<Self>, dag: &DagState, commit: CommitId) -> Result<ReadSnapshot> {
         let root_page = dag.commit(commit)?.root_page;
         *self.pinned_readers.lock().entry(commit).or_insert(0) += 1;
+        let pin = Arc::new(SnapshotPin {
+            shared: Arc::clone(self),
+            commit_id: commit,
+        });
         Ok(ReadSnapshot {
             shared: Arc::clone(self),
             commit_id: commit,
             root_page,
+            pin,
         })
     }
 
@@ -784,6 +818,8 @@ impl StoreShared {
 
         let (dag_bytes, meta_page) = {
             let mut dag = self.dag.write();
+            let rowid_seq = self.implicit_rowid_seq.load(Ordering::Acquire);
+            dag.next_implicit_rowid = dag.next_implicit_rowid.max(rowid_seq);
             // The encoded DAG includes the free list, so take the pages for the blob itself off
             // that list first. Otherwise recovery would hand out live metadata pages.
             std::mem::swap(&mut dag.free_pages, &mut ws.free_pages);
@@ -957,12 +993,26 @@ pub struct KvistStore {
     shared: Arc<StoreShared>,
 }
 
+/// RAII guard that keeps an MVCC commit pinned across both a `ReadSnapshot` and any streaming
+/// `BTreeCursor` created from it, preventing GC from recycling pages mid-scan.
+struct SnapshotPin {
+    shared: Arc<StoreShared>,
+    commit_id: CommitId,
+}
+
+impl Drop for SnapshotPin {
+    fn drop(&mut self) {
+        self.shared.unpin(self.commit_id);
+    }
+}
+
 /// Pinned MVCC snapshot reader. Fully parallel-safe (`Send + Sync`): reads hit the 16-shard
 /// `PageCache` directly without touching any writer lock!
 pub struct ReadSnapshot {
     shared: Arc<StoreShared>,
     commit_id: CommitId,
     root_page: PageId,
+    pin: Arc<SnapshotPin>,
 }
 
 impl ReadSnapshot {
@@ -1135,12 +1185,13 @@ impl ReadSnapshot {
 
     /// Open a lazy O(log N)-memory streaming cursor for vectorized chunked execution!
     pub fn cursor(&self, start: Option<&[u8]>, end: Option<Vec<u8>>) -> Result<BTreeCursor> {
-        BTreeCursor::new(
+        BTreeCursor::with_pin(
             Arc::clone(&self.shared.data_io),
             Arc::clone(&self.shared.cache),
             self.root_page,
             start,
             end,
+            Some(Arc::clone(&self.pin) as Arc<dyn std::any::Any + Send + Sync>),
         )
     }
 
@@ -1150,12 +1201,6 @@ impl ReadSnapshot {
         } else {
             self.cursor(Some(prefix), next_prefix(prefix))
         }
-    }
-}
-
-impl Drop for ReadSnapshot {
-    fn drop(&mut self) {
-        self.shared.unpin(self.commit_id);
     }
 }
 
@@ -1252,7 +1297,7 @@ impl KvistStore {
         let wal_io: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(dir.join("kvist.wal"))?);
         sync_dir(dir)?;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        Self::open_locked(data_io, wal_io, clock, config, Some(lock))
+        Self::open_locked(data_io, wal_io, clock, config, Some(lock), false)
     }
 
     pub fn open_with_io(
@@ -1261,7 +1306,22 @@ impl KvistStore {
         clock: Arc<dyn Clock>,
         config: StoreConfig,
     ) -> Result<Self> {
-        Self::open_locked(data_io, wal_io, clock, config, None)
+        Self::open_locked(data_io, wal_io, clock, config, None, false)
+    }
+
+    /// Open an existing database directory in read-only mode without taking the exclusive writer
+    /// lock. Used by read replicas whose underlying file is atomically replaced via rename.
+    pub fn open_read_only(dir: impl AsRef<Path>, config: StoreConfig) -> Result<Self> {
+        let dir = dir.as_ref();
+        let data_io: Arc<dyn StorageIo> = Arc::new(OsFileIo::open_read_only(dir.join("kvist.data"))?);
+        let wal_path = dir.join("kvist.wal");
+        let wal_io: Arc<dyn StorageIo> = if wal_path.exists() {
+            Arc::new(OsFileIo::open_read_only(wal_path)?)
+        } else {
+            Arc::new(crate::io::SimIo::new())
+        };
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        Self::open_locked(data_io, wal_io, clock, config, None, true)
     }
 
     fn open_locked(
@@ -1270,6 +1330,7 @@ impl KvistStore {
         clock: Arc<dyn Clock>,
         config: StoreConfig,
         dir_lock: Option<Arc<DirLock>>,
+        read_only: bool,
     ) -> Result<Self> {
         let cache = Arc::new(PageCache::new(config.cache_pages));
         let (mut superblock, mut dag, current_meta_page) =
@@ -1367,28 +1428,58 @@ impl KvistStore {
             reactive: Arc::new(ReactiveRegistry::new()),
         });
 
+        let mut max_wal_rowid = 0u64;
         {
             let mut guard = shared.write_state.lock();
             for rec in wal_records {
                 if rec.lsn > ckpt_lsn {
+                    // Track any implicit rowid keys replayed from WAL so a crash before
+                    // checkpoint cannot hand out a duplicate rowid on restart (even with a
+                    // stationary clock).
+                    if let WalOp::CommitBatch { ops, .. } | WalOp::CommitMergeBatch { ops, .. } =
+                        &rec.op
+                    {
+                        for kv in ops {
+                            if let KvOp::Put { key, .. } = kv {
+                                let stripped = strip_database_prefix(key);
+                                if stripped.len() == 14 && stripped[0] == 0x02 && stripped[5] == 0x02
+                                {
+                                    let pk = (u64::from_be_bytes(
+                                        stripped[6..14].try_into().unwrap(),
+                                    ) ^ (1u64 << 63)) as i64;
+                                    if pk > 0 && (pk as u64) < (1u64 << 62) {
+                                        max_wal_rowid =
+                                            max_wal_rowid.max((pk as u64).saturating_add(1));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     shared.apply_op_locked(&mut guard, &rec.op, false)?;
                     shared.writeback.throttle();
                 }
             }
-            if is_brand_new {
+            if is_brand_new && !read_only {
                 shared.checkpoint_locked(&mut guard)?;
             }
         }
+        if read_only {
+            let _ = shared.poisoned.set("store opened read-only".into());
+        }
 
-        // Start after every existing commit, so a clock that stood still or went back since the
-        // last run cannot hand out the same rowids again.
-        let last_commit_ms = {
+        // Start after every existing commit, persisted watermark, and replayed WAL rowid, so a
+        // clock that stood still or went back since the last run cannot hand out duplicate rowids.
+        let (last_commit_ms, dag_rowid_floor) = {
             let dag = shared.dag.read();
-            dag.commits.values().map(|c| c.timestamp_ms).max()
+            (
+                dag.commits.values().map(|c| c.timestamp_ms).max(),
+                dag.next_implicit_rowid,
+            )
         };
         let rowid_ms = shared.clock.now_ms().max(last_commit_ms.unwrap_or(0) + 1);
+        let time_floor = ((rowid_ms & 0x0000_1FFF_FFFF_FFFF) << 16) | 1;
         shared.implicit_rowid_seq.store(
-            ((rowid_ms & 0x0000_FFFF_FFFF_FFFF) << 16) | 1,
+            time_floor.max(dag_rowid_floor).max(max_wal_rowid),
             Ordering::Relaxed,
         );
 
@@ -1413,11 +1504,13 @@ impl KvistStore {
             let mut ws = shared.write_state.lock();
             shared.check_writable()?;
             validate(&mut op)?;
+            Wal::check_wal_op_size(&op)?;
             // After `validate`, which may still change the ops.
             let notify_meta = shared.notify_meta(&op);
             let commit = shared.apply_op_locked(&mut ws, &op, true)?;
             let lsn = if sync {
-                shared.flusher.append(&mut ws.wal, &op)
+                let appended = shared.flusher.append(&mut ws.wal, &op);
+                shared.poison_on_err(appended)?
             } else {
                 let appended = ws.wal.append_batch(&*shared.wal_io, &[op], false);
                 let lsn = shared.poison_on_err(appended)?;
@@ -1757,12 +1850,12 @@ impl KvistStore {
         self.shared.session_id_seq.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Take an advisory lock, `(database, is_two_key, key)`, for the session or (`is_xact`) for
-    /// the transaction. Waits as long as `keep_waiting` allows.
+    /// Take an advisory lock, `(branch, database, is_two_key, key)`, for the session or (`is_xact`)
+    /// for the transaction. Waits as long as `keep_waiting` allows.
     pub fn advisory_lock<E: From<StoreError>>(
         &self,
         owner: u64,
-        lock: (&str, bool, i64),
+        lock: (&str, &str, bool, i64),
         is_xact: bool,
         keep_waiting: impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
@@ -1774,31 +1867,40 @@ impl KvistStore {
     pub fn try_advisory_lock(
         &self,
         owner: u64,
+        branch: &str,
         database: &str,
         is_two_key: bool,
         key: i64,
     ) -> bool {
         self.shared
             .advisory_locks
-            .try_lock(owner, database, is_two_key, key, false)
+            .try_lock(owner, branch, database, is_two_key, key, false)
     }
 
     pub fn try_advisory_lock_xact(
         &self,
         owner: u64,
+        branch: &str,
         database: &str,
         is_two_key: bool,
         key: i64,
     ) -> bool {
         self.shared
             .advisory_locks
-            .try_lock(owner, database, is_two_key, key, true)
+            .try_lock(owner, branch, database, is_two_key, key, true)
     }
 
-    pub fn advisory_unlock(&self, owner: u64, database: &str, is_two_key: bool, key: i64) -> bool {
+    pub fn advisory_unlock(
+        &self,
+        owner: u64,
+        branch: &str,
+        database: &str,
+        is_two_key: bool,
+        key: i64,
+    ) -> bool {
         self.shared
             .advisory_locks
-            .unlock_session(owner, database, is_two_key, key)
+            .unlock_session(owner, branch, database, is_two_key, key)
     }
 
     pub fn advisory_unlock_all(&self, owner: u64) {
@@ -1949,6 +2051,7 @@ impl KvistStore {
         self.execute_wal_op(WalOp::DeleteBranch {
             name: name.to_string(),
         })?;
+        self.shared.advisory_locks.prune_branch(name);
         self.shared.reactive.remove_branch(name);
         let listeners = self.shared.branch_delete_listeners.read().clone();
         for cb in &listeners {
@@ -2259,9 +2362,18 @@ impl KvistStore {
         if self.shared.cache.dirty_count() > 0 || ws.wal.write_offset() > 0 {
             self.shared.checkpoint_locked(&mut ws)?;
         }
+        let branch_heads = self
+            .shared
+            .dag
+            .read()
+            .branches
+            .iter()
+            .map(|(name, b)| (name.clone(), b.head))
+            .collect();
         Ok(CheckpointReader {
             data_io: &*self.shared.data_io,
             superblock: ws.superblock.clone(),
+            branch_heads,
             _no_gc: no_gc,
         })
     }

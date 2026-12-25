@@ -51,16 +51,21 @@ impl Shared {
                 }
                 st.has_work = false;
             }
-            // A checkpoint may have been faster.
-            let res = if self.is_due() {
+            // A checkpoint may have been faster. Hold `file` while recording any error in `state`
+            // so `pause()` (which acquires `file` then `state`) can never observe a clean state
+            // after a failed flush or sync.
+            if self.is_due() {
                 let _file = self.file.lock();
-                (self.cache.flush_dirty(&*self.io)).and_then(|_| self.io.sync())
+                let res = (self.cache.flush_dirty(&*self.io)).and_then(|_| self.io.sync());
+                let mut st = self.state.lock();
+                if let Err(e) = res {
+                    st.error.get_or_insert_with(|| e.to_string());
+                }
+                self.done.notify_all();
             } else {
-                Ok(())
-            };
-            let mut st = self.state.lock();
-            st.error = res.err().map(|e| e.to_string());
-            self.done.notify_all();
+                let _st = self.state.lock();
+                self.done.notify_all();
+            }
         }
     }
 }

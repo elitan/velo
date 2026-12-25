@@ -169,6 +169,123 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
     }
 }
 
+/// Checked binary/text field encoder: returns an error instead of silently writing `0` if a
+/// binary column value does not match the described PostgreSQL wire type.
+pub fn encode_field_checked(
+    val: &Value,
+    col_type: &DataType,
+    format: i16,
+) -> SqlResult<Option<Vec<u8>>> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    if format == 0 {
+        return Ok(Some(val.to_pg_text().into_bytes()));
+    }
+    let mismatch = || {
+        SqlError::invalid_value(format!(
+            "cannot binary-encode value of type {:?} as {:?}",
+            val.data_type(),
+            col_type
+        ))
+    };
+    match col_type {
+        DataType::Bool => {
+            let b = val.as_bool()?.ok_or_else(mismatch)?;
+            Ok(Some(vec![if b { 1 } else { 0 }]))
+        }
+        DataType::Int2 => {
+            let i = val.as_i64()?.ok_or_else(mismatch)?;
+            let i16v = i16::try_from(i).map_err(|_| SqlError::out_of_range("smallint"))?;
+            Ok(Some(i16v.to_be_bytes().to_vec()))
+        }
+        DataType::Int4 => {
+            let i = val.as_i64()?.ok_or_else(mismatch)?;
+            let i32v = i32::try_from(i).map_err(|_| SqlError::out_of_range("integer"))?;
+            Ok(Some(i32v.to_be_bytes().to_vec()))
+        }
+        DataType::Int8 => {
+            let i = val.as_i64()?.ok_or_else(mismatch)?;
+            Ok(Some(i.to_be_bytes().to_vec()))
+        }
+        DataType::Float4 => {
+            let f = val.as_f64()?.ok_or_else(mismatch)? as f32;
+            Ok(Some(f.to_be_bytes().to_vec()))
+        }
+        DataType::Float8 => {
+            let f = val.as_f64()?.ok_or_else(mismatch)?;
+            Ok(Some(f.to_be_bytes().to_vec()))
+        }
+        DataType::Numeric => match val {
+            Value::Numeric(n) => Ok(Some(n.to_pg_binary())),
+            other => Ok(Some(other.as_numeric()?.ok_or_else(mismatch)?.to_pg_binary())),
+        },
+        DataType::Interval => match val {
+            Value::Interval(iv) => Ok(Some(iv.to_pg_binary().to_vec())),
+            other => Ok(Some(
+                other
+                    .as_interval()?
+                    .ok_or_else(mismatch)?
+                    .to_pg_binary()
+                    .to_vec(),
+            )),
+        },
+        DataType::Bytea => match val {
+            Value::Bytea(b) => Ok(Some(b.clone())),
+            other => Ok(Some(other.to_pg_text().into_bytes())),
+        },
+        DataType::Uuid => match val {
+            Value::Uuid(u) => Ok(Some(u.as_bytes().to_vec())),
+            other => {
+                let u = Uuid::parse_str(&other.to_pg_text()).map_err(|_| mismatch())?;
+                Ok(Some(u.as_bytes().to_vec()))
+            }
+        },
+        DataType::Date => match val {
+            Value::Date(d) => Ok(Some(
+                d.saturating_sub(PG_EPOCH_UNIX_DAYS).to_be_bytes().to_vec(),
+            )),
+            other => {
+                let Value::Date(d) = other.cast_to(&DataType::Date)? else {
+                    return Err(mismatch());
+                };
+                Ok(Some(
+                    d.saturating_sub(PG_EPOCH_UNIX_DAYS).to_be_bytes().to_vec(),
+                ))
+            }
+        },
+        DataType::Timestamp | DataType::Timestamptz => match val {
+            Value::Timestamp(us) => Ok(Some(
+                us.saturating_sub(PG_EPOCH_UNIX_MICROS)
+                    .to_be_bytes()
+                    .to_vec(),
+            )),
+            other => {
+                let Value::Timestamp(us) = other.cast_to(col_type)? else {
+                    return Err(mismatch());
+                };
+                Ok(Some(
+                    us.saturating_sub(PG_EPOCH_UNIX_MICROS)
+                        .to_be_bytes()
+                        .to_vec(),
+                ))
+            }
+        },
+        DataType::Jsonb => {
+            let s = val.to_pg_text();
+            let mut out = Vec::with_capacity(1 + s.len());
+            out.push(1u8);
+            out.extend_from_slice(s.as_bytes());
+            Ok(Some(out))
+        }
+        DataType::Array(inner) => match val {
+            Value::Array(items) => Ok(Some(encode_pg_binary_array(items, inner))),
+            _ => Err(mismatch()),
+        },
+        _ => Ok(Some(val.to_pg_text().into_bytes())),
+    }
+}
+
 /// Encode a `Value` into PostgreSQL wire format (0 = text, 1 = binary) matching `col_type`.
 pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> Option<Vec<u8>> {
     if val.is_null() {
@@ -561,6 +678,75 @@ fn format_i64_stack(n: i64, buf: &mut [u8; 24]) -> &[u8] {
         buf[pos] = b'-';
     }
     &buf[pos..24]
+}
+
+/// Checked `DataRow` writer that rolls back partial bytes in `buf` and returns an error if a
+/// binary column value cannot be encoded as the described column type.
+pub fn write_data_row_checked(
+    buf: &mut BytesMut,
+    row: &[Value],
+    cols: &[ColumnInfo],
+    formats: &[i16],
+) -> SqlResult<()> {
+    let start = buf.len();
+    buf.put_u8(b'D');
+    buf.put_i32(0); // length placeholder
+    buf.put_i16(row.len() as i16);
+    for (i, val) in row.iter().enumerate() {
+        let fmt = if formats.is_empty() {
+            0
+        } else if formats.len() == 1 {
+            formats[0]
+        } else {
+            *formats.get(i).unwrap_or(&0)
+        };
+        let dt = cols.get(i).map(|c| &c.data_type).unwrap_or(&DataType::Text);
+        match (val, dt, fmt) {
+            (Value::Null, _, _) => buf.put_i32(-1),
+            (Value::Int64(n), DataType::Int4, 1) => {
+                let Ok(v) = i32::try_from(*n) else {
+                    buf.truncate(start);
+                    return Err(SqlError::out_of_range("integer"));
+                };
+                buf.put_i32(4);
+                buf.put_i32(v);
+            }
+            (Value::Int64(n), DataType::Int8, 1) => {
+                buf.put_i32(8);
+                buf.put_i64(*n);
+            }
+            (Value::Int64(n), _, 0) => {
+                let mut tmp = [0u8; 24];
+                let s = format_i64_stack(*n, &mut tmp);
+                buf.put_i32(s.len() as i32);
+                buf.extend_from_slice(s);
+            }
+            (Value::Text(s), DataType::Text, _) | (Value::Text(s), _, 0) => {
+                let b = s.as_bytes();
+                buf.put_i32(b.len() as i32);
+                buf.extend_from_slice(b);
+            }
+            _ => match encode_field_checked(val, dt, fmt) {
+                Ok(None) => buf.put_i32(-1),
+                Ok(Some(bytes)) => {
+                    buf.put_i32(bytes.len() as i32);
+                    buf.extend_from_slice(&bytes);
+                }
+                Err(e) => {
+                    buf.truncate(start);
+                    return Err(e);
+                }
+            },
+        }
+    }
+    let len = (buf.len() - start - 1) as u32;
+    buf[start + 1..start + 5].copy_from_slice(&len.to_be_bytes());
+    Ok(())
+}
+
+pub fn write_portal_suspended(buf: &mut BytesMut) {
+    buf.put_u8(b's');
+    buf.put_i32(4);
 }
 
 pub fn write_copy_in_response(buf: &mut BytesMut, num_cols: usize) {

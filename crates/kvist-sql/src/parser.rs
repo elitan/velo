@@ -3,7 +3,14 @@ use crate::error::{SqlError, SqlResult};
 use crate::lexer::{Token, tokenize};
 use crate::types::{DataType, Value};
 
-type ParsedDataType = (DataType, bool, Option<u16>, Option<u16>, Option<String>);
+type ParsedDataType = (
+    DataType,
+    bool,
+    Option<u16>,
+    Option<u16>,
+    Option<String>,
+    Option<u32>,
+);
 
 pub fn parse_sql(sql: &str) -> SqlResult<Vec<Statement>> {
     let tokens = tokenize(sql)?;
@@ -303,6 +310,7 @@ impl Parser {
         if self.eat_kw("BEGIN") || self.eat_kw("START") {
             let _ = self.eat_kw("TRANSACTION") || self.eat_kw("WORK");
             let mut isolation: Option<IsolationLevel> = None;
+            let mut read_only: Option<bool> = None;
             while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
                 if self.eat_kw("ISOLATION") {
                     let _ = self.eat_kw("LEVEL");
@@ -315,11 +323,20 @@ impl Parser {
                         let _ = self.eat_kw("COMMITTED") || self.eat_kw("UNCOMMITTED");
                         isolation = Some(IsolationLevel::ReadCommitted);
                     }
+                } else if self.eat_kw("READ") {
+                    if self.eat_kw("ONLY") {
+                        read_only = Some(true);
+                    } else if self.eat_kw("WRITE") {
+                        read_only = Some(false);
+                    }
                 } else {
                     self.next();
                 }
             }
-            return Ok(Statement::Begin { isolation });
+            return Ok(Statement::Begin {
+                isolation,
+                read_only,
+            });
         }
         if self.eat_kw("COMMIT") || self.eat_kw("END") {
             let _ = self.eat_kw("TRANSACTION") || self.eat_kw("WORK");
@@ -653,7 +670,12 @@ impl Parser {
                 method,
             }));
         }
-        let _ = self.eat_kw("TEMP") || self.eat_kw("TEMPORARY") || self.eat_kw("UNLOGGED");
+        if self.eat_kw("TEMP") || self.eat_kw("TEMPORARY") {
+            return Err(SqlError::feature_not_supported(
+                "TEMP / TEMPORARY relations are not supported",
+            ));
+        }
+        let _ = self.eat_kw("UNLOGGED");
         if self.eat_kw("SCHEMA") {
             let if_not_exists = self.parse_if_not_exists()?;
             let name = self.parse_ident()?;
@@ -666,10 +688,9 @@ impl Parser {
             });
         }
         if self.eat_kw("SEQUENCE") {
-            while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
-                self.next();
-            }
-            return Ok(Statement::Empty);
+            return Err(SqlError::feature_not_supported(
+                "CREATE SEQUENCE is not supported (use SERIAL or BIGSERIAL columns)",
+            ));
         }
         if self.eat_kw("TYPE") {
             let (schema, name) = self.parse_object_name()?;
@@ -849,8 +870,14 @@ impl Parser {
 
     fn parse_column_def(&mut self) -> SqlResult<ColumnDef> {
         let name = self.parse_ident()?;
-        let (data_type, mut auto_increment, numeric_precision, numeric_scale, type_display) =
-            self.parse_data_type_detailed()?;
+        let (
+            data_type,
+            mut auto_increment,
+            numeric_precision,
+            numeric_scale,
+            type_display,
+            char_max_length,
+        ) = self.parse_data_type_detailed()?;
         let mut nullable = !auto_increment;
         let mut primary_key = false;
         let mut unique = false;
@@ -927,6 +954,7 @@ impl Parser {
             numeric_precision,
             numeric_scale,
             type_display,
+            char_max_length,
         })
     }
 
@@ -941,6 +969,7 @@ impl Parser {
         let mut numeric_precision = None;
         let mut numeric_scale = None;
         let mut type_display = None;
+        let mut char_max_length = None;
 
         let mut dt = match base_lower.as_str() {
             "bool" | "boolean" => DataType::Bool,
@@ -983,7 +1012,19 @@ impl Parser {
             }
             "text" | "varchar" | "char" | "character" | "citext" | "name" | "bpchar" => {
                 let _ = self.eat_kw("VARYING");
-                self.skip_type_modifiers();
+                if self.eat(&Token::LParen) {
+                    if let Token::IntLit(n) = self.next() {
+                        if n < 1 {
+                            return Err(SqlError::invalid_value(format!(
+                                "length for type {base_lower} must be at least 1"
+                            )));
+                        }
+                        char_max_length = Some(n.min(10_485_760) as u32);
+                    }
+                    while !self.eat(&Token::RParen) && !self.at_eof() {
+                        self.next();
+                    }
+                }
                 DataType::Text
             }
             "bytea" | "blob" => DataType::Bytea,
@@ -1040,11 +1081,12 @@ impl Parser {
             numeric_precision,
             numeric_scale,
             type_display,
+            char_max_length,
         ))
     }
 
     fn parse_data_type(&mut self) -> SqlResult<(DataType, Option<u16>, Option<u16>)> {
-        let (dt, _, p, s, _) = self.parse_data_type_detailed()?;
+        let (dt, _, p, s, _, _) = self.parse_data_type_detailed()?;
         Ok((dt, p, s))
     }
 
@@ -1248,7 +1290,7 @@ impl Parser {
                 }
                 if self.eat_kw("DATA") {
                     self.expect_kw("TYPE")?;
-                    let (dt, _, p, s, td) = self.parse_data_type_detailed()?;
+                    let (dt, _, p, s, td, char_len) = self.parse_data_type_detailed()?;
                     let using = if self.eat_kw("USING") {
                         Some(self.parse_expr()?)
                     } else {
@@ -1260,6 +1302,7 @@ impl Parser {
                         numeric_precision: p,
                         numeric_scale: s,
                         type_display: td,
+                        char_max_length: char_len,
                         using,
                     });
                 }
@@ -1272,7 +1315,7 @@ impl Parser {
                     return Ok(AlterTableAction::AlterColumnDropDefault(col_name));
                 }
             } else if self.eat_kw("TYPE") {
-                let (dt, _, p, s, td) = self.parse_data_type_detailed()?;
+                let (dt, _, p, s, td, char_len) = self.parse_data_type_detailed()?;
                 let using = if self.eat_kw("USING") {
                     Some(self.parse_expr()?)
                 } else {
@@ -1284,6 +1327,7 @@ impl Parser {
                     numeric_precision: p,
                     numeric_scale: s,
                     type_display: td,
+                    char_max_length: char_len,
                     using,
                 });
             }
@@ -1652,7 +1696,15 @@ impl Parser {
         if self.eat(&Token::LParen) {
             let q = self.parse_query()?;
             self.expect(&Token::RParen)?;
-            return Ok(q.body);
+            if q.with.is_empty()
+                && q.order_by.is_empty()
+                && q.limit.is_none()
+                && q.offset.is_none()
+                && q.locking.is_none()
+            {
+                return Ok(q.body);
+            }
+            return Ok(SetExpr::Query(Box::new(q)));
         }
         if self.eat_kw("VALUES") {
             let mut rows = Vec::new();
