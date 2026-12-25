@@ -5,7 +5,7 @@ pub mod codec;
 pub mod server;
 
 pub use auth::AuthMode;
-pub use server::{PgWireServer, SingleStoreResolver, StoreResolver};
+pub use server::{NotifyHub, PgWireServer, SingleStoreResolver, StoreResolver};
 
 #[cfg(test)]
 mod tests {
@@ -274,6 +274,165 @@ mod tests {
             .unwrap();
         assert_eq!(ch2, "kvist_branch_main");
         assert!(pay2.contains("\"branch\":\"main\""), "got payload: {pay2}");
+        assert!(
+            pay2.contains("\"tables\":[\"live_items\"]"),
+            "expected changed table metadata in payload: {pay2}"
+        );
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reactive_read_set_listen_and_time_travel_over_pg_wire() {
+        let data = Arc::new(SimIo::new());
+        let wal = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1_700_000_000_000));
+        let store =
+            KvistStore::open_with_io(data, wal, clock.clone(), StoreConfig::default()).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = watch::channel(false);
+        let srv = PgWireServer::new(store.clone());
+        let handle = tokio::spawn(async move {
+            srv.serve_listener(listener, &mut rx).await.unwrap();
+        });
+
+        let (sub_client, mut sub_conn) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=postgres dbname=postgres",
+                addr.port()
+            ),
+            NoTls,
+        )
+        .await
+        .unwrap();
+        let (notif_tx, mut notif_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+        tokio::spawn(async move {
+            let mut stream = std::future::poll_fn(move |cx| sub_conn.poll_message(cx));
+            loop {
+                match (&mut stream).await {
+                    Some(Ok(tokio_postgres::AsyncMessage::Notification(n))) => {
+                        let _ = notif_tx.send((n.channel().to_string(), n.payload().to_string()));
+                    }
+                    Some(Ok(_)) => {}
+                    _ => break,
+                }
+            }
+        });
+        sub_client
+            .batch_execute("LISTEN kvist_reactive;")
+            .await
+            .unwrap();
+
+        let (app_client, app_conn) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=postgres dbname=postgres",
+                addr.port()
+            ),
+            NoTls,
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = app_conn.await;
+        });
+
+        app_client
+            .batch_execute(
+                "CREATE TABLE org_members (id INT PRIMARY KEY, org_id TEXT, user_id TEXT);
+                 CREATE INDEX idx_om_org ON org_members (org_id);
+                 CREATE TABLE orders (id INT PRIMARY KEY, org_id TEXT, amount INT);
+                 CREATE INDEX idx_ord_org ON orders (org_id);
+                 INSERT INTO org_members VALUES (1, 'org_a', 'alice'), (2, 'org_b', 'bob');
+                 INSERT INTO orders VALUES (1, 'org_a', 100), (2, 'org_b', 200);",
+            )
+            .await
+            .unwrap();
+
+        let c_before: i64 = app_client
+            .query_one("SELECT kvist_current_commit()", &[])
+            .await
+            .unwrap()
+            .get(0);
+
+        // Register a ReadSet using Extended Query parameters (just like Kysely / Drizzle!)
+        app_client
+            .batch_execute("BEGIN READ ONLY; SET LOCAL kvist.track_reads = on;")
+            .await
+            .unwrap();
+        let _ = app_client
+            .query(
+                "SELECT user_id FROM org_members WHERE org_id = $1",
+                &[&"org_a"],
+            )
+            .await
+            .unwrap();
+        let _ = app_client
+            .query("SELECT amount FROM orders WHERE org_id = $1", &[&"org_a"])
+            .await
+            .unwrap();
+        let reg_json: String = app_client
+            .query_one("SELECT kvist_register_read_set($1)", &[&"sub_org_a"])
+            .await
+            .unwrap()
+            .get(0);
+        app_client.batch_execute("COMMIT;").await.unwrap();
+        assert!(reg_json.contains("\"id\":\"sub_org_a\""), "got: {reg_json}");
+
+        // Unrelated write in org_b -> NO kvist_reactive notification for sub_org_a!
+        app_client
+            .execute(
+                "INSERT INTO orders VALUES ($1, $2, $3)",
+                &[&3i32, &"org_b", &300i32],
+            )
+            .await
+            .unwrap();
+        let quiet =
+            tokio::time::timeout(std::time::Duration::from_millis(120), notif_rx.recv()).await;
+        assert!(quiet.is_err(), "org_b write must not wake sub_org_a");
+
+        // Write in org_a -> immediate kvist_reactive push with invalidated: ["sub_org_a"]!
+        clock.advance(5_000);
+        app_client
+            .execute(
+                "UPDATE orders SET amount = $1 WHERE id = $2",
+                &[&777i32, &1i32],
+            )
+            .await
+            .unwrap();
+        let (ch, payload) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), notif_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(ch, "kvist_reactive");
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["invalidated"], serde_json::json!(["sub_org_a"]));
+        assert_eq!(parsed["tables"], serde_json::json!(["orders"]));
+
+        // Time-travel via Extended Query pinned to c_before bypasses fast_pk and returns old amount=100!
+        app_client
+            .batch_execute(&format!(
+                "BEGIN READ ONLY; SET LOCAL kvist.as_of_commit = {c_before};"
+            ))
+            .await
+            .unwrap();
+        let old_amt: i32 = app_client
+            .query_one("SELECT amount FROM orders WHERE id = $1", &[&1i32])
+            .await
+            .unwrap()
+            .get(0);
+        app_client.batch_execute("COMMIT;").await.unwrap();
+        assert_eq!(old_amt, 100);
+
+        let cur_amt: i32 = app_client
+            .query_one("SELECT amount FROM orders WHERE id = $1", &[&1i32])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(cur_amt, 777);
 
         let _ = tx.send(true);
         let _ = handle.await;

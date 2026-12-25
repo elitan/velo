@@ -17,6 +17,7 @@ pub mod dst;
 pub mod error;
 pub mod io;
 pub mod page;
+pub mod reactive;
 pub mod store;
 pub mod superblock;
 pub mod wal;
@@ -26,6 +27,7 @@ pub use dag::{BranchInfo, CommitId, CommitNode, MergeStrategy, SnapshotInfo};
 pub use error::{Result, StoreError};
 pub use io::{Clock, OsFileIo, SimClock, SimIo, StorageIo, SystemClock};
 pub use page::{PAGE_SIZE, PageId};
+pub use reactive::{CommitEvent, KeyRange, ReactiveRegistry, ReadSet, RegisterSummary};
 pub use store::{
     KvistStore, MergeReport, ReadSnapshot, RowLockGuard, StoreConfig, StoreStats, WriteBatch,
     next_prefix,

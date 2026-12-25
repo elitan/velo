@@ -13,9 +13,10 @@ pub use client::{
     ActiveSession, BranchObservability, DatabaseInfo, DiffLine, DiskUsage, LogEntry, MAX_SQL_BYTES,
     MAX_SQL_ROWS, OrphanGcReport, QueryStatRow, QueryStatsResult, RoleInfo, SchemaColumn,
     SchemaDiffResult, TableInfo, TableRowsPage, WireQueryResult, connect_local, create_database,
-    create_role, delete_database, delete_role, disk_usage_for_path, execute_sql, get_table_rows,
-    is_mutating_sql, list_databases, list_databases_detailed, list_roles, list_schemas,
-    list_tables, reset_role_password, sha256_path, verify_backup_sha256,
+    create_role, delete_database, delete_role, disk_usage_for_path, execute_sql,
+    execute_sql_at_commit, get_table_rows, is_mutating_sql, list_databases,
+    list_databases_detailed, list_roles, list_schemas, list_tables, reset_role_password,
+    sha256_path, verify_backup_sha256,
 };
 pub use embed::KvistDb;
 pub use kvist_sql::{DataType, QueryResult, Session, SqlError, SqlResult, Value};

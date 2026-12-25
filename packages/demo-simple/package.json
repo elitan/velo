@@ -1,0 +1,14 @@
+{
+  "name": "@kvist/demo-simple",
+  "private": true,
+  "version": "0.3.0",
+  "type": "module",
+  "dependencies": {
+    "@kvist/live": "workspace:*",
+    "@kvist/react": "workspace:*",
+    "kysely": "^0.28.2",
+    "pg": "^8.16.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}
