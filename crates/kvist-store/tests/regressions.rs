@@ -1,13 +1,15 @@
 //! Regression tests for storage-engine correctness bugs.
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use kvist_store::{
-    Clock, KvistStore, MergeStrategy, PAGE_SIZE, SimClock, SimIo, StorageIo, StoreConfig,
-    StoreError, WriteBatch,
+    Clock, KvistStore, MergeStrategy, PAGE_SIZE, ReadSnapshot, SimClock, SimIo, StorageIo,
+    StoreConfig, StoreError, WriteBatch,
 };
 
 type Kv = (Vec<u8>, Vec<u8>);
@@ -194,6 +196,7 @@ impl StorageIo for FlakyIo {
     }
     fn sync(&self) -> kvist_store::Result<()> {
         if self.fail.swap(false, Ordering::SeqCst) {
+            self.inner.drop_unsynced();
             return Err(std::io::Error::other("injected fsync failure").into());
         }
         self.inner.sync()
@@ -206,26 +209,152 @@ impl StorageIo for FlakyIo {
     }
 }
 
-/// After a failed fsync the kernel may have dropped the data: later writes must not report success.
+/// After a failed fsync the kernel may have dropped the data, so it has to be written again.
 #[test]
-fn failed_fsync_stops_further_writes() {
+fn a_failed_wal_fsync_loses_nothing_that_is_reported_later() {
     let wal = Arc::new(FlakyIo {
         inner: SimIo::new(),
         fail: AtomicBool::new(false),
     });
+    let (data, clock) = (Arc::new(SimIo::new()), Arc::new(SimClock::new(1_000)));
+    let open = || {
+        let config = StoreConfig::default();
+        KvistStore::open_with_io(data.clone(), wal.clone(), clock.clone(), config).unwrap()
+    };
+    let store = open();
+    store.put("main", "a", "1").unwrap();
+    wal.fail.store(true, Ordering::SeqCst);
+    assert!(store.put("main", "b", "2").is_err());
+    store.put("main", "c", "3").unwrap();
+    drop(store);
+    wal.inner.drop_unsynced();
+    let store = open();
+    let keys: Vec<_> = dump(&store, "main").into_iter().map(|kv| kv.0).collect();
+    assert_eq!(keys, [b"a", b"b", b"c"]);
+}
+
+#[test]
+fn a_failed_checkpoint_stops_further_writes() {
+    let data = Arc::new(FlakyIo {
+        inner: SimIo::new(),
+        fail: AtomicBool::new(false),
+    });
     let store = KvistStore::open_with_io(
+        data.clone(),
         Arc::new(SimIo::new()),
-        wal.clone(),
         Arc::new(SimClock::new(1_000)),
         StoreConfig::default(),
     )
     .unwrap();
     store.put("main", "a", "1").unwrap();
-    wal.fail.store(true, Ordering::SeqCst);
+    data.fail.store(true, Ordering::SeqCst);
+    assert!(store.checkpoint().is_err());
     assert!(store.put("main", "b", "2").is_err());
-    assert!(store.put("main", "c", "3").is_err());
     assert!(store.checkpoint().is_err());
     assert_eq!(store.get("main", b"a").unwrap().unwrap(), b"1");
+}
+
+/// The WAL thread used to retry forever, so that dropping the store never returned.
+#[test]
+fn a_store_on_a_broken_disk_can_be_closed() {
+    struct Broken(SimIo);
+    impl StorageIo for Broken {
+        fn read_at(&self, o: u64, b: &mut [u8]) -> kvist_store::Result<usize> {
+            self.0.read_at(o, b)
+        }
+        fn write_at(&self, _: u64, _: &[u8]) -> kvist_store::Result<()> {
+            Err(std::io::Error::other("disk is gone").into())
+        }
+        fn sync(&self) -> kvist_store::Result<()> {
+            Ok(())
+        }
+        fn len(&self) -> kvist_store::Result<u64> {
+            self.0.len()
+        }
+        fn truncate(&self, l: u64) -> kvist_store::Result<()> {
+            self.0.truncate(l)
+        }
+    }
+    let store = KvistStore::open_with_io(
+        Arc::new(SimIo::new()),
+        Arc::new(Broken(SimIo::new())),
+        Arc::new(SimClock::new(1_000)),
+        StoreConfig::default(),
+    )
+    .unwrap();
+    assert!(store.put("main", "a", "1").is_err());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(store);
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+}
+
+fn poll<F: Future + Unpin>(f: &mut F) -> Poll<F::Output> {
+    Pin::new(f).poll(&mut Context::from_waker(Waker::noop()))
+}
+
+#[test]
+fn row_locks_are_passed_on_in_order_and_detect_deadlocks() {
+    let store = mem();
+    let lock = |key: &[u8], owner| store.lock_row_async("main", key, owner);
+    let Poll::Ready(held) = poll(&mut lock(b"a", 1)) else {
+        panic!("free lock not granted")
+    };
+    let (mut second, mut third) = (lock(b"a", 2), lock(b"a", 3));
+    assert!(poll(&mut second).is_pending() && poll(&mut third).is_pending());
+    drop(held);
+    // It is the turn of `second`. If it goes away, `third` follows.
+    drop(second);
+    let Poll::Ready(held) = poll(&mut third) else {
+        panic!("lost wakeup")
+    };
+    assert!(store.try_lock_row("main", b"a", 4).is_none());
+    drop(held);
+
+    let _a = store.try_lock_row("main", b"a", 1).unwrap();
+    let _b = store.try_lock_row("main", b"b", 2).unwrap();
+    let (mut older, mut younger) = (lock(b"b", 1), lock(b"a", 2));
+    assert!(poll(&mut older).is_pending() && poll(&mut younger).is_pending());
+    assert!(younger.check_deadlock().is_ok());
+    assert!(younger.check_deadlock().is_err());
+    assert!(older.check_deadlock().and(older.check_deadlock()).is_ok());
+}
+
+/// Every commit reaches the listeners in order, also those made by a listener or abandoned.
+#[test]
+fn listeners_see_every_commit_in_order() {
+    let store = mem();
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    store.on_commit_event_with_store(move |s, ev| {
+        if ev.written_keys == [b"first".to_vec()] {
+            s.put("main", "nested", "").unwrap();
+        }
+        tx.lock().unwrap().send(ev.commit_id).unwrap();
+    });
+    store.put("main", "first", "").unwrap();
+    std::thread::scope(|sc| {
+        for t in 0..4 {
+            let store = &store;
+            sc.spawn(move || {
+                for i in 0..50 {
+                    let mut b = WriteBatch::new("main");
+                    b.put(format!("{t}:{i}"), "v");
+                    let ok = |_: &ReadSnapshot, _: &mut _| Ok::<_, StoreError>(());
+                    let (_, staged) = store.stage_commit(b, ok, || {}).unwrap();
+                    if i % 5 > 0 {
+                        staged.wait().unwrap();
+                    }
+                }
+            });
+        }
+    });
+    let seen: Vec<_> = (0..202)
+        .map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap())
+        .collect();
+    assert!(seen.is_sorted(), "{seen:?}");
 }
 
 /// Without vacuum every commit's pages stay referenced forever.

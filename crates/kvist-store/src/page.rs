@@ -93,6 +93,27 @@ pub fn checksum64(bytes: &[u8]) -> u64 {
     a ^ b.rotate_left(13)
 }
 
+/// Zero-copy checksum over two contiguous byte slices (exact match with `checksum64(&[a, b].concat())`
+/// when `a.len()` is a multiple of 8, such as the 16-byte WAL header prefix!).
+#[inline]
+pub fn checksum64_prefix16(hdr16: &[u8; 16], payload: &[u8]) -> u64 {
+    let mut h = Hasher128::new(0x4b56_5354_4348_4b31);
+    h.update_u64((16 + payload.len()) as u64);
+    h.update_u64(u64::from_le_bytes(hdr16[0..8].try_into().unwrap()));
+    h.update_u64(u64::from_le_bytes(hdr16[8..16].try_into().unwrap()));
+    let (chunks, rem) = payload.as_chunks::<8>();
+    for &c in chunks {
+        h.update_u64(u64::from_le_bytes(c));
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        h.update_u64(u64::from_le_bytes(tail));
+    }
+    let Hash128(a, b) = h.finish();
+    a ^ b.rotate_left(13)
+}
+
 /// Raw 4KB slotted CoW page.
 ///
 /// Header layout (64 bytes):
@@ -325,12 +346,29 @@ impl Page {
         &self.data[off + 7..off + 7 + key_len]
     }
 
+    /// Fast inline lexicographical key comparison avoiding `libc::memcmp` dylib calls for common
+    /// 14-byte single-column integer row keys (`[prefix:1][table_id:4][tag:1][pk:8]`).
+    #[inline(always)]
+    fn cmp_key_fast(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+        if a.len() == 14 && b.len() == 14 {
+            let a_hi = u64::from_be_bytes(a[0..8].try_into().unwrap());
+            let b_hi = u64::from_be_bytes(b[0..8].try_into().unwrap());
+            if a_hi != b_hi {
+                return a_hi.cmp(&b_hi);
+            }
+            let a_lo = u64::from_be_bytes(a[6..14].try_into().unwrap());
+            let b_lo = u64::from_be_bytes(b[6..14].try_into().unwrap());
+            return a_lo.cmp(&b_lo);
+        }
+        a.cmp(b)
+    }
+
     pub fn leaf_search(&self, key: &[u8]) -> std::result::Result<usize, usize> {
         let mut lo = 0usize;
         let mut hi = self.entry_count();
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match self.leaf_key(mid).cmp(key) {
+            match Self::cmp_key_fast(self.leaf_key(mid), key) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
                 std::cmp::Ordering::Equal => return Ok(mid),
@@ -347,10 +385,53 @@ impl Page {
         7 + key_len + vbytes
     }
 
-    /// Try inserting or updating a key in a leaf page. Returns `false` if the page must split.
-    pub fn leaf_put(&mut self, key: &[u8], val: &LeafValueOwned) -> bool {
-        let needed_cell = Self::leaf_cell_size(key.len(), val);
+    pub fn leaf_cell_size_ref(key_len: usize, val: &LeafValueRef<'_>) -> usize {
+        let vbytes = match val {
+            LeafValueRef::Inline(v) => v.len(),
+            LeafValueRef::Overflow { .. } => 8,
+        };
+        7 + key_len + vbytes
+    }
+
+    /// Try inserting or updating a key in a leaf page using a borrowed value (zero allocation!).
+    /// Overwrites an existing cell in-place when `new_vbytes <= old_vbytes`, avoiding compaction
+    /// and unnecessary splits on 96%-full bulk-loaded leaves!
+    pub fn leaf_put_ref(&mut self, key: &[u8], val: LeafValueRef<'_>) -> bool {
         let search = self.leaf_search(key);
+
+        if let Ok(idx) = search {
+            let off = self.slot_offset(idx);
+            let old_val_len =
+                u32::from_le_bytes(self.data[off + 2..off + 6].try_into().unwrap()) as usize;
+            let old_flags = self.data[off + 6];
+            let old_vbytes = if old_flags == 0 { old_val_len } else { 8 };
+            let new_vbytes = match val {
+                LeafValueRef::Inline(v) => v.len(),
+                LeafValueRef::Overflow { .. } => 8,
+            };
+            if new_vbytes <= old_vbytes {
+                let vstart = off + 7 + key.len();
+                match val {
+                    LeafValueRef::Inline(v) => {
+                        self.data[off + 2..off + 6]
+                            .copy_from_slice(&(v.len() as u32).to_le_bytes());
+                        self.data[off + 6] = 0;
+                        self.data[vstart..vstart + v.len()].copy_from_slice(v);
+                    }
+                    LeafValueRef::Overflow {
+                        total_len,
+                        first_page,
+                    } => {
+                        self.data[off + 2..off + 6].copy_from_slice(&total_len.to_le_bytes());
+                        self.data[off + 6] = 1;
+                        self.data[vstart..vstart + 8].copy_from_slice(&first_page.to_le_bytes());
+                    }
+                }
+                return true;
+            }
+        }
+
+        let needed_cell = Self::leaf_cell_size_ref(key.len(), &val);
         let slot_needed = if search.is_ok() { 0 } else { 2 };
 
         if self.free_space() < needed_cell + slot_needed {
@@ -365,13 +446,13 @@ impl Page {
         let off = new_end as usize;
         self.data[off..off + 2].copy_from_slice(&(key.len() as u16).to_le_bytes());
         match val {
-            LeafValueOwned::Inline(v) => {
+            LeafValueRef::Inline(v) => {
                 self.data[off + 2..off + 6].copy_from_slice(&(v.len() as u32).to_le_bytes());
                 self.data[off + 6] = 0;
                 self.data[off + 7..off + 7 + key.len()].copy_from_slice(key);
                 self.data[off + 7 + key.len()..off + 7 + key.len() + v.len()].copy_from_slice(v);
             }
-            LeafValueOwned::Overflow {
+            LeafValueRef::Overflow {
                 total_len,
                 first_page,
             } => {
@@ -389,7 +470,6 @@ impl Page {
             }
             Err(idx) => {
                 let n = self.entry_count();
-                // Shift slots right
                 for i in (idx..n).rev() {
                     let s = self.slot_offset(i) as u16;
                     self.set_slot_offset(i + 1, s);
@@ -400,6 +480,21 @@ impl Page {
             }
         }
         true
+    }
+
+    /// Try inserting or updating a key in a leaf page. Returns `false` if the page must split.
+    pub fn leaf_put(&mut self, key: &[u8], val: &LeafValueOwned) -> bool {
+        let vref = match val {
+            LeafValueOwned::Inline(v) => LeafValueRef::Inline(v.as_slice()),
+            LeafValueOwned::Overflow {
+                total_len,
+                first_page,
+            } => LeafValueRef::Overflow {
+                total_len: *total_len,
+                first_page: *first_page,
+            },
+        };
+        self.leaf_put_ref(key, vref)
     }
 
     pub fn leaf_delete(&mut self, key: &[u8]) -> Option<LeafValueOwned> {
@@ -493,7 +588,7 @@ impl Page {
         let mut hi = n;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if key < self.internal_key(mid) {
+            if Self::cmp_key_fast(key, self.internal_key(mid)) == std::cmp::Ordering::Less {
                 hi = mid;
             } else {
                 lo = mid + 1;

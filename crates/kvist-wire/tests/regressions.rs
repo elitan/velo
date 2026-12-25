@@ -294,3 +294,105 @@ async fn prepared_point_lookup_for_update_takes_the_lock() {
     let sql = "SELECT * FROM t WHERE id = 1 FOR UPDATE NOWAIT";
     assert_eq!(b.query(sql).await.0, Some("55P03".into()));
 }
+
+const BUMP: &str = "UPDATE t SET v = v + 1 WHERE id =";
+
+/// Two clients and a table with the rows 1 and 2. The first client has row 1 locked.
+async fn two_writers(srv: &Server) -> (Raw, Raw, Vec<u8>) {
+    let mut a = Raw::connect(srv.port).await;
+    let (b, key) = Raw::connect_with(srv.port, b"").await;
+    let setup = "CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 0), (2, 0)";
+    assert_eq!(a.query(setup).await.0, None);
+    assert_eq!(a.query(&format!("BEGIN; {BUMP} 1")).await, (None, b'T'));
+    (a, b, key)
+}
+
+fn values(store: &KvistStore) -> String {
+    let mut s = Session::new(store.clone(), "main");
+    let res = s.execute_sql("SELECT v FROM t ORDER BY id").unwrap();
+    format!("{:?}", res[0].rows)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_row_updates_wait_for_the_lock() {
+    let srv = start().await;
+    let (mut a, mut b, key) = two_writers(&srv).await;
+
+    b.query("SET lock_timeout = '100ms'").await;
+    let locked = Some("55P03".to_string());
+    assert_eq!(b.query(&format!("{BUMP} 1")).await, (locked.clone(), b'I'));
+    b.query("BEGIN").await;
+    assert_eq!(b.query(&format!("{BUMP} 1")).await, (locked, b'E'));
+    b.query("ROLLBACK; SET lock_timeout = 0").await;
+
+    let port = srv.port;
+    let cancel = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send_untyped(port, 80_877_102, &key).await;
+    });
+    let cancelled = (Some("57014".into()), b'I');
+    assert_eq!(b.query(&format!("{BUMP} 1")).await, cancelled);
+    cancel.await.unwrap();
+
+    // Longer than the two seconds that this used to give up after.
+    let waiting = tokio::spawn(async move { b.query(&format!("{BUMP} 1")).await });
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    assert!(!waiting.is_finished());
+    assert_eq!(a.query("COMMIT").await, (None, b'I'));
+    assert_eq!(waiting.await.unwrap(), (None, b'I'));
+    assert_eq!(values(&srv.store), "[[Int64(2)], [Int64(0)]]");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_row_updates_detect_deadlocks() {
+    let srv = start().await;
+    let (a, mut b, _) = two_writers(&srv).await;
+    assert_eq!(b.query(&format!("BEGIN; {BUMP} 2")).await, (None, b'T'));
+    let finish = |mut c: Raw, id: u8| async move {
+        let res = c.query(&format!("{BUMP} {id}")).await;
+        c.query("COMMIT").await;
+        res
+    };
+    let (a, b) = tokio::join!(tokio::spawn(finish(a, 2)), tokio::spawn(finish(b, 1)));
+    let mut res = [a.unwrap(), b.unwrap()];
+    res.sort();
+    assert_eq!(res, [(None, b'T'), (Some("40P01".into()), b'E')]);
+    assert_eq!(values(&srv.store), "[[Int64(1)], [Int64(1)]]");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn statements_prepared_before_a_concurrent_ddl_see_the_new_table() {
+    let srv = start().await;
+    let mut a = Raw::connect(srv.port).await;
+    let mut b = Raw::connect(srv.port).await;
+    let setup = "CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'old')";
+    assert_eq!(a.query(setup).await.0, None);
+    assert_eq!(a.query("BEGIN; SELECT * FROM t").await, (None, b'T'));
+    let ddl = "DROP TABLE t; CREATE TABLE t (id INT PRIMARY KEY, x INT, v TEXT);
+               INSERT INTO t VALUES (1, 7, 'new')";
+    assert_eq!(b.query(ddl).await.0, None);
+
+    // The open transaction still knows the old table here.
+    a.send(b'P', b"s\0SELECT v FROM t WHERE id = 1\0\0\0").await;
+    a.send(b'S', b"").await;
+    assert_eq!(a.ready().await, (None, b'T'));
+    for end in ["COMMIT", "SELECT 1"] {
+        a.send(b'B', b"\0s\0\0\0\0\0\0\0").await;
+        a.send(b'E', b"\0\0\0\0\0").await;
+        a.send(b'S', b"").await;
+        let msgs = a.until(b'Z').await;
+        let row = &msgs.iter().find(|m| m.0 == b'D').expect("one row").1;
+        assert_eq!(&row[6..], b"new");
+        assert_eq!(a.query(end).await, (None, b'I'));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_bind_aborts_the_transaction() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    c.query("BEGIN").await;
+    c.send(b'B', b"\0missing\0\0\0\0\0\0\0").await;
+    c.send(b'S', b"").await;
+    assert_eq!(c.ready().await, (Some("26000".into()), b'E'));
+}

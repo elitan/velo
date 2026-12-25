@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use kvist_store::{
-    CommitId, DiffEntry, KvOp, KvistStore, ReadSet, ReadSnapshot, StoreError, WriteBatch,
-    next_prefix,
+    CommitId, DiffEntry, KvOp, KvistStore, ReadSet, ReadSnapshot, RowLockGuard, StoreError,
+    WalSyncFuture, WriteBatch, next_prefix,
 };
 
 use crate::ast::*;
@@ -35,6 +35,9 @@ use crate::types::{
 use crate::vectorized::{AggState, GroupKey, HashableValue, JoinKeys, vectorized_hash_join};
 
 mod ddl;
+mod fast;
+
+pub use fast::{CompiledFor, PkUpdate, RowLockWait};
 
 /// Results of `WITH` queries by lower-case name.
 type CteMap = HashMap<String, (Vec<ColumnInfo>, Vec<Vec<Value>>)>;
@@ -858,7 +861,8 @@ impl Session {
         Ok(Some(schema))
     }
 
-    fn has_staged_ddl(&self) -> bool {
+    /// The open transaction has changed the schema.
+    pub fn has_staged_ddl(&self) -> bool {
         let Some(tx) = &self.tx else { return false };
         if tx.overlay.is_empty() {
             return false;
@@ -892,22 +896,10 @@ impl Session {
     /// Run one statement: fresh snapshot, automatic retry after lost races, and transaction abort
     /// on error. `f` must not have side effects before its final `commit_or_stage`.
     fn run_statement<T>(&mut self, mut f: impl FnMut(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
-        if self.tx.as_ref().is_some_and(|tx| tx.aborted) {
-            return Err(SqlError::Pg {
-                code: "25P02",
-                message:
-                    "current transaction is aborted, commands ignored until end of transaction block"
-                        .into(),
-            });
-        }
+        self.check_not_aborted()?;
         // Pin SQL `NOW()` / `CURRENT_DATE` to the commit timestamp when time-traveling!
         let _now_guard = pin_now_us(self.effective_pinned_now_us());
-        let ms = |name| {
-            (self.settings.get(name)).map_or(Ok(0), |v| {
-                parse_duration_ms(name, v.trim().trim_matches('\''))
-            })
-        };
-        (self.interrupt).start(ms("statement_timeout")?, ms("lock_timeout")?);
+        self.start_interrupt()?;
         let mut attempt = 0;
         let res = loop {
             attempt += 1;
@@ -942,6 +934,17 @@ impl Session {
         res
     }
 
+    /// From now on, the running statement can be cancelled or time out.
+    fn start_interrupt(&self) -> SqlResult<()> {
+        let ms = |name| {
+            (self.settings.get(name)).map_or(Ok(0), |v| {
+                parse_duration_ms(name, v.trim().trim_matches('\''))
+            })
+        };
+        (self.interrupt).start(ms("statement_timeout")?, ms("lock_timeout")?);
+        Ok(())
+    }
+
     /// Cancels the running statement from another thread.
     pub fn interrupt(&self) -> Arc<Interrupt> {
         Arc::clone(&self.interrupt)
@@ -974,6 +977,19 @@ impl Session {
         if read_ok && let Some((snap, keys)) = pending.rows {
             tx.staged.push(WriteSet::locked_rows(snap, keys));
         }
+    }
+
+    /// After an error, a transaction accepts nothing but its end.
+    pub fn check_not_aborted(&self) -> SqlResult<()> {
+        if self.tx.as_ref().is_some_and(|tx| tx.aborted) {
+            return Err(SqlError::Pg {
+                code: "25P02",
+                message:
+                    "current transaction is aborted, commands ignored until end of transaction block"
+                        .into(),
+            });
+        }
+        Ok(())
     }
 
     /// Mark the open transaction, if any, as aborted, for errors raised outside the executor
@@ -1056,7 +1072,13 @@ impl Session {
                 self.tx = Some(TxState::new(iso, snapshot, self.track_reads));
                 Ok(QueryResult::empty("BEGIN"))
             }
-            Statement::Commit => self.commit_tx(),
+            Statement::Commit => {
+                let (tag, staged) = self.stage_commit()?;
+                if let Some(staged) = staged {
+                    staged.wait()?;
+                }
+                Ok(QueryResult::empty(tag))
+            }
             Statement::Rollback { to_savepoint: None } => {
                 self.end_tx();
                 self.store.advisory_unlock_xact_all(self.session_id);
@@ -1126,28 +1148,16 @@ impl Session {
         Some(tx)
     }
 
-    fn commit_tx(&mut self) -> SqlResult<QueryResult> {
-        let res = match self.end_tx() {
-            None => Ok("COMMIT"),
-            Some(tx) if tx.aborted => Ok("ROLLBACK"),
-            Some(tx) => self
-                .commit_state(tx, "sql tx commit", None)
-                .map(|()| "COMMIT"),
-        };
-        self.store.advisory_unlock_xact_all(self.session_id);
-        res.map(QueryResult::empty)
-    }
-
     /// Commit everything `tx` staged, unless a concurrent commit got in the way. With `cat_ver`,
-    /// any change of a schema since then counts.
+    /// any change of a schema since then counts. Returns what to wait for, if anything.
     fn commit_state(
         &mut self,
         mut tx: TxState,
         message: &str,
         cat_ver: Option<u64>,
-    ) -> SqlResult<()> {
+    ) -> SqlResult<Option<WalSyncFuture>> {
         if tx.overlay.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let mut locks = std::mem::take(&mut tx.held_locks);
         if tx.isolation != IsolationLevel::ReadCommitted {
@@ -1167,7 +1177,7 @@ impl Session {
         }
         // Detects Write-Write (G0/P4) AND Read-Write anti-dependencies (G2-item) atomically with
         // the commit itself.
-        let cid = self.store.commit_validated(
+        let (commit, staged) = self.store.stage_commit(
             wb,
             |head, ops| {
                 if cat_ver.is_some_and(|v| v != self.store.catalog_version()) {
@@ -1190,8 +1200,8 @@ impl Session {
             },
             || locks.clear(),
         )?;
-        self.last_commit_id = Some(cid);
-        Ok(())
+        self.last_commit_id = Some(commit);
+        Ok(Some(staged))
     }
 
     /// Run a statement that consists of several steps, each seeing the writes of the ones before.
@@ -1215,10 +1225,13 @@ impl Session {
         };
         let out = res?;
         let cat_ver = Some(tx.cat_ver);
-        self.commit_state(tx, message, cat_ver).inspect_err(|e| {
+        let staged = (self.commit_state(tx, message, cat_ver)).inspect_err(|e| {
             // Nothing was committed, so the whole statement can run again.
             self.retry.set(e.sqlstate() == "40001");
         })?;
+        if let Some(staged) = staged {
+            staged.wait()?;
+        }
         Ok(out)
     }
 
@@ -2749,10 +2762,8 @@ impl Session {
                 decode_row_into_mask(raw, &mask, max_col, &mut buf)?;
                 let mut out_row = Vec::with_capacity(proj_indices.len());
                 for (ci, _) in &proj_indices {
-                    out_row.push(std::mem::replace(
-                        buf.get_mut(*ci).unwrap_or(&mut Value::Null),
-                        Value::Null,
-                    ));
+                    // Not `mem::take`: a column may be selected twice.
+                    out_row.push(buf.get(*ci).cloned().unwrap_or(Value::Null));
                 }
                 Ok(out_row)
             }

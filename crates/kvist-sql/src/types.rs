@@ -755,6 +755,66 @@ pub fn decode_row_single(src: &[u8], target_idx: usize) -> SqlResult<Value> {
     decode_value(src, &mut pos)
 }
 
+/// Fails with SQLSTATE `22003` if `val` does not fit into an `INT2` or `INT4`.
+pub fn check_int_range(val: i64, dt: &DataType) -> SqlResult<()> {
+    let fits = match dt {
+        DataType::Int2 => i16::try_from(val).is_ok(),
+        DataType::Int4 => i32::try_from(val).is_ok(),
+        _ => true,
+    };
+    if fits {
+        Ok(())
+    } else {
+        Err(SqlError::out_of_range(&dt.pg_display_name()))
+    }
+}
+
+/// Zero-decode in-place `i64` patch on a raw binary row slice: computes `col = col +/- rhs`
+/// (when `is_add`) or `col = rhs` without decoding other columns (e.g. skipping 84-byte `filler` TEXT!).
+/// Enforces checked `INT2`/`INT4`/`INT8` overflow (SQLSTATE `22003`).
+/// Returns `Ok(None)` if `col_idx` is NULL or non-`Int64` so the caller falls back cleanly.
+#[inline]
+pub fn patch_row_i64(
+    src: &[u8],
+    col_idx: usize,
+    rhs: i64,
+    is_add: bool,
+    negate_rhs: bool,
+    dt: &DataType,
+) -> SqlResult<Option<Vec<u8>>> {
+    if src.len() < 2 {
+        return Ok(None);
+    }
+    let count = u16::from_le_bytes([src[0], src[1]]) as usize;
+    if col_idx >= count {
+        return Ok(None);
+    }
+    let mut pos = 2usize;
+    for _ in 0..col_idx {
+        if skip_value(src, &mut pos).is_err() {
+            return Ok(None);
+        }
+    }
+    if pos + 9 > src.len() || src[pos] != 2 {
+        return Ok(None);
+    }
+    let cur = i64::from_le_bytes(src[pos + 1..pos + 9].try_into().unwrap());
+    let next = if is_add {
+        if negate_rhs {
+            cur.checked_sub(rhs)
+        } else {
+            cur.checked_add(rhs)
+        }
+        .ok_or_else(|| SqlError::out_of_range("bigint"))?
+    } else {
+        rhs
+    };
+    check_int_range(next, dt)?;
+    let mut out = src.to_vec();
+    out[pos + 1..pos + 9].copy_from_slice(&next.to_le_bytes());
+    Ok(Some(out))
+}
+
 #[inline]
 fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
     if *pos >= src.len() {
@@ -787,7 +847,7 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
             let len = u32::from_le_bytes(src[*pos..*pos + 4].try_into().unwrap()) as usize;
             *pos += 4 + len;
             Ok(())
-        }
+        } // Text | Bytea | Jsonb | Numeric
         10 => {
             if *pos + 4 > src.len() {
                 return Err(SqlError::internal("truncated vector"));
@@ -795,7 +855,7 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
             let len = u32::from_le_bytes(src[*pos..*pos + 4].try_into().unwrap()) as usize;
             *pos += 4 + len * 4;
             Ok(())
-        }
+        } // Vector
         11 => {
             if *pos + 4 > src.len() {
                 return Err(SqlError::internal("truncated row value"));
@@ -812,7 +872,7 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
                 _ => *pos += len,      // Text | Bytea | Jsonb
             }
             Ok(())
-        }
+        } // Array
         _ => Err(SqlError::internal("unknown row tag")),
     }
 }

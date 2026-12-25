@@ -94,21 +94,23 @@ impl Interrupt {
 impl Interrupt {
     /// To be called now and then while waiting for a lock: fails once the statement has to stop.
     pub(crate) fn while_waiting(&self) -> impl Fn() -> SqlResult<()> + '_ {
-        let start = Instant::now();
+        let since = Instant::now();
+        move || self.check_waiting(since)
+    }
+
+    pub(crate) fn check_waiting(&self, since: Instant) -> SqlResult<()> {
+        self.check()?;
         let timeout = match self.lock_timeout.load(Ordering::Relaxed) {
-            0 => Duration::MAX,
+            0 => return Ok(()),
             ms => Duration::from_millis(ms),
         };
-        move || {
-            self.check()?;
-            if start.elapsed() >= timeout {
-                return Err(SqlError::Pg {
-                    code: "55P03",
-                    message: "canceling statement due to lock timeout".into(),
-                });
-            }
-            Ok(())
+        if since.elapsed() < timeout {
+            return Ok(());
         }
+        Err(SqlError::Pg {
+            code: "55P03",
+            message: "canceling statement due to lock timeout".into(),
+        })
     }
 }
 

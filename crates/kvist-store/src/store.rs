@@ -1,10 +1,14 @@
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+
+use parking_lot::{Condvar, Mutex, ReentrantMutex, RwLock, RwLockReadGuard};
 
 use crate::btree::{
     BTreeCursor, DiffEntry, DiffStats, MergeConflict, PageAlloc, btree_bulk_put_sorted,
@@ -12,10 +16,12 @@ use crate::btree::{
     btree_get_with, btree_put, btree_range_limit, btree_three_way_merge, collect_reachable_pages,
     read_meta_blob,
 };
-use crate::cache::PageCache;
+use crate::cache::{FxHashMap, PageCache};
 use crate::dag::{BranchInfo, CommitId, CommitNode, DagState, MergeStrategy, SnapshotInfo};
 use crate::error::{Result, StoreError};
+use crate::flush::Flusher;
 use crate::io::{Clock, DirLock, OsFileIo, StorageIo, SystemClock, sync_dir};
+use crate::locks::{LOCK_POLL, LockKey, RowLockFuture, RowLockGuard, RowLockTable};
 use crate::page::{Page, PageId};
 use crate::reactive::{CommitEvent, ReactiveRegistry};
 use crate::superblock::{FIRST_DATA_PAGE, Superblock};
@@ -34,9 +40,9 @@ pub struct StoreConfig {
 impl Default for StoreConfig {
     fn default() -> Self {
         Self {
-            cache_pages: 16_384, // 64 MB default page cache
+            cache_pages: 65_536, // 256 MB default page cache
             sync_wal_on_commit: true,
-            auto_checkpoint_wal_bytes: 64 * 1024 * 1024, // 64 MB WAL auto-checkpoint
+            auto_checkpoint_wal_bytes: 128 * 1024 * 1024, // 128 MB WAL auto-checkpoint
             history_retention: None,
         }
     }
@@ -84,16 +90,12 @@ impl PointReads {
     fn enter(&self) -> RwLockReadGuard<'_, ()> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         thread_local!(static SLOT: usize = NEXT.fetch_add(1, Ordering::Relaxed));
-        // A panicking reader leaves nothing half-done, so ignore poisoning.
-        self.0[SLOT.with(|s| s % self.0.len())]
-            .0
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.0[SLOT.with(|s| s % self.0.len())].0.read()
     }
 
     fn wait_for_all(&self) {
         for slot in &self.0 {
-            drop(slot.0.write().unwrap_or_else(PoisonError::into_inner));
+            drop(slot.0.write());
         }
     }
 }
@@ -114,113 +116,8 @@ struct WriteState {
     wal: Wal,
     next_tx_id: u64,
     current_meta_page: PageId,
-}
-
-const ROW_LOCK_SHARDS: usize = 64;
-
-/// How often a blocked `lock_row` looks for deadlocks and asks its caller whether to give up.
-const LOCK_POLL: Duration = Duration::from_millis(20);
-
-type LockShard = Mutex<HashMap<Vec<u8>, u64>>;
-
-/// Per-row lock table for PostgreSQL-style `READ COMMITTED` updates without false `40001` aborts.
-/// Waiters that block each other in a cycle get SQLSTATE `40P01`.
-struct RowLockTable {
-    /// Locked key -> owner.
-    shards: [LockShard; ROW_LOCK_SHARDS],
-    cvar: [Condvar; ROW_LOCK_SHARDS],
-    /// Blocked owner -> the key it waits for.
-    waiting: Mutex<HashMap<u64, Vec<u8>>>,
-}
-
-impl RowLockTable {
-    fn new() -> Self {
-        Self {
-            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
-            cvar: std::array::from_fn(|_| Condvar::new()),
-            waiting: Mutex::new(HashMap::new()),
-        }
-    }
-
-    #[inline]
-    fn shard_idx(key: &[u8]) -> usize {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut h);
-        (h.finish() as usize) & (ROW_LOCK_SHARDS - 1)
-    }
-
-    fn try_lock(self: &Arc<Self>, key: &[u8], owner: u64) -> Option<RowLockGuard> {
-        let shard = Self::shard_idx(key);
-        match self.shards[shard].lock().unwrap().entry(key.to_vec()) {
-            Entry::Occupied(_) => None,
-            Entry::Vacant(e) => {
-                e.insert(owner);
-                Some(RowLockGuard {
-                    table: Arc::clone(self),
-                    shard,
-                    key: key.to_vec(),
-                })
-            }
-        }
-    }
-
-    fn lock<E: From<StoreError>>(
-        self: &Arc<Self>,
-        key: &[u8],
-        owner: u64,
-        mut keep_waiting: impl FnMut() -> std::result::Result<(), E>,
-    ) -> std::result::Result<RowLockGuard, E> {
-        if let Some(guard) = self.try_lock(key, owner) {
-            return Ok(guard);
-        }
-        self.waiting.lock().unwrap().insert(owner, key.to_vec());
-        let shard = Self::shard_idx(key);
-        let mut suspected = false;
-        let res = loop {
-            if let Err(e) = keep_waiting() {
-                break Err(e);
-            }
-            // The lookups are not atomic, so only believe a cycle that is seen twice.
-            let cycle = self.is_deadlock_victim(owner);
-            if cycle && suspected {
-                break Err(StoreError::Deadlock.into());
-            }
-            suspected = cycle;
-            let held = self.shards[shard].lock().unwrap();
-            if held.contains_key(key) {
-                drop(self.cvar[shard].wait_timeout(held, LOCK_POLL).unwrap());
-            } else {
-                drop(held);
-            }
-            if let Some(guard) = self.try_lock(key, owner) {
-                break Ok(guard);
-            }
-        };
-        self.waiting.lock().unwrap().remove(&owner);
-        res
-    }
-
-    /// Is `owner` part of a cycle of waiting owners, and the one that has to give up?
-    fn is_deadlock_victim(&self, owner: u64) -> bool {
-        let mut cur = owner;
-        // Only the youngest gives up, not every member. A long chain is no cycle through `owner`.
-        for _ in 0..1_000 {
-            let Some(key) = self.waiting.lock().unwrap().get(&cur).cloned() else {
-                return false;
-            };
-            let holder = self.shards[Self::shard_idx(&key)]
-                .lock()
-                .unwrap()
-                .get(&key)
-                .copied();
-            match holder {
-                Some(h) if h == owner => return true,
-                Some(h) if h < owner => cur = h,
-                _ => return false,
-            }
-        }
-        false
-    }
+    /// Kept here, and not in `DagState`, while the store is open.
+    free_pages: Vec<PageId>,
 }
 
 type AdvisoryLockMap = HashMap<(String, bool, i64), (u64, u32, u32)>;
@@ -230,6 +127,9 @@ type AdvisoryLockMap = HashMap<(String, bool, i64), (u64, u32, u32)>;
 struct AdvisoryLockTable {
     state: Mutex<AdvisoryLockMap>,
     cvar: Condvar,
+    /// Locks were taken for a transaction since the store was opened. Lets a commit that has
+    /// nothing to release skip `state`.
+    used_by_tx: AtomicBool,
 }
 
 impl AdvisoryLockTable {
@@ -237,6 +137,7 @@ impl AdvisoryLockTable {
         Self {
             state: Mutex::new(HashMap::new()),
             cvar: Condvar::new(),
+            used_by_tx: AtomicBool::new(false),
         }
     }
 
@@ -249,7 +150,8 @@ impl AdvisoryLockTable {
         mut keep_waiting: impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         let lk = (database.to_ascii_lowercase(), is_two_key, key);
-        let mut map = self.state.lock().unwrap();
+        self.used_by_tx.fetch_or(is_xact, Ordering::Relaxed);
+        let mut map = self.state.lock();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match map.get_mut(&lk) {
@@ -271,7 +173,7 @@ impl AdvisoryLockTable {
                         return Err(StoreError::Deadlock.into());
                     }
                     keep_waiting()?;
-                    map = self.cvar.wait_timeout(map, LOCK_POLL).unwrap().0;
+                    self.cvar.wait_for(&mut map, LOCK_POLL);
                 }
             }
         }
@@ -286,7 +188,8 @@ impl AdvisoryLockTable {
         is_xact: bool,
     ) -> bool {
         let lk = (database.to_ascii_lowercase(), is_two_key, key);
-        let mut map = self.state.lock().unwrap();
+        self.used_by_tx.fetch_or(is_xact, Ordering::Relaxed);
+        let mut map = self.state.lock();
         match map.get_mut(&lk) {
             None => {
                 let counts = if is_xact { (0, 1) } else { (1, 0) };
@@ -307,7 +210,7 @@ impl AdvisoryLockTable {
 
     fn unlock_session(&self, owner: u64, database: &str, is_two_key: bool, key: i64) -> bool {
         let lk = (database.to_ascii_lowercase(), is_two_key, key);
-        let mut map = self.state.lock().unwrap();
+        let mut map = self.state.lock();
         if let Some((cur_owner, sess_cnt, xact_cnt)) = map.get_mut(&lk)
             && *cur_owner == owner
             && *sess_cnt > 0
@@ -323,7 +226,7 @@ impl AdvisoryLockTable {
     }
 
     fn unlock_session_all(&self, owner: u64) {
-        let mut map = self.state.lock().unwrap();
+        let mut map = self.state.lock();
         let mut freed = false;
         map.retain(|_, (cur_owner, sess_cnt, xact_cnt)| {
             if *cur_owner == owner {
@@ -341,7 +244,11 @@ impl AdvisoryLockTable {
     }
 
     fn unlock_xact_all(&self, owner: u64) {
-        let mut map = self.state.lock().unwrap();
+        // The owner itself set this if it has any.
+        if !self.used_by_tx.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut map = self.state.lock();
         let mut freed = false;
         map.retain(|_, (cur_owner, sess_cnt, xact_cnt)| {
             if *cur_owner == owner {
@@ -359,35 +266,11 @@ impl AdvisoryLockTable {
     }
 
     fn unlock_everything(&self, owner: u64) {
-        let mut map = self.state.lock().unwrap();
+        let mut map = self.state.lock();
         let before = map.len();
         map.retain(|_, (cur_owner, _, _)| *cur_owner != owner);
         if map.len() != before {
             self.cvar.notify_all();
-        }
-    }
-}
-
-fn row_lock_key(branch: &str, key: &[u8]) -> Vec<u8> {
-    let mut lk = Vec::with_capacity(branch.len() + 1 + key.len());
-    lk.extend_from_slice(branch.as_bytes());
-    lk.push(0);
-    lk.extend_from_slice(key);
-    lk
-}
-
-/// RAII exclusive per-row lock held by a `READ COMMITTED` transaction until `COMMIT`/`ROLLBACK`.
-pub struct RowLockGuard {
-    table: Arc<RowLockTable>,
-    shard: usize,
-    key: Vec<u8>,
-}
-
-impl Drop for RowLockGuard {
-    fn drop(&mut self) {
-        if let Ok(mut set) = self.table.shards[self.shard].lock() {
-            set.remove(&self.key);
-            self.table.cvar[self.shard].notify_all();
         }
     }
 }
@@ -439,8 +322,17 @@ struct PendingNotify {
     full_branch_invalidation: bool,
 }
 
+/// Events on their way to the commit listeners.
+#[derive(Default)]
+struct Dispatch {
+    queue: RefCell<VecDeque<PendingNotify>>,
+    running: Cell<bool>,
+}
+
 /// Shared immutable/concurrent resources enabling lock-free parallel MVCC reads!
 struct StoreShared {
+    /// Dropped first: it finishes writing the WAL before `_dir_lock` lets another process in.
+    flusher: Flusher,
     data_io: Arc<dyn StorageIo>,
     wal_io: Arc<dyn StorageIo>,
     clock: Arc<dyn Clock>,
@@ -450,7 +342,7 @@ struct StoreShared {
     /// Commit/Branch/Snapshot DAG behind RwLock: readers take brief shared lock to resolve head.
     dag: RwLock<DagState>,
     /// Active pinned reader commit refcounts for epoch-based GC.
-    pinned_readers: Mutex<HashMap<CommitId, usize>>,
+    pinned_readers: Mutex<FxHashMap<CommitId, usize>>,
     /// Point reads in progress that are not in `pinned_readers`.
     point_reads: PointReads,
     /// Taken for writing by GC. Taken before `write_state`.
@@ -475,7 +367,7 @@ struct StoreShared {
     commit_listeners: RwLock<Vec<CommitListener>>,
     /// Next value handed out per `(branch, sequence key)`; the persisted value is only a floor.
     sequences: Mutex<SequenceMap>,
-    /// Set once by the first failed write, fsync or checkpoint. Memory and disk may then differ,
+    /// Set once by the first failed checkpoint or unsynced write. Memory and disk may then differ,
     /// so every later write is refused until the database is reopened and recovered.
     poisoned: OnceLock<String>,
     /// Held for the lifetime of the store so no other process can open the same files.
@@ -486,8 +378,8 @@ struct StoreShared {
     commit_store_event_listeners: RwLock<Vec<CommitStoreEventListener>>,
     /// Pending durable notifications queued by WAL LSN so group-commit callbacks fire in strict order.
     pending_notifies: Mutex<BTreeMap<u64, PendingNotify>>,
-    /// Serializes ordered draining of `pending_notifies` after WAL `fsync`.
-    notify_dispatch_lock: Mutex<()>,
+    /// Calls listeners for one commit after the other. Listeners may commit themselves.
+    dispatch: ReentrantMutex<Dispatch>,
     /// Lock-free fast-path flags avoiding RwLock contention on hot write paths when no listeners exist.
     has_commit_listeners: AtomicBool,
     has_commit_event_listeners: AtomicBool,
@@ -568,7 +460,7 @@ impl StoreShared {
     }
 
     fn unpin(&self, commit: CommitId) {
-        let mut pins = self.pinned_readers.lock().unwrap();
+        let mut pins = self.pinned_readers.lock();
         if let Some(n) = pins.get_mut(&commit) {
             *n -= 1;
             if *n == 0 {
@@ -581,12 +473,7 @@ impl StoreShared {
     /// pages between looking up the root and pinning it.
     fn pin(self: &Arc<Self>, dag: &DagState, commit: CommitId) -> Result<ReadSnapshot> {
         let root_page = dag.commit(commit)?.root_page;
-        *self
-            .pinned_readers
-            .lock()
-            .unwrap()
-            .entry(commit)
-            .or_insert(0) += 1;
+        *self.pinned_readers.lock().entry(commit).or_insert(0) += 1;
         Ok(ReadSnapshot {
             shared: Arc::clone(self),
             commit_id: commit,
@@ -603,84 +490,102 @@ impl StoreShared {
         }
     }
 
+    /// Apply a batch of writes to `branch`. Readers are only held up while the new root is
+    /// published, not while the tree changes: pages in use are never modified.
+    fn apply_batch(
+        &self,
+        ws: &mut WriteState,
+        (branch, ops): (&str, &[KvOp]),
+        second_parent: Option<CommitId>,
+        timestamp_ms: u64,
+        message: &str,
+    ) -> Result<CommitId> {
+        // Only the holder of `write_state` changes the DAG, so the head stays the same.
+        let (head, mut root) = {
+            let dag = self.dag.read();
+            if let Some(p) = second_parent {
+                dag.commit(p)?;
+            }
+            let head = dag.branch(branch)?.head;
+            (head, dag.commit(head)?.root_page)
+        };
+        let tx_id = ws.next_tx_id;
+        ws.next_tx_id += 1;
+
+        let mut alloc = PageAlloc::new(
+            &*self.data_io,
+            &self.cache,
+            &mut ws.superblock.next_page_id,
+            &mut ws.free_pages,
+            tx_id,
+        );
+        alloc.skip_hashes = true;
+        if ops.len() >= 128 && ops.iter().all(|o| matches!(o, KvOp::Put { .. })) {
+            let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(ops.len());
+            for kv in ops {
+                if let KvOp::Put { key, value } = kv {
+                    pairs.push((key, value));
+                }
+            }
+            // The sort is stable, and the last value of a key wins.
+            pairs.sort_by(|a, b| a.0.cmp(b.0));
+            pairs.dedup_by(|next, prev| {
+                let same = next.0 == prev.0;
+                if same {
+                    prev.1 = next.1;
+                }
+                same
+            });
+            root = btree_bulk_put_sorted(&mut alloc, root, &pairs)?;
+        } else {
+            for kv in ops {
+                root = match kv {
+                    KvOp::Put { key, value } => btree_put(&mut alloc, root, key, value)?,
+                    KvOp::Delete { key } => btree_delete(&mut alloc, root, key)?.0,
+                };
+            }
+        }
+        alloc.finish_batch(root)?;
+
+        let touches_schema = ops.iter().any(|kv| match kv {
+            KvOp::Put { key, .. } | KvOp::Delete { key } => is_schema_key(key),
+        });
+        let mut dag = self.dag.write();
+        if touches_schema {
+            // Together with the new head: a reader must never see one without the other.
+            self.catalog_version.fetch_add(1, Ordering::Release);
+        }
+        let cid = dag.add_commit(
+            Some(head),
+            second_parent,
+            root,
+            timestamp_ms,
+            message.to_string(),
+        );
+        if let Some(b) = dag.branches.get_mut(branch) {
+            b.head = cid;
+        }
+        self.sync_main_root(&dag);
+        ws.superblock.commit_seq = cid.0;
+        Ok(cid)
+    }
+
     fn apply_op_locked(
         &self,
         ws: &mut WriteState,
         op: &WalOp,
         validate_conflicts: bool,
     ) -> Result<Option<CommitId>> {
-        let mut dag = self.dag.write().unwrap();
-        let res = match op {
+        match op {
             WalOp::CommitBatch {
                 branch,
                 ops,
                 timestamp_ms,
                 message,
             } => {
-                let head = dag.branch(branch)?.head;
-                let base_root = dag.commit(head)?.root_page;
-                let tx_id = ws.next_tx_id;
-                ws.next_tx_id += 1;
-
-                let mut root = base_root;
-                let mut alloc = PageAlloc::new(
-                    &*self.data_io,
-                    &self.cache,
-                    &mut ws.superblock.next_page_id,
-                    &mut dag.free_pages,
-                    tx_id,
-                );
-                alloc.defer_hashes = true;
-                let mut touched_cat = false;
-                if ops.len() >= 128 && ops.iter().all(|o| matches!(o, KvOp::Put { .. })) {
-                    let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(ops.len());
-                    for kv in ops {
-                        if let KvOp::Put { key, value } = kv {
-                            if is_schema_key(key) {
-                                touched_cat = true;
-                            }
-                            pairs.push((key.as_slice(), value.as_slice()));
-                        }
-                    }
-                    // Stable sort + keep last value per duplicate key
-                    pairs.sort_by(|a, b| a.0.cmp(b.0));
-                    let mut dedup: Vec<(&[u8], &[u8])> = Vec::with_capacity(pairs.len());
-                    for (k, v) in pairs {
-                        if let Some(last) = dedup.last_mut()
-                            && last.0 == k
-                        {
-                            last.1 = v;
-                        } else {
-                            dedup.push((k, v));
-                        }
-                    }
-                    root = btree_bulk_put_sorted(&mut alloc, root, &dedup)?;
-                } else {
-                    for kv in ops {
-                        match kv {
-                            KvOp::Put { key, value } => {
-                                if is_schema_key(key) {
-                                    touched_cat = true;
-                                }
-                                root = btree_put(&mut alloc, root, key, value)?;
-                            }
-                            KvOp::Delete { key } => {
-                                if is_schema_key(key) {
-                                    touched_cat = true;
-                                }
-                                root = btree_delete(&mut alloc, root, key)?.0;
-                            }
-                        }
-                    }
-                }
-                alloc.finish_batch(root)?;
-                if touched_cat {
-                    self.catalog_version.fetch_add(1, Ordering::Release);
-                }
-                let cid = dag.add_commit(Some(head), None, root, *timestamp_ms, message.clone());
-                dag.branches.get_mut(branch).unwrap().head = cid;
-                ws.superblock.commit_seq = cid.0;
-                Ok(Some(cid))
+                return self
+                    .apply_batch(ws, (branch, ops), None, *timestamp_ms, message)
+                    .map(Some);
             }
             WalOp::CommitMergeBatch {
                 branch,
@@ -689,53 +594,16 @@ impl StoreShared {
                 timestamp_ms,
                 message,
             } => {
-                let head = dag.branch(branch)?.head;
-                let _ = dag.commit(*second_parent)?;
-                let base_root = dag.commit(head)?.root_page;
-                let tx_id = ws.next_tx_id;
-                ws.next_tx_id += 1;
-
-                let mut root = base_root;
-                let mut alloc = PageAlloc::new(
-                    &*self.data_io,
-                    &self.cache,
-                    &mut ws.superblock.next_page_id,
-                    &mut dag.free_pages,
-                    tx_id,
-                );
-                alloc.defer_hashes = true;
-                let mut touched_cat = false;
-                for kv in ops {
-                    match kv {
-                        KvOp::Put { key, value } => {
-                            if is_schema_key(key) {
-                                touched_cat = true;
-                            }
-                            root = btree_put(&mut alloc, root, key, value)?;
-                        }
-                        KvOp::Delete { key } => {
-                            if is_schema_key(key) {
-                                touched_cat = true;
-                            }
-                            root = btree_delete(&mut alloc, root, key)?.0;
-                        }
-                    }
-                }
-                alloc.finish_batch(root)?;
-                if touched_cat {
-                    self.catalog_version.fetch_add(1, Ordering::Release);
-                }
-                let cid = dag.add_commit(
-                    Some(head),
-                    Some(*second_parent),
-                    root,
-                    *timestamp_ms,
-                    message.clone(),
-                );
-                dag.branches.get_mut(branch).unwrap().head = cid;
-                ws.superblock.commit_seq = cid.0;
-                Ok(Some(cid))
+                let parent = Some(*second_parent);
+                return self
+                    .apply_batch(ws, (branch, ops), parent, *timestamp_ms, message)
+                    .map(Some);
             }
+            _ => {}
+        }
+        let mut dag = self.dag.write();
+        let res = match op {
+            WalOp::CommitBatch { .. } | WalOp::CommitMergeBatch { .. } => unreachable!(),
             WalOp::CreateBranch {
                 name,
                 from_commit,
@@ -765,7 +633,7 @@ impl StoreShared {
                 if dag.branches.remove(name).is_none() {
                     return Err(StoreError::BranchNotFound(name.clone()));
                 }
-                self.sequences.lock().unwrap().remove(name);
+                self.sequences.lock().remove(name);
                 self.branch_deletes.fetch_add(1, Ordering::Release);
                 Ok(None)
             }
@@ -776,7 +644,7 @@ impl StoreShared {
                     .get_mut(name)
                     .ok_or_else(|| StoreError::BranchNotFound(name.clone()))?;
                 b.head = *to_commit;
-                self.sequences.lock().unwrap().remove(name);
+                self.sequences.lock().remove(name);
                 self.catalog_version.fetch_add(1, Ordering::Release);
                 Ok(Some(*to_commit))
             }
@@ -819,7 +687,7 @@ impl StoreShared {
                     .get_mut(target_branch)
                     .ok_or_else(|| StoreError::BranchNotFound(target_branch.clone()))?;
                 b.head = snap_commit;
-                self.sequences.lock().unwrap().remove(target_branch);
+                self.sequences.lock().remove(target_branch);
                 self.catalog_version.fetch_add(1, Ordering::Release);
                 Ok(Some(snap_commit))
             }
@@ -842,7 +710,7 @@ impl StoreShared {
                     &*self.data_io,
                     &self.cache,
                     &mut ws.superblock.next_page_id,
-                    &mut dag.free_pages,
+                    &mut ws.free_pages,
                     tx_id,
                 );
                 let outcome =
@@ -885,9 +753,10 @@ impl StoreShared {
         ws.next_tx_id += 1;
 
         let (dag_bytes, meta_page) = {
-            let mut dag = self.dag.write().unwrap();
+            let mut dag = self.dag.write();
             // The encoded DAG includes the free list, so take the pages for the blob itself off
             // that list first. Otherwise recovery would hand out live metadata pages.
+            std::mem::swap(&mut dag.free_pages, &mut ws.free_pages);
             let need = dag.encode().len().div_ceil(Page::OVERFLOW_CAPACITY);
             let keep = dag.free_pages.len().saturating_sub(need);
             let mut reserved = dag.free_pages.split_off(keep);
@@ -901,6 +770,7 @@ impl StoreShared {
             );
             let mp = alloc.write_meta_blob(&bytes);
             dag.free_pages.append(&mut reserved);
+            std::mem::swap(&mut dag.free_pages, &mut ws.free_pages);
             (bytes, mp)
         };
 
@@ -921,8 +791,7 @@ impl StoreShared {
         ws.current_meta_page = meta_page;
 
         // 3. Truncate WAL now that all records up to `wal_checkpoint_lsn` are durable in data file.
-        ws.wal.reset_after_checkpoint(&*self.wal_io)?;
-        Ok(())
+        self.flusher.reset(&mut ws.wal)
     }
 
     fn maybe_auto_checkpoint(&self, ws: &mut WriteState) -> Result<bool> {
@@ -944,23 +813,17 @@ impl StoreShared {
         &self,
         prune: impl FnOnce(&mut DagState, &[CommitId]) -> usize,
     ) -> Result<VacuumReport> {
-        let _gc = self.gc_lock.write().unwrap();
+        let _gc = self.gc_lock.write();
 
         let (roots, mut skip, boundary, commits_removed) = {
-            let ws = self.write_state.lock().unwrap();
+            let ws = self.write_state.lock();
             self.check_writable()?;
-            let mut dag = self.dag.write().unwrap();
-            let pinned: Vec<CommitId> = self
-                .pinned_readers
-                .lock()
-                .unwrap()
-                .keys()
-                .copied()
-                .collect();
+            let mut dag = self.dag.write();
+            let pinned: Vec<CommitId> = self.pinned_readers.lock().keys().copied().collect();
             let removed = prune(&mut dag, &pinned);
             let mut roots: Vec<PageId> = dag.commits.values().map(|c| c.root_page).collect();
             roots.push(ws.current_meta_page);
-            let free: HashSet<PageId> = dag.free_pages.iter().copied().collect();
+            let free: HashSet<PageId> = ws.free_pages.iter().copied().collect();
             (roots, free, ws.superblock.next_page_id, removed)
         };
 
@@ -973,19 +836,18 @@ impl StoreShared {
             .filter(|pid| !skip.contains(pid))
             .collect();
 
-        let mut ws = self.write_state.lock().unwrap();
+        let mut ws = self.write_state.lock();
         // Checkpoint BEFORE adding `garbage` into `free_pages` so dual-superblock atomicity holds!
         self.checkpoint_locked(&mut ws)?;
         if !garbage.is_empty() {
             // No branch can move while we hold `write_state`, so point reads that start now only
             // see live pages. Wait for the ones that started earlier.
             self.point_reads.wait_for_all();
-            let mut dag = self.dag.write().unwrap();
             for &pid in &garbage {
-                dag.free_pages.push(pid);
                 self.cache.remove(pid);
             }
-            drop(dag);
+            self.cache.bump_gc_epoch();
+            ws.free_pages.extend(&garbage);
             self.checkpoint_locked(&mut ws)?;
         }
         Ok(VacuumReport {
@@ -995,24 +857,73 @@ impl StoreShared {
     }
 }
 
-/// Pipelined WAL `fsync` barrier for Early Lock Release (ELR) + Group Commit!
-/// Multiple transactions apply + `pwrite` sequentially (microseconds), release row locks immediately,
-/// and coalesce all pending LSNs into ONE `fsync()` before any client receives `COMMIT`!
-#[derive(Default)]
-struct FsyncState {
-    written_lsn: u64,
-    synced_lsn: u64,
-    syncing: bool,
-    last_error: Option<String>,
+/// Resolves once a commit is durable. Its writes are already visible to everyone.
+///
+/// If this fails, the outcome is not known: the commit is visible, but gets lost if the server
+/// crashes before a later write succeeds.
+pub struct WalSyncFuture {
+    store: KvistStore,
+    commit: Option<CommitId>,
+    lsn: u64,
+    id: u64,
+    done: bool,
+}
+
+impl WalSyncFuture {
+    pub fn commit_id(&self) -> Option<CommitId> {
+        self.commit
+    }
+
+    /// Block until the commit is durable.
+    pub fn wait(mut self) -> Result<()> {
+        let res = self.store.shared.flusher.wait(self.lsn);
+        self.finish(res)
+    }
+
+    fn finish(&mut self, res: std::result::Result<(), String>) -> Result<()> {
+        self.done = true;
+        // The writes are visible even if they are not on disk, so listeners always get to know.
+        self.store.drain_pending_notifies(self.lsn, res.is_err());
+        res.map_err(|e| StoreError::Io(std::io::Error::other(e)))
+    }
+}
+
+impl Future for WalSyncFuture {
+    type Output = Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let flusher = &this.store.shared.flusher;
+        match flusher.poll(this.id, this.lsn, cx.waker()) {
+            Some(res) => Poll::Ready(this.finish(res)),
+            None => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for WalSyncFuture {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        self.store.shared.flusher.forget(self.id);
+        if self.store.shared.has_listeners() {
+            // Nobody waits for the commit any more, but its listeners still do.
+            let (store, lsn) = (self.store.clone(), self.lsn);
+            std::thread::spawn(move || {
+                let res = store.shared.flusher.wait(lsn);
+                store.drain_pending_notifies(lsn, res.is_err());
+            });
+        }
+    }
 }
 
 /// High-concurrency, crash-safe Copy-on-Write branching key-value storage engine.
 /// Parallel MVCC readers never block each other or writers; concurrent writers coalesce
-/// through a pipelined WAL `fsync` group-commit barrier with Early Lock Release!
+/// through a pipelined WAL `pwrite` + `fsync` group-commit flusher with Early Lock Release!
 #[derive(Clone)]
 pub struct KvistStore {
     shared: Arc<StoreShared>,
-    fsync_coord: Arc<(Mutex<FsyncState>, Condvar)>,
 }
 
 /// Pinned MVCC snapshot reader. Fully parallel-safe (`Send + Sync`): reads hit the 16-shard
@@ -1372,7 +1283,10 @@ impl KvistStore {
         dag.free_pages.retain(|pid| !meta_pages.contains(pid));
 
         let ckpt_lsn = superblock.wal_checkpoint_lsn;
+        let flusher = Flusher::new(Arc::clone(&wal_io));
+        flusher.mark_synced(max_wal_lsn);
         let ws = WriteState {
+            free_pages: std::mem::take(&mut dag.free_pages),
             superblock,
             wal,
             next_tx_id: 1,
@@ -1386,6 +1300,7 @@ impl KvistStore {
             .map(|c| c.root_page)
             .unwrap_or(0);
         let shared = Arc::new(StoreShared {
+            flusher,
             data_io,
             wal_io,
             clock,
@@ -1393,7 +1308,7 @@ impl KvistStore {
             config,
             cache,
             dag: RwLock::new(dag),
-            pinned_readers: Mutex::new(HashMap::new()),
+            pinned_readers: Mutex::default(),
             point_reads: PointReads(Default::default()),
             gc_lock: RwLock::new(()),
             write_state: Mutex::new(ws),
@@ -1410,7 +1325,7 @@ impl KvistStore {
             commit_event_listeners: RwLock::new(Vec::new()),
             commit_store_event_listeners: RwLock::new(Vec::new()),
             pending_notifies: Mutex::new(BTreeMap::new()),
-            notify_dispatch_lock: Mutex::new(()),
+            dispatch: ReentrantMutex::default(),
             has_commit_listeners: AtomicBool::new(false),
             has_commit_event_listeners: AtomicBool::new(false),
             branch_delete_listeners: RwLock::new(Vec::new()),
@@ -1419,7 +1334,7 @@ impl KvistStore {
         });
 
         {
-            let mut guard = shared.write_state.lock().unwrap();
+            let mut guard = shared.write_state.lock();
             for rec in wal_records {
                 if rec.lsn > ckpt_lsn {
                     shared.apply_op_locked(&mut guard, &rec.op, false)?;
@@ -1433,7 +1348,7 @@ impl KvistStore {
         // Start after every existing commit, so a clock that stood still or went back since the
         // last run cannot hand out the same rowids again.
         let last_commit_ms = {
-            let dag = shared.dag.read().unwrap();
+            let dag = shared.dag.read();
             dag.commits.values().map(|c| c.timestamp_ms).max()
         };
         let rowid_ms = shared.clock.now_ms().max(last_commit_ms.unwrap_or(0) + 1);
@@ -1442,192 +1357,130 @@ impl KvistStore {
             Ordering::Relaxed,
         );
 
-        let init_synced = shared.write_state.lock().unwrap().wal.current_lsn();
-        Ok(Self {
-            shared,
-            fsync_coord: Arc::new((
-                Mutex::new(FsyncState {
-                    written_lsn: init_synced,
-                    synced_lsn: init_synced,
-                    syncing: false,
-                    last_error: None,
-                }),
-                Condvar::new(),
-            )),
-        })
+        Ok(Self { shared })
     }
 
-    /// Two-phase Pipelined WAL Group Commit with Early Lock Release (ELR):
-    /// 1. Apply op to CoW B+Tree + sequential `pwrite` to WAL (microseconds), then invoke `on_applied`
-    ///    (releasing row locks so waiting writers proceed immediately!).
-    /// 2. Wait on the shared `fsync` barrier so ALL concurrent writers coalesce into ONE `fsync()`,
-    ///    guaranteeing no client ever sees `COMMIT` until its LSN (and all prior LSNs) are durable!
+    /// Apply `op` and add it to the WAL. The result resolves once it is durable.
     ///
     /// `validate` runs first, under the writer lock: nothing can commit between it and the apply.
-    fn execute_wal_op_elr<E: From<StoreError>>(
+    /// `on_applied` runs as soon as the writes are visible, long before they are on disk (Early
+    /// Lock Release): whoever builds on them gets a later place in the WAL.
+    fn stage<E: From<StoreError>>(
         &self,
         mut op: WalOp,
         validate: impl FnOnce(&mut WalOp) -> std::result::Result<(), E>,
         on_applied: impl FnOnce(),
-    ) -> std::result::Result<Option<CommitId>, E> {
-        let (cid, my_lsn, need_sync) = {
-            let mut ws = self.shared.write_state.lock().unwrap();
-            self.shared.check_writable()?;
+    ) -> std::result::Result<WalSyncFuture, E> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let shared = &*self.shared;
+        let sync = shared.config.sync_wal_on_commit;
+        let (commit, lsn) = {
+            let mut ws = shared.write_state.lock();
+            shared.check_writable()?;
             validate(&mut op)?;
             // After `validate`, which may still change the ops.
-            let notify_meta = self.shared.notify_meta(&op);
-            let cid = self.shared.apply_op_locked(&mut ws, &op, true)?;
-            let appended = ws.wal.append_batch(&*self.shared.wal_io, &[op], false);
-            let lsn = self.shared.poison_on_err(appended)?;
-            let sync = self.shared.config.sync_wal_on_commit;
-            let did_ckpt = self.shared.maybe_auto_checkpoint(&mut ws)?;
-            // Enqueue durable notification under `write_state` so LSN ordering is exact!
-            if let (Some(mut pending), Some(new_cid)) = (notify_meta, cid) {
-                pending.commit_id = new_cid;
-                self.shared
-                    .pending_notifies
-                    .lock()
-                    .unwrap()
-                    .insert(lsn, pending);
+            let notify_meta = shared.notify_meta(&op);
+            let commit = shared.apply_op_locked(&mut ws, &op, true)?;
+            let lsn = if sync {
+                shared.flusher.append(&mut ws.wal, &op)
+            } else {
+                let appended = ws.wal.append_batch(&*shared.wal_io, &[op], false);
+                let lsn = shared.poison_on_err(appended)?;
+                shared.flusher.mark_synced(lsn);
+                lsn
+            };
+            // Under `write_state`, so that notifications are queued in the order of the commits.
+            if let (Some(mut pending), Some(commit)) = (notify_meta, commit) {
+                pending.commit_id = commit;
+                shared.pending_notifies.lock().insert(lsn, pending);
             }
-            let (lock, _) = &*self.fsync_coord;
-            let mut fs = lock.lock().unwrap();
-            if lsn > fs.written_lsn {
-                fs.written_lsn = lsn;
-            }
-            if did_ckpt && lsn > fs.synced_lsn {
-                fs.synced_lsn = lsn;
-            }
-            (cid, lsn, sync && !did_ckpt)
+            shared.maybe_auto_checkpoint(&mut ws)?;
+            (commit, lsn)
         };
-
-        // Early Lock Release: op is applied & WAL-buffered at `my_lsn`, so waiting writers
-        // can immediately read our version and append at `LSN > my_lsn` while we fsync!
         on_applied();
-
-        if need_sync {
-            let (lock, cv) = &*self.fsync_coord;
-            let mut fs = lock.lock().unwrap();
-            while fs.synced_lsn < my_lsn {
-                if !fs.syncing {
-                    fs.syncing = true;
-                    drop(fs);
-                    // Adaptive group-commit coalescing: if another writer is actively inside
-                    // `write_state` right now, yield briefly so its WAL `pwrite` piggybacks on our fsync!
-                    for _ in 0..4 {
-                        if self.shared.write_state.try_lock().is_ok() {
-                            break;
-                        }
-                        std::thread::yield_now();
-                    }
-                    let target = lock.lock().unwrap().written_lsn;
-                    // Never retry a failed fsync: the kernel may already have dropped the data.
-                    let sync_res = self
-                        .shared
-                        .check_writable()
-                        .and_then(|()| self.shared.poison_on_err(self.shared.wal_io.sync()));
-                    fs = lock.lock().unwrap();
-                    fs.syncing = false;
-                    match sync_res {
-                        Ok(()) => {
-                            fs.last_error = None;
-                            if target > fs.synced_lsn {
-                                fs.synced_lsn = target;
-                            }
-                        }
-                        Err(e) => {
-                            let msg = e.to_string();
-                            fs.last_error = Some(msg.clone());
-                            cv.notify_all();
-                            drop(fs);
-                            // Memory already mutated via ELR: trigger full-branch resync so subscribers never go stale.
-                            self.drain_pending_notifies(my_lsn, true);
-                            return Err(StoreError::Io(std::io::Error::other(msg)).into());
-                        }
-                    }
-                    cv.notify_all();
-                } else {
-                    fs = cv.wait(fs).unwrap();
-                    if let Some(err) = &fs.last_error
-                        && fs.synced_lsn < my_lsn
-                    {
-                        let err_cloned = err.clone();
-                        drop(fs);
-                        self.drain_pending_notifies(my_lsn, true);
-                        return Err(StoreError::Io(std::io::Error::other(err_cloned)).into());
-                    }
-                }
-            }
+        if sync {
+            shared.flusher.flush();
         }
-
-        // Fire reactive commit listeners AFTER the durable WAL fsync barrier in strict LSN order!
-        self.drain_pending_notifies(my_lsn, false);
-
-        Ok(cid)
+        Ok(WalSyncFuture {
+            store: self.clone(),
+            commit,
+            lsn,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            done: false,
+        })
     }
 
+    /// Tell the listeners about all commits up to `up_to_lsn`, in order.
     fn drain_pending_notifies(&self, up_to_lsn: u64, force_resync: bool) {
         if !self.shared.has_listeners() {
             return;
         }
-        let _dispatch_guard = self.shared.notify_dispatch_lock.lock().unwrap();
-        let ready: Vec<PendingNotify> = {
-            let mut map = self.shared.pending_notifies.lock().unwrap();
-            let split_key = up_to_lsn.saturating_add(1);
-            let rest = map.split_off(&split_key);
-            let ready_map = std::mem::replace(&mut *map, rest);
-            ready_map.into_values().collect()
-        };
-        if ready.is_empty() {
+        let dispatch = self.shared.dispatch.lock();
+        {
+            let mut pending = self.shared.pending_notifies.lock();
+            let later = pending.split_off(&up_to_lsn.saturating_add(1));
+            let ready = std::mem::replace(&mut *pending, later).into_values();
+            dispatch.queue.borrow_mut().extend(ready.map(|mut p| {
+                if force_resync {
+                    p.written_keys.clear();
+                    p.full_branch_invalidation = true;
+                }
+                p
+            }));
+        }
+        if dispatch.running.replace(true) {
+            // A listener made this commit. The loop below, further up the stack, goes on with it.
             return;
         }
-        let has_simple = self.shared.has_commit_listeners.load(Ordering::Acquire);
-        let has_ev = self
-            .shared
-            .has_commit_event_listeners
-            .load(Ordering::Acquire);
-
-        for item in ready {
-            if has_simple {
-                let listeners = self.shared.commit_listeners.read().unwrap();
-                for cb in listeners.iter() {
-                    cb(&item.branch, item.commit_id);
-                }
+        struct Running<'a>(&'a Cell<bool>);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
             }
-            if has_ev {
-                let ev = CommitEvent {
-                    branch: item.branch,
-                    commit_id: item.commit_id,
-                    timestamp_ms: item.timestamp_ms,
-                    written_keys: if force_resync {
-                        Vec::new()
-                    } else {
-                        item.written_keys
-                    },
-                    full_branch_invalidation: item.full_branch_invalidation || force_resync,
-                };
-                let ev_listeners = self.shared.commit_event_listeners.read().unwrap();
-                for cb in ev_listeners.iter() {
-                    cb(&ev);
-                }
-                drop(ev_listeners);
+        }
+        let _running = Running(&dispatch.running);
+        loop {
+            let Some(item) = dispatch.queue.borrow_mut().pop_front() else {
+                return;
+            };
+            self.call_listeners(item);
+        }
+    }
 
-                let store_listeners = self.shared.commit_store_event_listeners.read().unwrap();
-                for cb in store_listeners.iter() {
-                    cb(self, &ev);
-                }
-            }
+    fn call_listeners(&self, item: PendingNotify) {
+        // Copied, so that a listener can register others.
+        let listeners = self.shared.commit_listeners.read().clone();
+        for cb in &listeners {
+            cb(&item.branch, item.commit_id);
+        }
+        let ev = CommitEvent {
+            branch: item.branch,
+            commit_id: item.commit_id,
+            timestamp_ms: item.timestamp_ms,
+            written_keys: item.written_keys,
+            full_branch_invalidation: item.full_branch_invalidation,
+        };
+        let listeners = self.shared.commit_event_listeners.read().clone();
+        for cb in &listeners {
+            cb(&ev);
+        }
+        let listeners = self.shared.commit_store_event_listeners.read().clone();
+        for cb in &listeners {
+            cb(self, &ev);
         }
     }
 
     fn execute_wal_op(&self, op: WalOp) -> Result<Option<CommitId>> {
-        self.execute_wal_op_elr(op, |_| Ok(()), || {})
+        let staged = self.stage(op, |_| Ok::<_, StoreError>(()), || {})?;
+        let commit = staged.commit;
+        staged.wait()?;
+        Ok(commit)
     }
 
     // ---- Lock-Free Parallel MVCC Read API ----
 
     pub fn read_branch(&self, branch: &str) -> Result<ReadSnapshot> {
-        let dag = self.shared.dag.read().unwrap();
+        let dag = self.shared.dag.read();
         let head = dag.branch(branch)?.head;
         self.shared.pin(&dag, head)
     }
@@ -1635,18 +1488,18 @@ impl KvistStore {
     /// Snapshot of the branch head plus the exact `catalog_version` it corresponds to.
     pub fn read_branch_versioned(&self, branch: &str) -> Result<(ReadSnapshot, u64)> {
         // Writers bump the version while holding the DAG lock exclusively.
-        let dag = self.shared.dag.read().unwrap();
+        let dag = self.shared.dag.read();
         let head = dag.branch(branch)?.head;
         Ok((self.shared.pin(&dag, head)?, self.catalog_version()))
     }
 
     pub fn read_commit(&self, commit: CommitId) -> Result<ReadSnapshot> {
-        let dag = self.shared.dag.read().unwrap();
+        let dag = self.shared.dag.read();
         self.shared.pin(&dag, commit)
     }
 
     pub fn read_snapshot(&self, snapshot_name: &str) -> Result<ReadSnapshot> {
-        let dag = self.shared.dag.read().unwrap();
+        let dag = self.shared.dag.read();
         let commit = dag
             .snapshots
             .get(snapshot_name)
@@ -1656,19 +1509,23 @@ impl KvistStore {
     }
 
     pub fn read_branch_as_of(&self, branch: &str, timestamp_ms: u64) -> Result<ReadSnapshot> {
-        let dag = self.shared.dag.read().unwrap();
+        let dag = self.shared.dag.read();
         let commit = dag.commit_at(branch, timestamp_ms)?;
         self.shared.pin(&dag, commit)
+    }
+
+    fn head_root(&self, branch: &str) -> Result<PageId> {
+        if branch == "main" {
+            return Ok(self.shared.main_root_page.load(Ordering::Acquire));
+        }
+        let dag = self.shared.dag.read();
+        Ok(dag.commit(dag.branch(branch)?.head)?.root_page)
     }
 
     /// Lock-free parallel point lookup (zero `pinned_readers` Mutex contention across threads!).
     pub fn get(&self, branch: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let _reading = self.shared.point_reads.enter();
-        let root_page = {
-            let dag = self.shared.dag.read().unwrap();
-            let head = dag.branch(branch)?.head;
-            dag.commit(head)?.root_page
-        };
+        let root_page = self.head_root(branch)?;
         btree_get(&*self.shared.data_io, &self.shared.cache, root_page, key)
     }
 
@@ -1680,13 +1537,7 @@ impl KvistStore {
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<Option<R>> {
         let _reading = self.shared.point_reads.enter();
-        let root_page = if branch == "main" {
-            self.shared.main_root_page.load(Ordering::Acquire)
-        } else {
-            let dag = self.shared.dag.read().unwrap();
-            let head = dag.branch(branch)?.head;
-            dag.commit(head)?.root_page
-        };
+        let root_page = self.head_root(branch)?;
         btree_get_with(&*self.shared.data_io, &self.shared.cache, root_page, key, f)
     }
 
@@ -1738,11 +1589,7 @@ impl KvistStore {
 
     /// Register a reactive commit listener invoked after durable WAL `fsync` whenever a branch advances.
     pub fn on_commit(&self, cb: impl Fn(&str, CommitId) + Send + Sync + 'static) {
-        self.shared
-            .commit_listeners
-            .write()
-            .unwrap()
-            .push(Arc::new(cb));
+        self.shared.commit_listeners.write().push(Arc::new(cb));
         self.shared
             .has_commit_listeners
             .store(true, Ordering::Release);
@@ -1750,7 +1597,7 @@ impl KvistStore {
 
     /// Register a listener invoked after a branch is deleted.
     pub fn on_branch_delete(&self, cb: impl Fn(&str) + Send + Sync + 'static) {
-        let mut listeners = self.shared.branch_delete_listeners.write().unwrap();
+        let mut listeners = self.shared.branch_delete_listeners.write();
         listeners.push(Arc::new(cb));
     }
 
@@ -1759,7 +1606,6 @@ impl KvistStore {
         self.shared
             .commit_event_listeners
             .write()
-            .unwrap()
             .push(Arc::new(cb));
         self.shared
             .has_commit_event_listeners
@@ -1774,7 +1620,6 @@ impl KvistStore {
         self.shared
             .commit_store_event_listeners
             .write()
-            .unwrap()
             .push(Arc::new(cb));
         self.shared
             .has_commit_event_listeners
@@ -1788,7 +1633,7 @@ impl KvistStore {
 
     /// Lookup commit metadata (timestamp, parents, message) for `commit`.
     pub fn commit_node(&self, commit: CommitId) -> Result<CommitNode> {
-        self.shared.dag.read().unwrap().commit(commit).cloned()
+        self.shared.dag.read().commit(commit).cloned()
     }
 
     /// Lookup a commit's timestamp in milliseconds since Unix epoch.
@@ -1796,7 +1641,6 @@ impl KvistStore {
         self.shared
             .dag
             .read()
-            .unwrap()
             .commits
             .get(&commit.0)
             .map(|c| c.timestamp_ms)
@@ -1813,7 +1657,7 @@ impl KvistStore {
     /// Take the next value of a sequence, never below `floor` (its persisted position).
     /// Values are unique across all sessions on `branch`, committed or not.
     pub fn sequence_next(&self, branch: &str, key: &[u8], floor: u64) -> u64 {
-        let mut map = self.shared.sequences.lock().unwrap();
+        let mut map = self.shared.sequences.lock();
         let next = map
             .entry(branch.to_string())
             .or_default()
@@ -1826,7 +1670,7 @@ impl KvistStore {
 
     /// Make sure later `sequence_next` calls return at least `min_next`.
     pub fn sequence_advance(&self, branch: &str, key: &[u8], min_next: u64) {
-        let mut map = self.shared.sequences.lock().unwrap();
+        let mut map = self.shared.sequences.lock();
         let next = map
             .entry(branch.to_string())
             .or_default()
@@ -1851,13 +1695,19 @@ impl KvistStore {
         owner: u64,
         keep_waiting: impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<RowLockGuard, E> {
-        let key = row_lock_key(branch, key);
-        self.shared.row_locks.lock(&key, owner, keep_waiting)
+        let key = LockKey::new(branch, key);
+        self.shared.row_locks.lock(key, owner, keep_waiting)
+    }
+
+    /// Like `lock_row`, but without blocking the thread.
+    pub fn lock_row_async(&self, branch: &str, key: &[u8], owner: u64) -> RowLockFuture {
+        let table = Arc::clone(&self.shared.row_locks);
+        RowLockFuture::new(table, LockKey::new(branch, key), owner)
     }
 
     /// Like `lock_row`, but returns `None` instead of waiting.
     pub fn try_lock_row(&self, branch: &str, key: &[u8], owner: u64) -> Option<RowLockGuard> {
-        let key = row_lock_key(branch, key);
+        let key = LockKey::new(branch, key);
         self.shared.row_locks.try_lock(&key, owner)
     }
 
@@ -1926,14 +1776,13 @@ impl KvistStore {
         self.commit_with_elr(batch, || {})
     }
 
-    /// Commit `batch` with Early Lock Release: `on_applied` runs immediately after the CoW B+Tree
-    /// mutation and WAL `pwrite` succeed, BEFORE waiting for the coalesced group-commit `fsync`!
+    /// Commit `batch`. `on_applied` runs as soon as the writes are visible, before they are on disk.
     pub fn commit_with_elr(
         &self,
         batch: WriteBatch,
         on_applied: impl FnOnce(),
     ) -> Result<CommitId> {
-        self.commit_op(batch, |_| Ok(()), on_applied)
+        self.commit_validated(batch, |_, _| Ok(()), on_applied)
     }
 
     /// Commit `batch` only if `validate` accepts it. `validate` sees the current branch head and
@@ -1944,22 +1793,19 @@ impl KvistStore {
         validate: impl FnOnce(&ReadSnapshot, &mut Vec<KvOp>) -> std::result::Result<(), E>,
         on_applied: impl FnOnce(),
     ) -> std::result::Result<CommitId, E> {
-        let check = |op: &mut WalOp| match op {
-            WalOp::CommitBatch { branch, ops, .. }
-            | WalOp::CommitMergeBatch { branch, ops, .. } => {
-                validate(&self.read_branch(branch)?, ops)
-            }
-            _ => Ok(()),
-        };
-        self.commit_op(batch, check, on_applied)
+        let (commit, staged) = self.stage_commit(batch, validate, on_applied)?;
+        staged.wait()?;
+        Ok(commit)
     }
 
-    fn commit_op<E: From<StoreError>>(
+    /// Like `commit_validated`, but returns as soon as the writes are visible. Wait for the future
+    /// before telling anyone that the commit succeeded.
+    pub fn stage_commit<E: From<StoreError>>(
         &self,
         batch: WriteBatch,
-        validate: impl FnOnce(&mut WalOp) -> std::result::Result<(), E>,
+        validate: impl FnOnce(&ReadSnapshot, &mut Vec<KvOp>) -> std::result::Result<(), E>,
         on_applied: impl FnOnce(),
-    ) -> std::result::Result<CommitId, E> {
+    ) -> std::result::Result<(CommitId, WalSyncFuture), E> {
         let ts = self.shared.clock.now_ms();
         let expect_branch = batch.branch_id.map(|id| (batch.branch.clone(), id));
         let wal_op = match batch.second_parent {
@@ -1983,10 +1829,17 @@ impl KvistStore {
             {
                 return Err(StoreError::BranchNotFound(name).into());
             }
-            validate(op)
+            match op {
+                WalOp::CommitBatch { branch, ops, .. }
+                | WalOp::CommitMergeBatch { branch, ops, .. } => {
+                    validate(&self.read_branch(branch)?, ops)
+                }
+                _ => Ok(()),
+            }
         };
-        let cid = self.execute_wal_op_elr(wal_op, check, on_applied)?;
-        Ok(cid.unwrap())
+        let staged = self.stage(wal_op, check, on_applied)?;
+        let commit = staged.commit.expect("a batch always makes a commit");
+        Ok((commit, staged))
     }
 
     pub fn put(
@@ -2009,7 +1862,7 @@ impl KvistStore {
     // ---- Branching / Snapshot / Time-Travel / Diff / Merge API ----
 
     pub fn create_branch(&self, name: &str, from_branch: &str) -> Result<CommitId> {
-        let from_commit = self.shared.dag.read().unwrap().branch(from_branch)?.head;
+        let from_commit = self.shared.dag.read().branch(from_branch)?.head;
         let ts = self.shared.clock.now_ms();
         self.create_branch_at_commit(name, from_commit, ts)
     }
@@ -2021,7 +1874,7 @@ impl KvistStore {
         timestamp_ms: u64,
     ) -> Result<CommitId> {
         let from_commit = {
-            let dag = self.shared.dag.read().unwrap();
+            let dag = self.shared.dag.read();
             let found = dag.commit_at(from_branch, timestamp_ms)?;
             // `commit_at` falls back to the oldest commit, which is usually an empty database.
             let oldest_ms = dag.commit(found)?.timestamp_ms;
@@ -2056,7 +1909,8 @@ impl KvistStore {
             name: name.to_string(),
         })?;
         self.shared.reactive.remove_branch(name);
-        for cb in self.shared.branch_delete_listeners.read().unwrap().iter() {
+        let listeners = self.shared.branch_delete_listeners.read().clone();
+        for cb in &listeners {
             cb(name);
         }
         Ok(())
@@ -2071,12 +1925,12 @@ impl KvistStore {
     }
 
     pub fn reset_branch_to_branch(&self, name: &str, source_branch: &str) -> Result<()> {
-        let to_commit = self.shared.dag.read().unwrap().branch(source_branch)?.head;
+        let to_commit = self.shared.dag.read().branch(source_branch)?.head;
         self.reset_branch(name, to_commit)
     }
 
     pub fn create_snapshot(&self, name: &str, branch: &str) -> Result<CommitId> {
-        let commit = self.shared.dag.read().unwrap().branch(branch)?.head;
+        let commit = self.shared.dag.read().branch(branch)?.head;
         let ts = self.shared.clock.now_ms();
         let cid = self.execute_wal_op(WalOp::CreateSnapshot {
             name: name.to_string(),
@@ -2128,7 +1982,7 @@ impl KvistStore {
 
     /// The commit a merge between two branches would use as its base.
     pub fn merge_base(&self, a: &str, b: &str) -> Result<CommitId> {
-        let dag = self.shared.dag.read().unwrap();
+        let dag = self.shared.dag.read();
         dag.find_lca(dag.branch(a)?.head, dag.branch(b)?.head)
     }
 
@@ -2138,7 +1992,7 @@ impl KvistStore {
         target: &str,
     ) -> Result<(CommitId, Vec<DiffEntry>, Vec<MergeConflict>)> {
         let (lca, base, tgt, src) = {
-            let dag = self.shared.dag.read().unwrap();
+            let dag = self.shared.dag.read();
             let src_head = dag.branch(source)?.head;
             let tgt_head = dag.branch(target)?.head;
             let lca = dag.find_lca(tgt_head, src_head)?;
@@ -2242,8 +2096,14 @@ impl KvistStore {
                 false => Ok(()),
             }
         };
-        let res = self.execute_wal_op_elr(op, check, || {});
-        if moved { Ok(None) } else { res }
+        let res = self.stage(op, check, || {});
+        if moved {
+            return Ok(None);
+        }
+        let staged = res?;
+        let commit = staged.commit;
+        staged.wait()?;
+        Ok(commit)
     }
 
     // ---- Introspection, Checkpointing & Epoch GC ----
@@ -2254,29 +2114,15 @@ impl KvistStore {
     }
 
     pub fn list_branches(&self) -> Vec<BranchInfo> {
-        self.shared
-            .dag
-            .read()
-            .unwrap()
-            .branches
-            .values()
-            .cloned()
-            .collect()
+        self.shared.dag.read().branches.values().cloned().collect()
     }
 
     pub fn list_snapshots(&self) -> Vec<SnapshotInfo> {
-        self.shared
-            .dag
-            .read()
-            .unwrap()
-            .snapshots
-            .values()
-            .cloned()
-            .collect()
+        self.shared.dag.read().snapshots.values().cloned().collect()
     }
 
     pub fn commit_history(&self, branch: &str, limit: usize) -> Result<Vec<CommitNode>> {
-        let dag = self.shared.dag.read().unwrap();
+        let dag = self.shared.dag.read();
         let mut out = Vec::new();
         let mut cur = Some(dag.branch(branch)?.head);
         while let Some(cid) = cur {
@@ -2292,7 +2138,7 @@ impl KvistStore {
 
     /// Id of `branch`, or `None` if it does not exist. Ids are never reused.
     pub fn branch_id(&self, branch: &str) -> Option<u64> {
-        let dag = self.shared.dag.read().unwrap();
+        let dag = self.shared.dag.read();
         dag.branches.get(branch).map(|b| b.id)
     }
 
@@ -2303,7 +2149,7 @@ impl KvistStore {
 
     /// True if `commit` is the head of `branch` or one of its ancestors.
     pub fn branch_contains_commit(&self, branch: &str, commit: CommitId) -> Result<bool> {
-        let dag = self.shared.dag.read().unwrap();
+        let dag = self.shared.dag.read();
         let mut stack = vec![dag.branch(branch)?.head];
         let mut seen = HashSet::new();
         while let Some(cid) = stack.pop() {
@@ -2322,22 +2168,15 @@ impl KvistStore {
     }
 
     pub fn all_commits(&self) -> Vec<CommitNode> {
-        self.shared
-            .dag
-            .read()
-            .unwrap()
-            .commits
-            .values()
-            .cloned()
-            .collect()
+        self.shared.dag.read().commits.values().cloned().collect()
     }
 
     pub fn branch_head(&self, branch: &str) -> Result<CommitId> {
-        Ok(self.shared.dag.read().unwrap().branch(branch)?.head)
+        Ok(self.shared.dag.read().branch(branch)?.head)
     }
 
     pub fn checkpoint(&self) -> Result<()> {
-        let mut ws = self.shared.write_state.lock().unwrap();
+        let mut ws = self.shared.write_state.lock();
         self.shared.checkpoint_locked(&mut ws)
     }
 
@@ -2374,28 +2213,24 @@ impl KvistStore {
 
     /// Keep GC from reusing pages while the data file is being copied.
     pub fn pause_gc(&self) -> GcPause<'_> {
-        GcPause(self.shared.gc_lock.read().unwrap())
+        GcPause(self.shared.gc_lock.read())
     }
 
     pub fn stats(&self) -> StoreStats {
         // One lock at a time, held only to copy a few numbers: polling must not slow down writers.
-        let (next_page_id, checkpoint_generation, wal_bytes, wal_lsn) = {
-            let ws = self.shared.write_state.lock().unwrap();
+        let (next_page_id, checkpoint_generation, wal_bytes, wal_lsn, free_pages) = {
+            let ws = self.shared.write_state.lock();
             (
                 ws.superblock.next_page_id,
                 ws.superblock.generation,
                 ws.wal.write_offset(),
                 ws.wal.current_lsn(),
+                ws.free_pages.len(),
             )
         };
-        let (branches, snapshots, commits, free_pages) = {
-            let dag = self.shared.dag.read().unwrap();
-            (
-                dag.branches.len(),
-                dag.snapshots.len(),
-                dag.commits.len(),
-                dag.free_pages.len(),
-            )
+        let (branches, snapshots, commits) = {
+            let dag = self.shared.dag.read();
+            (dag.branches.len(), dag.snapshots.len(), dag.commits.len())
         };
         let (cache_hits, cache_misses, cached_pages) = self.shared.cache.stats();
         StoreStats {

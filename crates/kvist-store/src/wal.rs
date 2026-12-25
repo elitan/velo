@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::dag::{CommitId, MergeStrategy};
 use crate::error::{Result, StoreError};
 use crate::io::StorageIo;
-use crate::page::checksum64;
+use crate::page::{checksum64, checksum64_prefix16};
 
 pub const WAL_MAGIC: [u8; 4] = *b"VLWL";
 pub const WAL_HEADER_SIZE: usize = 24;
@@ -127,8 +127,7 @@ fn decode_str(src: &[u8], pos: &mut usize) -> Result<String> {
     String::from_utf8(b).map_err(|e| StoreError::Serialization(e.to_string()))
 }
 
-pub fn encode_wal_op(op: &WalOp) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64);
+pub fn encode_wal_op_into(op: &WalOp, out: &mut Vec<u8>) {
     match op {
         WalOp::CommitBatch {
             branch,
@@ -137,20 +136,20 @@ pub fn encode_wal_op(op: &WalOp) -> Vec<u8> {
             message,
         } => {
             out.push(1);
-            encode_str(&mut out, branch);
+            encode_str(out, branch);
             out.extend_from_slice(&timestamp_ms.to_le_bytes());
-            encode_str(&mut out, message);
+            encode_str(out, message);
             out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
             for kv in ops {
                 match kv {
                     KvOp::Put { key, value } => {
                         out.push(1);
-                        encode_bytes(&mut out, key);
-                        encode_bytes(&mut out, value);
+                        encode_bytes(out, key);
+                        encode_bytes(out, value);
                     }
                     KvOp::Delete { key } => {
                         out.push(2);
-                        encode_bytes(&mut out, key);
+                        encode_bytes(out, key);
                     }
                 }
             }
@@ -161,17 +160,17 @@ pub fn encode_wal_op(op: &WalOp) -> Vec<u8> {
             timestamp_ms,
         } => {
             out.push(2);
-            encode_str(&mut out, name);
+            encode_str(out, name);
             out.extend_from_slice(&from_commit.0.to_le_bytes());
             out.extend_from_slice(&timestamp_ms.to_le_bytes());
         }
         WalOp::DeleteBranch { name } => {
             out.push(3);
-            encode_str(&mut out, name);
+            encode_str(out, name);
         }
         WalOp::ResetBranch { name, to_commit } => {
             out.push(4);
-            encode_str(&mut out, name);
+            encode_str(out, name);
             out.extend_from_slice(&to_commit.0.to_le_bytes());
         }
         WalOp::CreateSnapshot {
@@ -180,21 +179,21 @@ pub fn encode_wal_op(op: &WalOp) -> Vec<u8> {
             timestamp_ms,
         } => {
             out.push(5);
-            encode_str(&mut out, name);
+            encode_str(out, name);
             out.extend_from_slice(&commit.0.to_le_bytes());
             out.extend_from_slice(&timestamp_ms.to_le_bytes());
         }
         WalOp::DeleteSnapshot { name } => {
             out.push(6);
-            encode_str(&mut out, name);
+            encode_str(out, name);
         }
         WalOp::RestoreSnapshot {
             snapshot,
             target_branch,
         } => {
             out.push(7);
-            encode_str(&mut out, snapshot);
-            encode_str(&mut out, target_branch);
+            encode_str(out, snapshot);
+            encode_str(out, target_branch);
         }
         WalOp::MergeBranch {
             source,
@@ -203,8 +202,8 @@ pub fn encode_wal_op(op: &WalOp) -> Vec<u8> {
             timestamp_ms,
         } => {
             out.push(8);
-            encode_str(&mut out, source);
-            encode_str(&mut out, target);
+            encode_str(out, source);
+            encode_str(out, target);
             let s = match strategy {
                 MergeStrategy::AbortOnConflict => 0u8,
                 MergeStrategy::SourceWins => 1u8,
@@ -221,26 +220,31 @@ pub fn encode_wal_op(op: &WalOp) -> Vec<u8> {
             message,
         } => {
             out.push(9);
-            encode_str(&mut out, branch);
+            encode_str(out, branch);
             out.extend_from_slice(&second_parent.0.to_le_bytes());
             out.extend_from_slice(&timestamp_ms.to_le_bytes());
-            encode_str(&mut out, message);
+            encode_str(out, message);
             out.extend_from_slice(&(ops.len() as u32).to_le_bytes());
             for kv in ops {
                 match kv {
                     KvOp::Put { key, value } => {
                         out.push(1);
-                        encode_bytes(&mut out, key);
-                        encode_bytes(&mut out, value);
+                        encode_bytes(out, key);
+                        encode_bytes(out, value);
                     }
                     KvOp::Delete { key } => {
                         out.push(2);
-                        encode_bytes(&mut out, key);
+                        encode_bytes(out, key);
                     }
                 }
             }
         }
     }
+}
+
+pub fn encode_wal_op(op: &WalOp) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    encode_wal_op_into(op, &mut out);
     out
 }
 
@@ -370,13 +374,19 @@ pub fn decode_wal_op(src: &[u8]) -> Result<WalOp> {
 pub struct Wal {
     next_lsn: u64,
     write_offset: u64,
+    prealloc_len: u64,
+    encode_buf: Vec<u8>,
 }
+
+const WAL_PREALLOC_CHUNK: u64 = 8 * 1024 * 1024; // 8 MB pre-allocated WAL segments
 
 impl Wal {
     pub fn new(next_lsn: u64, write_offset: u64) -> Self {
         Self {
             next_lsn,
             write_offset,
+            prealloc_len: write_offset,
+            encode_buf: Vec::with_capacity(4096),
         }
     }
 
@@ -388,36 +398,65 @@ impl Wal {
         self.write_offset
     }
 
-    /// Append a batch of operations (group commit) in a single sequential write + optional sync.
+    /// Encode a single `WalOp` frame directly into `out`, advancing `next_lsn` and `write_offset`.
+    /// Returns `(lsn, start_offset_in_file)`. Used by pipelined group-commit batching!
+    #[inline]
+    pub fn encode_op_into(&mut self, op: &WalOp, out: &mut Vec<u8>) -> (u64, u64) {
+        let lsn = self.next_lsn;
+        self.next_lsn += 1;
+        let file_off = self.write_offset;
+
+        let hdr_start = out.len();
+        out.resize(hdr_start + WAL_HEADER_SIZE, 0);
+        let payload_start = out.len();
+        encode_wal_op_into(op, out);
+        let payload_len = out.len() - payload_start;
+
+        let mut hdr16 = [0u8; 16];
+        hdr16[0..4].copy_from_slice(&WAL_MAGIC);
+        hdr16[4..8].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        hdr16[8..16].copy_from_slice(&lsn.to_le_bytes());
+        let csum = checksum64_prefix16(&hdr16, &out[payload_start..]);
+
+        out[hdr_start..hdr_start + 16].copy_from_slice(&hdr16);
+        out[hdr_start + 16..hdr_start + 24].copy_from_slice(&csum.to_le_bytes());
+
+        self.write_offset += (WAL_HEADER_SIZE + payload_len) as u64;
+        (lsn, file_off)
+    }
+
+    /// Ensure physical extents are pre-allocated up to at least `end_offset` (no-op on `SimIo`).
+    #[inline]
+    pub fn ensure_prealloc(&mut self, io: &dyn StorageIo, end_offset: u64) -> Result<()> {
+        if end_offset > self.prealloc_len {
+            let chunks = end_offset.div_ceil(WAL_PREALLOC_CHUNK);
+            let target = chunks * WAL_PREALLOC_CHUNK;
+            io.preallocate(target)?;
+            self.prealloc_len = target;
+        }
+        Ok(())
+    }
+
+    /// Append a batch of operations (group commit) in a single sequential write + optional sync,
+    /// reusing `self.encode_buf` with zero per-commit heap allocations.
     pub fn append_batch(&mut self, io: &dyn StorageIo, ops: &[WalOp], sync: bool) -> Result<u64> {
         if ops.is_empty() {
             return Ok(self.current_lsn());
         }
-        let mut frame_buf = Vec::new();
+        self.encode_buf.clear();
+        let start_off = self.write_offset;
         let mut last_lsn = self.current_lsn();
+        let mut tmp = std::mem::take(&mut self.encode_buf);
         for op in ops {
-            let lsn = self.next_lsn;
-            self.next_lsn += 1;
+            let (lsn, _) = self.encode_op_into(op, &mut tmp);
             last_lsn = lsn;
-
-            let payload = encode_wal_op(op);
-            let mut hdr = [0u8; WAL_HEADER_SIZE];
-            hdr[0..4].copy_from_slice(&WAL_MAGIC);
-            hdr[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-            hdr[8..16].copy_from_slice(&lsn.to_le_bytes());
-
-            let mut csum_input = Vec::with_capacity(16 + payload.len());
-            csum_input.extend_from_slice(&hdr[0..16]);
-            csum_input.extend_from_slice(&payload);
-            let csum = checksum64(&csum_input);
-            hdr[16..24].copy_from_slice(&csum.to_le_bytes());
-
-            frame_buf.extend_from_slice(&hdr);
-            frame_buf.extend_from_slice(&payload);
         }
-
-        io.write_at(self.write_offset, &frame_buf)?;
-        self.write_offset += frame_buf.len() as u64;
+        if sync {
+            let _ = self.ensure_prealloc(io, self.write_offset);
+        }
+        let res = io.write_at(start_off, &tmp);
+        self.encode_buf = tmp;
+        res?;
         if sync {
             io.sync()?;
         }
@@ -429,6 +468,7 @@ impl Wal {
         io.truncate(0)?;
         io.sync()?;
         self.write_offset = 0;
+        self.prealloc_len = 0;
         Ok(())
     }
 
