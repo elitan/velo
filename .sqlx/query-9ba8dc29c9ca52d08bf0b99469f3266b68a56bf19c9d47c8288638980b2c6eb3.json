@@ -1,0 +1,56 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n             COUNT(*) AS \"total!: i64\",\n             COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) AS \"running!: i64\",\n             COALESCE(SUM(CASE WHEN status = 'frozen' THEN 1 ELSE 0 END), 0) AS \"frozen!: i64\",\n             COALESCE(SUM(CASE WHEN status = 'stopped' THEN 1 ELSE 0 END), 0) AS \"stopped!: i64\",\n             AVG(last_create_ms) AS \"avg_create: f64\",\n             AVG(last_wake_ms) AS \"avg_wake: f64\"\n           FROM branches",
+  "describe": {
+    "columns": [
+      {
+        "name": "total!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "running!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "frozen!: i64",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "stopped!: i64",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "avg_create: f64",
+        "ordinal": 4,
+        "type_info": "Float",
+        "origin": "Expression"
+      },
+      {
+        "name": "avg_wake: f64",
+        "ordinal": 5,
+        "type_info": "Float",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "9ba8dc29c9ca52d08bf0b99469f3266b68a56bf19c9d47c8288638980b2c6eb3"
+}

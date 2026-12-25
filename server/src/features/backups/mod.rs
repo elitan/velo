@@ -1,0 +1,36 @@
+//! Backups vault, configurable Continuous PITR (0h to X days), long-term retention (months/years/forever),
+//! and safe recovery (new branch OR atomic in-place restore with automatic pre-restore safety snapshot).
+
+mod jobs;
+mod procedures;
+pub mod types;
+
+pub use procedures::ensure_backup_policy;
+
+use northstack::{Cron, Jobs, Rpc};
+
+use crate::AppState;
+
+pub fn rpc() -> Rpc<AppState> {
+    Rpc::new()
+        .query("backups.getPolicy", procedures::get_policy)
+        .query("backups.status", procedures::status)
+        .query("backups.list", procedures::list)
+        .mutation("backups.updatePolicy", procedures::update_policy)
+        .mutation("backups.create", procedures::create)
+        .mutation("backups.pin", procedures::pin)
+        .mutation("backups.delete", procedures::delete)
+        .mutation("backups.recoverFromBackup", procedures::recover_from_backup)
+        .mutation("backups.recoverPitr", procedures::recover_pitr)
+}
+
+pub fn jobs() -> Jobs<AppState> {
+    Jobs::new().register(jobs::run_backup_maintenance)
+}
+
+pub fn cron() -> Cron {
+    // Run every 15 minutes: scheduled backups, fast PITR anchor snapshots, and retention pruning.
+    Cron::new().add("backups.maintenance", "0 */15 * * * *", |_| {
+        jobs::RunBackupMaintenance
+    })
+}

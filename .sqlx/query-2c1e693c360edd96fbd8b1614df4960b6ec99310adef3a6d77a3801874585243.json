@@ -1,0 +1,218 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT * FROM backups\n           WHERE project_id = $1 AND branch_id = $2 AND status = 'ready' AND created_at <= $3\n           ORDER BY created_at DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "project_id",
+        "ordinal": 1,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "name": "branch_id",
+        "ordinal": 2,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "branch_id"
+          }
+        }
+      },
+      {
+        "name": "branch_slug",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "branch_slug"
+          }
+        }
+      },
+      {
+        "name": "name",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "kind",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "status",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "storage_backend",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "storage_backend"
+          }
+        }
+      },
+      {
+        "name": "archive_path",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "archive_path"
+          }
+        }
+      },
+      {
+        "name": "logical_bytes",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "logical_bytes"
+          }
+        }
+      },
+      {
+        "name": "compressed_bytes",
+        "ordinal": 10,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "compressed_bytes"
+          }
+        }
+      },
+      {
+        "name": "wal_lsn",
+        "ordinal": 11,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "wal_lsn"
+          }
+        }
+      },
+      {
+        "name": "duration_ms",
+        "ordinal": 12,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "duration_ms"
+          }
+        }
+      },
+      {
+        "name": "pinned",
+        "ordinal": 13,
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "pinned"
+          }
+        }
+      },
+      {
+        "name": "error_message",
+        "ordinal": 14,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "error_message"
+          }
+        }
+      },
+      {
+        "name": "expires_at",
+        "ordinal": 15,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "name": "created_at",
+        "ordinal": 16,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "2c1e693c360edd96fbd8b1614df4960b6ec99310adef3a6d77a3801874585243"
+}

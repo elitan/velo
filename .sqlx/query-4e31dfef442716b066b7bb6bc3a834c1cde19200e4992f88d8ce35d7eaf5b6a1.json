@@ -1,0 +1,49 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT\n             COUNT(*) AS \"count!: i64\",\n             COALESCE(SUM(compressed_bytes), 0) AS \"compressed!: i64\",\n             COALESCE(SUM(logical_bytes), 0) AS \"logical!: i64\",\n             MIN(created_at) AS \"oldest: DateTime<Utc>\",\n             MAX(created_at) AS \"latest: DateTime<Utc>\"\n           FROM backups\n           WHERE project_id = $1 AND status = 'ready'",
+  "describe": {
+    "columns": [
+      {
+        "name": "count!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "compressed!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "logical!: i64",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "oldest: DateTime<Utc>",
+        "ordinal": 3,
+        "type_info": "Datetime",
+        "origin": "Expression"
+      },
+      {
+        "name": "latest: DateTime<Utc>",
+        "ordinal": 4,
+        "type_info": "Datetime",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "4e31dfef442716b066b7bb6bc3a834c1cde19200e4992f88d8ce35d7eaf5b6a1"
+}

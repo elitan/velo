@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT slot_id FROM snapshots WHERE project_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "name": "slot_id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "snapshots",
+            "name": "slot_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "744071e0e63dd13ffceeb904e4084cfb9d2fbf4eaadafda2a5dfe262a6d2ed13"
+}

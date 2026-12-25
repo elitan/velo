@@ -1,36 +1,15 @@
-# dependencies (bun install)
-node_modules
-
-# output
-out
-dist
-*.tgz
-.velo
-
-# code coverage
-coverage
-*.lcov
-
-# logs
-logs
-_.log
-report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
-
-# dotenv environment variable files
+/target
+/data
+/.dev
+/.velo
+/.velo-data
+*.db
+*.db-shm
+*.db-wal
+/web/node_modules
+/web/dist
 .env
-.env.development.local
-.env.test.local
-.env.production.local
-.env.local
-
-# caches
-.eslintcache
-.cache
-.tanstack
-*.tsbuildinfo
-
-# IntelliJ based IDEs
-.idea
-
-# Finder (MacOS) folder config
+.env.*
+!.env.example
 .DS_Store
+*.log

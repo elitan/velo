@@ -1,0 +1,242 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT * FROM branches WHERE project_id = $1 ORDER BY is_root DESC, created_at ASC",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "project_id",
+        "ordinal": 1,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "name": "parent_branch_id",
+        "ordinal": 2,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "parent_branch_id"
+          }
+        }
+      },
+      {
+        "name": "slug",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "name": "name",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "is_root",
+        "ordinal": 5,
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "is_root"
+          }
+        }
+      },
+      {
+        "name": "slot_id",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "slot_id"
+          }
+        }
+      },
+      {
+        "name": "status",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "name": "clone_strategy",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "clone_strategy"
+          }
+        }
+      },
+      {
+        "name": "backend_port",
+        "ordinal": 9,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "backend_port"
+          }
+        }
+      },
+      {
+        "name": "last_create_ms",
+        "ordinal": 10,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "last_create_ms"
+          }
+        }
+      },
+      {
+        "name": "last_wake_ms",
+        "ordinal": 11,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "last_wake_ms"
+          }
+        }
+      },
+      {
+        "name": "logical_bytes",
+        "ordinal": 12,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "logical_bytes"
+          }
+        }
+      },
+      {
+        "name": "auto_scale_to_zero",
+        "ordinal": 13,
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "auto_scale_to_zero"
+          }
+        }
+      },
+      {
+        "name": "expires_at",
+        "ordinal": 14,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "name": "last_active_at",
+        "ordinal": 15,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "last_active_at"
+          }
+        }
+      },
+      {
+        "name": "created_at",
+        "ordinal": 16,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "updated_at",
+        "ordinal": 17,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "name": "protected",
+        "ordinal": 18,
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "protected"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "897985d30c68f8b7038d1274900608ae1ccf9055fbb87d973c286ffe2515a3c6"
+}

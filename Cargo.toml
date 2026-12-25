@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/velo-core",
+    "crates/velo-engine",
+    "crates/velo-proxy",
+    "server",
+    "cli",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+northstack = "=0.4.0"
+velo-core = { path = "crates/velo-core" }
+velo-engine = { path = "crates/velo-engine" }
+velo-proxy = { path = "crates/velo-proxy" }
+
+anyhow = "1"
+async-trait = "0.1"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dashmap = "6"
+libc = "0.2"
+rand = "0.9"
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-tokio", "chrono", "uuid", "json", "migrate", "macros", "sqlx-toml"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+tokio-util = "0.7"
+tracing = "0.1"
+ts-rs = { version = "12", features = ["chrono-impl", "uuid-impl", "serde-json-impl"] }
+uuid = { version = "1", features = ["serde", "v4", "v7"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 1

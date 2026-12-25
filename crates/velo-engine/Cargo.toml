@@ -1,0 +1,27 @@
+[package]
+name = "velo-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+velo-core.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+flate2 = "1"
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tar = "0.4"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tracing.workspace = true
+ts-rs.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tempfile = "3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

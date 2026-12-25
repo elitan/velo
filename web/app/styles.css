@@ -1,0 +1,138 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  --background: oklch(0.985 0.002 285);
+  --foreground: oklch(0.145 0.005 285);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0.005 285);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0.005 285);
+  --primary: oklch(0.205 0.006 285);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.962 0.003 285);
+  --secondary-foreground: oklch(0.205 0.006 285);
+  --muted: oklch(0.962 0.003 285);
+  --muted-foreground: oklch(0.52 0.014 285);
+  --accent: oklch(0.955 0.006 285);
+  --accent-foreground: oklch(0.205 0.006 285);
+  --destructive: oklch(0.577 0.245 27.325);
+  --destructive-foreground: oklch(0.985 0 0);
+  --border: oklch(0.912 0.004 285);
+  --input: oklch(0.912 0.004 285);
+  --ring: oklch(0.65 0.14 165);
+  --radius: 0.5rem;
+  /* Semantic state colors. Emerald means "live or fast", never decoration. */
+  --live: oklch(0.58 0.14 162);
+  --frozen: oklch(0.6 0.12 232);
+  --idle: oklch(0.6 0.012 265);
+  --warn: oklch(0.62 0.13 70);
+  --sidebar: oklch(0.97 0.003 285);
+}
+
+.dark {
+  color-scheme: dark;
+  --background: oklch(0.135 0.006 265);
+  --foreground: oklch(0.955 0.004 265);
+  --card: oklch(0.163 0.007 265);
+  --card-foreground: oklch(0.955 0.004 265);
+  --popover: oklch(0.185 0.008 265);
+  --popover-foreground: oklch(0.955 0.004 265);
+  --primary: oklch(0.94 0.004 265);
+  --primary-foreground: oklch(0.16 0.008 265);
+  --secondary: oklch(0.225 0.009 265);
+  --secondary-foreground: oklch(0.95 0.005 265);
+  --muted: oklch(0.21 0.008 265);
+  --muted-foreground: oklch(0.69 0.012 265);
+  --accent: oklch(0.235 0.01 265);
+  --accent-foreground: oklch(0.97 0.004 265);
+  --destructive: oklch(0.68 0.19 25);
+  --destructive-foreground: oklch(0.985 0 0);
+  --border: oklch(1 0 0 / 9%);
+  --input: oklch(1 0 0 / 14%);
+  --ring: oklch(0.76 0.15 162);
+  --live: oklch(0.79 0.155 162);
+  --frozen: oklch(0.81 0.095 228);
+  --idle: oklch(0.62 0.012 265);
+  --warn: oklch(0.81 0.13 78);
+  --sidebar: oklch(0.112 0.006 265);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-live: var(--live);
+  --color-frozen: var(--frozen);
+  --color-idle: var(--idle);
+  --color-warn: var(--warn);
+  --color-sidebar: var(--sidebar);
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, "SF Mono", Menlo, monospace;
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground font-sans antialiased selection:bg-live/25 selection:text-foreground;
+  }
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  [role="tab"] {
+    cursor: pointer;
+  }
+}
+
+/* Loading states wait before showing, so fast loads never flash a skeleton. */
+@utility appear-late {
+  animation: appear-late 200ms ease-out 180ms both;
+}
+
+@keyframes appear-late {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+  }
+}
+
+@keyframes stream-progress {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
