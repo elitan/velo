@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { Suspense, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { MenuIcon } from "lucide-react";
-import { usePathname } from "northstack";
+import { api, navigate, usePathname } from "northstack";
 import { Button } from "@/components/ui/button";
 import {
   Sheet,
@@ -15,7 +15,33 @@ import { Sidebar } from "./sidebar";
 
 /** The persistent frame: sidebar on desktop, drawer on small screens. */
 export function AppShell({ children }: { children: ReactNode }) {
+  const pathname = usePathname();
+  if (pathname === "/login") {
+    return <>{children}</>;
+  }
+
+  return (
+    <Suspense fallback={<div className="min-h-dvh bg-background" />}>
+      <AuthGate>{children}</AuthGate>
+    </Suspense>
+  );
+}
+
+function AuthGate({ children }: { children: ReactNode }) {
   const contentRef = useRef<HTMLDivElement>(null);
+  const pathname = usePathname();
+  const status = api.system.authStatus.useQuery(null);
+
+  useEffect(() => {
+    if (status.authRequired && !status.signedIn && pathname !== "/login") {
+      const next = pathname && pathname !== "/" ? `?next=${encodeURIComponent(pathname)}` : "";
+      navigate(`/login${next}`);
+    }
+  }, [status.authRequired, status.signedIn, pathname]);
+
+  if (status.authRequired && !status.signedIn) {
+    return null;
+  }
   return (
     <CommandPaletteProvider>
       <button

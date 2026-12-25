@@ -6,12 +6,13 @@ import {
   ExternalLinkIcon,
   GaugeIcon,
   GitBranchIcon,
+  LogOutIcon,
   PlusIcon,
   SlidersHorizontalIcon,
   WrenchIcon,
   type LucideIcon,
 } from "lucide-react";
-import { usePathname, useRealtime, type RealtimeStatus } from "northstack";
+import { api, navigate, refresh, usePathname, useRealtime, type RealtimeStatus } from "northstack";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -51,8 +52,38 @@ export function Sidebar() {
           <ExternalLinkIcon className="ml-auto size-3 opacity-60" />
         </a>
         <LiveIndicator />
+        <PanelBoundary fallback={null} className="p-0">
+          <SidebarSignOut />
+        </PanelBoundary>
       </div>
     </div>
+  );
+}
+
+function SidebarSignOut() {
+  const status = api.system.authStatus.useQuery(null);
+  const logout = api.auth.logout.useMutation({
+    onSuccess: async () => {
+      await refresh();
+      navigate("/login");
+    },
+  });
+
+  if (!status.authRequired || !status.signedIn) {
+    return null;
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => logout.mutate(null)}
+      disabled={logout.isPending}
+      className={cn(navItemClass(false), "mt-0.5 w-full cursor-pointer text-left")}
+      title={status.userEmail ?? undefined}
+    >
+      <LogOutIcon className="size-4 shrink-0" />
+      <span className="truncate">{status.userEmail ?? "Sign out"}</span>
+    </button>
   );
 }
 

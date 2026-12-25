@@ -6,12 +6,12 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
-use kvist_core::{
-    BranchLifecycleState, ComputeConfig, ComputeHandle, ComputeRuntime, KvistError, Result,
-};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::Command;
+use kvist_core::{
+    BranchLifecycleState, ComputeConfig, ComputeHandle, ComputeRuntime, Result, KvistError,
+};
 
 use crate::pg_bin::PostgresBinaries;
 
@@ -45,27 +45,58 @@ impl NativePostgresRuntime {
         Ok(port)
     }
 
-    /// Initialize a clean PostgreSQL cluster at `pgdata_dir` with fast local dev defaults.
-    pub async fn init_cluster(&self, pgdata_dir: &Path) -> Result<()> {
+    /// Initialize a clean PostgreSQL cluster at `pgdata_dir`.
+    /// When `postgres_password` is `Some`, configures SCRAM-SHA-256 authentication on TCP
+    /// (`127.0.0.1` / `::1`) while keeping local Unix socket `trust` for internal admin ops.
+    pub async fn init_cluster(
+        &self,
+        pgdata_dir: &Path,
+        postgres_password: Option<&str>,
+    ) -> Result<()> {
         if let Some(parent) = pgdata_dir.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        let output = Command::new(&self.bins.initdb)
-            .args([
-                "-D",
-                pgdata_dir
-                    .to_str()
-                    .ok_or_else(|| KvistError::Runtime("pgdata path is not valid UTF-8".into()))?,
-                "-U",
-                "postgres",
-                "--auth=trust",
-                "--encoding=UTF8",
-                "--no-sync",
-            ])
+        let mut cmd = Command::new(&self.bins.initdb);
+        cmd.args([
+            "-D",
+            pgdata_dir
+                .to_str()
+                .ok_or_else(|| KvistError::Runtime("pgdata path is not valid UTF-8".into()))?,
+            "-U",
+            "postgres",
+            "--encoding=UTF8",
+            "--no-sync",
+        ]);
+
+        let pwfile_path = if let Some(pw) = postgres_password.filter(|s| !s.is_empty()) {
+            let tmp = std::env::temp_dir().join(format!("kvist-pw-{}", uuid::Uuid::now_v7()));
+            tokio::fs::write(&tmp, format!("{pw}\n")).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            cmd.args([
+                "--auth-local=trust",
+                "--auth-host=scram-sha-256",
+                "--pwfile",
+                tmp.to_str().unwrap_or_default(),
+            ]);
+            Some(tmp)
+        } else {
+            cmd.arg("--auth=trust");
+            None
+        };
+
+        let output = cmd
             .output()
             .await
             .map_err(|e| KvistError::Runtime(format!("failed to run initdb: {e}")))?;
+
+        if let Some(ref p) = pwfile_path {
+            let _ = tokio::fs::remove_file(p).await;
+        }
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -77,14 +108,27 @@ impl NativePostgresRuntime {
             )));
         }
 
-        // Write clean, fast, replication-capable pg_hba.conf:
-        // Control-plane superuser `postgres` connects locally via trust, while all
-        // user-created roles enforce SCRAM-SHA-256 password authentication.
+        Self::write_pg_hba(pgdata_dir, postgres_password.is_some_and(|s| !s.is_empty())).await?;
+        Ok(())
+    }
+
+    /// Write Kvist's managed `pg_hba.conf`. When `require_password` is true, TCP connections
+    /// (including through `kvist-proxy`) require SCRAM-SHA-256 for `postgres` and all roles.
+    pub async fn write_pg_hba(pgdata_dir: &Path, require_password: bool) -> Result<()> {
+        let host_postgres_auth = if require_password {
+            "scram-sha-256"
+        } else {
+            "trust"
+        };
         let hba = [
             "# Kvist managed pg_hba.conf",
             "local   all             postgres                                trust",
-            "host    all             postgres        127.0.0.1/32            trust",
-            "host    all             postgres        ::1/128                 trust",
+            &format!(
+                "host    all             postgres        127.0.0.1/32            {host_postgres_auth}"
+            ),
+            &format!(
+                "host    all             postgres        ::1/128                 {host_postgres_auth}"
+            ),
             "local   all             all                                     scram-sha-256",
             "host    all             all             127.0.0.1/32            scram-sha-256",
             "host    all             all             ::1/128                 scram-sha-256",
@@ -95,7 +139,49 @@ impl NativePostgresRuntime {
         ]
         .join("\n");
         tokio::fs::write(pgdata_dir.join("pg_hba.conf"), hba).await?;
+        Ok(())
+    }
 
+    /// Ensure the running cluster's `postgres` superuser password matches `password` by applying
+    /// `ALTER ROLE postgres` over the local Unix domain socket (where `local postgres trust` applies).
+    pub async fn sync_postgres_password(
+        &self,
+        socket_dir: &Path,
+        port: u16,
+        password: &str,
+    ) -> Result<()> {
+        let escaped = password.replace('\'', "''");
+        let sql_stmt = format!(
+            "SET password_encryption = 'scram-sha-256'; ALTER ROLE postgres WITH PASSWORD '{escaped}';"
+        );
+        let psql_bin = self.bins.bin_dir.join("psql");
+        let output = Command::new(&psql_bin)
+            .args([
+                "-h",
+                socket_dir
+                    .to_str()
+                    .ok_or_else(|| KvistError::Runtime("socket_dir not UTF-8".into()))?,
+                "-p",
+                &port.to_string(),
+                "-U",
+                "postgres",
+                "-d",
+                "postgres",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-c",
+                &sql_stmt,
+            ])
+            .output()
+            .await
+            .map_err(|e| KvistError::Runtime(format!("failed running psql to set password: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(KvistError::Runtime(format!(
+                "failed setting postgres SCRAM password: {}",
+                stderr.trim()
+            )));
+        }
         Ok(())
     }
 
@@ -217,8 +303,6 @@ impl ComputeRuntime for NativePostgresRuntime {
                 "-c",
                 "logging_collector=off",
                 "-c",
-                "wal_level=replica",
-                "-c",
                 "max_wal_senders=8",
                 "-c",
                 "wal_keep_size=64MB",
@@ -228,9 +312,15 @@ impl ComputeRuntime for NativePostgresRuntime {
                 "ssl=off",
             ])
             .arg("-c")
+            .arg(format!("wal_level={}", config.wal_level.as_str()))
+            .arg("-c")
             .arg(format!("shared_buffers={}", config.shared_buffers))
             .arg("-c")
             .arg(format!("max_connections={}", config.max_connections));
+
+        if let Some(ref work_mem) = config.work_mem {
+            cmd.arg("-c").arg(format!("work_mem={work_mem}"));
+        }
 
         if self.bins.has_pg_stat_statements {
             cmd.args(["-c", "shared_preload_libraries=pg_stat_statements"]);

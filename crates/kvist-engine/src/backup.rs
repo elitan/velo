@@ -2,6 +2,7 @@
 //! and Snapshot-Accelerated Continuous Point-in-Time Recovery (PITR).
 
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -11,6 +12,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use kvist_core::{KvistError, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
 use crate::sql;
@@ -28,8 +30,46 @@ pub struct WalArchiveStats {
 pub struct BackupArchiveResult {
     pub logical_bytes: u64,
     pub compressed_bytes: u64,
+    pub sha256: String,
     pub wal_lsn: Option<String>,
     pub duration_ms: f64,
+}
+
+/// Compute lowercase hex SHA-256 digest of a file on disk.
+pub async fn sha256_file(path: &Path) -> Result<String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || sha256_file_sync(&path))
+        .await
+        .map_err(|e| KvistError::Storage(format!("sha256 task failed: {e}")))?
+}
+
+fn sha256_file_sync(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Verify that a backup archive matches its recorded SHA-256 checksum before restoring.
+pub async fn verify_archive_sha256(archive_path: &Path, expected_hex: &str) -> Result<()> {
+    let actual = sha256_file(archive_path).await?;
+    if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+        return Err(KvistError::Conflict(format!(
+            "backup archive checksum mismatch for {}: expected {}, got {}",
+            archive_path.display(),
+            expected_hex.trim(),
+            actual
+        )));
+    }
+    Ok(())
 }
 
 /// Source base used to initialize a PITR recovery slot before replaying WAL.
@@ -177,6 +217,7 @@ fn append_pgdata_recursive<W: std::io::Write>(
             "postmaster.pid" | "postmaster.opts" | "standby.signal" | "recovery.signal"
         ) || rel_str.starts_with("pg_dynshmem/")
             || rel_str.starts_with("pg_stat_tmp/")
+            || rel_str.starts_with("pg_replslot/")
         {
             continue;
         }
@@ -236,13 +277,14 @@ pub async fn configure_pitr_recovery(
     wal_archive_dir: &Path,
     target_time: DateTime<Utc>,
 ) -> Result<()> {
-    // Ensure stale runtime files are removed first
+    // Ensure stale runtime files and inherited replication slots are removed first
     for file in ["postmaster.pid", "postmaster.opts", "standby.signal"] {
         let p = pgdata.join(file);
         if p.exists() {
             let _ = tokio::fs::remove_file(&p).await;
         }
     }
+    crate::engine::clear_replication_slots(pgdata).await;
 
     // Write recovery.signal so Postgres enters archive recovery mode
     tokio::fs::write(pgdata.join("recovery.signal"), b"").await?;

@@ -5,11 +5,13 @@ use uuid::Uuid;
 
 use super::types::*;
 use crate::AppState;
-use crate::db::{Branch, BranchEventType, BranchStatus, Snapshot};
+use crate::db::{Branch, BranchEventType, BranchStatus, ProjectWalLevel, Snapshot};
 use crate::errors::map_kvist_err;
-use crate::ops::{log_branch_event, to_lifecycle_state};
+use crate::ops::{log_branch_event, to_lifecycle_state, to_wal_level};
+use crate::security::{record_audit, require_auth};
 
 pub async fn list(ctx: Ctx<AppState>, input: ListSnapshotsInput) -> RpcResult<ListSnapshotsOutput> {
+    require_auth(&ctx).await?;
     let snapshots = match (input.branch_id, input.project_id) {
         (Some(bid), _) => {
             sqlx::query_as!(
@@ -45,6 +47,7 @@ pub async fn create(
     ctx: Ctx<AppState>,
     input: CreateSnapshotInput,
 ) -> RpcResult<CreateSnapshotOutput> {
+    require_auth(&ctx).await?;
     let out = create_snapshot_inner(&ctx.state, input).await?;
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["snapshots", "branches", "system"]);
@@ -152,7 +155,18 @@ pub async fn rollback(
     ctx: Ctx<AppState>,
     input: RollbackSnapshotInput,
 ) -> RpcResult<RollbackSnapshotOutput> {
+    let actor = require_auth(&ctx).await?;
+    let target_id = input.branch_id;
+    let snap_id = input.snapshot_id;
     let out = rollback_snapshot_inner(&ctx.state, input).await?;
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "snapshots.rollback",
+        &target_id.to_string(),
+        Some(&format!("snapshot={snap_id}")),
+    )
+    .await;
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["branches", "snapshots", "system"]);
     }
@@ -214,13 +228,22 @@ pub async fn rollback_snapshot_inner(
             },
         )
     } else {
+        let wal_level = sqlx::query_scalar!(
+            r#"SELECT wal_level AS "wal_level: ProjectWalLevel" FROM projects WHERE id = $1"#,
+            branch.project_id
+        )
+        .fetch_optional(&state.db)
+        .await?
+        .unwrap_or(ProjectWalLevel::Replica);
+
         let rolled = state
             .pg_engine()?
             .rollback_branch_to_snapshot(
                 &branch.id.to_string(),
                 &branch.slot_id,
                 &snapshot.slot_id,
-                !branch.is_root,
+                !branch.is_root && !branch.durable,
+                to_wal_level(wal_level),
             )
             .await
             .map_err(map_kvist_err)?;
@@ -272,6 +295,7 @@ pub async fn rollback_snapshot_inner(
 }
 
 pub async fn delete(ctx: Ctx<AppState>, input: SnapshotIdInput) -> RpcResult<DeleteSnapshotOutput> {
+    let actor = require_auth(&ctx).await?;
     let snap = sqlx::query_as!(
         Snapshot,
         r#"SELECT * FROM snapshots WHERE id = $1"#,
@@ -297,6 +321,10 @@ pub async fn delete(ctx: Ctx<AppState>, input: SnapshotIdInput) -> RpcResult<Del
         .await?
         .rows_affected()
         > 0;
+
+    if deleted {
+        record_audit(&ctx.state.db, &actor, "snapshots.delete", &snap.name, None).await;
+    }
 
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["snapshots", "branches"]);

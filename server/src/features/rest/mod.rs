@@ -11,19 +11,20 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::db::{Branch, BranchCloneStrategy, Project};
+use crate::db::{Branch, BranchCloneStrategy, Project, ProjectWalLevel};
 use crate::features::api_keys::verify_bearer_token;
 use crate::features::branches::types::CreateBranchInput;
 use crate::features::branches::{
     create_branch_inner, delete_branch_inner, list_branches_inner, reset_branch_inner,
 };
+use crate::features::projects::create_project_inner;
 use crate::features::snapshots::create_snapshot_inner;
 use crate::features::snapshots::types::CreateSnapshotInput;
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/openapi.json", get(openapi_spec))
-        .route("/api/v1/projects", get(list_projects))
+        .route("/api/v1/projects", get(list_projects).post(create_project))
         .route("/api/v1/branches", get(list_branches).post(create_branch))
         .route(
             "/api/v1/branches/{slug}",
@@ -58,7 +59,16 @@ async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Response
     };
 
     if active_keys == 0 {
-        return Ok(());
+        if state.config.allow_open_api {
+            return Ok(());
+        }
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "No API keys configured. Create an API key in the Kvist dashboard (or set KVIST_ALLOW_OPEN_API=1 for local dev)."
+            })),
+        )
+            .into_response());
     }
 
     let Some(auth) = headers
@@ -106,6 +116,46 @@ async fn list_projects(State(state): State<AppState>, headers: HeaderMap) -> Res
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestCreateProject {
+    name: String,
+    slug: Option<String>,
+    seed_demo_data: Option<bool>,
+    wal_level: Option<ProjectWalLevel>,
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<RestCreateProject>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers).await {
+        return resp;
+    }
+    match create_project_inner(
+        &state,
+        &body.name,
+        body.slug.as_deref(),
+        body.seed_demo_data.unwrap_or(false),
+        body.wal_level.unwrap_or(ProjectWalLevel::Replica),
+    )
+    .await
+    {
+        Ok(out) => {
+            state
+                .realtime
+                .invalidate_many(["projects", "branches", "system"]);
+            (StatusCode::CREATED, Json(out)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
         )
             .into_response(),
     }
@@ -174,6 +224,7 @@ struct RestCreateBranch {
     parent: Option<String>,
     strategy: Option<BranchCloneStrategy>,
     ttl_hours: Option<f64>,
+    durable: Option<bool>,
 }
 
 async fn create_branch(
@@ -233,6 +284,7 @@ async fn create_branch(
             strategy: body.strategy,
             ttl_hours: body.ttl_hours,
             auto_scale_to_zero: None,
+            durable: body.durable,
         },
     )
     .await
@@ -632,7 +684,10 @@ async fn openapi_spec() -> Json<serde_json::Value> {
         },
         "servers": [{ "url": "/api/v1" }],
         "paths": {
-            "/projects": { "get": { "summary": "List PostgreSQL projects" } },
+            "/projects": {
+                "get": { "summary": "List PostgreSQL projects" },
+                "post": { "summary": "Create a new PostgreSQL project (supports walLevel: replica | logical)" }
+            },
             "/branches": {
                 "get": { "summary": "List all branches with live telemetry and proxy connection strings" },
                 "post": { "summary": "Create a new COW PostgreSQL branch (WarmStandby / CheckpointCow)" }

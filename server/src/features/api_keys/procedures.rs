@@ -8,8 +8,10 @@ use uuid::Uuid;
 use super::types::*;
 use crate::AppState;
 use crate::db::ApiKey;
+use crate::security::{record_audit, require_auth};
 
 pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListApiKeysOutput> {
+    require_auth(&ctx).await?;
     let keys = sqlx::query_as!(ApiKey, r#"SELECT * FROM api_keys ORDER BY created_at DESC"#)
         .fetch_all(&ctx.state.db)
         .await?;
@@ -17,6 +19,7 @@ pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListApiKeysOutput
 }
 
 pub async fn create(ctx: Ctx<AppState>, input: CreateApiKeyInput) -> RpcResult<CreateApiKeyOutput> {
+    let actor = require_auth(&ctx).await?;
     let name = input.name.trim();
     ensure!(!name.is_empty(), "API key name is required");
     ensure!(name.chars().count() <= 80, "API key name is too long");
@@ -44,6 +47,15 @@ pub async fn create(ctx: Ctx<AppState>, input: CreateApiKeyInput) -> RpcResult<C
     .fetch_one(&ctx.state.db)
     .await?;
 
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "api_keys.create",
+        &key.name,
+        Some(&key.key_prefix),
+    )
+    .await;
+
     if let Some(rt) = ctx.realtime() {
         rt.invalidate("apiKeys");
     }
@@ -52,6 +64,7 @@ pub async fn create(ctx: Ctx<AppState>, input: CreateApiKeyInput) -> RpcResult<C
 }
 
 pub async fn revoke(ctx: Ctx<AppState>, input: RevokeApiKeyInput) -> RpcResult<RevokeApiKeyOutput> {
+    let actor = require_auth(&ctx).await?;
     let now = Utc::now();
     let revoked = sqlx::query!(
         r#"UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL"#,
@@ -62,6 +75,17 @@ pub async fn revoke(ctx: Ctx<AppState>, input: RevokeApiKeyInput) -> RpcResult<R
     .await?
     .rows_affected()
         > 0;
+
+    if revoked {
+        record_audit(
+            &ctx.state.db,
+            &actor,
+            "api_keys.revoke",
+            &input.id.to_string(),
+            None,
+        )
+        .await;
+    }
 
     if revoked && let Some(rt) = ctx.realtime() {
         rt.invalidate("apiKeys");

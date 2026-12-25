@@ -211,6 +211,17 @@
             "name": "protected"
           }
         }
+      },
+      {
+        "name": "durable",
+        "ordinal": 19,
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "durable"
+          }
+        }
       }
     ],
     "parameters": {
@@ -232,6 +243,7 @@
       false,
       false,
       true,
+      false,
       false,
       false,
       false,

@@ -136,6 +136,20 @@ pub enum BranchCloneStrategy {
     CrashCow,
 }
 
+/// Values of `projects.wal_level`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, sqlx::Type, TS,
+)]
+pub enum ProjectWalLevel {
+    #[default]
+    #[serde(rename = "replica")]
+    #[sqlx(rename = "replica")]
+    Replica,
+    #[serde(rename = "logical")]
+    #[sqlx(rename = "logical")]
+    Logical,
+}
+
 /// Bearer API tokens for Kvist's public /api/v1 REST API.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow, TS)]
 #[serde(rename_all = "camelCase")]
@@ -149,6 +163,18 @@ pub struct ApiKey {
     pub key_hash: String,
     pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
     pub revoked_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Audit log of high-impact control-plane actions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditLog {
+    pub id: uuid::Uuid,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub detail: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -198,6 +224,9 @@ pub struct Backup {
     pub error_message: Option<String>,
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    pub sha256: Option<String>,
+    pub s3_key: Option<String>,
+    pub verified_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Latency and lifecycle timeline for every branch operation.
@@ -241,6 +270,7 @@ pub struct Branch {
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub protected: bool,
+    pub durable: bool,
 }
 
 /// A PostgreSQL database project containing a tree of COW branches.
@@ -256,6 +286,7 @@ pub struct Project {
     pub auto_scale_to_zero: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub wal_level: ProjectWalLevel,
 }
 
 /// Immutable Copy-on-Write snapshot of a branch for instant rollback or time-travel branching.

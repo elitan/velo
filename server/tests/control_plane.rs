@@ -11,12 +11,15 @@ use northstack::testing::{Client, TestDb};
 use serde_json::json;
 use tempfile::TempDir;
 
+use server::db::ProjectWalLevel;
 use server::features::api_keys::types::CreateApiKeyOutput;
 use server::features::branches::types::{
     CreateBranchOutput, ListBranchesOutput, ResetBranchOutput,
 };
 use server::features::explorer::types::{ExplorerMetadataOutput, ExplorerRowsOutput, RunSqlOutput};
-use server::features::projects::types::{CreateProjectOutput, ListProjectsOutput};
+use server::features::projects::types::{
+    CreateProjectOutput, ListProjectsOutput, UpdateProjectWalLevelOutput,
+};
 use server::features::snapshots::types::{CreateSnapshotOutput, RollbackSnapshotOutput};
 use server::features::system::types::{BenchmarkResult, SystemOverview};
 use server::{AppState, KvistRuntimeConfig, MIGRATOR};
@@ -268,6 +271,192 @@ async fn full_branching_snapshot_sql_and_benchmark_lifecycle() {
         .await
         .unwrap();
     assert_eq!(remaining.branches.len(), 1);
+
+    h.engine.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn project_wal_level_logical_inherited_and_updates_live_branches() {
+    let h = setup().await;
+
+    // 1. Create a project with walLevel = logical
+    let logical_proj: CreateProjectOutput = h
+        .client
+        .call(
+            "projects.create",
+            &json!({ "name": "CDC Service", "walLevel": "logical" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logical_proj.project.wal_level, ProjectWalLevel::Logical);
+
+    let main_wal: RunSqlOutput = h
+        .client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": logical_proj.root_branch.id,
+                "sql": "SHOW wal_level"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(main_wal.result.rows[0][0].as_deref(), Some("logical"));
+
+    // Publications and logical replication slots work on main
+    let _: RunSqlOutput = h
+        .client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": logical_proj.root_branch.id,
+                "sql": "CREATE TABLE items (id SERIAL PRIMARY KEY, name TEXT); \
+                        CREATE PUBLICATION items_pub FOR TABLE items;",
+                "confirmProtectedWrite": true
+            }),
+        )
+        .await
+        .unwrap();
+    let _: RunSqlOutput = h
+        .client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": logical_proj.root_branch.id,
+                "sql": "SELECT pg_create_logical_replication_slot('parent_slot', 'pgoutput');",
+                "confirmProtectedWrite": true
+            }),
+        )
+        .await
+        .unwrap();
+
+    // 2. Child branch inherits wal_level = logical and drops parent's replication slot
+    let child: CreateBranchOutput = h
+        .client
+        .call(
+            "branches.create",
+            &json!({
+                "projectId": logical_proj.project.id,
+                "name": "feat-cdc",
+                "strategy": "checkpoint_cow"
+            }),
+        )
+        .await
+        .unwrap();
+
+    let child_wal: RunSqlOutput = h
+        .client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": child.branch.branch.id,
+                "sql": "SHOW wal_level"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(child_wal.result.rows[0][0].as_deref(), Some("logical"));
+
+    let child_slots: RunSqlOutput = h
+        .client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": child.branch.branch.id,
+                "sql": "SELECT count(*) FROM pg_replication_slots"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        child_slots.result.rows[0][0].as_deref(),
+        Some("0"),
+        "child branch should not inherit parent replication slots"
+    );
+
+    let _: RunSqlOutput = h
+        .client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": child.branch.branch.id,
+                "sql": "CREATE PUBLICATION branch_pub FOR ALL TABLES"
+            }),
+        )
+        .await
+        .unwrap();
+
+    // 3. Cold stop + wake preserves wal_level = logical
+    let _: serde_json::Value = h
+        .client
+        .call("branches.stop", &json!({ "id": child.branch.branch.id }))
+        .await
+        .unwrap();
+    let _: serde_json::Value = h
+        .client
+        .call("branches.wake", &json!({ "id": child.branch.branch.id }))
+        .await
+        .unwrap();
+    let woken_wal: RunSqlOutput = h
+        .client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": child.branch.branch.id,
+                "sql": "SHOW wal_level"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(woken_wal.result.rows[0][0].as_deref(), Some("logical"));
+
+    // 4. Default project starts with replica and can switch to logical live
+    let replica_proj: CreateProjectOutput = h
+        .client
+        .call("projects.create", &json!({ "name": "Standard App" }))
+        .await
+        .unwrap();
+    assert_eq!(replica_proj.project.wal_level, ProjectWalLevel::Replica);
+
+    let before: RunSqlOutput = h
+        .client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": replica_proj.root_branch.id,
+                "sql": "SHOW wal_level"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(before.result.rows[0][0].as_deref(), Some("replica"));
+
+    let updated: UpdateProjectWalLevelOutput = h
+        .client
+        .call(
+            "projects.updateWalLevel",
+            &json!({
+                "id": replica_proj.project.id,
+                "walLevel": "logical"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.project.wal_level, ProjectWalLevel::Logical);
+    assert_eq!(updated.restarted_branches, 1);
+
+    let after: RunSqlOutput = h
+        .client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": replica_proj.root_branch.id,
+                "sql": "SHOW wal_level"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after.result.rows[0][0].as_deref(), Some("logical"));
 
     h.engine.shutdown_all().await;
 }

@@ -61,6 +61,10 @@ pub struct CreateBranchInput {
     #[serde(default)]
     #[ts(optional)]
     pub auto_scale_to_zero: Option<bool>,
+    /// Opt in to crash-safe `fsync=on` durability on a child branch.
+    #[serde(default)]
+    #[ts(optional)]
+    pub durable: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -104,6 +108,13 @@ pub struct UpdateBranchExpiryInput {
 pub struct SetBranchProtectedInput {
     pub id: Uuid,
     pub protected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SetBranchDurableInput {
+    pub id: Uuid,
+    pub durable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

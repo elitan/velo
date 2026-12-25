@@ -7,16 +7,23 @@ use kvist_db::KvistDbManager;
 use kvist_engine::{EngineConfig, KvistEngine, StorageKind};
 use kvist_proxy::{BranchLifecycleController, BranchRouteTable, ProxyConfig, ProxyServer};
 use northstack::Realtime;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use server::controller::ControlPlaneLifecycleController;
 use server::ops::reconcile_on_startup;
+use server::security::seed_admin_from_env;
 use server::state::EngineMode;
 use server::{AppState, KvistRuntimeConfig};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let realtime = Realtime::new().allow_anonymous();
+    let runtime_cfg = KvistRuntimeConfig::from_env();
+    let realtime = if runtime_cfg.auth_required {
+        Realtime::new()
+    } else {
+        Realtime::new().allow_anonymous()
+    };
     let rt_for_state = realtime.clone();
 
     let engine_holder: Arc<tokio::sync::Mutex<Option<Arc<KvistEngine>>>> =
@@ -25,18 +32,26 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(tokio::sync::Mutex::new(None));
     let engine_for_shutdown = Arc::clone(&engine_holder);
     let kvistdb_for_shutdown = Arc::clone(&kvistdb_holder);
+    let proxy_task_holder: Arc<tokio::sync::Mutex<Option<JoinHandle<()>>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    let proxy_task_for_shutdown = Arc::clone(&proxy_task_holder);
     let proxy_shutdown = CancellationToken::new();
     let proxy_shutdown_for_run = proxy_shutdown.clone();
+    let allow_signup = runtime_cfg.allow_signup;
+    let runtime_cfg_for_run = runtime_cfg.clone();
 
-    let result = server::build_with_realtime(realtime)
+    let result = server::build_with_options(realtime, allow_signup)
         .run(move |pool, _config| {
             let rt = rt_for_state.clone();
             let engine_holder = Arc::clone(&engine_holder);
             let kvistdb_holder = Arc::clone(&kvistdb_holder);
+            let proxy_task_holder = Arc::clone(&proxy_task_holder);
             let proxy_cancel = proxy_shutdown_for_run.clone();
+            let runtime_cfg = runtime_cfg_for_run;
 
             async move {
-                let runtime_cfg = KvistRuntimeConfig::default();
+                // Optional headless initial admin bootstrap from KVIST_ADMIN_EMAIL + KVIST_ADMIN_PASSWORD
+                seed_admin_from_env(&pool).await?;
                 let data_dir = PathBuf::from(
                     std::env::var("KVIST_DATA_DIR").unwrap_or_else(|_| "data/kvist".into()),
                 );
@@ -141,10 +156,10 @@ async fn main() -> anyhow::Result<()> {
                     }
                 };
 
-                // Reconcile persisted branches and bootstrap initial default project if empty.
+                // Reconcile persisted branches, GC orphan slots/snapshots, and bootstrap initial project if empty.
                 reconcile_on_startup(&state).await?;
 
-                // Start the embedded single-port PostgreSQL wire-protocol proxy inside the same binary!
+                // Start the embedded single-port PostgreSQL wire-protocol proxy inside the same binary.
                 // KvistDB branches are 64-bit DAG pointers (0 KB idle RAM), so idle auto-freeze is only
                 // needed for external PostgreSQL processes.
                 let bind_addr: SocketAddr =
@@ -163,6 +178,10 @@ async fn main() -> anyhow::Result<()> {
                         None
                     },
                     idle_check_interval: Duration::from_secs(5),
+                    tls: runtime_cfg.proxy_tls_config(),
+                    max_connections: runtime_cfg.proxy_max_connections,
+                    max_connections_per_branch: runtime_cfg.proxy_max_connections_per_branch,
+                    drain_timeout: Duration::from_secs(runtime_cfg.shutdown_drain_secs),
                 };
 
                 let lifecycle: Arc<dyn BranchLifecycleController> =
@@ -174,19 +193,27 @@ async fn main() -> anyhow::Result<()> {
                     });
                 let proxy = ProxyServer::new(proxy_cfg, Arc::clone(&routes), lifecycle);
 
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     if let Err(err) = proxy.run(proxy_cancel).await {
                         tracing::error!(error = %err, "kvist postgres proxy exited with error");
                     }
                 });
+                *proxy_task_holder.lock().await = Some(handle);
 
                 Ok(state)
             }
         })
         .await;
 
-    // Cleanly stop proxy and every branch instance on shutdown
+    // Gracefully drain active proxy connections before stopping database branch processes.
     proxy_shutdown.cancel();
+    if let Some(handle) = proxy_task_for_shutdown.lock().await.take() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(runtime_cfg.shutdown_drain_secs + 2),
+            handle,
+        )
+        .await;
+    }
     if let Some(engine) = engine_for_shutdown.lock().await.take() {
         engine.shutdown_all().await;
     }

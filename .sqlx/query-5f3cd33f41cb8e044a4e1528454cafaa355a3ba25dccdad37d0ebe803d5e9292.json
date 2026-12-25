@@ -101,12 +101,24 @@
             "name": "updated_at"
           }
         }
+      },
+      {
+        "name": "wal_level",
+        "ordinal": 9,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "wal_level"
+          }
+        }
       }
     ],
     "parameters": {
       "Right": 0
     },
     "nullable": [
+      false,
       false,
       false,
       false,

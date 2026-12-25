@@ -1,15 +1,26 @@
 //! Shared control-plane orchestration bridging SQLite, `KvistEngine`, and `kvist-proxy`.
 
+use std::collections::HashSet;
+
 use chrono::Utc;
-use kvist_core::{BranchLifecycleState, CloneStrategy, ComputeRuntime, KvistError, Result};
+use kvist_core::{BranchLifecycleState, CloneStrategy, ComputeRuntime, KvistError, Result, WalLevel};
 use kvist_proxy::BranchRoute;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use ts_rs::TS;
 use uuid::Uuid;
 
-use crate::db::{Branch, BranchCloneStrategy, BranchEventType, BranchStatus, Project};
+use crate::db::{
+    Branch, BranchCloneStrategy, BranchEventType, BranchStatus, Project, ProjectWalLevel,
+};
 use crate::state::{AppState, KvistRuntimeConfig};
+
+pub fn to_wal_level(level: ProjectWalLevel) -> WalLevel {
+    match level {
+        ProjectWalLevel::Replica => WalLevel::Replica,
+        ProjectWalLevel::Logical => WalLevel::Logical,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -40,10 +51,16 @@ pub fn build_connection_info(
     let encoded_route = route_key.replace('/', "%2F");
     let host = &config.proxy_host;
     let port = config.proxy_port;
-    let uri =
-        format!("postgresql://postgres%40{encoded_route}@{host}:{port}/{database}?sslmode=disable");
+    let sslmode = if config.proxy_tls_enabled() {
+        "require"
+    } else {
+        "disable"
+    };
+    let uri = format!(
+        "postgresql://postgres%40{encoded_route}@{host}:{port}/{database}?sslmode={sslmode}"
+    );
     let neon_uri = format!(
-        "postgresql://postgres@{host}:{port}/{database}?sslmode=disable&options=endpoint%3D{encoded_route}"
+        "postgresql://postgres@{host}:{port}/{database}?sslmode={sslmode}&options=endpoint%3D{encoded_route}"
     );
     let psql_command = format!("psql \"{uri}\"");
     BranchConnectionInfo {
@@ -181,14 +198,30 @@ pub async fn ensure_branch_running(state: &AppState, branch_id: Uuid) -> Result<
         .map_err(|e| KvistError::Runtime(format!("db error: {e}")))?
         .ok_or_else(|| KvistError::NotFound(format!("branch {branch_id} not found")))?;
 
+    let wal_level = sqlx::query_scalar!(
+        r#"SELECT wal_level AS "wal_level: ProjectWalLevel" FROM projects WHERE id = $1"#,
+        branch.project_id
+    )
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| KvistError::Runtime(format!("db error: {e}")))?
+    .unwrap_or(ProjectWalLevel::Replica);
+
     let wal_dir = if branch.is_root {
         Some(engine.project_wal_archive_dir(&branch.project_id.to_string()))
     } else {
         None
     };
 
+    let ephemeral = !branch.is_root && !branch.durable;
     let (handle, wake_ms) = engine
-        .start_existing_branch_with_wal(&bid, &branch.slot_id, !branch.is_root, wal_dir)
+        .start_existing_branch_with_wal(
+            &bid,
+            &branch.slot_id,
+            ephemeral,
+            wal_dir,
+            to_wal_level(wal_level),
+        )
         .await?;
 
     mark_branch_running(state, branch_id, handle.port, Some(wake_ms), false).await?;
@@ -313,6 +346,7 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
                 "Default",
                 Some("default"),
                 true,
+                ProjectWalLevel::Replica,
             )
             .await?;
             return Ok(());
@@ -385,6 +419,7 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
             "Default",
             Some("default"),
             true,
+            ProjectWalLevel::Replica,
         )
         .await?;
         return Ok(());
@@ -418,12 +453,14 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
 
             if branch.is_root {
                 let wal_dir = engine.project_wal_archive_dir(&project.id.to_string());
+                let wal_level = to_wal_level(project.wal_level);
                 match engine
                     .start_existing_branch_with_wal(
                         &branch.id.to_string(),
                         &branch.slot_id,
                         false,
                         Some(wal_dir),
+                        wal_level,
                     )
                     .await
                 {
@@ -456,6 +493,7 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
                                 branch.slot_id.clone(),
                                 handle.port,
                                 Some(handle.pid),
+                                wal_level,
                             );
                         }
                     }
@@ -483,6 +521,31 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
                 state.routes.upsert(route);
             }
         }
+    }
+
+    // Garbage-collect any orphaned slot/snapshot directories left behind by a prior crash.
+    let live_slots: HashSet<String> = sqlx::query_scalar!(r#"SELECT slot_id FROM branches"#)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let live_snapshots: HashSet<String> = sqlx::query_scalar!(r#"SELECT slot_id FROM snapshots"#)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let gc = engine
+        .gc_orphan_storage(&live_slots, &live_snapshots)
+        .await;
+    if gc.removed_slots > 0 || gc.removed_snapshots > 0 {
+        tracing::info!(
+            removed_slots = gc.removed_slots,
+            removed_snapshots = gc.removed_snapshots,
+            reclaimed_bytes = gc.reclaimed_bytes,
+            "reclaimed orphaned branch/snapshot storage on startup"
+        );
     }
 
     Ok(())

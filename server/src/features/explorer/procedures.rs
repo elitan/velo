@@ -1,17 +1,22 @@
 use std::time::Duration;
 
-use kvist_engine::{execute_sql, get_table_rows, list_databases, list_schemas, list_tables};
-use northstack::{Ctx, RpcResult, ensure};
+use kvist_engine::{
+    execute_sql, get_table_rows, is_mutating_sql, list_databases, list_schemas, list_tables,
+};
+use northstack::{Ctx, RpcError, RpcResult, ensure};
 
 use super::types::*;
 use crate::AppState;
+use crate::db::Branch;
 use crate::errors::map_kvist_err;
 use crate::ops::ensure_branch_running;
+use crate::security::{record_audit, require_auth};
 
 pub async fn metadata(
     ctx: Ctx<AppState>,
     input: ExplorerMetadataInput,
 ) -> RpcResult<ExplorerMetadataOutput> {
+    require_auth(&ctx).await?;
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
@@ -58,6 +63,7 @@ pub async fn metadata(
 }
 
 pub async fn rows(ctx: Ctx<AppState>, input: ExplorerRowsInput) -> RpcResult<ExplorerRowsOutput> {
+    require_auth(&ctx).await?;
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
@@ -75,9 +81,27 @@ pub async fn rows(ctx: Ctx<AppState>, input: ExplorerRowsInput) -> RpcResult<Exp
 }
 
 pub async fn run_sql(ctx: Ctx<AppState>, input: RunSqlInput) -> RpcResult<RunSqlOutput> {
+    let actor = require_auth(&ctx).await?;
     let sql = input.sql.trim();
     ensure!(!sql.is_empty(), "SQL query cannot be empty");
     ensure!(sql.len() <= 200_000, "SQL query is too large");
+
+    let branch = sqlx::query_as!(
+        Branch,
+        r#"SELECT * FROM branches WHERE id = $1"#,
+        input.branch_id
+    )
+    .fetch_optional(&ctx.state.db)
+    .await?
+    .ok_or_else(|| RpcError::not_found("branch not found"))?;
+
+    let mutating = is_mutating_sql(sql);
+    if branch.protected && mutating && input.confirm_protected_write != Some(true) {
+        return Err(RpcError::forbidden(format!(
+            "Branch '{}' is protected. Confirm protected write before running mutating SQL.",
+            branch.slug
+        )));
+    }
 
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
@@ -93,6 +117,18 @@ pub async fn run_sql(ctx: Ctx<AppState>, input: RunSqlInput) -> RpcResult<RunSql
         && let Some(rt) = ctx.realtime()
     {
         rt.invalidate("explorer");
+    }
+
+    if branch.protected && mutating {
+        let preview: String = sql.chars().take(160).collect();
+        record_audit(
+            &ctx.state.db,
+            &actor,
+            "explorer.sql_protected",
+            &branch.slug,
+            Some(&preview),
+        )
+        .await;
     }
     Ok(RunSqlOutput { result })
 }

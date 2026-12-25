@@ -76,12 +76,16 @@ impl ZfsStorage {
     }
 
     /// Safely destroy a ZFS dataset without destroying dependent clones (sibling/child branches).
-    /// Promotes the first dependent clone of any snapshot on `dataset` before destroying.
+    /// Iteratively promotes dependent clones of snapshots on `dataset` until none remain.
     async fn destroy_dataset_safe(&self, dataset: &str) -> Result<()> {
-        if let Ok(snaps) = self
-            .run_zfs(&["list", "-H", "-t", "snapshot", "-o", "name", "-r", dataset])
-            .await
-        {
+        for _ in 0..64 {
+            let Ok(snaps) = self
+                .run_zfs(&["list", "-H", "-t", "snapshot", "-o", "name", "-r", dataset])
+                .await
+            else {
+                break;
+            };
+            let mut promoted_any = false;
             for snap in snaps.lines().filter(|s| !s.is_empty()) {
                 if let Ok(clones) = self
                     .run_zfs(&["get", "-H", "-o", "value", "clones", snap])
@@ -90,9 +94,14 @@ impl ZfsStorage {
                         .split(',')
                         .map(str::trim)
                         .find(|c| !c.is_empty() && *c != "-")
+                    && self.run_zfs(&["promote", first_clone]).await.is_ok()
                 {
-                    let _ = self.run_zfs(&["promote", first_clone]).await;
+                    promoted_any = true;
+                    break;
                 }
+            }
+            if !promoted_any {
+                break;
             }
         }
         self.run_zfs(&["destroy", "-r", dataset]).await?;

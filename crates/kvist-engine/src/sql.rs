@@ -1,3 +1,4 @@
+use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use kvist_core::{KvistError, Result, naming::quote_pg_ident};
@@ -5,12 +6,41 @@ use serde::{Deserialize, Serialize};
 use tokio_postgres::{NoTls, SimpleQueryMessage};
 use ts_rs::TS;
 
+/// Maximum rows returned from a single SQL Editor query before truncation.
+pub const MAX_SQL_ROWS: usize = 5_000;
+/// Maximum approximate UTF-8 byte payload returned from a single SQL Editor query (10 MiB).
+pub const MAX_SQL_BYTES: usize = 10 * 1024 * 1024;
+
+static INTERNAL_PG_PASSWORD: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+/// Configure the process-wide `postgres` password used by internal control-plane connections.
+pub fn set_postgres_password(password: Option<String>) {
+    let lock = INTERNAL_PG_PASSWORD.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = password.filter(|s| !s.is_empty());
+    }
+}
+
+/// Read the configured `postgres` superuser password (from explicit config or `KVIST_POSTGRES_PASSWORD`).
+pub fn get_postgres_password() -> Option<String> {
+    if let Some(lock) = INTERNAL_PG_PASSWORD.get()
+        && let Ok(guard) = lock.read()
+        && let Some(ref pw) = *guard
+    {
+        return Some(pw.clone());
+    }
+    std::env::var("KVIST_POSTGRES_PASSWORD")
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
 /// Output of an arbitrary SQL query executed against a branch.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct QueryResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
     pub row_count: usize,
+    pub truncated: bool,
     pub command: String,
     pub duration_ms: f64,
 }
@@ -53,6 +83,9 @@ pub async fn connect_local(port: u16, database: &str) -> Result<tokio_postgres::
         .port(port)
         .user("postgres")
         .dbname(database);
+    if let Some(pw) = get_postgres_password() {
+        cfg.password(pw);
+    }
     let (client, connection) = tokio::time::timeout(Duration::from_secs(5), cfg.connect(NoTls))
         .await
         .map_err(|_| KvistError::Postgres(format!("connect timed out on port {port}")))?
@@ -97,6 +130,8 @@ pub async fn execute_sql(
 
     let mut columns: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut truncated = false;
     let mut command = String::from("OK");
     let mut affected: Option<usize> = None;
 
@@ -106,9 +141,17 @@ pub async fn execute_sql(
                 if columns.is_empty() {
                     columns = row.columns().iter().map(|c| c.name().to_string()).collect();
                 }
+                if rows.len() >= MAX_SQL_ROWS || total_bytes >= MAX_SQL_BYTES {
+                    truncated = true;
+                    continue;
+                }
                 let mut vals = Vec::with_capacity(row.len());
                 for idx in 0..row.len() {
-                    vals.push(row.get(idx).map(ToString::to_string));
+                    let v = row.get(idx).map(ToString::to_string);
+                    if let Some(ref s) = v {
+                        total_bytes = total_bytes.saturating_add(s.len());
+                    }
+                    vals.push(v);
                 }
                 rows.push(vals);
             }
@@ -137,9 +180,100 @@ pub async fn execute_sql(
         columns,
         rows,
         row_count,
+        truncated,
         command,
         duration_ms,
     })
+}
+
+/// Conservative classifier returning `true` when SQL may mutate schema or data
+/// (anything other than plain read-only `SELECT`, `SHOW`, `VALUES`, `TABLE`, or non-ANALYZE `EXPLAIN`).
+pub fn is_mutating_sql(sql: &str) -> bool {
+    let cleaned = strip_sql_comments_and_strings(sql);
+    let mut saw_statement = false;
+    for stmt in cleaned.split(';') {
+        let trimmed = stmt.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        saw_statement = true;
+        let upper = trimmed.to_ascii_uppercase();
+        let first_word = upper.split_whitespace().next().unwrap_or("");
+        let is_read_only_head = matches!(first_word, "SELECT" | "SHOW" | "VALUES" | "TABLE")
+            || (first_word == "EXPLAIN" && !upper.contains("ANALYZE"));
+
+        if !is_read_only_head {
+            return true;
+        }
+
+        // Guard against write-CTEs or SELECT INTO inside a SELECT/WITH statement
+        if contains_sql_keyword(&upper, "INSERT")
+            || contains_sql_keyword(&upper, "UPDATE")
+            || contains_sql_keyword(&upper, "DELETE")
+            || contains_sql_keyword(&upper, "DROP")
+            || contains_sql_keyword(&upper, "ALTER")
+            || contains_sql_keyword(&upper, "TRUNCATE")
+            || contains_sql_keyword(&upper, "CREATE")
+            || contains_sql_keyword(&upper, "GRANT")
+            || contains_sql_keyword(&upper, "REVOKE")
+        {
+            return true;
+        }
+    }
+    !saw_statement
+}
+
+fn contains_sql_keyword(upper_sql: &str, keyword: &str) -> bool {
+    upper_sql
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == keyword)
+}
+
+fn strip_sql_comments_and_strings(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // Line comment -- ... \n
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        // Block comment /* ... */
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        // Single-quoted string literal '...'
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }
 
 pub async fn query_current_wal_lsn(port: u16) -> Result<String> {
@@ -422,4 +556,28 @@ pub(crate) fn format_pg_error(err: &tokio_postgres::Error) -> String {
         return msg;
     }
     err.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_read_only_vs_mutating_sql() {
+        assert!(!is_mutating_sql("SELECT 1"));
+        assert!(!is_mutating_sql(
+            "-- comment\nSELECT * FROM users WHERE name = 'DROP TABLE x';"
+        ));
+        assert!(!is_mutating_sql("/* block */ SHOW max_connections;"));
+        assert!(!is_mutating_sql("EXPLAIN SELECT * FROM orders"));
+        assert!(is_mutating_sql("EXPLAIN ANALYZE DELETE FROM orders"));
+        assert!(is_mutating_sql("INSERT INTO users VALUES (1)"));
+        assert!(is_mutating_sql("UPDATE users SET active = false"));
+        assert!(is_mutating_sql("DELETE FROM users"));
+        assert!(is_mutating_sql("DROP TABLE users"));
+        assert!(is_mutating_sql("SELECT 1; TRUNCATE orders;"));
+        assert!(is_mutating_sql(
+            "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d"
+        ));
+    }
 }

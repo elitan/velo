@@ -1,16 +1,95 @@
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use kvist_core::{BranchLifecycleState, CloneStrategy};
-use kvist_engine::{BranchCreateOptions, execute_sql};
+use kvist_engine::{BranchCreateOptions, OrphanGcReport, execute_sql};
 use northstack::{Ctx, RpcError, RpcResult};
 use uuid::Uuid;
 
 use super::types::*;
 use crate::AppState;
-use crate::db::{Branch, BranchEvent};
+use crate::db::{AuditLog, Branch, BranchEvent, ProjectWalLevel};
 use crate::errors::map_kvist_err;
+use crate::features::backups::s3::s3_credentials_configured;
+use crate::ops::to_wal_level;
+use crate::security::{has_any_users, record_audit, require_auth, setup_first_admin};
+
+/// Public query so the frontend knows whether to show first-run admin setup, `/login`, or the dashboard.
+pub async fn auth_status(ctx: Ctx<AppState>, _input: ()) -> RpcResult<AuthStatusOutput> {
+    let has_users = has_any_users(&ctx.state.db).await?;
+    let user_email = ctx.user().map(|u| u.email.clone());
+    Ok(AuthStatusOutput {
+        auth_required: ctx.state.config.auth_required,
+        has_users,
+        allow_signup: ctx.state.config.allow_signup,
+        signed_in: user_email.is_some(),
+        user_email,
+    })
+}
+
+/// Public one-time bootstrap to create the initial administrator account when zero users exist.
+pub async fn setup_admin(
+    ctx: Ctx<AppState>,
+    input: SetupAdminInput,
+) -> RpcResult<SetupAdminOutput> {
+    let email = setup_first_admin(
+        &ctx.state.db,
+        &input.email,
+        &input.password,
+        input.name.as_deref(),
+    )
+    .await?;
+    Ok(SetupAdminOutput { email })
+}
+
+pub async fn audit_logs(
+    ctx: Ctx<AppState>,
+    input: ListAuditLogsInput,
+) -> RpcResult<ListAuditLogsOutput> {
+    require_auth(&ctx).await?;
+    let limit = input.limit.unwrap_or(50).clamp(1, 200);
+    let logs = sqlx::query_as!(
+        AuditLog,
+        r#"SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT $1"#,
+        limit
+    )
+    .fetch_all(&ctx.state.db)
+    .await?;
+    Ok(ListAuditLogsOutput { logs })
+}
+
+pub async fn gc_orphans(ctx: Ctx<AppState>, _input: ()) -> RpcResult<OrphanGcReport> {
+    let actor = require_auth(&ctx).await?;
+    let Some(eng) = &ctx.state.engine else {
+        return Ok(OrphanGcReport::default());
+    };
+    let live_slots: HashSet<String> = sqlx::query_scalar!(r#"SELECT slot_id FROM branches"#)
+        .fetch_all(&ctx.state.db)
+        .await?
+        .into_iter()
+        .collect();
+    let live_snapshots: HashSet<String> = sqlx::query_scalar!(r#"SELECT slot_id FROM snapshots"#)
+        .fetch_all(&ctx.state.db)
+        .await?
+        .into_iter()
+        .collect();
+    let report = eng.gc_orphan_storage(&live_slots, &live_snapshots).await;
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "system.gc_orphans",
+        "storage",
+        Some(&format!(
+            "removed {} slots, {} snapshots ({} bytes)",
+            report.removed_slots, report.removed_snapshots, report.reclaimed_bytes
+        )),
+    )
+    .await;
+    Ok(report)
+}
 
 pub async fn overview(ctx: Ctx<AppState>, _input: ()) -> RpcResult<SystemOverview> {
+    require_auth(&ctx).await?;
     let project_count = sqlx::query_scalar!(r#"SELECT COUNT(*) AS "c!: i64" FROM projects"#)
         .fetch_one(&ctx.state.db)
         .await?;
@@ -64,6 +143,17 @@ pub async fn overview(ctx: Ctx<AppState>, _input: ()) -> RpcResult<SystemOvervie
             )
         };
 
+    let disk = ctx
+        .state
+        .engine
+        .as_ref()
+        .and_then(|e| e.host_disk_usage().ok());
+    let postgres_password_required = ctx
+        .state
+        .engine
+        .as_ref()
+        .is_some_and(|e| e.config().postgres_password.is_some());
+
     Ok(SystemOverview {
         pg_version,
         storage_driver,
@@ -85,6 +175,14 @@ pub async fn overview(ctx: Ctx<AppState>, _input: ()) -> RpcResult<SystemOvervie
         avg_branch_create_ms: branch_counts.avg_create,
         avg_wake_ms: branch_counts.avg_wake,
         recent_events,
+        auth_required: ctx.state.config.auth_required,
+        proxy_tls_enabled: ctx.state.config.proxy_tls_enabled(),
+        postgres_password_required,
+        alert_webhook_configured: ctx.state.config.alert_webhook_url.is_some(),
+        s3_credentials_configured: s3_credentials_configured(),
+        disk_available_bytes: disk.as_ref().map(|d| d.available_bytes),
+        disk_total_bytes: disk.as_ref().map(|d| d.total_bytes),
+        disk_used_percent: disk.as_ref().map(|d| d.used_percent),
     })
 }
 
@@ -94,6 +192,7 @@ pub async fn run_benchmark(
     ctx: Ctx<AppState>,
     input: RunBenchmarkInput,
 ) -> RpcResult<BenchmarkResult> {
+    require_auth(&ctx).await?;
     let root = match input.project_id {
         Some(pid) => {
             sqlx::query_as!(
@@ -142,11 +241,25 @@ pub async fn run_benchmark(
         .get_handle(&root.id.to_string())
         .ok_or_else(|| RpcError::bad_request("root branch must be running to benchmark"))?;
 
+    let project_wal_level = sqlx::query_scalar!(
+        r#"SELECT wal_level AS "wal_level: ProjectWalLevel" FROM projects WHERE id = $1"#,
+        root.project_id
+    )
+    .fetch_optional(&ctx.state.db)
+    .await?
+    .unwrap_or(ProjectWalLevel::Replica);
+    let wal_level = to_wal_level(project_wal_level);
+
     let mut steps = Vec::new();
 
     // 1. WarmStandby promotion (ensure standby exists first)
     let _ = engine
-        .prepare_warm_standby(&root.slot_id, root_handle.port, Some(root_handle.pid))
+        .prepare_warm_standby(
+            &root.slot_id,
+            root_handle.port,
+            Some(root_handle.pid),
+            wal_level,
+        )
         .await;
     let warm_id = format!("bench-warm-{}", Uuid::now_v7());
     let warm = engine
@@ -158,6 +271,7 @@ pub async fn run_benchmark(
             parent_state: BranchLifecycleState::Running,
             strategy: CloneStrategy::WarmStandby,
             ephemeral_tuning: true,
+            wal_level,
         })
         .await
         .map_err(map_kvist_err)?;
@@ -178,6 +292,7 @@ pub async fn run_benchmark(
         root.slot_id.clone(),
         root_handle.port,
         Some(root_handle.pid),
+        wal_level,
     );
 
     // 2. Live CheckpointCow clone
@@ -191,6 +306,7 @@ pub async fn run_benchmark(
             parent_state: BranchLifecycleState::Running,
             strategy: CloneStrategy::CheckpointCow,
             ephemeral_tuning: true,
+            wal_level,
         })
         .await
         .map_err(map_kvist_err)?;
@@ -262,7 +378,13 @@ pub async fn run_benchmark(
     });
 
     let rolled = engine
-        .rollback_branch_to_snapshot(&ckpt_id, &ckpt.slot_id, &snap.snapshot_slot_id, true)
+        .rollback_branch_to_snapshot(
+            &ckpt_id,
+            &ckpt.slot_id,
+            &snap.snapshot_slot_id,
+            true,
+            wal_level,
+        )
         .await
         .map_err(map_kvist_err)?;
     steps.push(BenchmarkStep {

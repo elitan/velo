@@ -4,13 +4,110 @@
 use std::path::Path;
 use std::time::Instant;
 
-use kvist_core::{KvistError, Result, naming::quote_pg_ident, validate_identifier};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use ts_rs::TS;
+use kvist_core::{Result, KvistError, naming::quote_pg_ident, validate_identifier};
 
 use crate::pg_bin::PostgresBinaries;
 use crate::sql;
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskUsage {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+    pub used_percent: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiverStats {
+    pub archived_count: i64,
+    pub failed_count: i64,
+    pub last_archived_wal: Option<String>,
+    pub last_archived_time: Option<DateTime<Utc>>,
+    pub last_failed_wal: Option<String>,
+    pub last_failed_time: Option<DateTime<Utc>>,
+}
+
+/// Inspect filesystem free/total disk space for `path` using POSIX `statvfs(2)`.
+pub fn disk_usage_for_path(path: &Path) -> Result<DiskUsage> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let probe = if path.exists() {
+            path
+        } else {
+            path.parent().unwrap_or(Path::new("/"))
+        };
+        let c_path = CString::new(probe.as_os_str().as_bytes())
+            .map_err(|e| KvistError::Storage(format!("invalid path for statvfs: {e}")))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(KvistError::Storage(format!(
+                "statvfs({}) failed: {err}",
+                probe.display()
+            )));
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let block_size = stat.f_frsize as u64;
+        #[allow(clippy::unnecessary_cast)]
+        let total_bytes = (stat.f_blocks as u64).saturating_mul(block_size);
+        #[allow(clippy::unnecessary_cast)]
+        let available_bytes = (stat.f_bavail as u64).saturating_mul(block_size);
+        let used_bytes = total_bytes.saturating_sub(available_bytes);
+        let used_percent = if total_bytes > 0 {
+            ((used_bytes as f64 / total_bytes as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        Ok(DiskUsage {
+            total_bytes,
+            available_bytes,
+            used_bytes,
+            used_percent,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(DiskUsage {
+            total_bytes: 0,
+            available_bytes: u64::MAX,
+            used_bytes: 0,
+            used_percent: 0.0,
+        })
+    }
+}
+
+/// Query PostgreSQL's `pg_stat_archiver` view to detect WAL archiving health and failures.
+pub async fn query_archiver_stats(port: u16) -> Result<ArchiverStats> {
+    let client = sql::connect_local(port, "postgres").await?;
+    let row = client
+        .query_one(
+            "SELECT archived_count, failed_count, last_archived_wal, last_archived_time, \
+                    last_failed_wal, last_failed_time \
+             FROM pg_stat_archiver",
+            &[],
+        )
+        .await
+        .map_err(|e| KvistError::Postgres(format!("pg_stat_archiver query failed: {e}")))?;
+    Ok(ArchiverStats {
+        archived_count: row.get(0),
+        failed_count: row.get(1),
+        last_archived_wal: row.get(2),
+        last_archived_time: row.get(3),
+        last_failed_wal: row.get(4),
+        last_failed_time: row.get(5),
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -523,9 +620,7 @@ pub async fn delete_role(port: u16, role_name: &str) -> Result<()> {
     client
         .batch_execute(&format!("DROP ROLE {ident};"))
         .await
-        .map_err(|e| {
-            KvistError::Postgres(format!("drop role failed: {}", sql::format_pg_error(&e)))
-        })
+        .map_err(|e| KvistError::Postgres(format!("drop role failed: {}", sql::format_pg_error(&e))))
 }
 
 pub async fn list_databases_detailed(port: u16) -> Result<Vec<DatabaseInfo>> {
@@ -652,21 +747,25 @@ pub async fn compute_schema_diff(
 
 async fn dump_schema_only(pg_dump: &Path, port: u16, database: &str) -> Result<String> {
     let safe_db = validate_identifier(database)?;
-    let output = Command::new(pg_dump)
-        .args([
-            "-h",
-            "127.0.0.1",
-            "-p",
-            &port.to_string(),
-            "-U",
-            "postgres",
-            "--schema-only",
-            "--no-owner",
-            "--no-privileges",
-            "--no-comments",
-            "--",
-            &safe_db,
-        ])
+    let mut cmd = Command::new(pg_dump);
+    cmd.args([
+        "-h",
+        "127.0.0.1",
+        "-p",
+        &port.to_string(),
+        "-U",
+        "postgres",
+        "--schema-only",
+        "--no-owner",
+        "--no-privileges",
+        "--no-comments",
+        "--",
+        &safe_db,
+    ]);
+    if let Some(pw) = sql::get_postgres_password() {
+        cmd.env("PGPASSWORD", pw);
+    }
+    let output = cmd
         .output()
         .await
         .map_err(|e| KvistError::Runtime(format!("failed spawning pg_dump: {e}")))?;

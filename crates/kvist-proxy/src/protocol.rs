@@ -1,5 +1,9 @@
-use kvist_core::{KvistError, Result};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use kvist_core::{Result, KvistError};
 
 const SSL_REQUEST_CODE: u32 = 80877103;
 const GSS_REQUEST_CODE: u32 = 80877104;
@@ -13,7 +17,7 @@ pub enum RouteResolution {
     Options(String),
     /// Routed via `user=<pg_user>@<branch>`.
     UserSuffix(String),
-    /// No explicit branch token — fall back to the default branch.
+    /// No explicit branch token — fall back to SNI or the default branch.
     Default,
 }
 
@@ -27,10 +31,27 @@ pub struct ParsedStartup {
     pub rewritten_bytes: Vec<u8>,
 }
 
-/// Read the initial PostgreSQL handshake from a client TCP stream.
-/// Transparently answers `SSLRequest` / `GSSENCRequest` with `'N'` and parses the
-/// subsequent v3 `StartupMessage`, extracting and stripping Kvist's branch routing token.
-pub async fn read_startup_message<S>(stream: &mut S) -> Result<Option<ParsedStartup>>
+/// PostgreSQL wire-protocol `CancelRequest` packet (16 bytes total).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelRequest {
+    pub pid: i32,
+    pub secret_key: i32,
+    pub raw_bytes: [u8; 16],
+}
+
+/// Result of reading a single PostgreSQL pre-startup or startup packet.
+#[derive(Debug, Clone)]
+pub enum HandshakeStep {
+    Startup(ParsedStartup),
+    Cancel(CancelRequest),
+    SslRequested,
+    Eof,
+}
+
+/// Read the next PostgreSQL pre-startup/startup packet from a client stream.
+/// Declines `GSSENCRequest` with `'N'` automatically; returns `SslRequested` on
+/// `SSLRequest` so the caller can decide whether to upgrade to TLS or decline with `'N'`.
+pub async fn read_handshake_step<S>(stream: &mut S) -> Result<HandshakeStep>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -38,12 +59,8 @@ where
         let mut len_buf = [0u8; 4];
         match stream.read_exact(&mut len_buf).await {
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => {
-                return Err(KvistError::Proxy(format!(
-                    "failed reading startup len: {e}"
-                )));
-            }
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(HandshakeStep::Eof),
+            Err(e) => return Err(KvistError::Proxy(format!("failed reading startup len: {e}"))),
         }
 
         let total_len = u32::from_be_bytes(len_buf) as usize;
@@ -62,19 +79,35 @@ where
         let code = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
 
         match code {
-            SSL_REQUEST_CODE | GSS_REQUEST_CODE => {
-                // Decline SSL/GSS on the local plaintext listener; client proceeds with StartupMessage.
+            SSL_REQUEST_CODE => {
+                return Ok(HandshakeStep::SslRequested);
+            }
+            GSS_REQUEST_CODE => {
                 stream
                     .write_all(b"N")
                     .await
-                    .map_err(|e| KvistError::Proxy(format!("failed declining SSL/GSS: {e}")))?;
+                    .map_err(|e| KvistError::Proxy(format!("failed declining GSS: {e}")))?;
                 continue;
             }
             CANCEL_REQUEST_CODE => {
-                return Ok(None);
+                if total_len != 16 || body.len() != 12 {
+                    return Err(KvistError::Proxy(format!(
+                        "invalid PostgreSQL CancelRequest length: {total_len}"
+                    )));
+                }
+                let pid = i32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                let secret_key = i32::from_be_bytes([body[8], body[9], body[10], body[11]]);
+                let mut raw_bytes = [0u8; 16];
+                raw_bytes[0..4].copy_from_slice(&len_buf);
+                raw_bytes[4..16].copy_from_slice(&body);
+                return Ok(HandshakeStep::Cancel(CancelRequest {
+                    pid,
+                    secret_key,
+                    raw_bytes,
+                }));
             }
             PROTOCOL_V3_0 => {
-                return Ok(Some(parse_v3_startup(&body[4..])?));
+                return Ok(HandshakeStep::Startup(parse_v3_startup(&body[4..])?));
             }
             other => {
                 return Err(KvistError::Proxy(format!(
@@ -84,6 +117,28 @@ where
         }
     }
 
+    Err(KvistError::Proxy(
+        "too many pre-startup negotiation messages".into(),
+    ))
+}
+
+/// Read the initial PostgreSQL handshake from a client TCP stream, declining SSL with `'N'`.
+pub async fn read_startup_message<S>(stream: &mut S) -> Result<Option<ParsedStartup>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    for _ in 0..4 {
+        match read_handshake_step(stream).await? {
+            HandshakeStep::SslRequested => {
+                stream
+                    .write_all(b"N")
+                    .await
+                    .map_err(|e| KvistError::Proxy(format!("failed declining SSL: {e}")))?;
+            }
+            HandshakeStep::Startup(parsed) => return Ok(Some(parsed)),
+            HandshakeStep::Cancel(_) | HandshakeStep::Eof => return Ok(None),
+        }
+    }
     Err(KvistError::Proxy(
         "too many pre-startup negotiation messages".into(),
     ))
@@ -250,6 +305,172 @@ pub fn encode_pg_error(sqlstate: &str, message: &str) -> Vec<u8> {
     out
 }
 
+/// Passive state machine that scans PostgreSQL backend startup frames written to the client
+/// to capture `BackendKeyData` (`'K'`, pid + secret_key) so `CancelRequest` packets can be
+/// routed to the right branch backend. Once `'K'`, `'Z'`, or `'E'` is observed, it becomes
+/// a zero-overhead pass-through.
+#[derive(Debug)]
+pub struct BackendKeySniffer {
+    state: SnifferState,
+}
+
+#[derive(Debug)]
+enum SnifferState {
+    Header { buf: [u8; 5], filled: usize },
+    CaptureKey { buf: [u8; 8], filled: usize },
+    Skip { remaining: usize },
+    Done,
+}
+
+impl Default for BackendKeySniffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BackendKeySniffer {
+    pub fn new() -> Self {
+        Self {
+            state: SnifferState::Header {
+                buf: [0; 5],
+                filled: 0,
+            },
+        }
+    }
+
+    /// Feed bytes written from backend -> client. Returns `Some((pid, secret_key))` once
+    /// `BackendKeyData` has been captured.
+    pub fn feed(&mut self, mut bytes: &[u8]) -> Option<(i32, i32)> {
+        let mut found = None;
+        while !bytes.is_empty() {
+            match &mut self.state {
+                SnifferState::Done => break,
+                SnifferState::Header { buf, filled } => {
+                    let take = (5 - *filled).min(bytes.len());
+                    buf[*filled..*filled + take].copy_from_slice(&bytes[..take]);
+                    *filled += take;
+                    bytes = &bytes[take..];
+
+                    if *filled == 5 {
+                        let tag = buf[0];
+                        let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                        if len < 4 {
+                            self.state = SnifferState::Done;
+                            break;
+                        }
+                        let payload_len = len - 4;
+                        if tag == b'K' && payload_len == 8 {
+                            self.state = SnifferState::CaptureKey {
+                                buf: [0; 8],
+                                filled: 0,
+                            };
+                        } else if tag == b'Z' || tag == b'E' {
+                            self.state = SnifferState::Done;
+                            break;
+                        } else if payload_len == 0 {
+                            self.state = SnifferState::Header {
+                                buf: [0; 5],
+                                filled: 0,
+                            };
+                        } else {
+                            self.state = SnifferState::Skip {
+                                remaining: payload_len,
+                            };
+                        }
+                    }
+                }
+                SnifferState::CaptureKey { buf, filled } => {
+                    let take = (8 - *filled).min(bytes.len());
+                    buf[*filled..*filled + take].copy_from_slice(&bytes[..take]);
+                    *filled += take;
+                    bytes = &bytes[take..];
+
+                    if *filled == 8 {
+                        let pid = i32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                        let secret = i32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                        found = Some((pid, secret));
+                        self.state = SnifferState::Done;
+                        break;
+                    }
+                }
+                SnifferState::Skip { remaining } => {
+                    let take = (*remaining).min(bytes.len());
+                    *remaining -= take;
+                    bytes = &bytes[take..];
+                    if *remaining == 0 {
+                        self.state = SnifferState::Header {
+                            buf: [0; 5],
+                            filled: 0,
+                        };
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
+/// Wrapper around a client stream that passively sniffs `BackendKeyData` during
+/// `tokio::io::copy_bidirectional` and notifies `on_key` when captured.
+pub struct KeySniffingStream<S, F>
+where
+    F: FnMut(i32, i32) + Unpin,
+{
+    inner: S,
+    sniffer: BackendKeySniffer,
+    on_key: F,
+}
+
+impl<S, F> KeySniffingStream<S, F>
+where
+    F: FnMut(i32, i32) + Unpin,
+{
+    pub fn new(inner: S, on_key: F) -> Self {
+        Self {
+            inner,
+            sniffer: BackendKeySniffer::new(),
+            on_key,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin, F: FnMut(i32, i32) + Unpin> AsyncRead for KeySniffingStream<S, F> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin, F: FnMut(i32, i32) + Unpin> AsyncWrite for KeySniffingStream<S, F> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(n)) => {
+                if let Some((pid, secret)) = this.sniffer.feed(&buf[..n]) {
+                    (this.on_key)(pid, secret);
+                }
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,7 +488,6 @@ mod tests {
         let parsed = parse_v3_startup(&raw[8..]).unwrap();
         assert_eq!(parsed.route, RouteResolution::Options("acme/pr-42".into()));
         assert_eq!(parsed.user, "postgres");
-        // Verify rewritten bytes no longer contain `endpoint=`
         let text = String::from_utf8_lossy(&parsed.rewritten_bytes);
         assert!(!text.contains("endpoint="));
         assert!(text.contains("search_path=public"));
@@ -287,5 +507,37 @@ mod tests {
         assert_eq!(parsed.user, "postgres");
         let text = String::from_utf8_lossy(&parsed.rewritten_bytes);
         assert!(!text.contains("@feat-auth"));
+    }
+
+    #[test]
+    fn sniffs_backend_key_data_across_chunk_boundaries() {
+        let mut stream = Vec::new();
+        // AuthenticationOk: 'R', len 8, code 0
+        stream.push(b'R');
+        stream.extend_from_slice(&8u32.to_be_bytes());
+        stream.extend_from_slice(&0u32.to_be_bytes());
+        // ParameterStatus: 'S', len 14, "foo\0bar\0" (8 bytes + 4 len = 12)
+        stream.push(b'S');
+        stream.extend_from_slice(&12u32.to_be_bytes());
+        stream.extend_from_slice(b"foo\0bar\0");
+        // BackendKeyData: 'K', len 12, pid = 4242, secret = 987654321
+        stream.push(b'K');
+        stream.extend_from_slice(&12u32.to_be_bytes());
+        stream.extend_from_slice(&4242i32.to_be_bytes());
+        stream.extend_from_slice(&987654321i32.to_be_bytes());
+        // ReadyForQuery: 'Z', len 5, 'I'
+        stream.push(b'Z');
+        stream.extend_from_slice(&5u32.to_be_bytes());
+        stream.push(b'I');
+
+        // Feed byte-by-byte to verify arbitrary chunk boundary handling
+        let mut sniffer = BackendKeySniffer::new();
+        let mut captured = None;
+        for chunk in stream.chunks(3) {
+            if let Some(key) = sniffer.feed(chunk) {
+                captured = Some(key);
+            }
+        }
+        assert_eq!(captured, Some((4242, 987654321)));
     }
 }

@@ -8,6 +8,16 @@ export const api = {
     list: query("apiKeys.list"),
     revoke: mutation("apiKeys.revoke"),
   },
+  auth: {
+    changePassword: mutation("auth.changePassword"),
+    login: mutation("auth.login"),
+    logout: mutation("auth.logout"),
+    me: query("auth.me"),
+    providers: query("auth.providers"),
+    requestPasswordReset: mutation("auth.requestPasswordReset"),
+    resetPassword: mutation("auth.resetPassword"),
+    signup: mutation("auth.signup"),
+  },
   backups: {
     create: mutation("backups.create"),
     delete: mutation("backups.delete"),
@@ -17,7 +27,9 @@ export const api = {
     recoverFromBackup: mutation("backups.recoverFromBackup"),
     recoverPitr: mutation("backups.recoverPitr"),
     status: query("backups.status"),
+    testS3: mutation("backups.testS3"),
     updatePolicy: mutation("backups.updatePolicy"),
+    verify: mutation("backups.verify"),
   },
   branches: {
     commitDag: query("branches.commitDag"),
@@ -30,6 +42,7 @@ export const api = {
     list: query("branches.list"),
     merge: mutation("branches.merge"),
     reset: mutation("branches.reset"),
+    setDurable: mutation("branches.setDurable"),
     setProtected: mutation("branches.setProtected"),
     stop: mutation("branches.stop"),
     updateExpiry: mutation("branches.updateExpiry"),
@@ -59,6 +72,7 @@ export const api = {
     delete: mutation("projects.delete"),
     get: query("projects.get"),
     list: query("projects.list"),
+    updateWalLevel: mutation("projects.updateWalLevel"),
   },
   snapshots: {
     create: mutation("snapshots.create"),
@@ -67,7 +81,11 @@ export const api = {
     rollback: mutation("snapshots.rollback"),
   },
   system: {
+    auditLogs: query("system.auditLogs"),
+    authStatus: query("system.authStatus"),
+    gcOrphans: mutation("system.gcOrphans"),
     overview: query("system.overview"),
     runBenchmark: mutation("system.runBenchmark"),
+    setupAdmin: mutation("system.setupAdmin"),
   },
 } as const;

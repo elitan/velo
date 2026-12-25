@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE backups SET sha256 = COALESCE(sha256, $1), verified_at = $2 WHERE id = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "815d7f761c7f3446ad4272a200d40d5b18810b433944e512abdf52dc7542f9bd"
+}

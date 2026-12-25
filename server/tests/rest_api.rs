@@ -87,6 +87,28 @@ async fn rest_api_enforces_bearer_keys_and_manages_branches() {
         .unwrap();
     assert_eq!(bad_parent.status(), StatusCode::NOT_FOUND);
 
+    // Authenticated POST /api/v1/projects creates a project with custom walLevel
+    let created_project = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/projects")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", key.token))
+                .body(Body::from(r#"{"name":"CDC App","walLevel":"logical"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created_project.status(), StatusCode::CREATED);
+    let created_project_bytes = axum::body::to_bytes(created_project.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let created_project_json: serde_json::Value =
+        serde_json::from_slice(&created_project_bytes).unwrap();
+    assert_eq!(created_project_json["project"]["walLevel"], "logical");
+
     // Authenticated POST /api/v1/branches creates a branch!
     let created = router
         .clone()
