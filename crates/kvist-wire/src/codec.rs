@@ -9,6 +9,33 @@ const PG_EPOCH_UNIX_MICROS: i64 = 946_684_800_000_000;
 /// Days between UNIX epoch (1970-01-01) and PostgreSQL epoch (2000-01-01).
 const PG_EPOCH_UNIX_DAYS: i32 = 10_957;
 
+/// Ultra-fast ASCII integer parser for wire parameters (avoids UTF-8 scan + generic `str::parse`).
+#[inline]
+pub fn parse_i64_fast(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let (neg, digits) = if bytes[0] == b'-' {
+        (true, &bytes[1..])
+    } else if bytes[0] == b'+' {
+        (false, &bytes[1..])
+    } else {
+        (false, bytes)
+    };
+    if digits.is_empty() || digits.len() > 18 {
+        // Fall back to std parse for near-i64::MIN/MAX overflow edge cases or empty
+        return std::str::from_utf8(bytes).ok()?.trim().parse::<i64>().ok();
+    }
+    let mut acc: i64 = 0;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return std::str::from_utf8(bytes).ok()?.trim().parse::<i64>().ok();
+        }
+        acc = acc * 10 + (b - b'0') as i64;
+    }
+    Some(if neg { -acc } else { acc })
+}
+
 /// Decode a PostgreSQL wire parameter (format 0 = text, format 1 = binary) into a `Value`.
 pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Value> {
     let Some(bytes) = raw else {
@@ -16,20 +43,22 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
     };
     let dt = DataType::from_pg_oid(oid);
     if format == 0 {
-        let s = std::str::from_utf8(bytes)
-            .map_err(|_| SqlError::invalid_value("invalid UTF-8 parameter"))?;
         if oid == 0 {
+            let s = std::str::from_utf8(bytes)
+                .map_err(|_| SqlError::invalid_value("invalid UTF-8 parameter"))?;
             return Ok(Value::Text(s.to_string()));
         }
         // Zero-allocation fast paths for numeric & boolean text parameters!
+        if matches!(dt, DataType::Int2 | DataType::Int4 | DataType::Int8) {
+            let n = parse_i64_fast(bytes).ok_or_else(|| {
+                let s = String::from_utf8_lossy(bytes);
+                SqlError::invalid_value(format!("invalid integer: \"{s}\""))
+            })?;
+            return Ok(Value::Int64(n));
+        }
+        let s = std::str::from_utf8(bytes)
+            .map_err(|_| SqlError::invalid_value("invalid UTF-8 parameter"))?;
         return match dt {
-            DataType::Int2 | DataType::Int4 | DataType::Int8 => {
-                let n = s
-                    .trim()
-                    .parse::<i64>()
-                    .map_err(|_| SqlError::invalid_value(format!("invalid integer: \"{s}\"")))?;
-                Ok(Value::Int64(n))
-            }
             DataType::Float4 | DataType::Float8 => {
                 let f = s
                     .trim()

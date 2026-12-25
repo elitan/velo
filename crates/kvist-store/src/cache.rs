@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -6,9 +8,119 @@ use parking_lot::RwLock;
 
 use crate::error::Result;
 use crate::io::StorageIo;
-use crate::page::{Hash128, PAGE_SIZE, Page, PageId};
+use crate::page::{Hash128, PAGE_SIZE, Page, PageId, PageKind};
 
 const NUM_SHARDS: usize = 64;
+const TLS_SLOTS: usize = 64;
+
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Fast non-cryptographic FxHasher (2 CPU instructions for `u64` PageId/CommitId vs SipHash!).
+#[derive(Default, Clone, Copy)]
+pub struct FxBuildHasher;
+
+pub struct FxHasher {
+    hash: u64,
+}
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher { hash: 0 }
+    }
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_to_hash(&mut self, i: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let v = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.add_to_hash(v);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let v = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            self.add_to_hash(v);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.add_to_hash(b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+pub type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+pub type FxHashSet<K> = std::collections::HashSet<K, FxBuildHasher>;
+
+struct TlsSlot {
+    page_id: PageId,
+    page: Option<Arc<Page>>,
+}
+
+struct TlsInternalCache {
+    store_id: u64,
+    gc_epoch: u64,
+    slots: [TlsSlot; TLS_SLOTS],
+}
+
+impl TlsInternalCache {
+    fn new() -> Self {
+        Self {
+            store_id: 0,
+            gc_epoch: 0,
+            slots: std::array::from_fn(|_| TlsSlot {
+                page_id: 0,
+                page: None,
+            }),
+        }
+    }
+
+    #[inline]
+    fn ensure_valid(&mut self, store_id: u64, gc_epoch: u64) {
+        if self.store_id != store_id || self.gc_epoch != gc_epoch {
+            for s in &mut self.slots {
+                s.page_id = 0;
+                s.page = None;
+            }
+            self.store_id = store_id;
+            self.gc_epoch = gc_epoch;
+        }
+    }
+
+    #[inline]
+    fn slot_idx(page_id: PageId) -> usize {
+        ((page_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize) & (TLS_SLOTS - 1)
+    }
+}
+
+thread_local! {
+    static TLS_INTERNAL: RefCell<TlsInternalCache> = RefCell::new(TlsInternalCache::new());
+}
 
 struct CachedPage {
     page: Arc<Page>,
@@ -19,9 +131,14 @@ struct CachedPage {
 #[repr(align(64))]
 struct PaddedCounter(AtomicU64);
 
+/// Cache-line-padded shard lock to prevent false sharing between adjacent shards.
+#[repr(align(64))]
+struct PaddedShard(RwLock<CacheShard>);
+
 struct CacheShard {
     capacity: usize,
-    pages: HashMap<PageId, CachedPage>,
+    clean_count: usize,
+    pages: FxHashMap<PageId, CachedPage>,
     evict_queue: VecDeque<PageId>,
 }
 
@@ -29,35 +146,42 @@ impl CacheShard {
     fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(8),
-            pages: HashMap::new(),
+            clean_count: 0,
+            pages: HashMap::with_hasher(FxBuildHasher),
             evict_queue: VecDeque::new(),
         }
     }
 
+    /// O(1)-amortized eviction: only tracks clean pages in `evict_queue` and returns immediately
+    /// when `clean_count == 0` (eliminating quadratic scans over dirty CoW pages!).
+    #[inline]
     fn maybe_evict(&mut self) {
-        let mut scans = 0;
-        let max_scans = self.evict_queue.len().saturating_mul(2).max(16);
-        while self.pages.len() >= self.capacity && scans < max_scans {
-            scans += 1;
+        if self.clean_count == 0 || self.pages.len() < self.capacity {
+            return;
+        }
+        while self.pages.len() >= self.capacity && self.clean_count > 0 {
             let Some(pid) = self.evict_queue.pop_front() else {
+                self.clean_count = 0;
                 break;
             };
             let Some(entry) = self.pages.get(&pid) else {
                 continue;
             };
             if entry.dirty {
-                self.evict_queue.push_back(pid);
                 continue;
             }
             self.pages.remove(&pid);
+            self.clean_count -= 1;
         }
     }
 }
 
-/// 16-shard concurrent page cache enabling parallel lock-free-contended MVCC readers
-/// with zero-copy `Arc<Page>` hits and write-back CoW checkpointing.
+/// 64-shard cache-line-padded concurrent page cache with FxHash and thread-local immutable
+/// internal-page caching (zero cross-core atomic RMWs on hot root & internal B+Tree pages!).
 pub struct PageCache {
-    shards: Vec<RwLock<CacheShard>>,
+    store_id: u64,
+    gc_epoch: AtomicU64,
+    shards: Vec<PaddedShard>,
     shard_hits: Vec<PaddedCounter>,
     misses: AtomicU64,
 }
@@ -66,16 +190,24 @@ impl PageCache {
     pub fn new(capacity: usize) -> Self {
         let per_shard = (capacity / NUM_SHARDS).max(8);
         let shards = (0..NUM_SHARDS)
-            .map(|_| RwLock::new(CacheShard::new(per_shard)))
+            .map(|_| PaddedShard(RwLock::new(CacheShard::new(per_shard))))
             .collect();
         let shard_hits = (0..NUM_SHARDS)
             .map(|_| PaddedCounter(AtomicU64::new(0)))
             .collect();
         Self {
+            store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
+            gc_epoch: AtomicU64::new(1),
             shards,
             shard_hits,
             misses: AtomicU64::new(0),
         }
+    }
+
+    /// Bump GC epoch before recycling any freed `PageId` so thread-local caches invalidate safely.
+    #[inline]
+    pub fn bump_gc_epoch(&self) {
+        self.gc_epoch.fetch_add(1, Ordering::Release);
     }
 
     #[inline]
@@ -85,11 +217,11 @@ impl PageCache {
 
     #[inline]
     fn shard(&self, page_id: PageId) -> &RwLock<CacheShard> {
-        &self.shards[Self::shard_idx(page_id)]
+        &self.shards[Self::shard_idx(page_id)].0
     }
 
     pub fn stats(&self) -> (u64, u64, usize) {
-        let total: usize = self.shards.iter().map(|s| s.read().pages.len()).sum();
+        let total: usize = self.shards.iter().map(|s| s.0.read().pages.len()).sum();
         let hits: u64 = self
             .shard_hits
             .iter()
@@ -98,8 +230,8 @@ impl PageCache {
         (hits, self.misses.load(Ordering::Relaxed), total)
     }
 
-    /// Zero-refcount-bounce page visit: passes `&Page` directly under a brief shared read guard
-    /// without `Arc::clone` / `Arc::drop` atomic RMWs on hot root/internal pages!
+    /// Zero-refcount-bounce page visit: hits thread-local immutable cache for hot internal pages
+    /// with ZERO locks and ZERO atomic RMWs, falling back to a single FxHash shard read for leaves!
     #[inline]
     pub fn with_page<R>(
         &self,
@@ -107,23 +239,87 @@ impl PageCache {
         page_id: PageId,
         f: impl FnOnce(&Page) -> R,
     ) -> Result<R> {
+        let epoch = self.gc_epoch.load(Ordering::Acquire);
+        let tls_idx = TlsInternalCache::slot_idx(page_id);
+        let mut f_opt = Some(f);
+
+        // Fast path: thread-local immutable internal-page hit (0 locks, 0 atomic RMWs!).
+        // Use a shared `borrow()` when calling `func` so re-entrant lookups can never panic.
+        let tls_hit = TLS_INTERNAL.with(|cell| {
+            let needs_reset = {
+                let tls = cell.borrow();
+                tls.store_id != self.store_id || tls.gc_epoch != epoch
+            };
+            if needs_reset {
+                cell.borrow_mut().ensure_valid(self.store_id, epoch);
+                return None;
+            }
+            let tls = cell.borrow();
+            let slot = &tls.slots[tls_idx];
+            if slot.page_id == page_id
+                && let Some(ref p) = slot.page
+            {
+                let func = f_opt.take().unwrap();
+                return Some(func(p));
+            }
+            None
+        });
+        if let Some(res) = tls_hit {
+            return Ok(res);
+        }
+
+        // Shard lookup (FxHash, zero SipHash)
         let sidx = Self::shard_idx(page_id);
-        let shard_lock = &self.shards[sidx];
+        let shard_lock = &self.shards[sidx].0;
+        let mut cache_internal: Option<Arc<Page>> = None;
+        let mut out: Option<R> = None;
         {
             let shard = shard_lock.read();
             if let Some(entry) = shard.pages.get(&page_id) {
-                return Ok(f(&entry.page));
+                if entry.page.kind() == PageKind::Internal {
+                    cache_internal = Some(Arc::clone(&entry.page));
+                }
+                let func = f_opt.take().unwrap();
+                out = Some(func(&entry.page));
             }
         }
+        if let Some(res) = out {
+            // Re-verify gc_epoch before installing into TLS so a concurrent GC can never leave a stale entry.
+            if let Some(ip) = cache_internal
+                && self.gc_epoch.load(Ordering::Acquire) == epoch
+            {
+                TLS_INTERNAL.with(|cell| {
+                    let mut tls = cell.borrow_mut();
+                    tls.ensure_valid(self.store_id, epoch);
+                    tls.slots[tls_idx] = TlsSlot {
+                        page_id,
+                        page: Some(ip),
+                    };
+                });
+            }
+            return Ok(res);
+        }
+
         let page = self.get(io, page_id)?;
-        Ok(f(&page))
+        let res = (f_opt.take().unwrap())(&page);
+        if page.kind() == PageKind::Internal && self.gc_epoch.load(Ordering::Acquire) == epoch {
+            TLS_INTERNAL.with(|cell| {
+                let mut tls = cell.borrow_mut();
+                tls.ensure_valid(self.store_id, epoch);
+                tls.slots[tls_idx] = TlsSlot {
+                    page_id,
+                    page: Some(page),
+                };
+            });
+        }
+        Ok(res)
     }
 
     /// Parallel-safe page read: only takes a fast userspace `parking_lot::RwLock::read` on 1 of 64 shards!
     #[inline]
     pub fn get(&self, io: &dyn StorageIo, page_id: PageId) -> Result<Arc<Page>> {
         let sidx = Self::shard_idx(page_id);
-        let shard_lock = &self.shards[sidx];
+        let shard_lock = &self.shards[sidx].0;
         {
             let shard = shard_lock.read();
             if let Some(entry) = shard.pages.get(&page_id) {
@@ -157,6 +353,7 @@ impl PageCache {
                 dirty: false,
             },
         );
+        shard.clean_count += 1;
         shard.evict_queue.push_back(page_id);
         Ok(page)
     }
@@ -165,7 +362,7 @@ impl PageCache {
     #[inline]
     pub fn get_subtree_hash(&self, io: &dyn StorageIo, page_id: PageId) -> Result<Hash128> {
         let sidx = Self::shard_idx(page_id);
-        let shard_lock = &self.shards[sidx];
+        let shard_lock = &self.shards[sidx].0;
         {
             let shard = shard_lock.read();
             if let Some(entry) = shard.pages.get(&page_id) {
@@ -179,10 +376,13 @@ impl PageCache {
     /// Take an owned mutable `Page` for transient CoW in-place updates (zero-copy when unshared).
     pub fn take_mut(&self, io: &dyn StorageIo, page_id: PageId) -> Result<Page> {
         let sidx = Self::shard_idx(page_id);
-        let shard_lock = &self.shards[sidx];
+        let shard_lock = &self.shards[sidx].0;
         {
             let mut shard = shard_lock.write();
             if let Some(entry) = shard.pages.remove(&page_id) {
+                if !entry.dirty {
+                    shard.clean_count = shard.clean_count.saturating_sub(1);
+                }
                 self.shard_hits[sidx].0.fetch_add(1, Ordering::Relaxed);
                 return match Arc::try_unwrap(entry.page) {
                     Ok(p) => Ok(p),
@@ -194,10 +394,15 @@ impl PageCache {
         Ok((*arc).clone())
     }
 
+    #[inline]
     pub fn put_dirty(&self, page_id: PageId, page: Page) {
         let arc = Arc::new(page);
-        let mut shard = self.shard(page_id).write();
+        let mut shard_guard = self.shard(page_id).write();
+        let shard = &mut *shard_guard;
         if let Some(existing) = shard.pages.get_mut(&page_id) {
+            if !existing.dirty {
+                shard.clean_count = shard.clean_count.saturating_sub(1);
+            }
             existing.page = arc;
             existing.dirty = true;
             return;
@@ -210,17 +415,21 @@ impl PageCache {
                 dirty: true,
             },
         );
-        shard.evict_queue.push_back(page_id);
     }
 
     pub fn remove(&self, page_id: PageId) {
-        self.shard(page_id).write().pages.remove(&page_id);
+        let mut shard = self.shard(page_id).write();
+        if let Some(entry) = shard.pages.remove(&page_id)
+            && !entry.dirty
+        {
+            shard.clean_count = shard.clean_count.saturating_sub(1);
+        }
     }
 
     pub fn dirty_count(&self) -> usize {
         self.shards
             .iter()
-            .map(|s| s.read().pages.values().filter(|p| p.dirty).count())
+            .map(|s| s.0.read().pages.values().filter(|p| p.dirty).count())
             .sum()
     }
 
@@ -228,7 +437,7 @@ impl PageCache {
     pub fn flush_dirty(&self, io: &dyn StorageIo) -> Result<usize> {
         let mut dirty_ids: Vec<PageId> = Vec::new();
         for s in &self.shards {
-            let guard = s.read();
+            let guard = s.0.read();
             for (&id, e) in &guard.pages {
                 if e.dirty {
                     dirty_ids.push(id);
@@ -245,10 +454,12 @@ impl PageCache {
                 page_mut.seal_checksum();
                 io.write_at(id * PAGE_SIZE as u64, &*page_mut.data)?;
                 entry.dirty = false;
+                shard.clean_count += 1;
+                shard.evict_queue.push_back(id);
             }
         }
         for s in &self.shards {
-            s.write().maybe_evict();
+            s.0.write().maybe_evict();
         }
         Ok(dirty_ids.len())
     }

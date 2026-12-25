@@ -19,6 +19,11 @@ pub trait StorageIo: Send + Sync {
         Ok(self.len()? == 0)
     }
     fn truncate(&self, len: u64) -> Result<()>;
+    /// Optional hint to pre-allocate zero-filled storage extents up to `len` bytes so subsequent
+    /// WAL `pwrite` + `fsync` calls don't dirty filesystem inode-size metadata on every commit.
+    fn preallocate(&self, _len: u64) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Abstract wall clock so commit timestamps are deterministic under DST.
@@ -128,6 +133,24 @@ impl StorageIo for OsFileIo {
 
     fn truncate(&self, len: u64) -> Result<()> {
         self.file.set_len(len)?;
+        Ok(())
+    }
+
+    fn preallocate(&self, target_len: u64) -> Result<()> {
+        let cur_len = self.file.metadata()?.len();
+        if cur_len >= target_len {
+            return Ok(());
+        }
+        // Write real zero blocks in 256 KB chunks so APFS/ext4 allocate physical extents upfront
+        // and subsequent WAL `fsync()` calls skip inode-size metadata journal commits.
+        let zeros = vec![0u8; 256 * 1024];
+        let mut off = cur_len;
+        while off < target_len {
+            let chunk = ((target_len - off) as usize).min(zeros.len());
+            self.write_at(off, &zeros[..chunk])?;
+            off += chunk as u64;
+        }
+        self.sync()?;
         Ok(())
     }
 }

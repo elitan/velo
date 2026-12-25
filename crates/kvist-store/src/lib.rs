@@ -29,8 +29,8 @@ pub use io::{Clock, OsFileIo, SimClock, SimIo, StorageIo, SystemClock};
 pub use page::{PAGE_SIZE, PageId};
 pub use reactive::{CommitEvent, KeyRange, ReactiveRegistry, ReadSet, RegisterSummary};
 pub use store::{
-    KvistStore, MergeReport, ReadSnapshot, RowLockGuard, StoreConfig, StoreStats, WriteBatch,
-    next_prefix,
+    KvistStore, MergeReport, ReadSnapshot, RowLockFuture, RowLockGuard, StoreConfig, StoreStats,
+    WalSyncFuture, WriteBatch, next_prefix,
 };
 
 #[cfg(test)]
@@ -368,5 +368,152 @@ mod tests {
         );
         assert_eq!(total_ops, 1_000_000);
         assert!(total_crashes >= 40_000);
+    }
+
+    #[test]
+    fn wal_write_error_retains_bytes_and_recovers_cleanly() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FailOnceWalIo {
+            inner: Arc<SimIo>,
+            fail_next_write: AtomicBool,
+        }
+        impl StorageIo for FailOnceWalIo {
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                self.inner.read_at(offset, buf)
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+                if self.fail_next_write.swap(false, Ordering::SeqCst) {
+                    return Err(StoreError::Io(std::io::Error::other(
+                        "injected WAL write failure",
+                    )));
+                }
+                self.inner.write_at(offset, buf)
+            }
+            fn sync(&self) -> Result<()> {
+                self.inner.sync()
+            }
+            fn len(&self) -> Result<u64> {
+                self.inner.len()
+            }
+            fn truncate(&self, len: u64) -> Result<()> {
+                self.inner.truncate(len)
+            }
+        }
+
+        let data_io = Arc::new(SimIo::new());
+        let wal_raw = Arc::new(SimIo::new());
+        let wal_io = Arc::new(FailOnceWalIo {
+            inner: wal_raw.clone(),
+            fail_next_write: AtomicBool::new(false),
+        });
+        let clock = Arc::new(SimClock::new(1000));
+        let store = KvistStore::open_with_io(
+            data_io.clone(),
+            wal_io.clone(),
+            clock.clone(),
+            StoreConfig {
+                auto_checkpoint_wal_bytes: 0,
+                ..StoreConfig::default()
+            },
+        )
+        .unwrap();
+
+        store.put("main", b"k0".to_vec(), b"v0".to_vec()).unwrap();
+
+        // Inject one WAL write error: commit MUST fail (never falsely acknowledged!).
+        wal_io.fail_next_write.store(true, Ordering::SeqCst);
+        let err = store.put("main", b"k1".to_vec(), b"v1".to_vec());
+        assert!(err.is_err(), "expected WAL write failure to return Err");
+
+        // Subsequent commits retry the retained bytes cleanly so there is NO hole in the WAL!
+        store.put("main", b"k2".to_vec(), b"v2".to_vec()).unwrap();
+        store.put("main", b"k3".to_vec(), b"v3".to_vec()).unwrap();
+
+        // Drop store (must cleanly shut down flusher thread!) and reopen from WAL.
+        drop(store);
+        let reopened =
+            KvistStore::open_with_io(data_io, wal_raw, clock, StoreConfig::default()).unwrap();
+        assert_eq!(reopened.get("main", b"k0").unwrap(), Some(b"v0".to_vec()));
+        assert_eq!(reopened.get("main", b"k2").unwrap(), Some(b"v2".to_vec()));
+        assert_eq!(reopened.get("main", b"k3").unwrap(), Some(b"v3".to_vec()));
+    }
+
+    #[test]
+    fn skip_hashes_merge_does_not_hide_branch_diffs() {
+        let data_io = Arc::new(SimIo::new());
+        let wal_io = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1000));
+        let store =
+            KvistStore::open_with_io(data_io, wal_io, clock, StoreConfig::default()).unwrap();
+
+        // Seed enough keys to create a multi-level B+Tree (internal nodes + leaves)
+        let mut wb = WriteBatch::new("main");
+        for i in 0..400u32 {
+            wb.put(
+                format!("k:{i:04}"),
+                format!("val-{i:04}-padding-0123456789"),
+            );
+        }
+        store.commit(wb).unwrap();
+
+        store.create_branch("dev", "main").unwrap();
+        store.create_branch("x", "main").unwrap();
+
+        // Normal commit on `dev` (uses skip_hashes=true -> Hash128(0, 0) on modified leaf/parents)
+        store
+            .put("dev", b"k:0010".to_vec(), b"dev-changed".to_vec())
+            .unwrap();
+        // Touch a different key on `x` and merge `x` into BOTH `main` and `dev`
+        store
+            .put("x", b"k:0390".to_vec(), b"x-changed".to_vec())
+            .unwrap();
+        store
+            .merge_branch("x", "main", MergeStrategy::AbortOnConflict)
+            .unwrap();
+        store
+            .merge_branch("x", "dev", MergeStrategy::AbortOnConflict)
+            .unwrap();
+
+        let (diffs, _) = store.diff_branches("main", "dev").unwrap();
+        assert_eq!(
+            diffs.len(),
+            1,
+            "diff_branches must still detect k:0010 after merge_branch; got {diffs:?}"
+        );
+        assert!(matches!(
+            &diffs[0],
+            DiffEntry::Modified { key, new_value, .. }
+                if key == b"k:0010" && new_value == b"dev-changed"
+        ));
+    }
+
+    #[test]
+    fn reentrant_commit_listener_does_not_deadlock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let data_io = Arc::new(SimIo::new());
+        let wal_io = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1000));
+        let store =
+            KvistStore::open_with_io(data_io, wal_io, clock, StoreConfig::default()).unwrap();
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_cb = Arc::clone(&fired);
+        store.on_commit_event_with_store(move |s, _ev| {
+            if !fired_cb.swap(true, Ordering::SeqCst) {
+                s.put("main", b"from_listener".to_vec(), b"ok".to_vec())
+                    .unwrap();
+            }
+        });
+
+        store
+            .put("main", b"trigger".to_vec(), b"1".to_vec())
+            .unwrap();
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(
+            store.get("main", b"from_listener").unwrap(),
+            Some(b"ok".to_vec())
+        );
     }
 }

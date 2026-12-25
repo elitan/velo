@@ -914,6 +914,89 @@ mod tests {
     }
 
     #[test]
+    fn fast_path_overflow_last_commit_and_read_committed_statement_snapshot() {
+        let (mut s, _) = test_session();
+        let store = s.store().clone();
+        s.execute_sql(
+            "CREATE TABLE acct (id INT PRIMARY KEY, v INT4 NOT NULL, big INT8 NOT NULL);
+             INSERT INTO acct VALUES (1, 2147483647, 9223372036854775807), (2, 100, 100);",
+        )
+        .unwrap();
+
+        // 1. Fast-path autocommit UPDATE updates kvist_last_commit()
+        let before: i64 = match &s.execute_sql("SELECT kvist_last_commit();").unwrap()[0].rows[0][0]
+        {
+            Value::Int64(n) => *n,
+            other => panic!("expected Int64 commit id, got {other:?}"),
+        };
+        s.execute_sql("UPDATE acct SET v = v + 5 WHERE id = 2;")
+            .unwrap();
+        let after: i64 = match &s.execute_sql("SELECT kvist_last_commit();").unwrap()[0].rows[0][0]
+        {
+            Value::Int64(n) => *n,
+            other => panic!("expected Int64 commit id, got {other:?}"),
+        };
+        assert!(
+            after > before,
+            "kvist_last_commit must advance after fast-path UPDATE"
+        );
+
+        // 2. INT4 and INT8 overflow return SQLSTATE 22003 and abort an active tx!
+        s.execute_sql("BEGIN;").unwrap();
+        let err_i4 = s
+            .execute_sql("UPDATE acct SET v = v + 1 WHERE id = 1;")
+            .unwrap_err();
+        assert_eq!(err_i4.sqlstate(), "22003");
+        let err_aborted = s
+            .execute_sql("SELECT v FROM acct WHERE id = 2;")
+            .unwrap_err();
+        assert_eq!(err_aborted.sqlstate(), "25P02");
+        s.execute_sql("ROLLBACK;").unwrap();
+
+        let err_i8 = s
+            .execute_sql("UPDATE acct SET big = big + 1 WHERE id = 1;")
+            .unwrap_err();
+        assert_eq!(err_i8.sqlstate(), "22003");
+
+        // 3. READ COMMITTED multi-read statement pins a single consistent snapshot under concurrent transfers!
+        s.execute_sql(
+            "CREATE TABLE bal (id INT PRIMARY KEY, amt INT NOT NULL);
+             INSERT INTO bal VALUES (1, 1000), (2, 1000);",
+        )
+        .unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_w = std::sync::Arc::clone(&done);
+        let store_w = store.clone();
+        let writer = std::thread::spawn(move || {
+            let mut ws = Session::new(store_w, "main");
+            let mut delta = 1i64;
+            while !done_w.load(std::sync::atomic::Ordering::Relaxed) {
+                ws.execute_sql(&format!(
+                    "BEGIN; UPDATE bal SET amt = amt - {delta} WHERE id = 1; UPDATE bal SET amt = amt + {delta} WHERE id = 2; COMMIT;"
+                ))
+                .unwrap();
+                delta = -delta;
+            }
+        });
+
+        let mut rs = Session::new(store.clone(), "main");
+        rs.execute_sql("BEGIN;").unwrap();
+        for _ in 0..300 {
+            let qr = rs
+                .execute_sql("SELECT a.amt + b.amt FROM bal a JOIN bal b ON a.id = 1 AND b.id = 2;")
+                .unwrap();
+            assert_eq!(
+                qr[0].rows[0][0],
+                Value::Int64(2000),
+                "READ COMMITTED statement must never tear across commits"
+            );
+        }
+        rs.execute_sql("COMMIT;").unwrap();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+    }
+
+    #[test]
     fn a_session_does_not_carry_over_to_a_recreated_branch() {
         let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
         let clock = Arc::new(SimClock::new(1_000));

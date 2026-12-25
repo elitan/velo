@@ -437,6 +437,114 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepared_plan_ddl_abort_and_keyless_insert_regressions() {
+        let data = Arc::new(SimIo::new());
+        let wal = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1_700_000_000_000));
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = watch::channel(false);
+        let srv = PgWireServer::new(store.clone());
+        let handle = tokio::spawn(async move {
+            srv.serve_listener(listener, &mut rx).await.unwrap();
+        });
+
+        let (client, conn) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=postgres dbname=postgres",
+                addr.port()
+            ),
+            NoTls,
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        // 1. Uncommitted DDL in a transaction must bypass cached FastPlan so new indexes stay in sync!
+        client
+            .batch_execute(
+                "CREATE TABLE m (id INT PRIMARY KEY, v INT4 NOT NULL);
+                 INSERT INTO m VALUES (1, 10);",
+            )
+            .await
+            .unwrap();
+        let upd_stmt = client
+            .prepare("UPDATE m SET v = v + $1 WHERE id = $2")
+            .await
+            .unwrap();
+        client.execute(&upd_stmt, &[&5i32, &1i32]).await.unwrap();
+        client
+            .batch_execute("BEGIN; CREATE INDEX idx_m_v ON m (v);")
+            .await
+            .unwrap();
+        client.execute(&upd_stmt, &[&5i32, &1i32]).await.unwrap();
+        client.batch_execute("COMMIT;").await.unwrap();
+        let indexed_id: i32 = client
+            .query_one("SELECT id FROM m WHERE v = 20", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(indexed_id, 1);
+
+        // 2. Fast-path overflow error aborts transaction so earlier writes cannot commit!
+        client
+            .batch_execute(
+                "CREATE TABLE ovf (id INT PRIMARY KEY, v INT4 NOT NULL);
+                 INSERT INTO ovf VALUES (1, 2147483647), (2, 10);",
+            )
+            .await
+            .unwrap();
+        let ovf_upd = client
+            .prepare("UPDATE ovf SET v = v + $1 WHERE id = $2")
+            .await
+            .unwrap();
+        client.batch_execute("BEGIN;").await.unwrap();
+        client.execute(&ovf_upd, &[&5i32, &2i32]).await.unwrap();
+        let err = client.execute(&ovf_upd, &[&1i32, &1i32]).await.unwrap_err();
+        assert_eq!(err.code().map(|c| c.code()), Some("22003"));
+        let err2 = client
+            .query_one("SELECT v FROM ovf WHERE id = 2", &[])
+            .await
+            .unwrap_err();
+        assert_eq!(err2.code().map(|c| c.code()), Some("25P02"));
+        client.batch_execute("COMMIT;").await.unwrap();
+        let v2: i32 = client
+            .query_one("SELECT v FROM ovf WHERE id = 2", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(v2, 10, "aborted tx must NOT persist row 2 update");
+
+        // 3. Keyless INSERT with invalid text param into nullable INT must error, not insert NULL!
+        client
+            .batch_execute("CREATE TABLE hist (a INT, b INT);")
+            .await
+            .unwrap();
+        let ins_stmt = client
+            .prepare_typed(
+                "INSERT INTO hist (a, b) VALUES ($1, $2)",
+                &[
+                    tokio_postgres::types::Type::INT4,
+                    tokio_postgres::types::Type::TEXT,
+                ],
+            )
+            .await
+            .unwrap();
+        let ins_err = client.execute(&ins_stmt, &[&1i32, &"not-an-int"]).await;
+        assert!(
+            ins_err.is_err(),
+            "invalid text parameter for nullable INT column must fail instead of inserting NULL"
+        );
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn old_password_does_not_open_a_branch_replaced_during_login() {
         let clock = Arc::new(SimClock::new(1_700_000_000_000));
         let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));

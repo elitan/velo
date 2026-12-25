@@ -670,6 +670,75 @@ pub fn decode_row_single(src: &[u8], target_idx: usize) -> SqlResult<Value> {
     decode_value(src, &mut pos)
 }
 
+/// Enforce PostgreSQL integer range bounds (SQLSTATE `22003` on out-of-range `INT2`/`INT4`).
+#[inline]
+pub fn check_int_range(val: i64, dt: &DataType) -> SqlResult<()> {
+    match dt {
+        DataType::Int2 if !(i16::MIN as i64..=i16::MAX as i64).contains(&val) => {
+            Err(SqlError::Pg {
+                code: "22003",
+                message: "smallint out of range".into(),
+            })
+        }
+        DataType::Int4 if !(i32::MIN as i64..=i32::MAX as i64).contains(&val) => {
+            Err(SqlError::Pg {
+                code: "22003",
+                message: "integer out of range".into(),
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Zero-decode in-place `i64` patch on a raw binary row slice: computes `col = col +/- rhs`
+/// (when `is_add`) or `col = rhs` without decoding other columns (e.g. skipping 84-byte `filler` TEXT!).
+/// Enforces checked `INT2`/`INT4`/`INT8` overflow (SQLSTATE `22003`).
+/// Returns `Ok(None)` if `col_idx` is NULL or non-`Int64` so the caller falls back cleanly.
+#[inline]
+pub fn patch_row_i64(
+    src: &[u8],
+    col_idx: usize,
+    rhs: i64,
+    is_add: bool,
+    negate_rhs: bool,
+    dt: &DataType,
+) -> SqlResult<Option<Vec<u8>>> {
+    if src.len() < 2 {
+        return Ok(None);
+    }
+    let count = u16::from_le_bytes([src[0], src[1]]) as usize;
+    if col_idx >= count {
+        return Ok(None);
+    }
+    let mut pos = 2usize;
+    for _ in 0..col_idx {
+        if skip_value(src, &mut pos).is_err() {
+            return Ok(None);
+        }
+    }
+    if pos + 9 > src.len() || src[pos] != 2 {
+        return Ok(None);
+    }
+    let cur = i64::from_le_bytes(src[pos + 1..pos + 9].try_into().unwrap());
+    let next = if is_add {
+        if negate_rhs {
+            cur.checked_sub(rhs)
+        } else {
+            cur.checked_add(rhs)
+        }
+        .ok_or_else(|| SqlError::Pg {
+            code: "22003",
+            message: "bigint out of range".into(),
+        })?
+    } else {
+        rhs
+    };
+    check_int_range(next, dt)?;
+    let mut out = src.to_vec();
+    out[pos + 1..pos + 9].copy_from_slice(&next.to_le_bytes());
+    Ok(Some(out))
+}
+
 #[inline]
 fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
     if *pos >= src.len() {
@@ -702,7 +771,7 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
             let len = u32::from_le_bytes(src[*pos..*pos + 4].try_into().unwrap()) as usize;
             *pos += 4 + len;
             Ok(())
-        }
+        } // Text | Bytea | Jsonb | Numeric
         10 => {
             if *pos + 4 > src.len() {
                 return Err(SqlError::internal("truncated vector"));
@@ -710,7 +779,7 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
             let len = u32::from_le_bytes(src[*pos..*pos + 4].try_into().unwrap()) as usize;
             *pos += 4 + len * 4;
             Ok(())
-        }
+        } // Vector
         11 => {
             if *pos + 4 > src.len() {
                 return Err(SqlError::internal("truncated array"));
@@ -721,7 +790,7 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
                 skip_value(src, pos)?;
             }
             Ok(())
-        }
+        } // Array
         _ => Err(SqlError::internal("unknown row tag")),
     }
 }
