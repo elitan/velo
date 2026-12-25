@@ -118,6 +118,10 @@ pub struct VeloEngine {
     warm_standbys: DashMap<String, VecDeque<WarmStandbyEntry>>,
     /// Prevents concurrent template `initdb` races.
     template_lock: Mutex<()>,
+    /// Serializes live PGDATA quiesce/clone windows per source slot so concurrent clones
+    /// (e.g. background warm-standby replenishment + foreground branch/snapshot) never overlap
+    /// `SIGSTOP`/`SIGCONT` signals.
+    clone_locks: DashMap<String, Arc<Mutex<()>>>,
     /// Tracks parent slots currently replenishing a warm standby.
     warming_in_flight: DashMap<String, ()>,
 }
@@ -143,6 +147,7 @@ impl VeloEngine {
             handles: DashMap::new(),
             warm_standbys: DashMap::new(),
             template_lock: Mutex::new(()),
+            clone_locks: DashMap::new(),
             warming_in_flight: DashMap::new(),
         })
     }
@@ -197,8 +202,59 @@ impl VeloEngine {
 
     fn socket_dir_for_slot(&self, slot_id: &str) -> PathBuf {
         // Keep path short for macOS 104-byte Unix domain socket path limit.
-        let short = &slot_id[..slot_id.len().min(12)];
+        // Use the random suffix of UUIDv7 (not the timestamp prefix) so slots created
+        // within the same millisecond never share a socket directory.
+        let start = slot_id.len().saturating_sub(12);
+        let short = &slot_id[start..];
         std::env::temp_dir().join(format!("vs-{short}"))
+    }
+
+    /// Whether cloning a live PostgreSQL PGDATA directory requires briefly pausing
+    /// (`SIGSTOP`/`SIGCONT`) its process group for a consistent point-in-time copy.
+    /// True for non-atomic directory copies (macOS APFS `clonefile` and Linux/portable copy);
+    /// false for atomic filesystem snapshots (Linux ZFS).
+    fn needs_quiesce_pause(&self) -> bool {
+        !(self.storage.driver_name() == "zfs" && self.storage.is_cow())
+    }
+
+    async fn clone_live_pgdata(
+        &self,
+        slot_id: &str,
+        src: &Path,
+        dst: &Path,
+        live_pid: Option<u32>,
+        is_snapshot: bool,
+    ) -> Result<()> {
+        if let Some(pid) = live_pid
+            && self.needs_quiesce_pause()
+        {
+            let lock = self
+                .clone_locks
+                .entry(slot_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone();
+            let _guard = lock.lock().await;
+            #[cfg(unix)]
+            let paused = NativePostgresRuntime::pause_process_group(pid).is_ok();
+            let res = if is_snapshot {
+                self.storage.create_snapshot(src, dst).await
+            } else {
+                self.storage.clone_dir(src, dst).await
+            };
+            #[cfg(unix)]
+            if paused {
+                let _ = NativePostgresRuntime::resume_process_group(pid);
+            }
+            #[cfg(not(unix))]
+            let _ = pid;
+            return res;
+        }
+
+        if is_snapshot {
+            self.storage.create_snapshot(src, dst).await
+        } else {
+            self.storage.clone_dir(src, dst).await
+        }
     }
 
     fn log_file_for_slot(&self, slot_id: &str) -> PathBuf {
@@ -429,7 +485,7 @@ impl VeloEngine {
 
         // Step 1: Optional checkpoint + brief micro-quiesce for consistent COW clone
         let quiesce_start = Instant::now();
-        if opts.strategy == CloneStrategy::CheckpointCow
+        if opts.strategy != CloneStrategy::CrashCow
             && opts.parent_state == BranchLifecycleState::Running
             && let Some(p_port) = opts.parent_port
         {
@@ -437,23 +493,23 @@ impl VeloEngine {
         }
         let quiesce_ms = elapsed_ms(quiesce_start);
 
-        // Step 2: Copy-on-Write clone (with brief ~2ms SIGSTOP/SIGCONT on macOS APFS if parent is live)
+        // Step 2: Copy-on-Write clone (with brief SIGSTOP/SIGCONT on non-atomic storage if parent is live)
         let clone_start = Instant::now();
-        let should_micro_pause = cfg!(target_os = "macos")
-            && opts.parent_state == BranchLifecycleState::Running
+        let live_pid = if opts.parent_state == BranchLifecycleState::Running
             && opts.strategy != CloneStrategy::CrashCow
-            && opts.parent_pid.is_some();
-
-        let clone_res = if should_micro_pause {
-            let pid = opts.parent_pid.unwrap();
-            let _ = NativePostgresRuntime::pause_process_group(pid);
-            let res = self.storage.clone_dir(&src_pgdata, &dst_pgdata).await;
-            let _ = NativePostgresRuntime::resume_process_group(pid);
-            res
+        {
+            opts.parent_pid
         } else {
-            self.storage.clone_dir(&src_pgdata, &dst_pgdata).await
+            None
         };
-        clone_res?;
+        self.clone_live_pgdata(
+            &opts.parent_slot_id,
+            &src_pgdata,
+            &dst_pgdata,
+            live_pid,
+            false,
+        )
+        .await?;
         let clone_ms = elapsed_ms(clone_start);
 
         // Step 3: Clean up runtime-only files in the cloned PGDATA
@@ -576,20 +632,8 @@ impl VeloEngine {
         let slot_id = uuid::Uuid::now_v7().to_string();
         let dst_pgdata = self.slot_pgdata_path(&slot_id);
 
-        #[cfg(target_os = "macos")]
-        if let Some(pid) = parent_pid {
-            let _ = NativePostgresRuntime::pause_process_group(pid);
-            let res = self.storage.clone_dir(&src_pgdata, &dst_pgdata).await;
-            let _ = NativePostgresRuntime::resume_process_group(pid);
-            res?;
-        } else {
-            self.storage.clone_dir(&src_pgdata, &dst_pgdata).await?;
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = parent_pid;
-            self.storage.clone_dir(&src_pgdata, &dst_pgdata).await?;
-        }
+        self.clone_live_pgdata(parent_slot_id, &src_pgdata, &dst_pgdata, parent_pid, false)
+            .await?;
 
         prepare_standby_clone(&dst_pgdata).await?;
 
@@ -714,30 +758,13 @@ impl VeloEngine {
         let dst_pgdata = self.snapshot_pgdata_path(&snapshot_slot_id);
 
         let clone_start = Instant::now();
-        #[cfg(target_os = "macos")]
-        if branch_state == BranchLifecycleState::Running {
-            if let Some(pid) = branch_pid {
-                let _ = NativePostgresRuntime::pause_process_group(pid);
-                let res = self.storage.create_snapshot(&src_pgdata, &dst_pgdata).await;
-                let _ = NativePostgresRuntime::resume_process_group(pid);
-                res?;
-            } else {
-                self.storage
-                    .create_snapshot(&src_pgdata, &dst_pgdata)
-                    .await?;
-            }
+        let live_pid = if branch_state == BranchLifecycleState::Running {
+            branch_pid
         } else {
-            self.storage
-                .create_snapshot(&src_pgdata, &dst_pgdata)
-                .await?;
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = branch_pid;
-            self.storage
-                .create_snapshot(&src_pgdata, &dst_pgdata)
-                .await?;
-        }
+            None
+        };
+        self.clone_live_pgdata(branch_slot_id, &src_pgdata, &dst_pgdata, live_pid, true)
+            .await?;
         let clone_ms = elapsed_ms(clone_start);
 
         Ok(BranchSnapshotCreated {
@@ -937,24 +964,13 @@ impl VeloEngine {
         let stage_dir = self.config.data_dir.join("tmp").join(&stage_id);
         let stage_pgdata = stage_dir.join("pgdata");
 
-        #[cfg(target_os = "macos")]
-        if branch_state == BranchLifecycleState::Running {
-            if let Some(pid) = branch_pid {
-                let _ = NativePostgresRuntime::pause_process_group(pid);
-                let res = self.storage.clone_dir(&src_pgdata, &stage_pgdata).await;
-                let _ = NativePostgresRuntime::resume_process_group(pid);
-                res?;
-            } else {
-                self.storage.clone_dir(&src_pgdata, &stage_pgdata).await?;
-            }
+        let live_pid = if branch_state == BranchLifecycleState::Running {
+            branch_pid
         } else {
-            self.storage.clone_dir(&src_pgdata, &stage_pgdata).await?;
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = branch_pid;
-            self.storage.clone_dir(&src_pgdata, &stage_pgdata).await?;
-        }
+            None
+        };
+        self.clone_live_pgdata(branch_slot_id, &src_pgdata, &stage_pgdata, live_pid, false)
+            .await?;
 
         let comp_res = compress_pgdata_to_tar_gz(&stage_pgdata, archive_path).await;
         let _ = self.storage.remove_dir(&stage_dir).await;
@@ -1174,6 +1190,7 @@ impl VeloEngine {
     /// Stop a branch and delete its slot storage + any associated warm standby.
     pub async fn delete_branch(&self, branch_id: &str, slot_id: &str) -> Result<()> {
         self.stop_branch(branch_id).await?;
+        self.clone_locks.remove(slot_id);
         if let Some((_, queue)) = self.warm_standbys.remove(slot_id) {
             for standby in queue {
                 let _ = self.runtime.stop(&standby.handle).await;
