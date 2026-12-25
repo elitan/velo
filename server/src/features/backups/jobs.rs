@@ -22,6 +22,7 @@ impl northstack::Job for RunBackupMaintenance {
 /// 1. Takes scheduled CoW backups when due (`schedule_interval_hours > 0`).
 /// 2. Takes fast local CoW anchor snapshots for root branches when PITR is enabled.
 /// 3. Prunes expired unpinned backups and stale automatic snapshots.
+/// 4. Drops commit history older than the PITR window.
 pub async fn run_backup_maintenance(
     state: AppState,
     _job: RunBackupMaintenance,
@@ -31,9 +32,15 @@ pub async fn run_backup_maintenance(
         .await?;
 
     let now = Utc::now();
+    let mut histories = Vec::new();
 
     for project in projects {
         let policy = ensure_backup_policy(&state.db, project.id).await?;
+        histories.push((
+            project.id.to_string(),
+            project.slug.clone(),
+            policy.pitr_retention_hours,
+        ));
         let root = sqlx::query_as!(
             Branch,
             r#"SELECT * FROM branches WHERE project_id = $1 AND is_root = true LIMIT 1"#,
@@ -194,6 +201,25 @@ pub async fn run_backup_maintenance(
                     .execute(&state.db)
                     .await;
             }
+        }
+    }
+
+    // 5. Forget history outside the PITR window so its disk space can be reused
+    for (project_id, slug, pitr_hours) in histories {
+        let kvistdb = std::sync::Arc::clone(&state.kvistdb);
+        // With PITR off, the last hour stays available for `AS OF` queries and undoing mistakes.
+        let keep = std::time::Duration::from_secs(pitr_hours.max(1).unsigned_abs() * 3600);
+        let res = tokio::task::spawn_blocking(move || kvistdb.maintain_history(&project_id, keep))
+            .await?;
+        match res {
+            Ok(Some(r)) => tracing::info!(
+                project = %slug,
+                commits = r.commits_removed,
+                pages = r.pages_freed,
+                "vacuumed project history"
+            ),
+            Ok(None) => {}
+            Err(err) => tracing::warn!(project = %slug, error = %err, "history vacuum failed"),
         }
     }
 

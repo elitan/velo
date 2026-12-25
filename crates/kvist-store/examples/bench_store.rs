@@ -13,6 +13,7 @@ fn main() {
             cache_pages: 32_768,
             sync_wal_on_commit: true,
             auto_checkpoint_wal_bytes: 64 * 1024 * 1024,
+            ..StoreConfig::default()
         },
     )
     .expect("open store");

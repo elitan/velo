@@ -29,8 +29,8 @@ pub use io::{Clock, OsFileIo, SimClock, SimIo, StorageIo, SystemClock};
 pub use page::{PAGE_SIZE, PageId};
 pub use reactive::{CommitEvent, KeyRange, ReactiveRegistry, ReadSet, RegisterSummary};
 pub use store::{
-    KvistStore, MergeReport, ReadSnapshot, RowLockGuard, SEQUENCE_KEY_PREFIX, StoreConfig,
-    StoreStats, WriteBatch, next_prefix,
+    GcPause, KvistStore, MergeReport, ReadSnapshot, RowLockGuard, SEQUENCE_KEY_PREFIX, StoreConfig,
+    StoreStats, VacuumReport, WriteBatch, next_prefix,
 };
 pub use wal::KvOp;
 

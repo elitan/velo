@@ -7,7 +7,7 @@ use std::sync::Arc;
 use kvist_sql::{QueryResult, Session, SqlResult};
 use kvist_store::{
     BranchInfo, CommitId, DiffEntry, DiffStats, KvistStore, MergeReport, MergeStrategy, SimIo,
-    SnapshotInfo, StoreConfig, StoreStats, SystemClock,
+    SnapshotInfo, StoreConfig, StoreStats, SystemClock, VacuumReport,
 };
 use kvist_wire::PgWireServer;
 use tokio::sync::watch;
@@ -120,6 +120,11 @@ impl KvistDb {
 
     pub fn gc_pages(&self, prune_history: bool) -> kvist_store::Result<usize> {
         self.store.gc_pages(prune_history)
+    }
+
+    /// Drop history older than [`StoreConfig::history_retention`] and reuse its space.
+    pub fn vacuum(&self) -> kvist_store::Result<VacuumReport> {
+        self.store.vacuum()
     }
 
     pub fn stats(&self) -> StoreStats {

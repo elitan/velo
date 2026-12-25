@@ -150,6 +150,7 @@ impl SqlError {
             ) => "42P04",
             Self::Store(StoreError::KeyTooLarge { .. }) => "54000",
             Self::Store(StoreError::Poisoned(_)) => "58030",
+            Self::Store(StoreError::HistoryPruned { .. }) => "72000",
             Self::Store(_) => "XX000",
         }
     }

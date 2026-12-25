@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use kvist_store::{KvistStore, PAGE_SIZE, PageId, StoreConfig};
 use sha2::{Digest, Sha256};
@@ -17,7 +18,25 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
+use crate::tiering::hmac_sha256;
+
 const REPL_MAGIC: &[u8; 4] = b"KREP";
+/// A peer that does not finish the handshake in time is dropped.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Proof of knowing the shared secret, bound to both nonces and to who is speaking.
+fn handshake_mac(secret: &str, role: &[u8], server: &[u8; 32], client: &[u8; 32]) -> [u8; 32] {
+    hmac_sha256(secret.as_bytes(), &[role, server, client].concat())
+}
+
+fn mac_matches(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    // No early exit, so timing does not reveal how much of a guess was right.
+    a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn denied(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
+}
 
 #[derive(Debug, Clone)]
 pub struct ReplicaSyncReport {
@@ -30,6 +49,7 @@ pub struct ReplicaSyncReport {
 pub struct ReplicationPrimary {
     store: KvistStore,
     store_dir: PathBuf,
+    secret: String,
 }
 
 impl ReplicationPrimary {
@@ -37,7 +57,15 @@ impl ReplicationPrimary {
         Self {
             store,
             store_dir: store_dir.into(),
+            secret: String::new(),
         }
+    }
+
+    /// Only serve replicas that know `secret`. Required to listen beyond loopback. The page
+    /// stream itself is not encrypted; use a private network or tunnel.
+    pub fn with_secret(mut self, secret: impl Into<String>) -> Self {
+        self.secret = secret.into();
+        self
     }
 
     pub async fn serve(
@@ -45,6 +73,11 @@ impl ReplicationPrimary {
         listener: TcpListener,
         mut shutdown: watch::Receiver<bool>,
     ) -> std::io::Result<()> {
+        if self.secret.is_empty() && !listener.local_addr()?.ip().is_loopback() {
+            return Err(denied(
+                "replication without a secret is only allowed on loopback addresses",
+            ));
+        }
         loop {
             tokio::select! {
                 changed = shutdown.changed() => {
@@ -63,8 +96,11 @@ impl ReplicationPrimary {
                     };
                     let store = self.store.clone();
                     let dir = self.store_dir.clone();
+                    let secret = self.secret.clone();
                     tokio::spawn(async move {
-                        let _ = handle_replica_conn(stream, store, dir).await;
+                        if let Err(e) = handle_replica_conn(stream, store, dir, &secret).await {
+                            tracing::warn!(error = %e, "replication connection failed");
+                        }
                     });
                 }
             }
@@ -77,16 +113,35 @@ async fn handle_replica_conn(
     mut stream: TcpStream,
     store: KvistStore,
     store_dir: PathBuf,
+    secret: &str,
 ) -> std::io::Result<()> {
-    // Request format: [4B magic "KREP"] [4B known_count] { [8B page_id] [32B sha256] }*
-    let mut magic = [0u8; 4];
-    stream.read_exact(&mut magic).await?;
-    if &magic != REPL_MAGIC {
+    // Handshake: -> [32B server nonce]  <- [4B magic] [32B client nonce] [32B mac]  -> [32B mac]
+    let server_nonce: [u8; 32] = rand::random();
+    stream.write_all(&server_nonce).await?;
+    let mut hello = [0u8; 68];
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut hello)).await??;
+    if &hello[..4] != REPL_MAGIC {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "bad replication magic",
         ));
     }
+    let client_nonce: [u8; 32] = hello[4..36].try_into().unwrap();
+    let mac: [u8; 32] = hello[36..].try_into().unwrap();
+    let expected = handshake_mac(secret, b"replica", &server_nonce, &client_nonce);
+    if !mac_matches(&mac, &expected) {
+        return Err(denied("replica presented a wrong replication secret"));
+    }
+    stream
+        .write_all(&handshake_mac(
+            secret,
+            b"primary",
+            &server_nonce,
+            &client_nonce,
+        ))
+        .await?;
+
+    // Request format: [4B known_count] { [8B page_id] [32B sha256] }*
     let known_count = stream.read_u32().await? as usize;
     let mut known: HashMap<PageId, [u8; 32]> = HashMap::with_capacity(known_count.min(65_536));
     for _ in 0..known_count {
@@ -96,29 +151,8 @@ async fn handle_replica_conn(
         known.insert(pid, hash);
     }
 
-    // Flush dirty CoW pages on primary if needed
-    let pre = store.stats();
-    if pre.dirty_pages > 0 || pre.wal_bytes > 0 {
-        store
-            .checkpoint()
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-    }
-    let generation = store.stats().checkpoint_generation;
-
-    let data_path = store_dir.join("kvist.data");
-    let mut file = File::open(&data_path)?;
-    let total_pages = file.metadata()?.len() / PAGE_SIZE as u64;
-
-    let mut delta_pages: Vec<(PageId, [u8; PAGE_SIZE])> = Vec::new();
-    let mut buf = [0u8; PAGE_SIZE];
-    for pid in 0..total_pages {
-        file.seek(SeekFrom::Start(pid * PAGE_SIZE as u64))?;
-        file.read_exact(&mut buf)?;
-        let hash: [u8; 32] = Sha256::digest(buf).into();
-        if known.get(&pid) != Some(&hash) {
-            delta_pages.push((pid, buf));
-        }
-    }
+    let (generation, total_pages, delta_pages) =
+        tokio::task::spawn_blocking(move || read_delta(&store, &store_dir, &known)).await??;
 
     // Response format: [4B magic "KREP"] [8B gen] [8B total_pages] [4B delta_count] { [8B pid] [4096B page] }*
     stream.write_all(REPL_MAGIC).await?;
@@ -133,6 +167,40 @@ async fn handle_replica_conn(
     Ok(())
 }
 
+type Delta = (u64, u64, Vec<(PageId, [u8; PAGE_SIZE])>);
+
+/// Generation, total page count, and all pages of the latest checkpoint that differ from `known`.
+fn read_delta(
+    store: &KvistStore,
+    store_dir: &Path,
+    known: &HashMap<PageId, [u8; 32]>,
+) -> std::io::Result<Delta> {
+    // The checkpointed pages must not be reused while we read them from the file.
+    let _no_gc = store.pause_gc();
+    // Flush dirty CoW pages on primary if needed
+    let pre = store.stats();
+    if pre.dirty_pages > 0 || pre.wal_bytes > 0 {
+        store
+            .checkpoint()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+    }
+    let generation = store.stats().checkpoint_generation;
+
+    let mut file = File::open(store_dir.join("kvist.data"))?;
+    let total_pages = file.metadata()?.len() / PAGE_SIZE as u64;
+    let mut delta_pages = Vec::new();
+    let mut buf = [0u8; PAGE_SIZE];
+    for pid in 0..total_pages {
+        file.seek(SeekFrom::Start(pid * PAGE_SIZE as u64))?;
+        file.read_exact(&mut buf)?;
+        let hash: [u8; 32] = Sha256::digest(buf).into();
+        if known.get(&pid) != Some(&hash) {
+            delta_pages.push((pid, buf));
+        }
+    }
+    Ok((generation, total_pages, delta_pages))
+}
+
 /// Read-Replica client: pulls ONLY changed 4KB CoW pages from a `ReplicationPrimary` over TCP
 /// and atomically refreshes its local `KvistStore` with zero WAL replay!
 pub struct ReplicationReplica {
@@ -140,6 +208,7 @@ pub struct ReplicationReplica {
     local_dir: PathBuf,
     known_hashes: HashMap<PageId, [u8; 32]>,
     store: Option<KvistStore>,
+    secret: String,
 }
 
 impl ReplicationReplica {
@@ -149,7 +218,14 @@ impl ReplicationReplica {
             local_dir: local_dir.into(),
             known_hashes: HashMap::new(),
             store: None,
+            secret: String::new(),
         }
+    }
+
+    /// The secret given to [`ReplicationPrimary::with_secret`].
+    pub fn with_secret(mut self, secret: impl Into<String>) -> Self {
+        self.secret = secret.into();
+        self
     }
 
     pub fn store(&self) -> Option<&KvistStore> {
@@ -160,7 +236,23 @@ impl ReplicationReplica {
     pub async fn sync_once(&mut self) -> std::io::Result<ReplicaSyncReport> {
         fs::create_dir_all(&self.local_dir)?;
         let mut stream = TcpStream::connect(self.primary_addr).await?;
-        stream.write_all(REPL_MAGIC).await?;
+        let mut server_nonce = [0u8; 32];
+        stream.read_exact(&mut server_nonce).await?;
+        let client_nonce: [u8; 32] = rand::random();
+        let mac = handshake_mac(&self.secret, b"replica", &server_nonce, &client_nonce);
+        stream
+            .write_all(&[REPL_MAGIC.as_slice(), &client_nonce, &mac].concat())
+            .await?;
+        let mut proof = [0u8; 32];
+        stream
+            .read_exact(&mut proof)
+            .await
+            .map_err(|_| denied("primary rejected the replication secret"))?;
+        let expected = handshake_mac(&self.secret, b"primary", &server_nonce, &client_nonce);
+        if !mac_matches(&proof, &expected) {
+            return Err(denied("primary does not know the replication secret"));
+        }
+
         stream.write_u32(self.known_hashes.len() as u32).await?;
         for (&pid, hash) in &self.known_hashes {
             stream.write_u64(pid).await?;
@@ -246,13 +338,19 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = watch::channel(false);
-        let primary = ReplicationPrimary::new(prim_db.store().clone(), &prim_dir);
+        let primary =
+            ReplicationPrimary::new(prim_db.store().clone(), &prim_dir).with_secret("s3cret");
         tokio::spawn(async move {
             let _ = primary.serve(listener, rx).await;
         });
 
         // 2. Replica performs initial sync and reads BOTH `main` and `staging`!
-        let mut replica = ReplicationReplica::new(addr, &repl_dir);
+        for wrong in ["", "guess"] {
+            let mut replica = ReplicationReplica::new(addr, &repl_dir).with_secret(wrong);
+            let err = replica.sync_once().await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        let mut replica = ReplicationReplica::new(addr, &repl_dir).with_secret("s3cret");
         let r1 = replica.sync_once().await.unwrap();
         assert!(r1.pages_received >= 5);
 
@@ -287,6 +385,12 @@ mod tests {
         assert_eq!(v_250[0].rows, vec![vec![kvist_sql::Value::Int64(4242)]]);
 
         let _ = tx.send(true);
+
+        // 4. An open network address needs a secret.
+        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let open = ReplicationPrimary::new(prim_db.store().clone(), &prim_dir);
+        assert!(open.serve(listener, rx).await.is_err());
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -392,6 +392,8 @@ pub fn push_to_object_store(
     db_id: &str,
     object_store: &dyn ObjectStore,
 ) -> TierResult<TierSyncReport> {
+    // The checkpointed pages must not be reused while we read them from the file.
+    let _no_gc = store.pause_gc();
     let pre_stats = store.stats();
     if pre_stats.dirty_pages > 0 || pre_stats.wal_bytes > 0 {
         store.checkpoint()?;

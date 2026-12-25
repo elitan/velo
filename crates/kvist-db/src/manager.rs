@@ -10,13 +10,13 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dashmap::{DashMap, Entry};
 use kvist_core::{
     BranchLifecycleState, ComputeHandle, KvistError, PhaseTimings, Result, StorageUsage,
 };
-use kvist_store::{KvistStore, MergeStrategy, StoreConfig};
+use kvist_store::{KvistStore, MergeStrategy, StoreConfig, VacuumReport};
 use kvist_wire::{NotifyHub, PgWireServer, SingleStoreResolver};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -54,6 +54,8 @@ pub struct KvistDbManager {
     notify_hubs: DashMap<String, NotifyHub>,
     /// `branch_id` -> live in-process PG wire listener
     listeners: DashMap<String, BranchListener>,
+    /// `project_id` -> when its store was last vacuumed
+    last_vacuum: DashMap<String, Instant>,
     /// Optional reactive commit hook invoked whenever any branch advances to a new CommitId.
     commit_hook: Option<ManagerCommitHook>,
 }
@@ -67,6 +69,7 @@ impl KvistDbManager {
             stores: DashMap::new(),
             notify_hubs: DashMap::new(),
             listeners: DashMap::new(),
+            last_vacuum: DashMap::new(),
             commit_hook: None,
         })
     }
@@ -612,6 +615,31 @@ impl KvistDbManager {
         let _ = store.delete_branch(&tmp);
         res?;
         Ok(round4(t0.elapsed().as_secs_f64() * 1000.0))
+    }
+
+    /// Apply a project's history retention and vacuum it if the last time was a while ago.
+    /// Returns `None` when it was not due yet. Blocks, possibly for long on large projects.
+    pub fn maintain_history(
+        &self,
+        project_id: &str,
+        retention: Duration,
+    ) -> Result<Option<VacuumReport>> {
+        const VACUUM_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+        let store = self.get_or_open_store(project_id)?;
+        store.set_history_retention(Some(retention));
+        if self
+            .last_vacuum
+            .get(project_id)
+            .is_some_and(|t| t.elapsed() < VACUUM_INTERVAL)
+        {
+            return Ok(None);
+        }
+        let report = store
+            .vacuum()
+            .map_err(|e| KvistError::Storage(e.to_string()))?;
+        self.last_vacuum
+            .insert(project_id.to_string(), Instant::now());
+        Ok(Some(report))
     }
 
     pub fn disk_usage(&self, project_id: &str) -> StorageUsage {

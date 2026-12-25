@@ -1266,7 +1266,16 @@ impl Session {
                 self.commit_or_stage(wb, effects)?;
                 Ok(QueryResult::empty("TRUNCATE TABLE"))
             }
-            Statement::Vacuum => Ok(QueryResult::empty("VACUUM")),
+            Statement::Vacuum => {
+                if self.tx.is_some() {
+                    return Err(SqlError::Pg {
+                        code: "25001",
+                        message: "VACUUM cannot run inside a transaction block".into(),
+                    });
+                }
+                self.store.vacuum()?;
+                Ok(QueryResult::empty("VACUUM"))
+            }
             Statement::Analyze => Ok(QueryResult::empty("ANALYZE")),
             Statement::CopyFromStdin { .. } => Ok(QueryResult::empty("COPY 0")),
             Statement::AlterTable { name, action } => self.exec_alter_table(name, action, params),

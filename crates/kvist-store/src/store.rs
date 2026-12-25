@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use crate::btree::{
@@ -25,6 +25,9 @@ pub struct StoreConfig {
     pub cache_pages: usize,
     pub sync_wal_on_commit: bool,
     pub auto_checkpoint_wal_bytes: u64,
+    /// How far back time travel reaches after a [`KvistStore::vacuum`]. `None` keeps everything.
+    /// Snapshots and branch heads are always kept.
+    pub history_retention: Option<Duration>,
 }
 
 impl Default for StoreConfig {
@@ -33,6 +36,7 @@ impl Default for StoreConfig {
             cache_pages: 16_384, // 64 MB default page cache
             sync_wal_on_commit: true,
             auto_checkpoint_wal_bytes: 64 * 1024 * 1024, // 64 MB WAL auto-checkpoint
+            history_retention: None,
         }
     }
 }
@@ -52,6 +56,49 @@ pub struct StoreStats {
     pub wal_lsn: u64,
     pub checkpoint_generation: u64,
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VacuumReport {
+    /// Commits dropped from the history.
+    pub commits_removed: usize,
+    /// Pages that can be reused. The data file itself does not shrink.
+    pub pages_freed: usize,
+}
+
+fn retention_ms(keep: Option<Duration>) -> u64 {
+    keep.map_or(u64::MAX, |d| {
+        u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+    })
+}
+
+/// Point reads skip pinning a commit, which would serialize them on one mutex. They hold a slot
+/// here instead, so that GC can wait for them before pages are reused.
+struct PointReads([CacheLine<RwLock<()>>; 16]);
+
+#[repr(align(128))]
+#[derive(Default)]
+struct CacheLine<T>(T);
+
+impl PointReads {
+    fn enter(&self) -> RwLockReadGuard<'_, ()> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        thread_local!(static SLOT: usize = NEXT.fetch_add(1, Ordering::Relaxed));
+        // A panicking reader leaves nothing half-done, so ignore poisoning.
+        self.0[SLOT.with(|s| s % self.0.len())]
+            .0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait_for_all(&self) {
+        for slot in &self.0 {
+            drop(slot.0.write().unwrap_or_else(PoisonError::into_inner));
+        }
+    }
+}
+
+/// While held, no page of the data file is reused, so the file can be copied.
+pub struct GcPause<'a>(#[allow(dead_code)] RwLockReadGuard<'a, ()>);
 
 #[derive(Debug, Clone)]
 pub struct MergeReport {
@@ -174,6 +221,12 @@ struct StoreShared {
     dag: RwLock<DagState>,
     /// Active pinned reader commit refcounts for epoch-based GC.
     pinned_readers: Mutex<HashMap<CommitId, usize>>,
+    /// Point reads in progress that are not in `pinned_readers`.
+    point_reads: PointReads,
+    /// Taken for writing by GC. Taken before `write_state`.
+    gc_lock: RwLock<()>,
+    /// [`StoreConfig::history_retention`] in milliseconds; `u64::MAX` keeps everything.
+    history_retention_ms: AtomicU64,
     /// Serialized write/checkpoint coordinator.
     write_state: Mutex<WriteState>,
     /// Monotonic version bumped on any catalog/DDL write, branch reset/restore, or merge.
@@ -400,6 +453,7 @@ impl StoreShared {
                 message,
             } => {
                 let head = dag.branch(branch)?.head;
+                let _ = dag.commit(*second_parent)?;
                 let base_root = dag.commit(head)?.root_page;
                 let tx_id = ws.next_tx_id;
                 ws.next_tx_id += 1;
@@ -640,13 +694,20 @@ impl StoreShared {
         Ok(false)
     }
 
-    fn gc_pages_locked(
+    /// Drop commits with `prune` and make every page nothing refers to any more reusable.
+    ///
+    /// The expensive part, walking all live trees, runs without blocking readers or writers: pages
+    /// are immutable, and writers only use pages that were free or unallocated when we started,
+    /// which are never candidates.
+    fn collect_garbage(
         &self,
-        ws: &mut WriteState,
-        prune_unreachable_commits: bool,
-    ) -> Result<usize> {
-        self.check_writable()?;
-        let (roots, existing_free) = {
+        prune: impl FnOnce(&mut DagState, &[CommitId]) -> usize,
+    ) -> Result<VacuumReport> {
+        let _gc = self.gc_lock.write().unwrap();
+
+        let (roots, mut skip, boundary, commits_removed) = {
+            let ws = self.write_state.lock().unwrap();
+            self.check_writable()?;
             let mut dag = self.dag.write().unwrap();
             let pinned: Vec<CommitId> = self
                 .pinned_readers
@@ -655,48 +716,41 @@ impl StoreShared {
                 .keys()
                 .copied()
                 .collect();
-            if prune_unreachable_commits {
-                let live_commits = dag.reachable_commits(&pinned);
-                dag.commits
-                    .retain(|id, _| live_commits.contains(&CommitId(*id)));
-            }
-            let roots: Vec<PageId> = dag.commits.values().map(|c| c.root_page).collect();
-            let existing: HashSet<PageId> = dag.free_pages.iter().copied().collect();
-            (roots, existing)
+            let removed = prune(&mut dag, &pinned);
+            let mut roots: Vec<PageId> = dag.commits.values().map(|c| c.root_page).collect();
+            roots.push(ws.current_meta_page);
+            let free: HashSet<PageId> = dag.free_pages.iter().copied().collect();
+            (roots, free, ws.superblock.next_page_id, removed)
         };
 
         let mut reachable: HashSet<PageId> = HashSet::new();
         for r in roots {
             collect_reachable_pages(&*self.data_io, &self.cache, r, &mut reachable)?;
         }
-        if ws.current_meta_page != 0 {
-            collect_reachable_pages(
-                &*self.data_io,
-                &self.cache,
-                ws.current_meta_page,
-                &mut reachable,
-            )?;
-        }
+        skip.extend(reachable);
+        let garbage: Vec<PageId> = (FIRST_DATA_PAGE..boundary)
+            .filter(|pid| !skip.contains(pid))
+            .collect();
 
-        let mut newly_freed = Vec::new();
-        for pid in FIRST_DATA_PAGE..ws.superblock.next_page_id {
-            if !reachable.contains(&pid) && !existing_free.contains(&pid) {
-                newly_freed.push(pid);
-            }
-        }
-        // Checkpoint BEFORE adding `newly_freed` into `free_pages` so dual-superblock atomicity holds!
-        self.checkpoint_locked(ws)?;
-        let reclaimed = newly_freed.len();
-        if reclaimed > 0 {
+        let mut ws = self.write_state.lock().unwrap();
+        // Checkpoint BEFORE adding `garbage` into `free_pages` so dual-superblock atomicity holds!
+        self.checkpoint_locked(&mut ws)?;
+        if !garbage.is_empty() {
+            // No branch can move while we hold `write_state`, so point reads that start now only
+            // see live pages. Wait for the ones that started earlier.
+            self.point_reads.wait_for_all();
             let mut dag = self.dag.write().unwrap();
-            for pid in newly_freed {
+            for &pid in &garbage {
                 dag.free_pages.push(pid);
                 self.cache.remove(pid);
             }
             drop(dag);
-            self.checkpoint_locked(ws)?;
+            self.checkpoint_locked(&mut ws)?;
         }
-        Ok(reclaimed)
+        Ok(VacuumReport {
+            commits_removed,
+            pages_freed: garbage.len(),
+        })
     }
 }
 
@@ -1070,10 +1124,13 @@ impl KvistStore {
             data_io,
             wal_io,
             clock,
+            history_retention_ms: AtomicU64::new(retention_ms(config.history_retention)),
             config,
             cache,
             dag: RwLock::new(dag),
             pinned_readers: Mutex::new(HashMap::new()),
+            point_reads: PointReads(Default::default()),
+            gc_lock: RwLock::new(()),
             write_state: Mutex::new(ws),
             catalog_version: AtomicU64::new(1),
             main_root_page: AtomicU64::new(init_main_root),
@@ -1337,6 +1394,7 @@ impl KvistStore {
 
     /// Lock-free parallel point lookup (zero `pinned_readers` Mutex contention across threads!).
     pub fn get(&self, branch: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let _reading = self.shared.point_reads.enter();
         let root_page = {
             let dag = self.shared.dag.read().unwrap();
             let head = dag.branch(branch)?.head;
@@ -1352,6 +1410,7 @@ impl KvistStore {
         key: &[u8],
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<Option<R>> {
+        let _reading = self.shared.point_reads.enter();
         let root_page = if branch == "main" {
             self.shared.main_root_page.load(Ordering::Acquire)
         } else {
@@ -1369,18 +1428,12 @@ impl KvistStore {
         prefix: &[u8],
         mut f: impl FnMut(&[u8], &[u8]) -> std::result::Result<bool, E>,
     ) -> std::result::Result<(), std::result::Result<StoreError, E>> {
-        let root_page = if branch == "main" {
-            self.shared.main_root_page.load(Ordering::Acquire)
-        } else {
-            let dag = self.shared.dag.read().unwrap();
-            let head = dag.branch(branch).map_err(Ok)?.head;
-            dag.commit(head).map_err(Ok)?.root_page
-        };
+        let snap = self.read_branch(branch).map_err(Ok)?;
         let end = next_prefix(prefix);
         let _ = btree_for_each_range(
             &*self.shared.data_io,
             &self.shared.cache,
-            root_page,
+            snap.root_page,
             if prefix.is_empty() {
                 None
             } else {
@@ -1681,21 +1734,30 @@ impl KvistStore {
         branch_a: &str,
         branch_b: &str,
     ) -> Result<(Vec<DiffEntry>, DiffStats)> {
-        let (ra, rb) = {
-            let dag = self.shared.dag.read().unwrap();
-            let ha = dag.branch(branch_a)?.head;
-            let hb = dag.branch(branch_b)?.head;
-            (dag.commit(ha)?.root_page, dag.commit(hb)?.root_page)
-        };
-        btree_diff(&*self.shared.data_io, &self.shared.cache, ra, rb)
+        self.diff_snapshots(&self.read_branch(branch_a)?, &self.read_branch(branch_b)?)
     }
 
     pub fn diff_commits(&self, a: CommitId, b: CommitId) -> Result<(Vec<DiffEntry>, DiffStats)> {
-        let (ra, rb) = {
-            let dag = self.shared.dag.read().unwrap();
-            (dag.commit(a)?.root_page, dag.commit(b)?.root_page)
-        };
-        btree_diff(&*self.shared.data_io, &self.shared.cache, ra, rb)
+        self.diff_snapshots(&self.read_commit(a)?, &self.read_commit(b)?)
+    }
+
+    fn diff_snapshots(
+        &self,
+        a: &ReadSnapshot,
+        b: &ReadSnapshot,
+    ) -> Result<(Vec<DiffEntry>, DiffStats)> {
+        btree_diff(
+            &*self.shared.data_io,
+            &self.shared.cache,
+            a.root_page,
+            b.root_page,
+        )
+    }
+
+    /// The commit a merge between two branches would use as its base.
+    pub fn merge_base(&self, a: &str, b: &str) -> Result<CommitId> {
+        let dag = self.shared.dag.read().unwrap();
+        dag.find_lca(dag.branch(a)?.head, dag.branch(b)?.head)
     }
 
     pub fn preview_merge(
@@ -1703,31 +1765,21 @@ impl KvistStore {
         source: &str,
         target: &str,
     ) -> Result<(CommitId, Vec<DiffEntry>, Vec<MergeConflict>)> {
-        let (lca, base_root, tgt_root, src_root) = {
+        let (lca, base, tgt, src) = {
             let dag = self.shared.dag.read().unwrap();
             let src_head = dag.branch(source)?.head;
             let tgt_head = dag.branch(target)?.head;
             let lca = dag.find_lca(tgt_head, src_head)?;
             (
                 lca,
-                dag.commit(lca)?.root_page,
-                dag.commit(tgt_head)?.root_page,
-                dag.commit(src_head)?.root_page,
+                self.shared.pin(&dag, lca)?,
+                self.shared.pin(&dag, tgt_head)?,
+                self.shared.pin(&dag, src_head)?,
             )
         };
 
-        let (diff_tgt, _) = btree_diff(
-            &*self.shared.data_io,
-            &self.shared.cache,
-            base_root,
-            tgt_root,
-        )?;
-        let (diff_src, _) = btree_diff(
-            &*self.shared.data_io,
-            &self.shared.cache,
-            base_root,
-            src_root,
-        )?;
+        let (diff_tgt, _) = self.diff_snapshots(&base, &tgt)?;
+        let (diff_src, _) = self.diff_snapshots(&base, &src)?;
 
         let mut tgt_map = HashMap::new();
         for d in diff_tgt {
@@ -1861,9 +1913,39 @@ impl KvistStore {
     }
 
     pub fn gc_pages(&self, prune_unreachable_commits: bool) -> Result<usize> {
-        let mut ws = self.shared.write_state.lock().unwrap();
+        let report = self.shared.collect_garbage(|dag, pinned| {
+            let before = dag.commits.len();
+            if prune_unreachable_commits {
+                let live = dag.reachable_commits(pinned);
+                dag.commits.retain(|id, _| live.contains(&CommitId(*id)));
+            }
+            before - dag.commits.len()
+        })?;
+        Ok(report.pages_freed)
+    }
+
+    /// Change [`StoreConfig::history_retention`] on an open store.
+    pub fn set_history_retention(&self, keep: Option<Duration>) {
         self.shared
-            .gc_pages_locked(&mut ws, prune_unreachable_commits)
+            .history_retention_ms
+            .store(retention_ms(keep), Ordering::Relaxed);
+    }
+
+    /// Drop history older than the configured retention and make its pages reusable.
+    pub fn vacuum(&self) -> Result<VacuumReport> {
+        let keep_ms = self.shared.history_retention_ms.load(Ordering::Relaxed);
+        self.shared.collect_garbage(|dag, pinned| {
+            if keep_ms == u64::MAX {
+                return 0;
+            }
+            let cutoff = self.shared.clock.now_ms().saturating_sub(keep_ms);
+            dag.prune_history(cutoff, pinned)
+        })
+    }
+
+    /// Keep GC from reusing pages while the data file is being copied.
+    pub fn pause_gc(&self) -> GcPause<'_> {
+        GcPause(self.shared.gc_lock.read().unwrap())
     }
 
     pub fn stats(&self) -> StoreStats {

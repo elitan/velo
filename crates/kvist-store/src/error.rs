@@ -34,6 +34,9 @@ pub enum StoreError {
     #[error("commit not found: {0}")]
     CommitNotFound(u64),
 
+    #[error("history before timestamp {floor_ms} (ms) has been pruned; {target_ms} is too old")]
+    HistoryPruned { target_ms: u64, floor_ms: u64 },
+
     #[error("no common ancestor between commits {0} and {1}")]
     NoCommonAncestor(u64, u64),
 

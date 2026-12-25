@@ -23,6 +23,7 @@ sha2.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
 dashmap.workspace = true
+rand.workspace = true
 chrono.workspace = true
 libc.workspace = true
 tracing.workspace = true

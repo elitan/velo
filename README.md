@@ -44,7 +44,7 @@ Code has been cheap to branch for decades; databases have remained heavy, fragil
 
 - **Microsecond branching, 0 KB idle RAM, any filesystem.** A branch is a single 64-bit pointer in a Copy-on-Write commit DAG. Spin up thousands of isolated databases for PR previews, parallel CI tests, and AI coding agents on macOS, Linux `ext4`, Windows, or Docker — no ZFS, APFS, or external Postgres binary required.
 - **Git-for-Data directly in SQL.** Run `CREATE BRANCH`, `SELECT * FROM users@main`, `AS OF '-5m'` zero-replay time-travel, `DIFF BRANCH`, 3-way `MERGE BRANCH`, and `BEGIN SPECULATIVE` transactions straight from `psql`, Drizzle, SQLx, or `tokio-postgres`.
-- **No `VACUUM`, no bloat, no PgBouncer.** 64-bit MVCC commit IDs with epoch-based CoW page reclamation eliminate table bloat and XID wraparound. Async Tokio sessions handle thousands of concurrent connections natively.
+- **No table bloat, no PgBouncer.** 64-bit MVCC commit IDs eliminate XID wraparound, and history older than a configurable retention (7 days by default) is dropped in the background so its pages can be reused. Async Tokio sessions handle thousands of concurrent connections natively.
 - **Live Reactive SQL & Multi-Modal Built-In.** Native PostgreSQL `LISTEN` / `NOTIFY` + automatic `kvist_branch_<branch>` commit notifications power live auto-updating UI tables and reactive SQL subscriptions. Relational tables, **JSONB (GIN)**, **BM25 Full-Text**, and **HNSW Vector** indexes live on the exact same CoW pages — so your search and vector indexes branch in microseconds too.
 
 ---
@@ -65,6 +65,14 @@ Connect with `psql` or any PostgreSQL driver:
 ```sh
 psql "postgresql://postgres@127.0.0.1:5432/postgres"
 ```
+
+To accept connections from other machines, set a password. `kvistdb` refuses to listen beyond loopback without one (unless you pass `--no-auth`):
+
+```sh
+KVISTDB_PASSWORD=change-me kvistdb --listen 0.0.0.0:5432 --tls-cert cert.pem --tls-key key.pem
+```
+
+Time travel reaches back `--retention-hours` (default `168`, or `forever`). Older commits are dropped hourly, or when you run `VACUUM`; branches and snapshots are always kept. The data file does not shrink, but freed pages are reused.
 
 ### 2. Full Kvist Control Plane + Web Dashboard
 
@@ -276,7 +284,7 @@ curl -X POST http://localhost:3000/api/v1/branches \
 ## Production & Security
 
 - **Authenticated Dashboard & Fail-Closed REST API:** Dashboard RPCs and SSE require login by default (`KVIST_AUTH_DISABLED=1` opts out for local dev). First start presents an Argon2id admin setup screen (or headless bootstrap via `KVIST_ADMIN_EMAIL` + `KVIST_ADMIN_PASSWORD`). `/api/v1/*` fails closed until you create an API key in **API & Settings** (or opt into `KVIST_ALLOW_OPEN_API=1`).
-- **TLS & SCRAM-SHA-256 Authentication:** Both the embedded proxy (`KVIST_PROXY_TLS_CERT`/`KEY`, `KVIST_PROXY_REQUIRE_TLS`) and standalone `kvistdb` (`--tls-cert`/`--tls-key`, `--password`) support `rustls` TLS (`SSLRequest`) and RFC 5802 SCRAM-SHA-256.
+- **TLS & SCRAM-SHA-256 Authentication:** Both the embedded proxy (`KVIST_PROXY_TLS_CERT`/`KEY`, `KVIST_PROXY_REQUIRE_TLS`) and standalone `kvistdb` (`--tls-cert`/`--tls-key`, `KVISTDB_PASSWORD`) support `rustls` TLS (`SSLRequest`) and RFC 5802 SCRAM-SHA-256.
 - **Crash-Safe Durability & Protected-Branch Guardrails:** KvistDB commits through a checksummed WAL with Early-Lock-Release group commit and dual-superblock atomic checkpoints (audited across 1M DST ops). Protected branches block deletes, resets, in-place restores, and unconfirmed mutating SQL in the SQL editor, recording an immutable trail in `audit_logs`.
 - **SHA-256 Verified CoW Backups & S3/R2 Page Tiering:** Immutable 4 KB page vaults record SHA-256 checksums, reject tampered backups on restore, and support off-site S3 / Cloudflare R2 replication via AWS SigV4 (`KVIST_S3_ACCESS_KEY_ID` / `KVIST_S3_SECRET_ACCESS_KEY`).
 - **Observability & Alerting:** Prometheus `/metrics`, deep `/api/v1/health`, and HMAC-SHA256 signed operational alert webhooks (`KVIST_ALERT_WEBHOOK_URL` / `KVIST_ALERT_WEBHOOK_SECRET`).

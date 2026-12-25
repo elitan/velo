@@ -6,8 +6,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use kvist_store::{
-    KvistStore, MergeStrategy, PAGE_SIZE, SimClock, SimIo, StorageIo, StoreConfig, StoreError,
-    WriteBatch,
+    Clock, KvistStore, MergeStrategy, PAGE_SIZE, SimClock, SimIo, StorageIo, StoreConfig,
+    StoreError, WriteBatch,
 };
 
 type Kv = (Vec<u8>, Vec<u8>);
@@ -226,4 +226,198 @@ fn failed_fsync_stops_further_writes() {
     assert!(store.put("main", "c", "3").is_err());
     assert!(store.checkpoint().is_err());
     assert_eq!(store.get("main", b"a").unwrap().unwrap(), b"1");
+}
+
+/// Without vacuum every commit's pages stay referenced forever.
+#[test]
+fn vacuum_bounds_file_growth_and_keeps_what_it_promises() {
+    let clock = Arc::new(SimClock::new(1_000_000));
+    let config = StoreConfig {
+        sync_wal_on_commit: false,
+        history_retention: Some(Duration::from_secs(10)),
+        ..StoreConfig::default()
+    };
+    let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+    let store =
+        KvistStore::open_with_io(data.clone(), wal.clone(), clock.clone(), config.clone()).unwrap();
+    let write = |i: u32| {
+        clock.advance(100);
+        let key = format!("{:03}", i % 200);
+        store.put("main", key, i.to_string().repeat(50)).unwrap();
+    };
+    (0..500).for_each(write);
+    store.create_snapshot("old", "main").unwrap();
+    let old = dump(&store, "main");
+    let pinned_id = store.branch_head("main").unwrap();
+    store.create_branch("dev", "main").unwrap();
+    store.put("dev", "only-dev", "1").unwrap();
+
+    let mut sizes = Vec::new();
+    for round in 1..=6u32 {
+        (round * 500..(round + 1) * 500).for_each(write);
+        let at = clock.now_ms() - 10_000;
+        let expected = store.read_branch_as_of("main", at).unwrap().commit_id();
+        let report = store.vacuum().unwrap();
+        assert!(report.commits_removed > 0 && report.pages_freed > 0);
+        // 100 commits per 10 s, plus heads, the snapshot and the fork point.
+        assert!(store.stats().commits <= 110, "{}", store.stats().commits);
+        assert_eq!(
+            store.read_branch_as_of("main", at).unwrap().commit_id(),
+            expected
+        );
+        assert!(matches!(
+            store.read_branch_as_of("main", at - 1),
+            Err(StoreError::HistoryPruned { .. })
+        ));
+        sizes.push(store.stats().next_page_id);
+    }
+    assert!(sizes[5] <= sizes[1] + sizes[1] / 10, "{sizes:?}");
+
+    // The fork point survived, so the branch still merges cleanly.
+    assert_eq!(store.merge_base("dev", "main").unwrap(), pinned_id);
+    drop(store);
+    let store = KvistStore::open_with_io(data, wal, clock, config).unwrap();
+    assert_eq!(
+        store
+            .read_snapshot("old")
+            .unwrap()
+            .range(None, None)
+            .unwrap(),
+        old
+    );
+    assert!(store.read_branch_as_of("main", 1_000_000).is_err());
+    store
+        .merge_branch("dev", "main", MergeStrategy::AbortOnConflict)
+        .unwrap();
+    assert_eq!(store.get("main", b"only-dev").unwrap().unwrap(), b"1");
+}
+
+/// Point reads do not pin a commit; vacuum must not hand their pages to a writer.
+#[test]
+fn vacuum_runs_alongside_readers_and_writers() {
+    let config = StoreConfig {
+        cache_pages: 64,
+        sync_wal_on_commit: false,
+        history_retention: Some(Duration::ZERO),
+        ..StoreConfig::default()
+    };
+    let store = KvistStore::open_with_io(
+        Arc::new(SimIo::new()),
+        Arc::new(SimIo::new()),
+        Arc::new(kvist_store::SystemClock),
+        config,
+    )
+    .unwrap();
+    // Every value repeats its own key, so reading a wrong page is noticed.
+    let value = |k: u32, v: u32| format!("{k:05}:{v:010}").repeat(40);
+    let mut wb = WriteBatch::new("main");
+    for k in 0..500 {
+        wb.put(format!("{k:05}"), value(k, 0));
+    }
+    store.commit(wb).unwrap();
+    let stop = AtomicBool::new(false);
+    let stopped = || stop.load(Ordering::Relaxed);
+    std::thread::scope(|sc| {
+        for t in 0..3u32 {
+            let (store, stopped) = (&store, &stopped);
+            sc.spawn(move || {
+                let mut k = t * 100;
+                while !stopped() {
+                    k = (k * 31 + 7) % 500;
+                    let v = store.get("main", format!("{k:05}").as_bytes());
+                    let v = v.unwrap().unwrap();
+                    let ok = v
+                        .chunks(16)
+                        .all(|c| c.starts_with(format!("{k:05}:").as_bytes()));
+                    assert!(ok, "key {k} read {:?}", String::from_utf8_lossy(&v[..32]));
+                }
+            });
+        }
+        let (store, stopped, value) = (&store, &stopped, &value);
+        sc.spawn(move || {
+            let mut i = 0u32;
+            while !stopped() {
+                i += 1;
+                let k = (i * 17) % 500;
+                store.put("main", format!("{k:05}"), value(k, i)).unwrap();
+            }
+        });
+        let end = std::time::Instant::now() + Duration::from_secs(2);
+        let mut freed = 0;
+        while std::time::Instant::now() < end {
+            freed += store.vacuum().unwrap().pages_freed;
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(freed > 0);
+    });
+    assert_eq!(dump(&store, "main").len(), 500);
+}
+
+/// Blocks the first read of a thread that has armed `STALL` until told to go on.
+struct StallingIo {
+    inner: Arc<SimIo>,
+    started: mpsc::Sender<()>,
+    resume: std::sync::Mutex<mpsc::Receiver<()>>,
+}
+
+thread_local!(static STALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+impl StorageIo for StallingIo {
+    fn read_at(&self, o: u64, b: &mut [u8]) -> kvist_store::Result<usize> {
+        if STALL.replace(false) {
+            self.started.send(()).unwrap();
+            self.resume.lock().unwrap().recv().unwrap();
+        }
+        self.inner.read_at(o, b)
+    }
+    fn write_at(&self, o: u64, b: &[u8]) -> kvist_store::Result<()> {
+        self.inner.write_at(o, b)
+    }
+    fn sync(&self) -> kvist_store::Result<()> {
+        self.inner.sync()
+    }
+    fn len(&self) -> kvist_store::Result<u64> {
+        self.inner.len()
+    }
+    fn truncate(&self, l: u64) -> kvist_store::Result<()> {
+        self.inner.truncate(l)
+    }
+}
+
+#[test]
+fn vacuum_waits_for_point_reads_in_progress() {
+    let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+    let store = open(&data, &wal);
+    store.put("main", "k", "1").unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+
+    let (started, on_start) = mpsc::channel();
+    let (go, resume) = mpsc::channel();
+    let io = StallingIo {
+        inner: data,
+        started,
+        resume: std::sync::Mutex::new(resume),
+    };
+    let clock = Arc::new(SimClock::new(5_000));
+    let config = StoreConfig {
+        history_retention: Some(Duration::ZERO),
+        ..StoreConfig::default()
+    };
+    let store = KvistStore::open_with_io(Arc::new(io), wal, clock, config).unwrap();
+    std::thread::scope(|sc| {
+        let reader = sc.spawn(|| {
+            STALL.set(true);
+            store.get("main", b"k").unwrap().unwrap()
+        });
+        on_start.recv().unwrap();
+        store.put("main", "k", "2").unwrap();
+        let vacuum = sc.spawn(|| store.vacuum().unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+        let early = vacuum.is_finished();
+        go.send(()).unwrap();
+        assert!(!early, "freed pages under a running read");
+        assert_eq!(reader.join().unwrap(), b"1");
+        assert!(vacuum.join().unwrap().pages_freed > 0);
+    });
 }
