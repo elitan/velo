@@ -5,6 +5,30 @@
     "": {
       "name": "kvist-ts-sdk",
     },
+    "demo-extreme": {
+      "name": "@kvist/demo-extreme",
+      "version": "0.3.0",
+      "dependencies": {
+        "@kvist/live": "workspace:*",
+        "@kvist/react": "workspace:*",
+        "kysely": "^0.28.2",
+        "pg": "^8.16.0",
+        "react": "^19.0.0",
+        "react-dom": "^19.0.0",
+      },
+    },
+    "demo-simple": {
+      "name": "@kvist/demo-simple",
+      "version": "0.3.0",
+      "dependencies": {
+        "@kvist/live": "workspace:*",
+        "@kvist/react": "workspace:*",
+        "kysely": "^0.28.2",
+        "pg": "^8.16.0",
+        "react": "^19.0.0",
+        "react-dom": "^19.0.0",
+      },
+    },
     "kvist-live": {
       "name": "@kvist/live",
       "version": "0.3.0",
@@ -44,6 +68,10 @@
     },
   },
   "packages": {
+    "@kvist/demo-extreme": ["@kvist/demo-extreme@workspace:demo-extreme"],
+
+    "@kvist/demo-simple": ["@kvist/demo-simple@workspace:demo-simple"],
+
     "@kvist/live": ["@kvist/live@workspace:kvist-live"],
 
     "@kvist/react": ["@kvist/react@workspace:kvist-react"],
@@ -87,6 +115,10 @@
     "postgres-interval": ["postgres-interval@1.2.0", "", { "dependencies": { "xtend": "^4.0.0" } }, "sha512-9ZhXKM/rw350N1ovuWHbGxnGh/SNJ4cnxHiM0rxE4VN41wsg8P8zWn9hv/buK00RP4WvlOyr/RBDiptyxVbkZQ=="],
 
     "react": ["react@19.3.1", "", {}, "sha512-QNhWdt7nrgVWWQG58QuGsAR3jv3Hbe4mb4vz7w2csnHavciZJgda1CPNaldF6eVxv90ud3jUXpKlHL69gO38yw=="],
+
+    "react-dom": ["react-dom@19.3.1", "", { "dependencies": { "scheduler": "^0.28.0" }, "peerDependencies": { "react": "^19.3.1" } }, "sha512-Y0bARz53lhEC1NMCASs0/j+faB/zqt3R8hpvg1e8+61ZVJ4UL0UdC4cBbXfZMcIuhrfgeILTLe+ZeBCavQPtKQ=="],
+
+    "scheduler": ["scheduler@0.28.0", "", {}, "sha512-juorfCmIkIw8tT+p5BXSm6PJjQF/ycEYmKyzURCIt/RaZIhL+PulbQ9Yu2z1HdOJDdqDTlxA1+xKBmHXJsczAw=="],
 
     "split2": ["split2@4.2.0", "", {}, "sha512-UcjcJOWknrNkF6PLX83qcHM6KHgVKNkV62Y8a5uYDVv9ydGQVwAHMKqHdJje1VTWpljG0WYpCDhrCdAOYH4TWg=="],
 

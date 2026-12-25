@@ -88,6 +88,18 @@ export function makeSubKey(queryName: string, input: unknown): string {
   return `${queryName}:${stableKey(input === undefined ? null : input)}`;
 }
 
+const EMPTY_SCANS: string[] = [];
+const INITIAL_LOADING_SNAPSHOT: QuerySnapshot<unknown> = Object.freeze({
+  status: "loading",
+  data: undefined,
+  error: undefined,
+  commitId: null,
+  branch: "main",
+  pinnedCommit: null,
+  fullTableScans: EMPTY_SCANS,
+  isOptimistic: false,
+});
+
 export class KvistLiveClient {
   private readonly url: string;
   private readonly WS: WebSocketConstructorLike;
@@ -314,16 +326,7 @@ export class KvistLiveClient {
     const subKey = makeSubKey(queryName, input);
     const entry = this.subs.get(subKey);
     if (!entry) {
-      return {
-        status: "loading",
-        data: undefined,
-        error: undefined,
-        commitId: null,
-        branch: this.branch,
-        pinnedCommit: this.pinnedCommit,
-        fullTableScans: [],
-        isOptimistic: false,
-      };
+      return INITIAL_LOADING_SNAPSHOT as QuerySnapshot<T>;
     }
     if (entry.cachedSnapshot) {
       return entry.cachedSnapshot as QuerySnapshot<T>;
