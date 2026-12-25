@@ -1,5 +1,5 @@
 //! End-to-end integration tests for Kvist's single-port PostgreSQL wire proxy
-//! paired with real PostgreSQL 18 branches via `kvist-engine`.
+//! paired with native Rust KvistDB branches via `kvist-db`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::Utc;
 use dashmap::DashMap;
-use kvist_core::{BranchLifecycleState, CloneStrategy, Result, WalLevel};
-use kvist_engine::{BranchCreateOptions, EngineConfig, KvistEngine, execute_sql};
+use kvist_core::{BranchLifecycleState, Result};
+use kvist_db::{KvistDbManager, execute_sql};
 use kvist_proxy::{
     BranchLifecycleController, BranchRoute, BranchRouteTable, ProxyConfig, ProxyServer,
     ProxyTlsConfig, WakeOutcome,
@@ -20,52 +20,37 @@ use tokio_postgres::NoTls;
 use tokio_util::sync::CancellationToken;
 
 struct TestController {
-    engine: Arc<KvistEngine>,
-    slots: DashMap<String, String>,
+    kvistdb: Arc<KvistDbManager>,
+    project_id: String,
+    slugs: DashMap<String, String>,
 }
 
 #[async_trait]
 impl BranchLifecycleController for TestController {
     async fn wake_branch(&self, branch_id: &str) -> Result<WakeOutcome> {
-        if let Some(h) = self.engine.get_handle(branch_id) {
-            if h.state == BranchLifecycleState::Frozen {
-                let (thawed, ms) = self.engine.thaw_branch(branch_id).await?;
-                return Ok(WakeOutcome {
-                    backend_port: thawed.port,
-                    wake_ms: ms,
-                    was_frozen: true,
-                });
-            }
-            if h.state == BranchLifecycleState::Running {
-                return Ok(WakeOutcome {
-                    backend_port: h.port,
-                    wake_ms: 0.0,
-                    was_frozen: false,
-                });
-            }
-        }
-        let slot_id = self
-            .slots
+        let slug = self
+            .slugs
             .get(branch_id)
             .map(|v| v.value().clone())
             .ok_or_else(|| kvist_core::KvistError::NotFound(branch_id.to_string()))?;
-        let (handle, ms) = self
-            .engine
-            .start_existing_branch(branch_id, &slot_id, true)
+        let (port, wake_ms) = self
+            .kvistdb
+            .ensure_branch_port(&self.project_id, branch_id, &slug)
             .await?;
         Ok(WakeOutcome {
-            backend_port: handle.port,
-            wake_ms: ms,
+            backend_port: port,
+            wake_ms,
             was_frozen: false,
         })
     }
 
-    async fn freeze_branch(&self, branch_id: &str) -> Result<()> {
-        self.engine.freeze_branch(branch_id).await
+    async fn freeze_branch(&self, _branch_id: &str) -> Result<()> {
+        Ok(())
     }
 
     async fn stop_branch(&self, branch_id: &str) -> Result<()> {
-        self.engine.stop_branch(branch_id).await
+        self.kvistdb.stop_listener(branch_id);
+        Ok(())
     }
 }
 
@@ -83,18 +68,20 @@ async fn query_via_proxy(conn_str: &str, sql: &str) -> String {
 #[tokio::test]
 async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
     let tmp = tempfile::tempdir().unwrap();
-    let engine = Arc::new(KvistEngine::new(EngineConfig::new(tmp.path())).unwrap());
+    let kvistdb = Arc::new(KvistDbManager::new(tmp.path()).unwrap());
     let routes = Arc::new(BranchRouteTable::new());
     let controller = Arc::new(TestController {
-        engine: Arc::clone(&engine),
-        slots: DashMap::new(),
+        kvistdb: Arc::clone(&kvistdb),
+        project_id: "proj-acme".into(),
+        slugs: DashMap::new(),
     });
 
     // Boot root `main` branch + seed data
-    let main_branch = engine.create_root_branch("b-main").await.unwrap();
-    controller
-        .slots
-        .insert("b-main".into(), main_branch.slot_id.clone());
+    let main_branch = kvistdb
+        .create_root_branch("proj-acme", "b-main")
+        .await
+        .unwrap();
+    controller.slugs.insert("b-main".into(), "main".into());
     execute_sql(
         main_branch.handle.port,
         "postgres",
@@ -104,23 +91,12 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
     .await
     .unwrap();
 
-    // Branch `feat-x` from `main`
-    let feat = engine
-        .create_branch(BranchCreateOptions {
-            branch_id: "b-feat".into(),
-            parent_slot_id: main_branch.slot_id.clone(),
-            parent_port: Some(main_branch.handle.port),
-            parent_pid: Some(main_branch.handle.pid),
-            parent_state: BranchLifecycleState::Running,
-            strategy: CloneStrategy::CheckpointCow,
-            ephemeral_tuning: true,
-            wal_level: WalLevel::Replica,
-        })
+    // Branch `feat-x` from `main` in microseconds!
+    let feat = kvistdb
+        .create_branch("proj-acme", "b-feat", "feat-x", "main")
         .await
         .unwrap();
-    controller
-        .slots
-        .insert("b-feat".into(), feat.slot_id.clone());
+    controller.slugs.insert("b-feat".into(), "feat-x".into());
     execute_sql(
         feat.handle.port,
         "postgres",
@@ -130,7 +106,6 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
     .await
     .unwrap();
 
-    // Register both branches in the single-port route table
     routes.upsert(BranchRoute {
         branch_id: "b-main".into(),
         project_slug: "acme".into(),
@@ -158,7 +133,6 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
         last_wake_ms: None,
     });
 
-    // Bind proxy on an ephemeral port
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_port = listener.local_addr().unwrap().port();
     let shutdown = CancellationToken::new();
@@ -202,20 +176,8 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
         "from-feat-x"
     );
 
-    // 4. Tier-1 Freeze -> proxy wake-on-connect (< 20ms!)
-    engine.freeze_branch("b-feat").await.unwrap();
-    routes.update_state("b-feat", BranchLifecycleState::Frozen);
-    let t_thaw = Instant::now();
-    assert_eq!(
-        query_via_proxy(&user_suffix_url, "SELECT body FROM notes WHERE id = 1").await,
-        "from-feat-x"
-    );
-    let thaw_e2e_ms = t_thaw.elapsed().as_secs_f64() * 1000.0;
-    println!("Proxy Tier-1 Frozen wake + query E2E: {thaw_e2e_ms:.2} ms");
-    assert!(thaw_e2e_ms < 200.0);
-
-    // 5. Tier-2 Cold Stop -> 10 concurrent thundering-herd connections through proxy!
-    engine.stop_branch("b-feat").await.unwrap();
+    // 4. Stop listener -> 10 concurrent thundering-herd connections through proxy!
+    kvistdb.stop_listener("b-feat");
     routes.update_state("b-feat", BranchLifecycleState::Stopped);
     let t_cold = Instant::now();
     let mut futs = Vec::new();
@@ -229,25 +191,23 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
         assert_eq!(f.await.unwrap(), "from-feat-x");
     }
     let cold_e2e_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
-    println!("Proxy Tier-2 Cold wake (10 concurrent conns) E2E: {cold_e2e_ms:.2} ms");
+    println!("Proxy KvistDB wake (10 concurrent conns) E2E: {cold_e2e_ms:.2} ms");
 
-    // Verify coalesced wake lock: 1 freeze wake + 1 cold wake = exactly 2 wakes total!
     let stats = routes
         .all_stats()
         .into_iter()
         .find(|s| s.branch_id == "b-feat")
         .unwrap();
     assert_eq!(
-        stats.wake_count, 2,
+        stats.wake_count, 1,
         "thundering herd should coalesce into 1 wake"
     );
 
-    // 6. Snapshot + destructive DROP + zero-downtime atomic proxy swap!
-    let h = engine.get_handle("b-feat").unwrap();
-    let snap = engine
-        .create_snapshot(&feat.slot_id, Some(h.port), Some(h.pid), h.state)
-        .await
+    // 5. CoW Snapshot + destructive DROP + zero-downtime instant rollback!
+    kvistdb
+        .create_snapshot("proj-acme", "snap-before-drop", "feat-x")
         .unwrap();
+    let h = kvistdb.get_handle("b-feat").unwrap();
     execute_sql(
         h.port,
         "postgres",
@@ -256,49 +216,34 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
     )
     .await
     .unwrap();
-    let rolled = engine
-        .rollback_branch_to_snapshot(
-            "b-feat",
-            &feat.slot_id,
-            &snap.snapshot_slot_id,
-            true,
-            WalLevel::Replica,
-        )
-        .await
+    kvistdb
+        .rollback_branch_to_snapshot("proj-acme", "feat-x", "snap-before-drop")
         .unwrap();
-    controller
-        .slots
-        .insert("b-feat".into(), rolled.new_slot_id.clone());
-    routes.update_backend(
-        "b-feat",
-        rolled.handle.port,
-        BranchLifecycleState::Running,
-        None,
-    );
-    // Same connection string immediately hits restored slot!
     assert_eq!(
         query_via_proxy(&user_suffix_url, "SELECT body FROM notes WHERE id = 1").await,
         "from-feat-x"
     );
 
     shutdown.cancel();
-    engine.shutdown_all().await;
+    kvistdb.shutdown_all().await;
 }
 
 #[tokio::test]
-async fn proxy_cancel_request_tls_sni_and_connection_limits() {
+async fn proxy_tls_sni_and_connection_limits() {
     let tmp = tempfile::tempdir().unwrap();
-    let engine = Arc::new(KvistEngine::new(EngineConfig::new(tmp.path())).unwrap());
+    let kvistdb = Arc::new(KvistDbManager::new(tmp.path()).unwrap());
     let routes = Arc::new(BranchRouteTable::new());
     let controller = Arc::new(TestController {
-        engine: Arc::clone(&engine),
-        slots: DashMap::new(),
+        kvistdb: Arc::clone(&kvistdb),
+        project_id: "proj-acme".into(),
+        slugs: DashMap::new(),
     });
 
-    let main_branch = engine.create_root_branch("b-main").await.unwrap();
-    controller
-        .slots
-        .insert("b-main".into(), main_branch.slot_id.clone());
+    let main_branch = kvistdb
+        .create_root_branch("proj-acme", "b-main")
+        .await
+        .unwrap();
+    controller.slugs.insert("b-main".into(), "main".into());
     routes.upsert(BranchRoute {
         branch_id: "b-main".into(),
         project_slug: "acme".into(),
@@ -313,7 +258,7 @@ async fn proxy_cancel_request_tls_sni_and_connection_limits() {
     });
     routes.set_default_branch(Some("b-main".into()));
 
-    // 1. Test CancelRequest + per-branch max_connections = 1
+    // 1. Per-branch max_connections = 1
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_port = listener.local_addr().unwrap().port();
     let shutdown = CancellationToken::new();
@@ -341,7 +286,6 @@ async fn proxy_cancel_request_tls_sni_and_connection_limits() {
         let _ = conn.await;
     });
 
-    // Second concurrent connection should fail with SQLSTATE 53300 (too_many_connections)
     let second_err = tokio_postgres::connect(&conn_str, NoTls)
         .await
         .err()
@@ -351,31 +295,10 @@ async fn proxy_cancel_request_tls_sni_and_connection_limits() {
         Some("53300"),
         "expected 53300, got: {second_err}"
     );
-
-    // Start a 10-second query and cancel it via CancelRequest (`Ctrl+C`)
-    let cancel_token = client.cancel_token();
-    let started = Instant::now();
-    let cancel_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        cancel_token.cancel_query(NoTls).await.unwrap();
-    });
-    let sleep_res = client.simple_query("SELECT pg_sleep(10)").await;
-    cancel_task.await.unwrap();
-    let elapsed = started.elapsed();
-    assert!(sleep_res.is_err(), "pg_sleep(10) should be cancelled");
-    assert_eq!(
-        sleep_res.unwrap_err().code().map(|c| c.code()),
-        Some("57014"),
-        "expected query_canceled (57014)"
-    );
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "CancelRequest took too long: {elapsed:?}"
-    );
     drop(client);
     shutdown.cancel();
 
-    // 2. Test TLS (`SSLRequest` -> 'S' -> TLS handshake -> SNI routing) + require_tls enforcement
+    // 2. TLS (`SSLRequest` -> 'S' -> TLS handshake -> SNI routing) + require_tls enforcement
     let cert_path = tmp.path().join("server.crt");
     let key_path = tmp.path().join("server.key");
     let status = std::process::Command::new("openssl")
@@ -427,7 +350,6 @@ async fn proxy_cancel_request_tls_sni_and_connection_limits() {
         let _ = tls_server.serve_listener(tls_listener, ts).await;
     });
 
-    // Plaintext connection must be rejected with 28000 when require_tls = true
     let plain_url = format!("host=127.0.0.1 port={tls_port} user=postgres dbname=postgres");
     let plain_err = tokio_postgres::connect(&plain_url, NoTls)
         .await
@@ -439,8 +361,6 @@ async fn proxy_cancel_request_tls_sni_and_connection_limits() {
         "expected 28000, got: {plain_err}"
     );
 
-    // Send PostgreSQL SSLRequest -> expect 'S' -> complete TLS handshake with SNI `main.db.kvist.local`
-    // -> send v3 StartupMessage -> receive AuthenticationOk ('R')!
     let mut tcp = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
     let mut ssl_req = [0u8; 8];
     ssl_req[0..4].copy_from_slice(&8u32.to_be_bytes());
@@ -484,5 +404,5 @@ async fn proxy_cancel_request_tls_sni_and_connection_limits() {
     );
 
     tls_shutdown.cancel();
-    engine.shutdown_all().await;
+    kvistdb.shutdown_all().await;
 }

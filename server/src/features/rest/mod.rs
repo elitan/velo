@@ -497,63 +497,13 @@ async fn get_schema_diff(
         target.clone()
     };
 
-    let (Ok(base_port), Ok(target_port)) = (
-        crate::ops::ensure_branch_running(&state, base.id).await,
-        crate::ops::ensure_branch_running(&state, target.id).await,
-    ) else {
-        return (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": "failed to wake branches for schema diff" })),
-        )
-            .into_response();
-    };
-
-    if let Some(vdb) = &state.kvistdb {
-        let Ok(store) = vdb.get_or_open_store(&target.project_id.to_string()) else {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "failed opening KvistDB store" })),
-            )
-                .into_response();
-        };
-        match store.diff_branches(&base.slug, &target.slug) {
-            Ok((diffs, _)) => {
-                return Json(json!({
-                    "base_branch": base.slug,
-                    "target_branch": target.slug,
-                    "has_changes": !diffs.is_empty(),
-                    "change_count": diffs.len(),
-                }))
-                .into_response();
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": e.to_string() })),
-                )
-                    .into_response();
-            }
-        }
-    }
-
-    let Ok(eng) = state.pg_engine() else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "engine unavailable" })),
-        )
-            .into_response();
-    };
     let db = query.database.as_deref().unwrap_or("postgres");
-    match kvist_engine::compute_schema_diff(
-        eng.runtime().binaries(),
-        base_port,
+    match state.kvistdb.compute_schema_diff(
+        &target.project_id.to_string(),
         &base.slug,
-        target_port,
         &target.slug,
         db,
-    )
-    .await
-    {
+    ) {
         Ok(diff) => Json(diff).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -576,14 +526,17 @@ async fn get_metrics(
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let Ok(port) = crate::ops::ensure_branch_running(&state, branch.id).await else {
-        return (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": "failed to wake branch" })),
-        )
-            .into_response();
-    };
-    match kvist_engine::collect_branch_observability(port, "postgres").await {
+    let active = state
+        .routes
+        .all_stats()
+        .into_iter()
+        .find(|s| s.branch_id == branch.id.to_string())
+        .map(|s| s.active_connections as i64)
+        .unwrap_or(0);
+    match state
+        .kvistdb
+        .branch_observability(&branch.project_id.to_string(), "postgres", active)
+    {
         Ok(m) => Json(m).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -602,16 +555,10 @@ async fn get_logs(
     if let Err(resp) = authorize(&state, &headers).await {
         return resp;
     }
-    let branch = match resolve_branch_by_slug(&state, &slug, query.project.as_deref()).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    let Some(eng) = &state.engine else {
-        return Json(json!({ "entries": [] })).into_response();
-    };
-    let log_path = eng.slot_dir_path(&branch.slot_id).join("postgres.log");
-    let entries = kvist_engine::read_postgres_logs(&log_path, None, None, 150).await;
-    Json(json!({ "entries": entries })).into_response()
+    if let Err(resp) = resolve_branch_by_slug(&state, &slug, query.project.as_deref()).await {
+        return resp;
+    }
+    Json(json!({ "entries": [] })).into_response()
 }
 
 async fn get_roles(
@@ -634,7 +581,7 @@ async fn get_roles(
         )
             .into_response();
     };
-    match kvist_engine::list_roles(port).await {
+    match kvist_db::list_roles(port).await {
         Ok(roles) => Json(json!({ "roles": roles })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -664,7 +611,7 @@ async fn get_databases(
         )
             .into_response();
     };
-    match kvist_engine::list_databases_detailed(port).await {
+    match kvist_db::list_databases_detailed(port).await {
         Ok(databases) => Json(json!({ "databases": databases })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

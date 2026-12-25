@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use kvist_engine::{EngineConfig, KvistEngine};
+use kvist_db::KvistDbManager;
 use kvist_proxy::BranchRouteTable;
 use northstack::Realtime;
 use northstack::testing::Client;
@@ -20,12 +20,12 @@ use server::{AppState, KvistRuntimeConfig, MIGRATOR};
 async fn rest_api_enforces_bearer_keys_and_manages_branches() {
     let db = northstack::testing::db(&MIGRATOR).await;
     let tmp = tempfile::tempdir().unwrap();
-    let engine = Arc::new(KvistEngine::new(EngineConfig::new(tmp.path())).unwrap());
+    let kvistdb = Arc::new(KvistDbManager::new(tmp.path()).unwrap());
     let routes = Arc::new(BranchRouteTable::new());
     let realtime = Realtime::new().allow_anonymous();
     let state = AppState::new(
         db.pool(),
-        Arc::clone(&engine),
+        Arc::clone(&kvistdb),
         routes,
         realtime.clone(),
         KvistRuntimeConfig::default(),
@@ -87,28 +87,6 @@ async fn rest_api_enforces_bearer_keys_and_manages_branches() {
         .unwrap();
     assert_eq!(bad_parent.status(), StatusCode::NOT_FOUND);
 
-    // Authenticated POST /api/v1/projects creates a project with custom walLevel
-    let created_project = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/projects")
-                .header("content-type", "application/json")
-                .header("authorization", format!("Bearer {}", key.token))
-                .body(Body::from(r#"{"name":"CDC App","walLevel":"logical"}"#))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(created_project.status(), StatusCode::CREATED);
-    let created_project_bytes = axum::body::to_bytes(created_project.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let created_project_json: serde_json::Value =
-        serde_json::from_slice(&created_project_bytes).unwrap();
-    assert_eq!(created_project_json["project"]["walLevel"], "logical");
-
     // Authenticated POST /api/v1/branches creates a branch!
     let created = router
         .clone()
@@ -138,6 +116,33 @@ async fn rest_api_enforces_bearer_keys_and_manages_branches() {
         .await
         .unwrap();
     assert_eq!(fetched.status(), StatusCode::OK);
+
+    // Native KvistDB metrics & schema-diff over REST
+    let metrics_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/branches/pr-99/metrics?project=prod")
+                .header("authorization", format!("Bearer {}", key.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+
+    let diff_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/branches/pr-99/schema-diff?project=prod")
+                .header("authorization", format!("Bearer {}", key.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(diff_resp.status(), StatusCode::OK);
 
     let wrong_project = router
         .clone()
@@ -172,7 +177,6 @@ async fn rest_api_enforces_bearer_keys_and_manages_branches() {
         .call("apiKeys.revoke", &json!({ "id": key.key.id }))
         .await
         .unwrap();
-    // Since 0 active keys remain, add a second key and ensure revoked first key is rejected
     let _key2: CreateApiKeyOutput = rpc
         .call("apiKeys.create", &json!({ "name": "Backup Key" }))
         .await
@@ -190,5 +194,5 @@ async fn rest_api_enforces_bearer_keys_and_manages_branches() {
         .unwrap();
     assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
 
-    engine.shutdown_all().await;
+    kvistdb.shutdown_all().await;
 }

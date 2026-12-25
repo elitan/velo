@@ -2,12 +2,21 @@
 //! immutable CoW page tiering to S3-compatible object storage, and Kvist control-plane manager.
 
 pub mod cdc;
+pub mod client;
 pub mod embed;
 pub mod manager;
 pub mod replication;
 pub mod tiering;
 
 pub use cdc::{CdcEvent, CdcHub, CdcOp, poll_cdc_changes};
+pub use client::{
+    ActiveSession, BranchObservability, DatabaseInfo, DiffLine, DiskUsage, LogEntry, MAX_SQL_BYTES,
+    MAX_SQL_ROWS, OrphanGcReport, QueryStatRow, QueryStatsResult, RoleInfo, SchemaColumn,
+    SchemaDiffResult, TableInfo, TableRowsPage, WireQueryResult, connect_local, create_database,
+    create_role, delete_database, delete_role, disk_usage_for_path, execute_sql, get_table_rows,
+    is_mutating_sql, list_databases, list_databases_detailed, list_roles, list_schemas,
+    list_tables, reset_role_password, sha256_path, verify_backup_sha256,
+};
 pub use embed::KvistDb;
 pub use kvist_sql::{DataType, QueryResult, Session, SqlError, SqlResult, Value};
 pub use kvist_store::{

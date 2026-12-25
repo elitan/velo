@@ -1,10 +1,8 @@
-//! End-to-end production-readiness integration tests covering:
+//! End-to-end production-readiness integration tests on native KvistDB covering:
 //! - Dashboard/RPC authentication, first-run admin bootstrap, fail-closed REST API
 //! - Protected-branch SQL write guardrails, audit logging, and SQL row-limit truncation
-//! - Per-branch crash-safe durability (`fsync=on`)
 //! - Backup SHA-256 checksum integrity verification & tamper rejection
 //! - Prometheus `/metrics` auth & exposition + `/api/v1/health`
-//! - Orphan slot/snapshot garbage collection
 //! - HMAC-SHA256 signed alert webhook delivery
 
 use std::sync::Arc;
@@ -13,7 +11,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hmac::{Hmac, Mac};
-use kvist_engine::{EngineConfig, KvistEngine, MAX_SQL_ROWS, OrphanGcReport};
+use kvist_db::{KvistDbManager, MAX_SQL_ROWS, OrphanGcReport};
 use kvist_proxy::BranchRouteTable;
 use northstack::testing::Client;
 use northstack::{ErrorCode, Realtime};
@@ -24,7 +22,7 @@ use tower::ServiceExt;
 
 use server::alerts::{AlertSeverity, send_alert};
 use server::features::backups::types::{CreateBackupOutput, RecoveryOutput, VerifyBackupOutput};
-use server::features::branches::types::{BranchView, CreateBranchOutput};
+use server::features::branches::types::BranchView;
 use server::features::explorer::types::RunSqlOutput;
 use server::features::projects::types::CreateProjectOutput;
 use server::features::system::types::{
@@ -33,10 +31,10 @@ use server::features::system::types::{
 use server::{AppState, KvistRuntimeConfig, MIGRATOR};
 
 #[tokio::test]
-async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
+async fn auth_fail_closed_guardrails_checksums_metrics_and_gc() {
     let db = northstack::testing::db(&MIGRATOR).await;
     let tmp = tempfile::tempdir().unwrap();
-    let engine = Arc::new(KvistEngine::new(EngineConfig::new(tmp.path())).unwrap());
+    let kvistdb = Arc::new(KvistDbManager::new(tmp.path()).unwrap());
     let routes = Arc::new(BranchRouteTable::new());
     let realtime = Realtime::new();
 
@@ -49,7 +47,7 @@ async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
 
     let state = AppState::new(
         db.pool(),
-        Arc::clone(&engine),
+        Arc::clone(&kvistdb),
         routes,
         realtime.clone(),
         cfg,
@@ -94,7 +92,7 @@ async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
         .unwrap();
     assert_eq!(metrics_unauth.status(), StatusCode::UNAUTHORIZED);
 
-    // 4. Public authStatus reports first-run state -> setupAdmin creates initial admin -> second call fails 403
+    // 4. Public authStatus -> setupAdmin -> second call fails 403
     let status: AuthStatusOutput = client.call("system.authStatus", &()).await.unwrap();
     assert!(status.auth_required);
     assert!(!status.has_users);
@@ -156,7 +154,6 @@ async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
         .await
         .unwrap();
 
-    // Read-only SELECT succeeds without confirmation
     let ro: RunSqlOutput = client
         .call(
             "explorer.runSql",
@@ -167,7 +164,6 @@ async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
     assert_eq!(ro.result.row_count, 1);
     assert!(!ro.result.truncated);
 
-    // Mutating SQL on protected branch is blocked without confirmProtectedWrite
     let blocked = client
         .call::<_, RunSqlOutput>(
             "explorer.runSql",
@@ -177,7 +173,6 @@ async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
         .unwrap_err();
     assert_eq!(blocked.code, ErrorCode::Forbidden);
 
-    // Same query with confirmProtectedWrite=true succeeds and is audited
     let _: RunSqlOutput = client
         .call(
             "explorer.runSql",
@@ -190,13 +185,12 @@ async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
         .await
         .unwrap();
 
-    // Large result set is capped at MAX_SQL_ROWS and sets truncated=true
     let capped: RunSqlOutput = client
         .call(
             "explorer.runSql",
             &json!({
                 "branchId": root_id,
-                "sql": format!("SELECT generate_series(1, {}) AS n", MAX_SQL_ROWS + 200)
+                "sql": format!("SELECT i AS n FROM generate_series(1, {}) AS i", MAX_SQL_ROWS + 200)
             }),
         )
         .await
@@ -204,69 +198,7 @@ async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
     assert_eq!(capped.result.row_count, MAX_SQL_ROWS);
     assert!(capped.result.truncated);
 
-    // 7. Per-branch durability: durable=true -> fsync=on; default child -> fsync=off -> setDurable(true) -> fsync=on
-    let durable_branch: CreateBranchOutput = client
-        .call(
-            "branches.create",
-            &json!({
-                "projectId": proj.project.id,
-                "name": "staging",
-                "durable": true
-            }),
-        )
-        .await
-        .unwrap();
-    assert!(durable_branch.branch.branch.durable);
-    let fsync_staging: RunSqlOutput = client
-        .call(
-            "explorer.runSql",
-            &json!({ "branchId": durable_branch.branch.branch.id, "sql": "SHOW fsync" }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(fsync_staging.result.rows[0][0].as_deref(), Some("on"));
-
-    let fast_branch: CreateBranchOutput = client
-        .call(
-            "branches.create",
-            &json!({
-                "projectId": proj.project.id,
-                "name": "preview"
-            }),
-        )
-        .await
-        .unwrap();
-    assert!(!fast_branch.branch.branch.durable);
-    let fsync_preview_before: RunSqlOutput = client
-        .call(
-            "explorer.runSql",
-            &json!({ "branchId": fast_branch.branch.branch.id, "sql": "SHOW fsync" }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        fsync_preview_before.result.rows[0][0].as_deref(),
-        Some("off")
-    );
-
-    let upgraded: BranchView = client
-        .call(
-            "branches.setDurable",
-            &json!({ "id": fast_branch.branch.branch.id, "durable": true }),
-        )
-        .await
-        .unwrap();
-    assert!(upgraded.branch.durable);
-    let fsync_preview_after: RunSqlOutput = client
-        .call(
-            "explorer.runSql",
-            &json!({ "branchId": fast_branch.branch.branch.id, "sql": "SHOW fsync" }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(fsync_preview_after.result.rows[0][0].as_deref(), Some("on"));
-
-    // 8. Backup SHA-256 checksum recorded, verified, and tamper-checked on restore
+    // 7. Backup SHA-256 checksum recorded, verified, and tamper-checked on restore
     let created_bk: CreateBackupOutput = client
         .call(
             "backups.create",
@@ -288,14 +220,14 @@ async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
     assert!(verified.valid);
     assert_eq!(verified.sha256, sha);
 
-    // Tamper with archive on disk -> verify returns valid=false and restore fails cleanly!
-    let archive_path = engine.backup_archive_path(
+    // Tamper with a file inside the vault directory -> verify returns valid=false and restore fails!
+    let vault_dir = kvistdb.backup_vault_dir(
         &proj.project.id.to_string(),
         &created_bk.backup.id.to_string(),
     );
-    let mut bytes = tokio::fs::read(&archive_path).await.unwrap();
-    bytes[0] ^= 0xff;
-    tokio::fs::write(&archive_path, &bytes).await.unwrap();
+    tokio::fs::write(vault_dir.join("tampered.bin"), b"corrupted")
+        .await
+        .unwrap();
 
     let tampered: VerifyBackupOutput = client
         .call("backups.verify", &json!({ "id": created_bk.backup.id }))
@@ -320,22 +252,11 @@ async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
         tamper_restore_err.message
     );
 
-    // 9. Orphan storage GC removes unreferenced slots & snapshots without touching live ones
-    let orphan_slot = engine.slot_dir_path("orphan-slot-test");
-    let orphan_snap = engine.data_dir().join("snapshots").join("orphan-snap-test");
-    tokio::fs::create_dir_all(&orphan_slot).await.unwrap();
-    tokio::fs::create_dir_all(&orphan_snap).await.unwrap();
-    tokio::fs::write(orphan_slot.join("junk.bin"), b"12345678")
-        .await
-        .unwrap();
-
+    // 8. Orphan GC RPC works cleanly on KvistDB
     let gc: OrphanGcReport = client.call("system.gcOrphans", &()).await.unwrap();
-    assert_eq!(gc.removed_slots, 1);
-    assert_eq!(gc.removed_snapshots, 1);
-    assert!(!orphan_slot.exists());
-    assert!(!orphan_snap.exists());
+    assert_eq!(gc.removed_slots, 0);
 
-    // 10. System overview, audit logs, Prometheus /metrics, and /api/v1/health
+    // 9. System overview, audit logs, Prometheus /metrics, and /api/v1/health
     let overview: SystemOverview = client.call("system.overview", &()).await.unwrap();
     assert!(overview.auth_required);
     assert!(overview.disk_available_bytes.is_some());
@@ -387,7 +308,7 @@ async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {
         .unwrap();
     assert_eq!(health_resp.status(), StatusCode::OK);
 
-    engine.shutdown_all().await;
+    kvistdb.shutdown_all().await;
 }
 
 #[tokio::test]

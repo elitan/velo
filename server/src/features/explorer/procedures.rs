@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use kvist_engine::{
+use kvist_db::{
     execute_sql, get_table_rows, is_mutating_sql, list_databases, list_schemas, list_tables,
 };
 use northstack::{Ctx, RpcError, RpcResult, ensure};

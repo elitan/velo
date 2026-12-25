@@ -251,6 +251,59 @@ impl StoreShared {
                 ws.superblock.commit_seq = cid.0;
                 Ok(Some(cid))
             }
+            WalOp::CommitMergeBatch {
+                branch,
+                second_parent,
+                ops,
+                timestamp_ms,
+                message,
+            } => {
+                let head = dag.branch(branch)?.head;
+                let base_root = dag.commit(head)?.root_page;
+                let tx_id = ws.next_tx_id;
+                ws.next_tx_id += 1;
+
+                let mut root = base_root;
+                let mut alloc = PageAlloc::new(
+                    &*self.data_io,
+                    &self.cache,
+                    &mut ws.superblock.next_page_id,
+                    &mut dag.free_pages,
+                    tx_id,
+                );
+                alloc.defer_hashes = true;
+                let mut touched_cat = false;
+                for kv in ops {
+                    match kv {
+                        KvOp::Put { key, value } => {
+                            if key.first() == Some(&0x01) {
+                                touched_cat = true;
+                            }
+                            root = btree_put(&mut alloc, root, key, value)?;
+                        }
+                        KvOp::Delete { key } => {
+                            if key.first() == Some(&0x01) {
+                                touched_cat = true;
+                            }
+                            root = btree_delete(&mut alloc, root, key)?.0;
+                        }
+                    }
+                }
+                alloc.finish_batch(root)?;
+                if touched_cat {
+                    self.catalog_version.fetch_add(1, Ordering::Release);
+                }
+                let cid = dag.add_commit(
+                    Some(head),
+                    Some(*second_parent),
+                    root,
+                    *timestamp_ms,
+                    message.clone(),
+                );
+                dag.branches.get_mut(branch).unwrap().head = cid;
+                ws.superblock.commit_seq = cid.0;
+                Ok(Some(cid))
+            }
             WalOp::CreateBranch {
                 name,
                 from_commit,
@@ -639,6 +692,7 @@ impl Drop for ReadSnapshot {
 /// Write batch builder targeting a branch.
 pub struct WriteBatch {
     branch: String,
+    second_parent: Option<CommitId>,
     ops: Vec<KvOp>,
     message: String,
 }
@@ -647,9 +701,15 @@ impl WriteBatch {
     pub fn new(branch: impl Into<String>) -> Self {
         Self {
             branch: branch.into(),
+            second_parent: None,
             ops: Vec::new(),
             message: String::new(),
         }
+    }
+
+    pub fn with_second_parent(mut self, second_parent: CommitId) -> Self {
+        self.second_parent = Some(second_parent);
+        self
     }
 
     pub fn with_message(mut self, msg: impl Into<String>) -> Self {
@@ -806,6 +866,7 @@ impl KvistStore {
     {
         let notify_branch: Option<String> = match &op {
             WalOp::CommitBatch { branch, .. } => Some(branch.clone()),
+            WalOp::CommitMergeBatch { branch, .. } => Some(branch.clone()),
             WalOp::MergeBranch { target, .. } => Some(target.clone()),
             WalOp::RestoreSnapshot { target_branch, .. } => Some(target_branch.clone()),
             WalOp::ResetBranch { name, .. } => Some(name.clone()),
@@ -1142,15 +1203,22 @@ impl KvistStore {
         on_applied: impl FnOnce(),
     ) -> Result<CommitId> {
         let ts = self.shared.clock.now_ms();
-        let cid = self.execute_wal_op_elr(
-            WalOp::CommitBatch {
+        let wal_op = match batch.second_parent {
+            Some(second_parent) => WalOp::CommitMergeBatch {
+                branch: batch.branch,
+                second_parent,
+                ops: batch.ops,
+                timestamp_ms: ts,
+                message: batch.message,
+            },
+            None => WalOp::CommitBatch {
                 branch: batch.branch,
                 ops: batch.ops,
                 timestamp_ms: ts,
                 message: batch.message,
             },
-            on_applied,
-        )?;
+        };
+        let cid = self.execute_wal_op_elr(wal_op, on_applied)?;
         Ok(cid.unwrap())
     }
 

@@ -1,51 +1,26 @@
 import type { ReactNode } from "react";
-import { ExternalLinkIcon, Trash2Icon } from "lucide-react";
+import { ExternalLinkIcon } from "lucide-react";
 import { api } from "northstack";
-import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { formatBytes, formatDuration, shortPgVersion } from "@/lib/format";
 import { PanelBoundary, SkeletonRows } from "./panel-boundary";
 import { Section } from "./section";
-import { useIsNativeEngine } from "./use-native-engine";
 
 export function EngineConfigSection() {
-  const gc = api.system.gcOrphans.useMutation({
-    onSuccess: (report) => {
-      if (report.removedSlots === 0 && report.removedSnapshots === 0) {
-        toast.success("No orphaned slots or snapshots found");
-      } else {
-        toast.success(
-          `Reclaimed ${report.removedSlots} slots and ${report.removedSnapshots} snapshots (${formatBytes(report.reclaimedBytes)})`,
-        );
-      }
-    },
-  });
-
   return (
     <Section
       title="Engine, security & proxy"
       description="Read from the environment when Kvist starts. Change a variable, then restart."
       actions={
-        <div className="flex items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={gc.isPending}
-            onClick={() => gc.mutate(null)}
-          >
-            <Trash2Icon />
-            {gc.isPending ? "Scanning…" : "GC orphans"}
-          </Button>
-          <Button variant="outline" size="sm" asChild>
-            <a href="/_admin" target="_blank" rel="noreferrer">
-              Ops console
-              <ExternalLinkIcon />
-            </a>
-          </Button>
-        </div>
+        <Button variant="outline" size="sm" asChild>
+          <a href="/_admin" target="_blank" rel="noreferrer">
+            Ops console
+            <ExternalLinkIcon />
+          </a>
+        </Button>
       }
     >
-      <PanelBoundary fallback={<SkeletonRows rows={10} />}>
+      <PanelBoundary fallback={<SkeletonRows rows={9} />}>
         <EngineConfig />
       </PanelBoundary>
     </Section>
@@ -54,13 +29,13 @@ export function EngineConfigSection() {
 
 function EngineConfig() {
   const o = api.system.overview.useQuery(null);
-  const isNative = useIsNativeEngine();
   const rows: Array<{ label: string; value: ReactNode; env?: string }> = [
-    { label: "Engine", value: isNative ? "KvistDB" : "Postgres", env: "KVIST_ENGINE" },
+    { label: "Engine", value: "KvistDB (Native Rust CoW)" },
     {
-      label: isNative ? "Compatible with" : "Version",
-      value: `Postgres ${shortPgVersion(o.pgVersion)}`,
+      label: "Wire protocol",
+      value: `PostgreSQL v3 (${shortPgVersion(o.pgVersion)})`,
     },
+    { label: "Storage driver", value: o.storageDriver },
     {
       label: "Dashboard auth",
       value: o.authRequired ? "Required" : "Disabled (dev)",
@@ -72,11 +47,6 @@ function EngineConfig() {
       label: "Proxy TLS",
       value: o.proxyTlsEnabled ? "Enabled" : "Off",
       env: "KVIST_PROXY_TLS_CERT",
-    },
-    {
-      label: "Postgres password",
-      value: o.postgresPasswordRequired ? "SCRAM-SHA-256 required" : "Local trust",
-      env: "KVIST_POSTGRES_PASSWORD",
     },
     {
       label: "S3 credentials",
@@ -97,24 +67,7 @@ function EngineConfig() {
       env: "KVIST_MIN_FREE_DISK_MB",
     },
     {
-      label: "Storage driver",
-      value: `${o.storageDriver}${o.isCow ? "" : " (no copy-on-write)"}`,
-      // The native engine brings its own storage.
-      env: isNative ? undefined : "KVIST_STORAGE",
-    },
-    // Native branches have no process of their own to freeze or keep warm.
-    ...(isNative
-      ? []
-      : [
-          { label: "Warm standby pool", value: o.warmPoolEnabled ? "On" : "Off" },
-          {
-            label: "Freeze after idle",
-            value: o.freezeTimeoutSecs > 0 ? formatDuration(o.freezeTimeoutSecs) : "Off",
-            env: "KVIST_FREEZE_TIMEOUT_SECS",
-          },
-        ]),
-    {
-      label: "Stop after idle",
+      label: "Stop idle listener",
       value: o.idleTimeoutSecs > 0 ? formatDuration(o.idleTimeoutSecs) : "Off",
       env: "KVIST_IDLE_TIMEOUT_SECS",
     },

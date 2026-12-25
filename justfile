@@ -48,9 +48,9 @@ migrate:
 db-reset:
     @{{ns}} db-reset
 
-# Run branching engine + proxy benchmarks against real PostgreSQL.
-bench *args:
-    cargo run --release -p kvist-engine --example bench_branching -- {{args}}
+# Run KvistDB standalone server on port 5432.
+kvistdb *args:
+    cargo run --release -p kvist-db --bin kvistdb -- {{args}}
 
 # Run all Rust tests across workspace crates.
 test-rust:

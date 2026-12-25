@@ -15,6 +15,7 @@ kvist-store.workspace = true
 kvist-sql.workspace = true
 kvist-wire.workspace = true
 tokio.workspace = true
+tokio-postgres.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -23,6 +24,6 @@ rustls.workspace = true
 webpki-roots.workspace = true
 dashmap.workspace = true
 chrono.workspace = true
-
-[dev-dependencies]
-tokio-postgres.workspace = true
+libc.workspace = true
+tracing.workspace = true
+ts-rs.workspace = true
