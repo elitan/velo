@@ -17,8 +17,10 @@ use crate::ops::{
     build_branch_route, build_connection_info, ensure_branch_running, from_clone_strategy,
     is_default_project, log_branch_event, to_clone_strategy, to_lifecycle_state, to_wal_level,
 };
+use crate::security::{record_audit, require_auth};
 
 pub async fn list(ctx: Ctx<AppState>, input: ListBranchesInput) -> RpcResult<ListBranchesOutput> {
+    require_auth(&ctx).await?;
     let branches = list_branches_inner(&ctx.state, input.project_id).await?;
     Ok(ListBranchesOutput { branches })
 }
@@ -110,11 +112,21 @@ pub async fn list_branches_inner(
 }
 
 pub async fn get(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<BranchView> {
+    require_auth(&ctx).await?;
     build_branch_view(&ctx.state, input.id).await
 }
 
 pub async fn create(ctx: Ctx<AppState>, input: CreateBranchInput) -> RpcResult<CreateBranchOutput> {
+    let actor = require_auth(&ctx).await?;
     let out = create_branch_inner(&ctx.state, input).await?;
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "branches.create",
+        &out.branch.branch.slug,
+        Some(&format!("durable={}", out.branch.branch.durable)),
+    )
+    .await;
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["branches", "projects", "system"]);
     }
@@ -173,6 +185,9 @@ pub async fn create_branch_inner(
     let auto_scale = input
         .auto_scale_to_zero
         .unwrap_or(project.auto_scale_to_zero);
+    let durable = input
+        .durable
+        .unwrap_or(state.engine.config().default_child_durable);
 
     let engine_wal_level = to_wal_level(project.wal_level);
 
@@ -200,7 +215,7 @@ pub async fn create_branch_inner(
             .create_branch_from_snapshot(
                 &branch_id.to_string(),
                 &snapshot.slot_id,
-                true,
+                !durable,
                 engine_wal_level,
             )
             .await
@@ -251,7 +266,7 @@ pub async fn create_branch_inner(
                 parent_pid: parent_handle.as_ref().map(|h| h.pid),
                 parent_state,
                 strategy: to_clone_strategy(strategy),
-                ephemeral_tuning: true,
+                ephemeral_tuning: !durable,
                 wal_level: engine_wal_level,
             })
             .await
@@ -288,8 +303,8 @@ pub async fn create_branch_inner(
         r#"INSERT INTO branches
            (id, project_id, parent_branch_id, slug, name, is_root, slot_id, status, clone_strategy,
             backend_port, last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,
-            expires_at, last_active_at, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, $10, NULL, 0, $11, $12, $13, $13, $13)
+            expires_at, last_active_at, created_at, updated_at, durable)
+           VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, $10, NULL, 0, $11, $12, $13, $13, $13, $14)
            RETURNING *"#,
         branch_id,
         project.id,
@@ -303,7 +318,8 @@ pub async fn create_branch_inner(
         create_ms,
         auto_scale,
         expires_at,
-        now
+        now,
+        durable
     )
     .fetch_one(&state.db)
     .await?;
@@ -363,6 +379,7 @@ pub async fn create_branch_inner(
 }
 
 pub async fn freeze(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<BranchView> {
+    require_auth(&ctx).await?;
     let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, input.id)
         .fetch_optional(&ctx.state.db)
         .await?
@@ -411,6 +428,7 @@ pub async fn freeze(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<Branc
 }
 
 pub async fn wake(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<WakeBranchOutput> {
+    require_auth(&ctx).await?;
     let started = std::time::Instant::now();
     let _port = ensure_branch_running(&ctx.state, input.id)
         .await
@@ -424,6 +442,7 @@ pub async fn wake(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<WakeBra
 }
 
 pub async fn stop(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<BranchView> {
+    require_auth(&ctx).await?;
     let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, input.id)
         .fetch_optional(&ctx.state.db)
         .await?
@@ -472,7 +491,16 @@ pub async fn stop(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<BranchV
 }
 
 pub async fn reset(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<ResetBranchOutput> {
+    let actor = require_auth(&ctx).await?;
     let out = reset_branch_inner(&ctx.state, input.id).await?;
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "branches.reset",
+        &out.branch.branch.slug,
+        None,
+    )
+    .await;
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["branches", "system"]);
     }
@@ -529,7 +557,7 @@ pub async fn reset_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<
             parent_pid: parent_handle.as_ref().map(|h| h.pid),
             parent_state,
             strategy: velo_core::CloneStrategy::WarmStandby,
-            ephemeral_tuning: true,
+            ephemeral_tuning: !branch.durable,
             wal_level: engine_wal_level,
         })
         .await
@@ -614,6 +642,7 @@ pub async fn update_expiry(
     ctx: Ctx<AppState>,
     input: UpdateBranchExpiryInput,
 ) -> RpcResult<BranchView> {
+    require_auth(&ctx).await?;
     let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, input.id)
         .fetch_optional(&ctx.state.db)
         .await?
@@ -640,6 +669,7 @@ pub async fn set_protected(
     ctx: Ctx<AppState>,
     input: SetBranchProtectedInput,
 ) -> RpcResult<BranchView> {
+    let actor = require_auth(&ctx).await?;
     let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, input.id)
         .fetch_optional(&ctx.state.db)
         .await?
@@ -655,6 +685,62 @@ pub async fn set_protected(
     .execute(&ctx.state.db)
     .await?;
 
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "branches.set_protected",
+        &branch.slug,
+        Some(&format!("protected={}", input.protected)),
+    )
+    .await;
+
+    if let Some(rt) = ctx.realtime() {
+        rt.invalidate("branches");
+    }
+    build_branch_view(&ctx.state, branch.id).await
+}
+
+pub async fn set_durable(
+    ctx: Ctx<AppState>,
+    input: SetBranchDurableInput,
+) -> RpcResult<BranchView> {
+    let actor = require_auth(&ctx).await?;
+    let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, input.id)
+        .fetch_optional(&ctx.state.db)
+        .await?
+        .ok_or_else(|| RpcError::not_found("branch not found"))?;
+    ensure!(
+        !branch.is_root || input.durable,
+        "root branches always run with full Postgres durability"
+    );
+
+    let now = Utc::now();
+    sqlx::query!(
+        r#"UPDATE branches SET durable = $1, updated_at = $2 WHERE id = $3"#,
+        input.durable,
+        now,
+        branch.id
+    )
+    .execute(&ctx.state.db)
+    .await?;
+
+    // If the branch is currently running, restart it cleanly so `fsync` takes effect immediately.
+    if let Some(h) = ctx.state.engine.get_handle(&branch.id.to_string())
+        && h.state == BranchLifecycleState::Running
+    {
+        let _ = ctx.state.engine.stop_branch(&branch.id.to_string()).await;
+        let _ = ensure_branch_running(&ctx.state, branch.id).await;
+    }
+
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "branches.set_durable",
+        &branch.slug,
+        Some(&format!("durable={}", input.durable)),
+    )
+    .await;
+
     if let Some(rt) = ctx.realtime() {
         rt.invalidate("branches");
     }
@@ -662,7 +748,15 @@ pub async fn set_protected(
 }
 
 pub async fn delete(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<DeleteBranchOutput> {
+    let actor = require_auth(&ctx).await?;
+    let slug = sqlx::query_scalar!(r#"SELECT slug FROM branches WHERE id = $1"#, input.id)
+        .fetch_optional(&ctx.state.db)
+        .await?
+        .unwrap_or_else(|| input.id.to_string());
     let deleted = delete_branch_inner(&ctx.state, input.id).await?;
+    if deleted {
+        record_audit(&ctx.state.db, &actor, "branches.delete", &slug, None).await;
+    }
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["branches", "projects", "snapshots", "system"]);
     }
@@ -735,6 +829,7 @@ pub async fn delete_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult
 }
 
 pub async fn events(ctx: Ctx<AppState>, input: ListEventsInput) -> RpcResult<ListEventsOutput> {
+    require_auth(&ctx).await?;
     let limit = input.limit.unwrap_or(30).clamp(1, 200);
     let events = match (input.project_id, input.branch_id) {
         (_, Some(bid)) => {

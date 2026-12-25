@@ -112,6 +112,8 @@ pub struct ComputeConfig {
     pub shared_buffers: String,
     /// Optional custom max_connections (e.g. 64).
     pub max_connections: u32,
+    /// Optional work_mem override (e.g. "8MB").
+    pub work_mem: Option<String>,
     /// Optional streaming replication primary conninfo (for warm standby clones).
     pub primary_conninfo: Option<String>,
     /// Optional local WAL archive directory (enables `archive_mode=on` for continuous PITR).

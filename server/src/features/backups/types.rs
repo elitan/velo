@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 use velo_core::PhaseTimings;
+use velo_engine::ArchiverStats;
 
 use crate::db::{Backup, BackupKind, BackupPolicy};
 use crate::features::branches::types::BranchView;
@@ -67,6 +68,26 @@ pub struct BackupStatusOutput {
     pub total_compressed_bytes: i64,
     pub total_logical_bytes: i64,
     pub latest_backup_at: Option<DateTime<Utc>>,
+    pub s3_credentials_configured: bool,
+    pub archiver: Option<ArchiverStats>,
+    pub disk_available_bytes: Option<u64>,
+    pub disk_used_percent: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TestS3Output {
+    pub ok: bool,
+    pub message: String,
+    pub object_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyBackupOutput {
+    pub valid: bool,
+    pub sha256: String,
+    pub verified_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

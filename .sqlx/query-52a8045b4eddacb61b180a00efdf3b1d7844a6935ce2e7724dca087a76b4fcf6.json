@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT b.project_id, b.slot_id, b.is_root, p.wal_level AS \"wal_level: ProjectWalLevel\"\n               FROM branches b\n               JOIN projects p ON p.id = b.project_id\n               WHERE b.id = $1",
+  "query": "SELECT b.project_id, b.slot_id, b.is_root, b.durable, p.wal_level AS \"wal_level: ProjectWalLevel\"\n               FROM branches b\n               JOIN projects p ON p.id = b.project_id\n               WHERE b.id = $1",
   "describe": {
     "columns": [
       {
@@ -37,8 +37,19 @@
         }
       },
       {
-        "name": "wal_level: ProjectWalLevel",
+        "name": "durable",
         "ordinal": 3,
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "durable"
+          }
+        }
+      },
+      {
+        "name": "wal_level: ProjectWalLevel",
+        "ordinal": 4,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -55,8 +66,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "2bc166366ec94c79d76e31b99e7ed34f0ea92a1c7d8357c89adc3ba6b738a5cf"
+  "hash": "52a8045b4eddacb61b180a00efdf3b1d7844a6935ce2e7724dca087a76b4fcf6"
 }

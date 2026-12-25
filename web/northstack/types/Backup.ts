@@ -6,4 +6,4 @@ import type { BackupStorage } from "./BackupStorage";
 /**
  * Portable compressed full backups stored for months or years and usable as PITR base anchors.
  */
-export type Backup = { id: string, projectId: string, branchId: string | null, branchSlug: string, name: string, kind: BackupKind, status: BackupStatus, storageBackend: BackupStorage, logicalBytes: number, compressedBytes: number, walLsn: string | null, durationMs: number, pinned: boolean, errorMessage: string | null, expiresAt: string | null, createdAt: string, };
+export type Backup = { id: string, projectId: string, branchId: string | null, branchSlug: string, name: string, kind: BackupKind, status: BackupStatus, storageBackend: BackupStorage, logicalBytes: number, compressedBytes: number, walLsn: string | null, durationMs: number, pinned: boolean, errorMessage: string | null, expiresAt: string | null, createdAt: string, sha256: string | null, s3Key: string | null, verifiedAt: string | null, };

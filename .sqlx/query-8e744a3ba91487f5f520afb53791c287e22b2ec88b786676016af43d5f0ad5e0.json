@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "INSERT INTO backups\n           (id, project_id, branch_id, branch_slug, name, kind, status, storage_backend,\n            archive_path, logical_bytes, compressed_bytes, wal_lsn, duration_ms, pinned,\n            error_message, expires_at, created_at)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, $15, $16)\n           RETURNING *",
+  "query": "INSERT INTO backups\n           (id, project_id, branch_id, branch_slug, name, kind, status, storage_backend,\n            archive_path, logical_bytes, compressed_bytes, wal_lsn, duration_ms, pinned,\n            error_message, expires_at, created_at, sha256, s3_key, verified_at)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, $15, $16, $17, $18, $19)\n           RETURNING *",
   "describe": {
     "columns": [
       {
@@ -189,10 +189,43 @@
             "name": "created_at"
           }
         }
+      },
+      {
+        "name": "sha256",
+        "ordinal": 17,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "name": "s3_key",
+        "ordinal": 18,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "s3_key"
+          }
+        }
+      },
+      {
+        "name": "verified_at",
+        "ordinal": 19,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "verified_at"
+          }
+        }
       }
     ],
     "parameters": {
-      "Right": 16
+      "Right": 19
     },
     "nullable": [
       false,
@@ -211,8 +244,11 @@
       false,
       true,
       true,
-      false
+      false,
+      true,
+      true,
+      true
     ]
   },
-  "hash": "373442248a76a0f0de02655402bf4df9d212d5255baef945b54c917aa159c50d"
+  "hash": "8e744a3ba91487f5f520afb53791c287e22b2ec88b786676016af43d5f0ad5e0"
 }

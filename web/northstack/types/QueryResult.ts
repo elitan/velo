@@ -3,4 +3,4 @@
 /**
  * Output of an arbitrary SQL query executed against a branch.
  */
-export type QueryResult = { columns: Array<string>, rows: Array<Array<string | null>>, row_count: number, command: string, duration_ms: number, };
+export type QueryResult = { columns: Array<string>, rows: Array<Array<string | null>>, row_count: number, truncated: boolean, command: string, duration_ms: number, };

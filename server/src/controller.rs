@@ -53,7 +53,7 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
 
         // Tier-2 cold wake path: start cleanly stopped PGDATA slot (~20ms!)
         let row = sqlx::query!(
-            r#"SELECT b.project_id, b.slot_id, b.is_root, p.wal_level AS "wal_level: ProjectWalLevel"
+            r#"SELECT b.project_id, b.slot_id, b.is_root, b.durable, p.wal_level AS "wal_level: ProjectWalLevel"
                FROM branches b
                JOIN projects p ON p.id = b.project_id
                WHERE b.id = $1"#,
@@ -73,12 +73,13 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
             None
         };
 
+        let ephemeral = !row.is_root && !row.durable;
         let (handle, wake_ms) = self
             .engine
             .start_existing_branch_with_wal(
                 branch_id_str,
                 &row.slot_id,
-                !row.is_root,
+                ephemeral,
                 wal_dir,
                 to_wal_level(row.wal_level),
             )

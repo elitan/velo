@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "INSERT INTO branches\n           (id, project_id, parent_branch_id, slug, name, is_root, slot_id, status, clone_strategy,\n            backend_port, last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,\n            expires_at, last_active_at, created_at, updated_at)\n           VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, $10, NULL, 0, $11, $12, $13, $13, $13)\n           RETURNING *",
+  "query": "INSERT INTO branches\n           (id, project_id, parent_branch_id, slug, name, is_root, slot_id, status, clone_strategy,\n            backend_port, last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,\n            expires_at, last_active_at, created_at, updated_at, durable)\n           VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, $10, NULL, 0, $11, $12, $13, $13, $13, $14)\n           RETURNING *",
   "describe": {
     "columns": [
       {
@@ -211,10 +211,21 @@
             "name": "protected"
           }
         }
+      },
+      {
+        "name": "durable",
+        "ordinal": 19,
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "durable"
+          }
+        }
       }
     ],
     "parameters": {
-      "Right": 13
+      "Right": 14
     },
     "nullable": [
       false,
@@ -235,8 +246,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "2b55137edb0a7dd4d813f94d9f510177aed00179eb2c7318f38d0024df6cc2c9"
+  "hash": "1d3fb966c96f73d3dd03203f74dd6475030193d1639de4e8309d3179f3277123"
 }

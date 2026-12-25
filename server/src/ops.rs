@@ -1,5 +1,7 @@
 //! Shared control-plane orchestration bridging SQLite, `VeloEngine`, and `velo-proxy`.
 
+use std::collections::HashSet;
+
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -49,10 +51,16 @@ pub fn build_connection_info(
     let encoded_route = route_key.replace('/', "%2F");
     let host = &config.proxy_host;
     let port = config.proxy_port;
-    let uri =
-        format!("postgresql://postgres%40{encoded_route}@{host}:{port}/{database}?sslmode=disable");
+    let sslmode = if config.proxy_tls_enabled() {
+        "require"
+    } else {
+        "disable"
+    };
+    let uri = format!(
+        "postgresql://postgres%40{encoded_route}@{host}:{port}/{database}?sslmode={sslmode}"
+    );
     let neon_uri = format!(
-        "postgresql://postgres@{host}:{port}/{database}?sslmode=disable&options=endpoint%3D{encoded_route}"
+        "postgresql://postgres@{host}:{port}/{database}?sslmode={sslmode}&options=endpoint%3D{encoded_route}"
     );
     let psql_command = format!("psql \"{uri}\"");
     BranchConnectionInfo {
@@ -190,12 +198,13 @@ pub async fn ensure_branch_running(state: &AppState, branch_id: Uuid) -> Result<
         None
     };
 
+    let ephemeral = !branch.is_root && !branch.durable;
     let (handle, wake_ms) = state
         .engine
         .start_existing_branch_with_wal(
             &bid,
             &branch.slot_id,
-            !branch.is_root,
+            ephemeral,
             wal_dir,
             to_wal_level(wal_level),
         )
@@ -428,6 +437,32 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
                 state.routes.upsert(route);
             }
         }
+    }
+
+    // Garbage-collect any orphaned slot/snapshot directories left behind by a prior crash.
+    let live_slots: HashSet<String> = sqlx::query_scalar!(r#"SELECT slot_id FROM branches"#)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let live_snapshots: HashSet<String> = sqlx::query_scalar!(r#"SELECT slot_id FROM snapshots"#)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let gc = state
+        .engine
+        .gc_orphan_storage(&live_slots, &live_snapshots)
+        .await;
+    if gc.removed_slots > 0 || gc.removed_snapshots > 0 {
+        tracing::info!(
+            removed_slots = gc.removed_slots,
+            removed_snapshots = gc.removed_snapshots,
+            reclaimed_bytes = gc.reclaimed_bytes,
+            "reclaimed orphaned branch/snapshot storage on startup"
+        );
     }
 
     Ok(())

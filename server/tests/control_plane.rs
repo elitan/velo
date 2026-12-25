@@ -311,7 +311,8 @@ async fn project_wal_level_logical_inherited_and_updates_live_branches() {
             &json!({
                 "branchId": logical_proj.root_branch.id,
                 "sql": "CREATE TABLE items (id SERIAL PRIMARY KEY, name TEXT); \
-                        CREATE PUBLICATION items_pub FOR TABLE items;"
+                        CREATE PUBLICATION items_pub FOR TABLE items;",
+                "confirmProtectedWrite": true
             }),
         )
         .await
@@ -322,7 +323,8 @@ async fn project_wal_level_logical_inherited_and_updates_live_branches() {
             "explorer.runSql",
             &json!({
                 "branchId": logical_proj.root_branch.id,
-                "sql": "SELECT pg_create_logical_replication_slot('parent_slot', 'pgoutput');"
+                "sql": "SELECT pg_create_logical_replication_slot('parent_slot', 'pgoutput');",
+                "confirmProtectedWrite": true
             }),
         )
         .await
