@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT branch_id, COUNT(*) AS \"count!: i64\" FROM snapshots GROUP BY branch_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "branch_id",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "snapshots",
+            "name": "branch_id"
+          }
+        }
+      },
+      {
+        "name": "count!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "8109c6e13da7d289f60b853442e5c3c61d5a4a33dc63dfa4bb021b2738a17d94"
+}

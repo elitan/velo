@@ -1,0 +1,278 @@
+import { useState, type FormEvent } from "react";
+import {
+  api,
+  navigate,
+  refresh,
+  type BranchCloneStrategy,
+  type BranchView,
+  type Snapshot,
+} from "northstack";
+import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { describePhases, formatDateTime, formatMs, previewSlug } from "@/lib/format";
+import { cn } from "@/lib/utils";
+import { FormError } from "./confirm-dialog";
+import { TTL_PRESETS } from "./expiry-dialog";
+import { StatusDot } from "./status";
+
+const STRATEGIES: Array<{
+  value: BranchCloneStrategy;
+  label: string;
+  typical: string;
+  detail: string;
+}> = [
+  {
+    value: "warm_standby",
+    label: "Warm standby",
+    typical: "~22 ms",
+    detail: "Promotes a replica that is already streaming. No staleness.",
+  },
+  {
+    value: "checkpoint_cow",
+    label: "Checkpoint COW",
+    typical: "~70 ms",
+    detail: "Checkpoints the parent, clones its files, then boots.",
+  },
+  {
+    value: "crash_cow",
+    label: "Crash COW",
+    typical: "skips checkpoint",
+    detail: "Clones live files as they are and replays WAL on boot.",
+  },
+];
+
+const NO_TTL = "none";
+
+export function CreateBranchDialog({
+  projectId,
+  parentId,
+  snapshot,
+  open,
+  onOpenChange,
+}: {
+  projectId: string;
+  parentId?: string;
+  snapshot?: Snapshot;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const branches = api.branches.list
+    .useQuery({})
+    .branches.filter((b) => b.branch.projectId === projectId);
+  const root = branches.find((b) => b.branch.isRoot);
+
+  const [name, setName] = useState("");
+  const [parent, setParent] = useState(parentId ?? root?.branch.id ?? "");
+  const [strategy, setStrategy] = useState<BranchCloneStrategy>("warm_standby");
+  const [ttl, setTtl] = useState(NO_TTL);
+  const [autoScaleToZero, setAutoScaleToZero] = useState(true);
+
+  const create = api.branches.create.useMutation({
+    onSuccess: async ({ branch, timings }) => {
+      await refresh();
+      onOpenChange(false);
+      navigate(`/branches/${branch.branch.id}`);
+      toast.success(
+        `Created ${branch.branch.slug} in ${formatMs(timings.total_ms)} via ${timings.strategy}`,
+        { description: describePhases(timings) },
+      );
+    },
+  });
+
+  const slug = previewSlug(name);
+  const selectedParent = branches.find((b) => b.branch.id === parent);
+  const snapshotOwner = branches.find((b) => b.branch.id === snapshot?.branchId);
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    const options = {
+      projectId,
+      name: name.trim(),
+      ttlHours: ttl === NO_TTL ? undefined : Number(ttl),
+      autoScaleToZero,
+    };
+    create.mutate(
+      snapshot
+        ? { ...options, fromSnapshotId: snapshot.id }
+        : { ...options, parentBranchId: parent || undefined, strategy },
+    );
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
+        <form onSubmit={submit} className="flex min-w-0 flex-col gap-5">
+          <DialogHeader>
+            <DialogTitle className="text-base">
+              {snapshot ? "Branch from snapshot" : "Create branch"}
+            </DialogTitle>
+            <DialogDescription>
+              {snapshot
+                ? `A new branch with ${snapshotOwner?.branch.slug ?? "the branch"} as it was at ${formatDateTime(snapshot.createdAt)}.`
+                : "A writable copy of the parent. Storage is shared until you change something."}
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="flex flex-col gap-2">
+            <Label htmlFor="branch-name">Name</Label>
+            <Input
+              id="branch-name"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              placeholder="feat-checkout"
+              maxLength={63}
+              autoComplete="off"
+              spellCheck={false}
+              autoFocus
+              required
+            />
+            {slug !== "" && slug !== name ? (
+              <p className="text-xs text-muted-foreground">
+                Connects as <span className="font-mono text-foreground">{slug}</span>
+              </p>
+            ) : null}
+          </div>
+
+          {snapshot ? (
+            <div className="flex items-center justify-between gap-4 rounded-md border bg-muted/40 px-3 py-2 text-sm">
+              <span className="truncate font-mono text-xs">{snapshot.name}</span>
+              <span className="font-mono text-xs whitespace-nowrap text-muted-foreground tabular-nums">
+                clean clone ~28 ms
+              </span>
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="branch-parent">Parent</Label>
+                <Select value={parent} onValueChange={setParent}>
+                  <SelectTrigger id="branch-parent" className="w-full">
+                    <SelectValue placeholder="Choose a parent branch" />
+                  </SelectTrigger>
+                  <SelectContent position="popper">
+                    {branches.map(({ branch }) => (
+                      <SelectItem key={branch.id} value={branch.id}>
+                        <StatusDot status={branch.status} />
+                        {branch.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <StrategyPicker value={strategy} onChange={setStrategy} parent={selectedParent} />
+            </>
+          )}
+
+          <div className="grid gap-5 sm:grid-cols-2">
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="branch-ttl">Delete after</Label>
+              <Select value={ttl} onValueChange={setTtl}>
+                <SelectTrigger id="branch-ttl" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent position="popper">
+                  <SelectItem value={NO_TTL}>Never</SelectItem>
+                  {TTL_PRESETS.map(({ label, hours }) => (
+                    <SelectItem key={label} value={String(hours)}>
+                      {label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <Label htmlFor="branch-scale">Scale to zero</Label>
+                <p id="branch-scale-hint" className="mt-1 text-xs text-muted-foreground">
+                  Freeze, then stop, when idle.
+                </p>
+              </div>
+              <Switch
+                id="branch-scale"
+                aria-describedby="branch-scale-hint"
+                checked={autoScaleToZero}
+                onCheckedChange={setAutoScaleToZero}
+              />
+            </div>
+          </div>
+
+          <FormError message={create.error?.message} />
+          <DialogFooter>
+            <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" size="sm" disabled={create.isPending || name.trim() === ""}>
+              {create.isPending ? "Creating…" : "Create branch"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function StrategyPicker({
+  value,
+  onChange,
+  parent,
+}: {
+  value: BranchCloneStrategy;
+  onChange: (value: BranchCloneStrategy) => void;
+  parent: BranchView | undefined;
+}) {
+  const noStandby = value === "warm_standby" && parent && !parent.warmStandbyReady;
+  return (
+    <fieldset className="flex min-w-0 flex-col gap-2">
+      <legend className="mb-2 text-sm leading-none font-medium">Clone strategy</legend>
+      <RadioGroup
+        value={value}
+        onValueChange={(next) => onChange(next as BranchCloneStrategy)}
+        className="gap-0 divide-y overflow-hidden rounded-md border"
+      >
+        {STRATEGIES.map((option) => (
+          <Label
+            key={option.value}
+            htmlFor={`strategy-${option.value}`}
+            className={cn(
+              "grid cursor-pointer grid-cols-[auto_1fr_auto] items-start gap-x-3 gap-y-1 px-3 py-2.5 font-normal transition-colors hover:bg-accent/50",
+              option.value === value && "bg-accent/70",
+            )}
+          >
+            <RadioGroupItem id={`strategy-${option.value}`} value={option.value} />
+            <span className="text-sm leading-4 font-medium">{option.label}</span>
+            <span className="font-mono text-xs leading-4 text-muted-foreground tabular-nums">
+              {option.typical}
+            </span>
+            <span className="col-span-2 col-start-2 text-xs leading-snug text-muted-foreground">
+              {option.detail}
+            </span>
+          </Label>
+        ))}
+      </RadioGroup>
+      {noStandby ? (
+        <p className="text-xs text-warn">
+          No standby is streaming from {parent.branch.slug} right now, so this falls back to a file
+          clone.
+        </p>
+      ) : null}
+    </fieldset>
+  );
+}

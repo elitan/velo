@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT project_id, slot_id, is_root FROM branches WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "name": "project_id",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "name": "slot_id",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "slot_id"
+          }
+        }
+      },
+      {
+        "name": "is_root",
+        "ordinal": 2,
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "is_root"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "1e1c11eb31dc01f32347c60059fde54596b9a33aec7a9537e7aa9ee073ad633b"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO branch_events\n           (id, project_id, branch_id, branch_slug, event_type, strategy, duration_ms, detail, created_at)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 9
+    },
+    "nullable": []
+  },
+  "hash": "20950e09dd68cf7d38703cfcd9300d3a8af4c9991ca9d0ba57620eb39a6d2bc3"
+}

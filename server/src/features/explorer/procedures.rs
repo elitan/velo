@@ -1,0 +1,91 @@
+use std::time::Duration;
+
+use northstack::{Ctx, RpcResult, ensure};
+use velo_engine::{execute_sql, get_table_rows, list_databases, list_schemas, list_tables};
+
+use super::types::*;
+use crate::AppState;
+use crate::errors::map_velo_err;
+use crate::ops::ensure_branch_running;
+
+pub async fn metadata(
+    ctx: Ctx<AppState>,
+    input: ExplorerMetadataInput,
+) -> RpcResult<ExplorerMetadataOutput> {
+    let port = ensure_branch_running(&ctx.state, input.branch_id)
+        .await
+        .map_err(map_velo_err)?;
+
+    let databases = list_databases(port).await.map_err(map_velo_err)?;
+    let selected_database = input
+        .database
+        .filter(|d| databases.contains(d))
+        .or_else(|| {
+            if databases.iter().any(|d| d == "postgres") {
+                Some("postgres".to_string())
+            } else {
+                databases.first().cloned()
+            }
+        })
+        .unwrap_or_else(|| "postgres".to_string());
+
+    let schemas = list_schemas(port, &selected_database)
+        .await
+        .map_err(map_velo_err)?;
+    let selected_schema = input
+        .schema
+        .filter(|s| schemas.contains(s))
+        .or_else(|| {
+            if schemas.iter().any(|s| s == "public") {
+                Some("public".to_string())
+            } else {
+                schemas.first().cloned()
+            }
+        })
+        .unwrap_or_else(|| "public".to_string());
+
+    let tables = list_tables(port, &selected_database, &selected_schema)
+        .await
+        .map_err(map_velo_err)?;
+
+    Ok(ExplorerMetadataOutput {
+        databases,
+        selected_database,
+        schemas,
+        selected_schema,
+        tables,
+    })
+}
+
+pub async fn rows(ctx: Ctx<AppState>, input: ExplorerRowsInput) -> RpcResult<ExplorerRowsOutput> {
+    let port = ensure_branch_running(&ctx.state, input.branch_id)
+        .await
+        .map_err(map_velo_err)?;
+    let page = get_table_rows(
+        port,
+        &input.database,
+        &input.schema,
+        &input.table,
+        input.offset.unwrap_or(0),
+        input.limit.unwrap_or(50),
+    )
+    .await
+    .map_err(map_velo_err)?;
+    Ok(page)
+}
+
+pub async fn run_sql(ctx: Ctx<AppState>, input: RunSqlInput) -> RpcResult<RunSqlOutput> {
+    let sql = input.sql.trim();
+    ensure!(!sql.is_empty(), "SQL query cannot be empty");
+    ensure!(sql.len() <= 200_000, "SQL query is too large");
+
+    let port = ensure_branch_running(&ctx.state, input.branch_id)
+        .await
+        .map_err(map_velo_err)?;
+    let db = input.database.as_deref().unwrap_or("postgres");
+
+    let result = execute_sql(port, db, sql, Duration::from_secs(30))
+        .await
+        .map_err(map_velo_err)?;
+    Ok(RunSqlOutput { result })
+}

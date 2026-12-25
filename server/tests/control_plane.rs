@@ -1,0 +1,273 @@
+//! End-to-end HTTP control-plane integration tests through the real `northstack` router
+//! backed by real PostgreSQL 18 branches via `velo-engine` and `velo-proxy`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use northstack::Realtime;
+use northstack::testing::{Client, TestDb};
+use serde_json::json;
+use tempfile::TempDir;
+use velo_engine::{EngineConfig, VeloEngine};
+use velo_proxy::BranchRouteTable;
+
+use server::features::api_keys::types::CreateApiKeyOutput;
+use server::features::branches::types::{
+    CreateBranchOutput, ListBranchesOutput, ResetBranchOutput,
+};
+use server::features::explorer::types::{ExplorerMetadataOutput, ExplorerRowsOutput, RunSqlOutput};
+use server::features::projects::types::{CreateProjectOutput, ListProjectsOutput};
+use server::features::snapshots::types::{CreateSnapshotOutput, RollbackSnapshotOutput};
+use server::features::system::types::{BenchmarkResult, SystemOverview};
+use server::{AppState, MIGRATOR, VeloRuntimeConfig};
+
+struct Harness {
+    _db: TestDb,
+    _tmp: TempDir,
+    engine: Arc<VeloEngine>,
+    client: Client,
+}
+
+async fn setup() -> Harness {
+    let db = northstack::testing::db(&MIGRATOR).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(VeloEngine::new(EngineConfig::new(tmp.path())).unwrap());
+    let routes = Arc::new(BranchRouteTable::new());
+    let realtime = Realtime::new().allow_anonymous();
+    let state = AppState::new(
+        db.pool(),
+        Arc::clone(&engine),
+        routes,
+        realtime.clone(),
+        VeloRuntimeConfig::default(),
+    );
+    let router =
+        server::build_with_realtime(realtime).router(state, db.pool(), Duration::from_secs(30));
+    Harness {
+        _db: db,
+        _tmp: tmp,
+        engine,
+        client: Client::new(router),
+    }
+}
+
+#[tokio::test]
+async fn full_branching_snapshot_sql_and_benchmark_lifecycle() {
+    let h = setup().await;
+
+    // 1. Create a project with demo seed data -> creates root `main` branch
+    let proj: CreateProjectOutput = h
+        .client
+        .call(
+            "projects.create",
+            &json!({ "name": "Acme DB", "seedDemoData": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proj.project.slug, "acme-db");
+    assert_eq!(proj.root_branch.slug, "main");
+
+    let projects: ListProjectsOutput = h.client.call("projects.list", &()).await.unwrap();
+    assert_eq!(projects.projects.len(), 1);
+
+    // 2. Branch `feat-billing` from `main`
+    let created: CreateBranchOutput = h
+        .client
+        .call(
+            "branches.create",
+            &json!({
+                "projectId": proj.project.id,
+                "name": "feat-billing",
+                "ttlHours": 24
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.branch.branch.slug, "feat-billing");
+    assert!(created.timings.total_ms < 5000.0);
+
+    // 3. Explore metadata, browse rows, and run SQL on `feat-billing`
+    let meta: ExplorerMetadataOutput = h
+        .client
+        .call(
+            "explorer.metadata",
+            &json!({ "branchId": created.branch.branch.id }),
+        )
+        .await
+        .unwrap();
+    assert!(meta.tables.iter().any(|t| t.name == "workspaces"));
+
+    let rows: ExplorerRowsOutput = h
+        .client
+        .call(
+            "explorer.rows",
+            &json!({
+                "branchId": created.branch.branch.id,
+                "database": "postgres",
+                "schema": "public",
+                "table": "workspaces"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.rows.len(), 3);
+
+    // 3b. Regular PostgreSQL VIEWs (no ctid column) also open cleanly in table browser
+    let _: RunSqlOutput = h
+        .client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": created.branch.branch.id,
+                "sql": "CREATE VIEW pro_workspaces AS SELECT id, slug FROM workspaces WHERE plan = 'pro';"
+            }),
+        )
+        .await
+        .unwrap();
+    let view_rows: ExplorerRowsOutput = h
+        .client
+        .call(
+            "explorer.rows",
+            &json!({
+                "branchId": created.branch.branch.id,
+                "database": "postgres",
+                "schema": "public",
+                "table": "pro_workspaces"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(view_rows.rows.len(), 2);
+
+    // 4. Snapshot `feat-billing`, mutate data destructively, then rollback!
+    let snap: CreateSnapshotOutput = h
+        .client
+        .call(
+            "snapshots.create",
+            &json!({
+                "branchId": created.branch.branch.id,
+                "name": "before-migration"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap.snapshot.name, "before-migration");
+
+    let _drop: RunSqlOutput = h
+        .client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": created.branch.branch.id,
+                "sql": "DELETE FROM workspaces;"
+            }),
+        )
+        .await
+        .unwrap();
+
+    let after_delete: RunSqlOutput = h
+        .client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": created.branch.branch.id,
+                "sql": "SELECT count(*) FROM workspaces;"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_delete.result.rows[0][0].as_deref(), Some("0"));
+
+    let rolled: RollbackSnapshotOutput = h
+        .client
+        .call(
+            "snapshots.rollback",
+            &json!({
+                "branchId": created.branch.branch.id,
+                "snapshotId": snap.snapshot.id
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(rolled.rolled_back);
+
+    let after_rollback: RunSqlOutput = h
+        .client
+        .call(
+            "explorer.runSql",
+            &json!({
+                "branchId": created.branch.branch.id,
+                "sql": "SELECT count(*) FROM workspaces;"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_rollback.result.rows[0][0].as_deref(), Some("3"));
+
+    // 5. Tier-1 Freeze -> Wake -> Tier-2 Stop -> Reset from parent
+    let _: serde_json::Value = h
+        .client
+        .call(
+            "branches.freeze",
+            &json!({ "id": created.branch.branch.id }),
+        )
+        .await
+        .unwrap();
+    let _: serde_json::Value = h
+        .client
+        .call("branches.wake", &json!({ "id": created.branch.branch.id }))
+        .await
+        .unwrap();
+    let _: serde_json::Value = h
+        .client
+        .call("branches.stop", &json!({ "id": created.branch.branch.id }))
+        .await
+        .unwrap();
+
+    let reset: ResetBranchOutput = h
+        .client
+        .call("branches.reset", &json!({ "id": created.branch.branch.id }))
+        .await
+        .unwrap();
+    assert_eq!(reset.branch.branch.slug, "feat-billing");
+
+    // 6. API keys + System overview + Interactive Benchmark
+    let key: CreateApiKeyOutput = h
+        .client
+        .call("apiKeys.create", &json!({ "name": "GitHub Actions" }))
+        .await
+        .unwrap();
+    assert!(key.token.starts_with("velo_"));
+
+    let overview: SystemOverview = h.client.call("system.overview", &()).await.unwrap();
+    assert_eq!(overview.project_count, 1);
+    assert_eq!(overview.branch_count, 2);
+
+    let bench: BenchmarkResult = h
+        .client
+        .call(
+            "system.runBenchmark",
+            &json!({ "projectId": proj.project.id }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bench.steps.len(), 6);
+
+    // 7. Cleanly delete branch
+    let _: serde_json::Value = h
+        .client
+        .call(
+            "branches.delete",
+            &json!({ "id": created.branch.branch.id }),
+        )
+        .await
+        .unwrap();
+    let remaining: ListBranchesOutput = h
+        .client
+        .call("branches.list", &json!({ "projectId": proj.project.id }))
+        .await
+        .unwrap();
+    assert_eq!(remaining.branches.len(), 1);
+
+    h.engine.shutdown_all().await;
+}

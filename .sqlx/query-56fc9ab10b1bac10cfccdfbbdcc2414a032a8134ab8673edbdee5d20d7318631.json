@@ -1,0 +1,110 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO snapshots (id, project_id, branch_id, name, slot_id, capture_ms, logical_bytes, created_at)\n           VALUES ($1, $2, $3, $4, $5, $6, 0, $7)\n           RETURNING *",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "snapshots",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "project_id",
+        "ordinal": 1,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "snapshots",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "name": "branch_id",
+        "ordinal": 2,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "snapshots",
+            "name": "branch_id"
+          }
+        }
+      },
+      {
+        "name": "name",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "snapshots",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "slot_id",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "snapshots",
+            "name": "slot_id"
+          }
+        }
+      },
+      {
+        "name": "capture_ms",
+        "ordinal": 5,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "snapshots",
+            "name": "capture_ms"
+          }
+        }
+      },
+      {
+        "name": "logical_bytes",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "snapshots",
+            "name": "logical_bytes"
+          }
+        }
+      },
+      {
+        "name": "created_at",
+        "ordinal": 7,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "snapshots",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "56fc9ab10b1bac10cfccdfbbdcc2414a032a8134ab8673edbdee5d20d7318631"
+}

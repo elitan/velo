@@ -1,6 +1,0 @@
-[test]
-# Default timeout for server and manager tests.
-timeout = 60000
-
-# Hook timeout for setup and cleanup.
-hookTimeout = 30000
