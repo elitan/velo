@@ -435,6 +435,8 @@ impl CompiledExpr {
             CompiledExpr::Neg(a) => match a.eval_val(row)? {
                 Value::Int64(n) => Ok(Value::Int64(-n)),
                 Value::Float64(f) => Ok(Value::Float64(-f)),
+                Value::Numeric(n) => Ok(Value::Numeric(n.neg())),
+                Value::Interval(iv) => Ok(Value::Interval(iv.neg())),
                 _ => Ok(Value::Null),
             },
             CompiledExpr::IsNull { expr, negated } => {
@@ -545,6 +547,76 @@ fn arith_val(a: Value, b: Value, op: BinaryOp) -> SqlResult<Value> {
             }
             _ => Value::Null,
         }),
+        (Value::Numeric(x), Value::Numeric(y)) => match op {
+            BinaryOp::Add => Ok(Value::Numeric(x.add(&y))),
+            BinaryOp::Sub => Ok(Value::Numeric(x.sub(&y))),
+            BinaryOp::Mul => Ok(Value::Numeric(x.mul(&y))),
+            BinaryOp::Div => Ok(Value::Numeric(x.div(&y)?)),
+            _ => Ok(Value::Null),
+        },
+        (Value::Numeric(x), Value::Int64(y)) => {
+            let yn = crate::numeric::PgNumeric::from_i64(y);
+            arith_val(Value::Numeric(x), Value::Numeric(yn), op)
+        }
+        (Value::Int64(x), Value::Numeric(y)) => {
+            let xn = crate::numeric::PgNumeric::from_i64(x);
+            arith_val(Value::Numeric(xn), Value::Numeric(y), op)
+        }
+        (Value::Interval(a), Value::Interval(b)) => match op {
+            BinaryOp::Add => Ok(Value::Interval(a.add(b))),
+            BinaryOp::Sub => Ok(Value::Interval(a.sub(b))),
+            _ => Ok(Value::Null),
+        },
+        (Value::Interval(iv), Value::Int64(n)) | (Value::Int64(n), Value::Interval(iv))
+            if op == BinaryOp::Mul =>
+        {
+            Ok(Value::Interval(iv.scale(n as f64)?))
+        }
+        (Value::Interval(iv), Value::Float64(f)) | (Value::Float64(f), Value::Interval(iv))
+            if op == BinaryOp::Mul =>
+        {
+            Ok(Value::Interval(iv.scale(f)?))
+        }
+        (Value::Interval(iv), Value::Numeric(n)) | (Value::Numeric(n), Value::Interval(iv))
+            if op == BinaryOp::Mul =>
+        {
+            Ok(Value::Interval(iv.scale(n.to_f64())?))
+        }
+        (Value::Interval(iv), Value::Int64(n)) if op == BinaryOp::Div => {
+            if n == 0 {
+                return Err(crate::error::SqlError::division_by_zero());
+            }
+            Ok(Value::Interval(iv.scale(1.0 / (n as f64))?))
+        }
+        (Value::Timestamp(ts), Value::Interval(iv)) => match op {
+            BinaryOp::Add => Ok(Value::Timestamp(iv.add_to_timestamp_us(ts)?)),
+            BinaryOp::Sub => Ok(Value::Timestamp(iv.sub_from_timestamp_us(ts)?)),
+            _ => Ok(Value::Null),
+        },
+        (Value::Interval(iv), Value::Timestamp(ts)) if op == BinaryOp::Add => {
+            Ok(Value::Timestamp(iv.add_to_timestamp_us(ts)?))
+        }
+        (Value::Timestamp(a), Value::Timestamp(b)) if op == BinaryOp::Sub => Ok(Value::Interval(
+            crate::interval::PgInterval::new(0, 0, a.saturating_sub(b)),
+        )),
+        (Value::Date(d), Value::Interval(iv)) => {
+            let ts = (d as i64).saturating_mul(86_400_000_000);
+            match op {
+                BinaryOp::Add => Ok(Value::Timestamp(iv.add_to_timestamp_us(ts)?)),
+                BinaryOp::Sub => Ok(Value::Timestamp(iv.sub_from_timestamp_us(ts)?)),
+                _ => Ok(Value::Null),
+            }
+        }
+        (Value::Interval(iv), Value::Date(d)) if op == BinaryOp::Add => {
+            let ts = (d as i64).saturating_mul(86_400_000_000);
+            Ok(Value::Timestamp(iv.add_to_timestamp_us(ts)?))
+        }
+        (Value::Date(d), Value::Int64(n)) => match op {
+            BinaryOp::Add => Ok(Value::Date(d.saturating_add(n as i32))),
+            BinaryOp::Sub => Ok(Value::Date(d.saturating_sub(n as i32))),
+            _ => Ok(Value::Null),
+        },
+        (Value::Date(a), Value::Date(b)) if op == BinaryOp::Sub => Ok(Value::Int64((a - b) as i64)),
         (x, y) => {
             let xf = x.as_f64()?.unwrap_or(0.0);
             let yf = y.as_f64()?.unwrap_or(0.0);

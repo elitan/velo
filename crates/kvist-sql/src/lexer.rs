@@ -8,6 +8,7 @@ pub enum Token {
     StringLit(String),
     IntLit(i64),
     FloatLit(f64),
+    NumericLit(String),
     Param(usize), // $1, $2, ...
 
     // Punctuation & operators
@@ -18,19 +19,28 @@ pub enum Token {
     Comma,
     Semi,
     Dot,
-    At,          // @
-    DoubleColon, // ::
-    Arrow,       // ->
-    DoubleArrow, // ->>
-    AtGt,        // @>
-    VecL2,       // <->
-    VecCosine,   // <=>
-    Concat,      // ||
+    At,              // @
+    DoubleColon,     // ::
+    Arrow,           // ->
+    DoubleArrow,     // ->>
+    HashArrow,       // #>
+    HashDoubleArrow, // #>>
+    AtGt,            // @>
+    LtAt,            // <@
+    AmpAmp,          // &&
+    Question,        // ?
+    QuestionPipe,    // ?|
+    QuestionAmp,     // ?&
+    VecL2,           // <->
+    VecCosine,       // <=>
+    Concat,          // ||
     Plus,
     Minus,
     Star,
     Slash,
     Percent,
+    Amp,  // &
+    Pipe, // |
     Eq,
     Neq, // != or <>
     Lt,
@@ -219,17 +229,11 @@ pub fn tokenize(input: &str) -> SqlResult<Vec<Token>> {
             }
             let slice = &input[start..i];
             if is_float {
-                let f: f64 = slice
-                    .parse()
-                    .map_err(|_| SqlError::syntax(format!("invalid float literal: {slice}")))?;
-                tokens.push(Token::FloatLit(f));
+                tokens.push(Token::NumericLit(slice.to_string()));
             } else if let Ok(v) = slice.parse::<i64>() {
                 tokens.push(Token::IntLit(v));
             } else {
-                let f: f64 = slice
-                    .parse()
-                    .map_err(|_| SqlError::syntax(format!("invalid numeric literal: {slice}")))?;
-                tokens.push(Token::FloatLit(f));
+                tokens.push(Token::NumericLit(slice.to_string()));
             }
             continue;
         }
@@ -297,6 +301,11 @@ pub fn tokenize(input: &str) -> SqlResult<Vec<Token>> {
             i += 3;
             continue;
         }
+        if let Some((b'#', b'>', b'>')) = three {
+            tokens.push(Token::HashDoubleArrow);
+            i += 3;
+            continue;
+        }
         if let Some((b'<', b'-', b'>')) = three {
             tokens.push(Token::VecL2);
             i += 3;
@@ -336,6 +345,31 @@ pub fn tokenize(input: &str) -> SqlResult<Vec<Token>> {
             }
             Some((b'@', b'>')) => {
                 tokens.push(Token::AtGt);
+                i += 2;
+                continue;
+            }
+            Some((b'<', b'@')) => {
+                tokens.push(Token::LtAt);
+                i += 2;
+                continue;
+            }
+            Some((b'&', b'&')) => {
+                tokens.push(Token::AmpAmp);
+                i += 2;
+                continue;
+            }
+            Some((b'#', b'>')) => {
+                tokens.push(Token::HashArrow);
+                i += 2;
+                continue;
+            }
+            Some((b'?', b'|')) => {
+                tokens.push(Token::QuestionPipe);
+                i += 2;
+                continue;
+            }
+            Some((b'?', b'&')) => {
+                tokens.push(Token::QuestionAmp);
                 i += 2;
                 continue;
             }
@@ -381,6 +415,9 @@ pub fn tokenize(input: &str) -> SqlResult<Vec<Token>> {
             b'<' => Token::Lt,
             b'>' => Token::Gt,
             b'~' => Token::Tilde,
+            b'?' => Token::Question,
+            b'&' => Token::Amp,
+            b'|' => Token::Pipe,
             other => {
                 return Err(SqlError::syntax(format!(
                     "unexpected character '{}'",

@@ -3,6 +3,8 @@ use crate::error::{SqlError, SqlResult};
 use crate::lexer::{Token, tokenize};
 use crate::types::{DataType, Value};
 
+type ParsedDataType = (DataType, bool, Option<u16>, Option<u16>, Option<String>);
+
 pub fn parse_sql(sql: &str) -> SqlResult<Vec<Statement>> {
     let tokens = tokenize(sql)?;
     let mut p = Parser { tokens, pos: 0 };
@@ -167,11 +169,10 @@ impl Parser {
 
     fn parse_statement(&mut self) -> SqlResult<Statement> {
         self.reject_branch_sql()?;
-        if self.is_kw("SELECT")
-            || self.is_kw("WITH")
-            || self.is_kw("VALUES")
-            || matches!(self.peek(), Token::LParen)
-        {
+        if self.is_kw("WITH") {
+            return self.parse_with_statement();
+        }
+        if self.is_kw("SELECT") || self.is_kw("VALUES") || matches!(self.peek(), Token::LParen) {
             return Ok(Statement::Query(self.parse_query()?));
         }
         if self.eat_kw("CREATE") {
@@ -184,20 +185,19 @@ impl Parser {
             return self.parse_alter();
         }
         if self.eat_kw("INSERT") {
-            return Ok(Statement::Insert(self.parse_insert()?));
+            return Ok(Statement::Insert(self.parse_insert(Vec::new(), false)?));
         }
         if self.eat_kw("UPDATE") {
-            return Ok(Statement::Update(self.parse_update()?));
+            return Ok(Statement::Update(self.parse_update(Vec::new(), false)?));
         }
         if self.eat_kw("DELETE") {
-            return Ok(Statement::Delete(self.parse_delete()?));
+            return Ok(Statement::Delete(self.parse_delete(Vec::new(), false)?));
         }
         if self.eat_kw("TRUNCATE") {
             let _ = self.eat_kw("TABLE");
             let mut tables = Vec::new();
             loop {
-                let (_, t) = self.parse_object_name()?;
-                tables.push(t);
+                tables.push(self.parse_object_name()?);
                 if !self.eat(&Token::Comma) {
                     break;
                 }
@@ -208,7 +208,7 @@ impl Parser {
             return Ok(Statement::Truncate { tables });
         }
         if self.eat_kw("COPY") {
-            let (_, table) = self.parse_object_name()?;
+            let (schema, table) = self.parse_object_name()?;
             let columns = if matches!(self.peek(), Token::LParen) {
                 Some(self.parse_ident_list()?)
             } else {
@@ -231,6 +231,7 @@ impl Parser {
                 }
             }
             return Ok(Statement::CopyFromStdin {
+                schema,
                 table,
                 columns,
                 delimiter,
@@ -385,15 +386,23 @@ impl Parser {
         if self.eat_kw("RESET") {
             if self.eat_kw("VIEW") {
                 let if_exists = self.parse_if_exists()?;
-                let (_, name) = self.parse_object_name()?;
+                let (schema, name) = self.parse_object_name()?;
                 let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
-                return Ok(Statement::DropView { name, if_exists });
+                return Ok(Statement::DropView {
+                    schema,
+                    name,
+                    if_exists,
+                });
             }
             if self.eat_kw("TYPE") {
                 let if_exists = self.parse_if_exists()?;
-                let (_, name) = self.parse_object_name()?;
+                let (schema, name) = self.parse_object_name()?;
                 let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
-                return Ok(Statement::DropType { name, if_exists });
+                return Ok(Statement::DropType {
+                    schema,
+                    name,
+                    if_exists,
+                });
             }
             // Standard PG RESET <param>
             while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
@@ -401,11 +410,14 @@ impl Parser {
             }
             return Ok(Statement::Empty);
         }
-        // Gracefully ignore harmless Postgres session commands (DEALLOCATE, DISCARD, UNLISTEN)
+        // Gracefully ignore harmless Postgres session/metadata commands
         if self.eat_kw("DEALLOCATE")
             || self.eat_kw("DISCARD")
             || self.eat_kw("LISTEN")
             || self.eat_kw("UNLISTEN")
+            || self.eat_kw("COMMENT")
+            || self.eat_kw("GRANT")
+            || self.eat_kw("REVOKE")
         {
             while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
                 self.next();
@@ -419,14 +431,91 @@ impl Parser {
         )))
     }
 
+    fn parse_with_clauses(&mut self) -> SqlResult<(Vec<Cte>, bool)> {
+        let mut with = Vec::new();
+        let mut recursive = false;
+        if self.eat_kw("WITH") {
+            recursive = self.eat_kw("RECURSIVE");
+            loop {
+                let name = self.parse_ident()?;
+                let columns = if matches!(self.peek(), Token::LParen) {
+                    self.parse_ident_list()?
+                } else {
+                    Vec::new()
+                };
+                self.expect_kw("AS")?;
+                let _ = self.eat_kw("MATERIALIZED")
+                    || (self.eat_kw("NOT") && self.eat_kw("MATERIALIZED"));
+                self.expect(&Token::LParen)?;
+                let body = if self.eat_kw("INSERT") {
+                    CteBody::Insert(Box::new(self.parse_insert(Vec::new(), false)?))
+                } else if self.eat_kw("UPDATE") {
+                    CteBody::Update(Box::new(self.parse_update(Vec::new(), false)?))
+                } else if self.eat_kw("DELETE") {
+                    CteBody::Delete(Box::new(self.parse_delete(Vec::new(), false)?))
+                } else {
+                    CteBody::Query(Box::new(self.parse_query()?))
+                };
+                self.expect(&Token::RParen)?;
+                with.push(Cte {
+                    name,
+                    columns,
+                    body,
+                });
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        Ok((with, recursive))
+    }
+
+    fn parse_with_statement(&mut self) -> SqlResult<Statement> {
+        let (with, recursive) = self.parse_with_clauses()?;
+        if self.eat_kw("INSERT") {
+            return Ok(Statement::Insert(self.parse_insert(with, recursive)?));
+        }
+        if self.eat_kw("UPDATE") {
+            return Ok(Statement::Update(self.parse_update(with, recursive)?));
+        }
+        if self.eat_kw("DELETE") {
+            return Ok(Statement::Delete(self.parse_delete(with, recursive)?));
+        }
+        let q = self.parse_query_after_with(with, recursive)?;
+        Ok(Statement::Query(q))
+    }
+
     fn parse_create(&mut self) -> SqlResult<Statement> {
+        if self.eat_kw("DATABASE") {
+            let if_not_exists = self.parse_if_not_exists()?;
+            let name = self.parse_ident()?;
+            let mut template = None;
+            let _ = self.eat_kw("WITH");
+            while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
+                if self.eat_kw("TEMPLATE") {
+                    let _ = self.eat(&Token::Eq);
+                    template = Some(self.parse_ident()?);
+                } else {
+                    self.next();
+                }
+            }
+            return Ok(Statement::CreateDatabase {
+                name,
+                if_not_exists,
+                template,
+            });
+        }
         let unique = self.eat_kw("UNIQUE");
         if self.eat_kw("INDEX") {
             let _ = self.eat_kw("CONCURRENTLY");
             let if_not_exists = self.parse_if_not_exists()?;
-            let name = self.parse_ident()?;
+            let name = if self.is_kw("ON") {
+                String::new()
+            } else {
+                self.parse_ident()?
+            };
             self.expect_kw("ON")?;
-            let (_, table) = self.parse_object_name()?;
+            let (schema, table) = self.parse_object_name()?;
             let mut method = IndexMethod::BTree;
             if self.eat_kw("USING") {
                 let m = self.parse_ident()?;
@@ -444,9 +533,18 @@ impl Parser {
             }
             self.expect(&Token::LParen)?;
             let mut columns = Vec::new();
+            let mut expressions = Vec::new();
+            let mut has_non_col_expr = false;
             loop {
-                columns.push(self.parse_ident()?);
-                // Consume optional ASC/DESC/opclass
+                let expr = self.parse_expr()?;
+                match &expr {
+                    Expr::Identifier(c) => columns.push(c.clone()),
+                    _ => {
+                        has_non_col_expr = true;
+                    }
+                }
+                expressions.push(expr);
+                // Consume optional ASC/DESC/NULLS FIRST|LAST/COLLATE/opclass
                 while !matches!(self.peek(), Token::Comma | Token::RParen | Token::Eof) {
                     self.next();
                 }
@@ -455,21 +553,44 @@ impl Parser {
                 }
             }
             self.expect(&Token::RParen)?;
-            // Consume optional WITH (...) parameters
-            if self.eat_kw("WITH") && self.eat(&Token::LParen) {
-                let mut depth = 1;
-                while depth > 0 && !self.at_eof() {
-                    match self.next() {
-                        Token::LParen => depth += 1,
-                        Token::RParen => depth -= 1,
-                        _ => {}
+            if !has_non_col_expr {
+                expressions.clear();
+            } else {
+                columns.clear();
+            }
+            // Consume optional INCLUDE (...) or WITH (...) parameters
+            while self.eat_kw("INCLUDE") || self.eat_kw("WITH") {
+                if self.eat(&Token::LParen) {
+                    let mut depth = 1;
+                    while depth > 0 && !self.at_eof() {
+                        match self.next() {
+                            Token::LParen => depth += 1,
+                            Token::RParen => depth -= 1,
+                            _ => {}
+                        }
                     }
                 }
             }
+            if self.eat_kw("TABLESPACE") {
+                let _ = self.parse_ident();
+            }
+            let where_clause = if self.eat_kw("WHERE") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            let final_name = if name.is_empty() {
+                format!("{table}_idx")
+            } else {
+                name
+            };
             return Ok(Statement::CreateIndex(CreateIndexStmt {
-                name,
+                schema,
+                name: final_name,
                 table,
                 columns,
+                expressions,
+                where_clause,
                 unique,
                 if_not_exists,
                 method,
@@ -477,13 +598,24 @@ impl Parser {
         }
         let _ = self.eat_kw("TEMP") || self.eat_kw("TEMPORARY") || self.eat_kw("UNLOGGED");
         if self.eat_kw("SCHEMA") {
+            let if_not_exists = self.parse_if_not_exists()?;
+            let name = self.parse_ident()?;
+            while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
+                self.next();
+            }
+            return Ok(Statement::CreateSchema {
+                name,
+                if_not_exists,
+            });
+        }
+        if self.eat_kw("SEQUENCE") {
             while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
                 self.next();
             }
             return Ok(Statement::Empty);
         }
         if self.eat_kw("TYPE") {
-            let (_, name) = self.parse_object_name()?;
+            let (schema, name) = self.parse_object_name()?;
             self.expect_kw("AS")?;
             self.expect_kw("ENUM")?;
             self.expect(&Token::LParen)?;
@@ -495,7 +627,11 @@ impl Parser {
                 }
             }
             self.expect(&Token::RParen)?;
-            return Ok(Statement::CreateEnum { name, variants });
+            return Ok(Statement::CreateEnum {
+                schema,
+                name,
+                variants,
+            });
         }
         let or_replace = if self.eat_kw("OR") {
             self.expect_kw("REPLACE")?;
@@ -504,10 +640,11 @@ impl Parser {
             false
         };
         if self.eat_kw("VIEW") {
-            let (_, name) = self.parse_object_name()?;
+            let (schema, name) = self.parse_object_name()?;
             self.expect_kw("AS")?;
             let query = self.parse_query()?;
             return Ok(Statement::CreateView {
+                schema,
                 name,
                 or_replace,
                 query: Box::new(query),
@@ -515,7 +652,7 @@ impl Parser {
         }
         self.expect_kw("TABLE")?;
         let if_not_exists = self.parse_if_not_exists()?;
-        let (_, name) = self.parse_object_name()?;
+        let (schema, name) = self.parse_object_name()?;
         self.expect(&Token::LParen)?;
 
         let mut columns = Vec::new();
@@ -553,6 +690,7 @@ impl Parser {
         }
 
         Ok(Statement::CreateTable(CreateTableStmt {
+            schema,
             name,
             if_not_exists,
             columns,
@@ -569,7 +707,10 @@ impl Parser {
         if self.eat_kw("PRIMARY") {
             self.expect_kw("KEY")?;
             let cols = self.parse_ident_list()?;
-            Ok(TableConstraint::PrimaryKey(cols))
+            Ok(TableConstraint::PrimaryKey {
+                name,
+                columns: cols,
+            })
         } else if self.eat_kw("UNIQUE") {
             let cols = self.parse_ident_list()?;
             Ok(TableConstraint::Unique {
@@ -580,7 +721,7 @@ impl Parser {
             self.expect_kw("KEY")?;
             let cols = self.parse_ident_list()?;
             self.expect_kw("REFERENCES")?;
-            let (_, ref_table) = self.parse_object_name()?;
+            let (ref_schema, ref_table) = self.parse_object_name()?;
             let ref_columns = if matches!(self.peek(), Token::LParen) {
                 self.parse_ident_list()?
             } else {
@@ -612,9 +753,15 @@ impl Parser {
                     on_update = act;
                 }
             }
+            // Consume optional DEFERRABLE / NOT DEFERRABLE / INITIALLY ...
+            let _ = self.eat_kw("NOT");
+            if self.eat_kw("DEFERRABLE") && self.eat_kw("INITIALLY") {
+                let _ = self.eat_kw("DEFERRED") || self.eat_kw("IMMEDIATE");
+            }
             Ok(TableConstraint::ForeignKey {
                 name,
                 columns: cols,
+                ref_schema,
                 ref_table,
                 ref_columns,
                 on_delete,
@@ -635,7 +782,8 @@ impl Parser {
 
     fn parse_column_def(&mut self) -> SqlResult<ColumnDef> {
         let name = self.parse_ident()?;
-        let (data_type, mut auto_increment) = self.parse_data_type_with_serial()?;
+        let (data_type, mut auto_increment, numeric_precision, numeric_scale, type_display) =
+            self.parse_data_type_detailed()?;
         let mut nullable = !auto_increment;
         let mut primary_key = false;
         let mut unique = false;
@@ -666,7 +814,7 @@ impl Parser {
                 check_expr = Some(self.parse_expr()?);
                 self.expect(&Token::RParen)?;
             } else if self.eat_kw("REFERENCES") {
-                let (_, ref_table) = self.parse_object_name()?;
+                let (ref_schema, ref_table) = self.parse_object_name()?;
                 let ref_col = if self.eat(&Token::LParen) {
                     let c = self.parse_ident()?;
                     self.expect(&Token::RParen)?;
@@ -701,6 +849,7 @@ impl Parser {
                     }
                 }
                 references = Some(ForeignKeyRef {
+                    schema: ref_schema,
                     table: ref_table,
                     column: ref_col,
                     on_delete,
@@ -715,6 +864,9 @@ impl Parser {
                 nullable = false;
             } else if self.eat_kw("COLLATE") {
                 let _ = self.parse_ident()?;
+                if self.eat(&Token::Dot) {
+                    let _ = self.parse_ident()?;
+                }
             } else {
                 break;
             }
@@ -730,18 +882,25 @@ impl Parser {
             default_expr,
             check_expr,
             references,
+            numeric_precision,
+            numeric_scale,
+            type_display,
         })
     }
 
-    fn parse_data_type_with_serial(&mut self) -> SqlResult<(DataType, bool)> {
+    fn parse_data_type_detailed(&mut self) -> SqlResult<ParsedDataType> {
         let mut base_ident = self.parse_ident()?;
-        // Support schema-qualified type names like `pg_catalog.regclass` or `pg_catalog.int4`
+        // Support schema-qualified type names like `pg_catalog.regclass` or `public.role_enum`
         if self.eat(&Token::Dot) {
             base_ident = self.parse_ident()?;
         }
-        let base_ident = base_ident.to_ascii_lowercase();
+        let base_lower = base_ident.to_ascii_lowercase();
         let mut is_serial = false;
-        let mut dt = match base_ident.as_str() {
+        let mut numeric_precision = None;
+        let mut numeric_scale = None;
+        let mut type_display = None;
+
+        let mut dt = match base_lower.as_str() {
             "bool" | "boolean" => DataType::Bool,
             "smallint" | "int2" => DataType::Int2,
             "int" | "integer" | "int4" => DataType::Int4,
@@ -765,10 +924,22 @@ impl Parser {
                 DataType::Float8
             }
             "numeric" | "decimal" => {
-                self.skip_type_modifiers();
+                if self.eat(&Token::LParen) {
+                    if let Token::IntLit(p) = self.next() {
+                        numeric_precision = Some(p.clamp(0, 1000) as u16);
+                    }
+                    if self.eat(&Token::Comma)
+                        && let Token::IntLit(s) = self.next()
+                    {
+                        numeric_scale = Some(s.clamp(0, 1000) as u16);
+                    }
+                    while !self.eat(&Token::RParen) && !self.at_eof() {
+                        self.next();
+                    }
+                }
                 DataType::Numeric
             }
-            "text" | "varchar" | "char" | "character" | "citext" | "name" => {
+            "text" | "varchar" | "char" | "character" | "citext" | "name" | "bpchar" => {
                 let _ = self.eat_kw("VARYING");
                 self.skip_type_modifiers();
                 DataType::Text
@@ -792,6 +963,10 @@ impl Parser {
                 self.skip_type_modifiers();
                 DataType::Timestamptz
             }
+            "interval" => {
+                self.skip_type_modifiers();
+                DataType::Interval
+            }
             "json" | "jsonb" => DataType::Jsonb,
             "vector" => {
                 let mut dim = 0usize;
@@ -803,10 +978,10 @@ impl Parser {
                 }
                 DataType::Vector(dim)
             }
+            "oid" | "regclass" => DataType::Int4,
             other => {
                 self.skip_type_modifiers();
-                // Fallback unknown custom types to Text for 80/20 compatibility
-                let _ = other;
+                type_display = Some(other.to_string());
                 DataType::Text
             }
         };
@@ -817,11 +992,18 @@ impl Parser {
             dt = DataType::Array(Box::new(dt));
         }
 
-        Ok((dt, is_serial))
+        Ok((
+            dt,
+            is_serial,
+            numeric_precision,
+            numeric_scale,
+            type_display,
+        ))
     }
 
-    fn parse_data_type(&mut self) -> SqlResult<DataType> {
-        Ok(self.parse_data_type_with_serial()?.0)
+    fn parse_data_type(&mut self) -> SqlResult<(DataType, Option<u16>, Option<u16>)> {
+        let (dt, _, p, s, _) = self.parse_data_type_detailed()?;
+        Ok((dt, p, s))
     }
 
     fn skip_type_modifiers(&mut self) {
@@ -865,40 +1047,80 @@ impl Parser {
     }
 
     fn parse_drop(&mut self) -> SqlResult<Statement> {
+        if self.eat_kw("DATABASE") {
+            let if_exists = self.parse_if_exists()?;
+            let name = self.parse_ident()?;
+            // Consume optional WITH (FORCE)
+            while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
+                self.next();
+            }
+            return Ok(Statement::DropDatabase { name, if_exists });
+        }
+        if self.eat_kw("SCHEMA") {
+            let if_exists = self.parse_if_exists()?;
+            let name = self.parse_ident()?;
+            let cascade = self.eat_kw("CASCADE");
+            let _ = self.eat_kw("RESTRICT");
+            return Ok(Statement::DropSchema {
+                name,
+                if_exists,
+                cascade,
+            });
+        }
+        if self.eat_kw("SEQUENCE") {
+            while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
+                self.next();
+            }
+            return Ok(Statement::Empty);
+        }
         if self.eat_kw("TABLE") {
             let if_exists = self.parse_if_exists()?;
-            let (_, first) = self.parse_object_name()?;
+            let first = self.parse_object_name()?;
             let mut names = vec![first];
             while self.eat(&Token::Comma) {
-                let (_, next_name) = self.parse_object_name()?;
-                names.push(next_name);
+                names.push(self.parse_object_name()?);
             }
             let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
             if names.len() == 1 {
+                let (schema, name) = names.pop().unwrap();
                 return Ok(Statement::DropTable {
-                    name: names.pop().unwrap(),
+                    schema,
+                    name,
                     if_exists,
                 });
             }
             return Ok(Statement::DropTables { names, if_exists });
         }
         if self.eat_kw("INDEX") {
+            let _ = self.eat_kw("CONCURRENTLY");
             let if_exists = self.parse_if_exists()?;
-            let (_, name) = self.parse_object_name()?;
+            let (schema, name) = self.parse_object_name()?;
             let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
-            return Ok(Statement::DropIndex { name, if_exists });
+            return Ok(Statement::DropIndex {
+                schema,
+                name,
+                if_exists,
+            });
         }
         if self.eat_kw("VIEW") {
             let if_exists = self.parse_if_exists()?;
-            let (_, name) = self.parse_object_name()?;
+            let (schema, name) = self.parse_object_name()?;
             let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
-            return Ok(Statement::DropView { name, if_exists });
+            return Ok(Statement::DropView {
+                schema,
+                name,
+                if_exists,
+            });
         }
         if self.eat_kw("TYPE") {
             let if_exists = self.parse_if_exists()?;
-            let (_, name) = self.parse_object_name()?;
+            let (schema, name) = self.parse_object_name()?;
             let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
-            return Ok(Statement::DropType { name, if_exists });
+            return Ok(Statement::DropType {
+                schema,
+                name,
+                if_exists,
+            });
         }
         Err(SqlError::syntax(format!(
             "unsupported DROP target {:?}",
@@ -907,63 +1129,142 @@ impl Parser {
     }
 
     fn parse_alter(&mut self) -> SqlResult<Statement> {
+        if self.eat_kw("SEQUENCE") || self.eat_kw("DATABASE") || self.eat_kw("SCHEMA") {
+            while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
+                self.next();
+            }
+            return Ok(Statement::Empty);
+        }
         self.expect_kw("TABLE")?;
         let _ = self.parse_if_exists()?;
-        let (_, name) = self.parse_object_name()?;
-        if self.eat_kw("ADD") {
-            if self.eat_kw("CONSTRAINT") {
-                let _cname = self.parse_ident()?;
+        let _ = self.eat_kw("ONLY");
+        let (schema, name) = self.parse_object_name()?;
+        let mut actions = Vec::new();
+        loop {
+            actions.push(self.parse_alter_table_action()?);
+            if !self.eat(&Token::Comma) {
+                break;
             }
-            if self.eat_kw("PRIMARY") {
-                self.expect_kw("KEY")?;
-                let cols = self.parse_ident_list()?;
-                return Ok(Statement::AlterTable {
-                    name,
-                    action: AlterTableAction::AddPrimaryKey(cols),
+        }
+        Ok(Statement::AlterTable {
+            schema,
+            name,
+            actions,
+        })
+    }
+
+    fn parse_alter_table_action(&mut self) -> SqlResult<AlterTableAction> {
+        if self.eat_kw("ADD") {
+            if self.is_kw("CONSTRAINT")
+                || self.is_kw("PRIMARY")
+                || self.is_kw("UNIQUE")
+                || self.is_kw("FOREIGN")
+                || self.is_kw("CHECK")
+            {
+                let tc = self.parse_table_constraint()?;
+                return Ok(AlterTableAction::AddConstraint(tc));
+            }
+            let _ = self.eat_kw("COLUMN");
+            let if_not_exists = self.parse_if_not_exists()?;
+            let col = self.parse_column_def()?;
+            return Ok(AlterTableAction::AddColumn { col, if_not_exists });
+        }
+        if self.eat_kw("DROP") {
+            if self.eat_kw("CONSTRAINT") {
+                let if_exists = self.parse_if_exists()?;
+                let cname = self.parse_ident()?;
+                let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
+                return Ok(AlterTableAction::DropConstraint {
+                    name: cname,
+                    if_exists,
                 });
             }
             let _ = self.eat_kw("COLUMN");
-            let col = self.parse_column_def()?;
-            return Ok(Statement::AlterTable {
-                name,
-                action: AlterTableAction::AddColumn(col),
-            });
-        }
-        if self.eat_kw("DROP") {
-            let _ = self.eat_kw("COLUMN");
             let if_exists = self.parse_if_exists()?;
             let col_name = self.parse_ident()?;
-            return Ok(Statement::AlterTable {
-                name,
-                action: AlterTableAction::DropColumn {
-                    name: col_name,
-                    if_exists,
-                },
+            let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
+            return Ok(AlterTableAction::DropColumn {
+                name: col_name,
+                if_exists,
             });
+        }
+        if self.eat_kw("ALTER") {
+            let _ = self.eat_kw("COLUMN");
+            let col_name = self.parse_ident()?;
+            if self.eat_kw("SET") {
+                if self.eat_kw("NOT") {
+                    self.expect_kw("NULL")?;
+                    return Ok(AlterTableAction::AlterColumnSetNotNull(col_name));
+                }
+                if self.eat_kw("DEFAULT") {
+                    let expr = self.parse_expr()?;
+                    return Ok(AlterTableAction::AlterColumnSetDefault {
+                        name: col_name,
+                        expr,
+                    });
+                }
+                if self.eat_kw("DATA") {
+                    self.expect_kw("TYPE")?;
+                    let (dt, _, p, s, td) = self.parse_data_type_detailed()?;
+                    let using = if self.eat_kw("USING") {
+                        Some(self.parse_expr()?)
+                    } else {
+                        None
+                    };
+                    return Ok(AlterTableAction::AlterColumnType {
+                        name: col_name,
+                        data_type: dt,
+                        numeric_precision: p,
+                        numeric_scale: s,
+                        type_display: td,
+                        using,
+                    });
+                }
+            } else if self.eat_kw("DROP") {
+                if self.eat_kw("NOT") {
+                    self.expect_kw("NULL")?;
+                    return Ok(AlterTableAction::AlterColumnDropNotNull(col_name));
+                }
+                if self.eat_kw("DEFAULT") {
+                    return Ok(AlterTableAction::AlterColumnDropDefault(col_name));
+                }
+            } else if self.eat_kw("TYPE") {
+                let (dt, _, p, s, td) = self.parse_data_type_detailed()?;
+                let using = if self.eat_kw("USING") {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                return Ok(AlterTableAction::AlterColumnType {
+                    name: col_name,
+                    data_type: dt,
+                    numeric_precision: p,
+                    numeric_scale: s,
+                    type_display: td,
+                    using,
+                });
+            }
+            return Err(SqlError::syntax("unsupported ALTER COLUMN action"));
         }
         if self.eat_kw("RENAME") {
             if self.eat_kw("TO") {
                 let new_name = self.parse_ident()?;
-                return Ok(Statement::AlterTable {
-                    name,
-                    action: AlterTableAction::RenameTable(new_name),
-                });
+                return Ok(AlterTableAction::RenameTable(new_name));
             }
             let _ = self.eat_kw("COLUMN");
             let old = self.parse_ident()?;
             self.expect_kw("TO")?;
             let new = self.parse_ident()?;
-            return Ok(Statement::AlterTable {
-                name,
-                action: AlterTableAction::RenameColumn { old, new },
-            });
+            return Ok(AlterTableAction::RenameColumn { old, new });
         }
         Err(SqlError::syntax("unsupported ALTER TABLE action"))
     }
 
-    fn parse_insert(&mut self) -> SqlResult<InsertStmt> {
+    fn parse_insert(&mut self, with: Vec<Cte>, recursive: bool) -> SqlResult<InsertStmt> {
         self.expect_kw("INTO")?;
-        let (_, table) = self.parse_object_name()?;
+        let (schema, table) = self.parse_object_name()?;
+        let _ =
+            self.parse_optional_alias(&["VALUES", "SELECT", "WITH", "DEFAULT", "ON", "RETURNING"])?;
         let columns = if matches!(self.peek(), Token::LParen) && !self.is_kw_at(1, "SELECT") {
             Some(self.parse_ident_list()?)
         } else {
@@ -1003,11 +1304,18 @@ impl Parser {
 
         let on_conflict = if self.eat_kw("ON") {
             self.expect_kw("CONFLICT")?;
-            let target_columns = if matches!(self.peek(), Token::LParen) {
-                self.parse_ident_list()?
-            } else {
-                Vec::new()
-            };
+            let mut constraint_name = None;
+            let mut target_columns = Vec::new();
+            let mut target_where = None;
+            if self.eat_kw("ON") {
+                self.expect_kw("CONSTRAINT")?;
+                constraint_name = Some(self.parse_ident()?);
+            } else if matches!(self.peek(), Token::LParen) {
+                target_columns = self.parse_ident_list()?;
+                if self.eat_kw("WHERE") {
+                    target_where = Some(self.parse_expr()?);
+                }
+            }
             self.expect_kw("DO")?;
             let action = if self.eat_kw("NOTHING") {
                 OnConflictAction::DoNothing
@@ -1026,7 +1334,9 @@ impl Parser {
                 }
             };
             Some(OnConflict {
+                constraint_name,
                 target_columns,
+                target_where,
                 action,
             })
         } else {
@@ -1040,6 +1350,9 @@ impl Parser {
         };
 
         Ok(InsertStmt {
+            with,
+            recursive,
+            schema,
             table,
             columns,
             source,
@@ -1062,11 +1375,32 @@ impl Parser {
         Ok(out)
     }
 
-    fn parse_update(&mut self) -> SqlResult<UpdateStmt> {
-        let (_, table) = self.parse_object_name()?;
+    fn parse_update(&mut self, with: Vec<Cte>, recursive: bool) -> SqlResult<UpdateStmt> {
+        let _ = self.eat_kw("ONLY");
+        let (schema, table) = self.parse_object_name()?;
         let alias = self.parse_optional_alias(&["SET"])?;
         self.expect_kw("SET")?;
         let assignments = self.parse_assignments()?;
+        let mut from = Vec::new();
+        let mut from_joins = Vec::new();
+        if self.eat_kw("FROM") {
+            from.push(self.parse_table_factor()?);
+            loop {
+                if let Some(j) = self.try_parse_join()? {
+                    from_joins.push(j);
+                } else if self.eat(&Token::Comma) {
+                    let right = self.parse_table_factor()?;
+                    from_joins.push(Join {
+                        join_type: JoinType::Cross,
+                        right,
+                        on: None,
+                        using: Vec::new(),
+                    });
+                } else {
+                    break;
+                }
+            }
+        }
         let where_clause = if self.eat_kw("WHERE") {
             Some(self.parse_expr()?)
         } else {
@@ -1078,18 +1412,44 @@ impl Parser {
             Vec::new()
         };
         Ok(UpdateStmt {
+            with,
+            recursive,
+            schema,
             table,
             alias,
             assignments,
+            from,
+            from_joins,
             where_clause,
             returning,
         })
     }
 
-    fn parse_delete(&mut self) -> SqlResult<DeleteStmt> {
+    fn parse_delete(&mut self, with: Vec<Cte>, recursive: bool) -> SqlResult<DeleteStmt> {
         self.expect_kw("FROM")?;
-        let (_, table) = self.parse_object_name()?;
-        let alias = self.parse_optional_alias(&["WHERE", "RETURNING"])?;
+        let _ = self.eat_kw("ONLY");
+        let (schema, table) = self.parse_object_name()?;
+        let alias = self.parse_optional_alias(&["USING", "WHERE", "RETURNING"])?;
+        let mut using = Vec::new();
+        let mut using_joins = Vec::new();
+        if self.eat_kw("USING") {
+            using.push(self.parse_table_factor()?);
+            loop {
+                if let Some(j) = self.try_parse_join()? {
+                    using_joins.push(j);
+                } else if self.eat(&Token::Comma) {
+                    let right = self.parse_table_factor()?;
+                    using_joins.push(Join {
+                        join_type: JoinType::Cross,
+                        right,
+                        on: None,
+                        using: Vec::new(),
+                    });
+                } else {
+                    break;
+                }
+            }
+        }
         let where_clause = if self.eat_kw("WHERE") {
             Some(self.parse_expr()?)
         } else {
@@ -1101,50 +1461,56 @@ impl Parser {
             Vec::new()
         };
         Ok(DeleteStmt {
+            with,
+            recursive,
+            schema,
             table,
             alias,
+            using,
+            using_joins,
             where_clause,
             returning,
         })
     }
 
     fn parse_query(&mut self) -> SqlResult<Query> {
-        let mut with = Vec::new();
-        if self.eat_kw("WITH") {
-            let _ = self.eat_kw("RECURSIVE");
-            loop {
-                let name = self.parse_ident()?;
-                let columns = if matches!(self.peek(), Token::LParen) {
-                    self.parse_ident_list()?
-                } else {
-                    Vec::new()
-                };
-                self.expect_kw("AS")?;
-                let _ = self.eat_kw("MATERIALIZED")
-                    || (self.eat_kw("NOT") && self.eat_kw("MATERIALIZED"));
-                self.expect(&Token::LParen)?;
-                let q = self.parse_query()?;
-                self.expect(&Token::RParen)?;
-                with.push(Cte {
-                    name,
-                    columns,
-                    query: Box::new(q),
-                });
-                if !self.eat(&Token::Comma) {
-                    break;
-                }
-            }
-        }
+        let (with, recursive) = self.parse_with_clauses()?;
+        self.parse_query_after_with(with, recursive)
+    }
 
+    fn parse_query_after_with(&mut self, with: Vec<Cte>, recursive: bool) -> SqlResult<Query> {
         let mut body = self.parse_set_expr_atom()?;
-        while self.eat_kw("UNION") {
-            let all = self.eat_kw("ALL");
-            let right = self.parse_set_expr_atom()?;
-            body = SetExpr::Union {
-                left: Box::new(body),
-                right: Box::new(right),
-                all,
-            };
+        loop {
+            if self.eat_kw("UNION") {
+                let all = self.eat_kw("ALL");
+                let _ = self.eat_kw("DISTINCT");
+                let right = self.parse_set_expr_atom()?;
+                body = SetExpr::Union {
+                    left: Box::new(body),
+                    right: Box::new(right),
+                    all,
+                };
+            } else if self.eat_kw("INTERSECT") {
+                let all = self.eat_kw("ALL");
+                let _ = self.eat_kw("DISTINCT");
+                let right = self.parse_set_expr_atom()?;
+                body = SetExpr::Intersect {
+                    left: Box::new(body),
+                    right: Box::new(right),
+                    all,
+                };
+            } else if self.eat_kw("EXCEPT") {
+                let all = self.eat_kw("ALL");
+                let _ = self.eat_kw("DISTINCT");
+                let right = self.parse_set_expr_atom()?;
+                body = SetExpr::Except {
+                    left: Box::new(body),
+                    right: Box::new(right),
+                    all,
+                };
+            } else {
+                break;
+            }
         }
 
         let order_by = if self.eat_kw("ORDER") {
@@ -1156,6 +1522,7 @@ impl Parser {
 
         let mut limit = None;
         let mut offset = None;
+        let mut locking = None;
         loop {
             if self.eat_kw("LIMIT") {
                 if self.eat_kw("ALL") {
@@ -1166,12 +1533,47 @@ impl Parser {
             } else if self.eat_kw("OFFSET") {
                 offset = Some(self.parse_expr()?);
                 let _ = self.eat_kw("ROW") || self.eat_kw("ROWS");
+            } else if self.eat_kw("FETCH") {
+                let _ = self.eat_kw("FIRST") || self.eat_kw("NEXT");
+                limit = Some(self.parse_expr()?);
+                let _ = self.eat_kw("ROW") || self.eat_kw("ROWS");
+                let _ = self.eat_kw("ONLY");
             } else if self.eat_kw("FOR") {
-                let _ = self.eat_kw("UPDATE")
-                    || self.eat_kw("SHARE")
-                    || (self.eat_kw("NO") && self.eat_kw("KEY") && self.eat_kw("UPDATE"))
-                    || (self.eat_kw("KEY") && self.eat_kw("SHARE"));
-                let _ = self.eat_kw("NOWAIT") || (self.eat_kw("SKIP") && self.eat_kw("LOCKED"));
+                let mode = if self.eat_kw("UPDATE") {
+                    RowLockMode::Update
+                } else if self.eat_kw("SHARE") {
+                    RowLockMode::Share
+                } else if self.eat_kw("NO") {
+                    self.expect_kw("KEY")?;
+                    self.expect_kw("UPDATE")?;
+                    RowLockMode::NoKeyUpdate
+                } else {
+                    self.expect_kw("KEY")?;
+                    self.expect_kw("SHARE")?;
+                    RowLockMode::KeyShare
+                };
+                let mut of_tables = Vec::new();
+                if self.eat_kw("OF") {
+                    loop {
+                        of_tables.push(self.parse_ident()?);
+                        if !self.eat(&Token::Comma) {
+                            break;
+                        }
+                    }
+                }
+                let wait = if self.eat_kw("NOWAIT") {
+                    LockWaitPolicy::NoWait
+                } else if self.eat_kw("SKIP") {
+                    self.expect_kw("LOCKED")?;
+                    LockWaitPolicy::SkipLocked
+                } else {
+                    LockWaitPolicy::Wait
+                };
+                locking = Some(LockClause {
+                    mode,
+                    of_tables,
+                    wait,
+                });
             } else {
                 break;
             }
@@ -1179,10 +1581,12 @@ impl Parser {
 
         Ok(Query {
             with,
+            recursive,
             body,
             order_by,
             limit,
             offset,
+            locking,
         })
     }
 
@@ -1246,6 +1650,7 @@ impl Parser {
                         join_type: JoinType::Cross,
                         right,
                         on: None,
+                        using: Vec::new(),
                     });
                 } else {
                     break;
@@ -1309,9 +1714,26 @@ impl Parser {
                         Some(self.parse_ident()?)
                     } else {
                         self.parse_optional_alias(&[
-                            "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET",
-                            "UNION", "ON", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS",
+                            "FROM",
+                            "WHERE",
+                            "GROUP",
+                            "HAVING",
+                            "ORDER",
+                            "LIMIT",
+                            "OFFSET",
+                            "UNION",
+                            "INTERSECT",
+                            "EXCEPT",
+                            "ON",
+                            "JOIN",
+                            "INNER",
+                            "LEFT",
+                            "RIGHT",
+                            "FULL",
+                            "CROSS",
                             "INTO",
+                            "FOR",
+                            "FETCH",
                         ])?
                     };
                     items.push(SelectItem::Expr { expr, alias });
@@ -1325,62 +1747,62 @@ impl Parser {
     }
 
     fn parse_table_factor(&mut self) -> SqlResult<TableFactor> {
+        let lateral = self.eat_kw("LATERAL");
         if self.eat(&Token::LParen) {
             if self.is_kw("SELECT") || self.is_kw("WITH") || self.is_kw("VALUES") {
                 let query = self.parse_query()?;
                 self.expect(&Token::RParen)?;
                 let alias = self.parse_optional_alias(&[
-                    "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "JOIN",
-                    "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "ON",
+                    "WHERE",
+                    "GROUP",
+                    "HAVING",
+                    "ORDER",
+                    "LIMIT",
+                    "OFFSET",
+                    "UNION",
+                    "INTERSECT",
+                    "EXCEPT",
+                    "JOIN",
+                    "INNER",
+                    "LEFT",
+                    "RIGHT",
+                    "FULL",
+                    "CROSS",
+                    "ON",
+                    "USING",
+                    "FOR",
+                    "FETCH",
+                    "RETURNING",
                 ])?;
+                let col_aliases = if alias.is_some() && matches!(self.peek(), Token::LParen) {
+                    self.parse_ident_list()?
+                } else {
+                    Vec::new()
+                };
                 return Ok(TableFactor::Subquery {
                     query: Box::new(query),
                     alias,
+                    col_aliases,
+                    lateral,
                 });
             }
             // Parenthesized table/join expression: `FROM (tab0 AS cor0 CROSS JOIN tab0 cor1)`
             let first = self.parse_table_factor()?;
             let mut joins = Vec::new();
             loop {
-                let join_type = if self.eat_kw("JOIN") {
-                    Some(JoinType::Inner)
-                } else if self.eat_kw("INNER") {
-                    self.expect_kw("JOIN")?;
-                    Some(JoinType::Inner)
-                } else if self.eat_kw("LEFT") {
-                    let _ = self.eat_kw("OUTER");
-                    self.expect_kw("JOIN")?;
-                    Some(JoinType::Left)
-                } else if self.eat_kw("RIGHT") {
-                    let _ = self.eat_kw("OUTER");
-                    self.expect_kw("JOIN")?;
-                    Some(JoinType::Right)
-                } else if self.eat_kw("FULL") {
-                    let _ = self.eat_kw("OUTER");
-                    self.expect_kw("JOIN")?;
-                    Some(JoinType::Full)
-                } else if self.eat_kw("CROSS") {
-                    self.expect_kw("JOIN")?;
-                    Some(JoinType::Cross)
+                if let Some(j) = self.try_parse_join()? {
+                    joins.push(j);
                 } else if self.eat(&Token::Comma) {
-                    Some(JoinType::Cross)
+                    let right = self.parse_table_factor()?;
+                    joins.push(Join {
+                        join_type: JoinType::Cross,
+                        right,
+                        on: None,
+                        using: Vec::new(),
+                    });
                 } else {
-                    None
-                };
-                let Some(jt) = join_type else {
                     break;
-                };
-                let right = self.parse_table_factor()?;
-                let on = if self.eat_kw("ON") {
-                    Some(self.parse_expr()?)
-                } else {
-                    None
-                };
-                joins.push(Join {
-                    join_type: jt,
-                    right,
-                    on,
-                });
+                }
             }
             self.expect(&Token::RParen)?;
             if joins.is_empty() {
@@ -1388,6 +1810,7 @@ impl Parser {
             }
             let synth = Query {
                 with: Vec::new(),
+                recursive: false,
                 body: SetExpr::Select(Box::new(SelectStmt {
                     distinct: false,
                     distinct_on: Vec::new(),
@@ -1401,10 +1824,13 @@ impl Parser {
                 order_by: Vec::new(),
                 limit: None,
                 offset: None,
+                locking: None,
             };
             return Ok(TableFactor::Subquery {
                 query: Box::new(synth),
                 alias: None,
+                col_aliases: Vec::new(),
+                lateral,
             });
         }
         let (schema, name) = self.parse_object_name()?;
@@ -1420,14 +1846,146 @@ impl Parser {
             };
             self.expect(&Token::RParen)?;
             let alias = self.parse_optional_alias(&[
-                "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "JOIN", "INNER",
-                "LEFT", "RIGHT", "FULL", "CROSS", "ON",
+                "WHERE",
+                "GROUP",
+                "HAVING",
+                "ORDER",
+                "LIMIT",
+                "OFFSET",
+                "UNION",
+                "INTERSECT",
+                "EXCEPT",
+                "JOIN",
+                "INNER",
+                "LEFT",
+                "RIGHT",
+                "FULL",
+                "CROSS",
+                "ON",
+                "USING",
+                "FOR",
+                "FETCH",
+                "RETURNING",
             ])?;
             return Ok(TableFactor::GenerateSeries {
                 start,
                 stop,
                 step,
                 alias,
+                lateral,
+            });
+        }
+        // Table-valued function: `unnest(arr1 [, arr2 ...]) [WITH ORDINALITY] [AS alias [(c1, c2)]]`
+        if name == "unnest" && self.eat(&Token::LParen) {
+            let mut exprs = Vec::new();
+            if !matches!(self.peek(), Token::RParen) {
+                loop {
+                    exprs.push(self.parse_expr()?);
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&Token::RParen)?;
+            let with_ordinality = if self.eat_kw("WITH") {
+                self.expect_kw("ORDINALITY")?;
+                true
+            } else {
+                false
+            };
+            let alias = self.parse_optional_alias(&[
+                "WHERE",
+                "GROUP",
+                "HAVING",
+                "ORDER",
+                "LIMIT",
+                "OFFSET",
+                "UNION",
+                "INTERSECT",
+                "EXCEPT",
+                "JOIN",
+                "INNER",
+                "LEFT",
+                "RIGHT",
+                "FULL",
+                "CROSS",
+                "ON",
+                "USING",
+                "FOR",
+                "FETCH",
+                "RETURNING",
+            ])?;
+            let col_aliases = if alias.is_some() && matches!(self.peek(), Token::LParen) {
+                self.parse_ident_list()?
+            } else {
+                Vec::new()
+            };
+            return Ok(TableFactor::Unnest {
+                exprs,
+                with_ordinality,
+                alias,
+                col_aliases,
+                lateral,
+            });
+        }
+        // Generic table-valued function in FROM: e.g. `pg_catalog.pg_partition_ancestors(x) [WITH ORDINALITY] [AS a(c1, c2)]`
+        if self.eat(&Token::LParen) {
+            let mut args = Vec::new();
+            if !matches!(self.peek(), Token::RParen) {
+                loop {
+                    args.push(self.parse_expr()?);
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&Token::RParen)?;
+            let with_ordinality = if self.eat_kw("WITH") {
+                self.expect_kw("ORDINALITY")?;
+                true
+            } else {
+                false
+            };
+            let alias = self.parse_optional_alias(&[
+                "WHERE",
+                "GROUP",
+                "HAVING",
+                "ORDER",
+                "LIMIT",
+                "OFFSET",
+                "UNION",
+                "INTERSECT",
+                "EXCEPT",
+                "JOIN",
+                "INNER",
+                "LEFT",
+                "RIGHT",
+                "FULL",
+                "CROSS",
+                "ON",
+                "USING",
+                "FOR",
+                "FETCH",
+                "RETURNING",
+            ])?;
+            let col_aliases = if alias.is_some() && matches!(self.peek(), Token::LParen) {
+                self.parse_ident_list()?
+            } else {
+                Vec::new()
+            };
+            return Ok(TableFactor::Unnest {
+                exprs: vec![Expr::Function {
+                    name,
+                    args,
+                    distinct: false,
+                    over: None,
+                    filter: None,
+                    order_by: Vec::new(),
+                }],
+                with_ordinality,
+                alias,
+                col_aliases,
+                lateral,
             });
         }
         if matches!(self.peek(), Token::At) {
@@ -1451,6 +2009,8 @@ impl Parser {
             "LIMIT",
             "OFFSET",
             "UNION",
+            "INTERSECT",
+            "EXCEPT",
             "JOIN",
             "INNER",
             "LEFT",
@@ -1458,8 +2018,11 @@ impl Parser {
             "FULL",
             "CROSS",
             "ON",
+            "USING",
             "SET",
             "RETURNING",
+            "FOR",
+            "FETCH",
         ])?;
         Ok(TableFactor::Table {
             schema,
@@ -1495,15 +2058,18 @@ impl Parser {
         };
 
         let right = self.parse_table_factor()?;
-        let on = if self.eat_kw("ON") {
-            Some(self.parse_expr()?)
-        } else {
-            None
-        };
+        let mut on = None;
+        let mut using = Vec::new();
+        if self.eat_kw("ON") {
+            on = Some(self.parse_expr()?);
+        } else if self.eat_kw("USING") {
+            using = self.parse_ident_list()?;
+        }
         Ok(Some(Join {
             join_type,
             right,
             on,
+            using,
         }))
     }
 
@@ -1566,6 +2132,17 @@ impl Parser {
         let mut lhs = self.parse_prefix_expr()?;
 
         loop {
+            // Postfix array subscript `expr[idx]`
+            if self.eat(&Token::LBracket) {
+                let index = self.parse_expr()?;
+                self.expect(&Token::RBracket)?;
+                lhs = Expr::Subscript {
+                    expr: Box::new(lhs),
+                    index: Box::new(index),
+                };
+                continue;
+            }
+
             // Postfix `::type` cast (highest precedence)
             if self.eat(&Token::DoubleColon) {
                 let save = self.pos;
@@ -1579,25 +2156,45 @@ impl Parser {
                         args: vec![lhs],
                         distinct: false,
                         over: None,
+                        filter: None,
+                        order_by: Vec::new(),
                     };
                 } else {
                     self.pos = save;
-                    let dt = self.parse_data_type()?;
+                    let (dt, p, s) = self.parse_data_type()?;
                     lhs = Expr::Cast {
                         expr: Box::new(lhs),
                         data_type: dt,
+                        numeric_precision: p,
+                        numeric_scale: s,
                     };
                 }
                 continue;
             }
 
-            // Postfix `IS [NOT] NULL` / `IS [NOT] TRUE|FALSE`
+            // Postfix `IS [NOT] NULL` / `IS [NOT] TRUE|FALSE` / `IS [NOT] DISTINCT FROM expr`
             if min_bp <= 30 && self.eat_kw("IS") {
                 let negated = self.eat_kw("NOT");
                 if self.eat_kw("NULL") {
                     lhs = Expr::IsNull {
                         expr: Box::new(lhs),
                         negated,
+                    };
+                    continue;
+                } else if self.eat_kw("DISTINCT") {
+                    self.expect_kw("FROM")?;
+                    let rhs = self.parse_expr_bp(31)?;
+                    lhs = Expr::Function {
+                        name: if negated {
+                            "__kvist_not_distinct_from".into()
+                        } else {
+                            "__kvist_distinct_from".into()
+                        },
+                        args: vec![lhs, rhs],
+                        distinct: false,
+                        over: None,
+                        filter: None,
+                        order_by: Vec::new(),
                     };
                     continue;
                 } else if self.eat_kw("TRUE") {
@@ -1614,6 +2211,8 @@ impl Parser {
                         ],
                         distinct: false,
                         over: None,
+                        filter: None,
+                        order_by: Vec::new(),
                     };
                     continue;
                 } else if self.eat_kw("FALSE") {
@@ -1630,10 +2229,14 @@ impl Parser {
                         ],
                         distinct: false,
                         over: None,
+                        filter: None,
+                        order_by: Vec::new(),
                     };
                     continue;
                 } else {
-                    return Err(SqlError::syntax("expected NULL, TRUE, or FALSE after IS"));
+                    return Err(SqlError::syntax(
+                        "expected NULL, TRUE, FALSE, or DISTINCT FROM after IS",
+                    ));
                 }
             }
 
@@ -1768,6 +2371,29 @@ impl Parser {
                 break;
             }
             self.next();
+            // Check for `expr op ANY(...)` / `expr op SOME(...)` / `expr op ALL(...)`
+            if (self.is_kw("ANY") || self.is_kw("SOME") || self.is_kw("ALL"))
+                && matches!(self.peek_at(1), Token::LParen)
+            {
+                let is_all = self.eat_kw("ALL");
+                if !is_all {
+                    self.next();
+                }
+                self.expect(&Token::LParen)?;
+                let right = if self.is_kw("SELECT") || self.is_kw("WITH") {
+                    Expr::Subquery(Box::new(self.parse_query()?))
+                } else {
+                    self.parse_expr()?
+                };
+                self.expect(&Token::RParen)?;
+                lhs = Expr::AnyAll {
+                    expr: Box::new(lhs),
+                    op,
+                    all: is_all,
+                    right: Box::new(right),
+                };
+                continue;
+            }
             let rhs = self.parse_expr_bp(r_bp)?;
             lhs = Expr::Binary {
                 left: Box::new(lhs),
@@ -1794,6 +2420,11 @@ impl Parser {
             Token::BangTilde => Some((BinaryOp::RegexNotMatch, 30, 31)),
             Token::BangTildeStar => Some((BinaryOp::RegexNotIMatch, 30, 31)),
             Token::AtGt => Some((BinaryOp::JsonContains, 30, 31)),
+            Token::LtAt => Some((BinaryOp::ContainedBy, 30, 31)),
+            Token::AmpAmp => Some((BinaryOp::ArrayOverlap, 30, 31)),
+            Token::Question => Some((BinaryOp::JsonKeyExists, 30, 31)),
+            Token::QuestionPipe => Some((BinaryOp::JsonKeyAny, 30, 31)),
+            Token::QuestionAmp => Some((BinaryOp::JsonKeyAll, 30, 31)),
             Token::Concat => Some((BinaryOp::Concat, 40, 41)),
             Token::VecL2 => Some((BinaryOp::VecL2, 42, 43)),
             Token::VecCosine => Some((BinaryOp::VecCosine, 42, 43)),
@@ -1802,8 +2433,12 @@ impl Parser {
             Token::Star => Some((BinaryOp::Mul, 60, 61)),
             Token::Slash => Some((BinaryOp::Div, 60, 61)),
             Token::Percent => Some((BinaryOp::Mod, 60, 61)),
+            Token::Amp => Some((BinaryOp::BitAnd, 55, 56)),
+            Token::Pipe => Some((BinaryOp::BitOr, 52, 53)),
             Token::Arrow => Some((BinaryOp::JsonGet, 70, 71)),
             Token::DoubleArrow => Some((BinaryOp::JsonGetText, 70, 71)),
+            Token::HashArrow => Some((BinaryOp::JsonPath, 70, 71)),
+            Token::HashDoubleArrow => Some((BinaryOp::JsonPathText, 70, 71)),
             _ => None,
         }
     }
@@ -1863,6 +2498,8 @@ impl Parser {
                 args: Vec::new(),
                 distinct: false,
                 over: None,
+                filter: None,
+                order_by: Vec::new(),
             });
         }
         if self.eat_kw("CURRENT_DATE") {
@@ -1871,12 +2508,69 @@ impl Parser {
                 args: Vec::new(),
                 distinct: false,
                 over: None,
+                filter: None,
+                order_by: Vec::new(),
+            });
+        }
+        if self.eat_kw("CURRENT_SCHEMA") && !matches!(self.peek(), Token::LParen) {
+            return Ok(Expr::Function {
+                name: "current_schema".into(),
+                args: Vec::new(),
+                distinct: false,
+                over: None,
+                filter: None,
+                order_by: Vec::new(),
+            });
+        }
+        if (self.eat_kw("CURRENT_USER") || self.eat_kw("SESSION_USER"))
+            && !matches!(self.peek(), Token::LParen)
+        {
+            return Ok(Expr::Function {
+                name: "current_user".into(),
+                args: Vec::new(),
+                distinct: false,
+                over: None,
+                filter: None,
+                order_by: Vec::new(),
+            });
+        }
+        if self.eat_kw("CURRENT_CATALOG") && !matches!(self.peek(), Token::LParen) {
+            return Ok(Expr::Function {
+                name: "current_database".into(),
+                args: Vec::new(),
+                distinct: false,
+                over: None,
+                filter: None,
+                order_by: Vec::new(),
             });
         }
         if self.eat_kw("INTERVAL") {
             let spec = self.parse_string_lit()?;
-            let micros = parse_interval_micros(&spec)?;
-            return Ok(Expr::Literal(Value::Int64(micros)));
+            // Optional trailing SQL unit qualifier: `INTERVAL '30' DAY`
+            let iv = if let Token::Ident(u) = self.peek()
+                && matches!(
+                    u.to_ascii_lowercase().as_str(),
+                    "year"
+                        | "years"
+                        | "month"
+                        | "months"
+                        | "week"
+                        | "weeks"
+                        | "day"
+                        | "days"
+                        | "hour"
+                        | "hours"
+                        | "minute"
+                        | "minutes"
+                        | "second"
+                        | "seconds"
+                ) {
+                let unit = self.parse_ident()?;
+                crate::interval::PgInterval::parse_with_unit(&spec, &unit)?
+            } else {
+                crate::interval::PgInterval::parse(&spec)?
+            };
+            return Ok(Expr::Literal(Value::Interval(iv)));
         }
         if self.eat_kw("EXTRACT") {
             self.expect(&Token::LParen)?;
@@ -1889,17 +2583,21 @@ impl Parser {
                 args: vec![Expr::Literal(Value::Text(field)), target],
                 distinct: false,
                 over: None,
+                filter: None,
+                order_by: Vec::new(),
             });
         }
         if self.eat_kw("CAST") {
             self.expect(&Token::LParen)?;
             let expr = self.parse_expr()?;
             self.expect_kw("AS")?;
-            let data_type = self.parse_data_type()?;
+            let (data_type, numeric_precision, numeric_scale) = self.parse_data_type()?;
             self.expect(&Token::RParen)?;
             return Ok(Expr::Cast {
                 expr: Box::new(expr),
                 data_type,
+                numeric_precision,
+                numeric_scale,
             });
         }
         if self.eat_kw("CASE") {
@@ -1927,7 +2625,9 @@ impl Parser {
                 else_expr,
             });
         }
-        if self.eat_kw("ARRAY") && self.eat(&Token::LBracket) {
+        if self.is_kw("ARRAY") && matches!(self.peek_at(1), Token::LBracket) {
+            self.next();
+            self.next();
             let mut items = Vec::new();
             if !matches!(self.peek(), Token::RBracket) {
                 loop {
@@ -1940,10 +2640,27 @@ impl Parser {
             self.expect(&Token::RBracket)?;
             return Ok(Expr::ArrayLiteral(items));
         }
+        if self.is_kw("ARRAY") && matches!(self.peek_at(1), Token::LParen) {
+            self.next();
+            self.next();
+            let sq = self.parse_query()?;
+            self.expect(&Token::RParen)?;
+            return Ok(Expr::Function {
+                name: "__kvist_array_subquery".into(),
+                args: vec![Expr::Subquery(Box::new(sq))],
+                distinct: false,
+                over: None,
+                filter: None,
+                order_by: Vec::new(),
+            });
+        }
 
         match self.next() {
             Token::IntLit(i) => Ok(Expr::Literal(Value::Int64(i))),
             Token::FloatLit(f) => Ok(Expr::Literal(Value::Float64(f))),
+            Token::NumericLit(s) => Ok(Expr::Literal(Value::Numeric(
+                crate::numeric::PgNumeric::parse(&s)?,
+            ))),
             Token::StringLit(s) => Ok(Expr::Literal(Value::Text(s))),
             Token::Param(n) => Ok(Expr::Param(n)),
             Token::Star => Ok(Expr::Wildcard),
@@ -1989,10 +2706,19 @@ impl Parser {
             Token::QuotedIdent(s) => {
                 if self.eat(&Token::Dot) {
                     let mut parts = vec![s];
-                    if self.eat(&Token::Star) {
-                        parts.push("*".into());
-                    } else {
+                    loop {
+                        if self.eat(&Token::Star) {
+                            parts.push("*".into());
+                            break;
+                        }
                         parts.push(self.parse_ident()?);
+                        if !self.eat(&Token::Dot) {
+                            break;
+                        }
+                    }
+                    if self.eat(&Token::LParen) {
+                        let fname = parts.pop().unwrap();
+                        return self.parse_function_call(fname);
                     }
                     Ok(Expr::CompoundIdent(parts))
                 } else {
@@ -2008,6 +2734,7 @@ impl Parser {
     fn parse_function_call(&mut self, name: String) -> SqlResult<Expr> {
         let mut distinct = false;
         let mut args = Vec::new();
+        let mut order_by = Vec::new();
         if !self.eat(&Token::RParen) {
             if self.eat_kw("DISTINCT") {
                 distinct = true;
@@ -2020,6 +2747,11 @@ impl Parser {
                 } else {
                     args.push(self.parse_expr()?);
                 }
+                if self.eat_kw("ORDER") {
+                    self.expect_kw("BY")?;
+                    order_by = self.parse_order_by_list()?;
+                    break;
+                }
                 if !self.eat(&Token::Comma) {
                     break;
                 }
@@ -2027,10 +2759,20 @@ impl Parser {
             self.expect(&Token::RParen)?;
         }
 
+        let filter = if self.eat_kw("FILTER") {
+            self.expect(&Token::LParen)?;
+            self.expect_kw("WHERE")?;
+            let f = self.parse_expr()?;
+            self.expect(&Token::RParen)?;
+            Some(Box::new(f))
+        } else {
+            None
+        };
+
         let over = if self.eat_kw("OVER") {
             self.expect(&Token::LParen)?;
             let mut partition_by = Vec::new();
-            let mut order_by = Vec::new();
+            let mut win_order_by = Vec::new();
             if self.eat_kw("PARTITION") {
                 self.expect_kw("BY")?;
                 loop {
@@ -2042,12 +2784,16 @@ impl Parser {
             }
             if self.eat_kw("ORDER") {
                 self.expect_kw("BY")?;
-                order_by = self.parse_order_by_list()?;
+                win_order_by = self.parse_order_by_list()?;
+            }
+            // Consume optional ROWS/RANGE frame clauses
+            while !matches!(self.peek(), Token::RParen | Token::Eof) {
+                self.next();
             }
             self.expect(&Token::RParen)?;
             Some(WindowSpec {
                 partition_by,
-                order_by,
+                order_by: win_order_by,
             })
         } else {
             None
@@ -2058,43 +2804,8 @@ impl Parser {
             args,
             distinct,
             over,
+            filter,
+            order_by,
         })
     }
-}
-
-/// Parse Postgres-style interval literals like `'13 days'`, `'1 day'`, `'5 minutes'`, `'2 hours'`, `'-30 seconds'`.
-/// Returns microseconds as `i64`.
-fn parse_interval_micros(spec: &str) -> SqlResult<i64> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return Err(SqlError::syntax("empty interval literal"));
-    }
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-    if parts.len() == 2 {
-        let n: f64 = parts[0]
-            .parse()
-            .map_err(|_| SqlError::syntax(format!("invalid interval amount: '{}'", parts[0])))?;
-        let unit = parts[1].to_ascii_lowercase();
-        let unit_us: f64 = match unit.as_str() {
-            "us" | "usec" | "usecs" | "microsecond" | "microseconds" => 1.0,
-            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => 1_000.0,
-            "s" | "sec" | "secs" | "second" | "seconds" => 1_000_000.0,
-            "m" | "min" | "mins" | "minute" | "minutes" => 60_000_000.0,
-            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000_000.0,
-            "d" | "day" | "days" => 86_400_000_000.0,
-            "w" | "week" | "weeks" => 7.0 * 86_400_000_000.0,
-            "mon" | "mons" | "month" | "months" => 30.0 * 86_400_000_000.0,
-            "y" | "yr" | "yrs" | "year" | "years" => 365.0 * 86_400_000_000.0,
-            _ => {
-                return Err(SqlError::syntax(format!(
-                    "unsupported interval unit: '{}'",
-                    parts[1]
-                )));
-            }
-        };
-        return Ok((n * unit_us).round() as i64);
-    }
-    Err(SqlError::syntax(format!(
-        "unsupported interval literal: '{spec}'"
-    )))
 }
