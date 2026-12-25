@@ -516,21 +516,13 @@ fn format_explain_select(
     };
     for tf in &sel.from {
         match tf {
-            TableFactor::Table {
-                name,
-                branch,
-                as_of,
-                ..
-            } => {
+            TableFactor::Table { name, as_of, .. } => {
                 let mut desc = if let Some(schema) = lookup_table(name) {
                     plan_table_scan(&schema, sel.where_clause.as_ref(), order_by, lim_hint)
                         .describe()
                 } else {
                     format!("VirtualScan on {name}")
                 };
-                if let Some(b) = branch {
-                    desc.push_str(&format!(" @{b}"));
-                }
                 if let Some(t) = as_of {
                     desc.push_str(&format!(" AS OF '{t}'"));
                 }

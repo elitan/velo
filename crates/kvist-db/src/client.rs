@@ -469,7 +469,6 @@ pub fn is_mutating_sql(sql: &str) -> bool {
             || contains_sql_keyword(&upper, "TRUNCATE")
             || contains_sql_keyword(&upper, "CREATE")
             || contains_sql_keyword(&upper, "GRANT")
-            || contains_sql_keyword(&upper, "KVIST_FORK_BRANCH_AT_COMMIT")
             || contains_sql_keyword(&upper, "REVOKE")
         {
             return true;

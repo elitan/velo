@@ -474,7 +474,7 @@ pub fn sql_three_way_merge(
             .map(|c| format!("{}:{}", c.kind, c.table_name))
             .collect();
         return Err(SqlError::invalid_value(format!(
-            "merge conflict ({} conflicts: {}): use PREFER SOURCE or PREFER TARGET to resolve",
+            "merge conflict ({} conflicts: {}): choose whether the source or target branch wins",
             sql_conflicts.len(),
             summary.join(", ")
         )));

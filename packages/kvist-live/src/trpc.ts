@@ -88,7 +88,7 @@ export async function* toTrpcSubscription<TTx, TInput, TOutput, TAuth>(
     }
     yield {
       commitId,
-      branch: opts.branch ?? "main",
+      branch: opts.branch ?? engine.defaultBranch,
       data: patch.data as TOutput,
     };
 
