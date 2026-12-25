@@ -766,12 +766,12 @@ async fn openapi_spec() -> Json<serde_json::Value> {
         "servers": [{ "url": "/api/v1" }],
         "paths": {
             "/projects": {
-                "get": { "summary": "List PostgreSQL projects" },
-                "post": { "summary": "Create a new PostgreSQL project (supports walLevel: replica | logical)" }
+                "get": { "summary": "List KvistDB projects" },
+                "post": { "summary": "Create a new KvistDB project" }
             },
             "/branches": {
                 "get": { "summary": "List all branches with live telemetry and proxy connection strings" },
-                "post": { "summary": "Create a new COW PostgreSQL branch (WarmStandby / CheckpointCow)" }
+                "post": { "summary": "Create a new Copy-on-Write branch" }
             },
             "/branches/{slug}": {
                 "get": { "summary": "Get a branch by slug" },

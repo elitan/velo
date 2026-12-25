@@ -33,9 +33,7 @@ export function GitStudioTab({ view, location }: { view: BranchView; location: {
           <div>
             <h2 className="text-sm font-medium">Row diffs and merges need the KvistDB engine</h2>
             <p className="mt-1 max-w-prose text-sm text-muted-foreground">
-              This server runs Postgres, which keeps no commit history to compare. Start Kvist with{" "}
-              <code className="font-mono text-foreground">KVIST_ENGINE=kvistdb</code> to use them.
-              Comparing schemas works on both.
+              This server does not expose a commit history to compare. Comparing schemas still works.
             </p>
           </div>
           <Button variant="outline" size="sm" asChild>

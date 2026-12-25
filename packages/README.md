@@ -6,7 +6,7 @@ Convex-grade whole-function reactivity, atomic commit snapshots, commit-aware op
 
 KvistDB exposes 4 lightweight SQL primitives over standard PostgreSQL wire protocol:
 
-- `SET [LOCAL] kvist.as_of_commit = <commit_id | 'latest'>` — pins every query in the transaction to one atomic `CommitId` snapshot and pins `NOW()` / `CURRENT_DATE` to that commit's timestamp. Only commits in the connection's own branch history are accepted.
+- `SET [LOCAL] kvist.as_of_commit = <commit_id | 'latest'>` — pins every query in the transaction to one atomic `CommitId` snapshot and pins `NOW()` / `CURRENT_DATE` to that commit's timestamp. Only commits in the connection's own branch history are accepted. By default `kvistdb` keeps 7 days of history (pruned hourly; configure with `--retention-hours`, see [Self-hosting](../docs/self-hosting.md#the-kvistdb-server)), so time travel and `forkBranchAtCommit` only reach commits within the retention window.
 - `SET [LOCAL] kvist.track_reads = on` — accumulates all `PREFIX_ROW`, `PREFIX_IDX`, `PREFIX_FTS`, `PREFIX_GIN`, `PREFIX_VEC`, and `PREFIX_CAT_*` keys/ranges touched across all queries in the transaction.
 - `SELECT kvist_register_read_set($1)` / `kvist_unregister_read_set($1)` — registers the unioned `ReadSet` in KvistDB's in-memory matcher (returning key/range counts and any unindexed `fullTableScans`).
 - `LISTEN kvist_reactive` — for the connection's own branch only, pushes post-`fsync` invalidation batches `{ branch, commitId, invalidated, tables, ddl, resync }` only for subscriptions whose read data actually intersected the commit's writes.
@@ -16,11 +16,11 @@ KvistDB exposes 4 lightweight SQL primitives over standard PostgreSQL wire proto
 ```ts
 import { Kysely, PostgresDialect } from "kysely";
 import { Pool } from "pg";
-import { createKvistLive, kyselyAdapter, KvistLiveSession } from "@kvist/live";
+import { createKvistLive, kyselyAdapter, KvistLiveSession, surviveLostConnections } from "@kvist/live";
 
 const connectionString = process.env.DATABASE_URL!;
 const db = new Kysely<Database>({
-  dialect: new PostgresDialect({ pool: new Pool({ connectionString }) }),
+  dialect: new PostgresDialect({ pool: surviveLostConnections(new Pool({ connectionString })) }),
 });
 
 export const kvistLive = createKvistLive({
@@ -99,6 +99,7 @@ await kvistLive.deleteBranch(branch);
 ```
 
 - The branch switcher, "fork" button and commit list in `KvistDevTools` need `branches` and `connect`. Without them the engine uses only the branch in `connectionString`.
+- Wrap `pg.Pool` instances passed to Kysely or Drizzle with `surviveLostConnections(pool)` so Node does not exit on an unhandled `error` event when a branch is deleted (`pgPoolAdapter` does this automatically).
 - `kvistdbBranches()` can open every branch. Keep it in your backend and give each agent only its own connection string (`branches.url("agent_1")`).
 - It needs `kvistdb` on the same machine. For another setup, pass your own object with the `KvistBranches` methods.
 

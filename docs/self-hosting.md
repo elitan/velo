@@ -21,7 +21,7 @@ kvistdb --listen 0.0.0.0:5432 --tls-cert cert.pem --tls-key key.pem
 
 Clients choose whether to use TLS, so connect with `sslmode=require` or stricter.
 
-Time travel and `--at` reach back 7 days. Older history is dropped every hour, or when you run `VACUUM`. Branches and snapshots are always kept. Change the limit with `--retention-hours <N>`, or keep everything with `--retention-hours forever`. The data file reuses freed space but does not shrink.
+Time travel and `--at` reach back 7 days. Older history is dropped every hour, or when you run `VACUUM`. Branches and snapshots are always kept. Change the limit with `--retention-hours <N>`, or keep everything with `--retention-hours forever`. The data file reuses freed space but does not shrink. The full `app` server also prunes commit history older than each project's PITR retention window (keeping at least 1 hour, vacuumed at most every 6 hours) during backup maintenance.
 
 ## Connect
 

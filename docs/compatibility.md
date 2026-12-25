@@ -10,7 +10,7 @@ KvistDB targets the **80% of PostgreSQL that powers ~95% of modern applications*
 | **Clients & ORMs:** `psql` (including `\dt`, `\dn`, `\l`), `sqlx`, `tokio-postgres`, `node-postgres`, `postgres.js`, **Drizzle ORM** migrations & CRUD | PostgreSQL C extension ABI |
 | **Types:** `INT`/`BIGINT`/`SMALLINT`, `FLOAT`/`DOUBLE`, `NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`, `BYTEA`, `UUID`, `DATE`/`TIMESTAMP`/`TIMESTAMPTZ`, `JSONB`, Arrays, `SERIAL`/`IDENTITY`, `VECTOR(N)` | Table inheritance, rules, XML, geometric & range types |
 | **SQL & ACID:** `SELECT/INSERT/UPDATE/DELETE`, `ON CONFLICT DO UPDATE/NOTHING`, `RETURNING`, `ALTER TABLE`, `JOIN`s, `GROUP BY`/`HAVING`, `DISTINCT ON`, CTEs (`WITH`, recursive), subqueries, window functions, `::cast`, `ILIKE`, POSIX regex (`~`/`~*`), `PK`/`UNIQUE`/`FK`/`CHECK`, `READ COMMITTED` (EvalPlanQual) + **8/8 Serializable SSI**, savepoints | Two-phase commit (`PREPARE TRANSACTION`) and logical replication slots |
-| **Beyond Postgres:** 64-bit Commit DAG, microsecond branches, `AS OF` PITR, branchable JSONB GIN + BM25 FTS + HNSW Vector + RRF, pure-Rust HTTPS S3/R2 4 KB page tiering, TCP CoW read replicas | `VACUUM` tuning, autovacuum bloat, and PgBouncer |
+| **Beyond Postgres:** 64-bit Commit DAG, microsecond branches, `AS OF` PITR, branchable JSONB GIN + BM25 FTS + HNSW Vector + RRF, pure-Rust HTTPS S3/R2 4 KB page tiering, TCP CoW read replicas | Postgres autovacuum tuning (`VACUUM` reclaims expired commit history instead) and PgBouncer |
 
 ## Known gaps
 

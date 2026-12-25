@@ -1,4 +1,4 @@
-//! Multi-project KvistDB manager for Kvist's control plane (`KVIST_ENGINE=kvistdb`).
+//! Multi-project KvistDB manager for Kvist's control plane.
 //!
 //! Each Kvist project owns one persistent `KvistStore` under `<data_dir>/kvistdb/<project_id>/`.
 //! Every branch is a 64-bit pointer in that store's Commit DAG (~1 µs to branch, 0 KB idle RAM,

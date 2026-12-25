@@ -7,7 +7,7 @@
 //! - Atomic dual-superblock checkpoints (zero in-place overwrites)
 //! - 64-bit Commit / Branch / Snapshot DAG with zero-replay `AS OF` time-travel
 //! - O(delta) structural `diff` and 3-way `merge` with conflict detection
-//! - Epoch-based free-page reclamation (no `VACUUM`, no table bloat)
+//! - Epoch-based free-page reclamation and retention-based history `vacuum()`
 //! - Deterministic Simulation Testing (DST) harness for power-cut and torn-write fault injection
 
 pub mod btree;

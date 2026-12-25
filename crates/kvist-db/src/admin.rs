@@ -10,7 +10,7 @@
 use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -205,16 +205,6 @@ pub struct AdminServer {
 /// Claim `data_dir` for this process, or fail if another server is using it. Call this before
 /// opening the store and keep the result: the lock ends when it is dropped or the process exits.
 pub fn lock_data_dir(data_dir: &Path) -> std::io::Result<File> {
-    let socket_len = data_dir.join(SOCKET_FILE).as_os_str().len();
-    if socket_len > MAX_SOCKET_PATH {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "the data folder path is {} characters too long for a socket; use a shorter --data-dir",
-                socket_len - MAX_SOCKET_PATH
-            ),
-        ));
-    }
     // Other users must not read the data files, which would get around branch passwords.
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -243,6 +233,131 @@ pub fn lock_data_dir(data_dir: &Path) -> std::io::Result<File> {
     }
 }
 
+/// A path short enough for a Unix socket's `sun_path` buffer.
+///
+/// When `data_dir/kvistdb.sock` fits within [`MAX_SOCKET_PATH`], this uses it directly.
+/// Otherwise it creates a private (`0700`) temporary directory containing a symlink `d -> data_dir`
+/// so `bind`/`connect` traverses a short path while the real socket stays inside `data_dir`.
+/// Dropping the guard removes the symlink and temporary directory immediately.
+struct ShortSocketPath {
+    path: PathBuf,
+    temp_dir: Option<PathBuf>,
+}
+
+impl ShortSocketPath {
+    fn new(data_dir: &Path) -> std::io::Result<Self> {
+        let direct = data_dir.join(SOCKET_FILE);
+        if direct.as_os_str().len() <= MAX_SOCKET_PATH {
+            return Ok(Self {
+                path: direct,
+                temp_dir: None,
+            });
+        }
+        let canonical = std::fs::canonicalize(data_dir)?;
+        let canonical_sock = canonical.join(SOCKET_FILE);
+        if canonical_sock.as_os_str().len() <= MAX_SOCKET_PATH {
+            return Ok(Self {
+                path: canonical_sock,
+                temp_dir: None,
+            });
+        }
+
+        let mut last_err = None;
+        let mut bytes = [0u8; 8];
+        for base in candidate_temp_dirs() {
+            for _ in 0..16 {
+                rand::rng().fill_bytes(&mut bytes);
+                let name = format!("kv-{:016x}", u64::from_ne_bytes(bytes));
+                let dir = base.join(name);
+                let link = dir.join("d");
+                let sock = link.join(SOCKET_FILE);
+                if sock.as_os_str().len() > MAX_SOCKET_PATH {
+                    break;
+                }
+                match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => {
+                        if let Err(e) = std::os::unix::fs::symlink(&canonical, &link) {
+                            let _ = std::fs::remove_dir(&dir);
+                            last_err = Some(e);
+                            break;
+                        }
+                        return Ok(Self {
+                            path: sock,
+                            temp_dir: Some(dir),
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "cannot create a short temporary symlink for socket in {}",
+                    data_dir.display()
+                ),
+            )
+        }))
+    }
+}
+
+impl Drop for ShortSocketPath {
+    fn drop(&mut self) {
+        if let Some(dir) = self.temp_dir.take() {
+            // Unlink the symlink itself before removing the directory; never recurse.
+            let _ = std::fs::remove_file(dir.join("d"));
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+}
+
+/// Only place ephemeral symlink directories inside an absolute parent directory where another user
+/// cannot rename or replace our `0700` child directory:
+/// - owned by our effective UID and not group/world-writable (`mode & 0o022 == 0`), or
+/// - sticky (`0o1000`) and owned by root or our effective UID (such as `/tmp`).
+fn is_safe_temp_parent(dir: &Path) -> bool {
+    if !dir.is_absolute() {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    let uid = meta.uid();
+    let mode = meta.mode() & 0o7777;
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    let private_to_owner = uid == euid && (mode & 0o022) == 0;
+    let sticky_shared = (mode & 0o1000) != 0 && (uid == 0 || uid == euid);
+    private_to_owner || sticky_shared
+}
+
+fn candidate_temp_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for candidate in [
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        Some(std::env::temp_dir()),
+        Some(PathBuf::from("/tmp")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !dirs.contains(&candidate) && is_safe_temp_parent(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
 impl AdminServer {
     /// Bind the socket in `data_dir`, which must be locked with [`lock_data_dir`]. `passwords: None` prints connection strings without one.
     pub fn bind(
@@ -251,12 +366,15 @@ impl AdminServer {
         passwords: Option<BranchPasswords>,
         pg_addr: SocketAddr,
     ) -> std::io::Result<Self> {
-        let path = data_dir.join(SOCKET_FILE);
+        let real_dir = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        let path = real_dir.join(SOCKET_FILE);
         // Left behind by a server that was killed.
         if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket()) {
             std::fs::remove_file(&path)?;
         }
-        let listener = StdUnixListener::bind(&path)?;
+        let bind_path = ShortSocketPath::new(data_dir)?;
+        let listener = StdUnixListener::bind(&bind_path.path)?;
+        drop(bind_path);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         Ok(Self {
@@ -447,13 +565,16 @@ impl Drop for AdminServer {
 
 /// Send one command to the server running on `data_dir`.
 pub fn send_command(data_dir: &Path, cmd: &BranchCommand) -> Result<serde_json::Value, String> {
-    let mut stream = StdUnixStream::connect(data_dir.join(SOCKET_FILE)).map_err(|e| {
+    let cannot_reach = |e: std::io::Error| {
         format!(
             "cannot reach kvistdb on {} ({e}). Is the server running? \
              Use --data-dir if its data is somewhere else.",
             data_dir.display()
         )
-    })?;
+    };
+    let connect_path = ShortSocketPath::new(data_dir).map_err(cannot_reach)?;
+    let mut stream = StdUnixStream::connect(&connect_path.path).map_err(cannot_reach)?;
+    drop(connect_path);
     let mut line = serde_json::to_vec(cmd).map_err(|e| e.to_string())?;
     line.push(b'\n');
     stream.write_all(&line).map_err(|e| e.to_string())?;

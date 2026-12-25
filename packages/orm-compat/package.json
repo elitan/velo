@@ -1,0 +1,25 @@
+{
+  "name": "@kvist/orm-compat",
+  "private": true,
+  "version": "0.3.0",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@kvist/live": "workspace:*",
+    "@prisma/adapter-pg": "^7.10.1",
+    "@prisma/driver-adapter-utils": "^7.10.1",
+    "drizzle-orm": "^0.45.4",
+    "kysely": "^0.28.2",
+    "pg": "^8.16.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "@types/node": "^22.15.0",
+    "@types/pg": "^8.15.0",
+    "drizzle-kit": "^0.31.11",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1473,7 +1473,7 @@ async fn run_simple(
         return Ok(());
     }
     let qr = run_statement(session, stmt, &[]).await?;
-    if !qr.columns.is_empty() {
+    if !qr.columns.is_empty() || !qr.rows.is_empty() || qr.command_tag.starts_with("SELECT") {
         write_row_description(out, &qr.columns, &[0]);
     }
     write_result(out, &qr, &qr.columns, &[0]);
@@ -2868,13 +2868,22 @@ fn infer_describe_type(
             when_then,
             else_expr,
             ..
-        } => when_then
-            .iter()
-            .map(|(_, t)| t)
-            .chain(else_expr.as_deref())
-            .find(|e| !matches!(e, Expr::Literal(Value::Null)))
-            .map(|e| infer_describe_type(session, snap, e, tbl_cols))
-            .unwrap_or(DataType::Text),
+        } => {
+            let mut acc: Option<DataType> = None;
+            for e in when_then
+                .iter()
+                .map(|(_, t)| t)
+                .chain(else_expr.as_deref())
+                .filter(|e| !matches!(e, Expr::Literal(Value::Null)))
+            {
+                let dt = infer_describe_type(session, snap, e, tbl_cols);
+                acc = Some(match acc {
+                    None => dt,
+                    Some(prev) => promote_describe_type(prev, dt),
+                });
+            }
+            acc.unwrap_or(DataType::Text)
+        }
         Expr::Subscript { expr: arr, .. } => {
             match infer_describe_type(session, snap, arr, tbl_cols) {
                 DataType::Array(inner) => *inner,
@@ -2957,20 +2966,64 @@ fn infer_describe_type(
             | "pg_try_advisory_lock"
             | "pg_try_advisory_xact_lock"
             | "pg_advisory_unlock"
+            | "has_schema_privilege"
+            | "has_table_privilege"
+            | "has_database_privilege"
+            | "has_sequence_privilege"
+            | "has_function_privilege"
+            | "pg_function_is_visible"
+            | "pg_collation_is_visible"
             | "fts_match"
             | "bool_and"
             | "bool_or"
             | "kvist_unregister_read_set" => DataType::Bool,
             "now" | "pg_postmaster_start_time" => DataType::Timestamptz,
             "gen_random_uuid" | "uuidv7" => DataType::Uuid,
-            "greatest" | "least" | "coalesce" | "nullif" => args
-                .iter()
-                .find(|a| !matches!(a, Expr::Literal(Value::Null)))
+            "nullif" => args
+                .first()
                 .map(|a| infer_describe_type(session, snap, a, tbl_cols))
                 .unwrap_or(DataType::Text),
+            "greatest" | "least" | "coalesce" => {
+                let mut acc: Option<DataType> = None;
+                for a in args
+                    .iter()
+                    .filter(|a| !matches!(a, Expr::Literal(Value::Null)))
+                {
+                    let dt = infer_describe_type(session, snap, a, tbl_cols);
+                    acc = Some(match acc {
+                        None => dt,
+                        Some(prev) => promote_describe_type(prev, dt),
+                    });
+                }
+                acc.unwrap_or(DataType::Text)
+            }
             _ => DataType::Text,
         },
         _ => DataType::Text,
+    }
+}
+
+fn promote_describe_type(a: DataType, b: DataType) -> DataType {
+    if a == b {
+        return a;
+    }
+    match (&a, &b) {
+        (DataType::Int2, DataType::Int4) | (DataType::Int4, DataType::Int2) => DataType::Int4,
+        (DataType::Int2 | DataType::Int4, DataType::Int8)
+        | (DataType::Int8, DataType::Int2 | DataType::Int4) => DataType::Int8,
+        (DataType::Int2 | DataType::Int4 | DataType::Int8, DataType::Numeric)
+        | (DataType::Numeric, DataType::Int2 | DataType::Int4 | DataType::Int8) => {
+            DataType::Numeric
+        }
+        (
+            DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric | DataType::Float4,
+            DataType::Float4 | DataType::Float8,
+        )
+        | (
+            DataType::Float4 | DataType::Float8,
+            DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric | DataType::Float4,
+        ) => DataType::Float8,
+        _ => a,
     }
 }
 

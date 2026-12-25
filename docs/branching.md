@@ -25,7 +25,9 @@ kvistdb branch create before --at -5m
 kvistdb branch reset main --from before
 ```
 
-The commands find the server through its data folder. They use `./kvistdb-data` if it exists, and `~/.kvist/data` otherwise. Pass `--data-dir` if yours is somewhere else. Keep the path short: a socket path can only be about 100 characters.
+`--at` reaches back 7 days by default; change this with `--retention-hours` when starting `kvistdb` (see [Self-hosting](self-hosting.md#the-kvistdb-server)).
+
+The commands find the server through its data folder. They use `./kvistdb-data` if it exists, and `~/.kvist/data` otherwise. Pass `--data-dir` if yours is somewhere else.
 
 ## Connection strings and passwords
 
