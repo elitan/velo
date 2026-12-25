@@ -33,10 +33,10 @@ Agents do better work with real data, but one bad command can ruin it. If they a
 
 With Kvist, every agent gets its own branch:
 
-- **Instant.** Creating 1,000 branches of a 100,000-row database took 66 ms on an M5 Mac.
+- **Instant.** Creating 1,000 branches of a 100,000-row database took 59 ms on an M5 Mac.
 - **Tiny.** Those 1,000 branches added about 1 MB of disk. A branch only stores what the agent changes.
-- **Separate.** Each branch has its own connection string. Data and schema changes stay on that branch.
-- **Disposable.** Drop the branch when the task is done. There is nothing to restore.
+- **Separate.** Each branch has its own connection string and password. An agent can't switch to another branch from SQL.
+- **Disposable.** Delete the branch when the task is done. There is nothing to restore.
 
 ## Install
 
@@ -48,16 +48,16 @@ gives every AI agent its own branch: https://github.com/elitan/kvist
 
 1. Check that git, a C compiler, stable Rust and psql are installed.
    Ask me before you install anything that is missing.
-2. Clone the repo to ~/kvist and run: cargo build --release --bin kvistdb
-3. Start ./target/release/kvistdb in the background with
-   --listen 127.0.0.1:5433 --data-dir ~/.kvist/data
-   If the port is taken, use the next free one. Never listen on a public
-   address, because this server has no password.
-4. Test it with psql as user postgres, database postgres. Run
-   CREATE BRANCH kvist_test FROM main, then USE BRANCH kvist_test. Create
-   a small table there and show me that it does not exist on main. Then
-   switch back to main and drop the branch.
-5. Give me the connection string and the commands to stop and restart it.
+2. Clone the repo to ~/kvist. In that folder, run:
+   cargo install --locked --path crates/kvist-db
+3. Start this in the background: kvistdb --listen 127.0.0.1:5433
+   If the port is taken, use the next free one. Keep it on 127.0.0.1.
+4. Test it. Run "kvistdb branch create kvist_test", which prints a
+   connection string. Use it with psql to create a small table. Show me
+   that the table does not exist on main, using the connection string from
+   "kvistdb branch url main". Then run "kvistdb branch delete kvist_test".
+5. Tell me how to stop and restart it, and how to get the connection string
+   for main.
 6. Ask if I want you to add the Kvist instructions for agents, found in
    README.md in the repo, to a project of mine.
 
@@ -71,54 +71,49 @@ You need [Rust](https://rustup.rs) and a C compiler.
 
 ```sh
 git clone https://github.com/elitan/kvist.git && cd kvist
-cargo build --release --bin kvistdb
-./target/release/kvistdb --listen 127.0.0.1:5433 --data-dir ~/.kvist/data
+cargo install --locked --path crates/kvist-db
+kvistdb --listen 127.0.0.1:5433
 ```
 
 Then connect from another terminal:
 
 ```sh
-psql "postgresql://postgres@127.0.0.1:5433/postgres"
+psql "$(kvistdb branch url main)"
 ```
 
 </details>
 
 ## Use it with your agents
 
-### 1. Tell your agents to branch
+### Give each agent a branch
+
+```sh
+kvistdb branch create agent_1
+```
+
+This prints a normal Postgres connection string. Give it to the agent as `DATABASE_URL`, and it can run migrations, change data and drop tables without touching anything else.
+
+When it's done, or when it goes wrong:
+
+```sh
+kvistdb branch reset agent_1     # a fresh copy of main
+kvistdb branch delete agent_1    # or throw it away
+```
+
+### Or let agents create their own
 
 Load your development data into `main`, then add this to your project's `AGENTS.md` or `CLAUDE.md`:
 
 ```md
 ## Database
 
-Never change anything on the `main` database branch. For each task:
+Never connect to the `main` database branch. For each task:
 
 1. Create a branch with a short, unique name, such as my_task:
-   psql "postgresql://postgres@127.0.0.1:5433/postgres" -c "CREATE BRANCH my_task FROM main"
-2. Use only this connection string during the task:
-   postgresql://postgres%40my_task@127.0.0.1:5433/postgres
-3. When the task is done, drop the branch:
-   psql "postgresql://postgres@127.0.0.1:5433/postgres" -c "DROP BRANCH my_task"
-```
-
-The branch name is part of the username, so your app only needs a different connection string.
-
-### 2. Run as many as you like
-
-```sql
-CREATE BRANCH agent_1 FROM main;
-CREATE BRANCH agent_2 FROM main;
-CREATE BRANCH agent_3 FROM main;
-```
-
-All three can run migrations, add data and drop tables at the same time without affecting each other.
-
-### 3. Start over when one goes wrong
-
-```sql
-RESET BRANCH agent_2 TO main;    -- a fresh copy of main
-DROP BRANCH agent_3;             -- or throw it away
+   kvistdb branch create my_task
+2. Use the connection string it prints as DATABASE_URL during the task.
+3. When the task is done, delete the branch:
+   kvistdb branch delete my_task
 ```
 
 ### Create branches from your own platform
@@ -132,7 +127,7 @@ curl -X POST http://localhost:3000/api/v1/branches \
   -d '{"name": "agent-42", "ttlHours": 24}'
 ```
 
-The response includes the connection string to give your agent.
+The response includes the connection string to give your agent. The full server doesn't have branch passwords yet, so only use it with agents you trust.
 
 ### Works with your tools
 
@@ -161,7 +156,7 @@ cargo test --release -p kvist-store dst_one_million_ops -- --ignored --nocapture
 
 ## When not to use Kvist
 
-- **You need to contain an agent you don't trust.** Branches protect against mistakes, not attacks. An agent that can connect to the server can also switch to `main`.
+- **You run agents you don't trust on your own user account.** A connection string only opens its own branch, but an agent that can run `kvistdb` commands can get the one for `main`. Use a container or another user. See [how to keep an agent on its branch](docs/branching.md#keeping-an-agent-on-its-branch).
 - **You need a proven production database.** Kvist is young. Keep the original of any data you can't lose somewhere else.
 - **You need the most transactions per second.** In our `pgbench` runs, PostgreSQL was about 1.5× faster at reads and 2.5× faster at writes.
 - **You rely on Postgres extensions, triggers or PL/pgSQL.** Kvist speaks the Postgres protocol but is not Postgres, and doesn't support them. See [what works and what doesn't](docs/compatibility.md).
@@ -177,7 +172,8 @@ cargo test --release -p kvist-store dst_one_million_ops -- --ignored --nocapture
 
 ## Docs
 
-- [Branching SQL](docs/sql.md): every branch command, time travel and search
+- [Branching](docs/branching.md): commands, passwords and keeping agents on their branch
+- [SQL extras](docs/sql.md): time travel, live updates and search
 - [Self-hosting](docs/self-hosting.md): dashboard, REST API, security and configuration
 - [Compatibility](docs/compatibility.md): supported Postgres features and known gaps
 - [Benchmarks](docs/benchmarks.md): speed and correctness results

@@ -6,8 +6,8 @@ Kvist ships as two binaries:
 
 | Binary | What it is | Authentication |
 |---|---|---|
-| `kvistdb` | The database server on its own | **None.** It has no password or TLS options yet, so keep it on `127.0.0.1` |
-| `app` | Database, web dashboard, REST API and branch proxy | Dashboard login, API keys and optional proxy TLS |
+| `kvistdb` | The database server on its own | A separate password for each [branch](branching.md). It has no TLS yet, so keep it on `127.0.0.1` |
+| `app` | Database, web dashboard, REST API and branch proxy | Dashboard login and API keys. **The database port has no passwords**, so don't expose it |
 
 Build the full version with `just setup && just build`, then run `./target/release/app`. This needs Rust, Bun and [just](https://github.com/casey/just).
 
@@ -56,7 +56,7 @@ curl -X POST http://localhost:3000/api/v1/branches \
 ## Production & Security
 
 - **Authenticated Dashboard & Fail-Closed REST API:** Dashboard RPCs and SSE require login by default (`KVIST_AUTH_DISABLED=1` opts out for local dev). First start presents an Argon2id admin setup screen (or headless bootstrap via `KVIST_ADMIN_EMAIL` + `KVIST_ADMIN_PASSWORD`). `/api/v1/*` fails closed until you create an API key in **API & Settings** (or opt into `KVIST_ALLOW_OPEN_API=1`).
-- **Proxy TLS:** The embedded proxy supports `rustls` TLS through `KVIST_PROXY_TLS_CERT`, `KVIST_PROXY_TLS_KEY` and `KVIST_PROXY_REQUIRE_TLS`. The wire crate also has TLS and SCRAM-SHA-256 for embedders, but the standalone `kvistdb` binary does not expose them yet.
+- **Proxy TLS:** The embedded proxy supports `rustls` TLS through `KVIST_PROXY_TLS_CERT`, `KVIST_PROXY_TLS_KEY` and `KVIST_PROXY_REQUIRE_TLS`. It encrypts connections but does not ask for a password. The standalone `kvistdb` server has passwords but no TLS yet.
 - **Crash-Safe Durability & Protected-Branch Guardrails:** KvistDB commits through a checksummed WAL with Early-Lock-Release group commit and dual-superblock atomic checkpoints (audited across 1M DST ops). Protected branches block deletes, resets, in-place restores, and unconfirmed mutating SQL in the SQL editor, recording an immutable trail in `audit_logs`.
 - **SHA-256 Verified CoW Backups & S3/R2 Page Tiering:** Immutable 4 KB page vaults record SHA-256 checksums, reject tampered backups on restore, and support off-site S3 / Cloudflare R2 replication via AWS SigV4 (`KVIST_S3_ACCESS_KEY_ID` / `KVIST_S3_SECRET_ACCESS_KEY`).
 - **Observability & Alerting:** Prometheus `/metrics`, deep `/api/v1/health`, and HMAC-SHA256 signed operational alert webhooks (`KVIST_ALERT_WEBHOOK_URL` / `KVIST_ALERT_WEBHOOK_SECRET`).

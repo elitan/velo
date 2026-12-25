@@ -1,50 +1,44 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 473" width="860" height="473" role="img" aria-label="Terminal: an agent gets its own branch and deletes every user on it. The main branch still has all three users.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 431" width="860" height="431" role="img" aria-label="Terminal: an agent gets its own branch and deletes every user on it. The main branch still has all three users.">
 <style>
 text{font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;white-space:pre}
 .p{fill:#6b7280}.c{fill:#f2f3f5}.dim{fill:#8b93a1}.mod{fill:#f5b350}.del{fill:#ff7b72}.add{fill:#3ddc97}.v{fill:#0d1014}
-@keyframes s0{0%,6.00%{opacity:0}6.01%,97%{opacity:1}100%{opacity:0}}#l0{animation:s0 15.0s infinite}
-@keyframes t0{0%,6.00%{transform:translateX(0);animation-timing-function:steps(32)}12.83%,100%{transform:translateX(269.8px)}}#v0{animation:t0 15.0s infinite}
-@keyframes s1{0%,13.63%{opacity:0}13.64%,97%{opacity:1}100%{opacity:0}}#l1{animation:s1 15.0s infinite}
-@keyframes s2{0%,16.96%{opacity:0}16.97%,97%{opacity:1}100%{opacity:0}}#l2{animation:s2 15.0s infinite}
-@keyframes t2{0%,16.96%{transform:translateX(0);animation-timing-function:steps(19)}21.01%,100%{transform:translateX(160.2px)}}#v2{animation:t2 15.0s infinite}
-@keyframes s4{0%,27.15%{opacity:0}27.16%,97%{opacity:1}100%{opacity:0}}#l4{animation:s4 15.0s infinite}
-@keyframes t4{0%,27.15%{transform:translateX(0);animation-timing-function:steps(18)}30.99%,100%{transform:translateX(151.7px)}}#v4{animation:t4 15.0s infinite}
-@keyframes s5{0%,31.79%{opacity:0}31.80%,97%{opacity:1}100%{opacity:0}}#l5{animation:s5 15.0s infinite}
-@keyframes s6{0%,36.45%{opacity:0}36.46%,97%{opacity:1}100%{opacity:0}}#l6{animation:s6 15.0s infinite}
-@keyframes t6{0%,36.45%{transform:translateX(0);animation-timing-function:steps(27)}42.21%,100%{transform:translateX(227.6px)}}#v6{animation:t6 15.0s infinite}
-@keyframes s7{0%,43.01%{opacity:0}43.02%,97%{opacity:1}100%{opacity:0}}#l7{animation:s7 15.0s infinite}
-@keyframes s8{0%,43.01%{opacity:0}43.02%,97%{opacity:1}100%{opacity:0}}#l8{animation:s8 15.0s infinite}
-@keyframes s9{0%,43.01%{opacity:0}43.02%,97%{opacity:1}100%{opacity:0}}#l9{animation:s9 15.0s infinite}
-@keyframes s11{0%,52.35%{opacity:0}52.36%,97%{opacity:1}100%{opacity:0}}#l11{animation:s11 15.0s infinite}
-@keyframes t11{0%,52.35%{transform:translateX(0);animation-timing-function:steps(32)}59.17%,100%{transform:translateX(269.8px)}}#v11{animation:t11 15.0s infinite}
-@keyframes s12{0%,59.97%{opacity:0}59.98%,97%{opacity:1}100%{opacity:0}}#l12{animation:s12 15.0s infinite}
-@keyframes s13{0%,59.97%{opacity:0}59.98%,97%{opacity:1}100%{opacity:0}}#l13{animation:s13 15.0s infinite}
-@keyframes s14{0%,59.97%{opacity:0}59.98%,97%{opacity:1}100%{opacity:0}}#l14{animation:s14 15.0s infinite}
-@keyframes s16{0%,69.31%{opacity:0}69.32%,97%{opacity:1}100%{opacity:0}}#l16{animation:s16 15.0s infinite}
-@keyframes t16{0%,69.31%{transform:translateX(0);animation-timing-function:steps(16)}72.72%,100%{transform:translateX(134.9px)}}#v16{animation:t16 15.0s infinite}
-@keyframes s17{0%,76.19%{opacity:0}76.20%,97%{opacity:1}100%{opacity:0}}#l17{animation:s17 15.0s infinite}
-@keyframes t17{0%,76.19%{transform:translateX(0);animation-timing-function:steps(20)}80.45%,100%{transform:translateX(168.6px)}}#v17{animation:t17 15.0s infinite}
-@keyframes s18{0%,81.25%{opacity:0}81.26%,97%{opacity:1}100%{opacity:0}}#l18{animation:s18 15.0s infinite}
+@keyframes s0{0%,5.81%{opacity:0}5.82%,97%{opacity:1}100%{opacity:0}}#l0{animation:s0 15.5s infinite}
+@keyframes t0{0%,5.81%{transform:translateX(0);animation-timing-function:steps(29)}11.79%,100%{transform:translateX(244.5px)}}#v0{animation:t0 15.5s infinite}
+@keyframes s1{0%,12.57%{opacity:0}12.58%,97%{opacity:1}100%{opacity:0}}#l1{animation:s1 15.5s infinite}
+@keyframes s3{0%,19.02%{opacity:0}19.03%,97%{opacity:1}100%{opacity:0}}#l3{animation:s3 15.5s infinite}
+@keyframes t3{0%,19.02%{transform:translateX(0);animation-timing-function:steps(36)}26.45%,100%{transform:translateX(303.5px)}}#v3{animation:t3 15.5s infinite}
+@keyframes s4{0%,27.23%{opacity:0}27.24%,97%{opacity:1}100%{opacity:0}}#l4{animation:s4 15.5s infinite}
+@keyframes s5{0%,31.74%{opacity:0}31.75%,97%{opacity:1}100%{opacity:0}}#l5{animation:s5 15.5s infinite}
+@keyframes t5{0%,31.74%{transform:translateX(0);animation-timing-function:steps(45)}41.03%,100%{transform:translateX(379.3px)}}#v5{animation:t5 15.5s infinite}
+@keyframes s6{0%,41.81%{opacity:0}41.82%,97%{opacity:1}100%{opacity:0}}#l6{animation:s6 15.5s infinite}
+@keyframes s7{0%,41.81%{opacity:0}41.82%,97%{opacity:1}100%{opacity:0}}#l7{animation:s7 15.5s infinite}
+@keyframes s8{0%,41.81%{opacity:0}41.82%,97%{opacity:1}100%{opacity:0}}#l8{animation:s8 15.5s infinite}
+@keyframes s10{0%,50.84%{opacity:0}50.85%,97%{opacity:1}100%{opacity:0}}#l10{animation:s10 15.5s infinite}
+@keyframes t10{0%,50.84%{transform:translateX(0);animation-timing-function:steps(42)}59.51%,100%{transform:translateX(354.1px)}}#v10{animation:t10 15.5s infinite}
+@keyframes s11{0%,60.28%{opacity:0}60.29%,97%{opacity:1}100%{opacity:0}}#l11{animation:s11 15.5s infinite}
+@keyframes s12{0%,60.28%{opacity:0}60.29%,97%{opacity:1}100%{opacity:0}}#l12{animation:s12 15.5s infinite}
+@keyframes s13{0%,60.28%{opacity:0}60.29%,97%{opacity:1}100%{opacity:0}}#l13{animation:s13 15.5s infinite}
+@keyframes s15{0%,69.32%{opacity:0}69.33%,97%{opacity:1}100%{opacity:0}}#l15{animation:s15 15.5s infinite}
+@keyframes t15{0%,69.32%{transform:translateX(0);animation-timing-function:steps(29)}75.30%,100%{transform:translateX(244.5px)}}#v15{animation:t15 15.5s infinite}
+@keyframes s16{0%,76.08%{opacity:0}76.09%,97%{opacity:1}100%{opacity:0}}#l16{animation:s16 15.5s infinite}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}.v{display:none}}
 </style>
-<clipPath id="k"><rect width="860" height="473" rx="10"/></clipPath>
-<g clip-path="url(#k)"><rect width="860" height="473" fill="#0d1014"/><rect width="860" height="36" fill="#161a20"/>
+<clipPath id="k"><rect width="860" height="431" rx="10"/></clipPath>
+<g clip-path="url(#k)"><rect width="860" height="431" fill="#0d1014"/><rect width="860" height="36" fill="#161a20"/>
 <circle cx="22" cy="18" r="5.5" fill="#3b424d"/><circle cx="41" cy="18" r="5.5" fill="#3b424d"/><circle cx="60" cy="18" r="5.5" fill="#3b424d"/>
-<text x="430.0" y="23" text-anchor="middle" class="dim">psql</text>
-<g id="l0"><text x="24" y="66" textLength="362.5" lengthAdjust="spacingAndGlyphs"><tspan class="p">postgres=# </tspan><tspan class="c">CREATE BRANCH agent_1 FROM main;</tspan></text><rect class="v" id="v0" x="116.7" y="51" width="860" height="20"/></g>
-<text id="l1" class="dim" x="24" y="87" textLength="118.0" lengthAdjust="spacingAndGlyphs">Time: 0.213 ms</text>
-<g id="l2"><text x="24" y="108" textLength="252.9" lengthAdjust="spacingAndGlyphs"><tspan class="p">postgres=# </tspan><tspan class="c">USE BRANCH agent_1;</tspan></text><rect class="v" id="v2" x="116.7" y="93" width="860" height="20"/></g>
-<g id="l4"><text x="24" y="150" textLength="244.5" lengthAdjust="spacingAndGlyphs"><tspan class="p">postgres=# </tspan><tspan class="c">DELETE FROM users;</tspan></text><rect class="v" id="v4" x="116.7" y="135" width="860" height="20"/></g>
-<text id="l5" class="del" x="24" y="171" textLength="67.4" lengthAdjust="spacingAndGlyphs">DELETE 3</text>
-<g id="l6"><text x="24" y="192" textLength="320.3" lengthAdjust="spacingAndGlyphs"><tspan class="p">postgres=# </tspan><tspan class="c">SELECT count(*) FROM users;</tspan></text><rect class="v" id="v6" x="116.7" y="177" width="860" height="20"/></g>
-<text id="l7" class="dim" x="24" y="213" textLength="50.6" lengthAdjust="spacingAndGlyphs"> count</text>
-<text id="l8" class="dim" x="24" y="234" textLength="59.0" lengthAdjust="spacingAndGlyphs">-------</text>
-<text id="l9" class="del" x="24" y="255" textLength="50.6" lengthAdjust="spacingAndGlyphs">     0</text>
-<g id="l11"><text x="24" y="297" textLength="362.5" lengthAdjust="spacingAndGlyphs"><tspan class="p">postgres=# </tspan><tspan class="c">SELECT count(*) FROM users@main;</tspan></text><rect class="v" id="v11" x="116.7" y="282" width="860" height="20"/></g>
-<text id="l12" class="dim" x="24" y="318" textLength="50.6" lengthAdjust="spacingAndGlyphs"> count</text>
-<text id="l13" class="dim" x="24" y="339" textLength="59.0" lengthAdjust="spacingAndGlyphs">-------</text>
-<text id="l14" class="add" x="24" y="360" textLength="50.6" lengthAdjust="spacingAndGlyphs">     3</text>
-<g id="l16"><text x="24" y="402" textLength="227.6" lengthAdjust="spacingAndGlyphs"><tspan class="p">postgres=# </tspan><tspan class="c">USE BRANCH main;</tspan></text><rect class="v" id="v16" x="116.7" y="387" width="860" height="20"/></g>
-<g id="l17"><text x="24" y="423" textLength="261.3" lengthAdjust="spacingAndGlyphs"><tspan class="p">postgres=# </tspan><tspan class="c">DROP BRANCH agent_1;</tspan></text><rect class="v" id="v17" x="116.7" y="408" width="860" height="20"/></g>
-<text id="l18" class="dim" x="24" y="444" textLength="118.0" lengthAdjust="spacingAndGlyphs">Time: 0.151 ms</text>
+<text x="430.0" y="23" text-anchor="middle" class="dim">terminal</text>
+<g id="l0"><text x="24" y="66" textLength="261.3" lengthAdjust="spacingAndGlyphs"><tspan class="p">$ </tspan><tspan class="c">kvistdb branch create agent_1</tspan></text><rect class="v" id="v0" x="40.9" y="51" width="860" height="20"/></g>
+<text id="l1" class="dim" x="24" y="87" textLength="564.8" lengthAdjust="spacingAndGlyphs">postgresql://postgres%40agent_1:OgVYW36Z...@127.0.0.1:5433/postgres</text>
+<g id="l3"><text x="24" y="129" textLength="320.3" lengthAdjust="spacingAndGlyphs"><tspan class="p">$ </tspan><tspan class="c">psql $AGENT_1 -c "DELETE FROM users"</tspan></text><rect class="v" id="v3" x="40.9" y="114" width="860" height="20"/></g>
+<text id="l4" class="del" x="24" y="150" textLength="67.4" lengthAdjust="spacingAndGlyphs">DELETE 3</text>
+<g id="l5"><text x="24" y="171" textLength="396.2" lengthAdjust="spacingAndGlyphs"><tspan class="p">$ </tspan><tspan class="c">psql $AGENT_1 -c "SELECT count(*) FROM users"</tspan></text><rect class="v" id="v5" x="40.9" y="156" width="860" height="20"/></g>
+<text id="l6" class="dim" x="24" y="192" textLength="50.6" lengthAdjust="spacingAndGlyphs"> count</text>
+<text id="l7" class="dim" x="24" y="213" textLength="59.0" lengthAdjust="spacingAndGlyphs">-------</text>
+<text id="l8" class="del" x="24" y="234" textLength="50.6" lengthAdjust="spacingAndGlyphs">     0</text>
+<g id="l10"><text x="24" y="276" textLength="370.9" lengthAdjust="spacingAndGlyphs"><tspan class="p">$ </tspan><tspan class="c">psql $MAIN -c "SELECT count(*) FROM users"</tspan></text><rect class="v" id="v10" x="40.9" y="261" width="860" height="20"/></g>
+<text id="l11" class="dim" x="24" y="297" textLength="50.6" lengthAdjust="spacingAndGlyphs"> count</text>
+<text id="l12" class="dim" x="24" y="318" textLength="59.0" lengthAdjust="spacingAndGlyphs">-------</text>
+<text id="l13" class="add" x="24" y="339" textLength="50.6" lengthAdjust="spacingAndGlyphs">     3</text>
+<g id="l15"><text x="24" y="381" textLength="261.3" lengthAdjust="spacingAndGlyphs"><tspan class="p">$ </tspan><tspan class="c">kvistdb branch delete agent_1</tspan></text><rect class="v" id="v15" x="40.9" y="366" width="860" height="20"/></g>
+<text id="l16" class="dim" x="24" y="402" textLength="126.4" lengthAdjust="spacingAndGlyphs">Deleted agent_1</text>
 </g></svg>

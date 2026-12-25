@@ -18,9 +18,9 @@ flowchart LR
 | Path | Responsibility |
 |---|---|
 | `crates/kvist-store` | 4 KB slotted CoW B+Tree, overflow pages, O(N) bulk loader, 64-shard `PageCache`, Early-Lock-Release WAL group commit, dual-superblock checkpoints, 64-bit Commit/Branch DAG, epoch GC, O(Δ) diff & 3-way merge, `StorageIo` trait + DST crash simulator |
-| `crates/kvist-sql` | Hand-rolled Postgres + Git-for-Data lexer/Pratt parser, versioned catalog, cost-based planner, compiled OLTP fast path, parallel + ARM NEON vectorized executor, `READ COMMITTED` EvalPlanQual + 8/8 Serializable SSI, JSONB GIN, BM25 FTS, HNSW vector & RRF |
+| `crates/kvist-sql` | Hand-rolled Postgres lexer/Pratt parser, versioned catalog, cost-based planner, compiled OLTP fast path, parallel + ARM NEON vectorized executor, `READ COMMITTED` EvalPlanQual + 8/8 Serializable SSI, JSONB GIN, BM25 FTS, HNSW vector & RRF |
 | `crates/kvist-wire` | Hand-rolled PostgreSQL Wire Protocol v3 server (Simple + Extended Query, Binary & Text codecs, `COPY FROM STDIN`, SCRAM-SHA-256, `rustls` TLS, async `LISTEN`/`NOTIFY`, virtual `pg_catalog`/`information_schema`) |
-| `crates/kvist-db` | Standalone `kvistdb` binary, embeddable Rust library API (`kvist_db::open`), `KvistDbManager`, PG-wire client helpers, pure-Rust HTTPS AWS SigV4 S3/R2 4 KB page tiering, and TCP CoW read-replica streaming (library API) |
+| `crates/kvist-db` | Standalone `kvistdb` server and branch commands, embeddable Rust library API (`kvist_db::open`), `KvistDbManager`, PG-wire client helpers, pure-Rust HTTPS AWS SigV4 S3/R2 4 KB page tiering, and TCP CoW read-replica streaming (library API) |
 | `crates/kvist-core` | Shared control-plane traits, lifecycle states, and timing types |
 | `crates/kvist-proxy` | Single-port PostgreSQL wire proxy with `@branch` / `options=endpoint=` / SNI routing, TLS termination, connection limits, and instant listener wake |
 | `server` | Thin [northstack](https://github.com/elitan/northstack) control plane: RPC procedures, REST API, Argon2id auth, audit logs, Prometheus `/metrics`, S3 backup replication, webhook alerts, and SSE realtime hub |
