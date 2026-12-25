@@ -23,6 +23,7 @@ pub mod reactive;
 pub mod store;
 pub mod superblock;
 pub mod wal;
+mod writeback;
 
 pub use btree::{BTreeCursor, DiffEntry, DiffStats, MergeConflict};
 pub use dag::{BranchInfo, CommitId, CommitNode, MergeStrategy, SnapshotInfo};

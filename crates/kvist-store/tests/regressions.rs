@@ -421,6 +421,65 @@ fn vacuum_bounds_file_growth_and_keeps_what_it_promises() {
     assert_eq!(store.get("main", b"only-dev").unwrap().unwrap(), b"1");
 }
 
+/// Changed pages used to stay in memory until the next checkpoint, 12 GB of them under load.
+#[test]
+fn changed_pages_are_written_before_the_checkpoint() {
+    let data = Arc::new(FlakyIo {
+        inner: SimIo::new(),
+        fail: AtomicBool::new(false),
+    });
+    let (wal, clock) = (Arc::new(SimIo::new()), Arc::new(SimClock::new(1_000)));
+    let open = || {
+        let config = StoreConfig {
+            cache_pages: 256,
+            ..StoreConfig::default()
+        };
+        KvistStore::open_with_io(data.clone(), wal.clone(), clock.clone(), config).unwrap()
+    };
+    let put = |store: &KvistStore, range: std::ops::Range<u32>| {
+        for i in range {
+            store
+                .put("main", format!("{:03}", i % 500), i.to_string())
+                .unwrap();
+            let dirty = store.stats().dirty_pages;
+            assert!(dirty <= 300, "{dirty} changed pages in memory");
+        }
+    };
+    let check = |store: &KvistStore, last: u32| {
+        for i in last - 500..last {
+            let val = store
+                .get("main", format!("{:03}", i % 500).as_bytes())
+                .unwrap();
+            assert_eq!(val.unwrap(), i.to_string().into_bytes());
+        }
+    };
+    let store = open();
+    put(&store, 0..2_000);
+    check(&store, 2_000);
+    drop(store);
+
+    // Recovery repeats all of these commits.
+    data.inner.drop_unsynced();
+    wal.drop_unsynced();
+    let store = open();
+    assert!(store.stats().dirty_pages <= 300);
+    check(&store, 2_000);
+    store.checkpoint().unwrap();
+
+    // Only the background thread learns that these pages got lost, but the checkpoint must know.
+    data.fail.store(true, Ordering::SeqCst);
+    let mut i = 2_000;
+    while data.fail.load(Ordering::SeqCst) {
+        store
+            .put("main", format!("{:03}", i % 500), i.to_string())
+            .unwrap();
+        i += 1;
+    }
+    assert!(store.checkpoint().is_err());
+    drop(store);
+    check(&open(), i);
+}
+
 /// Point reads do not pin a commit; vacuum must not hand their pages to a writer.
 #[test]
 fn vacuum_runs_alongside_readers_and_writers() {

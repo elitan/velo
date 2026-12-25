@@ -203,9 +203,11 @@ impl Page {
         a ^ b.rotate_left(13)
     }
 
-    pub fn seal_checksum(&mut self) {
-        let c = self.compute_checksum();
-        self.data[56..64].copy_from_slice(&c.to_le_bytes());
+    /// Append the page to `out`, with its checksum.
+    pub fn write_sealed(&self, out: &mut Vec<u8>) {
+        let at = out.len();
+        out.extend_from_slice(&*self.data);
+        out[at + 56..at + 64].copy_from_slice(&self.compute_checksum().to_le_bytes());
     }
 
     #[inline]

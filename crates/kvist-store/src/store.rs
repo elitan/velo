@@ -26,6 +26,7 @@ use crate::page::{Page, PageId};
 use crate::reactive::{CommitEvent, ReactiveRegistry};
 use crate::superblock::{FIRST_DATA_PAGE, Superblock};
 use crate::wal::{KvOp, Wal, WalOp};
+use crate::writeback::Writeback;
 
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
@@ -331,8 +332,9 @@ struct Dispatch {
 
 /// Shared immutable/concurrent resources enabling lock-free parallel MVCC reads!
 struct StoreShared {
-    /// Dropped first: it finishes writing the WAL before `_dir_lock` lets another process in.
+    /// Dropped first: these finish writing before `_dir_lock` lets another process in.
     flusher: Flusher,
+    writeback: Writeback,
     data_io: Arc<dyn StorageIo>,
     wal_io: Arc<dyn StorageIo>,
     clock: Arc<dyn Clock>,
@@ -775,6 +777,7 @@ impl StoreShared {
         };
 
         // 1. Flush all dirty CoW data + meta pages to data file (readers continue uninterrupted!).
+        let _file = self.writeback.pause()?;
         self.cache.flush_dirty(&*self.data_io)?;
         self.data_io.sync()?;
 
@@ -1299,8 +1302,11 @@ impl KvistStore {
             .and_then(|b| dag.commits.get(&b.head.0))
             .map(|c| c.root_page)
             .unwrap_or(0);
+        let writeback =
+            Writeback::new(Arc::clone(&cache), Arc::clone(&data_io), config.cache_pages);
         let shared = Arc::new(StoreShared {
             flusher,
+            writeback,
             data_io,
             wal_io,
             clock,
@@ -1338,6 +1344,7 @@ impl KvistStore {
             for rec in wal_records {
                 if rec.lsn > ckpt_lsn {
                     shared.apply_op_locked(&mut guard, &rec.op, false)?;
+                    shared.writeback.throttle();
                 }
             }
             if is_brand_new {
@@ -1401,6 +1408,7 @@ impl KvistStore {
         if sync {
             shared.flusher.flush();
         }
+        shared.writeback.throttle();
         Ok(WalSyncFuture {
             store: self.clone(),
             commit,
