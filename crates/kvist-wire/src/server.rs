@@ -20,7 +20,8 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
 use crate::auth::{
-    AuthMode, ScramServerState, write_auth_sasl, write_auth_sasl_continue, write_auth_sasl_final,
+    AuthMode, ScramServerState, random_password, write_auth_sasl, write_auth_sasl_continue,
+    write_auth_sasl_final,
 };
 use crate::codec::*;
 
@@ -118,6 +119,8 @@ impl AsyncWrite for WireStream {
 /// Shared pub/sub notification event `(channel_lowercase, payload, sender_pid)`.
 #[derive(Clone, Debug)]
 struct NotifyMsg {
+    /// Notifications never cross branches.
+    branch: String,
     channel: String,
     payload: String,
     pid: i32,
@@ -141,6 +144,7 @@ impl PgWireServer {
         let tx_hook = notify_tx.clone();
         store.on_commit(move |branch, cid| {
             let _ = tx_hook.send(NotifyMsg {
+                branch: branch.to_string(),
                 channel: format!("kvist_branch_{}", branch.to_ascii_lowercase()),
                 payload: format!("{{\"branch\":\"{branch}\",\"commit\":{}}}", cid.0),
                 pid: 0,
@@ -269,7 +273,6 @@ fn compile_fast_pk_select(session: &Session, stmt: &Statement) -> Option<Arc<Fas
     let TableFactor::Table {
         schema: None,
         name: tbl_name,
-        branch: None,
         as_of: None,
         alias,
     } = &sel.from[0]
@@ -442,9 +445,24 @@ async fn handle_connection(
     let mut out = BytesMut::with_capacity(4096);
     let mut read_buf = BytesMut::with_capacity(16 * 1024);
 
+    let resolved = resolver.resolve(&database, &user, route_token.as_deref());
+
     // Optional SCRAM-SHA-256 authentication challenge-response (RFC 5802 / PostgreSQL wire standard)
-    if let AuthMode::ScramSha256(users) = &auth {
-        let Some(expected_pw) = users.get(&user) else {
+    let expected_pw = match &auth {
+        AuthMode::Trust => None,
+        AuthMode::ScramSha256(users) => Some(users.get(&user).cloned()),
+        // An unknown branch runs the same handshake against a random password, so a client
+        // can't find out which branches exist.
+        AuthMode::PerBranch(password_for) => Some(Some(
+            resolved
+                .as_ref()
+                .ok()
+                .and_then(|(_, branch)| password_for(branch))
+                .unwrap_or_else(random_password),
+        )),
+    };
+    if let Some(expected_pw) = expected_pw {
+        let Some(expected_pw) = expected_pw else {
             write_error_response(
                 &mut out,
                 "28P01",
@@ -460,7 +478,7 @@ async fn handle_connection(
         let Some((b'p', init_body)) = read_pg_message(&mut stream, &mut read_buf).await? else {
             return Ok(());
         };
-        let (scram, server_first) = match ScramServerState::handle_initial(expected_pw, &init_body)
+        let (scram, server_first) = match ScramServerState::handle_initial(&expected_pw, &init_body)
         {
             Ok(pair) => pair,
             Err(msg) => {
@@ -491,7 +509,7 @@ async fn handle_connection(
         write_auth_sasl_final(&mut out, &server_final);
     }
 
-    let (store, branch) = match resolver.resolve(&database, &user, route_token.as_deref()) {
+    let (store, branch) = match resolved {
         Ok(pair) => pair,
         Err(msg) => {
             write_error_response(&mut out, "3D000", &msg);
@@ -556,6 +574,7 @@ async fn handle_connection(
                 }
                 notif = notify_rx.recv() => {
                     if let Ok(n) = notif
+                        && n.branch == session.branch()
                         && listened_channels.contains(&n.channel)
                     {
                         write_notification_response(&mut out, n.pid, &n.channel, &n.payload);
@@ -667,6 +686,7 @@ async fn handle_connection(
                             }
                             Statement::Notify { channel, payload } => {
                                 let _ = notify_tx.send(NotifyMsg {
+                                    branch: session.branch().to_string(),
                                     channel: channel.to_ascii_lowercase(),
                                     payload: payload.unwrap_or_default(),
                                     pid,
@@ -1036,6 +1056,7 @@ async fn handle_connection(
                     }
                     Statement::Notify { channel, payload } => {
                         let _ = notify_tx.send(NotifyMsg {
+                            branch: session.branch().to_string(),
                             channel: channel.to_ascii_lowercase(),
                             payload: payload.clone().unwrap_or_default(),
                             pid,
@@ -1327,92 +1348,6 @@ fn describe_statement_columns(session: &Session, stmt: &Statement) -> Vec<Column
             name: name.clone(),
             data_type: DataType::Text,
         }],
-        Statement::ShowBranches => vec![
-            ColumnInfo {
-                name: "name".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "head_commit".into(),
-                data_type: DataType::Int8,
-            },
-            ColumnInfo {
-                name: "active".into(),
-                data_type: DataType::Bool,
-            },
-            ColumnInfo {
-                name: "created_at_ms".into(),
-                data_type: DataType::Int8,
-            },
-        ],
-        Statement::ShowSnapshots => vec![
-            ColumnInfo {
-                name: "name".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "commit_id".into(),
-                data_type: DataType::Int8,
-            },
-            ColumnInfo {
-                name: "created_at_ms".into(),
-                data_type: DataType::Int8,
-            },
-        ],
-        Statement::ShowCommits { .. } => vec![
-            ColumnInfo {
-                name: "commit_id".into(),
-                data_type: DataType::Int8,
-            },
-            ColumnInfo {
-                name: "parent_id".into(),
-                data_type: DataType::Int8,
-            },
-            ColumnInfo {
-                name: "timestamp_ms".into(),
-                data_type: DataType::Int8,
-            },
-            ColumnInfo {
-                name: "message".into(),
-                data_type: DataType::Text,
-            },
-        ],
-        Statement::DiffBranch { .. } => vec![
-            ColumnInfo {
-                name: "kind".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "table_name".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "change".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "old_value".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "new_value".into(),
-                data_type: DataType::Text,
-            },
-        ],
-        Statement::MergeBranch { .. } => vec![
-            ColumnInfo {
-                name: "new_commit".into(),
-                data_type: DataType::Int8,
-            },
-            ColumnInfo {
-                name: "applied_changes".into(),
-                data_type: DataType::Int8,
-            },
-            ColumnInfo {
-                name: "conflicts".into(),
-                data_type: DataType::Int8,
-            },
-        ],
         Statement::Explain { .. } => vec![ColumnInfo {
             name: "QUERY PLAN".into(),
             data_type: DataType::Text,

@@ -1,6 +1,7 @@
 //! KvistDB: Embeddable Rust SQL database, standalone Postgres-wire server,
 //! immutable CoW page tiering to S3-compatible object storage, and Kvist control-plane manager.
 
+pub mod admin;
 pub mod cdc;
 pub mod client;
 pub mod embed;

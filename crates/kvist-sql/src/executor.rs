@@ -210,13 +210,11 @@ impl KvView for OverlayView<'_> {
     }
 }
 
-/// Interactive SQL session bound to a `KvistStore` and an active branch.
+/// Interactive SQL session bound to one branch of a `KvistStore` for its whole lifetime.
 pub struct Session {
     store: KvistStore,
     branch: String,
     tx: Option<TxState>,
-    /// Active speculative/ephemeral sandbox `(parent_branch, temp_branch_name)`.
-    speculative: Option<(String, String)>,
     settings: HashMap<String, String>,
     /// 1-nanosecond per-session schema cache invalidated automatically on DDL (`catalog_version`).
     schema_cache: RefCell<(u64, String, HashMap<String, Arc<TableSchema>>)>,
@@ -238,7 +236,6 @@ impl Session {
             store,
             branch: branch.clone(),
             tx: None,
-            speculative: None,
             settings,
             schema_cache: RefCell::new((ver, branch, HashMap::new())),
             outer_scope: RefCell::new(Vec::new()),
@@ -284,13 +281,6 @@ impl Session {
 
     pub fn branch(&self) -> &str {
         &self.branch
-    }
-
-    pub fn set_branch(&mut self, branch: impl Into<String>) -> SqlResult<()> {
-        let name = branch.into();
-        let _ = self.store.branch_head(&name)?;
-        self.branch = name;
-        Ok(())
     }
 
     pub fn tx_status_byte(&self) -> u8 {
@@ -345,49 +335,6 @@ impl Session {
                     aborted: false,
                 });
                 return Ok(QueryResult::empty("BEGIN"));
-            }
-            Statement::BeginSpeculative => {
-                if self.speculative.is_some() {
-                    return Err(SqlError::invalid_tx_state(
-                        "already inside a speculative branch session",
-                    ));
-                }
-                let parent = self.branch.clone();
-                let tmp_name = format!("_spec_{}_{}", now_epoch_ms(), std::process::id());
-                self.store.create_branch(&tmp_name, &parent)?;
-                self.branch = tmp_name.clone();
-                self.speculative = Some((parent, tmp_name));
-                return Ok(QueryResult::empty("BEGIN SPECULATIVE"));
-            }
-            Statement::CommitMerge => {
-                if let Some((parent, tmp_name)) = self.speculative.take() {
-                    let rep = self.store.merge_branch(
-                        &tmp_name,
-                        &parent,
-                        kvist_store::MergeStrategy::AbortOnConflict,
-                    )?;
-                    let _ = self.store.delete_branch(&tmp_name);
-                    self.branch = parent;
-                    return Ok(QueryResult::rows(
-                        vec![
-                            ColumnInfo {
-                                name: "new_commit".into(),
-                                data_type: DataType::Int8,
-                            },
-                            ColumnInfo {
-                                name: "applied_changes".into(),
-                                data_type: DataType::Int8,
-                            },
-                        ],
-                        vec![vec![
-                            Value::Int64(rep.new_commit.0 as i64),
-                            Value::Int64(rep.applied as i64),
-                        ]],
-                    ));
-                }
-                return Err(SqlError::invalid_tx_state(
-                    "COMMIT MERGE requires an active BEGIN SPECULATIVE session",
-                ));
             }
             Statement::Commit => {
                 if let Some(tx) = self.tx.take() {
@@ -453,14 +400,6 @@ impl Session {
                 return Ok(QueryResult::empty("COMMIT"));
             }
             Statement::Rollback { to_savepoint } => {
-                if to_savepoint.is_none()
-                    && let Some((parent, tmp_name)) = self.speculative.take()
-                {
-                    let _ = self.store.delete_branch(&tmp_name);
-                    self.branch = parent;
-                    self.tx = None;
-                    return Ok(QueryResult::empty("ROLLBACK"));
-                }
                 if let Some(sp_name) = to_savepoint {
                     let Some(tx) = self.tx.as_mut() else {
                         return Err(SqlError::invalid_tx_state("no active transaction"));
@@ -536,7 +475,9 @@ impl Session {
             Statement::Set { name, value } => {
                 let lower = name.to_ascii_lowercase();
                 if lower == "kvist.branch" {
-                    self.set_branch(value.trim_matches('\''))?;
+                    return Err(SqlError::feature_not_supported(
+                        "a connection cannot change branch; connect to the other branch instead",
+                    ));
                 }
                 self.settings.insert(lower, value.clone());
                 Ok(QueryResult::empty("SET"))
@@ -563,202 +504,6 @@ impl Session {
             Statement::Unlisten { .. } => Ok(QueryResult::empty("UNLISTEN")),
             Statement::Notify { .. } => Ok(QueryResult::empty("NOTIFY")),
             Statement::Explain { analyze, inner } => self.exec_explain(*analyze, inner, params),
-
-            // ---- Native Git-for-Data SQL ----
-            Statement::CreateBranch {
-                name,
-                from,
-                as_of,
-                if_not_exists,
-            } => {
-                let parent = from.as_deref().unwrap_or(&self.branch);
-                let res = if let Some(ts_expr) = as_of {
-                    let now_ms = now_epoch_ms();
-                    let target_ms = parse_as_of_timestamp_ms(ts_expr, now_ms)?;
-                    self.store.create_branch_at_time(name, parent, target_ms)
-                } else {
-                    self.store.create_branch(name, parent)
-                };
-                match res {
-                    Ok(_) => Ok(QueryResult::empty("CREATE BRANCH")),
-                    Err(kvist_store::StoreError::BranchAlreadyExists(_)) if *if_not_exists => {
-                        Ok(QueryResult::empty("CREATE BRANCH"))
-                    }
-                    Err(e) => Err(e.into()),
-                }
-            }
-            Statement::DropBranch { name, if_exists } => match self.store.delete_branch(name) {
-                Ok(()) => {
-                    if self.branch == *name {
-                        self.branch = "main".into();
-                    }
-                    Ok(QueryResult::empty("DROP BRANCH"))
-                }
-                Err(kvist_store::StoreError::BranchNotFound(_)) if *if_exists => {
-                    Ok(QueryResult::empty("DROP BRANCH"))
-                }
-                Err(e) => Err(e.into()),
-            },
-            Statement::ResetBranch { name, target } => {
-                let src = target.as_deref().unwrap_or("main");
-                self.store.reset_branch_to_branch(name, src)?;
-                Ok(QueryResult::empty("RESET BRANCH"))
-            }
-            Statement::UseBranch { name } => {
-                self.set_branch(name)?;
-                Ok(QueryResult::empty("USE BRANCH"))
-            }
-            Statement::ShowBranches => {
-                let branches = self.store.list_branches();
-                let cols = vec![
-                    ColumnInfo {
-                        name: "name".into(),
-                        data_type: DataType::Text,
-                    },
-                    ColumnInfo {
-                        name: "head_commit".into(),
-                        data_type: DataType::Int8,
-                    },
-                    ColumnInfo {
-                        name: "active".into(),
-                        data_type: DataType::Bool,
-                    },
-                    ColumnInfo {
-                        name: "created_at_ms".into(),
-                        data_type: DataType::Int8,
-                    },
-                ];
-                let rows = branches
-                    .into_iter()
-                    .map(|b| {
-                        let active = b.name == self.branch;
-                        vec![
-                            Value::Text(b.name),
-                            Value::Int64(b.head.0 as i64),
-                            Value::Bool(active),
-                            Value::Int64(b.created_at_ms as i64),
-                        ]
-                    })
-                    .collect();
-                Ok(QueryResult::rows(cols, rows))
-            }
-            Statement::CreateSnapshot { name, from_branch } => {
-                let br = from_branch.as_deref().unwrap_or(&self.branch);
-                self.store.create_snapshot(name, br)?;
-                Ok(QueryResult::empty("CREATE SNAPSHOT"))
-            }
-            Statement::DropSnapshot { name, if_exists } => match self.store.delete_snapshot(name) {
-                Ok(()) => Ok(QueryResult::empty("DROP SNAPSHOT")),
-                Err(kvist_store::StoreError::SnapshotNotFound(_)) if *if_exists => {
-                    Ok(QueryResult::empty("DROP SNAPSHOT"))
-                }
-                Err(e) => Err(e.into()),
-            },
-            Statement::RestoreSnapshot {
-                name,
-                target_branch,
-            } => {
-                let br = target_branch.as_deref().unwrap_or(&self.branch);
-                self.store.restore_snapshot(name, br)?;
-                Ok(QueryResult::empty("RESTORE SNAPSHOT"))
-            }
-            Statement::ShowSnapshots => {
-                let snaps = self.store.list_snapshots();
-                let cols = vec![
-                    ColumnInfo {
-                        name: "name".into(),
-                        data_type: DataType::Text,
-                    },
-                    ColumnInfo {
-                        name: "commit_id".into(),
-                        data_type: DataType::Int8,
-                    },
-                    ColumnInfo {
-                        name: "created_at_ms".into(),
-                        data_type: DataType::Int8,
-                    },
-                ];
-                let rows = snaps
-                    .into_iter()
-                    .map(|s| {
-                        vec![
-                            Value::Text(s.name),
-                            Value::Int64(s.commit.0 as i64),
-                            Value::Int64(s.created_at_ms as i64),
-                        ]
-                    })
-                    .collect();
-                Ok(QueryResult::rows(cols, rows))
-            }
-            Statement::ShowCommits { branch, limit } => {
-                let br = branch.as_deref().unwrap_or(&self.branch);
-                let commits = self.store.commit_history(br, limit.unwrap_or(50))?;
-                let cols = vec![
-                    ColumnInfo {
-                        name: "commit_id".into(),
-                        data_type: DataType::Int8,
-                    },
-                    ColumnInfo {
-                        name: "parent_id".into(),
-                        data_type: DataType::Int8,
-                    },
-                    ColumnInfo {
-                        name: "timestamp_ms".into(),
-                        data_type: DataType::Int8,
-                    },
-                    ColumnInfo {
-                        name: "message".into(),
-                        data_type: DataType::Text,
-                    },
-                ];
-                let rows = commits
-                    .into_iter()
-                    .map(|c| {
-                        vec![
-                            Value::Int64(c.id.0 as i64),
-                            c.parent.map_or(Value::Null, |p| Value::Int64(p.0 as i64)),
-                            Value::Int64(c.timestamp_ms as i64),
-                            Value::Text(c.message),
-                        ]
-                    })
-                    .collect();
-                Ok(QueryResult::rows(cols, rows))
-            }
-            Statement::DiffBranch {
-                branch_a,
-                branch_b,
-                table,
-            } => self.exec_diff_branch(branch_a, branch_b, table.as_deref()),
-            Statement::MergeBranch {
-                source,
-                target,
-                strategy,
-            } => {
-                let rep =
-                    crate::merge::sql_three_way_merge(&self.store, source, target, *strategy)?;
-                let cols = vec![
-                    ColumnInfo {
-                        name: "new_commit".into(),
-                        data_type: DataType::Int8,
-                    },
-                    ColumnInfo {
-                        name: "applied_changes".into(),
-                        data_type: DataType::Int8,
-                    },
-                    ColumnInfo {
-                        name: "conflicts".into(),
-                        data_type: DataType::Int8,
-                    },
-                ];
-                Ok(QueryResult::rows(
-                    cols,
-                    vec![vec![
-                        Value::Int64(rep.new_commit as i64),
-                        Value::Int64(rep.applied as i64),
-                        Value::Int64(rep.conflicts.len() as i64),
-                    ]],
-                ))
-            }
 
             // ---- DDL / DML / Query ----
             Statement::CreateTable(ct) => self.exec_create_table(ct),
@@ -856,9 +601,7 @@ impl Session {
             Statement::Delete(del) => self.exec_delete(del, params),
             Statement::Query(q) => self.exec_query(q, params),
             Statement::Begin { .. }
-            | Statement::BeginSpeculative
             | Statement::Commit
-            | Statement::CommitMerge
             | Statement::Rollback { .. }
             | Statement::Savepoint(_)
             | Statement::ReleaseSavepoint(_)
@@ -2109,7 +1852,6 @@ impl Session {
         let TableFactor::Table {
             schema: tbl_schema,
             name: tbl_name,
-            branch: None,
             as_of: None,
             alias,
         } = &sel.from[0]
@@ -2466,7 +2208,6 @@ impl Session {
         let TableFactor::Table {
             schema: None,
             name: tbl_name,
-            branch: None,
             as_of: None,
             alias,
         } = &sel.from[0]
@@ -2870,7 +2611,6 @@ impl Session {
         let TableFactor::Table {
             schema: None,
             name: tbl_name,
-            branch: None,
             as_of: None,
             alias,
         } = tf
@@ -3276,15 +3016,13 @@ impl Session {
             TableFactor::Table {
                 schema,
                 name,
-                branch,
                 as_of,
                 alias,
             } => {
                 let qual = alias.clone().unwrap_or_else(|| name.clone());
 
-                // Check CTEs first (only when unqualified and no branch/as_of)
+                // Check CTEs first (only when unqualified and no as_of)
                 if schema.is_none()
-                    && branch.is_none()
                     && as_of.is_none()
                     && let Some((cte_cols, cte_rows)) = ctes.get(&name.to_ascii_lowercase())
                 {
@@ -3296,13 +3034,12 @@ impl Session {
                     return Ok((names, types, cte_rows.clone()));
                 }
 
-                // Resolve which snapshot view to read (`@branch`, `AS OF`, active tx, or active branch)
-                let target_branch = branch.as_deref().unwrap_or(&self.branch);
+                // Resolve which snapshot view to read (`AS OF`, active tx, or this branch)
                 let time_snap: Option<ReadSnapshot> = if let Some(as_of_str) = as_of {
                     let ts_ms = parse_as_of_timestamp_ms(as_of_str, now_epoch_ms())?;
-                    Some(self.store.read_branch_as_of(target_branch, ts_ms)?)
-                } else if branch.is_some() || self.tx.is_none() {
-                    Some(self.store.read_branch(target_branch)?)
+                    Some(self.store.read_branch_as_of(&self.branch, ts_ms)?)
+                } else if self.tx.is_none() {
+                    Some(self.store.read_branch(&self.branch)?)
                 } else {
                     None
                 };
@@ -3315,7 +3052,7 @@ impl Session {
 
                 // Virtual `pg_catalog` / `information_schema` tables
                 if let Some(vt) =
-                    resolve_virtual_table(view, schema.as_deref(), name, target_branch)?
+                    resolve_virtual_table(view, schema.as_deref(), name, &self.branch)?
                 {
                     let names = vt
                         .columns
@@ -3346,7 +3083,7 @@ impl Session {
                     order_by,
                     limit_hint,
                     params,
-                    target_branch,
+                    &self.branch,
                 )?;
                 let mut names: Vec<(Option<String>, String)> = tbl
                     .columns
@@ -4121,7 +3858,7 @@ impl Session {
         Ok((out_cols, out_rows))
     }
 
-    // ---- EXPLAIN & Native DIFF BRANCH ----
+    // ---- EXPLAIN ----
 
     fn exec_explain(
         &mut self,
@@ -4154,110 +3891,6 @@ impl Session {
             data_type: DataType::Text,
         }];
         let rows = lines.into_iter().map(|l| vec![Value::Text(l)]).collect();
-        Ok(QueryResult::rows(cols, rows))
-    }
-
-    fn exec_diff_branch(
-        &self,
-        branch_a: &str,
-        branch_b: &str,
-        table_filter: Option<&str>,
-    ) -> SqlResult<QueryResult> {
-        let (diffs, _stats) = self.store.diff_branches(branch_a, branch_b)?;
-        let snap_a = self.store.read_branch(branch_a)?;
-        let snap_b = self.store.read_branch(branch_b)?;
-
-        let mut id_to_table: HashMap<u32, TableSchema> = HashMap::new();
-        for t in list_tables(&snap_a)? {
-            id_to_table.insert(t.id, t);
-        }
-        for t in list_tables(&snap_b)? {
-            id_to_table.insert(t.id, t);
-        }
-
-        let cols = vec![
-            ColumnInfo {
-                name: "kind".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "table_name".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "change".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "old_value".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "new_value".into(),
-                data_type: DataType::Text,
-            },
-        ];
-
-        let mut rows = Vec::new();
-        for d in diffs {
-            let (key, change, old_b, new_b) = match d {
-                DiffEntry::Added { key, value } => (key, "ADDED", None, Some(value)),
-                DiffEntry::Removed { key, old_value } => (key, "REMOVED", Some(old_value), None),
-                DiffEntry::Modified {
-                    key,
-                    old_value,
-                    new_value,
-                } => (key, "MODIFIED", Some(old_value), Some(new_value)),
-            };
-
-            if key.starts_with(PREFIX_CAT_TABLE) {
-                let tname = String::from_utf8_lossy(&key[PREFIX_CAT_TABLE.len()..]).to_string();
-                if table_filter.is_some_and(|tf| !tf.eq_ignore_ascii_case(&tname)) {
-                    continue;
-                }
-                rows.push(vec![
-                    Value::Text("schema".into()),
-                    Value::Text(tname),
-                    Value::Text(change.into()),
-                    old_b
-                        .map(|b| Value::Text(String::from_utf8_lossy(&b).to_string()))
-                        .unwrap_or(Value::Null),
-                    new_b
-                        .map(|b| Value::Text(String::from_utf8_lossy(&b).to_string()))
-                        .unwrap_or(Value::Null),
-                ]);
-            } else if key.first() == Some(&PREFIX_ROW) && key.len() >= 5 {
-                let tid = u32::from_be_bytes(key[1..5].try_into().unwrap());
-                let tname = id_to_table
-                    .get(&tid)
-                    .map(|t| t.name.clone())
-                    .unwrap_or_else(|| format!("table#{tid}"));
-                if table_filter.is_some_and(|tf| !tf.eq_ignore_ascii_case(&tname)) {
-                    continue;
-                }
-                let fmt_row = |bytes: Option<Vec<u8>>| -> Value {
-                    match bytes.and_then(|b| decode_row(&b).ok()) {
-                        Some(vals) => {
-                            let s = vals
-                                .iter()
-                                .map(|v| v.to_string())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            Value::Text(format!("({s})"))
-                        }
-                        None => Value::Null,
-                    }
-                };
-                rows.push(vec![
-                    Value::Text("row".into()),
-                    Value::Text(tname),
-                    Value::Text(change.into()),
-                    fmt_row(old_b),
-                    fmt_row(new_b),
-                ]);
-            }
-        }
-
         Ok(QueryResult::rows(cols, rows))
     }
 }

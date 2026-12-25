@@ -1,5 +1,5 @@
 //! KvistDB native SQL parser, self-hosted versioned CoW catalog, cost-based planner,
-//! OLTP fast-path + DuckDB-style 1,024-row vectorized HTAP executor, Git-for-Data SQL,
+//! OLTP fast-path + DuckDB-style 1,024-row vectorized HTAP executor,
 //! and multi-modal JSONB + BM25 FTS + HNSW Vector engines.
 
 pub mod ast;
@@ -41,6 +41,53 @@ mod tests {
         let store =
             KvistStore::open_with_io(data, wal, clock.clone(), StoreConfig::default()).unwrap();
         (Session::new(store, "main"), clock)
+    }
+
+    #[test]
+    fn sql_cannot_manage_or_leave_its_branch() {
+        let (mut sess, _) = test_session();
+        sess.execute_sql("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);")
+            .unwrap();
+        sess.store().create_branch("agent", "main").unwrap();
+        let mut agent = Session::new(sess.store().clone(), "agent");
+
+        for sql in [
+            "CREATE BRANCH x FROM main",
+            "DROP BRANCH main",
+            "USE BRANCH main",
+            "RESET BRANCH main TO agent",
+            "DIFF BRANCH main WITH agent",
+            "MERGE BRANCH agent INTO main",
+            "SHOW BRANCHES",
+            "SHOW COMMITS ON main",
+            "SHOW SNAPSHOTS",
+            "CREATE SNAPSHOT s FROM main",
+            "DROP SNAPSHOT s",
+            "RESTORE SNAPSHOT s INTO main",
+            "BEGIN SPECULATIVE",
+            "COMMIT MERGE",
+            "EXPLAIN ANALYZE DROP BRANCH main",
+            "SELECT * FROM t@main",
+            "INSERT INTO t SELECT id + 1 FROM t@main",
+            "SET kvist.branch = 'main'",
+            "SET kvist.branch TO main",
+        ] {
+            let err = agent.execute_sql(sql).expect_err(sql);
+            assert_eq!(err.sqlstate(), "0A000", "{sql}: {err}");
+        }
+        assert_eq!(agent.branch(), "agent");
+        assert_eq!(sess.store().list_branches().len(), 2);
+
+        // Ordinary statements that start with the same words still work.
+        agent
+            .execute_sql("BEGIN; DELETE FROM t; COMMIT; RESET search_path; SHOW branch;")
+            .unwrap();
+        let main_rows = sess.execute_sql("SELECT COUNT(*) FROM t;").unwrap();
+        assert_eq!(main_rows[0].rows[0][0], Value::Int64(1));
+
+        // A deleted branch does not fall back to main.
+        sess.store().delete_branch("agent").unwrap();
+        assert!(agent.execute_sql("SELECT * FROM t;").is_err());
     }
 
     #[test]
@@ -208,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn native_git_for_data_branch_diff_merge_and_pitr() {
+    fn branch_diff_merge_and_time_travel() {
         let (mut sess, clock) = test_session();
         sess.execute_sql(
             "CREATE TABLE items (id INT PRIMARY KEY, title TEXT);
@@ -218,33 +265,30 @@ mod tests {
         let t1 = clock.now_ms();
         clock.advance(10_000);
 
-        sess.execute_sql("CREATE BRANCH feat FROM main;").unwrap();
-        sess.execute_sql("USE BRANCH feat;").unwrap();
-        sess.execute_sql("UPDATE items SET title = 'feat-v2' WHERE id = 1;")
+        sess.store().create_branch("feat", "main").unwrap();
+        let mut feat = Session::new(sess.store().clone(), "feat");
+        feat.execute_sql("UPDATE items SET title = 'feat-v2' WHERE id = 1;")
             .unwrap();
-        sess.execute_sql("INSERT INTO items VALUES (3, 'feat-only');")
+        feat.execute_sql("INSERT INTO items VALUES (3, 'feat-only');")
             .unwrap();
 
-        // Cross-branch query: `items@main` vs `items@feat` in one SQL statement!
-        let cross = sess
-            .execute_sql(
-                "SELECT m.title AS main_title, f.title AS feat_title
-                 FROM items@main m JOIN items@feat f ON m.id = f.id
-                 WHERE m.id = 1;",
-            )
-            .unwrap();
-        assert_eq!(cross[0].rows[0][0], Value::Text("v1".into()));
-        assert_eq!(cross[0].rows[0][1], Value::Text("feat-v2".into()));
+        // Each session only sees its own branch.
+        let title = "SELECT title FROM items WHERE id = 1;";
+        let on_main = sess.execute_sql(title).unwrap();
+        let on_feat = feat.execute_sql(title).unwrap();
+        assert_eq!(on_main[0].rows[0][0], Value::Text("v1".into()));
+        assert_eq!(on_feat[0].rows[0][0], Value::Text("feat-v2".into()));
 
-        // DIFF BRANCH
-        let diff = sess
-            .execute_sql("DIFF BRANCH main WITH feat TABLE items;")
-            .unwrap();
-        assert_eq!(diff[0].rows.len(), 2);
+        let diff = compute_sql_diff(sess.store(), "main", "feat", Some("items")).unwrap();
+        assert_eq!(diff.len(), 2);
 
-        // MERGE BRANCH feat INTO main
-        sess.execute_sql("MERGE BRANCH feat INTO main;").unwrap();
-        sess.execute_sql("USE BRANCH main;").unwrap();
+        sql_three_way_merge(
+            sess.store(),
+            "feat",
+            "main",
+            kvist_store::MergeStrategy::AbortOnConflict,
+        )
+        .unwrap();
         let after = sess.execute_sql("SELECT COUNT(*) FROM items;").unwrap();
         assert_eq!(after[0].rows[0][0], Value::Int64(3));
 
@@ -296,25 +340,25 @@ mod tests {
         assert!(fts[0].rows[0][0] == Value::Int64(1) || fts[0].rows[0][0] == Value::Int64(3));
 
         // HNSW Vector ANN Search + Instant Branching of HNSW index!
-        sess.execute_sql("CREATE BRANCH exp FROM main;").unwrap();
-        sess.execute_sql("USE BRANCH exp;").unwrap();
-        sess.execute_sql("INSERT INTO docs VALUES (4, 'exact target', '{}', '[0.99, 0.01, 0.0]');")
+        sess.store().create_branch("exp", "main").unwrap();
+        let mut exp = Session::new(sess.store().clone(), "exp");
+        exp.execute_sql("INSERT INTO docs VALUES (4, 'exact target', '{}', '[0.99, 0.01, 0.0]');")
             .unwrap();
 
         // On `exp`, nearest neighbor to [1,0,0] includes doc 4; on `main`, doc 4 doesn't exist!
-        let nn_exp = sess
+        let nn_exp = exp
             .execute_sql("SELECT id FROM docs ORDER BY emb <-> '[0.99, 0.01, 0.0]' LIMIT 1;")
             .unwrap();
         assert_eq!(nn_exp[0].rows[0][0], Value::Int64(4));
 
         let nn_main = sess
-            .execute_sql("SELECT id FROM docs@main ORDER BY emb <-> '[0.99, 0.01, 0.0]' LIMIT 1;")
+            .execute_sql("SELECT id FROM docs ORDER BY emb <-> '[0.99, 0.01, 0.0]' LIMIT 1;")
             .unwrap();
         assert_eq!(nn_main[0].rows[0][0], Value::Int64(1));
     }
 
     #[test]
-    fn range_scans_gin_index_cascade_views_ssi_and_speculative() {
+    fn range_scans_gin_index_cascade_views_and_ssi() {
         let (mut s1, _) = test_session();
         let store = s1.store().clone();
         let mut s2 = Session::new(store, "main");
@@ -387,25 +431,6 @@ mod tests {
         s1.execute_sql("COMMIT;").unwrap();
         let err = s2.execute_sql("COMMIT;").unwrap_err();
         assert_eq!(err.sqlstate(), "40001");
-
-        // BEGIN SPECULATIVE sandbox: discard vs COMMIT MERGE!
-        s1.execute_sql("BEGIN SPECULATIVE;").unwrap();
-        s1.execute_sql("INSERT INTO orgs VALUES (99, 'Temp', 'free', '{}');")
-            .unwrap();
-        s1.execute_sql("ROLLBACK;").unwrap();
-        assert_eq!(
-            s1.execute_sql("SELECT COUNT(*) FROM orgs;").unwrap()[0].rows[0][0],
-            Value::Int64(1)
-        );
-
-        s1.execute_sql("BEGIN SPECULATIVE;").unwrap();
-        s1.execute_sql("INSERT INTO orgs VALUES (100, 'Merged', 'pro', '{}');")
-            .unwrap();
-        s1.execute_sql("COMMIT MERGE;").unwrap();
-        assert_eq!(
-            s1.execute_sql("SELECT COUNT(*) FROM orgs;").unwrap()[0].rows[0][0],
-            Value::Int64(2)
-        );
     }
 
     #[test]
@@ -413,10 +438,10 @@ mod tests {
         let (mut sess, _) = test_session();
         sess.execute_sql(
             "CREATE TABLE profiles (id INT PRIMARY KEY, name TEXT, email TEXT);
-             INSERT INTO profiles VALUES (1, 'Ada', 'ada@old.dev'), (2, 'Linus', 'linus@old.dev');
-             CREATE BRANCH feat FROM main;",
+             INSERT INTO profiles VALUES (1, 'Ada', 'ada@old.dev'), (2, 'Linus', 'linus@old.dev');",
         )
         .unwrap();
+        sess.store().create_branch("feat", "main").unwrap();
 
         // 1. Concurrent non-conflicting ALTER TABLE ADD COLUMN + column-level row edits!
         sess.execute_sql("ALTER TABLE profiles ADD COLUMN phone TEXT;")
@@ -457,8 +482,7 @@ mod tests {
         );
 
         // 2. True same-column conflict: preview shows exact decoded JSON conflict, PreferSource resolves!
-        sess.execute_sql("CREATE BRANCH conflict_br FROM main;")
-            .unwrap();
+        sess.store().create_branch("conflict_br", "main").unwrap();
         sess.execute_sql("UPDATE profiles SET name = 'MainName' WHERE id = 2;")
             .unwrap();
         let mut cbr = Session::new(sess.store().clone(), "conflict_br");

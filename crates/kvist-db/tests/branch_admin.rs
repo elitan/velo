@@ -1,0 +1,207 @@
+//! End-to-end tests of the `kvistdb` binary: branch commands and per-branch passwords.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use tokio_postgres::{AsyncMessage, Client, NoTls};
+
+const BIN: &str = env!("CARGO_BIN_EXE_kvistdb");
+
+struct Server {
+    child: Child,
+    dir: PathBuf,
+}
+
+impl Server {
+    fn start(name: &str, extra: &[&str]) -> Self {
+        let dir = std::env::temp_dir().join(format!("kv-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self {
+            child: spawn(&dir, extra),
+            dir,
+        }
+    }
+
+    fn restart_after_kill(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        self.child = spawn(&self.dir, &[]);
+    }
+
+    fn try_branch(&self, args: &[&str]) -> Output {
+        branch(&self.dir, args)
+    }
+
+    fn branch(&self, args: &[&str]) -> String {
+        let out = self.try_branch(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {err}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn branch(dir: &Path, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .arg("branch")
+        .args(args)
+        .arg("--data-dir")
+        .arg(dir)
+        .output()
+        .unwrap()
+}
+
+fn spawn(dir: &Path, extra: &[&str]) -> Child {
+    let mut child = Command::new(BIN)
+        .args(["--listen", "127.0.0.1:0", "--data-dir"])
+        .arg(dir)
+        .args(extra)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !branch(dir, &["list"]).status.success() {
+        assert!(child.try_wait().unwrap().is_none(), "kvistdb exited");
+        assert!(Instant::now() < deadline, "kvistdb did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child
+}
+
+async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
+    let (client, conn) = tokio_postgres::connect(url, NoTls).await?;
+    tokio::spawn(conn);
+    Ok(client)
+}
+
+async fn count(client: &Client) -> i64 {
+    let row = client.query_one("SELECT COUNT(*) FROM t", &[]).await;
+    row.unwrap().get(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_branch_has_its_own_password() {
+    let mut srv = Server::start("pw", &[]);
+    let main_url = srv.branch(&["url", "main"]);
+    let main = connect(&main_url).await.unwrap();
+    main.batch_execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1), (2);")
+        .await
+        .unwrap();
+
+    let a_url = srv.branch(&["create", "agent_a"]);
+    let b_url = srv.branch(&["create", "agent_b"]);
+    assert_eq!(srv.branch(&["list"]), "agent_a\nagent_b\nmain");
+    let a = connect(&a_url).await.unwrap();
+    a.batch_execute("DELETE FROM t").await.unwrap();
+    assert_eq!(count(&a).await, 0);
+    assert_eq!(count(&main).await, 2);
+    assert_eq!(count(&connect(&b_url).await.unwrap()).await, 2);
+
+    // Agent A's password opens nothing else, whichever way it asks for another branch.
+    let no_user = a_url.replace("postgres%40agent_a:", "postgres:");
+    for url in [
+        no_user.clone(),
+        a_url.replace("%40agent_a:", "%40main:"),
+        a_url.replace("%40agent_a:", "%40agent_b:"),
+        a_url.replace("%40agent_a:", "%40missing:"),
+        format!("{no_user}?options=endpoint%3Dmain"),
+        format!("{no_user}?options=kvist.branch%3Dagent_b"),
+    ] {
+        let Err(err) = connect(&url).await else {
+            panic!("{url} must be rejected");
+        };
+        assert_eq!(err.code().map(|c| c.code()), Some("28P01"), "{url}");
+    }
+    assert!(a.batch_execute("SET kvist.branch = main").await.is_err());
+
+    // Passwords and data survive a crash.
+    srv.restart_after_kill();
+    let port = |url: &str| url.rsplit_once(':').unwrap().1.to_string();
+    let new_main = srv.branch(&["url", "main"]);
+    assert_eq!(
+        new_main,
+        main_url.replace(&port(&main_url), &port(&new_main))
+    );
+    let new_a = srv.branch(&["url", "agent_a"]);
+    assert_eq!(new_a, a_url.replace(&port(&a_url), &port(&new_a)));
+    assert_eq!(count(&connect(&new_a).await.unwrap()).await, 0);
+
+    // Reset gives a fresh copy under the same connection string.
+    srv.branch(&["reset", "agent_a"]);
+    assert_eq!(count(&connect(&new_a).await.unwrap()).await, 2);
+
+    // A new branch with an old name gets a new password.
+    srv.branch(&["delete", "agent_a"]);
+    assert!(connect(&new_a).await.is_err());
+    assert_ne!(srv.branch(&["create", "agent_a"]), new_a);
+    assert!(connect(&new_a).await.is_err());
+
+    for bad in [
+        &["create", "agent_a"][..],
+        &["create", "../x"],
+        &["create", "x", "--from", "missing"],
+        &["url", "missing"],
+        &["reset", "main"],
+        &["delete", "main"],
+        &["delete", "missing"],
+    ] {
+        assert!(!srv.try_branch(bad).status.success(), "{bad:?}");
+    }
+
+    // A second server must not open the same files.
+    let second = Command::new(BIN)
+        .args(["--listen", "127.0.0.1:0", "--data-dir"])
+        .arg(&srv.dir)
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_from_the_past_and_no_password_mode() {
+    let srv = Server::start("np", &["--no-password"]);
+    let main_url = srv.branch(&["url", "main"]);
+    assert!(main_url.starts_with("postgresql://postgres@127.0.0.1:"));
+    let main = connect(&main_url).await.unwrap();
+    main.batch_execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    main.batch_execute("DELETE FROM t").await.unwrap();
+
+    let before = srv.branch(&["create", "before", "--at", "-1s"]);
+    assert_eq!(count(&connect(&before).await.unwrap()).await, 1);
+    srv.branch(&["reset", "main", "--from", "before"]);
+    assert_eq!(count(&main).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn notifications_stay_on_their_branch() {
+    let srv = Server::start("nt", &[]);
+    let agent = connect(&srv.branch(&["create", "agent"])).await.unwrap();
+    let main_url = srv.branch(&["url", "main"]);
+    let (listener, mut conn) = tokio_postgres::connect(&main_url, NoTls).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(Ok(msg)) = std::future::poll_fn(|cx| conn.poll_message(cx)).await {
+            if let AsyncMessage::Notification(n) = msg {
+                let _ = tx.send(n.payload().to_string());
+            }
+        }
+    });
+    listener.batch_execute("LISTEN jobs").await.unwrap();
+
+    agent.batch_execute("NOTIFY jobs, 'agent'").await.unwrap();
+    let main = connect(&main_url).await.unwrap();
+    main.batch_execute("NOTIFY jobs, 'main'").await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+    assert_eq!(got.unwrap().unwrap(), "main");
+}

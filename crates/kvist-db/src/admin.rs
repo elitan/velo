@@ -1,0 +1,306 @@
+//! Branch management for the standalone `kvistdb` server, outside SQL.
+//!
+//! The server listens on a Unix socket inside its data directory and the `kvistdb branch` commands
+//! talk to it there. Access is controlled by file permissions, so a client that only has a database
+//! connection string cannot create, reset, delete or open other branches.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use kvist_core::naming::normalize_slug;
+use kvist_sql::types::parse_as_of_timestamp_ms;
+use kvist_store::KvistStore;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixListener;
+
+use crate::tiering::hmac_sha256;
+
+const SOCKET_FILE: &str = "kvistdb.sock";
+const SECRET_FILE: &str = "kvistdb.secret";
+const MAX_REQUEST_BYTES: u64 = 16 * 1024;
+const DEFAULT_BRANCH: &str = "main";
+
+/// One branch command, sent as a single line of JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum BranchCommand {
+    Create {
+        name: String,
+        from: String,
+        /// Point in the source branch's history: `-5m`, `-2h` or a timestamp.
+        at: Option<String>,
+    },
+    List,
+    Url {
+        name: String,
+    },
+    Reset {
+        name: String,
+        from: String,
+    },
+    Delete {
+        name: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Reply {
+    Ok(String),
+    Error(String),
+}
+
+/// Derives one password per branch from a secret stored next to the data.
+///
+/// Nothing has to be kept in sync with the branch list, and `kvistdb branch url` can always print
+/// the connection string again. The creation time is part of the input, so a deleted branch's
+/// password does not open a later branch with the same name.
+#[derive(Clone)]
+pub struct BranchPasswords {
+    secret: Arc<[u8]>,
+    store: KvistStore,
+}
+
+impl BranchPasswords {
+    /// Load the secret from `data_dir`, creating it (readable by the owner only) on first start.
+    pub fn load_or_create(data_dir: &Path, store: KvistStore) -> std::io::Result<Self> {
+        let path = data_dir.join(SECRET_FILE);
+        let secret = match std::fs::read(&path) {
+            Ok(s) if s.len() == 32 => s,
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{} is damaged", path.display()),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut s = vec![0u8; 32];
+                rand::rng().fill_bytes(&mut s);
+                // Write to a temporary file first so a crash can't leave a partial secret.
+                let tmp = data_dir.join(format!("{SECRET_FILE}.tmp"));
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&tmp)?;
+                f.write_all(&s)?;
+                f.sync_all()?;
+                std::fs::rename(&tmp, &path)?;
+                s
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            secret: secret.into(),
+            store,
+        })
+    }
+
+    /// Password for `branch`, or `None` if it does not exist.
+    pub fn password_for(&self, branch: &str) -> Option<String> {
+        let info = self
+            .store
+            .list_branches()
+            .into_iter()
+            .find(|b| b.name == branch)?;
+        // The default branch can't be deleted, and its creation time is not durable until the
+        // first checkpoint.
+        let created = if branch == DEFAULT_BRANCH {
+            0
+        } else {
+            info.created_at_ms
+        };
+        let mac = hmac_sha256(&self.secret, format!("{created}:{branch}").as_bytes());
+        Some(URL_SAFE_NO_PAD.encode(&mac[..24]))
+    }
+}
+
+/// Serves [`BranchCommand`]s for a running `kvistdb`.
+pub struct AdminServer {
+    listener: UnixListener,
+    path: PathBuf,
+    store: KvistStore,
+    passwords: Option<BranchPasswords>,
+    pg_addr: SocketAddr,
+}
+
+/// Fail if another server is already using `data_dir`. Call this before opening the store.
+pub fn ensure_not_running(data_dir: &Path) -> std::io::Result<()> {
+    if StdUnixStream::connect(data_dir.join(SOCKET_FILE)).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("kvistdb is already running on {}", data_dir.display()),
+        ));
+    }
+    Ok(())
+}
+
+impl AdminServer {
+    /// Bind the socket in `data_dir`. `passwords: None` prints connection strings without one.
+    pub fn bind(
+        data_dir: &Path,
+        store: KvistStore,
+        passwords: Option<BranchPasswords>,
+        pg_addr: SocketAddr,
+    ) -> std::io::Result<Self> {
+        ensure_not_running(data_dir)?;
+        let path = data_dir.join(SOCKET_FILE);
+        // Left behind by a server that was killed.
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket()) {
+            std::fs::remove_file(&path)?;
+        }
+        let listener = StdUnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener: UnixListener::from_std(listener)?,
+            path,
+            store,
+            passwords,
+            pg_addr,
+        })
+    }
+
+    pub async fn serve(self) {
+        let this = Arc::new(self);
+        loop {
+            let stream = match this.listener.accept().await {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    tracing::warn!(error = %e, "branch command socket failed to accept");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let this = Arc::clone(&this);
+            tokio::spawn(async move {
+                let (rd, mut wr) = stream.into_split();
+                let mut line = String::new();
+                let mut rd = tokio::io::BufReader::new(rd.take(MAX_REQUEST_BYTES));
+                if rd.read_line(&mut line).await.is_err() {
+                    return;
+                }
+                let reply = match serde_json::from_str::<BranchCommand>(&line) {
+                    Ok(cmd) => tokio::task::spawn_blocking(move || this.run(cmd))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string())),
+                    Err(e) => Err(format!("invalid request: {e}")),
+                };
+                let reply = match reply {
+                    Ok(s) => Reply::Ok(s),
+                    Err(s) => Reply::Error(s),
+                };
+                if let Ok(mut out) = serde_json::to_vec(&reply) {
+                    out.push(b'\n');
+                    let _ = wr.write_all(&out).await;
+                }
+            });
+        }
+    }
+
+    fn run(&self, cmd: BranchCommand) -> Result<String, String> {
+        match cmd {
+            BranchCommand::Create { name, from, at } => {
+                let name = normalize_slug(&name).map_err(|e| e.to_string())?;
+                match at {
+                    Some(at) => {
+                        let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                        let ts = parse_as_of_timestamp_ms(&at, now).map_err(|e| e.to_string())?;
+                        self.store.create_branch_at_time(&name, &from, ts)
+                    }
+                    None => self.store.create_branch(&name, &from),
+                }
+                .map_err(|e| e.to_string())?;
+                self.url(&name)
+            }
+            BranchCommand::List => Ok(self
+                .store
+                .list_branches()
+                .into_iter()
+                .map(|b| b.name)
+                .collect::<Vec<_>>()
+                .join("\n")),
+            BranchCommand::Url { name } => self.url(&name),
+            BranchCommand::Reset { name, from } => {
+                if name == from {
+                    return Err(format!(
+                        "cannot reset '{name}' to itself; pass another branch with --from"
+                    ));
+                }
+                self.store
+                    .reset_branch_to_branch(&name, &from)
+                    .map_err(|e| e.to_string())?;
+                Ok(format!("Reset {name} to {from}"))
+            }
+            BranchCommand::Delete { name } => {
+                self.store.delete_branch(&name).map_err(|e| e.to_string())?;
+                Ok(format!("Deleted {name}"))
+            }
+        }
+    }
+
+    fn url(&self, branch: &str) -> Result<String, String> {
+        self.store.branch_head(branch).map_err(|e| e.to_string())?;
+        let user = if branch == DEFAULT_BRANCH {
+            "postgres".to_string()
+        } else {
+            format!("postgres%40{branch}")
+        };
+        let password = match &self.passwords {
+            Some(p) => format!(
+                ":{}",
+                p.password_for(branch)
+                    .ok_or_else(|| format!("branch not found: {branch}"))?
+            ),
+            None => String::new(),
+        };
+        // A wildcard listen address is not something a client can connect to.
+        let mut addr = self.pg_addr;
+        if addr.ip().is_unspecified() {
+            addr.set_ip(match addr.ip() {
+                IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+                IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        Ok(format!("postgresql://{user}{password}@{addr}/postgres"))
+    }
+}
+
+impl Drop for AdminServer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Send one command to the server running on `data_dir`.
+pub fn send_command(data_dir: &Path, cmd: &BranchCommand) -> Result<String, String> {
+    let mut stream = StdUnixStream::connect(data_dir.join(SOCKET_FILE)).map_err(|e| {
+        format!(
+            "cannot reach kvistdb on {} ({e}). Is the server running? \
+             Use --data-dir if its data is somewhere else.",
+            data_dir.display()
+        )
+    })?;
+    let mut line = serde_json::to_vec(cmd).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    stream.write_all(&line).map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    BufReader::new(stream.take(64 * 1024 * 1024))
+        .read_line(&mut reply)
+        .map_err(|e| e.to_string())?;
+    match serde_json::from_str(&reply) {
+        Ok(Reply::Ok(s)) => Ok(s),
+        Ok(Reply::Error(s)) => Err(s),
+        Err(_) => Err("kvistdb closed the connection without an answer".into()),
+    }
+}

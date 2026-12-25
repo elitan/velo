@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Looks up the password for a branch; `None` if the branch does not exist.
+pub type BranchPasswordFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// Authentication mode for `PgWireServer`.
 #[derive(Clone, Default)]
 pub enum AuthMode {
@@ -21,6 +24,9 @@ pub enum AuthMode {
     /// Production PostgreSQL `SCRAM-SHA-256` challenge-response authentication.
     /// Map of `username -> plaintext password`.
     ScramSha256(Arc<HashMap<String, String>>),
+    /// `SCRAM-SHA-256` where every branch has its own password, so a connection string for one
+    /// branch does not open any other. Maps `branch -> password`.
+    PerBranch(BranchPasswordFn),
 }
 
 impl AuthMode {
@@ -29,6 +35,12 @@ impl AuthMode {
         map.insert(user.into(), password.into());
         Self::ScramSha256(Arc::new(map))
     }
+}
+
+pub(crate) fn random_password() -> String {
+    let mut raw = [0u8; 24];
+    rand::rng().fill_bytes(&mut raw);
+    B64.encode(raw)
 }
 
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {

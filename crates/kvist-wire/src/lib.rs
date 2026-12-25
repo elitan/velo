@@ -29,6 +29,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (tx, mut rx) = watch::channel(false);
 
+        let branches = store.clone();
         let srv = PgWireServer::new(store.clone());
         let handle = tokio::spawn(async move {
             srv.serve_listener(listener, &mut rx).await.unwrap();
@@ -73,11 +74,8 @@ mod tests {
             (1, "Alice", 500, true)
         );
 
-        // Create branch via native SQL over Postgres wire, then connect directly to `postgres@pr42`!
-        client
-            .batch_execute("CREATE BRANCH pr42 FROM main;")
-            .await
-            .unwrap();
+        // Create a branch outside SQL, then connect directly to `postgres@pr42`!
+        branches.create_branch("pr42", "main").unwrap();
 
         let (br_client, br_conn) = tokio_postgres::connect(
             &format!(
