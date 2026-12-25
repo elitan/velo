@@ -838,8 +838,7 @@ impl KvistDbManager {
         let vault_dir = self.backup_vault_dir(project_id, backup_id);
         let bucket = crate::tiering::LocalObjectStore::new(&vault_dir)
             .map_err(|e| KvistError::Storage(e.to_string()))?;
-        let src_dir = self.project_dir(project_id);
-        let _report = crate::tiering::push_to_object_store(&store, &src_dir, backup_id, &bucket)
+        let _report = crate::tiering::push_to_object_store(&store, backup_id, &bucket)
             .map_err(|e| KvistError::Storage(e.to_string()))?;
 
         let st = store.stats();

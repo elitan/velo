@@ -6,13 +6,13 @@
 //! **zero WAL replay, microsecond catch-up, and instant multi-branch visibility on every replica!**
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use kvist_store::{KvistStore, PAGE_SIZE, PageId, StoreConfig};
+use kvist_store::{FIRST_DATA_PAGE, KvistStore, PAGE_SIZE, PageId, StoreConfig};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -48,15 +48,13 @@ pub struct ReplicaSyncReport {
 /// Primary replication server: serves incremental 4KB CoW page deltas over TCP.
 pub struct ReplicationPrimary {
     store: KvistStore,
-    store_dir: PathBuf,
     secret: String,
 }
 
 impl ReplicationPrimary {
-    pub fn new(store: KvistStore, store_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(store: KvistStore) -> Self {
         Self {
             store,
-            store_dir: store_dir.into(),
             secret: String::new(),
         }
     }
@@ -95,10 +93,9 @@ impl ReplicationPrimary {
                         }
                     };
                     let store = self.store.clone();
-                    let dir = self.store_dir.clone();
                     let secret = self.secret.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = handle_replica_conn(stream, store, dir, &secret).await {
+                        if let Err(e) = handle_replica_conn(stream, store, &secret).await {
                             tracing::warn!(error = %e, "replication connection failed");
                         }
                     });
@@ -112,7 +109,6 @@ impl ReplicationPrimary {
 async fn handle_replica_conn(
     mut stream: TcpStream,
     store: KvistStore,
-    store_dir: PathBuf,
     secret: &str,
 ) -> std::io::Result<()> {
     // Handshake: -> [32B server nonce]  <- [4B magic] [32B client nonce] [32B mac]  -> [32B mac]
@@ -152,7 +148,7 @@ async fn handle_replica_conn(
     }
 
     let (generation, total_pages, delta_pages) =
-        tokio::task::spawn_blocking(move || read_delta(&store, &store_dir, &known)).await??;
+        tokio::task::spawn_blocking(move || read_delta(&store, &known)).await??;
 
     // Response format: [4B magic "KREP"] [8B gen] [8B total_pages] [4B delta_count] { [8B pid] [4096B page] }*
     stream.write_all(REPL_MAGIC).await?;
@@ -170,34 +166,18 @@ async fn handle_replica_conn(
 type Delta = (u64, u64, Vec<(PageId, [u8; PAGE_SIZE])>);
 
 /// Generation, total page count, and all pages of the latest checkpoint that differ from `known`.
-fn read_delta(
-    store: &KvistStore,
-    store_dir: &Path,
-    known: &HashMap<PageId, [u8; 32]>,
-) -> std::io::Result<Delta> {
-    // The checkpointed pages must not be reused while we read them from the file.
-    let _no_gc = store.pause_gc();
-    // Flush dirty CoW pages on primary if needed
-    let pre = store.stats();
-    if pre.dirty_pages > 0 || pre.wal_bytes > 0 {
-        store
-            .checkpoint()
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-    }
-    let generation = store.stats().checkpoint_generation;
-
-    let mut file = File::open(store_dir.join("kvist.data"))?;
-    let total_pages = file.metadata()?.len() / PAGE_SIZE as u64;
+fn read_delta(store: &KvistStore, known: &HashMap<PageId, [u8; 32]>) -> std::io::Result<Delta> {
+    let other = |e: kvist_store::StoreError| std::io::Error::other(e.to_string());
+    let checkpoint = store.read_checkpoint().map_err(other)?;
     let mut delta_pages = Vec::new();
-    let mut buf = [0u8; PAGE_SIZE];
-    for pid in 0..total_pages {
-        file.seek(SeekFrom::Start(pid * PAGE_SIZE as u64))?;
-        file.read_exact(&mut buf)?;
-        let hash: [u8; 32] = Sha256::digest(buf).into();
+    for pid in 0..checkpoint.total_pages() {
+        let page = checkpoint.read_page(pid).map_err(other)?;
+        let hash: [u8; 32] = Sha256::digest(page).into();
         if known.get(&pid) != Some(&hash) {
-            delta_pages.push((pid, buf));
+            delta_pages.push((pid, page));
         }
     }
+    let (generation, total_pages) = (checkpoint.generation(), checkpoint.total_pages());
     Ok((generation, total_pages, delta_pages))
 }
 
@@ -272,26 +252,38 @@ impl ReplicationReplica {
         let total_pages = stream.read_u64().await?;
         let delta_count = stream.read_u32().await? as usize;
 
-        let data_path = self.local_dir.join("kvist.data");
+        // Receive everything first: losing the connection must not damage the local copy.
+        let mut delta = Vec::with_capacity(delta_count.min(65_536));
+        for _ in 0..delta_count {
+            let pid = stream.read_u64().await?;
+            let mut page = [0u8; PAGE_SIZE];
+            stream.read_exact(&mut page).await?;
+            delta.push((pid, page));
+        }
+
+        // Until all pages are written, nothing is known about the local file.
+        let mut known = std::mem::take(&mut self.known_hashes);
+        self.store = None;
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(&data_path)?;
+            .open(self.local_dir.join("kvist.data"))?;
         file.set_len(total_pages * PAGE_SIZE as u64)?;
-
-        let mut buf = [0u8; PAGE_SIZE];
-        for _ in 0..delta_count {
-            let pid = stream.read_u64().await?;
-            stream.read_exact(&mut buf).await?;
-            file.seek(SeekFrom::Start(pid * PAGE_SIZE as u64))?;
-            file.write_all(&buf)?;
-            let hash: [u8; 32] = Sha256::digest(buf).into();
-            self.known_hashes.insert(pid, hash);
+        // The superblocks go last, as they refer to the other pages.
+        let (superblocks, data): (Vec<&(PageId, _)>, Vec<_>) =
+            delta.iter().partition(|d| d.0 < FIRST_DATA_PAGE);
+        for pages in [data, superblocks] {
+            for (pid, page) in pages {
+                file.seek(SeekFrom::Start(pid * PAGE_SIZE as u64))?;
+                file.write_all(page)?;
+                known.insert(*pid, Sha256::digest(page).into());
+            }
+            file.sync_data()?;
         }
-        file.sync_data()?;
         drop(file);
+        self.known_hashes = known;
 
         // Open fresh read-ready KvistStore pointing at the newly replicated dual-superblock!
         let reopened = KvistStore::open(&self.local_dir, StoreConfig::default())
@@ -338,8 +330,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = watch::channel(false);
-        let primary =
-            ReplicationPrimary::new(prim_db.store().clone(), &prim_dir).with_secret("s3cret");
+        let primary = ReplicationPrimary::new(prim_db.store().clone()).with_secret("s3cret");
         tokio::spawn(async move {
             let _ = primary.serve(listener, rx).await;
         });
@@ -389,7 +380,7 @@ mod tests {
         // 4. An open network address needs a secret.
         let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
         let (_tx, rx) = watch::channel(false);
-        let open = ReplicationPrimary::new(prim_db.store().clone(), &prim_dir);
+        let open = ReplicationPrimary::new(prim_db.store().clone());
         assert!(open.serve(listener, rx).await.is_err());
         let _ = fs::remove_dir_all(&base);
     }

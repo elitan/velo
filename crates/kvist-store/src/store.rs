@@ -22,7 +22,7 @@ use crate::error::{Result, StoreError};
 use crate::flush::Flusher;
 use crate::io::{Clock, DirLock, OsFileIo, StorageIo, SystemClock, sync_dir};
 use crate::locks::{LOCK_POLL, LockKey, RowLockFuture, RowLockGuard, RowLockTable};
-use crate::page::{Page, PageId};
+use crate::page::{PAGE_SIZE, Page, PageId};
 use crate::reactive::{CommitEvent, ReactiveRegistry};
 use crate::superblock::{FIRST_DATA_PAGE, Superblock};
 use crate::wal::{KvOp, Wal, WalOp};
@@ -101,8 +101,36 @@ impl PointReads {
     }
 }
 
-/// While held, no page of the data file is reused, so the file can be copied.
-pub struct GcPause<'a>(#[allow(dead_code)] RwLockReadGuard<'a, ()>);
+/// A copy of the database as of one checkpoint, read page by page while writers carry on.
+pub struct CheckpointReader<'a> {
+    data_io: &'a dyn StorageIo,
+    superblock: Superblock,
+    /// While held, no page of the checkpoint is reused.
+    _no_gc: RwLockReadGuard<'a, ()>,
+}
+
+impl CheckpointReader<'_> {
+    pub fn generation(&self) -> u64 {
+        self.superblock.generation
+    }
+
+    pub fn total_pages(&self) -> u64 {
+        self.superblock.next_page_id
+    }
+
+    pub fn read_page(&self, pid: PageId) -> Result<[u8; PAGE_SIZE]> {
+        // Later checkpoints overwrite the superblocks, and refer to pages that are not copied.
+        if pid == self.superblock.slot_page_id() {
+            return Ok(self.superblock.encode());
+        }
+        let mut buf = [0u8; PAGE_SIZE];
+        if pid >= FIRST_DATA_PAGE {
+            // Pages that were allocated but never written can be missing at the end of the file.
+            self.data_io.read_at(pid * PAGE_SIZE as u64, &mut buf)?;
+        }
+        Ok(buf)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MergeReport {
@@ -2224,9 +2252,18 @@ impl KvistStore {
         })
     }
 
-    /// Keep GC from reusing pages while the data file is being copied.
-    pub fn pause_gc(&self) -> GcPause<'_> {
-        GcPause(self.shared.gc_lock.read())
+    /// Write a checkpoint, if there is anything new, and read it for a backup or a replica.
+    pub fn read_checkpoint(&self) -> Result<CheckpointReader<'_>> {
+        let no_gc = self.shared.gc_lock.read();
+        let mut ws = self.shared.write_state.lock();
+        if self.shared.cache.dirty_count() > 0 || ws.wal.write_offset() > 0 {
+            self.shared.checkpoint_locked(&mut ws)?;
+        }
+        Ok(CheckpointReader {
+            data_io: &*self.shared.data_io,
+            superblock: ws.superblock.clone(),
+            _no_gc: no_gc,
+        })
     }
 
     pub fn stats(&self) -> StoreStats {

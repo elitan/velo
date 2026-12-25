@@ -814,3 +814,21 @@ fn a_schema_change_stops_transactions_that_wrote_to_the_table() {
     run(&mut a, "ROLLBACK");
     assert_eq!(q(&mut a, "SELECT * FROM t WHERE i = 1"), "1|0|7");
 }
+
+#[test]
+fn savepoints_do_not_revive_a_failed_transaction() {
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, "CREATE TABLE t (i INT)");
+    run(&mut s, "BEGIN; INSERT INTO t VALUES (1); SAVEPOINT a");
+    assert_eq!(code(&mut s, "SELECT 1 / 0"), "22012");
+    for sql in ["SAVEPOINT b", "RELEASE SAVEPOINT a", "BEGIN"] {
+        assert_eq!(code(&mut s, sql), "25P02", "{sql}");
+    }
+    run(&mut s, "ROLLBACK TO a; RELEASE SAVEPOINT a; COMMIT");
+    assert_eq!(q(&mut s, "SELECT * FROM t"), "1");
+    run(&mut s, "BEGIN; INSERT INTO t VALUES (2)");
+    assert_eq!(code(&mut s, "RELEASE SAVEPOINT a"), "3B001");
+    run(&mut s, "COMMIT");
+    assert_eq!(q(&mut s, "SELECT * FROM t"), "1");
+}

@@ -56,6 +56,15 @@ impl Session {
         }
     }
 
+    /// Let an open `READ COMMITTED` transaction see schema changes that its next statement will
+    /// see, so that the columns described before that statement match its result.
+    pub fn refresh_catalog(&mut self) {
+        if (self.tx.as_ref()).is_some_and(|tx| tx.cat_ver != self.store.catalog_version()) {
+            // If this fails, so will the statement, and it reports the error.
+            let _ = self.refresh_read_committed();
+        }
+    }
+
     /// May prepared statements skip `execute_stmt`?
     pub fn allows_fast_path(&self) -> bool {
         let plain_tx = self.tx.as_ref().is_none_or(|tx| {
@@ -195,13 +204,16 @@ impl Session {
     /// `COMMIT`, but without waiting for the disk: the client may only be told about the success
     /// once the returned future resolves.
     pub fn stage_commit(&mut self) -> SqlResult<(&'static str, Option<WalSyncFuture>)> {
+        // Before `SET LOCAL` timeouts are undone: this can wait for row locks.
+        let started = self.start_interrupt();
         let res = match self.end_tx() {
             None => Ok(("COMMIT", None)),
             Some(tx) if tx.aborted => Ok(("ROLLBACK", None)),
-            Some(tx) => self
-                .commit_state(tx, "sql tx commit", None)
+            Some(tx) => started
+                .and_then(|()| self.commit_state(tx, "sql tx commit", None))
                 .map(|staged| ("COMMIT", staged)),
         };
+        self.interrupt.finish();
         self.store.advisory_unlock_xact_all(self.session_id);
         let done = res?;
         self.on_own_branch(done)

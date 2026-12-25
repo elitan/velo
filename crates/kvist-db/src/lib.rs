@@ -73,11 +73,11 @@ mod tests {
 
         // Push immutable 4KB CoW pages to S3-compatible object store
         let bucket = LocalObjectStore::new(&obj_dir).unwrap();
-        let rep1 = push_to_object_store(db.store(), &src_dir, "prod-db", &bucket).unwrap();
+        let rep1 = push_to_object_store(db.store(), "prod-db", &bucket).unwrap();
         assert!(rep1.uploaded_pages > 0);
 
         // Second sync with zero changes skips 100% of immutable pages!
-        let rep2 = push_to_object_store(db.store(), &src_dir, "prod-db", &bucket).unwrap();
+        let rep2 = push_to_object_store(db.store(), "prod-db", &bucket).unwrap();
         assert_eq!(rep2.uploaded_pages, 0);
         assert!(rep2.skipped_immutable_pages > 0);
 

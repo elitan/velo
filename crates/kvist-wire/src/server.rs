@@ -1519,6 +1519,7 @@ async fn copy_in(
                 let (msg, _) = read_cstr_ref(&read_buf[start..end], 0);
                 break Some(("57014", format!("COPY from stdin failed: {msg}")));
             }
+            // Including the Sync that extended protocol clients send right after Execute.
             _ => {}
         }
     };
@@ -1808,7 +1809,7 @@ async fn handle_connection(client: Client, hub: NotifyHub) -> std::io::Result<()
                         &pfmts_vec
                     };
 
-                    let n_params = read_i16(body, &mut pos)?.max(0) as usize;
+                    let n_params = usize::from(read_i16(body, &mut pos)? as u16);
                     let use_fast_i64 = ps.fast_plan.is_some()
                         && n_params <= 8
                         && n_params <= ps.param_oids.len()
@@ -1999,6 +2000,7 @@ async fn handle_connection(client: Client, hub: NotifyHub) -> std::io::Result<()
                 }
                 let kind = body[0];
                 let (name, _) = read_cstr_ref(body, 1);
+                session.refresh_catalog();
                 if kind == b'S' {
                     if let Some(ps) = prepared.get(name) {
                         write_parameter_description(&mut out, &ps.param_oids);
@@ -2051,7 +2053,17 @@ async fn handle_connection(client: Client, hub: NotifyHub) -> std::io::Result<()
                     continue;
                 };
 
-                if let Err(e) = run_portal(&mut session, &mut listener, portal, &mut out).await {
+                let ps = Arc::clone(&portal.ps);
+                let res = if let Statement::CopyFromStdin { .. } = &ps.stmt {
+                    let frames = (&mut stream, &mut read_buf, &mut read_pos);
+                    let Some(res) = copy_in(frames, &mut session, &ps.stmt, &mut out).await? else {
+                        return Ok(());
+                    };
+                    res
+                } else {
+                    run_portal(&mut session, &mut listener, portal, &mut out).await
+                };
+                if let Err(e) = res {
                     write_error_response(&mut out, e.sqlstate(), &e.to_string());
                     skip_until_sync = true;
                 }

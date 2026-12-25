@@ -396,3 +396,112 @@ async fn a_failed_bind_aborts_the_transaction() {
     c.send(b'S', b"").await;
     assert_eq!(c.ready().await, (Some("26000".into()), b'E'));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parameter_numbers_are_limited() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    for n in ["65536", "1000000000", "4611686018427387903"] {
+        c.send(b'P', format!("\0SELECT ${n}\0\0\0").as_bytes())
+            .await;
+        c.send(b'S', b"").await;
+        assert_eq!(c.ready().await, (Some("42601".into()), b'I'), "{n}");
+    }
+    // The count is unsigned.
+    c.send(b'P', b"\0SELECT $40000::int\0\0\0").await;
+    c.send(b'D', b"S\0").await;
+    c.send(
+        b'B',
+        &[
+            &b"\0\0\0\0"[..],
+            &40_000u16.to_be_bytes(),
+            &[255; 160_000],
+            b"\0\0",
+        ]
+        .concat(),
+    )
+    .await;
+    c.send(b'E', b"\0\0\0\0\0").await;
+    c.send(b'S', b"").await;
+    let msgs = c.until(b'Z').await;
+    let kinds: Vec<u8> = msgs.iter().map(|m| m.0).collect();
+    assert_eq!(String::from_utf8_lossy(&kinds), "1tT2DCZ");
+    assert_eq!(msgs[1].1[..2], 40_000u16.to_be_bytes());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_infinity_is_out_of_range() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    let (day, us) = (i32::MAX.to_be_bytes(), i64::MAX.to_be_bytes());
+    for (ty, val) in [("date", &day[..]), ("timestamp", &us[..])] {
+        c.send(b'P', format!("\0SELECT $1::{ty}\0\0\0").as_bytes())
+            .await;
+        let len = (val.len() as i32).to_be_bytes();
+        let bind = [&b"\0\0\0\x01\0\x01\0\x01"[..], &len, val, b"\0\0"].concat();
+        c.send(b'B', &bind).await;
+        c.send(b'S', b"").await;
+        assert_eq!(c.ready().await, (Some("22003".into()), b'I'), "{ty}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn described_columns_match_the_rows_after_a_concurrent_ddl() {
+    let srv = start().await;
+    let (mut a, mut b) = (Raw::connect(srv.port).await, Raw::connect(srv.port).await);
+    let setup = "CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 2)";
+    assert_eq!(a.query(setup).await.0, None);
+    a.send(b'P', b"s\0SELECT * FROM t WHERE id = 1\0\0\0").await;
+    a.send(b'S', b"").await;
+    assert_eq!(a.ready().await.0, None);
+    assert_eq!(a.query("BEGIN; SELECT 1").await, (None, b'T'));
+    let ddl = "ALTER TABLE t ADD COLUMN w INT DEFAULT 99";
+    assert_eq!(b.query(ddl).await.0, None);
+    a.send(b'B', b"\0s\0\0\0\0\0\0\0").await;
+    a.send(b'D', b"P\0").await;
+    a.send(b'E', b"\0\0\0\0\0").await;
+    a.send(b'S', b"").await;
+    let msgs = a.until(b'Z').await;
+    let columns = |kind: u8| msgs.iter().find(|m| m.0 == kind).unwrap().1[..2].to_vec();
+    assert_eq!(columns(b'T'), [0, 3]);
+    assert_eq!(columns(b'D'), [0, 3]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_works_in_the_extended_protocol() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    assert_eq!(c.query("CREATE TABLE t (id INT)").await.0, None);
+    for (table, want) in [("t", None), ("missing", Some("42P01".to_string()))] {
+        c.send(b'P', format!("\0COPY {table} FROM STDIN\0\0\0").as_bytes())
+            .await;
+        c.send(b'B', b"\0\0\0\0\0\0\0\0").await;
+        c.send(b'E', b"\0\0\0\0\0").await;
+        // Clients send this without waiting; it is ignored during a COPY.
+        c.send(b'S', b"").await;
+        if want.is_none() {
+            c.until(b'G').await;
+            c.send(b'd', b"1\n2\n").await;
+            c.send(b'c', b"").await;
+            c.send(b'S', b"").await;
+        }
+        assert_eq!(c.ready().await, (want, b'I'));
+    }
+    assert_eq!(count(&srv.store), "Int64(2)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_commit_can_be_cancelled() {
+    let srv = start().await;
+    let (mut a, mut b, key) = two_writers(&srv).await;
+    let update = format!("BEGIN ISOLATION LEVEL REPEATABLE READ; {BUMP} 1");
+    assert_eq!(b.query(&update).await, (None, b'T'));
+    let port = srv.port;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send_untyped(port, 80_877_102, &key).await;
+    });
+    assert_eq!(b.query("COMMIT").await, (Some("57014".into()), b'I'));
+    assert_eq!(a.query("COMMIT").await, (None, b'I'));
+    assert_eq!(values(&srv.store), "[[Int64(1)], [Int64(0)]]");
+}

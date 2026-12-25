@@ -1063,6 +1063,7 @@ impl Session {
         match stmt {
             Statement::Empty => Ok(QueryResult::empty("")),
             Statement::Begin { isolation } => {
+                self.check_not_aborted()?;
                 if self.tx.is_some() {
                     return Ok(QueryResult::empty("BEGIN"));
                 }
@@ -1118,6 +1119,7 @@ impl Session {
                 )))
             }
             Statement::Savepoint(name) => {
+                self.check_not_aborted()?;
                 let Some(tx) = self.tx.as_mut() else {
                     return Err(SqlError::invalid_tx_state(
                         "SAVEPOINT can only be used in transaction blocks",
@@ -1132,14 +1134,21 @@ impl Session {
                 Ok(QueryResult::empty("SAVEPOINT"))
             }
             Statement::ReleaseSavepoint(name) => {
-                if let Some(tx) = self.tx.as_mut()
-                    && let Some(pos) = tx
-                        .savepoints
-                        .iter()
-                        .rposition(|sp| sp.name.eq_ignore_ascii_case(name))
-                {
-                    tx.savepoints.truncate(pos);
-                }
+                self.check_not_aborted()?;
+                let Some(tx) = self.tx.as_mut() else {
+                    return Err(SqlError::invalid_tx_state(
+                        "RELEASE SAVEPOINT can only be used in transaction blocks",
+                    ));
+                };
+                let named = |sp: &Savepoint| sp.name.eq_ignore_ascii_case(name);
+                let Some(pos) = tx.savepoints.iter().rposition(named) else {
+                    tx.aborted = true;
+                    return Err(SqlError::Pg {
+                        code: "3B001",
+                        message: format!("savepoint \"{name}\" does not exist"),
+                    });
+                };
+                tx.savepoints.truncate(pos);
                 Ok(QueryResult::empty("RELEASE"))
             }
             _ => self.run_statement(|s| s.execute_inner(stmt, params)),
@@ -2275,9 +2284,15 @@ impl Session {
             }
         } else if !self.statement_locks.contains_key(&lock_key) {
             self.statement_locks.clear();
+            let seen_ver = self.statement_snapshot()?.1;
             let guard = self.locker().lock(&lock_key)?;
             self.statement_locks.insert(lock_key, guard);
             self.statement.get_mut().snapshot = None;
+            if self.statement_snapshot()?.1 != seen_ver {
+                // `schema` may be out of date.
+                self.retry.set(true);
+                return Err(SqlError::serialization_failure());
+            }
         }
 
         let old_raw = self.with_view(|v| v.kv_get(&rk))?;
@@ -3073,6 +3088,8 @@ impl Session {
             }
             let mut keys = row.split_off(width).into_iter();
             let mut taken = Vec::new();
+            // Kept only if all tables of the row could be locked.
+            let mut guards = LockSet::default();
             for (_, table, key) in &tables {
                 let vals: Vec<Value> = keys.by_ref().take(key.len()).collect();
                 if vals.iter().any(Value::is_null) {
@@ -3086,14 +3103,13 @@ impl Session {
                     encode_row_key(table.id, &vals)
                 };
                 let key = self.scope_physical_key(&key);
-                if !self.holds_lock(&key) {
+                if !self.holds_lock(&key) && !guards.contains_key(&key) {
                     let guard = match locking.wait {
                         LockWaitPolicy::Wait => Some(locker.lock(&key)?),
                         _ => locker.try_lock(&key),
                     };
                     match guard {
                         Some(g) => {
-                            let guards = &mut self.pending_locks.borrow_mut().guards;
                             guards.insert(key.clone(), g);
                         }
                         None if skip => continue 'rows,
@@ -3110,6 +3126,7 @@ impl Session {
                 }
                 taken.push(key);
             }
+            self.pending_locks.borrow_mut().guards.extend(guards);
             locked.extend(taken);
             rows.push(row);
         }

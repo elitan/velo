@@ -199,6 +199,10 @@ pub fn tokenize(input: &str) -> SqlResult<Vec<Token>> {
             if n == 0 {
                 return Err(SqlError::syntax("parameter numbers start at $1"));
             }
+            // The wire protocol counts parameters with 16 bits.
+            if n > usize::from(u16::MAX) {
+                return Err(SqlError::syntax(format!("there is no parameter ${n}")));
+            }
             tokens.push(Token::Param(n));
             continue;
         }

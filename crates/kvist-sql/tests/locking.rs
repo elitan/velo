@@ -343,3 +343,64 @@ fn cascades_stop_at_the_statement_timeout() {
     run(&mut s, "SET statement_timeout = 0");
     assert_eq!(q(&mut s, "SELECT count(*) FROM c"), "20000");
 }
+
+#[test]
+fn updates_that_waited_for_a_lock_follow_the_new_schema() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(
+        &mut a,
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1);
+         BEGIN; UPDATE t SET v = 20 WHERE id = 1;",
+    );
+    std::thread::scope(|sc| {
+        let other = sc.spawn(move || code(&mut b, "UPDATE t SET v = -50 WHERE id = 1"));
+        sleep(ms(100));
+        run(&mut a, "ALTER TABLE t ADD CHECK (v > 0); COMMIT;");
+        assert_eq!(other.join().unwrap(), "23514");
+    });
+    assert_eq!(q(&mut a, "SELECT v FROM t"), "20");
+}
+
+#[test]
+fn skipped_rows_of_a_join_stay_unlocked() {
+    let st = store();
+    let (mut a, mut b, mut c) = (sess(&st), sess(&st), sess(&st));
+    run(
+        &mut a,
+        "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1), (2);
+         CREATE TABLE u (id INT PRIMARY KEY); INSERT INTO u VALUES (1), (2);
+         BEGIN; SELECT * FROM u WHERE id = 1 FOR UPDATE;",
+    );
+    run(&mut b, "BEGIN");
+    let sql = "SELECT t.id FROM t JOIN u ON t.id = u.id FOR UPDATE SKIP LOCKED";
+    assert_eq!(q(&mut b, sql), "2");
+    let lock = |id: u32| format!("SELECT * FROM t WHERE id = {id} FOR UPDATE NOWAIT");
+    assert_eq!(code(&mut c, &lock(1)), "ok");
+    assert_eq!(code(&mut c, &lock(2)), "55P03");
+    // The same row twice.
+    let sql = "SELECT x.id FROM t x JOIN t y ON x.id = y.id WHERE x.id = 1 FOR UPDATE SKIP LOCKED";
+    assert_eq!(q(&mut c, sql), "1");
+}
+
+#[test]
+fn commits_that_wait_for_locks_time_out() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(&mut a, JOBS);
+    run(&mut a, "BEGIN; UPDATE jobs SET state = 'a' WHERE id = 1;");
+    for set in ["lock_timeout", "statement_timeout"] {
+        run(&mut b, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        run(&mut b, "UPDATE jobs SET state = 'b' WHERE id = 1");
+        run(&mut b, &format!("SET LOCAL {set} = '50ms'"));
+        let want = if set == "lock_timeout" {
+            "55P03"
+        } else {
+            "57014"
+        };
+        assert_eq!(code(&mut b, "COMMIT"), want);
+        assert_eq!(b.tx_status_byte(), b'I');
+    }
+    run(&mut a, "COMMIT");
+    assert_eq!(q(&mut b, "SELECT state FROM jobs WHERE id = 1"), "a");
+}

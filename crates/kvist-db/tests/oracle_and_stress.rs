@@ -231,7 +231,7 @@ fn multimodal_branching_and_cold_recovery_recall() {
 
     // Push to S3-layout object store & cold recover
     let bucket = Arc::new(LocalObjectStore::new(&bucket_dir).unwrap());
-    let sync = push_to_object_store(db.store(), &src_dir, "mm-db", &*bucket).unwrap();
+    let sync = push_to_object_store(db.store(), "mm-db", &*bucket).unwrap();
     assert!(sync.uploaded_pages > 0);
 
     let recovered = cold_recover_from_object_store("mm-db", &*bucket, &rec_dir).unwrap();

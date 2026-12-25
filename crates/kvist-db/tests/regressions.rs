@@ -1,11 +1,16 @@
 //! Regression tests for the project/branch manager and cold recovery.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 
 use kvist_db::{
-    KvistDb, KvistDbManager, LocalObjectStore, Session, Value, cold_recover_from_object_store,
-    push_to_object_store,
+    KvistDb, KvistDbManager, LocalObjectStore, ObjectStore, ReplicationPrimary, ReplicationReplica,
+    Session, StoreConfig, TierError, Value, cold_recover_from_object_store, push_to_object_store,
 };
+use kvist_store::KvistStore;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("kvist-reg-{name}-{}", std::process::id()));
@@ -75,7 +80,7 @@ fn cold_recovery_ignores_a_stale_wal_in_the_target() {
     db.execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)")
         .unwrap();
     let bucket = LocalObjectStore::new(&bucket).unwrap();
-    push_to_object_store(db.store(), &src, "db", &bucket).unwrap();
+    push_to_object_store(db.store(), "db", &bucket).unwrap();
 
     // The target held another database whose latest commits live only in its WAL.
     let old = KvistDb::open(&target).unwrap();
@@ -92,4 +97,114 @@ fn cold_recovery_ignores_a_stale_wal_in_the_target() {
     assert!(s.execute_sql("SELECT * FROM old19").is_err());
     drop(s);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Runs `on_put` whenever an object is stored.
+struct Hooked<F> {
+    inner: LocalObjectStore,
+    on_put: F,
+}
+
+impl<F: Fn() + Send + Sync> ObjectStore for Hooked<F> {
+    fn put_object(&self, key: &str, bytes: &[u8]) -> Result<(), TierError> {
+        (self.on_put)();
+        self.inner.put_object(key, bytes)
+    }
+
+    fn get_object(&self, key: &str) -> Result<Vec<u8>, TierError> {
+        self.inner.get_object(key)
+    }
+
+    fn exists(&self, key: &str) -> Result<bool, TierError> {
+        self.inner.exists(key)
+    }
+}
+
+/// The copied superblock used to refer to pages written after the copy started.
+#[test]
+fn backups_taken_during_checkpoints_can_be_restored() {
+    let root = temp_dir("bkck");
+    let db = KvistDb::open(root.join("src")).unwrap();
+    db.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t SELECT * FROM generate_series(1, 500)",
+    )
+    .unwrap();
+    let next = AtomicU64::new(501);
+    let bucket = Hooked {
+        inner: LocalObjectStore::new(root.join("bucket")).unwrap(),
+        on_put: || {
+            let id = next.fetch_add(1, Ordering::Relaxed);
+            db.execute(&format!("INSERT INTO t VALUES ({id})")).unwrap();
+            db.store().checkpoint().unwrap();
+        },
+    };
+    push_to_object_store(db.store(), "db", &bucket).unwrap();
+    assert!(next.load(Ordering::Relaxed) > 502);
+
+    let store = cold_recover_from_object_store("db", &bucket, &root.join("target")).unwrap();
+    let mut s = Session::new(store, "main");
+    let res = s.execute_sql("SELECT count(*), max(id) FROM t").unwrap();
+    assert_eq!(res[0].rows, [[Value::Int64(500), Value::Int64(500)]]);
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The superblocks used to be replaced before the pages they refer to had arrived.
+#[tokio::test]
+async fn a_replica_survives_losing_the_connection() {
+    let root = temp_dir("replcut");
+    let db = KvistDb::open(root.join("primary")).unwrap();
+    db.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT);
+         INSERT INTO t SELECT g, 0 FROM generate_series(1, 5000) g",
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = listener.local_addr().unwrap();
+    let (_tx, rx) = watch::channel(false);
+    let primary = ReplicationPrimary::new(db.store().clone());
+    tokio::spawn(async move { primary.serve(listener, rx).await });
+
+    // A proxy that passes on only so many bytes.
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = proxy.local_addr().unwrap();
+    let limit = Arc::new(AtomicU64::new(u64::MAX));
+    let max = Arc::clone(&limit);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = proxy.accept().await {
+            let server = TcpStream::connect(primary_addr).await.unwrap();
+            let max = max.load(Ordering::Relaxed);
+            tokio::spawn(async move {
+                let (mut client_rx, mut client_tx) = client.into_split();
+                let (server_rx, mut server_tx) = server.into_split();
+                tokio::select! {
+                    _ = tokio::io::copy(&mut client_rx, &mut server_tx) => {}
+                    _ = async {
+                        tokio::io::copy(&mut server_rx.take(max), &mut client_tx).await
+                    } => {}
+                }
+            });
+        }
+    });
+
+    let dir = root.join("replica");
+    let mut replica = ReplicationReplica::new(addr, &dir);
+    replica.sync_once().await.unwrap();
+    let sum = |store: &KvistStore| {
+        let mut s = Session::new(store.clone(), "main");
+        let res = s.execute_sql("SELECT sum(n) FROM t").unwrap();
+        res[0].rows[0][0].to_pg_text()
+    };
+    db.execute("UPDATE t SET n = 1").unwrap();
+    for pages in [1, 3, 10] {
+        limit.store(100 + pages * 4104, Ordering::Relaxed);
+        assert!(replica.sync_once().await.is_err());
+        assert_eq!(sum(replica.store().unwrap()), "0");
+        let store = KvistStore::open(&dir, StoreConfig::default()).unwrap();
+        assert_eq!(sum(&store), "0");
+    }
+    limit.store(u64::MAX, Ordering::Relaxed);
+    replica.sync_once().await.unwrap();
+    assert_eq!(sum(replica.store().unwrap()), "5000");
+    let _ = std::fs::remove_dir_all(&root);
 }
