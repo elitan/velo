@@ -2,7 +2,15 @@
 
 export type BranchConnectionInfo = { proxyHost: string, proxyPort: number, routeKey: string, 
 /**
- * Universal PostgreSQL URI (`postgresql://postgres%40<route>@host:port/db`).
+ * Per-branch SCRAM-SHA-256 password (URL-safe base64), or `None` when DB auth is disabled.
+ */
+password: string | null, 
+/**
+ * Monotonic rotation version for this branch's password.
+ */
+passwordVersion: number, 
+/**
+ * Universal PostgreSQL URI (`postgresql://postgres%40<route>:<password>@host:port/db`).
  */
 uri: string, 
 /**

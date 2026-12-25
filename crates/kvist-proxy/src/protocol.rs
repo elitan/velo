@@ -1,9 +1,18 @@
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use hmac::{Hmac, Mac};
 use kvist_core::{KvistError, Result};
+use rand::RngCore;
+use sha2::Sha256;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+type HmacSha256 = Hmac<Sha256>;
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 const SSL_REQUEST_CODE: u32 = 80877103;
 const GSS_REQUEST_CODE: u32 = 80877104;
@@ -232,14 +241,10 @@ fn extract_route_from_options(options: &str) -> (Option<String>, String) {
 
     while idx < tokens.len() {
         let tok = tokens[idx];
-        if let Some(val) = tok.strip_prefix("endpoint=")
-            && !val.is_empty()
-        {
-            extracted = Some(val.to_string());
-            idx += 1;
-            continue;
-        }
-        if let Some(val) = tok.strip_prefix("kvist.branch=")
+        let normalized = tok.trim_start_matches("--").trim_start_matches("-c");
+        if let Some(val) = normalized
+            .strip_prefix("endpoint=")
+            .or_else(|| normalized.strip_prefix("kvist.branch="))
             && !val.is_empty()
         {
             extracted = Some(val.to_string());
@@ -283,12 +288,14 @@ pub fn encode_v3_startup(params: &[(String, String)]) -> Vec<u8> {
     out
 }
 
-/// Encode a valid PostgreSQL v3 `ErrorResponse` ('E') so clients like `psql` display
-/// Kvist's exact routing/wake error message cleanly.
+/// Encode a valid PostgreSQL v3 `ErrorResponse` ('E') matching `kvist-wire`'s FATAL wire format
+/// (`S=FATAL`, `V=FATAL`, `C=<sqlstate>`, `M=<message>`) so clients cannot distinguish proxy vs backend auth errors.
 pub fn encode_pg_error(sqlstate: &str, message: &str) -> Vec<u8> {
     let mut body = Vec::new();
-    // Severity
+    // Localized & non-localized severity (matches kvist-wire::codec::write_fatal_error_response)
     body.push(b'S');
+    body.extend_from_slice(b"FATAL\0");
+    body.push(b'V');
     body.extend_from_slice(b"FATAL\0");
     // SQLSTATE
     body.push(b'C');
@@ -307,6 +314,148 @@ pub fn encode_pg_error(sqlstate: &str, message: &str) -> Vec<u8> {
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&body);
     out
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(msg);
+    let res = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&res);
+    out
+}
+
+fn pbkdf2_sha256_dummy(password: &[u8], salt: &[u8], iterations: u32) {
+    let mut salt_block = Vec::with_capacity(salt.len() + 4);
+    salt_block.extend_from_slice(salt);
+    salt_block.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &salt_block);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = hmac_sha256(password, &u);
+        for (o, b) in out.iter_mut().zip(u.iter()) {
+            *o ^= *b;
+        }
+    }
+    std::hint::black_box(out);
+}
+
+fn encode_auth_sasl() -> Vec<u8> {
+    let mech = b"SCRAM-SHA-256\0\0";
+    let mut out = Vec::with_capacity(1 + 4 + 4 + mech.len());
+    out.push(b'R');
+    out.extend_from_slice(&((4 + 4 + mech.len()) as i32).to_be_bytes());
+    out.extend_from_slice(&10i32.to_be_bytes());
+    out.extend_from_slice(mech);
+    out
+}
+
+fn encode_auth_sasl_continue(server_first: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 4 + 4 + server_first.len());
+    out.push(b'R');
+    out.extend_from_slice(&((4 + 4 + server_first.len()) as i32).to_be_bytes());
+    out.extend_from_slice(&11i32.to_be_bytes());
+    out.extend_from_slice(server_first.as_bytes());
+    out
+}
+
+async fn read_sasl_message<S>(stream: &mut S) -> Result<Option<Vec<u8>>>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut header = [0u8; 5];
+    match tokio::time::timeout(LOGIN_TIMEOUT, stream.read_exact(&mut header)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Ok(Err(e)) => return Err(KvistError::Proxy(format!("failed reading SASL frame: {e}"))),
+        Err(_) => return Err(KvistError::Proxy("SASL auth handshake timed out".into())),
+    }
+    if header[0] != b'p' {
+        return Ok(None);
+    }
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if !(4..=MAX_STARTUP_LEN).contains(&len) {
+        return Err(KvistError::Proxy("invalid SASL message length".into()));
+    }
+    let mut body = vec![0u8; len - 4];
+    tokio::time::timeout(LOGIN_TIMEOUT, stream.read_exact(&mut body))
+        .await
+        .map_err(|_| KvistError::Proxy("SASL auth handshake timed out".into()))?
+        .map_err(|e| KvistError::Proxy(format!("failed reading SASL payload: {e}")))?;
+    Ok(Some(body))
+}
+
+/// Run a dummy SCRAM-SHA-256 challenge-response handshake for an unknown branch and reject with
+/// SQLSTATE `28P01`, so unauthenticated clients cannot enumerate which branches exist.
+pub async fn reject_unknown_branch_scram<S>(stream: &mut S, user: &str) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let auth_failed = || {
+        encode_pg_error(
+            "28P01",
+            &format!("password authentication failed for user \"{user}\""),
+        )
+    };
+    stream
+        .write_all(&encode_auth_sasl())
+        .await
+        .map_err(|e| KvistError::Proxy(format!("failed writing SASL challenge: {e}")))?;
+
+    let Some(init_body) = read_sasl_message(stream).await? else {
+        return Ok(());
+    };
+    let Some(mech_end) = init_body.iter().position(|&b| b == 0) else {
+        let _ = stream.write_all(&auth_failed()).await;
+        return Ok(());
+    };
+    let mech = std::str::from_utf8(&init_body[..mech_end]).unwrap_or("");
+    let pos = mech_end + 1;
+    if mech != "SCRAM-SHA-256" || pos + 4 > init_body.len() {
+        let _ = stream.write_all(&auth_failed()).await;
+        return Ok(());
+    }
+    let init_len = i32::from_be_bytes(init_body[pos..pos + 4].try_into().unwrap());
+    if init_len < 0 || pos + 4 + init_len as usize > init_body.len() {
+        let _ = stream.write_all(&auth_failed()).await;
+        return Ok(());
+    }
+    let Ok(client_first) = std::str::from_utf8(&init_body[pos + 4..pos + 4 + init_len as usize])
+    else {
+        let _ = stream.write_all(&auth_failed()).await;
+        return Ok(());
+    };
+    let Some((_, bare)) = client_first.split_once(",,") else {
+        let _ = stream.write_all(&auth_failed()).await;
+        return Ok(());
+    };
+    let Some(client_nonce) = bare.split(',').find_map(|p| p.strip_prefix("r=")) else {
+        let _ = stream.write_all(&auth_failed()).await;
+        return Ok(());
+    };
+
+    let mut salt = [0u8; 16];
+    let mut srv_nonce = [0u8; 18];
+    let mut dummy_pw = [0u8; 24];
+    rand::rng().fill_bytes(&mut salt);
+    rand::rng().fill_bytes(&mut srv_nonce);
+    rand::rng().fill_bytes(&mut dummy_pw);
+    pbkdf2_sha256_dummy(&dummy_pw, &salt, 4096);
+    let server_first = format!(
+        "r={client_nonce}{},s={},i=4096",
+        B64.encode(srv_nonce),
+        B64.encode(salt)
+    );
+    stream
+        .write_all(&encode_auth_sasl_continue(&server_first))
+        .await
+        .map_err(|e| KvistError::Proxy(format!("failed writing SASL continue: {e}")))?;
+
+    if read_sasl_message(stream).await?.is_none() {
+        return Ok(());
+    }
+    let _ = stream.write_all(&auth_failed()).await;
+    Ok(())
 }
 
 /// Passive state machine that scans PostgreSQL backend startup frames written to the client
@@ -511,6 +660,33 @@ mod tests {
         assert_eq!(parsed.user, "postgres");
         let text = String::from_utf8_lossy(&parsed.rewritten_bytes);
         assert!(!text.contains("@feat-auth"));
+    }
+
+    #[test]
+    fn extracts_and_strips_all_option_route_forms() {
+        for opt in [
+            "-cendpoint=acme/a",
+            "--endpoint=acme/a",
+            "-ckvist.branch=acme/a",
+            "--kvist.branch=acme/a",
+            "-c kvist.branch=acme/a",
+        ] {
+            let raw = encode_v3_startup(&[
+                ("user".into(), "postgres".into()),
+                ("database".into(), "postgres".into()),
+                ("options".into(), format!("{opt} -c statement_timeout=500")),
+            ]);
+            let parsed = parse_v3_startup(&raw[8..]).unwrap();
+            assert_eq!(
+                parsed.route,
+                RouteResolution::Options("acme/a".into()),
+                "{opt}"
+            );
+            let text = String::from_utf8_lossy(&parsed.rewritten_bytes);
+            assert!(!text.contains("endpoint="), "{opt}");
+            assert!(!text.contains("kvist.branch="), "{opt}");
+            assert!(text.contains("statement_timeout=500"), "{opt}");
+        }
     }
 
     #[test]

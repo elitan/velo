@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::protocol::{
     CancelRequest, HandshakeStep, KeySniffingStream, RouteResolution, encode_pg_error,
-    read_handshake_step,
+    read_handshake_step, reject_unknown_branch_scram,
 };
 use crate::router::BranchRouteTable;
 use crate::sni::route_key_from_sni;
@@ -95,6 +95,9 @@ pub struct ProxyConfig {
     pub max_connections_per_branch: usize,
     /// Grace period on shutdown to let active queries drain before returning.
     pub drain_timeout: Duration,
+    /// When true (default), unknown branch routes run a dummy SCRAM-SHA-256 handshake and reject
+    /// with SQLSTATE `28P01` so clients cannot enumerate existing branches.
+    pub require_branch_auth: bool,
 }
 
 impl Default for ProxyConfig {
@@ -108,6 +111,7 @@ impl Default for ProxyConfig {
             max_connections: 1024,
             max_connections_per_branch: 256,
             drain_timeout: Duration::from_secs(5),
+            require_branch_auth: true,
         }
     }
 }
@@ -137,6 +141,7 @@ struct SharedProxyRuntime {
     sni_base_domain: Option<String>,
     global_semaphore: Arc<Semaphore>,
     max_connections_per_branch: usize,
+    require_branch_auth: bool,
     in_flight: AtomicUsize,
     drain_notify: Notify,
 }
@@ -211,6 +216,7 @@ impl ProxyServer {
             sni_base_domain,
             global_semaphore: Arc::new(Semaphore::new(self.config.max_connections.max(1))),
             max_connections_per_branch: self.config.max_connections_per_branch.max(1),
+            require_branch_auth: self.config.require_branch_auth,
             in_flight: AtomicUsize::new(0),
             drain_notify: Notify::new(),
         });
@@ -453,9 +459,12 @@ async fn proxy_startup_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let sni_route = sni
-        .as_deref()
-        .and_then(|host| route_key_from_sni(host, runtime.sni_base_domain.as_deref()));
+    // Only derive a branch route from TLS SNI when `sni_base_domain` is explicitly configured;
+    // otherwise TLS to `db.example.com` would misroute the default branch to a branch named `"db"`.
+    let sni_route = runtime.sni_base_domain.as_deref().and_then(|base| {
+        sni.as_deref()
+            .and_then(|host| route_key_from_sni(host, Some(base)))
+    });
 
     let route_token = match &startup.route {
         RouteResolution::Options(t) | RouteResolution::UserSuffix(t) => Some(t.as_str()),
@@ -463,6 +472,10 @@ where
     };
 
     let Some(route) = runtime.routes.resolve(route_token) else {
+        if runtime.require_branch_auth {
+            let _ = reject_unknown_branch_scram(&mut client, &startup.user).await;
+            return Ok(());
+        }
         let requested = route_token.unwrap_or("<default>");
         let err_pkt = encode_pg_error(
             "3D000",
@@ -478,13 +491,20 @@ where
 
     if runtime.routes.active_connections(&branch_id) as usize >= runtime.max_connections_per_branch
     {
-        let err_pkt = encode_pg_error(
-            "53300",
-            &format!(
+        tracing::warn!(
+            branch = %route.branch_slug,
+            limit = runtime.max_connections_per_branch,
+            "proxy rejected connection: branch max_connections reached"
+        );
+        let msg = if runtime.require_branch_auth {
+            "Kvist proxy connection limit reached. Try again shortly.".to_string()
+        } else {
+            format!(
                 "Kvist branch '{}' reached max_connections ({}).",
                 route.branch_slug, runtime.max_connections_per_branch
-            ),
-        );
+            )
+        };
+        let err_pkt = encode_pg_error("53300", &msg);
         let _ = client.write_all(&err_pkt).await;
         return Ok(());
     }
@@ -500,7 +520,13 @@ where
     let mut active_port = match backend_port {
         Ok(port) => port,
         Err(err) => {
-            let err_pkt = encode_pg_error("57P03", &format!("Kvist failed to wake branch: {err}"));
+            tracing::warn!(branch = %route.branch_slug, error = %err, "proxy failed to wake branch");
+            let msg = if runtime.require_branch_auth {
+                "Kvist database backend temporarily unavailable.".to_string()
+            } else {
+                format!("Kvist failed to wake branch: {err}")
+            };
+            let err_pkt = encode_pg_error("57P03", &msg);
             let _ = client.write_all(&err_pkt).await;
             return Err(err);
         }
@@ -516,10 +542,13 @@ where
                     connect_backend(new_port).await?
                 }
                 Err(err) => {
-                    let err_pkt = encode_pg_error(
-                        "57P03",
-                        &format!("Kvist branch backend unavailable: {err}"),
-                    );
+                    tracing::warn!(branch = %route.branch_slug, error = %err, "proxy branch backend unavailable");
+                    let msg = if runtime.require_branch_auth {
+                        "Kvist database backend temporarily unavailable.".to_string()
+                    } else {
+                        format!("Kvist branch backend unavailable: {err}")
+                    };
+                    let err_pkt = encode_pg_error("57P03", &msg);
                     let _ = client.write_all(&err_pkt).await;
                     return Err(err);
                 }

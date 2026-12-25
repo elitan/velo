@@ -26,7 +26,7 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
             .map_err(|e| KvistError::InvalidInput(format!("invalid branch uuid: {e}")))?;
 
         let row = sqlx::query!(
-            r#"SELECT project_id, slug FROM branches WHERE id = $1"#,
+            r#"SELECT project_id, slug, password_version, store_branch_id FROM branches WHERE id = $1"#,
             branch_id
         )
         .fetch_optional(&self.db)
@@ -34,9 +34,16 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
         .map_err(|e| KvistError::Runtime(format!("db error loading branch: {e}")))?
         .ok_or_else(|| KvistError::NotFound(format!("branch {branch_id} not found")))?;
 
+        let expected_store_id = row.store_branch_id.and_then(|v| u64::try_from(v).ok());
         let (port, wake_ms) = self
             .kvistdb
-            .ensure_branch_port(&row.project_id.to_string(), branch_id_str, &row.slug)
+            .ensure_branch_port(
+                &row.project_id.to_string(),
+                branch_id_str,
+                &row.slug,
+                row.password_version.max(1) as u64,
+                expected_store_id,
+            )
             .await?;
         if wake_ms > 0.0 {
             self.record_wake(branch_id, port, wake_ms).await;

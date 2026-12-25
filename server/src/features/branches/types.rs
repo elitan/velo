@@ -96,6 +96,12 @@ pub struct DeleteBranchOutput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
+pub struct RotateBranchPasswordOutput {
+    pub branch: BranchView,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct UpdateBranchExpiryInput {
     pub id: Uuid,
     #[serde(default)]

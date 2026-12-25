@@ -15,7 +15,7 @@ export function OverviewTab({ view }: { view: BranchView }) {
   const { branch } = view;
   return (
     <div className="flex flex-col gap-6">
-      <ConnectCard connection={view.connection} />
+      <ConnectCard key={`${branch.id}:${view.connection.passwordVersion}`} view={view} />
       {branch.parentBranchId && view.parentSlug ? (
         <PanelBoundary fallback={null} className="rounded-lg border">
           <ChangesSummary view={view} parentId={branch.parentBranchId} parentSlug={view.parentSlug} />

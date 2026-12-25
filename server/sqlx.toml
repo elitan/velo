@@ -43,6 +43,7 @@
 'last_active_at' = "chrono::DateTime<chrono::Utc>"
 'created_at' = "chrono::DateTime<chrono::Utc>"
 'updated_at' = "chrono::DateTime<chrono::Utc>"
+'password_rotated_at' = "chrono::DateTime<chrono::Utc>"
 
 [macros.table-overrides.'projects']
 'id' = "uuid::Uuid"

@@ -80,12 +80,22 @@ pub async fn list_branches_inner(
             .and_then(|pid| slug_by_id.get(&pid).cloned());
         let stats = proxy_stats.get(&branch.id.to_string());
         let snapshot_count = snap_counts.get(&branch.id).copied().unwrap_or(0);
+        let password = state
+            .kvistdb
+            .branch_password(
+                &project.id.to_string(),
+                &branch.slug,
+                branch.password_version.max(1) as u64,
+            )
+            .map_err(map_kvist_err)?;
         let connection = build_connection_info(
             &state.config,
             &project.slug,
             &branch.slug,
             &project.default_database,
             is_default,
+            password,
+            branch.password_version,
         );
 
         out.push(BranchView {
@@ -251,14 +261,15 @@ pub async fn create_branch_inner(
     let port_i64 = i64::from(created.handle.port);
     let create_ms = created.timings.total_ms;
     let parent_id = parent_branch.as_ref().map(|p| p.id);
+    let store_branch_id = created.store_branch_id as i64;
 
     let branch = sqlx::query_as!(
         Branch,
         r#"INSERT INTO branches
            (id, project_id, parent_branch_id, slug, name, is_root, slot_id, status, clone_strategy,
             backend_port, last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,
-            expires_at, last_active_at, created_at, updated_at, durable)
-           VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, $10, NULL, 0, $11, $12, $13, $13, $13, $14)
+            expires_at, last_active_at, created_at, updated_at, durable, store_branch_id)
+           VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, $10, NULL, 0, $11, $12, $13, $13, $13, $14, $15)
            RETURNING *"#,
         branch_id,
         project.id,
@@ -273,7 +284,8 @@ pub async fn create_branch_inner(
         auto_scale,
         expires_at,
         now,
-        durable
+        durable,
+        store_branch_id
     )
     .fetch_one(&state.db)
     .await?;
@@ -473,6 +485,8 @@ pub async fn reset_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<
             &branch.project_id.to_string(),
             &branch.id.to_string(),
             &branch.slug,
+            branch.password_version.max(1) as u64,
+            branch.store_branch_id.and_then(|v| u64::try_from(v).ok()),
         )
         .await
         .map_err(map_kvist_err)?;
@@ -627,6 +641,89 @@ pub async fn set_durable(
     build_branch_view(&ctx.state, branch.id).await
 }
 
+pub async fn rotate_password(
+    ctx: Ctx<AppState>,
+    input: BranchIdInput,
+) -> RpcResult<RotateBranchPasswordOutput> {
+    let actor = require_auth(&ctx).await?;
+    rotate_branch_password_inner(&ctx.state, input.id, &actor).await
+}
+
+pub async fn rotate_branch_password_inner(
+    state: &AppState,
+    branch_id: Uuid,
+    actor: &str,
+) -> RpcResult<RotateBranchPasswordOutput> {
+    ensure!(
+        state.kvistdb.auth_enabled(),
+        "branch passwords are disabled on this server"
+    );
+
+    // Run commit + live revocation + event + audit + SSE invalidation inside a spawned task so
+    // request cancellation or HTTP timeouts can never commit a rotation without revoking old sessions.
+    let task_state = state.clone();
+    let actor_owned = actor.to_string();
+    let updated = tokio::spawn(async move {
+        let now = Utc::now();
+        let mut tx = northstack::db::begin(&task_state.db).await?;
+        let updated = sqlx::query_as!(
+            Branch,
+            r#"UPDATE branches
+               SET password_version = password_version + 1,
+                   password_rotated_at = $1,
+                   updated_at = $1
+               WHERE id = $2
+               RETURNING *"#,
+            now,
+            branch_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| RpcError::not_found("branch not found"))?;
+        tx.commit().await?;
+
+        task_state.kvistdb.set_branch_password_version(
+            &updated.id.to_string(),
+            updated.password_version.max(1) as u64,
+        );
+
+        log_branch_event(
+            &task_state.db,
+            updated.project_id,
+            Some(updated.id),
+            &updated.slug,
+            BranchEventType::PasswordRotated,
+            Some("scram_sha_256"),
+            None,
+            Some(&format!(
+                "Rotated branch password to v{} and revoked existing sessions",
+                updated.password_version
+            )),
+        )
+        .await;
+
+        record_audit(
+            &task_state.db,
+            &actor_owned,
+            "branches.rotate_password",
+            &updated.slug,
+            Some(&format!("version={}", updated.password_version)),
+        )
+        .await;
+
+        task_state
+            .realtime
+            .invalidate_many(["branches", "projects", "system"]);
+
+        Ok::<Branch, RpcError>(updated)
+    })
+    .await
+    .map_err(RpcError::internal)??;
+
+    let view = build_branch_view(state, updated.id).await?;
+    Ok(RotateBranchPasswordOutput { branch: view })
+}
+
 pub async fn delete(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<DeleteBranchOutput> {
     let actor = require_auth(&ctx).await?;
     let slug = sqlx::query_scalar!(r#"SELECT slug FROM branches WHERE id = $1"#, input.id)
@@ -674,7 +771,17 @@ pub async fn delete_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult
     .fetch_all(&state.db)
     .await?;
 
+    // Remove the route and delete the SQLite row FIRST so no concurrent wake can read the
+    // retiring branch UUID after KvistStore removes and potentially recreates the slug.
     state.routes.remove(&branch.id.to_string());
+    let mut tx = northstack::db::begin(&state.db).await?;
+    let deleted = sqlx::query!(r#"DELETE FROM branches WHERE id = $1"#, branch.id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0;
+    tx.commit().await?;
+
     state
         .kvistdb
         .delete_branch(
@@ -689,12 +796,6 @@ pub async fn delete_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult
             .kvistdb
             .delete_snapshot(&branch.project_id.to_string(), &snap.slot_id);
     }
-
-    let deleted = sqlx::query!(r#"DELETE FROM branches WHERE id = $1"#, branch.id)
-        .execute(&state.db)
-        .await?
-        .rows_affected()
-        > 0;
 
     if deleted {
         log_branch_event(
@@ -784,12 +885,22 @@ async fn build_branch_view(state: &AppState, branch_id: Uuid) -> RpcResult<Branc
         .all_stats()
         .into_iter()
         .find(|s| s.branch_id == branch.id.to_string());
+    let password = state
+        .kvistdb
+        .branch_password(
+            &project.id.to_string(),
+            &branch.slug,
+            branch.password_version.max(1) as u64,
+        )
+        .map_err(map_kvist_err)?;
     let connection = build_connection_info(
         &state.config,
         &project.slug,
         &branch.slug,
         &project.default_database,
         is_default,
+        password,
+        branch.password_version,
     );
 
     Ok(BranchView {

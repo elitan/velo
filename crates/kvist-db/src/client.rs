@@ -315,12 +315,19 @@ pub async fn verify_backup_sha256(path: &Path, expected_hex: &str) -> Result<()>
 }
 
 /// Connect directly to a local KvistDB branch listener using `tokio-postgres`.
-pub async fn connect_local(port: u16, database: &str) -> Result<tokio_postgres::Client> {
+pub async fn connect_local(
+    port: u16,
+    database: &str,
+    password: Option<&str>,
+) -> Result<tokio_postgres::Client> {
     let mut cfg = tokio_postgres::Config::new();
     cfg.host("127.0.0.1")
         .port(port)
         .user("postgres")
         .dbname(database);
+    if let Some(pw) = password {
+        cfg.password(pw);
+    }
     let (client, connection) = tokio::time::timeout(Duration::from_secs(5), cfg.connect(NoTls))
         .await
         .map_err(|_| KvistError::Postgres(format!("connect timed out on port {port}")))?
@@ -339,15 +346,17 @@ pub async fn connect_local(port: u16, database: &str) -> Result<tokio_postgres::
 pub async fn execute_sql(
     port: u16,
     database: &str,
+    password: Option<&str>,
     sql_text: &str,
     timeout: Duration,
 ) -> Result<WireQueryResult> {
-    execute_sql_at_commit(port, database, sql_text, None, timeout).await
+    execute_sql_at_commit(port, database, password, sql_text, None, timeout).await
 }
 
 pub async fn execute_sql_at_commit(
     port: u16,
     database: &str,
+    password: Option<&str>,
     sql_text: &str,
     as_of_commit: Option<i64>,
     timeout: Duration,
@@ -357,7 +366,7 @@ pub async fn execute_sql_at_commit(
         return Err(KvistError::InvalidInput("SQL cannot be empty".into()));
     }
 
-    let client = connect_local(port, database).await?;
+    let client = connect_local(port, database, password).await?;
     let timeout_ms = timeout.as_millis().min(300_000);
     let _ = client
         .batch_execute(&format!("SET statement_timeout = {timeout_ms};"))
@@ -527,8 +536,8 @@ fn strip_sql_comments_and_strings(input: &str) -> String {
     out
 }
 
-pub async fn list_databases(port: u16) -> Result<Vec<String>> {
-    let client = connect_local(port, "postgres").await?;
+pub async fn list_databases(port: u16, password: Option<&str>) -> Result<Vec<String>> {
+    let client = connect_local(port, "postgres", password).await?;
     let rows = client
         .query(
             "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname",
@@ -539,8 +548,12 @@ pub async fn list_databases(port: u16) -> Result<Vec<String>> {
     Ok(rows.into_iter().map(|r| r.get(0)).collect())
 }
 
-pub async fn list_schemas(port: u16, database: &str) -> Result<Vec<String>> {
-    let client = connect_local(port, database).await?;
+pub async fn list_schemas(
+    port: u16,
+    database: &str,
+    password: Option<&str>,
+) -> Result<Vec<String>> {
+    let client = connect_local(port, database, password).await?;
     let rows = client
         .query(
             "SELECT schema_name FROM information_schema.schemata \
@@ -553,8 +566,13 @@ pub async fn list_schemas(port: u16, database: &str) -> Result<Vec<String>> {
     Ok(rows.into_iter().map(|r| r.get(0)).collect())
 }
 
-pub async fn list_tables(port: u16, database: &str, schema: &str) -> Result<Vec<TableInfo>> {
-    let client = connect_local(port, database).await?;
+pub async fn list_tables(
+    port: u16,
+    database: &str,
+    password: Option<&str>,
+    schema: &str,
+) -> Result<Vec<TableInfo>> {
+    let client = connect_local(port, database, password).await?;
     let rows = client
         .query(
             "SELECT n.nspname, c.relname, \
@@ -583,6 +601,7 @@ pub async fn list_tables(port: u16, database: &str, schema: &str) -> Result<Vec<
 pub async fn get_table_rows(
     port: u16,
     database: &str,
+    password: Option<&str>,
     schema: &str,
     table: &str,
     offset: i64,
@@ -591,7 +610,7 @@ pub async fn get_table_rows(
     let started = Instant::now();
     let limit = limit.clamp(1, 200);
     let offset = offset.max(0);
-    let client = connect_local(port, database).await?;
+    let client = connect_local(port, database, password).await?;
 
     let col_rows = client
         .query(
@@ -667,8 +686,8 @@ pub async fn get_table_rows(
     })
 }
 
-pub async fn list_roles(port: u16) -> Result<Vec<RoleInfo>> {
-    let client = connect_local(port, "postgres").await?;
+pub async fn list_roles(port: u16, password: Option<&str>) -> Result<Vec<RoleInfo>> {
+    let client = connect_local(port, "postgres", password).await?;
     let rows = client
         .query(
             "SELECT rolname, rolsuper, rolcanlogin, rolcreatedb, rolreplication, rolconnlimit
@@ -695,6 +714,7 @@ pub async fn list_roles(port: u16) -> Result<Vec<RoleInfo>> {
 
 pub async fn create_role(
     port: u16,
+    branch_password: Option<&str>,
     role_name: &str,
     password: &str,
     superuser: bool,
@@ -714,19 +734,24 @@ pub async fn create_role(
         "CREATE ROLE {ident} WITH {} PASSWORD '{escaped_pw}';",
         attrs.join(" ")
     );
-    let client = connect_local(port, "postgres").await?;
+    let client = connect_local(port, "postgres", branch_password).await?;
     client
         .batch_execute(&sql)
         .await
         .map_err(|e| KvistError::Postgres(format!("create role failed: {}", format_pg_error(&e))))
 }
 
-pub async fn reset_role_password(port: u16, role_name: &str, new_password: &str) -> Result<()> {
+pub async fn reset_role_password(
+    port: u16,
+    branch_password: Option<&str>,
+    role_name: &str,
+    new_password: &str,
+) -> Result<()> {
     let name = validate_identifier(role_name)?;
     let ident = quote_pg_ident(&name);
     let escaped_pw = new_password.replace('\'', "''");
     let sql = format!("ALTER ROLE {ident} WITH PASSWORD '{escaped_pw}';");
-    let client = connect_local(port, "postgres").await?;
+    let client = connect_local(port, "postgres", branch_password).await?;
     client.batch_execute(&sql).await.map_err(|e| {
         KvistError::Postgres(format!(
             "reset role password failed: {}",
@@ -735,7 +760,7 @@ pub async fn reset_role_password(port: u16, role_name: &str, new_password: &str)
     })
 }
 
-pub async fn delete_role(port: u16, role_name: &str) -> Result<()> {
+pub async fn delete_role(port: u16, branch_password: Option<&str>, role_name: &str) -> Result<()> {
     let name = validate_identifier(role_name)?;
     if name == "postgres" {
         return Err(KvistError::InvalidInput(
@@ -743,15 +768,18 @@ pub async fn delete_role(port: u16, role_name: &str) -> Result<()> {
         ));
     }
     let ident = quote_pg_ident(&name);
-    let client = connect_local(port, "postgres").await?;
+    let client = connect_local(port, "postgres", branch_password).await?;
     client
         .batch_execute(&format!("DROP ROLE {ident};"))
         .await
         .map_err(|e| KvistError::Postgres(format!("drop role failed: {}", format_pg_error(&e))))
 }
 
-pub async fn list_databases_detailed(port: u16) -> Result<Vec<DatabaseInfo>> {
-    let client = connect_local(port, "postgres").await?;
+pub async fn list_databases_detailed(
+    port: u16,
+    password: Option<&str>,
+) -> Result<Vec<DatabaseInfo>> {
+    let client = connect_local(port, "postgres", password).await?;
     let rows = client
         .query(
             "SELECT
@@ -778,14 +806,19 @@ pub async fn list_databases_detailed(port: u16) -> Result<Vec<DatabaseInfo>> {
         .collect())
 }
 
-pub async fn create_database(port: u16, db_name: &str, owner: Option<&str>) -> Result<()> {
+pub async fn create_database(
+    port: u16,
+    password: Option<&str>,
+    db_name: &str,
+    owner: Option<&str>,
+) -> Result<()> {
     let name = validate_identifier(db_name)?;
     let ident = quote_pg_ident(&name);
     let owner_clause = match owner.map(str::trim).filter(|s| !s.is_empty()) {
         Some(o) => format!(" OWNER {}", quote_pg_ident(&validate_identifier(o)?)),
         None => String::new(),
     };
-    let client = connect_local(port, "postgres").await?;
+    let client = connect_local(port, "postgres", password).await?;
     client
         .batch_execute(&format!("CREATE DATABASE {ident}{owner_clause};"))
         .await
@@ -794,7 +827,7 @@ pub async fn create_database(port: u16, db_name: &str, owner: Option<&str>) -> R
         })
 }
 
-pub async fn delete_database(port: u16, db_name: &str) -> Result<()> {
+pub async fn delete_database(port: u16, password: Option<&str>, db_name: &str) -> Result<()> {
     let name = validate_identifier(db_name)?;
     if name == "postgres" {
         return Err(KvistError::InvalidInput(
@@ -802,7 +835,7 @@ pub async fn delete_database(port: u16, db_name: &str) -> Result<()> {
         ));
     }
     let ident = quote_pg_ident(&name);
-    let client = connect_local(port, "postgres").await?;
+    let client = connect_local(port, "postgres", password).await?;
     client
         .batch_execute(&format!("DROP DATABASE {ident} WITH (FORCE);"))
         .await

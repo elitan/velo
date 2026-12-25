@@ -1221,14 +1221,18 @@ name = "kvist-proxy"
 version = "0.3.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "dashmap",
+ "hmac 0.12.1",
  "kvist-core",
  "kvist-db",
+ "rand 0.9.5",
  "rustls",
  "rustls-pki-types",
  "serde",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "tokio",

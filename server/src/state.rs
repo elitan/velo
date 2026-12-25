@@ -38,6 +38,8 @@ pub struct KvistRuntimeConfig {
     pub shutdown_drain_secs: u64,
     /// Require login session (or Bearer API key) on all dashboard RPC procedures and SSE.
     pub auth_required: bool,
+    /// When true (dev opt-out), disables per-branch SCRAM-SHA-256 passwords on the database proxy.
+    pub db_auth_disabled: bool,
     /// When false (default in production), `/api/v1/*` fails closed even when zero API keys exist.
     pub allow_open_api: bool,
     /// Allow public self-signup via `auth.signup` after the first admin exists.
@@ -84,6 +86,7 @@ impl KvistRuntimeConfig {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(5),
             auth_required: !env_bool("KVIST_AUTH_DISABLED", false),
+            db_auth_disabled: env_bool("KVIST_DB_AUTH_DISABLED", false),
             allow_open_api: env_bool("KVIST_ALLOW_OPEN_API", false),
             allow_signup: env_bool("KVIST_ALLOW_SIGNUP", false),
             alert_webhook_url: env_non_empty("KVIST_ALERT_WEBHOOK_URL"),

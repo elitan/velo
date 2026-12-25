@@ -91,6 +91,9 @@ pub enum BranchEventType {
     #[serde(rename = "merged")]
     #[sqlx(rename = "merged")]
     Merged,
+    #[serde(rename = "password_rotated")]
+    #[sqlx(rename = "password_rotated")]
+    PasswordRotated,
     #[serde(rename = "deleted")]
     #[sqlx(rename = "deleted")]
     Deleted,
@@ -274,6 +277,9 @@ pub struct Branch {
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub protected: bool,
     pub durable: bool,
+    pub password_version: i64,
+    pub password_rotated_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub store_branch_id: Option<i64>,
 }
 
 /// A PostgreSQL database project containing a tree of COW branches.

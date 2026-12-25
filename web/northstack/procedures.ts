@@ -77,6 +77,7 @@ import type { RevokeApiKeyInput } from "./types/RevokeApiKeyInput";
 import type { RevokeApiKeyOutput } from "./types/RevokeApiKeyOutput";
 import type { RollbackSnapshotInput } from "./types/RollbackSnapshotInput";
 import type { RollbackSnapshotOutput } from "./types/RollbackSnapshotOutput";
+import type { RotateBranchPasswordOutput } from "./types/RotateBranchPasswordOutput";
 import type { RunBenchmarkInput } from "./types/RunBenchmarkInput";
 import type { RunSqlInput } from "./types/RunSqlInput";
 import type { RunSqlOutput } from "./types/RunSqlOutput";
@@ -131,6 +132,7 @@ export type Procedures = {
   "branches.list": { kind: "query"; input: ListBranchesInput; output: ListBranchesOutput };
   "branches.merge": { kind: "mutation"; input: MergeBranchInput; output: MergeBranchOutput };
   "branches.reset": { kind: "mutation"; input: BranchIdInput; output: ResetBranchOutput };
+  "branches.rotatePassword": { kind: "mutation"; input: BranchIdInput; output: RotateBranchPasswordOutput };
   "branches.setDurable": { kind: "mutation"; input: SetBranchDurableInput; output: BranchView };
   "branches.setProtected": { kind: "mutation"; input: SetBranchProtectedInput; output: BranchView };
   "branches.stop": { kind: "mutation"; input: BranchIdInput; output: BranchView };

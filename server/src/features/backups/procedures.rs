@@ -641,6 +641,8 @@ pub async fn recover_from_backup(
                     &project.id.to_string(),
                     &target.id.to_string(),
                     &target.slug,
+                    target.password_version.max(1) as u64,
+                    target.store_branch_id.and_then(|v| u64::try_from(v).ok()),
                 )
                 .await
                 .map_err(map_kvist_err)?;
@@ -670,6 +672,8 @@ pub async fn recover_from_backup(
                     ready_ms: 0.0,
                     total_ms: restore_ms,
                 },
+                password: None,
+                store_branch_id: target.store_branch_id.unwrap_or(0) as u64,
             };
             let res = finalize_in_place_restore(
                 &ctx.state,
@@ -818,6 +822,8 @@ pub async fn recover_pitr(
                     &project.id.to_string(),
                     &target.id.to_string(),
                     &target.slug,
+                    target.password_version.max(1) as u64,
+                    target.store_branch_id.and_then(|v| u64::try_from(v).ok()),
                 )
                 .await
                 .map_err(map_kvist_err)?;
@@ -847,6 +853,8 @@ pub async fn recover_pitr(
                     ready_ms: 0.0,
                     total_ms: restore_ms,
                 },
+                password: None,
+                store_branch_id: target.store_branch_id.unwrap_or(0) as u64,
             };
             let res = finalize_in_place_restore(
                 &ctx.state,
@@ -983,14 +991,15 @@ async fn finalize_new_recovered_branch(
     let strategy = BranchCloneStrategy::CleanSnapshot;
     let port_i64 = i64::from(created.handle.port);
     let create_ms = created.timings.total_ms;
+    let store_branch_id = created.store_branch_id as i64;
 
     let branch = sqlx::query_as!(
         Branch,
         r#"INSERT INTO branches
            (id, project_id, parent_branch_id, slug, name, is_root, slot_id, status, clone_strategy,
             backend_port, last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,
-            expires_at, last_active_at, created_at, updated_at, durable)
-           VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, $10, NULL, 0, false, NULL, $11, $11, $11, true)
+            expires_at, last_active_at, created_at, updated_at, durable, store_branch_id)
+           VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, $10, NULL, 0, false, NULL, $11, $11, $11, true, $12)
            RETURNING *"#,
         branch_id,
         project.id,
@@ -1002,7 +1011,8 @@ async fn finalize_new_recovered_branch(
         strategy,
         port_i64,
         create_ms,
-        now
+        now,
+        store_branch_id
     )
     .fetch_one(&state.db)
     .await?;
