@@ -28,10 +28,10 @@ pub(crate) fn copy_dir_recursive_sync(src: &Path, dst: &Path) -> Result<()> {
             .arg(src)
             .arg(dst)
             .status();
-        if let Ok(s) = status {
-            if s.success() {
-                return Ok(());
-            }
+        if let Ok(s) = status
+            && s.success()
+        {
+            return Ok(());
         }
     }
 
