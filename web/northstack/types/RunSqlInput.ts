@@ -4,4 +4,8 @@ export type RunSqlInput = { branchId: string, database?: string, sql: string,
 /**
  * Required to execute mutating SQL against a protected branch.
  */
-confirmProtectedWrite?: boolean, };
+confirmProtectedWrite?: boolean, 
+/**
+ * Optional historical CommitId to pin this query against (native KvistDB time-travel).
+ */
+asOfCommit?: number, };

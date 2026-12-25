@@ -17,7 +17,7 @@ use kvist_core::{
     BranchLifecycleState, ComputeHandle, KvistError, PhaseTimings, Result, StorageUsage,
 };
 use kvist_store::{KvistStore, MergeStrategy, StoreConfig};
-use kvist_wire::{PgWireServer, SingleStoreResolver};
+use kvist_wire::{NotifyHub, PgWireServer, SingleStoreResolver};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -50,6 +50,8 @@ pub type ManagerCommitHook = Arc<dyn Fn(&str, &str, kvist_store::CommitId) + Sen
 pub struct KvistDbManager {
     root_dir: PathBuf,
     stores: DashMap<String, KvistStore>,
+    /// One shared notification hub per project store (attached once — zero listener pile-up per branch!).
+    notify_hubs: DashMap<String, NotifyHub>,
     /// `branch_id` -> live in-process PG wire listener
     listeners: DashMap<String, BranchListener>,
     /// Optional reactive commit hook invoked whenever any branch advances to a new CommitId.
@@ -63,6 +65,7 @@ impl KvistDbManager {
         Ok(Self {
             root_dir,
             stores: DashMap::new(),
+            notify_hubs: DashMap::new(),
             listeners: DashMap::new(),
             commit_hook: None,
         })
@@ -264,6 +267,8 @@ impl KvistDbManager {
                 hook(&pid, branch, cid);
             });
         }
+        self.notify_hubs
+            .insert(project_id.to_string(), NotifyHub::for_store(&store));
         slot.insert(store.clone());
         Ok(store)
     }
@@ -313,11 +318,16 @@ impl KvistDbManager {
         };
 
         let (tx, mut rx) = watch::channel(false);
+        let hub = self
+            .notify_hubs
+            .entry(project_id.to_string())
+            .or_insert_with(|| NotifyHub::for_store(&store))
+            .clone();
         let resolver = Arc::new(SingleStoreResolver {
             store,
             default_branch: branch_slug.to_string(),
         });
-        let srv = PgWireServer::with_resolver(resolver);
+        let srv = PgWireServer::with_resolver(resolver).with_notify_hub(&hub);
         tokio::spawn(async move {
             let _ = srv.serve_listener(listener, &mut rx).await;
         });

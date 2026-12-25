@@ -9,6 +9,9 @@
 *.db-wal
 /web/node_modules
 /web/dist
+/packages/node_modules
+/packages/*/node_modules
+/packages/*/dist
 .env
 .env.*
 !.env.example

@@ -6,14 +6,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use kvist_store::{DiffEntry, KvOp, KvistStore, ReadSnapshot, WriteBatch, next_prefix};
+use kvist_store::{
+    CommitId, DiffEntry, KvOp, KvistStore, ReadSet, ReadSnapshot, WriteBatch, next_prefix,
+};
 
 use crate::ast::*;
 use crate::catalog::*;
 use crate::commit::{Effects, LockSet, WriteSet, diff_key, merge_counters};
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
 use crate::error::{SqlError, SqlResult};
-use crate::eval::{RowEnv, eval_expr};
+use crate::eval::{RowEnv, eval_expr, pin_now_us};
 use crate::multimodal::{
     fts_bm25_search, fts_delete_doc, fts_index_prefix, fts_insert_doc, gin_delete_doc,
     gin_index_prefix, gin_insert_doc, gin_search_contains, hnsw_delete, hnsw_index_prefix,
@@ -64,13 +66,21 @@ type OuterScopeStack = Vec<(Vec<(Option<String>, String)>, Vec<Value>)>;
 
 /// Active MVCC explicit transaction state with read-your-own-writes overlay, savepoints,
 /// per-row locks for `READ COMMITTED` EvalPlanQual concurrency, and read-set / range-set
-/// tracking for full Serializable Snapshot Isolation (SSI)!
+/// tracking for full Serializable Snapshot Isolation (SSI) & Convex-style reactive queries!
 struct TxState {
     branch: String,
     isolation: IsolationLevel,
     snapshot: Arc<ReadSnapshot>,
     /// Catalog version `snapshot` belongs to.
     cat_ver: u64,
+    /// Optional transaction-local override for `kvist.as_of_commit`:
+    /// `None` = inherit session setting, `Some(None)` = explicit `latest`, `Some(Some(cid))` = pinned commit.
+    as_of_commit: Option<Option<CommitId>>,
+    /// When true, records ALL touched keys & ranges (`PREFIX_ROW`, `PREFIX_IDX`, `PREFIX_CAT_*`, etc.)
+    /// for Convex-style reactive invalidation.
+    track_reads: bool,
+    /// Original session branch saved when `SET LOCAL kvist.branch = ...` runs inside this tx.
+    saved_branch: Option<String>,
     /// `Some(v)` = pending Put, `None` = pending Delete.
     overlay: OverlayMap,
     /// One entry per writing statement, re-checked against the branch head at `COMMIT`.
@@ -80,10 +90,12 @@ struct TxState {
     savepoints: Vec<Savepoint>,
     /// Per-row exclusive locks held until `COMMIT` / `ROLLBACK` in `READ COMMITTED` mode.
     held_locks: LockSet,
-    /// Exact keys read during this transaction (for SSI anti-dependency detection -> G2-item!).
+    /// Exact keys read during this transaction (SSI anti-dependency + reactive ReadSet).
     read_keys: RefCell<HashSet<Vec<u8>>>,
-    /// Key ranges `[start, end)` scanned during this transaction (for SSI predicate conflicts!).
+    /// Key ranges `[start, end)` scanned during this transaction (SSI predicate + reactive ReadSet).
     read_ranges: RefCell<ReadRangeList>,
+    /// Tables scanned via unindexed full-table `SeqScan` during this transaction.
+    full_table_scans: RefCell<Vec<String>>,
     aborted: bool,
 }
 
@@ -166,7 +178,7 @@ fn scan_with_overlay(
 
 impl KvView for TxState {
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
-        if self.tracks_reads_of(key) {
+        if self.track_reads || self.tracks_reads_of(key) {
             self.read_keys.borrow_mut().insert(key.to_vec());
         }
         if let Some(ov) = self.overlay.get(key) {
@@ -197,14 +209,61 @@ impl KvView for TxState {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        if start.is_none_or(|k| self.tracks_reads_of(k))
-            && self.isolation == IsolationLevel::Serializable
+        if self.track_reads
+            || (self.isolation == IsolationLevel::Serializable
+                && start.is_none_or(|k| self.tracks_reads_of(k)))
         {
             self.read_ranges
                 .borrow_mut()
                 .push((start.map(Vec::from), end.map(Vec::from)));
         }
         scan_with_overlay(&*self.snapshot, &self.overlay, start, end, limit)
+    }
+}
+
+/// Lightweight `KvView` wrapper recording all keys & ranges touched by a standalone tracked query.
+struct TrackingSnapshotView<'a> {
+    snap: &'a ReadSnapshot,
+    read_set: &'a RefCell<Option<ReadSet>>,
+}
+
+impl KvView for TrackingSnapshotView<'_> {
+    fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
+        if let Some(rs) = self.read_set.borrow_mut().as_mut() {
+            rs.record_key(key.to_vec());
+        }
+        self.snap.kv_get(key)
+    }
+
+    fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        if prefix.is_empty() {
+            return self.kv_range(None, None);
+        }
+        let end = next_prefix(prefix);
+        self.kv_range(Some(prefix), end.as_deref())
+    }
+
+    fn kv_range(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        if let Some(rs) = self.read_set.borrow_mut().as_mut() {
+            rs.record_range(start.map(Vec::from), end.map(Vec::from));
+        }
+        self.snap.kv_range(start, end)
+    }
+
+    fn kv_range_limit(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        if let Some(rs) = self.read_set.borrow_mut().as_mut() {
+            rs.record_range(start.map(Vec::from), end.map(Vec::from));
+        }
+        self.snap.kv_range_limit(start, end, limit)
     }
 }
 
@@ -285,6 +344,14 @@ pub struct Session {
     tx: Option<TxState>,
     /// Active speculative/ephemeral sandbox `(parent_branch, temp_branch_name)`.
     speculative: Option<(String, String)>,
+    /// Session-level historical commit pin (`SET kvist.as_of_commit = <id>`).
+    as_of_commit: Option<CommitId>,
+    /// Session-level reactive read-set tracking toggle (`SET kvist.track_reads = on`).
+    track_reads: bool,
+    /// Last CommitId produced by a write committed through this session (powers `kvist_last_commit()`).
+    last_commit_id: Option<CommitId>,
+    /// Last accumulated `ReadSet` for standalone auto-commit tracked queries.
+    last_read_set: RefCell<Option<ReadSet>>,
     settings: HashMap<String, String>,
     /// 1-nanosecond per-session schema cache invalidated automatically on DDL (`catalog_version`).
     schema_cache: RefCell<(u64, String, HashMap<String, Arc<TableSchema>>)>,
@@ -321,6 +388,10 @@ impl Session {
             branch: branch.clone(),
             tx: None,
             speculative: None,
+            as_of_commit: None,
+            track_reads: false,
+            last_commit_id: None,
+            last_read_set: RefCell::new(None),
             settings,
             schema_cache: RefCell::new((ver, branch, HashMap::new())),
             outer_scope: RefCell::new(Vec::new()),
@@ -332,7 +403,138 @@ impl Session {
         }
     }
 
+    pub fn is_as_of_pinned(&self) -> bool {
+        self.effective_as_of_commit().is_some()
+    }
+
+    pub fn is_tracking_reads(&self) -> bool {
+        self.tx
+            .as_ref()
+            .map_or(self.track_reads, |tx| tx.track_reads)
+    }
+
+    pub fn effective_as_of_commit(&self) -> Option<CommitId> {
+        if let Some(tx) = &self.tx {
+            match tx.as_of_commit {
+                Some(override_pin) => override_pin,
+                None => self.as_of_commit,
+            }
+        } else {
+            self.as_of_commit
+        }
+    }
+
+    pub fn active_commit_id(&self) -> SqlResult<CommitId> {
+        if let Some(tx) = &self.tx {
+            Ok(tx.snapshot.commit_id())
+        } else {
+            Ok(self.statement_snapshot()?.0.commit_id())
+        }
+    }
+
+    fn effective_pinned_now_us(&self) -> Option<i64> {
+        let cid = self.effective_as_of_commit()?;
+        let ts_ms = self.store.commit_timestamp_ms(cid)?;
+        Some((ts_ms as i64).saturating_mul(1_000))
+    }
+
+    /// The snapshot (and its catalog version) reads of `branch` see, honouring a pinned commit.
+    fn open_read_snapshot(&self, branch: &str) -> SqlResult<(Arc<ReadSnapshot>, u64)> {
+        if let Some(cid) = self.effective_as_of_commit() {
+            // Pinned sessions never use the schema cache and cannot write.
+            return Ok((Arc::new(self.store.read_commit(cid)?), 0));
+        }
+        let (snap, ver) = self.store.read_branch_versioned(branch)?;
+        Ok((Arc::new(snap), ver))
+    }
+
+    /// Point the open transaction at the current state of its branch or pin.
+    fn reopen_tx_snapshot(&mut self) -> SqlResult<()> {
+        let Some(tx) = &self.tx else { return Ok(()) };
+        let (snap, ver) = self.open_read_snapshot(&tx.branch)?;
+        if let Some(tx) = self.tx.as_mut() {
+            tx.snapshot = snap;
+            tx.cat_ver = ver;
+        }
+        Ok(())
+    }
+
+    /// The branch and pinned commit of a transaction are fixed once it has written something, or
+    /// once it holds reads that `COMMIT` must validate against its snapshot.
+    fn ensure_tx_can_move(&self, setting: &str) -> SqlResult<()> {
+        if let Some(tx) = &self.tx
+            && (!tx.overlay.is_empty()
+                || !tx.held_locks.is_empty()
+                || (tx.isolation == IsolationLevel::Serializable
+                    && !(tx.read_keys.borrow().is_empty() && tx.read_ranges.borrow().is_empty())))
+        {
+            return Err(SqlError::Pg {
+                code: "25001",
+                message: format!(
+                    "cannot change {setting} after writes or serializable reads in a transaction"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn record_tracked_key(&self, key: Vec<u8>) {
+        if let Some(tx) = &self.tx {
+            if tx.track_reads {
+                tx.read_keys.borrow_mut().insert(key);
+            }
+        } else if self.track_reads
+            && let Some(rs) = self.last_read_set.borrow_mut().as_mut()
+        {
+            rs.record_key(key);
+        }
+    }
+
+    fn record_full_table_scan(&self, table_name: &str) {
+        if let Some(tx) = &self.tx {
+            if tx.track_reads {
+                let mut fts = tx.full_table_scans.borrow_mut();
+                if !fts.iter().any(|t| t == table_name) {
+                    fts.push(table_name.to_string());
+                }
+            }
+        } else if self.track_reads
+            && let Some(rs) = self.last_read_set.borrow_mut().as_mut()
+        {
+            rs.record_full_table_scan(table_name);
+        }
+    }
+
+    fn snapshot_current_read_set(&self) -> SqlResult<ReadSet> {
+        if let Some(tx) = &self.tx {
+            let mut rs = ReadSet::new(tx.branch.clone(), tx.snapshot.commit_id());
+            for k in tx.read_keys.borrow().iter() {
+                rs.record_key(k.clone());
+            }
+            for (s, e) in tx.read_ranges.borrow().iter() {
+                rs.record_range(s.clone(), e.clone());
+            }
+            for t in tx.full_table_scans.borrow().iter() {
+                rs.record_full_table_scan(t.clone());
+            }
+            return Ok(rs);
+        }
+        if let Some(rs) = self.last_read_set.borrow().clone() {
+            return Ok(rs);
+        }
+        let cid = self.active_commit_id()?;
+        Ok(ReadSet::new(self.branch.clone(), cid))
+    }
+
     pub fn load_table_cached(&self, name: &str) -> SqlResult<Option<Arc<TableSchema>>> {
+        // Record table catalog dependency whenever reactive read tracking is active so DDL invalidates!
+        if self.is_tracking_reads() {
+            self.record_tracked_key(table_catalog_key(name));
+        }
+        // Historical schemas are never cached.
+        if self.is_as_of_pinned() {
+            return Ok(self.with_view(|v| load_table(v, name))?.map(Arc::new));
+        }
         // A transaction that staged DDL must see its own uncommitted schemas.
         if let Some(tx) = &self.tx
             && overlay_range(&tx.overlay, Some(&[0x01]), Some(&[0x02]))
@@ -389,8 +591,7 @@ impl Session {
         if let Some((snap, ver)) = &st.snapshot {
             return Ok((Arc::clone(snap), *ver));
         }
-        let (snap, ver) = self.store.read_branch_versioned(&self.branch)?;
-        let snap = Arc::new(snap);
+        let (snap, ver) = self.open_read_snapshot(&self.branch)?;
         if self.in_statement {
             if st.cat_ver.is_some_and(|v| v != ver) {
                 // A schema this statement already used is out of date.
@@ -413,6 +614,8 @@ impl Session {
                         .into(),
             });
         }
+        // Pin SQL `NOW()` / `CURRENT_DATE` to the commit timestamp when time-traveling!
+        let _now_guard = pin_now_us(self.effective_pinned_now_us());
         let mut attempt = 0;
         let res = loop {
             attempt += 1;
@@ -446,8 +649,12 @@ impl Session {
 
     /// PostgreSQL `READ COMMITTED`: each statement sees the latest committed snapshot!
     fn refresh_read_committed(&mut self) -> SqlResult<()> {
+        let pinned = self.is_as_of_pinned();
         if let Some(tx) = &mut self.tx
             && tx.isolation == IsolationLevel::ReadCommitted
+            // The queries behind one ReadSet must all see the same commit.
+            && !tx.track_reads
+            && !pinned
         {
             let (snap, ver) = self.store.read_branch_versioned(&tx.branch)?;
             tx.snapshot = Arc::new(snap);
@@ -465,16 +672,23 @@ impl Session {
     }
 
     pub fn set_branch(&mut self, branch: impl Into<String>) -> SqlResult<()> {
-        let name = branch.into();
-        if self.tx.is_some() {
-            return Err(SqlError::Pg {
-                code: "25001",
-                message: "cannot switch branches inside a transaction block".into(),
-            });
+        self.switch_branch(&branch.into(), false)
+    }
+
+    /// With `local`, the previous branch comes back when the open transaction ends.
+    fn switch_branch(&mut self, name: &str, local: bool) -> SqlResult<()> {
+        let _ = self.store.branch_head(name)?;
+        self.ensure_tx_can_move("kvist.branch")?;
+        if let Some(tx) = self.tx.as_mut() {
+            if !local {
+                tx.saved_branch = None;
+            } else if tx.saved_branch.is_none() {
+                tx.saved_branch = Some(self.branch.clone());
+            }
+            tx.branch = name.to_string();
         }
-        let _ = self.store.branch_head(&name)?;
-        self.branch = name;
-        Ok(())
+        self.branch = name.to_string();
+        self.reopen_tx_snapshot()
     }
 
     pub fn tx_status_byte(&self) -> u8 {
@@ -516,12 +730,15 @@ impl Session {
                         _ => IsolationLevel::ReadCommitted,
                     }
                 });
-                let (snap, cat_ver) = self.store.read_branch_versioned(&self.branch)?;
+                let (snap, cat_ver) = self.open_read_snapshot(&self.branch)?;
                 self.tx = Some(TxState {
                     branch: self.branch.clone(),
                     isolation: iso,
-                    snapshot: Arc::new(snap),
+                    snapshot: snap,
                     cat_ver,
+                    as_of_commit: None,
+                    track_reads: self.track_reads,
+                    saved_branch: None,
                     overlay: BTreeMap::new(),
                     staged: Vec::new(),
                     schema_deps: BTreeMap::new(),
@@ -529,6 +746,7 @@ impl Session {
                     held_locks: LockSet::new(),
                     read_keys: RefCell::new(HashSet::new()),
                     read_ranges: RefCell::new(Vec::new()),
+                    full_table_scans: RefCell::new(Vec::new()),
                     aborted: false,
                 });
                 return Ok(QueryResult::empty("BEGIN"));
@@ -625,7 +843,11 @@ impl Session {
                         "savepoint \"{sp_name}\" does not exist"
                     )));
                 }
-                self.tx = None;
+                if let Some(tx) = self.tx.take()
+                    && let Some(orig_branch) = tx.saved_branch
+                {
+                    self.branch = orig_branch;
+                }
                 return Ok(QueryResult::empty("ROLLBACK"));
             }
             Statement::Savepoint(name) => {
@@ -662,6 +884,9 @@ impl Session {
         let Some(mut tx) = self.tx.take() else {
             return Ok(QueryResult::empty("COMMIT"));
         };
+        if let Some(orig_branch) = tx.saved_branch.take() {
+            self.branch = orig_branch;
+        }
         if tx.aborted {
             return Ok(QueryResult::empty("ROLLBACK"));
         }
@@ -684,7 +909,7 @@ impl Session {
         }
         // Detects Write-Write (G0/P4) AND Read-Write anti-dependencies (G2-item) atomically with
         // the commit itself.
-        self.store.commit_validated(
+        let cid = self.store.commit_validated(
             wb,
             |head, ops| {
                 for ws in &tx.staged {
@@ -704,23 +929,102 @@ impl Session {
             },
             || locks.clear(),
         )?;
+        self.last_commit_id = Some(cid);
         Ok(QueryResult::empty("COMMIT"))
     }
 
     fn execute_inner(&mut self, stmt: &Statement, params: &[Value]) -> SqlResult<QueryResult> {
+        if self.is_as_of_pinned()
+            && matches!(
+                stmt,
+                Statement::CreateTable(_)
+                    | Statement::DropTable { .. }
+                    | Statement::AlterTable { .. }
+                    | Statement::Truncate { .. }
+                    | Statement::CreateIndex(_)
+                    | Statement::DropIndex { .. }
+                    | Statement::CreateView { .. }
+                    | Statement::DropView { .. }
+                    | Statement::CreateEnum { .. }
+                    | Statement::DropType { .. }
+                    | Statement::Insert(_)
+                    | Statement::Update(_)
+                    | Statement::Delete(_)
+                    | Statement::CopyFromStdin { .. }
+            )
+        {
+            return Err(SqlError::Pg {
+                code: "25006",
+                message:
+                    "cannot execute write statement while kvist.as_of_commit is pinned (read-only snapshot)"
+                        .into(),
+            });
+        }
+
         match stmt {
-            Statement::Set { name, value } => {
-                let lower = name.to_ascii_lowercase();
-                if lower == "kvist.branch" {
-                    self.set_branch(value.trim_matches('\''))?;
+            Statement::Set {
+                name,
+                value,
+                is_local,
+            } => {
+                // PostgreSQL semantics: `SET LOCAL` outside a transaction block is a no-op
+                // (never leaks to session state on pooled connections!).
+                if *is_local && self.tx.is_none() {
+                    return Ok(QueryResult::empty("SET"));
                 }
-                self.settings.insert(lower, value.clone());
+                let lower = name.to_ascii_lowercase();
+                let clean = value.trim().trim_matches('\'').trim();
+                match lower.as_str() {
+                    "kvist.branch" => self.switch_branch(clean, *is_local)?,
+                    "kvist.as_of_commit" => {
+                        let target = parse_as_of_commit_setting(clean)?;
+                        if let Some(cid) = target {
+                            let _ = self.store.commit_node(cid)?;
+                        }
+                        self.ensure_tx_can_move("kvist.as_of_commit")?;
+                        if !*is_local {
+                            self.as_of_commit = target;
+                        }
+                        if let Some(tx) = self.tx.as_mut() {
+                            tx.as_of_commit = Some(target);
+                        }
+                        self.reopen_tx_snapshot()?;
+                    }
+                    "kvist.track_reads" => {
+                        let on = parse_bool_setting(clean)?;
+                        if *is_local && let Some(tx) = self.tx.as_mut() {
+                            tx.track_reads = on;
+                        } else {
+                            self.track_reads = on;
+                            if let Some(tx) = self.tx.as_mut() {
+                                tx.track_reads = on;
+                            }
+                            if !on {
+                                *self.last_read_set.borrow_mut() = None;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if !*is_local {
+                    self.settings.insert(lower, value.clone());
+                }
                 Ok(QueryResult::empty("SET"))
             }
             Statement::Show { name } => {
                 let lower = name.to_ascii_lowercase();
                 let val = if lower == "kvist.branch" || lower == "branch" {
                     self.branch.clone()
+                } else if lower == "kvist.as_of_commit" {
+                    self.effective_as_of_commit()
+                        .map(|c| c.0.to_string())
+                        .unwrap_or_else(|| "latest".into())
+                } else if lower == "kvist.track_reads" {
+                    if self.is_tracking_reads() {
+                        "on".into()
+                    } else {
+                        "off".into()
+                    }
                 } else {
                     self.settings
                         .get(&lower)
@@ -886,15 +1190,21 @@ impl Session {
                         name: "message".into(),
                         data_type: DataType::Text,
                     },
+                    ColumnInfo {
+                        name: "is_ddl".into(),
+                        data_type: DataType::Bool,
+                    },
                 ];
                 let rows = commits
                     .into_iter()
                     .map(|c| {
+                        let is_ddl = commit_touches_catalog(&self.store, &c);
                         vec![
                             Value::Int64(c.id.0 as i64),
                             c.parent.map_or(Value::Null, |p| Value::Int64(p.0 as i64)),
                             Value::Int64(c.timestamp_ms as i64),
                             Value::Text(c.message),
+                            Value::Bool(is_ddl),
                         ]
                     })
                     .collect();
@@ -1039,6 +1349,13 @@ impl Session {
         if batch.is_empty() {
             return Ok(());
         }
+        if self.is_as_of_pinned() {
+            return Err(SqlError::Pg {
+                code: "25006",
+                message: "cannot write while kvist.as_of_commit is pinned (read-only snapshot)"
+                    .into(),
+            });
+        }
         if self.tx.is_some() {
             return self.stage(batch, effects);
         }
@@ -1051,7 +1368,7 @@ impl Session {
             ws.lock(&self.store, &self.branch, locks)?;
         }
         let (store, retry) = (&self.store, &self.retry);
-        store.commit_validated(
+        let cid = store.commit_validated(
             batch,
             |head, ops| {
                 if store.catalog_version() != cat_ver || !ws.still_valid(store, head)? {
@@ -1062,6 +1379,7 @@ impl Session {
             },
             || locks.clear(),
         )?;
+        self.last_commit_id = Some(cid);
         Ok(())
     }
 
@@ -1084,7 +1402,8 @@ impl Session {
             ws.lock(&self.store, &tx.branch, &mut tx.held_locks)?;
             let head = self.store.read_branch(&tx.branch)?;
             if !ws.still_valid(&self.store, &head)? {
-                self.retry.set(true);
+                // A tracking transaction keeps its snapshot, so trying again cannot help.
+                self.retry.set(!tx.track_reads);
                 return Err(SqlError::serialization_failure());
             }
         }
@@ -1110,7 +1429,15 @@ impl Session {
         if let Some(tx) = &self.tx {
             f(tx)
         } else {
-            f(&*self.statement_snapshot()?.0)
+            let snap = self.statement_snapshot()?.0;
+            if self.track_reads {
+                f(&TrackingSnapshotView {
+                    snap: &snap,
+                    read_set: &self.last_read_set,
+                })
+            } else {
+                f(&*snap)
+            }
         }
     }
 
@@ -2028,7 +2355,11 @@ impl Session {
         // Acquire per-row exclusive lock in `READ COMMITTED` or autocommit mode, then re-read
         // the latest committed version of the row (PostgreSQL EvalPlanQual)!
         if let Some(tx) = &mut self.tx {
-            if tx.isolation == IsolationLevel::ReadCommitted && !tx.held_locks.contains_key(&rk) {
+            // A tracking transaction keeps one snapshot; staging detects a lost race instead.
+            if tx.isolation == IsolationLevel::ReadCommitted
+                && !tx.track_reads
+                && !tx.held_locks.contains_key(&rk)
+            {
                 let guard = self.store.lock_row(&tx.branch, &rk)?;
                 tx.held_locks.insert(rk.clone(), guard);
                 // Refresh snapshot after acquiring lock so we see the commit that just released it!
@@ -2154,6 +2485,7 @@ impl Session {
         };
 
         // Use PK/Index scan fast path when possible!
+        let mut _ignored_full_scan = false;
         let candidates = scan_table_candidates(
             base_view,
             &schema,
@@ -2162,6 +2494,7 @@ impl Session {
             None,
             params,
             &self.branch,
+            &mut _ignored_full_scan,
         )?;
 
         let qualifier = upd.alias.clone().unwrap_or_else(|| schema.name.clone());
@@ -2254,6 +2587,7 @@ impl Session {
             _ => unreachable!(),
         };
 
+        let mut _ignored_full_scan = false;
         let candidates = scan_table_candidates(
             base_view,
             &schema,
@@ -2262,6 +2596,7 @@ impl Session {
             None,
             params,
             &self.branch,
+            &mut _ignored_full_scan,
         )?;
 
         let qualifier = del.alias.clone().unwrap_or_else(|| schema.name.clone());
@@ -2516,8 +2851,16 @@ impl Session {
     }
 
     fn exec_query(&self, query: &Query, params: &[Value]) -> SqlResult<QueryResult> {
+        // Initialize standalone ReadSet accumulator when `SET kvist.track_reads = on` outside a tx.
+        if self.tx.is_none() && self.track_reads && !is_reactive_meta_query(query) {
+            let cid = self.active_commit_id()?;
+            *self.last_read_set.borrow_mut() = Some(ReadSet::new(self.branch.clone(), cid));
+        }
+
         // Zero-Alloc OLTP Compiled PK Point-Lookup Fast Path (`SELECT cols FROM tbl WHERE pk = $1`)!
-        if query.with.is_empty()
+        if !self.is_as_of_pinned()
+            && !self.is_tracking_reads()
+            && query.with.is_empty()
             && query.order_by.is_empty()
             && query.limit.is_none()
             && query.offset.is_none()
@@ -2707,6 +3050,8 @@ impl Session {
         )>,
     > {
         if self.tx.is_some()
+            || self.is_as_of_pinned()
+            || self.is_tracking_reads()
             || sel.distinct
             || sel.having.is_some()
             || sel.from.len() != 1
@@ -3113,7 +3458,7 @@ impl Session {
             Vec<Vec<Value>>,
         )>,
     > {
-        if self.tx.is_some() {
+        if self.tx.is_some() || self.is_as_of_pinned() || self.is_tracking_reads() {
             return Ok(None);
         }
         let TableFactor::Table {
@@ -3245,7 +3590,8 @@ impl Session {
         let (mut col_bindings, mut col_types, mut rows) = if sel.from.is_empty() {
             (Vec::new(), Vec::new(), vec![Vec::new()])
         } else {
-            let can_use_scan_hint = sel.joins.is_empty() && sel.group_by.is_empty();
+            let can_use_where_hint = sel.joins.is_empty();
+            let can_use_order_limit_hint = sel.joins.is_empty() && sel.group_by.is_empty();
             // These need every matching row before LIMIT applies to their output.
             let limit_hint = limit_hint.filter(|_| {
                 !sel.distinct
@@ -3268,13 +3614,21 @@ impl Session {
             } else {
                 self.scan_table_factor(
                     &sel.from[0],
-                    if can_use_scan_hint {
+                    if can_use_where_hint {
                         sel.where_clause.as_ref()
                     } else {
                         None
                     },
-                    if can_use_scan_hint { order_by } else { &[] },
-                    if can_use_scan_hint { limit_hint } else { None },
+                    if can_use_order_limit_hint {
+                        order_by
+                    } else {
+                        &[]
+                    },
+                    if can_use_order_limit_hint {
+                        limit_hint
+                    } else {
+                        None
+                    },
                     params,
                     ctes,
                 )?
@@ -3551,23 +3905,41 @@ impl Session {
                     return Ok((names, types, cte_rows.clone()));
                 }
 
-                // Resolve which snapshot view to read (`@branch`, `AS OF`, active tx, or active branch)
-                let target_branch = branch.as_deref().unwrap_or(&self.branch);
+                // Resolve which snapshot view to read (`@branch`, `AS OF`, active tx, pinned commit, or active branch)
+                let active_branch = self
+                    .tx
+                    .as_ref()
+                    .map(|tx| tx.branch.as_str())
+                    .unwrap_or(&self.branch);
+                let target_branch = branch.as_deref().unwrap_or(active_branch);
+                if self.is_tracking_reads() && branch.is_some() && target_branch != active_branch {
+                    return Err(SqlError::invalid_value(format!(
+                        "cross-branch query (@{target_branch}) is not supported while kvist.track_reads is on (active branch: {active_branch})"
+                    )));
+                }
                 let time_snap: Option<Arc<ReadSnapshot>> = if let Some(as_of_str) = as_of {
                     let ts_ms = parse_as_of_timestamp_ms(as_of_str, now_epoch_ms())?;
                     Some(Arc::new(
                         self.store.read_branch_as_of(target_branch, ts_ms)?,
                     ))
-                } else if branch.is_some() {
+                } else if branch.is_some() && !self.is_tracking_reads() {
                     Some(Arc::new(self.store.read_branch(target_branch)?))
                 } else {
                     self.current_view_snapshot()?
                 };
 
-                let view: &dyn KvView = match (&self.tx, &time_snap) {
-                    (_, Some(s)) => &**s,
-                    (Some(tx), None) => tx,
-                    (None, None) => unreachable!(),
+                let tracking_snap = time_snap
+                    .as_deref()
+                    .filter(|_| self.tx.is_none() && self.track_reads && as_of.is_none())
+                    .map(|snap| TrackingSnapshotView {
+                        snap,
+                        read_set: &self.last_read_set,
+                    });
+                let view: &dyn KvView = match (&self.tx, &time_snap, &tracking_snap) {
+                    (_, _, Some(tv)) => tv,
+                    (_, Some(s), None) => &**s,
+                    (Some(tx), None, None) => tx,
+                    (None, None, None) => unreachable!(),
                 };
 
                 // Virtual `pg_catalog` / `information_schema` tables
@@ -3606,6 +3978,7 @@ impl Session {
                 }
 
                 let tbl = load_table(view, name)?.ok_or_else(|| SqlError::undefined_table(name))?;
+                let mut was_full_scan = false;
                 let scanned = scan_table_candidates(
                     view,
                     &tbl,
@@ -3614,7 +3987,11 @@ impl Session {
                     limit_hint,
                     params,
                     target_branch,
+                    &mut was_full_scan,
                 )?;
+                if was_full_scan && self.is_tracking_reads() {
+                    self.record_full_table_scan(&tbl.name);
+                }
                 let mut names: Vec<(Option<String>, String)> = tbl
                     .columns
                     .iter()
@@ -3800,6 +4177,9 @@ impl Session {
                     Ok(Value::Int64(0))
                 }
             }
+            Expr::Function { name, args, .. } if is_kvist_session_fn(name) => {
+                self.eval_kvist_session_fn(name, args, env, ctes)
+            }
             Expr::Binary { left, op, right }
                 if contains_subquery(left) || contains_subquery(right) =>
             {
@@ -3846,6 +4226,150 @@ impl Session {
                 }
             }
             _ => eval_expr(expr, env),
+        }
+    }
+
+    fn eval_kvist_session_fn(
+        &self,
+        name: &str,
+        args: &[Expr],
+        env: &RowEnv<'_>,
+        ctes: &HashMap<String, (Vec<ColumnInfo>, Vec<Vec<Value>>)>,
+    ) -> SqlResult<Value> {
+        match name.to_ascii_lowercase().as_str() {
+            "kvist_current_commit" => {
+                let cid = self.active_commit_id()?;
+                Ok(Value::Int64(cid.0 as i64))
+            }
+            "kvist_last_commit" => {
+                let cid = match self.last_commit_id {
+                    Some(c) => c,
+                    None => self.active_commit_id()?,
+                };
+                Ok(Value::Int64(cid.0 as i64))
+            }
+            "kvist_register_read_set" => {
+                let Some(a0) = args.first() else {
+                    return Err(SqlError::invalid_value(
+                        "kvist_register_read_set(sub_id) requires 1 argument",
+                    ));
+                };
+                let sub_id = self.eval_expr_full(a0, env, ctes)?.to_pg_text();
+                let mut rs = self.snapshot_current_read_set()?;
+                rs.normalize();
+                // Register first, THEN check whether the branch head moved since our snapshot and
+                // touched any key in this ReadSet. A commit landing in between is seen by at least
+                // one of the two.
+                let mut summary = self
+                    .store
+                    .reactive()
+                    .try_register(sub_id, rs.clone(), false, rs.commit_id.0)
+                    .map_err(SqlError::invalid_value)?;
+                let rs_branch = rs.branch.clone();
+                let rs_cid = rs.commit_id;
+                let head = self.store.branch_head(&rs_branch).unwrap_or(rs_cid);
+                summary.head_commit = head.0;
+                summary.stale = if head != rs_cid {
+                    match self.store.diff_commits(rs_cid, head) {
+                        Ok((diffs, _)) => {
+                            let mut written: Vec<Vec<u8>> = diffs
+                                .into_iter()
+                                .map(|d| match d {
+                                    DiffEntry::Added { key, .. }
+                                    | DiffEntry::Removed { key, .. }
+                                    | DiffEntry::Modified { key, .. } => key,
+                                })
+                                .collect();
+                            written.sort();
+                            written.dedup();
+                            let synthetic = kvist_store::CommitEvent {
+                                branch: rs_branch.clone(),
+                                commit_id: head,
+                                timestamp_ms: 0,
+                                written_keys: written,
+                                full_branch_invalidation: false,
+                            };
+                            rs.intersects(&synthetic)
+                        }
+                        Err(_) => true,
+                    }
+                } else {
+                    false
+                };
+                let json = serde_json::to_string(&summary)
+                    .map_err(|e| SqlError::internal(e.to_string()))?;
+                Ok(Value::Text(json))
+            }
+            "kvist_unregister_read_set" => {
+                let Some(a0) = args.first() else {
+                    return Err(SqlError::invalid_value(
+                        "kvist_unregister_read_set(sub_id) requires 1 argument",
+                    ));
+                };
+                let sub_id = self.eval_expr_full(a0, env, ctes)?.to_pg_text();
+                Ok(Value::Bool(self.store.reactive().unregister(&sub_id)))
+            }
+            "kvist_unregister_read_sets_by_prefix" => {
+                let Some(a0) = args.first() else {
+                    return Err(SqlError::invalid_value(
+                        "kvist_unregister_read_sets_by_prefix(prefix) requires 1 argument",
+                    ));
+                };
+                let prefix = self.eval_expr_full(a0, env, ctes)?.to_pg_text();
+                if prefix.len() < 4 {
+                    return Err(SqlError::invalid_value(
+                        "kvist_unregister_read_sets_by_prefix requires a prefix of at least 4 characters",
+                    ));
+                }
+                let removed = self.store.reactive().unregister_by_prefix(&prefix);
+                Ok(Value::Int64(removed as i64))
+            }
+            "kvist_fork_branch_at_commit" => {
+                if args.len() < 2 {
+                    return Err(SqlError::invalid_value(
+                        "kvist_fork_branch_at_commit(branch_name, commit_id) requires 2 arguments",
+                    ));
+                }
+                let branch_name = self.eval_expr_full(&args[0], env, ctes)?.to_pg_text();
+                let cid_val = self
+                    .eval_expr_full(&args[1], env, ctes)?
+                    .as_i64()?
+                    .ok_or_else(|| SqlError::invalid_value("commit_id must be an integer"))?;
+                if cid_val <= 0 {
+                    return Err(SqlError::invalid_value("commit_id must be positive"));
+                }
+                let cid = self.store.create_branch_at_commit(
+                    &branch_name,
+                    CommitId(cid_val as u64),
+                    now_epoch_ms(),
+                )?;
+                Ok(Value::Int64(cid.0 as i64))
+            }
+            "kvist_commit_is_ddl" => {
+                let Some(a0) = args.first() else {
+                    return Err(SqlError::invalid_value(
+                        "kvist_commit_is_ddl(commit_id) requires 1 argument",
+                    ));
+                };
+                let cid_val = self
+                    .eval_expr_full(a0, env, ctes)?
+                    .as_i64()?
+                    .ok_or_else(|| SqlError::invalid_value("commit_id must be an integer"))?;
+                if cid_val <= 0 {
+                    return Ok(Value::Bool(false));
+                }
+                let node = self.store.commit_node(CommitId(cid_val as u64))?;
+                Ok(Value::Bool(commit_touches_catalog(&self.store, &node)))
+            }
+            _ => eval_expr(
+                &Expr::Function {
+                    name: name.to_string(),
+                    args: args.to_vec(),
+                    distinct: false,
+                    over: None,
+                },
+                env,
+            ),
         }
     }
 
@@ -4533,6 +5057,7 @@ impl Session {
 // Internal Helpers: Index Maintenance, Constraints, Fast-Path Scans, Rewrites
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn scan_table_candidates(
     view: &dyn KvView,
     schema: &TableSchema,
@@ -4541,6 +5066,7 @@ fn scan_table_candidates(
     limit_hint: Option<usize>,
     params: &[Value],
     branch: &str,
+    was_full_scan: &mut bool,
 ) -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
     let plan = plan_table_scan(schema, where_clause, order_by, limit_hint);
     let env = RowEnv::empty(params, branch);
@@ -4650,6 +5176,7 @@ fn scan_table_candidates(
                 }
                 Ok(out)
             } else {
+                *was_full_scan = true;
                 let raw = view.kv_scan_prefix(&row_prefix(schema.id))?;
                 let mut out = Vec::with_capacity(raw.len());
                 for (rk, rv) in raw {
@@ -4706,6 +5233,7 @@ fn scan_table_candidates(
             Ok(out)
         }
         ScanPlan::SeqScan { limit_pushdown, .. } => {
+            *was_full_scan = true;
             let pref = row_prefix(schema.id);
             let raw =
                 view.kv_range_limit(Some(&pref), next_prefix(&pref).as_deref(), limit_pushdown)?;
@@ -5286,7 +5814,9 @@ fn contains_subquery(expr: &Expr) -> bool {
     match expr {
         Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => true,
         Expr::Function { name, args, .. } => {
-            name == "__kvist_regclass" || args.iter().any(contains_subquery)
+            name == "__kvist_regclass"
+                || is_kvist_session_fn(name)
+                || args.iter().any(contains_subquery)
         }
         Expr::Binary { left, right, .. } => contains_subquery(left) || contains_subquery(right),
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => {
@@ -5566,11 +6096,22 @@ fn infer_expr_type(
                 .unwrap_or(DataType::Text)
         }
         Expr::Function { name, .. } => match name.to_ascii_lowercase().as_str() {
-            "count" | "row_number" | "rank" | "dense_rank" | "length" | "char_length" => {
-                DataType::Int8
-            }
+            "count"
+            | "row_number"
+            | "rank"
+            | "dense_rank"
+            | "length"
+            | "char_length"
+            | "kvist_current_commit"
+            | "kvist_last_commit"
+            | "kvist_unregister_read_sets_by_prefix"
+            | "kvist_fork_branch_at_commit" => DataType::Int8,
             "avg" | "bm25_score" | "round" | "sqrt" => DataType::Float8,
-            "fts_match" | "bool_and" | "bool_or" => DataType::Bool,
+            "fts_match"
+            | "bool_and"
+            | "bool_or"
+            | "kvist_unregister_read_set"
+            | "kvist_commit_is_ddl" => DataType::Bool,
             "now" => DataType::Timestamptz,
             "gen_random_uuid" | "uuidv7" => DataType::Uuid,
             _ => DataType::Text,
@@ -5636,6 +6177,80 @@ fn parse_copy_field(field: &str, dt: &DataType) -> SqlResult<Value> {
         DataType::Text => Ok(Value::Text(field.to_string())),
         other => Value::Text(field.to_string()).cast_to(other),
     }
+}
+
+fn is_kvist_session_fn(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "kvist_current_commit"
+            | "kvist_last_commit"
+            | "kvist_register_read_set"
+            | "kvist_unregister_read_set"
+            | "kvist_unregister_read_sets_by_prefix"
+            | "kvist_fork_branch_at_commit"
+            | "kvist_commit_is_ddl"
+    )
+}
+
+fn is_reactive_meta_query(query: &Query) -> bool {
+    if let SetExpr::Select(sel) = &query.body
+        && sel.from.is_empty()
+        && sel.projection.iter().any(|it| match it {
+            SelectItem::Expr {
+                expr: Expr::Function { name, .. },
+                ..
+            } => is_kvist_session_fn(name),
+            _ => false,
+        })
+    {
+        return true;
+    }
+    false
+}
+
+fn parse_as_of_commit_setting(raw: &str) -> SqlResult<Option<CommitId>> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || s == "latest" || s == "default" || s == "off" || s == "none" || s == "null" {
+        return Ok(None);
+    }
+    let id = s.parse::<u64>().map_err(|_| {
+        SqlError::invalid_value(format!(
+            "invalid kvist.as_of_commit value \"{raw}\" (expected commit integer or 'latest')"
+        ))
+    })?;
+    if id == 0 {
+        return Err(SqlError::invalid_value("commit id must be >= 1"));
+    }
+    Ok(Some(CommitId(id)))
+}
+
+fn parse_bool_setting(raw: &str) -> SqlResult<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" | "default" | "" => Ok(false),
+        other => Err(SqlError::invalid_value(format!(
+            "invalid boolean setting value \"{other}\""
+        ))),
+    }
+}
+
+fn commit_touches_catalog(store: &KvistStore, node: &kvist_store::CommitNode) -> bool {
+    let Some(parent) = node.parent else {
+        return false;
+    };
+    let Ok((diffs, _)) = store.diff_commits(parent, node.id) else {
+        return false;
+    };
+    diffs.iter().any(|d| {
+        let key = match d {
+            DiffEntry::Added { key, .. }
+            | DiffEntry::Removed { key, .. }
+            | DiffEntry::Modified { key, .. } => key,
+        };
+        key.starts_with(PREFIX_CAT_TABLE)
+            || key.starts_with(PREFIX_CAT_VIEW)
+            || key.starts_with(PREFIX_CAT_ENUM)
+    })
 }
 
 fn now_epoch_ms() -> u64 {

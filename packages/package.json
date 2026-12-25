@@ -1,0 +1,11 @@
+{
+  "name": "kvist-ts-sdk",
+  "private": true,
+  "workspaces": ["kvist-live", "kvist-react", "demo-simple", "demo-extreme"],
+  "scripts": {
+    "typecheck": "bun run --cwd kvist-live typecheck && bun run --cwd kvist-react typecheck",
+    "test": "bun test kvist-live/test",
+    "demo:simple": "bun run demo-simple/server.ts",
+    "demo:extreme": "bun run demo-extreme/server.ts"
+  }
+}

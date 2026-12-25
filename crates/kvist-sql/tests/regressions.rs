@@ -592,3 +592,44 @@ fn failed_commit_merge_keeps_the_speculative_session() {
     assert_eq!(s.branch(), "main");
     assert_eq!(st.list_branches().len(), 1);
 }
+
+/// A read-tracking transaction keeps one snapshot, so it cannot re-read a row someone else changed.
+#[test]
+fn tracking_transactions_do_not_lose_updates() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    q(
+        &mut a,
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 0)",
+    );
+    a.execute_sql("BEGIN; SET LOCAL kvist.track_reads = on; SELECT v FROM t WHERE id = 1")
+        .unwrap();
+    b.execute_sql("UPDATE t SET v = v + 1 WHERE id = 1")
+        .unwrap();
+    assert_eq!(code(&mut a, "UPDATE t SET v = v + 1 WHERE id = 1"), "40001");
+    a.execute_sql("ROLLBACK").unwrap();
+    assert_eq!(q(&mut a, "SELECT v FROM t"), "1");
+}
+
+#[test]
+fn pinned_sessions_cannot_copy_or_move_after_writing() {
+    let st = store();
+    let mut s = sess(&st);
+    q(&mut s, "CREATE TABLE t (id INT PRIMARY KEY)");
+    q(&mut s, "CREATE BRANCH dev FROM main");
+    let cid = st.branch_head("main").unwrap().0;
+    q(&mut s, "INSERT INTO t VALUES (1)");
+    s.execute_sql(&format!("SET kvist.as_of_commit = {cid}"))
+        .unwrap();
+    let err = s.exec_copy_from_text("t", None, '\t', "2\n").unwrap_err();
+    assert_eq!(err.sqlstate(), "25006");
+    s.execute_sql("SET kvist.as_of_commit = latest").unwrap();
+    assert_eq!(q(&mut s, "SELECT count(*) FROM t"), "1");
+
+    // `USE` follows the same rules as `SET kvist.branch`.
+    s.execute_sql("BEGIN; USE dev; INSERT INTO t VALUES (5)")
+        .unwrap();
+    assert_eq!(code(&mut s, "USE main"), "25001");
+    s.execute_sql("ROLLBACK; USE dev").unwrap();
+    assert_eq!(q(&mut s, "SELECT count(*) FROM t"), "0");
+}
