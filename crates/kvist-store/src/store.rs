@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -140,6 +140,17 @@ pub type CommitListener = Arc<dyn Fn(&str, CommitId) + Send + Sync>;
 /// Rich callback invoked after the WAL `fsync` barrier completes with full `CommitEvent` metadata.
 pub type CommitEventListener = Arc<dyn Fn(&CommitEvent) + Send + Sync>;
 
+/// Store-aware commit event listener that receives `&KvistStore` without creating an `Arc` cycle!
+pub type CommitStoreEventListener = Arc<dyn Fn(&KvistStore, &CommitEvent) + Send + Sync>;
+
+struct PendingNotify {
+    branch: String,
+    commit_id: CommitId,
+    timestamp_ms: u64,
+    written_keys: Vec<Vec<u8>>,
+    full_branch_invalidation: bool,
+}
+
 /// Shared immutable/concurrent resources enabling lock-free parallel MVCC reads!
 struct StoreShared {
     data_io: Arc<dyn StorageIo>,
@@ -166,6 +177,12 @@ struct StoreShared {
     commit_listeners: RwLock<Vec<CommitListener>>,
     /// Rich post-fsync commit event listeners (powers table-level invalidation & ReadSet reactivity).
     commit_event_listeners: RwLock<Vec<CommitEventListener>>,
+    /// Store-aware post-fsync commit event listeners (no `Arc<StoreShared>` capture cycle).
+    commit_store_event_listeners: RwLock<Vec<CommitStoreEventListener>>,
+    /// Pending durable notifications queued by WAL LSN so group-commit callbacks fire in strict order.
+    pending_notifies: Mutex<BTreeMap<u64, PendingNotify>>,
+    /// Serializes ordered draining of `pending_notifies` after WAL `fsync`.
+    notify_dispatch_lock: Mutex<()>,
     /// Lock-free fast-path flags avoiding RwLock contention on hot write paths when no listeners exist.
     has_commit_listeners: AtomicBool,
     has_commit_event_listeners: AtomicBool,
@@ -838,6 +855,9 @@ impl KvistStore {
             implicit_rowid_seq: AtomicU64::new(init_rowid),
             commit_listeners: RwLock::new(Vec::new()),
             commit_event_listeners: RwLock::new(Vec::new()),
+            commit_store_event_listeners: RwLock::new(Vec::new()),
+            pending_notifies: Mutex::new(BTreeMap::new()),
+            notify_dispatch_lock: Mutex::new(()),
             has_commit_listeners: AtomicBool::new(false),
             has_commit_event_listeners: AtomicBool::new(false),
             reactive: Arc::new(ReactiveRegistry::new()),
@@ -940,6 +960,23 @@ impl KvistStore {
             let lsn = ws.wal.append_batch(&*self.shared.wal_io, &[op], false)?;
             let sync = self.shared.config.sync_wal_on_commit;
             let did_ckpt = self.shared.maybe_auto_checkpoint(&mut ws)?;
+            // Enqueue durable notification under `write_state` so LSN ordering is exact!
+            if let (
+                Some((branch, timestamp_ms, written_keys, full_branch_invalidation)),
+                Some(new_cid),
+            ) = (notify_meta, cid)
+            {
+                self.shared.pending_notifies.lock().unwrap().insert(
+                    lsn,
+                    PendingNotify {
+                        branch,
+                        commit_id: new_cid,
+                        timestamp_ms,
+                        written_keys,
+                        full_branch_invalidation,
+                    },
+                );
+            }
             let (lock, _) = &*self.fsync_coord;
             let mut fs = lock.lock().unwrap();
             if lsn > fs.written_lsn {
@@ -985,6 +1022,9 @@ impl KvistStore {
                             let msg = e.to_string();
                             fs.last_error = Some(msg.clone());
                             cv.notify_all();
+                            drop(fs);
+                            // Memory already mutated via ELR: trigger full-branch resync so subscribers never go stale.
+                            self.drain_pending_notifies(my_lsn, true);
                             return Err(StoreError::Io(std::io::Error::other(msg)));
                         }
                     }
@@ -994,44 +1034,72 @@ impl KvistStore {
                     if let Some(err) = &fs.last_error
                         && fs.synced_lsn < my_lsn
                     {
-                        return Err(StoreError::Io(std::io::Error::other(err.clone())));
+                        let err_cloned = err.clone();
+                        drop(fs);
+                        self.drain_pending_notifies(my_lsn, true);
+                        return Err(StoreError::Io(std::io::Error::other(err_cloned)));
                     }
                 }
             }
         }
 
-        // Fire reactive commit listeners AFTER the durable WAL fsync barrier succeeds so
-        // subscribers never observe phantom/failed commits!
-        if let (
-            Some((branch_name, timestamp_ms, written_keys, full_branch_invalidation)),
-            Some(new_cid),
-        ) = (notify_meta, cid)
-        {
-            if has_simple_listeners {
-                let listeners = self.shared.commit_listeners.read().unwrap();
-                for cb in listeners.iter() {
-                    cb(&branch_name, new_cid);
-                }
-            }
-
-            if has_event_listeners {
-                let ev_listeners = self.shared.commit_event_listeners.read().unwrap();
-                if !ev_listeners.is_empty() {
-                    let ev = CommitEvent {
-                        branch: branch_name,
-                        commit_id: new_cid,
-                        timestamp_ms,
-                        written_keys,
-                        full_branch_invalidation,
-                    };
-                    for cb in ev_listeners.iter() {
-                        cb(&ev);
-                    }
-                }
-            }
+        // Fire reactive commit listeners AFTER the durable WAL fsync barrier in strict LSN order!
+        if has_simple_listeners || has_event_listeners {
+            self.drain_pending_notifies(my_lsn, false);
         }
 
         Ok(cid)
+    }
+
+    fn drain_pending_notifies(&self, up_to_lsn: u64, force_resync: bool) {
+        let _dispatch_guard = self.shared.notify_dispatch_lock.lock().unwrap();
+        let ready: Vec<PendingNotify> = {
+            let mut map = self.shared.pending_notifies.lock().unwrap();
+            let split_key = up_to_lsn.saturating_add(1);
+            let rest = map.split_off(&split_key);
+            let ready_map = std::mem::replace(&mut *map, rest);
+            ready_map.into_values().collect()
+        };
+        if ready.is_empty() {
+            return;
+        }
+        let has_simple = self.shared.has_commit_listeners.load(Ordering::Acquire);
+        let has_ev = self
+            .shared
+            .has_commit_event_listeners
+            .load(Ordering::Acquire);
+
+        for item in ready {
+            if has_simple {
+                let listeners = self.shared.commit_listeners.read().unwrap();
+                for cb in listeners.iter() {
+                    cb(&item.branch, item.commit_id);
+                }
+            }
+            if has_ev {
+                let ev = CommitEvent {
+                    branch: item.branch,
+                    commit_id: item.commit_id,
+                    timestamp_ms: item.timestamp_ms,
+                    written_keys: if force_resync {
+                        Vec::new()
+                    } else {
+                        item.written_keys
+                    },
+                    full_branch_invalidation: item.full_branch_invalidation || force_resync,
+                };
+                let ev_listeners = self.shared.commit_event_listeners.read().unwrap();
+                for cb in ev_listeners.iter() {
+                    cb(&ev);
+                }
+                drop(ev_listeners);
+
+                let store_listeners = self.shared.commit_store_event_listeners.read().unwrap();
+                for cb in store_listeners.iter() {
+                    cb(self, &ev);
+                }
+            }
+        }
     }
 
     fn execute_wal_op(&self, op: WalOp) -> Result<Option<CommitId>> {
@@ -1264,6 +1332,21 @@ impl KvistStore {
     pub fn on_commit_event(&self, cb: impl Fn(&CommitEvent) + Send + Sync + 'static) {
         self.shared
             .commit_event_listeners
+            .write()
+            .unwrap()
+            .push(Arc::new(cb));
+        self.shared
+            .has_commit_event_listeners
+            .store(true, Ordering::Release);
+    }
+
+    /// Register a store-aware durable commit listener (receives `&KvistStore` with zero `Arc` cycle!).
+    pub fn on_commit_event_with_store(
+        &self,
+        cb: impl Fn(&KvistStore, &CommitEvent) + Send + Sync + 'static,
+    ) {
+        self.shared
+            .commit_store_event_listeners
             .write()
             .unwrap()
             .push(Arc::new(cb));

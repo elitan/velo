@@ -74,9 +74,10 @@ function SimpleDemoApp() {
     activeSharedSubscriptions: 0,
   });
 
-  // Two independent React hooks sharing ONE WebSocket — always advancing on the SAME CommitId!
+  // Independent React hooks sharing ONE WebSocket — always advancing on the SAME CommitId!
   const board = useLiveQuery<BoardData>("tasks.board", { orgId });
   const progress = useLiveQuery<ProgressData>("tasks.progress", { orgId });
+  const clock = useLiveQuery<string>("system.clock", null);
   const dev = useKvistDevState();
 
   function addLog(line: string) {
@@ -297,7 +298,7 @@ function SimpleDemoApp() {
                 ? `⏪ Time-Traveling at Commit #${dev.pinnedCommit} (Read-Only Snapshot)`
                 : `● Live on Branch "${dev.branch}" · Commit #${board.commitId ?? dev.headCommit}`}
             </strong>
-            {board.data?.snapshotTime && (
+            {clock.data && (
               <span
                 style={{
                   fontSize: 11,
@@ -305,7 +306,7 @@ function SimpleDemoApp() {
                   color: "#a1a1aa",
                 }}
               >
-                SQL NOW(): {board.data.snapshotTime.slice(0, 19).replace("T", " ")}
+                SQL NOW(): {clock.data.slice(0, 19).replace("T", " ")} UTC
               </span>
             )}
           </div>

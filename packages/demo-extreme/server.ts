@@ -218,14 +218,8 @@ kvistLive.defineQuery<{ sector: Sector }, unknown>(
       .orderBy("id", "asc")
       .execute();
 
-    const nowRow = await sql<{ ts: Date | string }>`SELECT NOW() AS ts`.execute(trx);
-    const rawTs = nowRow.rows[0]?.ts;
-    const snapshotTime =
-      rawTs instanceof Date ? rawTs.toISOString() : rawTs ? new Date(rawTs).toISOString() : "";
-
     return {
       clearance: clearance.level,
-      snapshotTime,
       positions: rows.map((r) => ({
         id: Number(r.id),
         asset: r.asset,
@@ -237,6 +231,16 @@ kvistLive.defineQuery<{ sector: Sector }, unknown>(
     };
   },
   { authKey: (a) => a.operatorId },
+);
+
+kvistLive.defineQuery<null, string>(
+  "ops.clock",
+  async ({ trx }) => {
+    const nowRow = await sql<{ ts: Date | string }>`SELECT NOW() AS ts`.execute(trx);
+    const rawTs = nowRow.rows[0]?.ts;
+    return rawTs instanceof Date ? rawTs.toISOString() : rawTs ? new Date(rawTs).toISOString() : "";
+  },
+  { shared: true },
 );
 
 // Query 2: Atomic Derived KPIs (always evaluated at the exact same CommitId as positions & sparkline!)

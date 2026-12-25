@@ -308,6 +308,14 @@ impl Parser {
                         val_parts.push(s)
                     }
                     Token::IntLit(i) => val_parts.push(i.to_string()),
+                    Token::Minus => {
+                        if let Token::IntLit(i) = self.peek().clone() {
+                            self.next();
+                            val_parts.push(format!("-{i}"));
+                        } else {
+                            val_parts.push("-".into());
+                        }
+                    }
                     Token::Comma => val_parts.push(",".into()),
                     _ => {}
                 }

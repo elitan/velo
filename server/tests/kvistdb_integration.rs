@@ -268,6 +268,19 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
     assert_eq!(pitr_out.anchor_kind, "kvistdb_commit_dag");
 
     // 10b. Time-travel SQL (`asOfCommit`) + control-plane PG wire `LISTEN kvist_branch_*`!
+    let before_cnt_res: RunSqlOutput = client
+        .call(
+            "explorer.runSql",
+            &json!({ "branchId": main_id, "sql": "SELECT COUNT(*) FROM workspaces;" }),
+        )
+        .await
+        .unwrap();
+    let before_cnt: i64 = before_cnt_res.result.rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+
     let c_before_res: RunSqlOutput = client
         .call(
             "explorer.runSql",
@@ -332,7 +345,7 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
         "expected table metadata on control-plane LISTEN: {payload}"
     );
 
-    // Query latest (4 rows) vs time-travel `asOfCommit: c_before` (3 rows)!
+    // Query latest (before_cnt + 1 rows) vs time-travel `asOfCommit: c_before` (before_cnt rows)!
     let latest_cnt: RunSqlOutput = client
         .call(
             "explorer.runSql",
@@ -340,7 +353,10 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
         )
         .await
         .unwrap();
-    assert_eq!(latest_cnt.result.rows[0][0].as_deref(), Some("4"));
+    assert_eq!(
+        latest_cnt.result.rows[0][0].as_deref(),
+        Some((before_cnt + 1).to_string().as_str())
+    );
 
     let hist_cnt: RunSqlOutput = client
         .call(
@@ -353,7 +369,10 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
         )
         .await
         .unwrap();
-    assert_eq!(hist_cnt.result.rows[0][0].as_deref(), Some("3"));
+    assert_eq!(
+        hist_cnt.result.rows[0][0].as_deref(),
+        Some(before_cnt.to_string().as_str())
+    );
     // 11. Live KvistDB Benchmark via RPC!
     let bench: BenchmarkResult = client
         .call(

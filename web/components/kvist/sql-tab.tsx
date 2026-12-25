@@ -148,13 +148,15 @@ export function SqlTab({ view }: { view: BranchView }) {
     }
   }
 
-  function execute(selection = "", overrideCommit: number | undefined = asOfCommit) {
+  function execute(selection = "", overrideCommit?: number | null) {
     const text = selection.trim() ? selection : sql;
     if (run.isPending || !text.trim()) return;
-    const request: SqlRequest = { sql: text, database, asOfCommit: overrideCommit };
+    // `null` explicitly means HEAD (live); `undefined` means use current `asOfCommit` state.
+    const commitPin = overrideCommit === undefined ? asOfCommit : (overrideCommit ?? undefined);
+    const request: SqlRequest = { sql: text, database, asOfCommit: commitPin };
     remember(branch.id, text);
     if (live) {
-      setLive(isReadOnly(text) && overrideCommit === undefined ? request : null);
+      setLive(isReadOnly(text) && commitPin === undefined ? request : null);
       setUpdates(0);
     }
     send(request);
@@ -166,7 +168,7 @@ export function SqlTab({ view }: { view: BranchView }) {
       setLive(null);
     }
     if (!run.isPending && sql.trim() && isReadOnly(sql)) {
-      execute("", nextCommit);
+      execute("", nextCommit ?? null);
     }
   }
 

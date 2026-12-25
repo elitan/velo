@@ -5,7 +5,7 @@ pub mod codec;
 pub mod server;
 
 pub use auth::AuthMode;
-pub use server::{PgWireServer, SingleStoreResolver, StoreResolver};
+pub use server::{NotifyHub, PgWireServer, SingleStoreResolver, StoreResolver};
 
 #[cfg(test)]
 mod tests {

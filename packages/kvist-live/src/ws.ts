@@ -10,7 +10,12 @@
  */
 
 import { randomBytes } from "node:crypto";
-import type { KvistLiveEngine, LiveSubscriber } from "./engine";
+import {
+  sanitizeCommitId,
+  sanitizeIdent,
+  type KvistLiveEngine,
+  type LiveSubscriber,
+} from "./engine";
 import type {
   ClientToServerMessage,
   LiveQueryPatch,
@@ -32,7 +37,7 @@ interface ActiveClientSub {
 export interface KvistLiveSessionOptions<TAuth> {
   auth: TAuth;
   branch?: string;
-  /** Allow client to scrub `as_of_commit`, switch branches, and fork branches (default: true). */
+  /** Allow client to scrub `as_of_commit`, switch branches, and fork branches (default: false — opt-in for dev/authorized users!). */
   allowDevTools?: boolean;
 }
 
@@ -47,6 +52,7 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
   private readonly subs = new Map<string, ActiveClientSub>();
   private readonly subscriber: LiveSubscriber;
   private closed = false;
+  private opQueue: Promise<void> = Promise.resolve();
 
   constructor(
     engine: KvistLiveEngine<TTx, TAuth>,
@@ -57,8 +63,8 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
     this.engine = engine;
     this.socket = socket;
     this.auth = opts.auth;
-    this.branch = opts.branch ?? "main";
-    this.allowDevTools = opts.allowDevTools ?? true;
+    this.branch = sanitizeIdent(opts.branch ?? "main", "branch");
+    this.allowDevTools = opts.allowDevTools ?? false;
     this.subscriber = {
       id: this.id,
       sendBatch: (batch) => this.send(batch),
@@ -74,7 +80,12 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
     }
   }
 
-  async handleRawMessage(raw: string | Uint8Array): Promise<void> {
+  handleRawMessage(raw: string | Uint8Array): Promise<void> {
+    this.opQueue = this.opQueue.then(() => this.processRawMessage(raw));
+    return this.opQueue;
+  }
+
+  private async processRawMessage(raw: string | Uint8Array): Promise<void> {
     if (this.closed) return;
     const text = typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
     let msg: ClientToServerMessage;
@@ -138,7 +149,8 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
             this.send({ type: "error", message: "DevTools time-travel is disabled" });
             return;
           }
-          this.pinnedCommit = msg.commitId;
+          const validatedCommit = sanitizeCommitId(msg.commitId);
+          this.pinnedCommit = validatedCommit;
           await this.rebindAllSubscriptions();
           await this.pushDevState();
           break;
@@ -149,7 +161,10 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
             this.send({ type: "error", message: "DevTools branch switching is disabled" });
             return;
           }
-          this.branch = msg.branch;
+          const validatedBranch = sanitizeIdent(msg.branch, "branch");
+          // Verify branch exists BEFORE mutating session branch state!
+          await this.engine.currentCommit(validatedBranch);
+          this.branch = validatedBranch;
           this.pinnedCommit = null; // snap to head of the new branch
           await this.rebindAllSubscriptions();
           await this.pushDevState();
@@ -174,11 +189,16 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
             });
             return;
           }
-          const cid = await this.engine.forkBranchAtCommit(msg.newBranch, msg.commitId);
+          const validatedBranch = sanitizeIdent(msg.newBranch, "branch");
+          const validatedCommit = sanitizeCommitId(msg.commitId);
+          if (validatedCommit === null) {
+            throw new Error("fork_branch requires a positive integer commitId");
+          }
+          const cid = await this.engine.forkBranchAtCommit(validatedBranch, validatedCommit);
           this.send({
             type: "forked",
             requestId: msg.requestId,
-            branch: msg.newBranch,
+            branch: validatedBranch,
             commitId: cid,
           });
           await this.pushDevState();
@@ -194,7 +214,7 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
     }
   }
 
-  /** Re-evaluates all active hooks on this tab at the new `(branch, pinnedCommit)` in ONE atomic batch! */
+  /** Re-evaluates all active hooks on this tab at the EXACT same `(branch, targetCommit)` in ONE atomic batch! */
   private async rebindAllSubscriptions(): Promise<void> {
     const entries = [...this.subs.values()];
     if (entries.length === 0) return;
@@ -204,6 +224,7 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
 
     const patches: LiveQueryPatch[] = [];
     for (const entry of entries) {
+      if (this.closed) return;
       await entry.unsubscribe();
       const { patch, unsubscribe } = await this.engine.subscribe({
         subscriber: this.subscriber,
@@ -213,19 +234,26 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
         auth: this.auth,
         branch: this.branch,
         pinnedCommit: this.pinnedCommit,
+        snapshotCommit: targetCommit,
       });
+      if (this.closed) {
+        await unsubscribe();
+        return;
+      }
       entry.unsubscribe = unsubscribe;
       patches.push(patch);
     }
 
-    this.send({
-      type: "batch",
-      branch: this.branch,
-      commitId: targetCommit,
-      timestampMs: Date.now(),
-      pinnedCommit: this.pinnedCommit,
-      patches,
-    });
+    if (!this.closed) {
+      this.send({
+        type: "batch",
+        branch: this.branch,
+        commitId: targetCommit,
+        timestampMs: Date.now(),
+        pinnedCommit: this.pinnedCommit,
+        patches,
+      });
+    }
   }
 
   private async pushDevState(limit = 50): Promise<void> {
@@ -244,11 +272,13 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
     });
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
+  close(): Promise<void> {
     this.closed = true;
-    const all = [...this.subs.values()];
-    this.subs.clear();
-    await Promise.all(all.map((s) => s.unsubscribe()));
+    this.opQueue = this.opQueue.then(async () => {
+      const all = [...this.subs.values()];
+      this.subs.clear();
+      await Promise.all(all.map((s) => s.unsubscribe()));
+    });
+    return this.opQueue;
   }
 }

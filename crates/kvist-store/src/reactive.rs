@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::dag::CommitId;
 
+/// Maximum active reactive subscriptions allowed per store (prevents unbounded memory growth).
+pub const MAX_REACTIVE_SUBSCRIPTIONS: usize = 100_000;
+/// Maximum exact point keys kept per ReadSet before collapsing to a coarse full-branch range.
+pub const MAX_KEYS_PER_READ_SET: usize = 16_384;
+
 /// Rich durable commit event emitted after the WAL `fsync` barrier completes.
 #[derive(Debug, Clone)]
 pub struct CommitEvent {
@@ -110,7 +115,13 @@ impl ReadSet {
     }
 
     /// Sort and coalesce overlapping/adjacent ranges so commit matching stays fast.
+    /// Enforces `MAX_KEYS_PER_READ_SET` to keep per-subscription memory strictly bounded.
     pub fn normalize(&mut self) {
+        if self.keys.len() > MAX_KEYS_PER_READ_SET {
+            self.keys.clear();
+            self.ranges.clear();
+            self.ranges.push(KeyRange::new(None, None));
+        }
         if self.ranges.len() <= 1 {
             self.full_table_scans.sort();
             self.full_table_scans.dedup();
@@ -192,6 +203,13 @@ pub struct RegisterSummary {
     pub keys: usize,
     pub ranges: usize,
     pub full_table_scans: Vec<String>,
+    /// True if a concurrent commit landed between reading the snapshot and registering this ReadSet
+    /// whose writes intersect this ReadSet (caller should re-evaluate at `head_commit`).
+    #[serde(default)]
+    pub stale: bool,
+    /// Current branch head at the moment of registration.
+    #[serde(default)]
+    pub head_commit: u64,
 }
 
 /// Concurrent in-memory registry of active reactive `ReadSet`s scoped to a `KvistStore`.
@@ -209,7 +227,20 @@ impl ReactiveRegistry {
     }
 
     /// Register (or replace) a subscription's `ReadSet`.
-    pub fn register(&self, id: impl Into<String>, mut read_set: ReadSet) -> RegisterSummary {
+    pub fn register(&self, id: impl Into<String>, read_set: ReadSet) -> RegisterSummary {
+        let head = read_set.commit_id.0;
+        self.try_register(id, read_set, false, head)
+            .expect("register within subscription cap")
+    }
+
+    /// Register (or replace) a subscription's `ReadSet` with bounded capacity & staleness metadata.
+    pub fn try_register(
+        &self,
+        id: impl Into<String>,
+        mut read_set: ReadSet,
+        stale: bool,
+        head_commit: u64,
+    ) -> std::result::Result<RegisterSummary, &'static str> {
         let id = id.into();
         read_set.normalize();
         let summary = RegisterSummary {
@@ -219,10 +250,15 @@ impl ReactiveRegistry {
             keys: read_set.keys.len(),
             ranges: read_set.ranges.len(),
             full_table_scans: read_set.full_table_scans.clone(),
+            stale,
+            head_commit,
         };
         let branch = read_set.branch.clone();
 
         let mut id_map = self.id_to_branch.write().unwrap();
+        if !id_map.contains_key(&id) && id_map.len() >= MAX_REACTIVE_SUBSCRIPTIONS {
+            return Err("reactive subscription limit reached for store");
+        }
         let mut by_branch = self.by_branch.write().unwrap();
         if let Some(prev_branch) = id_map.insert(id.clone(), branch.clone())
             && prev_branch != branch
@@ -234,7 +270,7 @@ impl ReactiveRegistry {
             }
         }
         by_branch.entry(branch).or_default().insert(id, read_set);
-        summary
+        Ok(summary)
     }
 
     /// Remove a single subscription ID. Returns `true` if it existed.

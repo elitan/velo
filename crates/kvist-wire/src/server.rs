@@ -125,6 +125,21 @@ struct NotifyMsg {
     pid: i32,
 }
 
+/// Reusable, cycle-free broadcast hub attached once per `KvistStore` and shared across all
+/// `PgWireServer` branch listeners for that store (zero `Arc` cycles, zero O(branches) amplification!).
+#[derive(Clone)]
+pub struct NotifyHub {
+    tx: broadcast::Sender<NotifyMsg>,
+}
+
+impl NotifyHub {
+    pub fn for_store(store: &KvistStore) -> Self {
+        let (tx, _) = broadcast::channel(4096);
+        attach_store_notifications(store, &tx);
+        Self { tx }
+    }
+}
+
 fn extract_changed_tables_and_ddl(store: &KvistStore, ev: &CommitEvent) -> (Vec<String>, bool) {
     if ev.full_branch_invalidation || ev.written_keys.is_empty() {
         return (Vec::new(), false);
@@ -163,9 +178,14 @@ fn extract_changed_tables_and_ddl(store: &KvistStore, ev: &CommitEvent) -> (Vec<
 
 fn attach_store_notifications(store: &KvistStore, notify_tx: &broadcast::Sender<NotifyMsg>) {
     let tx_hook = notify_tx.clone();
-    let store_hook = store.clone();
-    store.on_commit_event(move |ev| {
-        let (tables, ddl) = extract_changed_tables_and_ddl(&store_hook, ev);
+    // Uses `on_commit_event_with_store` so the closure never captures `KvistStore` (zero `Arc` cycle!).
+    store.on_commit_event_with_store(move |store_ref, ev| {
+        // Fast-path skip: if no PG wire client is listening, pay ZERO catalog/ReadSet overhead!
+        if tx_hook.receiver_count() == 0 {
+            return;
+        }
+
+        let (tables, ddl) = extract_changed_tables_and_ddl(store_ref, ev);
         let branch_lower = ev.branch.to_ascii_lowercase();
 
         // 1. Branch-level enriched commit notification (`kvist_branch_<branch>`).
@@ -176,7 +196,7 @@ fn attach_store_notifications(store: &KvistStore, notify_tx: &broadcast::Sender<
             "timestampMs": ev.timestamp_ms,
             "tables": tables,
             "ddl": ddl,
-            "resync": false,
+            "resync": ev.full_branch_invalidation,
         })
         .to_string();
         let _ = tx_hook.send(NotifyMsg {
@@ -186,7 +206,7 @@ fn attach_store_notifications(store: &KvistStore, notify_tx: &broadcast::Sender<
         });
 
         // 2. Convex-grade ReadSet reactive invalidation (`kvist_reactive` & `kvist_reactive_<branch>`).
-        let invalidated = store_hook.reactive().match_commit(ev);
+        let invalidated = store_ref.reactive().match_commit(ev);
         if !invalidated.is_empty() || ev.full_branch_invalidation {
             let reactive_payload = serde_json::json!({
                 "branch": ev.branch,
@@ -247,6 +267,12 @@ impl PgWireServer {
             tls: None,
             notify_tx,
         }
+    }
+
+    /// Wire a shared per-store `NotifyHub` onto this server (avoids duplicate listeners per branch).
+    pub fn with_notify_hub(mut self, hub: &NotifyHub) -> Self {
+        self.notify_tx = hub.tx.clone();
+        self
     }
 
     /// Wire durable CoW commit & reactive ReadSet invalidation notifications from `store`
@@ -652,12 +678,8 @@ async fn handle_connection(
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             // Slow LISTEN consumer overflowed the 4096-event ring: emit a synthetic
-                            // resync notification so reactive clients catch up instead of going stale!
-                            let head_cid = session
-                                .store()
-                                .branch_head(session.branch())
-                                .map(|c| c.0)
-                                .unwrap_or(0);
+                            // resync notification per channel (including `allBranches: true` on global
+                            // `kvist_reactive` so multi-branch listeners catch up on EVERY branch!).
                             let mut channels: Vec<String> = listened_channels
                                 .iter()
                                 .filter(|c| {
@@ -667,8 +689,30 @@ async fn handle_connection(
                                 .collect();
                             channels.sort();
                             for ch in channels {
+                                let (target_branch, all_branches) =
+                                    if let Some(b) = ch.strip_prefix("kvist_branch_") {
+                                        (b.to_string(), false)
+                                    } else if let Some(b) = ch.strip_prefix("kvist_reactive_") {
+                                        (b.to_string(), false)
+                                    } else {
+                                        ("*".to_string(), true)
+                                    };
+                                let head_cid = if all_branches {
+                                    session
+                                        .store()
+                                        .branch_head(session.branch())
+                                        .map(|c| c.0)
+                                        .unwrap_or(0)
+                                } else {
+                                    session
+                                        .store()
+                                        .branch_head(&target_branch)
+                                        .map(|c| c.0)
+                                        .unwrap_or(0)
+                                };
                                 let payload = serde_json::json!({
-                                    "branch": session.branch(),
+                                    "branch": target_branch,
+                                    "allBranches": all_branches,
                                     "commit": head_cid,
                                     "commitId": head_cid,
                                     "resync": true,
@@ -1622,6 +1666,7 @@ fn infer_describe_type(expr: &Expr, tbl_cols: &[(String, DataType)]) -> DataType
             | "pg_backend_pid"
             | "length"
             | "kvist_current_commit"
+            | "kvist_last_commit"
             | "kvist_unregister_read_sets_by_prefix"
             | "kvist_fork_branch_at_commit" => DataType::Int8,
             "sum" => match args.first().map(|a| infer_describe_type(a, tbl_cols)) {

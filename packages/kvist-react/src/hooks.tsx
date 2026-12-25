@@ -18,6 +18,7 @@ import {
 } from "react";
 import {
   KvistLiveClient,
+  makeSubKey,
   type DevToolsSnapshot,
   type OptimisticStoreHandle,
   type QuerySnapshot,
@@ -37,11 +38,12 @@ export function KvistLiveProvider({ url, client: externalClient, children }: Kvi
     if (!url) {
       throw new Error("<KvistLiveProvider> requires either `url` or `client`");
     }
-    return new KvistLiveClient({ url });
+    return new KvistLiveClient({ url, autoConnect: false });
   }, [externalClient, url]);
 
   useEffect(() => {
     if (externalClient) return;
+    client.open();
     return () => client.close();
   }, [client, externalClient]);
 
@@ -68,18 +70,18 @@ export function useLiveQuery<TOutput = unknown, TInput = unknown>(
   input?: TInput,
 ): QuerySnapshot<TOutput> {
   const client = useKvistClient();
-  const serializedInput = useMemo(() => JSON.stringify(input ?? null), [input]);
+  const subKey = useMemo(() => makeSubKey(queryName, input), [queryName, input]);
 
   const subscribe = useCallback(
     (onStoreChange: () => void) => client.subscribeQuery(queryName, input, onStoreChange),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [client, queryName, serializedInput],
+    [client, subKey],
   );
 
   const getSnapshot = useCallback(
     () => client.getQuerySnapshot<TOutput>(queryName, input),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [client, queryName, serializedInput],
+    [client, subKey],
   );
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);

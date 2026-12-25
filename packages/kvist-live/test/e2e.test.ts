@@ -169,7 +169,7 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
         fullScanWarnings.push({ queryName: info.queryName, tables: info.tables }),
     });
 
-    // Query 1: Multi-query Kysely handler (auth/RBAC + indexed orders + deterministic NOW() + TS math)
+    // Query 1: Multi-query Kysely handler (auth/RBAC + indexed orders + TS math)
     // Notice ZERO casts — `trx` is fully typed as `Transaction<Database>`!
     const dashboardQuery = engine.defineQuery(
       "orders.dashboard",
@@ -194,7 +194,6 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
           .orderBy("id", "asc")
           .execute();
 
-        const nowRes = await sql<{ ts: string }>`SELECT NOW() AS ts`.execute(trx);
         const openTotal = orders
           .filter((o) => o.status === "open")
           .reduce((sum, o) => sum + Number(o.total_cents), 0);
@@ -208,11 +207,17 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
             status: o.status,
           })),
           openTotal,
-          dbNow: String(nowRes.rows[0]?.ts ?? ""),
         };
       },
       { authKey: (auth) => auth.userId },
     );
+
+    // Query 1b: Deterministic commit-pinned NOW() query (tests time-travel NOW() without making no-op hash time-dependent!)
+    engine.defineQuery<null, string>("system.clock", async ({ trx }) => {
+      const nowRes = await sql<{ ts: Date | string }>`SELECT NOW() AS ts`.execute(trx);
+      const raw = nowRes.rows[0]?.ts;
+      return raw instanceof Date ? raw.toISOString() : String(raw ?? "");
+    });
 
     // Query 2: Unread notification count on the same page (tests atomic commit batching!)
     engine.defineQuery<{ orgId: string }, { count: number }>(
@@ -225,6 +230,7 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
           .execute();
         return { count: rows.filter((r) => Boolean(r.unread)).length };
       },
+      { shared: true },
     );
 
     // Query 3: Intentionally unindexed query to verify full-table-scan dev warning + manual tag!
@@ -281,6 +287,7 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
 
     const unsubDash = aliceClient.subscribeQuery("orders.dashboard", { orgId: "org_a" }, () => {});
     const unsubUnread = aliceClient.subscribeQuery("notifications.unreadCount", { orgId: "org_a" }, () => {});
+    const unsubClock = aliceClient.subscribeQuery("system.clock", null, () => {});
     // Second tab for Alice subscribes to identical query -> must deduplicate to 1 ReadSet!
     const unsubDash2 = aliceClient2.subscribeQuery("orders.dashboard", { orgId: "org_a" }, () => {});
 
@@ -288,6 +295,7 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
       () =>
         aliceClient.getQuerySnapshot("orders.dashboard", { orgId: "org_a" }).status === "ok" &&
         aliceClient.getQuerySnapshot("notifications.unreadCount", { orgId: "org_a" }).status === "ok" &&
+        aliceClient.getQuerySnapshot("system.clock", null).status === "ok" &&
         aliceClient2.getQuerySnapshot("orders.dashboard", { orgId: "org_a" }).status === "ok",
       5_000,
       "initial snapshots",
@@ -297,10 +305,10 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
     expect(snapBefore.data.openTotal).toBe(5000);
     expect(snapBefore.data.role).toBe("admin");
     expect(aliceClient.getQuerySnapshot<any>("notifications.unreadCount", { orgId: "org_a" }).data.count).toBe(1);
-    // 2 tabs subscribed to orders.dashboard + 1 tab subscribed to unreadCount = only 2 shared ReadSets!
-    expect(engine.metrics.activeSharedSubscriptions).toBe(2);
+    // 2 tabs subscribed to orders.dashboard (deduped via authKey) + unreadCount + clock = 3 shared ReadSets!
+    expect(engine.metrics.activeSharedSubscriptions).toBe(3);
     const cBefore = snapBefore.commitId!;
-    const dbNowBefore = snapBefore.data.dbNow;
+    const dbNowBefore = aliceClient.getQuerySnapshot<string>("system.clock", null).data!;
 
     // --- 2. Unrelated write in org_b: ZERO re-executions & ZERO batches for Alice! ---
     const execsBeforeOrgB = engine.metrics.executions;
@@ -421,9 +429,7 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
       "time-travel rewind",
     );
     // Deterministic NOW() matches the exact historical commit timestamp!
-    expect(aliceClient.getQuerySnapshot<any>("orders.dashboard", { orgId: "org_a" }).data.dbNow).toBe(
-      dbNowBefore,
-    );
+    expect(aliceClient.getQuerySnapshot<string>("system.clock", null).data).toBe(dbNowBefore);
     expect(
       aliceClient.getQuerySnapshot<any>("notifications.unreadCount", { orgId: "org_a" }).data.count,
     ).toBe(1);
@@ -516,9 +522,78 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
     await sub.unsubscribe();
     await rawEngine.close();
 
+    // --- 9. Security & Isolation Regression Tests (SQLi rejection, default allowDevTools=false, cross-user isolation, StrictMode reopen) ---
+    // 9a. Default KvistLiveSession has allowDevTools=false and rejects time-travel/SQLi!
+    const sentMessages: string[] = [];
+    const lockedSess = new KvistLiveSession(
+      engine,
+      { send: (d) => sentMessages.push(d) },
+      { auth: { userId: "alice" } }, // allowDevTools omitted -> defaults to false!
+    );
+    await lockedSess.handleRawMessage(
+      JSON.stringify({ type: "set_time_travel", commitId: "latest; DELETE FROM orders" }),
+    );
+    expect(sentMessages.some((m) => m.includes("DevTools time-travel is disabled"))).toBe(true);
+    await lockedSess.close();
+
+    // 9b. Even with allowDevTools=true, SQLi commitId payload is strictly rejected!
+    const devSent: string[] = [];
+    const devSess = new KvistLiveSession(
+      engine,
+      { send: (d) => devSent.push(d) },
+      { auth: { userId: "alice" }, allowDevTools: true },
+    );
+    await devSess.handleRawMessage(
+      JSON.stringify({ type: "set_time_travel", commitId: "latest; DELETE FROM orders" }),
+    );
+    expect(devSent.some((m) => m.includes("Invalid commitId"))).toBe(true);
+    // Verify orders were NOT deleted!
+    const intact = await pool.query("SELECT COUNT(*)::int AS c FROM orders");
+    expect(Number(intact.rows[0]?.c)).toBeGreaterThan(0);
+    await devSess.close();
+
+    // 9c. Missing `authKey` isolates subscribers by default (no cross-user data leak!)
+    engine.defineQuery("auth.whoami", async ({ auth }) => ({ who: auth.userId }));
+    const subA = await engine.subscribe({
+      subscriber: { id: "user_a_sess", sendBatch: () => {} },
+      subKey: "me",
+      queryName: "auth.whoami",
+      input: null,
+      auth: { userId: "alice" },
+    });
+    const subB = await engine.subscribe({
+      subscriber: { id: "user_b_sess", sendBatch: () => {} },
+      subKey: "me",
+      queryName: "auth.whoami",
+      input: null,
+      auth: { userId: "bob" },
+    });
+    expect((subA.patch.data as any).who).toBe("alice");
+    expect((subB.patch.data as any).who).toBe("bob");
+    await subA.unsubscribe();
+    await subB.unsubscribe();
+
+    // 9d. React <StrictMode> double-mount lifecycle (`open()` -> `close()` -> `open()`) reconnects cleanly!
+    const strictClient = new KvistLiveClient({
+      url: `ws://127.0.0.1:${wsServer.port}/?user=alice`,
+      autoConnect: false,
+    });
+    strictClient.open();
+    strictClient.close(); // StrictMode simulated unmount #1
+    strictClient.open(); // StrictMode simulated remount #2
+    const unsubStrict = strictClient.subscribeQuery("orders.dashboard", { orgId: "org_a" }, () => {});
+    await waitFor(
+      () => strictClient.getQuerySnapshot("orders.dashboard", { orgId: "org_a" }).status === "ok",
+      5_000,
+      "StrictMode client reconnect",
+    );
+    unsubStrict();
+    strictClient.close();
+
     // Clean teardown
     unsubDash();
     unsubUnread();
+    unsubClock();
     unsubDash2();
     aliceClient.close();
     aliceClient2.close();

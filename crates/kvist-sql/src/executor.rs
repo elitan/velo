@@ -68,8 +68,9 @@ struct TxState {
     branch: String,
     isolation: IsolationLevel,
     snapshot: ReadSnapshot,
-    /// Optional commit pin (`SET LOCAL kvist.as_of_commit = <id>`).
-    as_of_commit: Option<CommitId>,
+    /// Optional transaction-local override for `kvist.as_of_commit`:
+    /// `None` = inherit session setting, `Some(None)` = explicit `latest`, `Some(Some(cid))` = pinned commit.
+    as_of_commit: Option<Option<CommitId>>,
     /// When true, records ALL touched keys & ranges (`PREFIX_ROW`, `PREFIX_IDX`, `PREFIX_CAT_*`, etc.)
     /// for Convex-style reactive invalidation.
     track_reads: bool,
@@ -305,6 +306,8 @@ pub struct Session {
     as_of_commit: Option<CommitId>,
     /// Session-level reactive read-set tracking toggle (`SET kvist.track_reads = on`).
     track_reads: bool,
+    /// Last CommitId produced by a write committed through this session (powers `kvist_last_commit()`).
+    last_commit_id: Option<CommitId>,
     /// Last accumulated `ReadSet` for standalone auto-commit tracked queries.
     last_read_set: RefCell<Option<ReadSet>>,
     settings: HashMap<String, String>,
@@ -331,6 +334,7 @@ impl Session {
             speculative: None,
             as_of_commit: None,
             track_reads: false,
+            last_commit_id: None,
             last_read_set: RefCell::new(None),
             settings,
             schema_cache: RefCell::new((ver, branch, HashMap::new())),
@@ -350,7 +354,10 @@ impl Session {
 
     pub fn effective_as_of_commit(&self) -> Option<CommitId> {
         if let Some(tx) = &self.tx {
-            tx.as_of_commit.or(self.as_of_commit)
+            match tx.as_of_commit {
+                Some(override_pin) => override_pin,
+                None => self.as_of_commit,
+            }
         } else {
             self.as_of_commit
         }
@@ -529,7 +536,7 @@ impl Session {
                     branch: self.branch.clone(),
                     isolation: iso,
                     snapshot: snap,
-                    as_of_commit: self.as_of_commit,
+                    as_of_commit: None,
                     track_reads: self.track_reads,
                     saved_branch: None,
                     overlay: BTreeMap::new(),
@@ -643,9 +650,10 @@ impl Session {
                                 }
                             }
                         }
-                        self.store.commit_with_elr(wb, || {
+                        let new_cid = self.store.commit_with_elr(wb, || {
                             drop(locks.take());
                         })?;
+                        self.last_commit_id = Some(new_cid);
                     }
                     drop(locks);
                 }
@@ -720,11 +728,12 @@ impl Session {
                 });
             }
             // PostgreSQL `READ COMMITTED`: each statement sees the latest committed snapshot
-            // UNLESS pinned to a specific historical CommitId (`kvist.as_of_commit`)!
-            if tx.isolation == IsolationLevel::ReadCommitted
-                && tx.as_of_commit.is_none()
-                && self.as_of_commit.is_none()
-            {
+            // UNLESS pinned to a historical CommitId OR tracking reads (multi-query ReadSets must be atomic!).
+            let pinned = match tx.as_of_commit {
+                Some(o) => o.is_some(),
+                None => self.as_of_commit.is_some(),
+            };
+            if tx.isolation == IsolationLevel::ReadCommitted && !pinned && !tx.track_reads {
                 tx.snapshot = self.store.read_branch(&tx.branch)?;
             }
         }
@@ -774,25 +783,42 @@ impl Session {
                 value,
                 is_local,
             } => {
+                // PostgreSQL semantics: `SET LOCAL` outside a transaction block is a no-op
+                // (never leaks to session state on pooled connections!).
+                if *is_local && self.tx.is_none() {
+                    return Ok(QueryResult::empty("SET"));
+                }
                 let lower = name.to_ascii_lowercase();
                 let clean = value.trim().trim_matches('\'').trim();
                 match lower.as_str() {
                     "kvist.branch" => {
                         let _ = self.store.branch_head(clean)?;
+                        if let Some(tx) = self.tx.as_ref()
+                            && (!tx.overlay.is_empty() || !tx.held_locks.is_empty())
+                        {
+                            return Err(SqlError::Pg {
+                                code: "25001",
+                                message:
+                                    "cannot change kvist.branch after writes have been staged in a transaction"
+                                        .into(),
+                            });
+                        }
                         if *is_local && let Some(tx) = self.tx.as_mut() {
                             if tx.saved_branch.is_none() {
                                 tx.saved_branch = Some(self.branch.clone());
                             }
                             self.branch = clean.to_string();
                             tx.branch = clean.to_string();
-                            if tx.as_of_commit.is_none() && self.as_of_commit.is_none() {
+                            let effective_pin = tx.as_of_commit.unwrap_or(self.as_of_commit);
+                            if effective_pin.is_none() {
                                 tx.snapshot = self.store.read_branch(&tx.branch)?;
                             }
                         } else {
                             self.set_branch(clean)?;
                             if let Some(tx) = self.tx.as_mut() {
                                 tx.branch = clean.to_string();
-                                if tx.as_of_commit.is_none() && self.as_of_commit.is_none() {
+                                let effective_pin = tx.as_of_commit.unwrap_or(self.as_of_commit);
+                                if effective_pin.is_none() {
                                     tx.snapshot = self.store.read_branch(&tx.branch)?;
                                 }
                             }
@@ -803,8 +829,18 @@ impl Session {
                         if let Some(cid) = target {
                             let _ = self.store.commit_node(cid)?;
                         }
+                        if let Some(tx) = self.tx.as_ref()
+                            && (!tx.overlay.is_empty() || !tx.held_locks.is_empty())
+                        {
+                            return Err(SqlError::Pg {
+                                code: "25001",
+                                message:
+                                    "cannot change kvist.as_of_commit after writes have been staged in a transaction"
+                                        .into(),
+                            });
+                        }
                         if *is_local && let Some(tx) = self.tx.as_mut() {
-                            tx.as_of_commit = target;
+                            tx.as_of_commit = Some(target);
                             tx.snapshot = match target {
                                 Some(cid) => self.store.read_commit(cid)?,
                                 None => self.store.read_branch(&tx.branch)?,
@@ -812,7 +848,7 @@ impl Session {
                         } else {
                             self.as_of_commit = target;
                             if let Some(tx) = self.tx.as_mut() {
-                                tx.as_of_commit = target;
+                                tx.as_of_commit = Some(target);
                                 tx.snapshot = match target {
                                     Some(cid) => self.store.read_commit(cid)?,
                                     None => self.store.read_branch(&tx.branch)?,
@@ -1201,7 +1237,8 @@ impl Session {
             }
             Ok(())
         } else {
-            self.store.commit(batch)?;
+            let cid = self.store.commit(batch)?;
+            self.last_commit_id = Some(cid);
             Ok(())
         }
     }
@@ -3324,7 +3361,8 @@ impl Session {
         let (mut col_bindings, mut col_types, mut rows) = if sel.from.is_empty() {
             (Vec::new(), Vec::new(), vec![Vec::new()])
         } else {
-            let can_use_scan_hint = sel.joins.is_empty() && sel.group_by.is_empty();
+            let can_use_where_hint = sel.joins.is_empty();
+            let can_use_order_limit_hint = sel.joins.is_empty() && sel.group_by.is_empty();
             let can_pushdown_left =
                 !sel.joins.is_empty() && sel.joins.iter().all(|j| j.join_type == JoinType::Inner);
             let (mut names, mut types, mut cur_rows) = if can_pushdown_left
@@ -3339,13 +3377,21 @@ impl Session {
             } else {
                 self.scan_table_factor(
                     &sel.from[0],
-                    if can_use_scan_hint {
+                    if can_use_where_hint {
                         sel.where_clause.as_ref()
                     } else {
                         None
                     },
-                    if can_use_scan_hint { order_by } else { &[] },
-                    if can_use_scan_hint { limit_hint } else { None },
+                    if can_use_order_limit_hint {
+                        order_by
+                    } else {
+                        &[]
+                    },
+                    if can_use_order_limit_hint {
+                        limit_hint
+                    } else {
+                        None
+                    },
                     params,
                     ctes,
                 )?
@@ -3623,7 +3669,17 @@ impl Session {
                 }
 
                 // Resolve which snapshot view to read (`@branch`, `AS OF`, active tx, pinned commit, or active branch)
-                let target_branch = branch.as_deref().unwrap_or(&self.branch);
+                let active_branch = self
+                    .tx
+                    .as_ref()
+                    .map(|tx| tx.branch.as_str())
+                    .unwrap_or(&self.branch);
+                let target_branch = branch.as_deref().unwrap_or(active_branch);
+                if self.is_tracking_reads() && branch.is_some() && target_branch != active_branch {
+                    return Err(SqlError::invalid_value(format!(
+                        "cross-branch query (@{target_branch}) is not supported while kvist.track_reads is on (active branch: {active_branch})"
+                    )));
+                }
                 let time_snap: Option<ReadSnapshot> = if let Some(as_of_str) = as_of {
                     let ts_ms = parse_as_of_timestamp_ms(as_of_str, now_epoch_ms())?;
                     Some(self.store.read_branch_as_of(target_branch, ts_ms)?)
@@ -3935,6 +3991,13 @@ impl Session {
                 let cid = self.active_commit_id()?;
                 Ok(Value::Int64(cid.0 as i64))
             }
+            "kvist_last_commit" => {
+                let cid = match self.last_commit_id {
+                    Some(c) => c,
+                    None => self.active_commit_id()?,
+                };
+                Ok(Value::Int64(cid.0 as i64))
+            }
             "kvist_register_read_set" => {
                 let Some(a0) = args.first() else {
                     return Err(SqlError::invalid_value(
@@ -3942,8 +4005,45 @@ impl Session {
                     ));
                 };
                 let sub_id = self.eval_expr_full(a0, env, ctes)?.to_pg_text();
-                let rs = self.snapshot_current_read_set()?;
-                let summary = self.store.reactive().register(sub_id, rs);
+                let mut rs = self.snapshot_current_read_set()?;
+                rs.normalize();
+                // Atomically register first, THEN check whether branch head moved since our
+                // snapshot and touched any key in this ReadSet (eliminates the lost-commit race!).
+                let rs_branch = rs.branch.clone();
+                let rs_cid = rs.commit_id;
+                let head = self.store.branch_head(&rs_branch).unwrap_or(rs_cid);
+                let stale = if head != rs_cid {
+                    match self.store.diff_commits(rs_cid, head) {
+                        Ok((diffs, _)) => {
+                            let mut written: Vec<Vec<u8>> = diffs
+                                .into_iter()
+                                .map(|d| match d {
+                                    DiffEntry::Added { key, .. }
+                                    | DiffEntry::Removed { key, .. }
+                                    | DiffEntry::Modified { key, .. } => key,
+                                })
+                                .collect();
+                            written.sort();
+                            written.dedup();
+                            let synthetic = kvist_store::CommitEvent {
+                                branch: rs_branch.clone(),
+                                commit_id: head,
+                                timestamp_ms: 0,
+                                written_keys: written,
+                                full_branch_invalidation: false,
+                            };
+                            rs.intersects(&synthetic)
+                        }
+                        Err(_) => true,
+                    }
+                } else {
+                    false
+                };
+                let summary = self
+                    .store
+                    .reactive()
+                    .try_register(sub_id, rs, stale, head.0)
+                    .map_err(SqlError::invalid_value)?;
                 let json = serde_json::to_string(&summary)
                     .map_err(|e| SqlError::internal(e.to_string()))?;
                 Ok(Value::Text(json))
@@ -3964,6 +4064,11 @@ impl Session {
                     ));
                 };
                 let prefix = self.eval_expr_full(a0, env, ctes)?.to_pg_text();
+                if prefix.len() < 4 {
+                    return Err(SqlError::invalid_value(
+                        "kvist_unregister_read_sets_by_prefix requires a prefix of at least 4 characters",
+                    ));
+                }
                 let removed = self.store.reactive().unregister_by_prefix(&prefix);
                 Ok(Value::Int64(removed as i64))
             }
@@ -5651,6 +5756,7 @@ fn infer_expr_type(
             | "length"
             | "char_length"
             | "kvist_current_commit"
+            | "kvist_last_commit"
             | "kvist_unregister_read_sets_by_prefix"
             | "kvist_fork_branch_at_commit" => DataType::Int8,
             "avg" | "bm25_score" | "round" | "sqrt" => DataType::Float8,
@@ -5693,6 +5799,7 @@ fn is_kvist_session_fn(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "kvist_current_commit"
+            | "kvist_last_commit"
             | "kvist_register_read_set"
             | "kvist_unregister_read_set"
             | "kvist_unregister_read_sets_by_prefix"

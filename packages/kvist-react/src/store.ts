@@ -77,7 +77,9 @@ export interface WebSocketConstructorLike {
 }
 
 function stableKey(value: unknown): string {
+  if (typeof value === "bigint") return JSON.stringify(value.toString());
   if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (value instanceof Date) return JSON.stringify(value.toISOString());
   if (Array.isArray(value)) return `[${value.map(stableKey).join(",")}]`;
   const obj = value as Record<string, unknown>;
   const keys = Object.keys(obj).sort();
@@ -127,10 +129,28 @@ export class KvistLiveClient {
   private branches: KvistBranchInfo[] = [];
   private cachedDevSnapshot: DevToolsSnapshot | null = null;
 
-  constructor(opts: { url: string; WebSocketImpl?: WebSocketConstructorLike }) {
+  constructor(opts: { url: string; WebSocketImpl?: WebSocketConstructorLike; autoConnect?: boolean }) {
     this.url = opts.url;
     this.WS = opts.WebSocketImpl ?? (globalThis.WebSocket as unknown as WebSocketConstructorLike);
+    if (opts.autoConnect !== false) {
+      this.connect();
+    }
+  }
+
+  /** Idempotent open/reopen — ensures React 18/19 `<StrictMode>` double-mount cleanly reconnects! */
+  open(): void {
+    if (!this.closed && this.ws) return;
+    this.closed = false;
     this.connect();
+  }
+
+  private rejectPendingForks(reason: string): void {
+    if (this.pendingForks.size === 0) return;
+    const err = new Error(reason);
+    for (const p of this.pendingForks.values()) {
+      p.reject(err);
+    }
+    this.pendingForks.clear();
   }
 
   private connect(): void {
@@ -147,6 +167,13 @@ export class KvistLiveClient {
         return;
       }
       this.connectionState = "open";
+      // Restore non-default branch & time-travel pin BEFORE re-subscribing!
+      if (this.branch !== "main") {
+        this.sendRaw({ type: "set_branch", branch: this.branch });
+      }
+      if (this.pinnedCommit !== null) {
+        this.sendRaw({ type: "set_time_travel", commitId: this.pinnedCommit });
+      }
       // Re-subscribe all active queries on reconnect
       for (const entry of this.subs.values()) {
         this.sendRaw({
@@ -170,6 +197,7 @@ export class KvistLiveClient {
     };
 
     ws.onclose = () => {
+      this.rejectPendingForks("WebSocket connection closed");
       if (this.closed) return;
       this.connectionState = "closed";
       this.ws = null;
@@ -232,10 +260,25 @@ export class KvistLiveClient {
    * so React renders all hooks on the page at the exact same `commitId`!
    */
   private applyBatch(batch: LiveCommitBatchMessage): void {
-    this.branch = batch.branch;
+    const branchChanged = batch.branch !== this.branch;
+    const modeChanged = (batch.pinnedCommit !== null) !== (this.pinnedCommit !== null);
+    const isLiveBatch = batch.pinnedCommit === null;
+
+    if (branchChanged) {
+      this.branch = batch.branch;
+      this.serverCommitId = isLiveBatch ? batch.commitId : 0;
+      this.headCommit = isLiveBatch ? batch.commitId : 0;
+      // Clear live optimistic overlays from the previous branch!
+      this.overlays.length = 0;
+      for (const entry of this.subs.values()) {
+        entry.commitId = null;
+        entry.cachedSnapshot = undefined;
+      }
+    }
+
     this.pinnedCommit = batch.pinnedCommit;
-    this.serverCommitId = Math.max(this.serverCommitId, batch.commitId);
-    if (batch.pinnedCommit === null) {
+    if (isLiveBatch) {
+      this.serverCommitId = Math.max(this.serverCommitId, batch.commitId);
       this.headCommit = Math.max(this.headCommit, batch.commitId);
     }
 
@@ -243,6 +286,16 @@ export class KvistLiveClient {
     for (const p of batch.patches) {
       const entry = this.subs.get(p.subKey);
       if (!entry) continue;
+      // Monotonic guard for live batches on the same branch: never apply an older commit over a newer one!
+      if (
+        isLiveBatch &&
+        !branchChanged &&
+        !modeChanged &&
+        entry.commitId !== null &&
+        batch.commitId < entry.commitId
+      ) {
+        continue;
+      }
       entry.serverStatus = p.status;
       entry.serverData = p.data;
       entry.serverError = p.error;
@@ -252,16 +305,18 @@ export class KvistLiveClient {
       touchedKeys.add(p.subKey);
     }
 
-    // Expire any optimistic overlays whose mutation commit has now landed on the server!
-    for (let i = this.overlays.length - 1; i >= 0; i--) {
-      const ov = this.overlays[i]!;
-      if (ov.resolvedCommitId !== null && batch.commitId >= ov.resolvedCommitId) {
-        for (const key of ov.patches.keys()) {
-          const entry = this.subs.get(key);
-          if (entry) entry.cachedSnapshot = undefined;
-          touchedKeys.add(key);
+    // Expire live optimistic overlays ONLY on live batches whose commitId reached the mutation commit!
+    if (isLiveBatch) {
+      for (let i = this.overlays.length - 1; i >= 0; i--) {
+        const ov = this.overlays[i]!;
+        if (ov.resolvedCommitId !== null && batch.commitId >= ov.resolvedCommitId) {
+          for (const key of ov.patches.keys()) {
+            const entry = this.subs.get(key);
+            if (entry) entry.cachedSnapshot = undefined;
+            touchedKeys.add(key);
+          }
+          this.overlays.splice(i, 1);
         }
-        this.overlays.splice(i, 1);
       }
     }
 
@@ -464,6 +519,7 @@ export class KvistLiveClient {
 
   close(): void {
     this.closed = true;
+    this.rejectPendingForks("KvistLiveClient closed");
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

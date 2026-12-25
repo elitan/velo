@@ -150,11 +150,6 @@ kvistLive.defineQuery<{ orgId: string }, unknown>(
       .orderBy("id", "asc")
       .execute();
 
-    const nowRow = await sql<{ ts: Date | string }>`SELECT NOW() AS ts`.execute(trx);
-    const rawTs = nowRow.rows[0]?.ts;
-    const snapshotTime =
-      rawTs instanceof Date ? rawTs.toISOString() : rawTs ? new Date(rawTs).toISOString() : "";
-
     const tasks = rows.map((r) => ({
       id: Number(r.id),
       title: r.title,
@@ -171,10 +166,19 @@ kvistLive.defineQuery<{ orgId: string }, unknown>(
         doing: tasks.filter((t) => t.status === "doing").length,
         done: tasks.filter((t) => t.status === "done").length,
       },
-      snapshotTime,
     };
   },
   { authKey: (a) => a.userId },
+);
+
+kvistLive.defineQuery<null, string>(
+  "system.clock",
+  async ({ trx }) => {
+    const nowRow = await sql<{ ts: Date | string }>`SELECT NOW() AS ts`.execute(trx);
+    const rawTs = nowRow.rows[0]?.ts;
+    return rawTs instanceof Date ? rawTs.toISOString() : rawTs ? new Date(rawTs).toISOString() : "";
+  },
+  { shared: true },
 );
 
 // Second live query on the same page to demonstrate atomic CommitId batching (zero tearing!)

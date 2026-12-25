@@ -9,10 +9,13 @@ export interface ReadSetSummary {
   keys: number;
   ranges: number;
   fullTableScans: string[];
+  stale?: boolean;
+  headCommit?: number;
 }
 
 export interface KvistReactiveNotification {
   branch: string;
+  allBranches?: boolean;
   commit: number;
   commitId?: number;
   timestampMs?: number;
@@ -131,6 +134,8 @@ export interface LiveQueryDefinition<TTx, TInput = void, TOutput = unknown, TAut
   readonly name: string;
   readonly run: (ctx: LiveQueryContext<TTx, TInput, TAuth>) => Promise<TOutput>;
   readonly authKey?: (auth: TAuth) => string;
+  /** Opt in to cross-user deduplication when no `authKey` is specified (default: false — isolated per subscriber!). */
+  readonly shared?: boolean;
 }
 
 export interface MutateResult<T> {

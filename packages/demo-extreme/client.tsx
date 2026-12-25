@@ -172,6 +172,7 @@ function MissionControlApp() {
   const kpis = useLiveQuery<KpisPayload>("ops.kpis", { sector });
   const sparkline = useLiveQuery<Tick[]>("ops.sparkline", { sector });
   const incidents = useLiveQuery<Incident[]>("ops.incidents", { sector });
+  const clock = useLiveQuery<string>("ops.clock", null);
   const dev = useKvistDevState();
 
   useEffect(() => {
@@ -392,9 +393,9 @@ function MissionControlApp() {
                   ? `🤖 LIVE PREVIEW ON AI AGENT BRANCH "${dev.branch}"`
                   : `● LIVE STREAM · Branch "${dev.branch}" · Commit #${positions.commitId ?? dev.headCommit}`}
             </strong>
-            {positions.data?.snapshotTime && (
+            {clock.data && (
               <code style={{ fontSize: 11, color: "#94a3b8" }}>
-                NOW()={positions.data.snapshotTime.slice(0, 19).replace("T", " ")}
+                NOW()={clock.data.slice(0, 19).replace("T", " ")} UTC
               </code>
             )}
             {activeCommitObj?.isDdl && (
