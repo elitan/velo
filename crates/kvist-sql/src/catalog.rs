@@ -83,97 +83,35 @@ impl TableSchema {
         }
 
         let mut primary_key = Vec::new();
-        let mut unique_constraints = Vec::new();
-        let mut foreign_keys = Vec::new();
-        let mut check_constraints = Vec::new();
-
+        let mut parts = NewConstraints::default();
         for (idx, col) in columns.iter().enumerate() {
             if col.primary_key {
                 primary_key.push(idx);
             }
-            if col.unique {
-                unique_constraints.push(vec![idx]);
-            }
-            if let Some(fk) = &col.references {
-                foreign_keys.push(ForeignKeyConstraint {
-                    columns: vec![idx],
-                    ref_table: fk.table.clone(),
-                    ref_columns: vec![fk.column.clone()],
-                    on_delete: fk.on_delete,
-                    on_update: fk.on_update,
-                });
-            }
-            if let Some(chk) = &col.check_expr {
-                check_constraints.push(chk.clone());
-            }
+            parts.add_column(idx, col);
         }
-
         for tc in table_constraints {
-            match tc {
-                TableConstraint::PrimaryKey(cols) => {
-                    primary_key.clear();
-                    for cname in cols {
-                        let idx = columns
-                            .iter()
-                            .position(|c| c.name.eq_ignore_ascii_case(&cname))
-                            .ok_or_else(|| SqlError::undefined_column(&cname))?;
-                        columns[idx].nullable = false;
-                        columns[idx].primary_key = true;
-                        primary_key.push(idx);
-                    }
-                }
-                TableConstraint::Unique { columns: cols, .. } => {
-                    let mut idxs = Vec::new();
-                    for cname in cols {
-                        let idx = columns
-                            .iter()
-                            .position(|c| c.name.eq_ignore_ascii_case(&cname))
-                            .ok_or_else(|| SqlError::undefined_column(&cname))?;
-                        idxs.push(idx);
-                    }
-                    unique_constraints.push(idxs);
-                }
-                TableConstraint::ForeignKey {
-                    columns: cols,
-                    ref_table,
-                    ref_columns,
-                    on_delete,
-                    on_update,
-                    ..
-                } => {
-                    let mut idxs = Vec::new();
-                    for cname in cols {
-                        let idx = columns
-                            .iter()
-                            .position(|c| c.name.eq_ignore_ascii_case(&cname))
-                            .ok_or_else(|| SqlError::undefined_column(&cname))?;
-                        idxs.push(idx);
-                    }
-                    foreign_keys.push(ForeignKeyConstraint {
-                        columns: idxs,
-                        ref_table,
-                        ref_columns,
-                        on_delete,
-                        on_update,
-                    });
-                }
-                TableConstraint::Check { expr, .. } => {
-                    check_constraints.push(expr);
+            if let TableConstraint::PrimaryKey(cols) = &tc {
+                primary_key = column_positions(&columns, cols)?;
+                for &idx in &primary_key {
+                    columns[idx].nullable = false;
+                    columns[idx].primary_key = true;
                 }
             }
+            parts.add_table_constraint(&columns, tc)?;
         }
 
         // Auto-create B-Tree indexes for every UNIQUE constraint
-        let mut indexes = Vec::new();
-        for (next_idx_id, ucols) in (1u32..).zip(unique_constraints.iter()) {
-            let cname = ucols
-                .iter()
-                .map(|&i| columns[i].name.as_str())
-                .collect::<Vec<_>>()
-                .join("_");
+        let mut indexes: Vec<IndexSchema> = Vec::new();
+        for (id, (given, ucols)) in (1u32..).zip(&parts.unique) {
+            let iname = match given {
+                Some(n) if has_index(&indexes, n) => return Err(SqlError::duplicate_table(n)),
+                Some(n) => n.clone(),
+                None => unique_index_name(&name, &columns, ucols, &indexes),
+            };
             indexes.push(IndexSchema {
-                id: next_idx_id,
-                name: format!("{name}_{cname}_key"),
+                id,
+                name: iname,
                 columns: ucols.clone(),
                 unique: true,
                 method: IndexMethod::BTree,
@@ -185,15 +123,104 @@ impl TableSchema {
             name,
             columns,
             primary_key,
-            unique_constraints,
-            foreign_keys,
-            check_constraints,
+            unique_constraints: parts.unique.into_iter().map(|(_, cols)| cols).collect(),
+            foreign_keys: parts.foreign_keys,
+            check_constraints: parts.checks,
             indexes,
         })
     }
 
     pub fn next_index_id(&self) -> u32 {
         self.indexes.iter().map(|i| i.id).max().unwrap_or(0) + 1
+    }
+}
+
+fn column_positions(columns: &[ColumnDef], names: &[String]) -> SqlResult<Vec<usize>> {
+    names
+        .iter()
+        .map(|n| {
+            (columns.iter())
+                .position(|c| c.name.eq_ignore_ascii_case(n))
+                .ok_or_else(|| SqlError::undefined_column(n))
+        })
+        .collect()
+}
+
+pub(crate) fn has_index(indexes: &[IndexSchema], name: &str) -> bool {
+    indexes.iter().any(|i| i.name.eq_ignore_ascii_case(name))
+}
+
+/// Name for the index of an unnamed `UNIQUE` constraint, as in PostgreSQL.
+pub(crate) fn unique_index_name(
+    table: &str,
+    columns: &[ColumnDef],
+    cols: &[usize],
+    taken: &[IndexSchema],
+) -> String {
+    let cols: Vec<&str> = cols.iter().map(|&i| columns[i].name.as_str()).collect();
+    let base = format!("{table}_{}_key", cols.join("_"));
+    std::iter::once(base.clone())
+        .chain((1..).map(|n| format!("{base}{n}")))
+        .find(|n| !has_index(taken, n))
+        .unwrap_or(base)
+}
+
+/// Constraints to add to a table, with columns given by position.
+#[derive(Default)]
+pub(crate) struct NewConstraints {
+    /// Optional name and columns.
+    pub unique: Vec<(Option<String>, Vec<usize>)>,
+    pub foreign_keys: Vec<ForeignKeyConstraint>,
+    pub checks: Vec<crate::ast::Expr>,
+}
+
+impl NewConstraints {
+    /// Constraints written directly after a column definition.
+    pub fn add_column(&mut self, idx: usize, col: &ColumnDef) {
+        if col.unique {
+            self.unique.push((None, vec![idx]));
+        }
+        if let Some(fk) = &col.references {
+            self.foreign_keys.push(ForeignKeyConstraint {
+                columns: vec![idx],
+                ref_table: fk.table.clone(),
+                ref_columns: fk.column.iter().cloned().collect(),
+                on_delete: fk.on_delete,
+                on_update: fk.on_update,
+            });
+        }
+        self.checks.extend(col.check_expr.clone());
+    }
+
+    /// Primary keys are up to the caller.
+    pub fn add_table_constraint(
+        &mut self,
+        columns: &[ColumnDef],
+        tc: TableConstraint,
+    ) -> SqlResult<()> {
+        match tc {
+            TableConstraint::PrimaryKey(_) => {}
+            TableConstraint::Unique {
+                name,
+                columns: cols,
+            } => self.unique.push((name, column_positions(columns, &cols)?)),
+            TableConstraint::ForeignKey {
+                columns: cols,
+                ref_table,
+                ref_columns,
+                on_delete,
+                on_update,
+                ..
+            } => self.foreign_keys.push(ForeignKeyConstraint {
+                columns: column_positions(columns, &cols)?,
+                ref_table,
+                ref_columns,
+                on_delete,
+                on_update,
+            }),
+            TableConstraint::Check { expr, .. } => self.checks.push(expr),
+        }
+        Ok(())
     }
 }
 

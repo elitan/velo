@@ -1,0 +1,278 @@
+//! Row locks, cancellation, timeouts, and subqueries.
+
+mod common;
+
+use std::sync::mpsc;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use common::*;
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+const JOBS: &str = "CREATE TABLE jobs (id INT PRIMARY KEY, state TEXT);
+     INSERT INTO jobs VALUES (1, 'new'), (2, 'new'), (3, 'new'), (4, 'new');";
+
+#[test]
+fn for_update_blocks_writers_until_commit() {
+    let st = store();
+    let mut a = sess(&st);
+    run(
+        &mut a,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 0);",
+    );
+    run(&mut a, "BEGIN; SELECT * FROM t WHERE id = 1 FOR UPDATE;");
+    std::thread::scope(|sc| {
+        let (tx, rx) = mpsc::channel();
+        let st = &st;
+        sc.spawn(move || {
+            let mut b = sess(st);
+            run(&mut b, "UPDATE t SET n = n + 1 WHERE id = 1;");
+            tx.send(()).unwrap();
+        });
+        // Longer than the two seconds after which waiting used to fail as a "deadlock".
+        assert!(rx.recv_timeout(ms(2_300)).is_err(), "the update must wait");
+        run(&mut a, "UPDATE t SET n = 10 WHERE id = 1; COMMIT;");
+        rx.recv_timeout(ms(5_000)).unwrap();
+    });
+    assert_eq!(q(&mut a, "SELECT n FROM t"), "11");
+}
+
+#[test]
+fn read_modify_write_with_for_update_loses_nothing() {
+    let st = store();
+    run(
+        &mut sess(&st),
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 0);",
+    );
+    parallel(&st, 4, |_, s| {
+        for _ in 0..50 {
+            run(s, "BEGIN");
+            let n: i64 = q(s, "SELECT n FROM t WHERE id = 1 FOR UPDATE")
+                .parse()
+                .unwrap();
+            run(s, &format!("UPDATE t SET n = {} WHERE id = 1", n + 1));
+            run(s, "COMMIT");
+        }
+    });
+    assert_eq!(q(&mut sess(&st), "SELECT n FROM t"), "200");
+}
+
+#[test]
+fn skip_locked_and_nowait() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(&mut a, JOBS);
+    let next = "SELECT id FROM jobs WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED";
+    run(&mut a, "BEGIN");
+    run(&mut b, "BEGIN");
+    assert_eq!(q(&mut a, next), "1");
+    assert_eq!(
+        q(&mut a, next),
+        "1",
+        "a transaction does not skip its own locks"
+    );
+    assert_eq!(q(&mut b, next), "2");
+    let all = "SELECT * FROM jobs j ORDER BY id DESC OFFSET 1 FOR NO KEY UPDATE OF j SKIP LOCKED";
+    assert_eq!(q(&mut b, all), "3|new;2|new");
+    run(&mut b, "ROLLBACK");
+    assert_eq!(
+        code(&mut b, "SELECT * FROM jobs FOR UPDATE NOWAIT"),
+        "55P03"
+    );
+    assert_eq!(
+        q(&mut b, "SELECT id FROM jobs WHERE id = 4 FOR SHARE NOWAIT"),
+        "4"
+    );
+    run(&mut b, "SET lock_timeout = '50ms'");
+    assert_eq!(
+        code(&mut b, "UPDATE jobs SET state = 'x' WHERE id = 1"),
+        "55P03"
+    );
+    // The usual one-statement queue pop.
+    let pop = "UPDATE jobs SET state = 'done' WHERE id =
+               (SELECT id FROM jobs WHERE state = 'new' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
+               RETURNING id";
+    assert_eq!(q(&mut b, pop), "2");
+    assert_eq!(q(&mut b, pop), "3");
+    run(&mut a, "COMMIT");
+    assert_eq!(q(&mut b, pop), "1");
+}
+
+#[test]
+fn queue_workers_never_take_the_same_job() {
+    let st = store();
+    run(
+        &mut sess(&st),
+        "CREATE TABLE jobs (id INT PRIMARY KEY, runs INT DEFAULT 0);
+         INSERT INTO jobs (id) SELECT g FROM generate_series(1, 120) g;",
+    );
+    parallel(&st, 4, |t, s| {
+        loop {
+            if t % 2 == 0 {
+                run(s, "BEGIN");
+                let id = q(s, "SELECT id FROM jobs WHERE runs = 0 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED");
+                if !id.is_empty() {
+                    run(s, &format!("UPDATE jobs SET runs = runs + 1 WHERE id = {id}"));
+                }
+                run(s, "COMMIT");
+                if id.is_empty() {
+                    break;
+                }
+            } else if q(s, "UPDATE jobs SET runs = runs + 1 WHERE id IN (SELECT id FROM jobs WHERE runs = 0 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id").is_empty() {
+                break;
+            }
+        }
+    });
+    let mut s = sess(&st);
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT count(*), max(runs) FROM jobs WHERE runs > 1"
+        ),
+        "0|NULL"
+    );
+}
+
+#[test]
+fn for_update_is_rejected_where_it_cannot_lock() {
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, JOBS);
+    run(
+        &mut s,
+        "CREATE TABLE nokey (a INT); CREATE VIEW v AS SELECT * FROM jobs;",
+    );
+    for sql in [
+        "SELECT count(*) FROM jobs FOR UPDATE",
+        "SELECT DISTINCT state FROM jobs FOR UPDATE",
+        "SELECT * FROM nokey FOR UPDATE",
+        "SELECT * FROM v FOR UPDATE",
+        "SELECT 1 UNION SELECT 2 FOR UPDATE",
+        "SELECT * FROM jobs@main FOR UPDATE",
+    ] {
+        assert_eq!(code(&mut s, sql), "0A000", "{sql}");
+    }
+    assert_eq!(code(&mut s, "SELECT * FROM jobs FOR UPDATE OF x"), "42P01");
+    assert_eq!(code(&mut s, "SELECT * FROM jobs FOR NOTHING"), "42601");
+    let joined =
+        "SELECT a.id, b.id FROM jobs a LEFT JOIN jobs b ON b.id = a.id + 3 ORDER BY 1 FOR UPDATE";
+    assert_eq!(q(&mut s, joined), "1|4;2|NULL;3|NULL;4|NULL");
+}
+
+#[test]
+fn deadlocks_are_detected_and_only_one_side_fails() {
+    let st = store();
+    run(&mut sess(&st), JOBS);
+    let failed = std::sync::atomic::AtomicUsize::new(0);
+    let gate = std::sync::Barrier::new(3);
+    let start = Instant::now();
+    parallel(&st, 3, |t, s| {
+        let sql = |id: usize| format!("UPDATE jobs SET state = 's{t}' WHERE id = {}", id % 3 + 1);
+        run(s, "BEGIN");
+        run(s, &sql(t));
+        gate.wait();
+        match code(s, &sql(t + 1)) {
+            "ok" => run(s, "COMMIT"),
+            other => {
+                assert_eq!(other, "40P01");
+                failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                run(s, "ROLLBACK");
+            }
+        }
+    });
+    assert_eq!(failed.into_inner(), 1);
+    assert!(start.elapsed() < ms(1_500));
+}
+
+#[test]
+fn statements_can_be_cancelled_and_time_out() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t SELECT g FROM generate_series(1, 3000) g;",
+    );
+    let slow = [
+        "SELECT count(*) FROM t a JOIN t b ON a.id <> b.id JOIN t c ON a.id <> c.id",
+        "SELECT count(*) FROM t a WHERE (SELECT count(*) FROM t b WHERE b.id <> a.id AND EXISTS (SELECT 1 FROM t c WHERE c.id = b.id + a.id)) > 5",
+    ];
+    for sql in slow {
+        run(&mut s, "SET statement_timeout = '100ms'");
+        let start = Instant::now();
+        assert_eq!(code(&mut s, sql), "57014", "{sql}");
+        assert!(start.elapsed() < ms(3_000), "{sql}: {:?}", start.elapsed());
+        run(&mut s, "SET statement_timeout = 0");
+
+        let handle = s.interrupt();
+        handle.cancel(); // nothing is running: ignored
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                sleep(ms(100));
+                handle.cancel();
+            });
+            assert_eq!(code(&mut s, sql), "57014", "{sql}");
+        });
+        assert_eq!(q(&mut s, "SELECT count(*) FROM t"), "3000");
+    }
+    assert_eq!(code(&mut s, "SET statement_timeout = 'soon'"), "22023");
+}
+
+#[test]
+fn subqueries_run_once_unless_they_use_the_outer_row() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT);
+         INSERT INTO t SELECT x, x % 3 FROM generate_series(1, 40) x;",
+    );
+    // 40^12 row visits if every level ran again for every row.
+    let mut sql = "SELECT 1 FROM t".to_string();
+    for _ in 0..12 {
+        sql = format!("SELECT 1 FROM t WHERE EXISTS ({sql})");
+    }
+    let start = Instant::now();
+    assert_eq!(q(&mut s, &format!("SELECT count(*) FROM ({sql}) x")), "40");
+    assert!(start.elapsed() < ms(2_000), "{:?}", start.elapsed());
+
+    let cases = [
+        // Uses the row one, or two, levels up.
+        (
+            "SELECT count(*) FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.id = a.id + 38)",
+            "2",
+        ),
+        (
+            "SELECT count(*) FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.id = 1 AND EXISTS (SELECT 1 FROM t c WHERE c.id = a.id + 39))",
+            "1",
+        ),
+        // An inner column hides the outer one of the same name.
+        (
+            "SELECT count(*) FROM t WHERE id IN (SELECT g FROM t WHERE id < 3)",
+            "2",
+        ),
+        (
+            "SELECT count(*) FROM t a WHERE a.id = (SELECT max(b.id) FROM t b WHERE b.g = a.g)",
+            "3",
+        ),
+    ];
+    for (sql, want) in cases {
+        assert_eq!(q(&mut s, sql), want, "{sql}");
+    }
+    assert_eq!(code(&mut s, "SELECT (SELECT id FROM t)"), "21000");
+    assert_eq!(
+        code(&mut s, "SELECT * FROM t WHERE id = (SELECT nope FROM t)"),
+        "42703"
+    );
+
+    run(
+        &mut s,
+        "DELETE FROM t WHERE id IN (SELECT id FROM t WHERE g = 0);
+         DELETE FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.g = a.g AND b.id < a.id);
+         UPDATE t SET g = (SELECT max(id) FROM t) + g;
+         INSERT INTO t VALUES ((SELECT max(id) + 1 FROM t), 0);",
+    );
+    assert_eq!(q(&mut s, "SELECT * FROM t ORDER BY id"), "1|3;2|4;3|0");
+}

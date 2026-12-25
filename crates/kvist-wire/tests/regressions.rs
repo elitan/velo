@@ -18,6 +18,10 @@ struct Server {
 }
 
 async fn start() -> Server {
+    start_with(|s| s).await
+}
+
+async fn start_with(configure: impl FnOnce(PgWireServer) -> PgWireServer) -> Server {
     let store = KvistStore::open_with_io(
         Arc::new(SimIo::new()),
         Arc::new(SimIo::new()),
@@ -28,7 +32,7 @@ async fn start() -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, mut rx) = watch::channel(false);
-    let srv = PgWireServer::new(store.clone());
+    let srv = configure(PgWireServer::new(store.clone()));
     tokio::spawn(async move { srv.serve_listener(listener, &mut rx).await });
     Server {
         port,
@@ -39,16 +43,28 @@ async fn start() -> Server {
 
 struct Raw(TcpStream);
 
+/// Send a message that has no type byte.
+async fn send_untyped(port: u16, code: i32, body: &[u8]) -> TcpStream {
+    let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut msg = (body.len() as i32 + 8).to_be_bytes().to_vec();
+    msg.extend(code.to_be_bytes());
+    msg.extend(body);
+    c.write_all(&msg).await.unwrap();
+    c
+}
+
 impl Raw {
     async fn connect(port: u16) -> Self {
-        let mut c = Raw(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
-        let mut body = 196_608i32.to_be_bytes().to_vec();
-        body.extend_from_slice(b"user\0postgres\0database\0postgres\0\0");
-        let mut msg = (body.len() as i32 + 4).to_be_bytes().to_vec();
-        msg.extend(body);
-        c.0.write_all(&msg).await.unwrap();
-        c.until(b'Z').await;
-        c
+        Self::connect_with(port, b"").await.0
+    }
+
+    /// Also returns the body of the `BackendKeyData` message.
+    async fn connect_with(port: u16, params: &[u8]) -> (Self, Vec<u8>) {
+        let body = [b"user\0postgres\0database\0postgres\0", params, b"\0"].concat();
+        let mut c = Raw(send_untyped(port, 196_608, &body).await);
+        let msgs = c.until(b'Z').await;
+        let key = msgs.into_iter().find(|m| m.0 == b'K').unwrap().1;
+        (c, key)
     }
 
     async fn send(&mut self, kind: u8, body: &[u8]) {
@@ -206,4 +222,81 @@ async fn listener_stops_when_the_shutdown_sender_is_dropped() {
         .await
         .expect("must not spin forever")
         .unwrap();
+}
+
+const SLOW: &str = "SELECT count(*) FROM t a JOIN t b ON a.id <> b.id JOIN t c ON a.id <> c.id";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_requests_stop_the_running_query() {
+    let srv = start().await;
+    let (mut c, key) = Raw::connect_with(srv.port, b"").await;
+    let fill = "CREATE TABLE t (id INT PRIMARY KEY);
+                INSERT INTO t SELECT g FROM generate_series(1, 3000) g";
+    assert_eq!(c.query(fill).await.0, None);
+
+    let mut wrong = key.clone();
+    wrong[7] ^= 1;
+    let port = srv.port;
+    let cancel = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for k in [wrong, key] {
+            // The server closes the connection once the request is handled.
+            let mut s = send_untyped(port, 80_877_102, &k).await;
+            let _ = s.read(&mut [0u8; 1]).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    let start = std::time::Instant::now();
+    assert_eq!(c.query(SLOW).await, (Some("57014".into()), b'I'));
+    assert!(start.elapsed() >= Duration::from_millis(400), "wrong key");
+    cancel.await.unwrap();
+    assert_eq!(c.query("SELECT 1").await, (None, b'I'));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeouts_can_be_set_when_connecting() {
+    let srv = start().await;
+    for params in [
+        &b"statement_timeout\x00100\0"[..],
+        b"options\0-c statement_timeout=100ms\0",
+    ] {
+        let (mut c, _) = Raw::connect_with(srv.port, params).await;
+        let fill = "CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY); TRUNCATE t";
+        assert_eq!(c.query(fill).await.0, None);
+        for i in 0..3 {
+            let sql = format!("INSERT INTO t SELECT g + {i}000 FROM generate_series(1, 1000) g");
+            assert_eq!(c.query(&sql).await.0, None);
+        }
+        assert_eq!(c.query(SLOW).await.0, Some("57014".into()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clients_that_never_log_in_are_disconnected() {
+    let srv = start_with(|s| s.with_login_timeout(Duration::from_millis(100))).await;
+    let mut idle = TcpStream::connect(("127.0.0.1", srv.port)).await.unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(5), idle.read_u8()).await;
+    assert!(read.expect("must be disconnected").is_err());
+
+    // The limit is only for logging in.
+    let mut c = Raw::connect(srv.port).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(c.query("SELECT 1").await, (None, b'I'));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_point_lookup_for_update_takes_the_lock() {
+    let srv = start().await;
+    let (mut a, mut b) = (Raw::connect(srv.port).await, Raw::connect(srv.port).await);
+    let fill = "CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'x')";
+    assert_eq!(a.query(fill).await.0, None);
+    a.query("BEGIN").await;
+    a.send(b'P', b"\0SELECT v FROM t WHERE id = 1 FOR UPDATE\0\0\0")
+        .await;
+    a.send(b'B', b"\0\0\0\0\0\0\0\0").await;
+    a.send(b'E', b"\0\0\0\0\0").await;
+    a.send(b'S', b"").await;
+    assert_eq!(a.ready().await.0, None);
+    let sql = "SELECT * FROM t WHERE id = 1 FOR UPDATE NOWAIT";
+    assert_eq!(b.query(sql).await.0, Some("55P03".into()));
 }

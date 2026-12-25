@@ -4,13 +4,20 @@
 //! branch head, [`WriteSet::still_valid`] checks that nothing it depends on has changed.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-use kvist_store::{DiffEntry, KvOp, KvistStore, ReadSnapshot, RowLockGuard, WriteBatch};
+use kvist_store::{
+    DiffEntry, KvOp, KvistStore, ReadSnapshot, RowLockGuard, WriteBatch, next_prefix,
+};
 
-use crate::catalog::{PREFIX_ROW, PREFIX_VEC, decode_u64, encode_u64, is_counter_key};
+use crate::catalog::{
+    KvView, PREFIX_ROW, PREFIX_VEC, decode_u64, encode_row_key, encode_u64, is_counter_key,
+    row_key_table_id,
+};
 use crate::error::SqlResult;
+use crate::interrupt::Locker;
+use crate::types::{Value, decode_row};
 
 /// Row locks only avoid needless retries and aborts; correctness comes from `still_valid`.
 /// Bulk writes skip them.
@@ -27,6 +34,26 @@ pub(crate) struct Effects {
     pub unique: Vec<Vec<u8>>,
     /// Ids of tables that were read completely (DDL): none of their rows may change.
     pub scanned: Vec<u32>,
+    /// Row key or `unique index | value` prefixes of referenced rows, which must keep existing.
+    pub parents: Vec<Vec<u8>>,
+    /// Foreign keys to rows that are being deleted or re-keyed: no new references may appear.
+    pub children: Vec<ChildRef>,
+}
+
+/// Rows of table `table_id` whose `columns` hold one of `keys` (see [`ChildRef::matches`]).
+pub(crate) struct ChildRef {
+    pub table_id: u32,
+    pub columns: Vec<usize>,
+    pub keys: HashSet<Vec<u8>>,
+}
+
+impl ChildRef {
+    fn matches(&self, row: &[Value]) -> bool {
+        let vals: Vec<Value> = (self.columns.iter())
+            .map(|&c| row.get(c).cloned().unwrap_or(Value::Null))
+            .collect();
+        self.keys.contains(&encode_row_key(0, &vals))
+    }
 }
 
 /// Everything one statement wrote, with the snapshot it was computed from.
@@ -35,6 +62,8 @@ pub(crate) struct WriteSet {
     keys: BTreeSet<Vec<u8>>,
     unique: BTreeSet<Vec<u8>>,
     scanned: Vec<u32>,
+    parents: BTreeSet<Vec<u8>>,
+    children: Vec<ChildRef>,
 }
 
 impl WriteSet {
@@ -55,14 +84,28 @@ impl WriteSet {
             keys,
             unique: effects.unique.into_iter().collect(),
             scanned: effects.scanned,
+            parents: effects.parents.into_iter().collect(),
+            children: effects.children,
+        }
+    }
+
+    /// Rows that were locked but not written: they must not change either.
+    pub fn locked_rows(snapshot: Arc<ReadSnapshot>, keys: BTreeSet<Vec<u8>>) -> Self {
+        Self {
+            snapshot,
+            keys,
+            unique: BTreeSet::new(),
+            scanned: Vec::new(),
+            parents: BTreeSet::new(),
+            children: Vec::new(),
         }
     }
 
     /// Lock everything this write set touches, in key order. Locks already in `held` are kept.
-    pub fn lock(&self, store: &KvistStore, branch: &str, held: &mut LockSet) -> SqlResult<()> {
+    pub fn lock(&self, locker: &Locker<'_>, held: &mut LockSet) -> SqlResult<()> {
         for key in self.lock_keys() {
             if let Entry::Vacant(e) = held.entry(key) {
-                let guard = store.lock_row(branch, e.key())?;
+                let guard = locker.lock(e.key())?;
                 e.insert(guard);
             }
         }
@@ -104,16 +147,49 @@ impl WriteSet {
                 return Ok(false);
             }
         }
-        if !self.scanned.is_empty() {
-            let (diffs, _) = store.diff_commits(base.commit_id(), head.commit_id())?;
-            let changed = diffs.iter().any(|d| {
-                crate::catalog::row_key_table_id(diff_key(d))
-                    .is_some_and(|tid| self.scanned.contains(&tid))
-            });
-            return Ok(!changed);
+        for prefix in &self.parents {
+            // A parent inserted by this very transaction is on neither side.
+            if exists(base, prefix)? && !exists(head, prefix)? {
+                return Ok(false);
+            }
+        }
+        if self.scanned.is_empty() && self.children.is_empty() {
+            return Ok(true);
+        }
+        let (diffs, _) = store.diff_commits(base.commit_id(), head.commit_id())?;
+        for d in &diffs {
+            let Some(tid) = row_key_table_id(diff_key(d)) else {
+                continue;
+            };
+            if self.scanned.contains(&tid) {
+                return Ok(false);
+            }
+            let (DiffEntry::Added { value: new, .. } | DiffEntry::Modified { new_value: new, .. }) =
+                d
+            else {
+                continue;
+            };
+            let mut refs = self
+                .children
+                .iter()
+                .filter(|c| c.table_id == tid)
+                .peekable();
+            if refs.peek().is_some() {
+                let row = decode_row(new)?;
+                if refs.any(|c| c.matches(&row)) {
+                    return Ok(false);
+                }
+            }
         }
         Ok(true)
     }
+}
+
+fn exists(snap: &ReadSnapshot, prefix: &[u8]) -> SqlResult<bool> {
+    let end = next_prefix(prefix);
+    Ok(!snap
+        .kv_range_limit(Some(prefix), end.as_deref(), Some(1))?
+        .is_empty())
 }
 
 /// Never move a counter backwards when several writers commit out of order.

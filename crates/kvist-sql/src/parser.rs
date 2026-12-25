@@ -211,10 +211,12 @@ impl Parser {
                     break;
                 }
             }
+            let mut cascade = false;
             while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
+                cascade |= self.is_kw_at(0, "CASCADE");
                 self.next();
             }
-            return Ok(Statement::Truncate { tables });
+            return Ok(Statement::Truncate { tables, cascade });
         }
         if self.eat_kw("COPY") {
             let (_, table) = self.parse_object_name()?;
@@ -736,32 +738,7 @@ impl Parser {
             } else {
                 Vec::new()
             };
-            let mut on_delete = ForeignKeyAction::NoAction;
-            let mut on_update = ForeignKeyAction::NoAction;
-            while self.eat_kw("ON") {
-                let is_del = self.eat_kw("DELETE");
-                let is_upd = if !is_del {
-                    self.eat_kw("UPDATE")
-                } else {
-                    false
-                };
-                let act = if self.eat_kw("CASCADE") {
-                    ForeignKeyAction::Cascade
-                } else if self.eat_kw("RESTRICT") {
-                    ForeignKeyAction::Restrict
-                } else if self.eat_kw("SET") {
-                    let _ = self.eat_kw("NULL") || self.eat_kw("DEFAULT");
-                    ForeignKeyAction::SetNull
-                } else {
-                    let _ = self.eat_kw("NO") && self.eat_kw("ACTION");
-                    ForeignKeyAction::NoAction
-                };
-                if is_del {
-                    on_delete = act;
-                } else if is_upd {
-                    on_update = act;
-                }
-            }
+            let (on_delete, on_update) = self.parse_fk_actions()?;
             Ok(TableConstraint::ForeignKey {
                 name,
                 columns: cols,
@@ -781,6 +758,38 @@ impl Parser {
                 self.peek()
             )))
         }
+    }
+
+    /// `[ON DELETE action] [ON UPDATE action]`
+    fn parse_fk_actions(&mut self) -> SqlResult<(ForeignKeyAction, ForeignKeyAction)> {
+        let mut on_delete = ForeignKeyAction::NoAction;
+        let mut on_update = ForeignKeyAction::NoAction;
+        while self.eat_kw("ON") {
+            let slot = if self.eat_kw("DELETE") {
+                &mut on_delete
+            } else {
+                self.expect_kw("UPDATE")?;
+                &mut on_update
+            };
+            *slot = if self.eat_kw("CASCADE") {
+                ForeignKeyAction::Cascade
+            } else if self.eat_kw("RESTRICT") {
+                ForeignKeyAction::Restrict
+            } else if self.eat_kw("SET") {
+                if self.eat_kw("DEFAULT") {
+                    return Err(SqlError::feature_not_supported(
+                        "foreign key action SET DEFAULT is not supported",
+                    ));
+                }
+                self.expect_kw("NULL")?;
+                ForeignKeyAction::SetNull
+            } else {
+                self.expect_kw("NO")?;
+                self.expect_kw("ACTION")?;
+                ForeignKeyAction::NoAction
+            };
+        }
+        Ok((on_delete, on_update))
     }
 
     fn parse_column_def(&mut self) -> SqlResult<ColumnDef> {
@@ -820,36 +829,11 @@ impl Parser {
                 let ref_col = if self.eat(&Token::LParen) {
                     let c = self.parse_ident()?;
                     self.expect(&Token::RParen)?;
-                    c
+                    Some(c)
                 } else {
-                    "id".into()
+                    None
                 };
-                let mut on_delete = ForeignKeyAction::NoAction;
-                let mut on_update = ForeignKeyAction::NoAction;
-                while self.eat_kw("ON") {
-                    let is_del = self.eat_kw("DELETE");
-                    let is_upd = if !is_del {
-                        self.eat_kw("UPDATE")
-                    } else {
-                        false
-                    };
-                    let act = if self.eat_kw("CASCADE") {
-                        ForeignKeyAction::Cascade
-                    } else if self.eat_kw("RESTRICT") {
-                        ForeignKeyAction::Restrict
-                    } else if self.eat_kw("SET") {
-                        let _ = self.eat_kw("NULL") || self.eat_kw("DEFAULT");
-                        ForeignKeyAction::SetNull
-                    } else {
-                        let _ = self.eat_kw("NO") && self.eat_kw("ACTION");
-                        ForeignKeyAction::NoAction
-                    };
-                    if is_del {
-                        on_delete = act;
-                    } else if is_upd {
-                        on_update = act;
-                    }
-                }
+                let (on_delete, on_update) = self.parse_fk_actions()?;
                 references = Some(ForeignKeyRef {
                     table: ref_table,
                     column: ref_col,
@@ -1023,14 +1007,13 @@ impl Parser {
                 let (_, next_name) = self.parse_object_name()?;
                 names.push(next_name);
             }
-            let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
-            if names.len() == 1 {
-                return Ok(Statement::DropTable {
-                    name: names.pop().unwrap(),
-                    if_exists,
-                });
-            }
-            return Ok(Statement::DropTables { names, if_exists });
+            let cascade = self.eat_kw("CASCADE");
+            let _ = !cascade && self.eat_kw("RESTRICT");
+            return Ok(Statement::DropTables {
+                names,
+                if_exists,
+                cascade,
+            });
         }
         if self.eat_kw("INDEX") {
             let if_exists = self.parse_if_exists()?;
@@ -1071,22 +1054,23 @@ impl Parser {
         let _ = self.parse_if_exists()?;
         let (_, name) = self.parse_object_name()?;
         if self.eat_kw("ADD") {
-            if self.eat_kw("CONSTRAINT") {
-                let _cname = self.parse_ident()?;
-            }
-            if self.eat_kw("PRIMARY") {
-                self.expect_kw("KEY")?;
-                let cols = self.parse_ident_list()?;
-                return Ok(Statement::AlterTable {
-                    name,
-                    action: AlterTableAction::AddPrimaryKey(cols),
-                });
+            let constraint = ["CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK"];
+            if constraint.iter().any(|k| self.is_kw_at(0, k)) {
+                let action = match self.parse_table_constraint()? {
+                    TableConstraint::PrimaryKey(cols) => AlterTableAction::AddPrimaryKey(cols),
+                    other => AlterTableAction::AddConstraint(other),
+                };
+                return Ok(Statement::AlterTable { name, action });
             }
             let _ = self.eat_kw("COLUMN");
-            let col = self.parse_column_def()?;
+            let if_not_exists = self.parse_if_not_exists()?;
+            let column = self.parse_column_def()?;
             return Ok(Statement::AlterTable {
                 name,
-                action: AlterTableAction::AddColumn(col),
+                action: AlterTableAction::AddColumn {
+                    column,
+                    if_not_exists,
+                },
             });
         }
         if self.eat_kw("DROP") {
@@ -1159,16 +1143,24 @@ impl Parser {
 
         let on_conflict = if self.eat_kw("ON") {
             self.expect_kw("CONFLICT")?;
-            let target_columns = if matches!(self.peek(), Token::LParen) {
-                self.parse_ident_list()?
+            let target = if matches!(self.peek(), Token::LParen) {
+                ConflictTarget::Columns(self.parse_ident_list()?)
+            } else if self.eat_kw("ON") {
+                self.expect_kw("CONSTRAINT")?;
+                ConflictTarget::Constraint(self.parse_ident()?)
             } else {
-                Vec::new()
+                ConflictTarget::Any
             };
             self.expect_kw("DO")?;
             let action = if self.eat_kw("NOTHING") {
                 OnConflictAction::DoNothing
             } else {
                 self.expect_kw("UPDATE")?;
+                if matches!(target, ConflictTarget::Any) {
+                    return Err(SqlError::syntax(
+                        "ON CONFLICT DO UPDATE requires inference specification or constraint name",
+                    ));
+                }
                 self.expect_kw("SET")?;
                 let assignments = self.parse_assignments()?;
                 let where_clause = if self.eat_kw("WHERE") {
@@ -1181,10 +1173,7 @@ impl Parser {
                     where_clause,
                 }
             };
-            Some(OnConflict {
-                target_columns,
-                action,
-            })
+            Some(OnConflict { target, action })
         } else {
             None
         };
@@ -1317,6 +1306,7 @@ impl Parser {
 
         let mut limit = None;
         let mut offset = None;
+        let mut locking = None;
         loop {
             if self.eat_kw("LIMIT") {
                 if self.eat_kw("ALL") {
@@ -1328,11 +1318,33 @@ impl Parser {
                 offset = Some(self.parse_expr()?);
                 let _ = self.eat_kw("ROW") || self.eat_kw("ROWS");
             } else if self.eat_kw("FOR") {
-                let _ = self.eat_kw("UPDATE")
-                    || self.eat_kw("SHARE")
-                    || (self.eat_kw("NO") && self.eat_kw("KEY") && self.eat_kw("UPDATE"))
-                    || (self.eat_kw("KEY") && self.eat_kw("SHARE"));
-                let _ = self.eat_kw("NOWAIT") || (self.eat_kw("SKIP") && self.eat_kw("LOCKED"));
+                if self.eat_kw("NO") {
+                    self.expect_kw("KEY")?;
+                    self.expect_kw("UPDATE")?;
+                } else if self.eat_kw("KEY") || !self.eat_kw("UPDATE") {
+                    self.expect_kw("SHARE")?;
+                }
+                let mut of = Vec::new();
+                if self.eat_kw("OF") {
+                    of.push(self.parse_ident()?);
+                    while self.eat(&Token::Comma) {
+                        of.push(self.parse_ident()?);
+                    }
+                }
+                let wait = if self.eat_kw("NOWAIT") {
+                    LockWait::NoWait
+                } else if self.eat_kw("SKIP") {
+                    self.expect_kw("LOCKED")?;
+                    LockWait::SkipLocked
+                } else {
+                    LockWait::Wait
+                };
+                if locking.is_some() {
+                    return Err(SqlError::feature_not_supported(
+                        "more than one FOR UPDATE / FOR SHARE clause is not supported",
+                    ));
+                }
+                locking = Some(Locking { of, wait });
             } else {
                 break;
             }
@@ -1344,6 +1356,8 @@ impl Parser {
             order_by,
             limit,
             offset,
+            locking,
+            id: QueryId::default(),
         })
     }
 
@@ -1470,7 +1484,7 @@ impl Parser {
                         Some(self.parse_ident()?)
                     } else {
                         self.parse_optional_alias(&[
-                            "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET",
+                            "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "FOR", "OFFSET",
                             "UNION", "ON", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS",
                             "INTO",
                         ])?
@@ -1495,7 +1509,7 @@ impl Parser {
                 let query = self.parse_query()?;
                 self.expect(&Token::RParen)?;
                 let alias = self.parse_optional_alias(&[
-                    "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "JOIN",
+                    "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "JOIN", "FOR",
                     "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "ON",
                 ])?;
                 return Ok(TableFactor::Subquery {
@@ -1566,6 +1580,8 @@ impl Parser {
                 order_by: Vec::new(),
                 limit: None,
                 offset: None,
+                locking: None,
+                id: QueryId::default(),
             };
             return Ok(TableFactor::Subquery {
                 query: Box::new(synth),
@@ -1585,8 +1601,8 @@ impl Parser {
             };
             self.expect(&Token::RParen)?;
             let alias = self.parse_optional_alias(&[
-                "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "JOIN", "INNER",
-                "LEFT", "RIGHT", "FULL", "CROSS", "ON",
+                "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "JOIN", "FOR",
+                "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "ON",
             ])?;
             return Ok(TableFactor::GenerateSeries {
                 start,
@@ -1614,6 +1630,7 @@ impl Parser {
             "GROUP",
             "HAVING",
             "ORDER",
+            "FOR",
             "LIMIT",
             "OFFSET",
             "UNION",

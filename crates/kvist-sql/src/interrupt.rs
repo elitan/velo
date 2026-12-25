@@ -1,0 +1,148 @@
+//! Statement cancellation: client cancel requests, `statement_timeout`, and `lock_timeout`.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use kvist_store::{KvistStore, RowLockGuard};
+
+use crate::error::{SqlError, SqlResult};
+
+/// Rows processed between two looks at the clock.
+const CHECK_EVERY: u32 = 1_024;
+
+/// Stops the running statement of a session from another thread.
+#[derive(Default)]
+pub struct Interrupt {
+    /// A statement is running. Guards against a late cancel hitting the next statement.
+    running: Mutex<bool>,
+    cancelled: AtomicBool,
+    /// Milliseconds since `epoch()`, 0 = none.
+    deadline: AtomicU64,
+    /// Milliseconds, 0 = wait forever.
+    lock_timeout: AtomicU64,
+}
+
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn now_ms() -> u64 {
+    epoch().elapsed().as_millis() as u64
+}
+
+impl Interrupt {
+    /// Cancel the running statement, if any.
+    pub fn cancel(&self) {
+        let running = self.running.lock().unwrap();
+        if *running {
+            self.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn start(&self, statement_timeout: u64, lock_timeout: u64) {
+        let deadline = match statement_timeout {
+            0 => 0,
+            t => now_ms().saturating_add(t).max(1),
+        };
+        self.deadline.store(deadline, Ordering::Relaxed);
+        self.lock_timeout.store(lock_timeout, Ordering::Relaxed);
+        *self.running.lock().unwrap() = true;
+    }
+
+    pub(crate) fn finish(&self) {
+        let mut running = self.running.lock().unwrap();
+        *running = false;
+        self.cancelled.store(false, Ordering::Relaxed);
+        self.deadline.store(0, Ordering::Relaxed);
+    }
+
+    /// Fails if the running statement has to stop.
+    pub(crate) fn check(&self) -> SqlResult<()> {
+        let stop = |why: &str| {
+            Err(SqlError::Pg {
+                code: "57014",
+                message: format!("canceling statement due to {why}"),
+            })
+        };
+        if self.cancelled.load(Ordering::Relaxed) {
+            return stop("user request");
+        }
+        match self.deadline.load(Ordering::Relaxed) {
+            0 => Ok(()),
+            d if now_ms() < d => Ok(()),
+            _ => stop("statement timeout"),
+        }
+    }
+
+    /// Cheap version of `check` for loops over rows.
+    #[inline]
+    pub(crate) fn tick(&self) -> SqlResult<()> {
+        thread_local!(static ROWS: Cell<u32> = const { Cell::new(0) });
+        let n = ROWS.get().wrapping_add(1);
+        ROWS.set(n);
+        if n.is_multiple_of(CHECK_EVERY) {
+            self.check()
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Takes row locks for one session.
+pub(crate) struct Locker<'a> {
+    pub store: &'a KvistStore,
+    pub branch: &'a str,
+    pub owner: u64,
+    pub interrupt: &'a Interrupt,
+}
+
+impl Locker<'_> {
+    pub fn lock(&self, key: &[u8]) -> SqlResult<RowLockGuard> {
+        let start = Instant::now();
+        let timeout = match self.interrupt.lock_timeout.load(Ordering::Relaxed) {
+            0 => Duration::MAX,
+            ms => Duration::from_millis(ms),
+        };
+        self.store.lock_row(self.branch, key, self.owner, || {
+            self.interrupt.check()?;
+            if start.elapsed() >= timeout {
+                return Err(SqlError::Pg {
+                    code: "55P03",
+                    message: "canceling statement due to lock timeout".into(),
+                });
+            }
+            Ok(())
+        })
+    }
+
+    pub fn try_lock(&self, key: &[u8]) -> Option<RowLockGuard> {
+        self.store.try_lock_row(self.branch, key, self.owner)
+    }
+}
+
+/// Parse a duration setting such as `250`, `'250ms'`, `'5s'` or `'1min'` into milliseconds.
+pub(crate) fn parse_duration_ms(name: &str, raw: &str) -> SqlResult<u64> {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("default") {
+        return Ok(0);
+    }
+    let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let unit = match s[digits..].trim() {
+        "" | "ms" => 1,
+        "s" => 1_000,
+        "min" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => 0,
+    };
+    (s[..digits].parse::<u64>().ok())
+        .filter(|_| unit > 0)
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(|| SqlError::Pg {
+            code: "22023",
+            message: format!("invalid value for parameter \"{name}\": \"{raw}\""),
+        })
+}

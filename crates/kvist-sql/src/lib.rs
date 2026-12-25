@@ -9,6 +9,8 @@ pub mod compiled;
 pub mod error;
 pub mod eval;
 pub mod executor;
+mod foreign_keys;
+mod interrupt;
 pub mod lexer;
 pub mod merge;
 pub mod multimodal;
@@ -21,6 +23,7 @@ pub mod vectorized;
 pub use catalog::{ColumnInfo, TableSchema, list_tables, load_table};
 pub use error::{SqlError, SqlResult};
 pub use executor::{QueryResult, Session};
+pub use interrupt::Interrupt;
 pub use merge::{
     SqlDiffRow, SqlMergeConflict, SqlMergeReport, compute_sql_diff, preview_sql_merge,
     sql_three_way_merge,

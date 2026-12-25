@@ -1,58 +1,9 @@
 //! Regression tests for SQL-engine correctness bugs.
 
-use std::sync::{Arc, Barrier};
+mod common;
 
-use kvist_sql::{Session, SqlError, Value};
-use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
-
-fn store() -> KvistStore {
-    KvistStore::open_with_io(
-        Arc::new(SimIo::new()),
-        Arc::new(SimIo::new()),
-        Arc::new(SystemClock),
-        StoreConfig::default(),
-    )
-    .unwrap()
-}
-
-fn sess(s: &KvistStore) -> Session {
-    Session::new(s.clone(), "main")
-}
-
-fn run(s: &mut Session, sql: &str) {
-    s.execute_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
-}
-
-/// Rows of the last statement, rendered as `a|b;c|d`.
-fn q(s: &mut Session, sql: &str) -> String {
-    let res = s.execute_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
-    res.last()
-        .unwrap()
-        .rows
-        .iter()
-        .map(|r| r.iter().map(Value::to_string).collect::<Vec<_>>().join("|"))
-        .collect::<Vec<_>>()
-        .join(";")
-}
-
-fn code(s: &mut Session, sql: &str) -> &'static str {
-    s.execute_sql(sql).map_or_else(|e| e.sqlstate(), |_| "ok")
-}
-
-/// Run `f(thread, session)` on `n` threads that start together.
-fn parallel(s: &KvistStore, n: usize, f: impl Fn(usize, &mut Session) + Send + Sync) {
-    let gate = Barrier::new(n);
-    std::thread::scope(|sc| {
-        for t in 0..n {
-            let (gate, f) = (&gate, &f);
-            sc.spawn(move || {
-                let mut se = sess(s);
-                gate.wait();
-                f(t, &mut se);
-            });
-        }
-    });
-}
+use common::*;
+use kvist_sql::SqlError;
 
 // ---- Wrong results ----
 
@@ -550,7 +501,7 @@ fn upsert_and_ddl_edge_cases() {
     run(
         &mut s,
         "CREATE TABLE p (id INT PRIMARY KEY, code TEXT UNIQUE, n INT CHECK (n >= 0));
-         CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE SET NULL);
+         CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE SET NULL ON UPDATE CASCADE);
          INSERT INTO p VALUES (1, 'a', 1), (2, 'b', 2); INSERT INTO c VALUES (1, 1);
          INSERT INTO p VALUES (1, 'z', 0) ON CONFLICT (id) DO UPDATE SET id = 9;",
     );

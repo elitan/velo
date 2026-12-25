@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use kvist_sql::catalog::{
 };
 use kvist_sql::types::{decode_row_into_mask, decode_row_single};
 use kvist_sql::{
-    ColumnInfo, DataType, Session, SqlError, Value, list_tables, load_table, parse_one,
+    ColumnInfo, DataType, Interrupt, Session, SqlError, Value, list_tables, load_table, parse_one,
 };
 use kvist_store::{CommitEvent, KvistStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -242,7 +242,34 @@ pub struct PgWireServer {
     resolver: Arc<dyn StoreResolver>,
     auth: AuthMode,
     tls: Option<TlsAcceptor>,
+    login_timeout: Duration,
     notify_tx: broadcast::Sender<NotifyMsg>,
+}
+
+/// Same as PostgreSQL's default `authentication_timeout`.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Running sessions by the key that lets a client cancel their statements.
+static CANCEL_KEYS: LazyLock<Mutex<CancelKeys>> = LazyLock::new(Mutex::default);
+
+type CancelKeys = HashMap<(i32, i32), Arc<Interrupt>>;
+
+struct CancelKey(i32, i32);
+
+impl CancelKey {
+    fn register(session: &Session) -> Self {
+        let pid = NEXT_BACKEND_PID.fetch_add(1, Ordering::Relaxed);
+        let key = Self(pid, rand::random());
+        let mut keys = CANCEL_KEYS.lock().unwrap();
+        keys.insert((key.0, key.1), session.interrupt());
+        key
+    }
+}
+
+impl Drop for CancelKey {
+    fn drop(&mut self) {
+        CANCEL_KEYS.lock().unwrap().remove(&(self.0, self.1));
+    }
 }
 
 impl PgWireServer {
@@ -256,6 +283,7 @@ impl PgWireServer {
             }),
             auth: AuthMode::Trust,
             tls: None,
+            login_timeout: LOGIN_TIMEOUT,
             notify_tx,
         }
     }
@@ -266,6 +294,7 @@ impl PgWireServer {
             resolver,
             auth: AuthMode::Trust,
             tls: None,
+            login_timeout: LOGIN_TIMEOUT,
             notify_tx,
         }
     }
@@ -292,6 +321,12 @@ impl PgWireServer {
     /// Enable TLS (`SSLRequest` -> `'S'` -> `rustls` TLS 1.3 handshake) on PostgreSQL wire connections.
     pub fn with_tls(mut self, acceptor: TlsAcceptor) -> Self {
         self.tls = Some(acceptor);
+        self
+    }
+
+    /// How long a client may take to log in before it is disconnected.
+    pub fn with_login_timeout(mut self, timeout: Duration) -> Self {
+        self.login_timeout = timeout;
         self
     }
 
@@ -332,10 +367,16 @@ impl PgWireServer {
                     let auth = self.auth.clone();
                     let tls = self.tls.clone();
                     let notify_tx = self.notify_tx.clone();
+                    let login_timeout = self.login_timeout;
                     tokio::spawn(async move {
-                        if let Err(e) =
-                            handle_connection(stream, resolver, auth, tls, notify_tx).await
-                        {
+                        let login = log_in(stream, resolver, auth, tls);
+                        let res = match tokio::time::timeout(login_timeout, login).await {
+                            Ok(Ok(Some(client))) => handle_connection(client, notify_tx).await,
+                            Ok(Ok(None)) => Ok(()),
+                            Ok(Err(e)) => Err(e),
+                            Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+                        };
+                        if let Err(e) = res {
                             debug!(%peer, error = %e, "pgwire connection closed");
                         }
                     });
@@ -379,7 +420,12 @@ fn compile_fast_pk_select(session: &Session, stmt: &Statement) -> Option<Arc<Fas
     let Statement::Query(q) = stmt else {
         return None;
     };
-    if !q.with.is_empty() || !q.order_by.is_empty() || q.limit.is_some() || q.offset.is_some() {
+    if !q.with.is_empty()
+        || !q.order_by.is_empty()
+        || q.limit.is_some()
+        || q.offset.is_some()
+        || q.locking.is_some()
+    {
         return None;
     }
     let SetExpr::Select(sel) = &q.body else {
@@ -558,15 +604,31 @@ async fn read_pg_message(
     }
 }
 
-async fn handle_connection(
+/// A client that passed authentication.
+struct Client {
+    stream: WireStream,
+    /// Bytes received but not handled yet.
+    read_buf: BytesMut,
+    session: Session,
+    user: String,
+}
+
+/// Startup and authentication. `None` if the client was turned away or only sent a cancel request.
+async fn log_in(
     tcp: TcpStream,
     resolver: Arc<dyn StoreResolver>,
     auth: AuthMode,
     tls: Option<TlsAcceptor>,
-    notify_tx: broadcast::Sender<NotifyMsg>,
-) -> std::io::Result<()> {
-    let Some((mut stream, database, user, route_token)) = read_startup(tcp, tls).await? else {
-        return Ok(());
+) -> std::io::Result<Option<Client>> {
+    let Some(Startup {
+        mut stream,
+        database,
+        user,
+        route: route_token,
+        settings,
+    }) = read_startup(tcp, tls).await?
+    else {
+        return Ok(None);
     };
 
     let mut out = BytesMut::with_capacity(4096);
@@ -581,14 +643,14 @@ async fn handle_connection(
                 &format!("password authentication failed for user \"{user}\""),
             );
             stream.write_all(&out).await?;
-            return Ok(());
+            return Ok(None);
         };
         write_auth_sasl(&mut out);
         stream.write_all(&out).await?;
         out.clear();
 
         let Some((b'p', init_body)) = read_pg_message(&mut stream, &mut read_buf).await? else {
-            return Ok(());
+            return Ok(None);
         };
         let (scram, server_first) = match ScramServerState::handle_initial(expected_pw, &init_body)
         {
@@ -596,7 +658,7 @@ async fn handle_connection(
             Err(msg) => {
                 write_error_response(&mut out, "28P01", &msg);
                 stream.write_all(&out).await?;
-                return Ok(());
+                return Ok(None);
             }
         };
         write_auth_sasl_continue(&mut out, &server_first);
@@ -604,7 +666,7 @@ async fn handle_connection(
         out.clear();
 
         let Some((b'p', final_body)) = read_pg_message(&mut stream, &mut read_buf).await? else {
-            return Ok(());
+            return Ok(None);
         };
         let server_final = match scram.handle_final(&final_body) {
             Ok(sf) => sf,
@@ -615,7 +677,7 @@ async fn handle_connection(
                     &format!("password authentication failed for user \"{user}\""),
                 );
                 stream.write_all(&out).await?;
-                return Ok(());
+                return Ok(None);
             }
         };
         write_auth_sasl_final(&mut out, &server_final);
@@ -626,14 +688,46 @@ async fn handle_connection(
         Err(msg) => {
             write_error_response(&mut out, "3D000", &msg);
             stream.write_all(&out).await?;
-            return Ok(());
+            return Ok(None);
         }
     };
 
     let mut session = Session::new(store, branch);
+    for (name, value) in settings {
+        let set = Statement::Set {
+            name,
+            value,
+            is_local: false,
+        };
+        if let Err(e) = session.execute_stmt(&set, &[]) {
+            write_error_response(&mut out, e.sqlstate(), &e.to_string());
+            stream.write_all(&out).await?;
+            return Ok(None);
+        }
+    }
+    write_auth_ok(&mut out);
+    stream.write_all(&out).await?;
+    Ok(Some(Client {
+        stream,
+        read_buf,
+        session,
+        user,
+    }))
+}
+
+async fn handle_connection(
+    client: Client,
+    notify_tx: broadcast::Sender<NotifyMsg>,
+) -> std::io::Result<()> {
+    let Client {
+        mut stream,
+        mut read_buf,
+        mut session,
+        user,
+    } = client;
+    let mut out = BytesMut::with_capacity(4096);
 
     // Send standard PostgreSQL v3 startup sequence
-    write_auth_ok(&mut out);
     write_parameter_status(&mut out, "server_version", "17.0 (KvistDB)");
     write_parameter_status(&mut out, "server_encoding", "UTF8");
     write_parameter_status(&mut out, "client_encoding", "UTF8");
@@ -644,8 +738,9 @@ async fn handle_connection(
     write_parameter_status(&mut out, "is_superuser", "on");
     write_parameter_status(&mut out, "session_authorization", &user);
     write_parameter_status(&mut out, "kvist.branch", session.branch());
-    let pid = NEXT_BACKEND_PID.fetch_add(1, Ordering::Relaxed);
-    write_backend_key_data(&mut out, pid, 0x4b56_5354);
+    let cancel_key = CancelKey::register(&session);
+    let pid = cancel_key.0;
+    write_backend_key_data(&mut out, pid, cancel_key.1);
     write_ready_for_query(&mut out, b'I');
     stream.write_all(&out).await?;
     out.clear();
@@ -1332,10 +1427,21 @@ async fn handle_connection(
     Ok(())
 }
 
+struct Startup {
+    stream: WireStream,
+    database: String,
+    user: String,
+    route: Option<String>,
+    settings: Vec<(String, String)>,
+}
+
+/// Settings a client can choose when it connects.
+const STARTUP_SETTINGS: [&str; 2] = ["statement_timeout", "lock_timeout"];
+
 async fn read_startup(
     tcp: TcpStream,
     tls: Option<TlsAcceptor>,
-) -> std::io::Result<Option<(WireStream, String, String, Option<String>)>> {
+) -> std::io::Result<Option<Startup>> {
     let mut stream = WireStream::Plain(tcp);
     for _ in 0..4 {
         let mut len_buf = [0u8; 4];
@@ -1373,12 +1479,25 @@ async fn read_startup(
                 stream.write_all(b"N").await?;
                 continue;
             }
-            CANCEL_REQUEST_CODE => return Ok(None),
+            CANCEL_REQUEST_CODE => {
+                let int = |at: usize| {
+                    let b = body.get(at..at + 4)?;
+                    Some(i32::from_be_bytes(b.try_into().ok()?))
+                };
+                // PostgreSQL never tells the client whether the key was right either.
+                if let (Some(pid), Some(secret)) = (int(4), int(8))
+                    && let Some(i) = CANCEL_KEYS.lock().unwrap().get(&(pid, secret))
+                {
+                    i.cancel();
+                }
+                return Ok(None);
+            }
             PROTOCOL_V3_0 => {
                 let mut pos = 4;
                 let mut user = "postgres".to_string();
                 let mut database = "postgres".to_string();
                 let mut route: Option<String> = None;
+                let mut settings = Vec::new();
 
                 while pos < body.len() && body[pos] != 0 {
                     let (k, p2) = read_cstr(&body, pos);
@@ -1408,12 +1527,26 @@ async fn read_startup(
                                 {
                                     route = Some(br.to_string());
                                 }
+                                // `-c name=value`, `-cname=value` or `--name=value`
+                                let opt = tok.trim_start_matches("--").trim_start_matches("-c");
+                                if let Some((name, value)) = opt.split_once('=')
+                                    && STARTUP_SETTINGS.contains(&name)
+                                {
+                                    settings.push((name.to_string(), value.to_string()));
+                                }
                             }
                         }
+                        k if STARTUP_SETTINGS.contains(&k) => settings.push((k.to_string(), v)),
                         _ => {}
                     }
                 }
-                return Ok(Some((stream, database, user, route)));
+                return Ok(Some(Startup {
+                    stream,
+                    database,
+                    user,
+                    route,
+                    settings,
+                }));
             }
             _ => return Ok(None),
         }

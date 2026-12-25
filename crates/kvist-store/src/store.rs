@@ -1,9 +1,10 @@
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::btree::{
     BTreeCursor, DiffEntry, DiffStats, MergeConflict, PageAlloc, btree_bulk_put_sorted,
@@ -117,18 +118,27 @@ struct WriteState {
 
 const ROW_LOCK_SHARDS: usize = 64;
 
-/// 64-shard per-row lock table enabling PostgreSQL-style `READ COMMITTED` concurrent updates
-/// without false `40001` aborts (with 2-second deadlock detection -> SQLSTATE `40P01`).
+/// How often a blocked `lock_row` looks for deadlocks and asks its caller whether to give up.
+const LOCK_POLL: Duration = Duration::from_millis(20);
+
+type LockShard = Mutex<HashMap<Vec<u8>, u64>>;
+
+/// Per-row lock table for PostgreSQL-style `READ COMMITTED` updates without false `40001` aborts.
+/// Waiters that block each other in a cycle get SQLSTATE `40P01`.
 struct RowLockTable {
-    shards: [Mutex<HashSet<Vec<u8>>>; ROW_LOCK_SHARDS],
+    /// Locked key -> owner.
+    shards: [LockShard; ROW_LOCK_SHARDS],
     cvar: [Condvar; ROW_LOCK_SHARDS],
+    /// Blocked owner -> the key it waits for.
+    waiting: Mutex<HashMap<u64, Vec<u8>>>,
 }
 
 impl RowLockTable {
     fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(HashSet::new())),
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
             cvar: std::array::from_fn(|_| Condvar::new()),
+            waiting: Mutex::new(HashMap::new()),
         }
     }
 
@@ -139,30 +149,86 @@ impl RowLockTable {
         (h.finish() as usize) & (ROW_LOCK_SHARDS - 1)
     }
 
-    fn lock(self: &Arc<Self>, lock_key: Vec<u8>) -> Result<RowLockGuard> {
-        let idx = Self::shard_idx(&lock_key);
-        let mut set = self.shards[idx].lock().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while set.contains(&lock_key) {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(StoreError::Deadlock);
-            }
-            let (guard, timeout_res) = self.cvar[idx]
-                .wait_timeout(set, deadline.saturating_duration_since(now))
-                .unwrap();
-            set = guard;
-            if timeout_res.timed_out() && set.contains(&lock_key) {
-                return Err(StoreError::Deadlock);
+    fn try_lock(self: &Arc<Self>, key: &[u8], owner: u64) -> Option<RowLockGuard> {
+        let shard = Self::shard_idx(key);
+        match self.shards[shard].lock().unwrap().entry(key.to_vec()) {
+            Entry::Occupied(_) => None,
+            Entry::Vacant(e) => {
+                e.insert(owner);
+                Some(RowLockGuard {
+                    table: Arc::clone(self),
+                    shard,
+                    key: key.to_vec(),
+                })
             }
         }
-        set.insert(lock_key.clone());
-        Ok(RowLockGuard {
-            table: Arc::clone(self),
-            shard: idx,
-            key: lock_key,
-        })
     }
+
+    fn lock<E: From<StoreError>>(
+        self: &Arc<Self>,
+        key: &[u8],
+        owner: u64,
+        mut keep_waiting: impl FnMut() -> std::result::Result<(), E>,
+    ) -> std::result::Result<RowLockGuard, E> {
+        if let Some(guard) = self.try_lock(key, owner) {
+            return Ok(guard);
+        }
+        self.waiting.lock().unwrap().insert(owner, key.to_vec());
+        let shard = Self::shard_idx(key);
+        let mut suspected = false;
+        let res = loop {
+            if let Err(e) = keep_waiting() {
+                break Err(e);
+            }
+            // The lookups are not atomic, so only believe a cycle that is seen twice.
+            let cycle = self.is_deadlock_victim(owner);
+            if cycle && suspected {
+                break Err(StoreError::Deadlock.into());
+            }
+            suspected = cycle;
+            let held = self.shards[shard].lock().unwrap();
+            if held.contains_key(key) {
+                drop(self.cvar[shard].wait_timeout(held, LOCK_POLL).unwrap());
+            } else {
+                drop(held);
+            }
+            if let Some(guard) = self.try_lock(key, owner) {
+                break Ok(guard);
+            }
+        };
+        self.waiting.lock().unwrap().remove(&owner);
+        res
+    }
+
+    /// Is `owner` part of a cycle of waiting owners, and the one that has to give up?
+    fn is_deadlock_victim(&self, owner: u64) -> bool {
+        let mut cur = owner;
+        // Only the youngest gives up, not every member. A long chain is no cycle through `owner`.
+        for _ in 0..1_000 {
+            let Some(key) = self.waiting.lock().unwrap().get(&cur).cloned() else {
+                return false;
+            };
+            let holder = self.shards[Self::shard_idx(&key)]
+                .lock()
+                .unwrap()
+                .get(&key)
+                .copied();
+            match holder {
+                Some(h) if h == owner => return true,
+                Some(h) if h < owner => cur = h,
+                _ => return false,
+            }
+        }
+        false
+    }
+}
+
+fn row_lock_key(branch: &str, key: &[u8]) -> Vec<u8> {
+    let mut lk = Vec::with_capacity(branch.len() + 1 + key.len());
+    lk.extend_from_slice(branch.as_bytes());
+    lk.push(0);
+    lk.extend_from_slice(key);
+    lk
 }
 
 /// RAII exclusive per-row lock held by a `READ COMMITTED` transaction until `COMMIT`/`ROLLBACK`.
@@ -1560,14 +1626,30 @@ impl KvistStore {
         *next = (*next).max(min_next);
     }
 
-    /// Acquire an exclusive per-row lock for `READ COMMITTED` EvalPlanQual updates.
+    /// Identifies a session to `lock_row`.
+    pub fn new_lock_owner() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Acquire an exclusive per-row lock for `READ COMMITTED` EvalPlanQual updates, waiting as long
+    /// as `keep_waiting` allows. `owner` must not hold the lock already.
     /// Released automatically when the returned `RowLockGuard` is dropped (on `COMMIT`/`ROLLBACK`).
-    pub fn lock_row(&self, branch: &str, key: &[u8]) -> Result<RowLockGuard> {
-        let mut lk = Vec::with_capacity(branch.len() + 1 + key.len());
-        lk.extend_from_slice(branch.as_bytes());
-        lk.push(0);
-        lk.extend_from_slice(key);
-        self.shared.row_locks.lock(lk)
+    pub fn lock_row<E: From<StoreError>>(
+        &self,
+        branch: &str,
+        key: &[u8],
+        owner: u64,
+        keep_waiting: impl FnMut() -> std::result::Result<(), E>,
+    ) -> std::result::Result<RowLockGuard, E> {
+        let key = row_lock_key(branch, key);
+        self.shared.row_locks.lock(&key, owner, keep_waiting)
+    }
+
+    /// Like `lock_row`, but returns `None` instead of waiting.
+    pub fn try_lock_row(&self, branch: &str, key: &[u8], owner: u64) -> Option<RowLockGuard> {
+        let key = row_lock_key(branch, key);
+        self.shared.row_locks.try_lock(&key, owner)
     }
 
     pub fn commit(&self, batch: WriteBatch) -> Result<CommitId> {

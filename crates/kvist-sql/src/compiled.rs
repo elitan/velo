@@ -222,111 +222,53 @@ impl CompiledExpr {
         }
     }
 
-    /// Ultra-fast boolean predicate evaluation (returns `true` ONLY for SQL `TRUE`).
+    /// Is this predicate SQL `TRUE` for `row`? Errors (e.g. division by zero) are reported, not
+    /// treated as "no match".
     #[inline]
-    pub fn eval_bool(&self, row: &[Value]) -> bool {
-        match self {
-            CompiledExpr::And(a, b) => a.eval_bool(row) && b.eval_bool(row),
-            CompiledExpr::Or(a, b) => a.eval_bool(row) || b.eval_bool(row),
-            CompiledExpr::Not(a) => matches!(a.eval_val(row), Ok(Value::Bool(false))),
-            CompiledExpr::IsNull { expr, negated } => {
-                let is_n = matches!(expr.eval_val(row), Ok(Value::Null));
-                if *negated { !is_n } else { is_n }
+    pub fn eval_bool(&self, row: &[Value]) -> SqlResult<bool> {
+        // Integer and text comparisons first, without cloning values.
+        let ints = |a: &Self, b: &Self| Some((a.eval_i64(row)?, b.eval_i64(row)?));
+        let strs = |a: &Self, b: &Self| a.eval_str(row).zip(b.eval_str(row)).map(|(x, y)| x == y);
+        let fast = match self {
+            Self::And(a, b) => return Ok(a.eval_bool(row)? && b.eval_bool(row)?),
+            Self::Or(a, b) => return Ok(a.eval_bool(row)? || b.eval_bool(row)?),
+            Self::Eq(a, b) => (ints(a, b).map(|(x, y)| x == y)).or_else(|| strs(a, b)),
+            Self::NotEq(a, b) => {
+                (ints(a, b).map(|(x, y)| x != y)).or_else(|| strs(a, b).map(|eq| !eq))
             }
-            CompiledExpr::Eq(a, b) => {
-                if let (Some(x), Some(y)) = (a.eval_i64(row), b.eval_i64(row)) {
-                    return x == y;
-                }
-                if let (Some(x), Some(y)) = (a.eval_str(row), b.eval_str(row)) {
-                    return x == y;
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
-            }
-            CompiledExpr::NotEq(a, b) => {
-                if let (Some(x), Some(y)) = (a.eval_i64(row), b.eval_i64(row)) {
-                    return x != y;
-                }
-                if let (Some(x), Some(y)) = (a.eval_str(row), b.eval_str(row)) {
-                    return x != y;
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
-            }
-            CompiledExpr::Lt(a, b) => {
-                if let (Some(x), Some(y)) = (a.eval_i64(row), b.eval_i64(row)) {
-                    return x < y;
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
-            }
-            CompiledExpr::LtEq(a, b) => {
-                if let (Some(x), Some(y)) = (a.eval_i64(row), b.eval_i64(row)) {
-                    return x <= y;
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
-            }
-            CompiledExpr::Gt(a, b) => {
-                if let (Some(x), Some(y)) = (a.eval_i64(row), b.eval_i64(row)) {
-                    return x > y;
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
-            }
-            CompiledExpr::GtEq(a, b) => {
-                if let (Some(x), Some(y)) = (a.eval_i64(row), b.eval_i64(row)) {
-                    return x >= y;
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
-            }
-            CompiledExpr::Between {
+            Self::Lt(a, b) => ints(a, b).map(|(x, y)| x < y),
+            Self::LtEq(a, b) => ints(a, b).map(|(x, y)| x <= y),
+            Self::Gt(a, b) => ints(a, b).map(|(x, y)| x > y),
+            Self::GtEq(a, b) => ints(a, b).map(|(x, y)| x >= y),
+            Self::Between {
                 expr,
                 low,
                 high,
                 negated,
-            } => {
-                if let (Some(v), Some(lo), Some(hi)) =
-                    (expr.eval_i64(row), low.eval_i64(row), high.eval_i64(row))
-                {
-                    let inside = v >= lo && v <= hi;
-                    return if *negated { !inside } else { inside };
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
-            }
-            CompiledExpr::InList {
+            } => match (expr.eval_i64(row), low.eval_i64(row), high.eval_i64(row)) {
+                (Some(v), Some(lo), Some(hi)) => Some((lo..=hi).contains(&v) != *negated),
+                _ => None,
+            },
+            Self::InList {
                 expr,
                 list,
                 negated,
             } => {
-                if let Some(s) = expr.eval_str(row) {
-                    let mut hit = false;
-                    let mut saw_null = false;
-                    for item in list {
-                        match item.eval_str(row) {
-                            Some(cand) if cand == s => {
-                                hit = true;
-                                break;
-                            }
-                            None => saw_null = true,
-                            _ => {}
-                        }
-                    }
-                    return if *negated { !hit && !saw_null } else { hit };
-                }
-                if let Some(v) = expr.eval_i64(row) {
-                    let mut hit = false;
-                    let mut saw_null = false;
-                    for item in list {
-                        match item.eval_i64(row) {
-                            Some(cand) if cand == v => {
-                                hit = true;
-                                break;
-                            }
-                            None => saw_null = true,
-                            _ => {}
-                        }
-                    }
-                    return if *negated { !hit && !saw_null } else { hit };
-                }
-                matches!(self.eval_val(row), Ok(Value::Bool(true)))
+                // `None` if any item needs the general comparison (another type, NULL, error).
+                let hit = if let Some(s) = expr.eval_str(row) {
+                    any_of(list, |i| i.eval_str(row).map(|c| c == s))
+                } else if let Some(v) = expr.eval_i64(row) {
+                    any_of(list, |i| i.eval_i64(row).map(|c| c == v))
+                } else {
+                    None
+                };
+                hit.map(|h| h != *negated)
             }
-            _ => matches!(self.eval_val(row), Ok(Value::Bool(true))),
+            _ => None,
+        };
+        match fast {
+            Some(b) => Ok(b),
+            None => Ok(self.eval_val(row)?.as_bool()? == Some(true)),
         }
     }
 
@@ -354,7 +296,8 @@ impl CompiledExpr {
                 else_result,
             } => {
                 for (w, t) in when_then {
-                    if w.eval_bool(row) {
+                    // On an error `eval_val` runs next and reports it.
+                    if w.eval_bool(row).ok()? {
                         return t.eval_i64(row);
                     }
                 }
@@ -408,6 +351,9 @@ impl CompiledExpr {
             }
             CompiledExpr::And(a, b) => {
                 let la = a.eval_val(row)?.as_bool()?;
+                if la == Some(false) {
+                    return Ok(Value::Bool(false));
+                }
                 let rb = b.eval_val(row)?.as_bool()?;
                 Ok(match (la, rb) {
                     (Some(false), _) | (_, Some(false)) => Value::Bool(false),
@@ -417,6 +363,9 @@ impl CompiledExpr {
             }
             CompiledExpr::Or(a, b) => {
                 let la = a.eval_val(row)?.as_bool()?;
+                if la == Some(true) {
+                    return Ok(Value::Bool(true));
+                }
                 let rb = b.eval_val(row)?.as_bool()?;
                 Ok(match (la, rb) {
                     (Some(true), _) | (_, Some(true)) => Value::Bool(true),
@@ -514,7 +463,7 @@ impl CompiledExpr {
                     }
                 } else {
                     for (w, t) in when_then {
-                        if w.eval_bool(row) {
+                        if w.eval_bool(row)? {
                             return t.eval_val(row);
                         }
                     }
@@ -526,6 +475,16 @@ impl CompiledExpr {
             }
         }
     }
+}
+
+/// Does any item match? `None` as soon as `eq` cannot decide for an item before the first match.
+fn any_of(list: &[CompiledExpr], eq: impl Fn(&CompiledExpr) -> Option<bool>) -> Option<bool> {
+    for item in list {
+        if eq(item)? {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 fn arith_val(a: Value, b: Value, op: BinaryOp) -> SqlResult<Value> {

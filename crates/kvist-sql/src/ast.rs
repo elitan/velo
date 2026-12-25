@@ -15,16 +15,14 @@ pub enum IsolationLevel {
 pub enum Statement {
     Query(Query),
     CreateTable(CreateTableStmt),
-    DropTable {
-        name: String,
-        if_exists: bool,
-    },
     DropTables {
         names: Vec<String>,
         if_exists: bool,
+        cascade: bool,
     },
     Truncate {
         tables: Vec<String>,
+        cascade: bool,
     },
     CopyFromStdin {
         table: String,
@@ -178,7 +176,8 @@ pub enum ForeignKeyAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForeignKeyRef {
     pub table: String,
-    pub column: String,
+    /// `None` is the primary key of `table`.
+    pub column: Option<String>,
     #[serde(default)]
     pub on_delete: ForeignKeyAction,
     #[serde(default)]
@@ -211,9 +210,19 @@ pub enum TableConstraint {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum AlterTableAction {
-    AddColumn(ColumnDef),
-    DropColumn { name: String, if_exists: bool },
-    RenameColumn { old: String, new: String },
+    AddColumn {
+        column: ColumnDef,
+        if_not_exists: bool,
+    },
+    AddConstraint(TableConstraint),
+    DropColumn {
+        name: String,
+        if_exists: bool,
+    },
+    RenameColumn {
+        old: String,
+        new: String,
+    },
     RenameTable(String),
     AddPrimaryKey(Vec<String>),
 }
@@ -254,8 +263,16 @@ pub enum InsertSource {
 
 #[derive(Debug, Clone)]
 pub struct OnConflict {
-    pub target_columns: Vec<String>,
+    pub target: ConflictTarget,
     pub action: OnConflictAction,
+}
+
+/// Which unique key `ON CONFLICT` applies to. A conflict on any other one is still an error.
+#[derive(Debug, Clone)]
+pub enum ConflictTarget {
+    Any,
+    Columns(Vec<String>),
+    Constraint(String),
 }
 
 #[derive(Debug, Clone)]
@@ -298,6 +315,36 @@ pub struct Query {
     pub order_by: Vec<OrderByExpr>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+    #[serde(default)]
+    pub locking: Option<Locking>,
+    #[serde(skip)]
+    pub id: QueryId,
+}
+
+/// Unique per parsed query. Copies share it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QueryId(u64);
+
+impl Default for QueryId {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// `FOR UPDATE` and weaker forms. All of them take the same exclusive row lock.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Locking {
+    /// Tables named by `OF`, or empty for all.
+    pub of: Vec<String>,
+    pub wait: LockWait,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LockWait {
+    Wait,
+    NoWait,
+    SkipLocked,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

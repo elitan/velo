@@ -1,0 +1,346 @@
+//! Foreign key checks. All of them run at the end of a statement, so rows may reference each other
+//! in any order.
+
+use std::collections::{HashMap, HashSet};
+
+use kvist_store::{WriteBatch, next_prefix};
+
+use crate::ast::{ForeignKeyAction, IndexMethod};
+use crate::catalog::*;
+use crate::commit::{ChildRef, Effects};
+use crate::error::{SqlError, SqlResult};
+use crate::executor::{OverlayView, copy_ops, delete_all_indexes, replace_row, validate_row};
+use crate::types::{Value, decode_row};
+
+/// Child tables larger than this many looked-up keys are scanned once instead.
+const MAX_LOOKUPS: usize = 64;
+
+type Row = Vec<Value>;
+
+/// A parent row that was updated or, if `new` is `None`, deleted.
+pub(crate) struct ParentChange {
+    pub old: Row,
+    pub new: Option<Row>,
+}
+
+/// Positions of the referenced columns in the parent table.
+pub(crate) fn referenced_columns(
+    fk: &ForeignKeyConstraint,
+    parent: &TableSchema,
+) -> SqlResult<Vec<usize>> {
+    if fk.ref_columns.is_empty() {
+        return Ok(parent.primary_key.clone());
+    }
+    fk.ref_columns
+        .iter()
+        .map(|c| {
+            parent
+                .col_index(c)
+                .ok_or_else(|| SqlError::undefined_column(c))
+        })
+        .collect()
+}
+
+/// Check that a new foreign key references a unique key, and store the names of its columns.
+pub(crate) fn resolve_new_key(
+    view: &dyn KvView,
+    schema: &TableSchema,
+    fk: &mut ForeignKeyConstraint,
+) -> SqlResult<()> {
+    let loaded;
+    let parent = if fk.ref_table.eq_ignore_ascii_case(&schema.name) {
+        schema
+    } else {
+        loaded = load_table(view, &fk.ref_table)?
+            .ok_or_else(|| SqlError::undefined_table(&fk.ref_table))?;
+        &loaded
+    };
+    let cols = referenced_columns(fk, parent)?;
+    if cols.len() != fk.columns.len() {
+        return Err(SqlError::Pg {
+            code: "42830",
+            message: "number of referencing and referenced columns for foreign key disagree".into(),
+        });
+    }
+    let same = |key: &[usize]| key.len() == cols.len() && cols.iter().all(|c| key.contains(c));
+    let unique = same(&parent.primary_key)
+        || (parent.indexes.iter())
+            .any(|i| i.unique && i.method == IndexMethod::BTree && same(&i.columns));
+    if cols.is_empty() || !unique {
+        return Err(SqlError::Pg {
+            code: "42830",
+            message: format!(
+                "there is no unique constraint matching given keys for referenced table \"{}\"",
+                parent.name
+            ),
+        });
+    }
+    fk.ref_columns = cols
+        .iter()
+        .map(|&i| parent.columns[i].name.clone())
+        .collect();
+    Ok(())
+}
+
+/// Prefix of all row or index keys of rows with `cols = vals`, if the primary key or an index
+/// starts with these columns.
+fn lookup_prefix(table: &TableSchema, cols: &[usize], vals: &[Value]) -> Option<Vec<u8>> {
+    let ordered = |key: &[usize]| -> Option<Row> {
+        let lead = key.get(..cols.len())?;
+        (lead.iter())
+            .map(|k| cols.iter().position(|c| c == k).map(|p| vals[p].clone()))
+            .collect()
+    };
+    if let Some(v) = ordered(&table.primary_key) {
+        return Some(encode_row_key(table.id, &v));
+    }
+    table
+        .indexes
+        .iter()
+        .filter(|i| i.method == IndexMethod::BTree)
+        .find_map(|i| ordered(&i.columns).map(|v| encode_index_lookup_prefix(table.id, i.id, &v)))
+}
+
+fn has_prefix(view: &dyn KvView, prefix: &[u8]) -> SqlResult<bool> {
+    let end = next_prefix(prefix);
+    Ok(!view
+        .kv_range_limit(Some(prefix), end.as_deref(), Some(1))?
+        .is_empty())
+}
+
+/// Does a row with `cols = vals` exist?
+fn key_exists(
+    view: &dyn KvView,
+    table: &TableSchema,
+    cols: &[usize],
+    vals: &[Value],
+) -> SqlResult<bool> {
+    if let Some(prefix) = lookup_prefix(table, cols, vals) {
+        return has_prefix(view, &prefix);
+    }
+    for (_, raw) in view.kv_scan_prefix(&row_prefix(table.id))? {
+        let row = decode_row(&raw)?;
+        if cols.iter().zip(vals).all(|(&c, v)| row[c] == *v) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Values of `row` in `cols`, or `None` if any is `NULL` (such a key references nothing).
+fn key_of(row: &[Value], cols: &[usize]) -> Option<Row> {
+    let vals: Row = cols.iter().map(|&i| row[i].clone()).collect();
+    (!vals.iter().any(Value::is_null)).then_some(vals)
+}
+
+/// Check that everything `rows` of `schema` reference exists.
+pub(crate) fn check_references<'a>(
+    view: &dyn KvView,
+    effects: &mut Effects,
+    schema: &TableSchema,
+    rows: impl IntoIterator<Item = &'a Row> + Clone,
+) -> SqlResult<()> {
+    for fk in &schema.foreign_keys {
+        let parent = load_table(view, &fk.ref_table)?
+            .ok_or_else(|| SqlError::undefined_table(&fk.ref_table))?;
+        let ref_cols = referenced_columns(fk, &parent)?;
+        let mut seen = HashSet::new();
+        for row in rows.clone() {
+            let Some(vals) = key_of(row, &fk.columns) else {
+                continue;
+            };
+            // Compare in the parent's column types.
+            let vals = (vals.iter().zip(&ref_cols))
+                .map(|(v, &c)| v.cast_to(&parent.columns[c].data_type))
+                .collect::<SqlResult<Row>>()?;
+            if !seen.insert(encode_row_key(0, &vals)) {
+                continue;
+            }
+            if !key_exists(view, &parent, &ref_cols, &vals)? {
+                return Err(SqlError::foreign_key_violation(format!(
+                    "insert or update on table \"{}\" violates foreign key constraint referencing \"{}\"",
+                    schema.name, fk.ref_table
+                )));
+            }
+            // The parent must not be deleted before this commits.
+            effects
+                .parents
+                .extend(lookup_prefix(&parent, &ref_cols, &vals));
+        }
+        effects.tables.push(parent.name);
+    }
+    Ok(())
+}
+
+/// Rows of `child` whose `cols` hold one of `keys` (encoded as by `encode_row_key(0, ..)`).
+#[allow(clippy::type_complexity)]
+fn referencing_rows<V>(
+    view: &dyn KvView,
+    child: &TableSchema,
+    cols: &[usize],
+    keys: &HashMap<Vec<u8>, (Row, V)>,
+) -> SqlResult<Vec<(Vec<u8>, Row, Vec<u8>)>> {
+    let mut out = Vec::new();
+    if keys.len() <= MAX_LOOKUPS {
+        let prefixes: Option<Vec<_>> = (keys.iter())
+            .map(|(enc, (vals, _))| Some((enc, lookup_prefix(child, cols, vals)?)))
+            .collect();
+        if let Some(prefixes) = prefixes {
+            for (enc, prefix) in prefixes {
+                for (k, v) in view.kv_scan_prefix(&prefix)? {
+                    if k.first() == Some(&PREFIX_ROW) {
+                        out.push((k, decode_row(&v)?, enc.clone()));
+                        continue;
+                    }
+                    // `prefix` came from the primary key or one of the B-Tree indexes.
+                    let index = u32::from_be_bytes(k[5..9].try_into().unwrap_or_default());
+                    let Some(idx) = child.indexes.iter().find(|i| i.id == index) else {
+                        continue;
+                    };
+                    let rk = index_entry_row_key(&k, idx.columns.len())?.to_vec();
+                    if let Some(raw) = view.kv_get(&rk)? {
+                        out.push((rk, decode_row(&raw)?, enc.clone()));
+                    }
+                }
+            }
+            return Ok(out);
+        }
+    }
+    for (rk, raw) in view.kv_scan_prefix(&row_prefix(child.id))? {
+        let row = decode_row(&raw)?;
+        if let Some(vals) = key_of(&row, cols) {
+            let enc = encode_row_key(0, &vals);
+            if keys.contains_key(&enc) {
+                out.push((rk, row, enc));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn still_referenced(parent: &str, child: &str) -> SqlError {
+    SqlError::foreign_key_violation(format!(
+        "update or delete on table \"{parent}\" violates foreign key constraint on table \"{child}\""
+    ))
+}
+
+/// Apply `ON DELETE` / `ON UPDATE` actions after the rows of `parent` in `changes` were changed.
+pub(crate) fn apply_parent_changes(
+    ov: &mut OverlayView<'_>,
+    batch: &mut WriteBatch,
+    effects: &mut Effects,
+    parent: &TableSchema,
+    changes: Vec<ParentChange>,
+    branch: &str,
+) -> SqlResult<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let tables = list_tables(ov)?;
+    let find = |name: &str| tables.iter().find(|t| t.name.eq_ignore_ascii_case(name));
+    // `NO ACTION` is checked last: cascades may remove the reference or restore the key.
+    let mut no_action = Vec::new();
+    let mut updated_children: Vec<(&TableSchema, Row)> = Vec::new();
+    // A work list instead of recursion: cascades can be as long as the table.
+    let mut pending = vec![(find(&parent.name).unwrap_or(parent), changes)];
+    while let Some((parent, changes)) = pending.pop() {
+        for child in &tables {
+            for fk in &child.foreign_keys {
+                if !fk.ref_table.eq_ignore_ascii_case(&parent.name) {
+                    continue;
+                }
+                let ref_cols = referenced_columns(fk, parent)?;
+                let to_child = |row: &Row| -> SqlResult<Row> {
+                    (ref_cols.iter().zip(&fk.columns))
+                        .map(|(&p, &c)| row[p].cast_to(&child.columns[c].data_type))
+                        .collect()
+                };
+                // Old key -> its new value.
+                let mut keys: HashMap<Vec<u8>, (Row, Option<Row>)> = HashMap::new();
+                for ch in &changes {
+                    if key_of(&ch.old, &ref_cols).is_none() {
+                        continue;
+                    }
+                    let old = to_child(&ch.old)?;
+                    let new = ch.new.as_ref().map(to_child).transpose()?;
+                    if new.as_ref() != Some(&old) {
+                        keys.insert(encode_row_key(0, &old), (old, new));
+                    }
+                }
+                if keys.is_empty() {
+                    continue;
+                }
+                effects.tables.push(child.name.clone());
+                effects.children.push(ChildRef {
+                    table_id: child.id,
+                    columns: fk.columns.clone(),
+                    keys: keys.keys().cloned().collect(),
+                });
+                // A batch holds only deletes or only updates.
+                let deleted = keys.values().any(|(_, new)| new.is_none());
+                let action = if deleted { fk.on_delete } else { fk.on_update };
+                if action == ForeignKeyAction::NoAction {
+                    no_action.push((parent, ref_cols, child, fk, keys));
+                    continue;
+                }
+                let mut child_changes = Vec::new();
+                for (rk, row, enc) in referencing_rows(ov, child, &fk.columns, &keys)? {
+                    let new_key = match action {
+                        ForeignKeyAction::Cascade => keys[&enc].1.clone(),
+                        ForeignKeyAction::SetNull => Some(vec![Value::Null; fk.columns.len()]),
+                        ForeignKeyAction::Restrict | ForeignKeyAction::NoAction => {
+                            return Err(still_referenced(&parent.name, &child.name));
+                        }
+                    };
+                    let Some(new_key) = new_key else {
+                        let mut step = WriteBatch::new(branch);
+                        delete_all_indexes(ov, &mut step, child, &rk, &row)?;
+                        step.delete(rk);
+                        ov.apply_batch(&step);
+                        copy_ops(&step, batch);
+                        child_changes.push(ParentChange {
+                            old: row,
+                            new: None,
+                        });
+                        continue;
+                    };
+                    let mut new_row = row.clone();
+                    for (&c, v) in fk.columns.iter().zip(new_key) {
+                        new_row[c] = v;
+                    }
+                    validate_row(child, &new_row, &[], branch)?;
+                    replace_row(ov, batch, effects, child, (&rk, &row), &new_row, branch)?;
+                    updated_children.push((child, new_row.clone()));
+                    child_changes.push(ParentChange {
+                        old: row,
+                        new: Some(new_row),
+                    });
+                }
+                if !child_changes.is_empty() {
+                    pending.push((child, child_changes));
+                }
+            }
+        }
+    }
+    for (parent, ref_cols, child, fk, mut keys) in no_action {
+        let mut gone = HashMap::new();
+        for (enc, (old, new)) in keys.drain() {
+            let vals = (old.iter().zip(&ref_cols))
+                .map(|(v, &c)| v.cast_to(&parent.columns[c].data_type))
+                .collect::<SqlResult<Row>>()?;
+            if !key_exists(ov, parent, &ref_cols, &vals)? {
+                gone.insert(enc, (old, new));
+            }
+        }
+        if !gone.is_empty() && !referencing_rows(ov, child, &fk.columns, &gone)?.is_empty() {
+            return Err(still_referenced(&parent.name, &child.name));
+        }
+    }
+    // A cascaded column may be part of another foreign key as well.
+    for (child, row) in &updated_children {
+        if child.foreign_keys.len() > 1 {
+            check_references(ov, effects, child, [row])?;
+        }
+    }
+    Ok(())
+}

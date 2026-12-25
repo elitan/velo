@@ -6,6 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::error::SqlResult;
+use crate::interrupt::Interrupt;
 use crate::types::{DataType, Value};
 
 pub const CHUNK_SIZE: usize = 1024;
@@ -253,6 +255,7 @@ impl HashableValue {
 
 /// Vectorized Hash Join for equi-join predicates (`left_key_col = right_key_col`).
 /// Builds hash table on the smaller side and probes in 1,024-row batches!
+#[allow(clippy::too_many_arguments)]
 pub fn vectorized_hash_join(
     left_rows: &[Vec<Value>],
     right_rows: &[Vec<Value>],
@@ -261,7 +264,8 @@ pub fn vectorized_hash_join(
     left_width: usize,
     right_width: usize,
     join_type: crate::ast::JoinType,
-) -> Vec<Vec<Value>> {
+    interrupt: &Interrupt,
+) -> SqlResult<Vec<Vec<Value>>> {
     use crate::ast::JoinType;
 
     // Fast Int64 Inner Join path: ALWAYS build the hash table on the SMALLER side!
@@ -286,6 +290,7 @@ pub fn vectorized_hash_join(
                     && let Some(l_indices) = ht.get(&k)
                 {
                     for &li in l_indices {
+                        interrupt.tick()?;
                         let mut combined = Vec::with_capacity(left_width + right_width);
                         combined.extend_from_slice(&left_rows[li]);
                         combined.extend_from_slice(rrow);
@@ -293,7 +298,7 @@ pub fn vectorized_hash_join(
                     }
                 }
             }
-            return out;
+            return Ok(out);
         } else {
             let mut ht: HashMap<i64, Vec<usize>> = HashMap::with_capacity(right_rows.len());
             for (ri, rrow) in right_rows.iter().enumerate() {
@@ -307,6 +312,7 @@ pub fn vectorized_hash_join(
                     && let Some(r_indices) = ht.get(&k)
                 {
                     for &ri in r_indices {
+                        interrupt.tick()?;
                         let mut combined = Vec::with_capacity(left_width + right_width);
                         combined.extend_from_slice(lrow);
                         combined.extend_from_slice(&right_rows[ri]);
@@ -314,7 +320,7 @@ pub fn vectorized_hash_join(
                     }
                 }
             }
-            return out;
+            return Ok(out);
         }
     }
 
@@ -341,6 +347,7 @@ pub fn vectorized_hash_join(
                 && let Some(r_indices) = ht.get(&HashableValue::from_value(lv))
             {
                 for &ri in r_indices {
+                    interrupt.tick()?;
                     matched = true;
                     matched_right[ri] = true;
                     let mut combined = Vec::with_capacity(left_width + right_width);
@@ -368,7 +375,7 @@ pub fn vectorized_hash_join(
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Stateful accumulator for vectorized hash aggregation.
