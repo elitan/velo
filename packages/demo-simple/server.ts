@@ -211,23 +211,19 @@ if (!buildOut.success) {
 }
 const clientJs = await buildOut.outputs[0]!.text();
 
+const STYLES = await Bun.file(join(import.meta.dir, "styles.css")).text();
+
 const HTML = `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Kvist Live — Simple Reactive Tasks Demo</title>
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
-      background: #09090b;
-      color: #f4f4f5;
-      min-height: 100vh;
-      -webkit-font-smoothing: antialiased;
-    }
-    button, input, select { font-family: inherit; }
-  </style>
+  <meta name="theme-color" content="#0a0c0b" />
+  <title>Kvist Live Tasks</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" />
+  <style>${STYLES}</style>
 </head>
 <body>
   <div id="root"></div>

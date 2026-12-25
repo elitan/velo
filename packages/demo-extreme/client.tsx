@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import {
   KvistDevTools,
@@ -83,79 +83,111 @@ async function postJson<T>(url: string, body: unknown): Promise<T> {
 
 function fmtMoney(n: number): string {
   const sign = n < 0 ? "-" : "";
-  return `${sign}$${Math.abs(n).toLocaleString()}`;
+  return `${sign}$${Math.abs(Math.round(n)).toLocaleString()}`;
 }
 
-function SparklineChart({ ticks, color }: { ticks: Tick[]; color: string }) {
-  if (ticks.length < 2) {
-    return (
-      <div style={{ height: 132, display: "flex", alignItems: "center", justifyContent: "center", color: "#52525b" }}>
-        Waiting for ticks…
-      </div>
-    );
-  }
-  const w = 540;
-  const h = 132;
-  const pad = 10;
-  const vals = ticks.map((t) => t.valueUsd);
-  const min = Math.min(...vals);
-  const max = Math.max(...vals);
-  const span = Math.max(1, max - min);
+function fmtCompact(n: number): string {
+  const sign = n < 0 ? "-" : "";
+  const a = Math.abs(n);
+  if (a >= 1e9) return `${sign}$${(a / 1e9).toFixed(2)}B`;
+  if (a >= 1e6) return `${sign}$${(a / 1e6).toFixed(2)}M`;
+  if (a >= 1e3) return `${sign}$${(a / 1e3).toFixed(1)}K`;
+  return `${sign}$${Math.round(a)}`;
+}
 
-  const pts = ticks.map((t, i) => {
-    const x = pad + (i / (ticks.length - 1)) * (w - pad * 2);
-    const y = h - pad - ((t.valueUsd - min) / span) * (h - pad * 2);
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  });
+const signed = (n: number, f: (n: number) => string) => `${n >= 0 ? "+" : ""}${f(n)}`;
 
-  const line = `M ${pts.join(" L ")}`;
-  const area = `${line} L ${(w - pad).toFixed(1)},${(h - pad).toFixed(1)} L ${pad},${(h - pad).toFixed(1)} Z`;
+const STATUS_COLOR: Record<Position["status"], string> = {
+  nominal: "#4ade80",
+  warning: "#fbbf24",
+  critical: "#ff6b6b",
+  optimized: "#b48cff",
+};
 
+/** Re-plays a short flash whenever `value` changes (skips first paint). */
+function Flash({ value, className, style }: { value: ReactNode; className: string; style?: CSSProperties }) {
+  const prev = useRef(value);
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    if (prev.current !== value) {
+      prev.current = value;
+      setN((x) => x + 1);
+    }
+  }, [value]);
   return (
-    <svg viewBox={`0 0 ${w} ${h}`} style={{ width: "100%", height: 132, display: "block" }}>
-      <defs>
-        <linearGradient id="kvistSparkGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={color} stopOpacity="0.35" />
-          <stop offset="100%" stopColor={color} stopOpacity="0.0" />
-        </linearGradient>
-      </defs>
-      <path d={area} fill="url(#kvistSparkGrad)" />
-      <path d={line} fill="none" stroke={color} strokeWidth="2.5" strokeLinejoin="round" />
-      <circle
-        cx={pts[pts.length - 1]!.split(",")[0]}
-        cy={pts[pts.length - 1]!.split(",")[1]}
-        r="4"
-        fill={color}
-      />
+    <span key={n} className={n > 0 ? `${className} flash` : className} style={style}>
+      {value}
+    </span>
+  );
+}
+
+function Mark() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
+      <path d="M5 21V9" />
+      <path d="M5 14c0-3 2.5-5 7-5" />
+      <path d="M5 10c0-3.5 2-6 6-7" />
+      <circle cx="15" cy="9" r="2.6" fill="currentColor" stroke="none" />
+      <circle cx="19" cy="15" r="1.8" fill="currentColor" stroke="none" />
+      <path d="M12 9c3 0 6 2 7 6" strokeDasharray="2 3" />
     </svg>
   );
 }
 
-/** Optional deliberately unindexed subscriber to trigger KvistDB's real-time full-scan guardrail! */
+function ValuationChart({ ticks }: { ticks: Tick[] }) {
+  if (ticks.length < 2) return <div className="chart-empty">Waiting for ticks…</div>;
+  const w = 640;
+  const h = 150;
+  const padY = 14;
+  const vals = ticks.map((t) => t.valueUsd);
+  const min = Math.min(...vals);
+  const max = Math.max(...vals);
+  const span = Math.max(1, max - min);
+  const pts = ticks.map((t, i) => {
+    const x = (i / (ticks.length - 1)) * w;
+    const y = h - padY - ((t.valueUsd - min) / span) * (h - padY * 2);
+    return [x, y] as const;
+  });
+  const line = pts.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  const area = `${line} L${w},${h} L0,${h} Z`;
+  const last = pts[pts.length - 1]!;
+  return (
+    <div className="chart">
+      <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" role="img" aria-label="Valuation stream">
+        <defs>
+          <linearGradient id="kvChartFill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="var(--mode)" stopOpacity="0.32" />
+            <stop offset="100%" stopColor="var(--mode)" stopOpacity="0" />
+          </linearGradient>
+        </defs>
+        {[0.25, 0.5, 0.75].map((f) => (
+          <line key={f} x1="0" x2={w} y1={h * f} y2={h * f} stroke="var(--line)" strokeDasharray="3 5" vectorEffect="non-scaling-stroke" />
+        ))}
+        <path d={area} fill="url(#kvChartFill)" />
+        <path d={line} fill="none" stroke="var(--mode)" strokeWidth="2" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
+        <line x1={last[0]} x2={last[0]} y1={0} y2={h} stroke="var(--mode)" strokeOpacity="0.25" vectorEffect="non-scaling-stroke" />
+      </svg>
+      <span className="chart-axis" style={{ top: 2 }}>{fmtCompact(max)}</span>
+      <span className="chart-axis" style={{ bottom: 2 }}>{fmtCompact(min)}</span>
+    </div>
+  );
+}
+
+/** Deliberately unindexed subscriber that trips KvistDB's real-time full-scan guardrail. */
 function UnindexedAuditTrap() {
   const audit = useLiveQuery<{ atRiskAssets: Array<{ id: number; asset: string; healthPct: number }> }>(
     "ops.unindexedAudit",
     null,
   );
+  const scans = audit.fullTableScans.length > 0 ? audit.fullTableScans : ["positions"];
   return (
-    <div
-      style={{
-        marginTop: 10,
-        padding: "10px 12px",
-        borderRadius: 8,
-        background: "#2a1b05",
-        border: "1px solid #f59e0b",
-        fontSize: 12,
-      }}
-    >
-      <div style={{ fontWeight: 700, color: "#fbbf24" }}>
-        ⚠ Full-Table-Scan Guardrail Triggered on <code>ops.unindexedAudit</code>
-      </div>
-      <div style={{ color: "#fde68a", marginTop: 3 }}>
-        KvistDB flagged <code>fullTableScans: [&quot;positions&quot;]</code> —{" "}
-        {audit.data?.atRiskAssets.length ?? 0} assets below 80% health (scans all sectors on every
-        write!).
-      </div>
+    <div className="guard" role="status">
+      <strong>⚠ Full-table-scan guardrail · ops.unindexedAudit</strong>
+      <p>
+        KvistDB flagged <code>fullTableScans: {JSON.stringify(scans)}</code>. This query reads every
+        sector, so any write anywhere re-runs it · {audit.data?.atRiskAssets.length ?? 0} assets
+        under 80% health.
+      </p>
     </div>
   );
 }
@@ -165,9 +197,12 @@ function MissionControlApp() {
   const [enableFullScanTrap, setEnableFullScanTrap] = useState(false);
   const [replaying, setReplaying] = useState(false);
   const [status, setStatus] = useState<StatusPayload | null>(null);
+  const [stormRate, setStormRate] = useState(0);
+  const [busy, setBusy] = useState<string | null>(null);
   const replayTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const rateSample = useRef<{ t: number; n: number } | null>(null);
 
-  // 4 independent React hooks sharing ONE WebSocket — advancing atomically on the EXACT same CommitId!
+  // 4 independent hooks on ONE WebSocket — advancing atomically on the exact same CommitId.
   const positions = useLiveQuery<PositionsPayload>("ops.positions", { sector });
   const kpis = useLiveQuery<KpisPayload>("ops.kpis", { sector });
   const sparkline = useLiveQuery<Tick[]>("ops.sparkline", { sector });
@@ -185,7 +220,16 @@ function MissionControlApp() {
     const poll = async () => {
       try {
         const res = await fetch("/api/status");
-        if (alive && res.ok) setStatus((await res.json()) as StatusPayload);
+        if (!alive || !res.ok) return;
+        const s = (await res.json()) as StatusPayload;
+        const now = performance.now();
+        const prev = rateSample.current;
+        if (prev && now > prev.t) {
+          const inst = ((s.stormCommits - prev.n) * 1000) / (now - prev.t);
+          setStormRate((r) => (s.stormActive ? r * 0.6 + inst * 0.4 : 0));
+        }
+        rateSample.current = { t: now, n: s.stormCommits };
+        setStatus(s);
       } catch {
         // ignore
       }
@@ -198,7 +242,7 @@ function MissionControlApp() {
     };
   }, []);
 
-  // Commit-aware optimistic boost mutation!
+  // Commit-aware optimistic boost.
   const boostAsset = useLiveMutation(
     (id: number) => postJson<{ commitId: number }>("/api/boost", { id, sector, branch: dev.branch }),
     {
@@ -209,12 +253,7 @@ function MissionControlApp() {
             ...prev,
             positions: prev.positions.map((p) =>
               p.id === id
-                ? {
-                    ...p,
-                    healthPct: Math.min(99, p.healthPct + 12),
-                    pnlUsd: p.pnlUsd + 4500,
-                    status: "optimized",
-                  }
+                ? { ...p, healthPct: Math.min(99, p.healthPct + 12), pnlUsd: p.pnlUsd + 4500, status: "optimized" }
                 : p,
             ),
           };
@@ -231,7 +270,7 @@ function MissionControlApp() {
     return idx === -1 ? timeline.length - 1 : idx;
   }, [timeline, dev.pinnedCommit]);
 
-  // DVR Replay History Player — scrubs KvistDB CommitIds automatically like a video!
+  // DVR replay — scrubs CommitIds automatically like a video.
   useEffect(() => {
     if (!replaying) {
       if (replayTimer.current) {
@@ -261,850 +300,510 @@ function MissionControlApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [replaying]);
 
+  function jumpTo(idx: number) {
+    setReplaying(false);
+    const c = timeline[idx];
+    if (!c) return;
+    dev.setTimeTravel(idx === timeline.length - 1 ? null : c.commitId);
+  }
+
+  async function act(key: string, fn: () => Promise<unknown>) {
+    setBusy(key);
+    try {
+      await fn();
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setBusy(null);
+    }
+  }
+
   const isTimeTraveling = dev.pinnedCommit !== null;
   const isAgentBranch = dev.branch.startsWith("agent_");
+  const mode = isTimeTraveling ? "past" : isAgentBranch ? "agent" : "live";
   const isForbidden = positions.status === "error" && positions.error?.code === "FORBIDDEN";
-  const allSynced =
-    positions.commitId !== null &&
-    positions.commitId === kpis.commitId &&
-    kpis.commitId === sparkline.commitId &&
-    sparkline.commitId === incidents.commitId;
+  const hookCommits = [positions.commitId, kpis.commitId, sparkline.commitId, incidents.commitId];
+  const allSynced = hookCommits[0] !== null && hookCommits.every((c) => c === hookCommits[0]);
+  const activeCommit = timeline[selectedIdx];
+  const agents = status?.agents ?? [];
+  const lastTick = sparkline.data?.[sparkline.data.length - 1];
 
-  const activeCommitObj = timeline[selectedIdx];
-  const latestAgents = status?.agents ?? [];
+  const kpiTiles = [
+    { label: "Sector exposure", val: kpis.data ? fmtMoney(kpis.data.totalAllocation) : "—", color: "var(--text)" },
+    {
+      label: "Unrealized PnL",
+      val: kpis.data ? signed(kpis.data.totalPnl, fmtMoney) : "—",
+      color: (kpis.data?.totalPnl ?? 0) >= 0 ? "var(--good)" : "var(--bad)",
+    },
+    {
+      label: "Fleet health",
+      val: kpis.data ? `${kpis.data.avgHealth}%` : "—",
+      color: (kpis.data?.avgHealth ?? 100) >= 85 ? "var(--good)" : "var(--warn)",
+    },
+    {
+      label: "Open alerts",
+      val: kpis.data ? String(kpis.data.openIncidents) : "—",
+      color: (kpis.data?.openIncidents ?? 0) > 0 ? "var(--bad)" : "var(--good)",
+    },
+    { label: "No-ops suppressed", val: String(status?.metrics.suppressedNoOps ?? 0), color: "var(--warn)" },
+  ];
 
   return (
-    <div style={{ maxWidth: 1320, margin: "0 auto", padding: "22px 20px 96px" }}>
-      {/* Top Command Header */}
-      <header
-        style={{
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-          marginBottom: 16,
-        }}
-      >
-        <div>
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <span
-              style={{
-                width: 10,
-                height: 10,
-                borderRadius: 99,
-                background: isTimeTraveling ? "#f59e0b" : isAgentBranch ? "#a855f7" : "#22c55e",
-                boxShadow: `0 0 14px ${
-                  isTimeTraveling ? "#f59e0b" : isAgentBranch ? "#a855f7" : "#22c55e"
-                }`,
-              }}
-            />
-            <h1 style={{ fontSize: 22, fontWeight: 700, letterSpacing: "-0.02em" }}>
-              Kvist Mission Control
-            </h1>
-            <span
-              style={{
-                fontSize: 11,
-                fontFamily: "ui-monospace, monospace",
-                background: "#18181b",
-                border: "1px solid #3f3f46",
-                color: "#c084fc",
-                padding: "3px 9px",
-                borderRadius: 99,
-              }}
-            >
-              Demo 2 · Extreme Multi-Agent War Room
-            </span>
-            {allSynced && (
-              <span
-                style={{
-                  fontSize: 11,
-                  fontFamily: "ui-monospace, monospace",
-                  background: "#052e16",
-                  border: "1px solid #16a34a",
-                  color: "#86efac",
-                  padding: "3px 8px",
-                  borderRadius: 99,
-                }}
-              >
-                4/4 Hooks Atomic @ #{positions.commitId}
-              </span>
-            )}
+    <div className="app" data-mode={mode}>
+      <div className="wrap">
+        {/* Top bar */}
+        <header className="topbar">
+          <div className="brand">
+            <div className="brand-mark">
+              <Mark />
+            </div>
+            <div>
+              <h1>Kvist Mission Control</h1>
+              <p>Demo 2 · 4 live queries · write storms · AI agents on CoW branches · commit DVR</p>
+            </div>
           </div>
-          <p style={{ color: "#a1a1aa", fontSize: 12, marginTop: 4 }}>
-            4 live Kysely queries on 1 WebSocket · Write-Storm ReadSet Isolation · SHA-256 No-Op
-            Suppression · Autonomous AI Agent CoW Branches · Live Commit DVR Replay
-          </p>
-        </div>
-
-        {/* Sector Switcher */}
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          {(["compute", "energy", "orbital"] as const).map((s) => (
-            <button
-              key={s}
-              type="button"
-              onClick={() => setSector(s)}
-              style={{
-                padding: "7px 14px",
-                borderRadius: 8,
-                border: `1px solid ${sector === s ? "#38bdf8" : "#27272a"}`,
-                background: sector === s ? "#0c2438" : "#111218",
-                color: sector === s ? "#7dd3fc" : "#a1a1aa",
-                fontWeight: 600,
-                fontSize: 12,
-                textTransform: "uppercase",
-                letterSpacing: "0.05em",
-                cursor: "pointer",
-              }}
-            >
-              {s}
-            </button>
-          ))}
-        </div>
-      </header>
-
-      {/* Live DVR Time-Travel & Branch Control Deck */}
-      <section
-        style={{
-          background: isTimeTraveling ? "#251506" : isAgentBranch ? "#1d102c" : "#0e1016",
-          border: `1px solid ${
-            isTimeTraveling ? "#f59e0b" : isAgentBranch ? "#a855f7" : "#232634"
-          }`,
-          borderRadius: 12,
-          padding: "12px 16px",
-          marginBottom: 16,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            marginBottom: 8,
-          }}
-        >
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <strong style={{ fontSize: 13 }}>
-              {isTimeTraveling
-                ? `⏪ DVR TIME-TRAVEL · Commit #${dev.pinnedCommit}`
-                : isAgentBranch
-                  ? `🤖 LIVE PREVIEW ON AI AGENT BRANCH "${dev.branch}"`
-                  : `● LIVE STREAM · Branch "${dev.branch}" · Commit #${positions.commitId ?? dev.headCommit}`}
-            </strong>
-            {clock.data && (
-              <code style={{ fontSize: 11, color: "#94a3b8" }}>
-                NOW()={clock.data.slice(0, 19).replace("T", " ")} UTC
-              </code>
-            )}
-            {activeCommitObj?.isDdl && (
-              <span
-                style={{
-                  fontSize: 11,
-                  background: "#451a03",
-                  border: "1px solid #f59e0b",
-                  color: "#fde68a",
-                  padding: "2px 7px",
-                  borderRadius: 6,
-                  fontWeight: 600,
-                }}
-              >
-                ⚠ DDL SCHEMA BOUNDARY
+            <span
+              className={`sync ${allSynced ? "ok" : ""}`}
+              title="positions · kpis · sparkline · incidents — four separate hooks, one commit"
+            >
+              <span className="sync-dots">
+                {hookCommits.map((c, i) => (
+                  <i key={i} style={c === null ? { background: "var(--line)" } : undefined} />
+                ))}
               </span>
-            )}
-          </div>
-
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              onClick={() => setReplaying((r) => !r)}
-              style={{
-                background: replaying ? "#dc2626" : "#1e293b",
-                border: "1px solid #475569",
-                color: "#f8fafc",
-                borderRadius: 6,
-                padding: "4px 10px",
-                fontSize: 12,
-                fontWeight: 600,
-                cursor: "pointer",
-              }}
-            >
-              {replaying ? "⏹ Stop Replay" : "▶ Replay History"}
-            </button>
-
-            <select
-              aria-label="Active branch"
-              value={dev.branch}
-              onChange={(e) => {
-                setReplaying(false);
-                dev.setBranch(e.target.value);
-              }}
-              style={{
-                background: "#111218",
-                border: "1px solid #3f3f46",
-                color: "#f4f4f5",
-                borderRadius: 6,
-                padding: "4px 8px",
-                fontSize: 12,
-                fontFamily: "ui-monospace, monospace",
-              }}
-            >
-              {dev.branches.length === 0 ? (
-                <option value={dev.branch}>{dev.branch}</option>
-              ) : (
-                dev.branches.map((b) => (
-                  <option key={b.name} value={b.name}>
-                    {b.name} (#{b.headCommit})
-                  </option>
-                ))
-              )}
-            </select>
-
-            {isTimeTraveling && (
-              <>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const cid = dev.pinnedCommit!;
-                    const name = `fork_c${cid}_${Date.now().toString(36).slice(-3)}`;
-                    await dev.forkBranch(name, cid);
-                    dev.setBranch(name);
-                  }}
-                  style={{
-                    background: "#27272a",
-                    border: "1px solid #f59e0b",
-                    color: "#fde68a",
-                    borderRadius: 6,
-                    padding: "4px 9px",
-                    fontSize: 12,
-                    fontWeight: 600,
-                    cursor: "pointer",
-                  }}
-                >
-                  Fork from #{dev.pinnedCommit}
+              {allSynced ? `4/4 hooks @ #${positions.commitId}` : "syncing…"}
+            </span>
+            <div className="segmented" role="group" aria-label="Sector">
+              {(["compute", "energy", "orbital"] as const).map((s) => (
+                <button key={s} type="button" aria-pressed={sector === s} onClick={() => setSector(s)}>
+                  {s}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setReplaying(false);
-                    dev.setTimeTravel(null);
-                  }}
-                  style={{
-                    background: "#16a34a",
-                    border: "none",
-                    color: "#fff",
-                    borderRadius: 6,
-                    padding: "5px 10px",
-                    fontSize: 12,
-                    fontWeight: 600,
-                    cursor: "pointer",
-                  }}
-                >
-                  Go Live
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-
-        {/* Interactive Commit Timeline with DDL Markers */}
-        {timeline.length > 1 && (
-          <div>
-            <input
-              type="range"
-              aria-label="Commit DVR scrubber"
-              min={0}
-              max={timeline.length - 1}
-              value={selectedIdx}
-              onChange={(e) => {
-                setReplaying(false);
-                const idx = Number(e.target.value);
-                const c = timeline[idx];
-                if (!c) return;
-                if (idx === timeline.length - 1) dev.setTimeTravel(null);
-                else dev.setTimeTravel(c.commitId);
-              }}
-              style={{ width: "100%", accentColor: isTimeTraveling ? "#f59e0b" : "#38bdf8" }}
-            />
-            <div style={{ display: "flex", gap: 3, marginTop: 3, overflow: "hidden" }}>
-              {timeline.map((c, idx) => (
-                <button
-                  key={c.commitId}
-                  type="button"
-                  title={`#${c.commitId}${c.isDdl ? " (DDL)" : ""} — ${c.message}`}
-                  onClick={() => {
-                    setReplaying(false);
-                    if (idx === timeline.length - 1) dev.setTimeTravel(null);
-                    else dev.setTimeTravel(c.commitId);
-                  }}
-                  style={{
-                    flex: 1,
-                    height: 6,
-                    border: "none",
-                    borderRadius: 2,
-                    cursor: "pointer",
-                    background:
-                      idx === selectedIdx
-                        ? "#38bdf8"
-                        : c.isDdl
-                          ? "#f59e0b"
-                          : "#27272a",
-                  }}
-                />
               ))}
             </div>
           </div>
-        )}
-      </section>
+        </header>
 
-      {/* Atomic KPI Strip (Query #2) */}
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(5, minmax(0, 1fr))",
-          gap: 10,
-          marginBottom: 16,
-        }}
-      >
-        {[
-          {
-            label: "Sector Exposure",
-            val: kpis.data ? fmtMoney(kpis.data.totalAllocation) : "—",
-            color: "#f8fafc",
-          },
-          {
-            label: "Unrealized PnL",
-            val: kpis.data
-              ? `${kpis.data.totalPnl >= 0 ? "+" : ""}${fmtMoney(kpis.data.totalPnl)}`
-              : "—",
-            color: (kpis.data?.totalPnl ?? 0) >= 0 ? "#4ade80" : "#f87171",
-          },
-          {
-            label: "Fleet Health",
-            val: kpis.data ? `${kpis.data.avgHealth}%` : "—",
-            color: (kpis.data?.avgHealth ?? 100) >= 85 ? "#4ade80" : "#fbbf24",
-          },
-          {
-            label: "Open Alerts",
-            val: kpis.data ? String(kpis.data.openIncidents) : "—",
-            color: (kpis.data?.openIncidents ?? 0) > 0 ? "#f87171" : "#4ade80",
-          },
-          {
-            label: "No-Ops Suppressed",
-            val: String(status?.metrics.suppressedNoOps ?? 0),
-            color: "#fbbf24",
-          },
-        ].map((k) => (
-          <div
-            key={k.label}
-            style={{
-              background: "#0e1016",
-              border: "1px solid #232634",
-              borderRadius: 10,
-              padding: "12px 14px",
-            }}
-          >
-            <div style={{ fontSize: 11, color: "#94a3b8", textTransform: "uppercase" }}>
-              {k.label}
+        {/* Mode deck — DVR + branch */}
+        <section className="deck" aria-label="Commit DVR">
+          <div className="deck-row">
+            <div className="mode">
+              <span className="mode-badge">
+                <span className="pulse" />
+                {isTimeTraveling ? (replaying ? "Replaying" : "Time travel") : isAgentBranch ? "Agent preview" : "Live"}
+              </span>
+              <span className="commit-big">
+                <small>{isTimeTraveling ? "at" : dev.branch}</small>#
+                {isTimeTraveling ? dev.pinnedCommit : (positions.commitId ?? dev.headCommit)}
+              </span>
+              {clock.data && <span className="meta">NOW() {clock.data.slice(11, 19)} UTC</span>}
+              {activeCommit?.isDdl && <span className="ddl-flag">DDL · SCHEMA BOUNDARY</span>}
             </div>
-            <div
-              style={{
-                fontSize: 21,
-                fontWeight: 700,
-                fontFamily: "ui-monospace, monospace",
-                color: k.color,
-                marginTop: 4,
-              }}
-            >
-              {k.val}
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* Main 3-Panel Grid */}
-      <div style={{ display: "grid", gridTemplateColumns: "1.45fr 1fr", gap: 16 }}>
-        {/* Left Column: Sparkline + Live Position Grid + Incidents */}
-        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          {/* Live SVG Sparkline (Query #3) */}
-          <section
-            style={{
-              background: "#0e1016",
-              border: "1px solid #232634",
-              borderRadius: 12,
-              padding: 16,
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                marginBottom: 6,
-              }}
-            >
-              <strong style={{ fontSize: 14 }}>
-                {sector.toUpperCase()} Real-Time Valuation Stream
-              </strong>
-              <code style={{ fontSize: 11, color: "#94a3b8" }}>
-                ops.sparkline @ #{sparkline.commitId ?? "—"} · {sparkline.data?.length ?? 0} ticks
-              </code>
-            </div>
-            <SparklineChart
-              ticks={sparkline.data ?? []}
-              color={isTimeTraveling ? "#f59e0b" : isAgentBranch ? "#c084fc" : "#38bdf8"}
-            />
-          </section>
-
-          {/* Live Positions Table (Query #1) */}
-          <section
-            style={{
-              background: "#0e1016",
-              border: "1px solid #232634",
-              borderRadius: 12,
-              padding: 16,
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                marginBottom: 12,
-              }}
-            >
-              <strong style={{ fontSize: 14 }}>
-                Live Positions {positions.isOptimistic && <span style={{ color: "#38bdf8", fontSize: 11 }}>(optimistic…)</span>}
-              </strong>
-              <code style={{ fontSize: 11, color: "#94a3b8" }}>
-                clearance={positions.data?.clearance ?? "LOCKED"} · ops.positions @ #
-                {positions.commitId ?? "—"}
-              </code>
-            </div>
-
-            {isForbidden ? (
-              <div
-                style={{
-                  padding: 26,
-                  borderRadius: 10,
-                  background: "#2a0e12",
-                  border: "1px solid #ef4444",
-                  textAlign: "center",
-                }}
-              >
-                <div style={{ fontSize: 24, marginBottom: 6 }}>🛡️ ACCESS REVOKED LIVE</div>
-                <div style={{ color: "#fca5a5", fontWeight: 600 }}>{positions.error?.message}</div>
-                <button
-                  type="button"
-                  onClick={() => postJson("/api/clearance", { sector, grant: true, branch: dev.branch })}
-                  style={{
-                    marginTop: 12,
-                    background: "#22c55e",
-                    color: "#052e16",
-                    border: "none",
-                    borderRadius: 8,
-                    padding: "8px 14px",
-                    fontWeight: 700,
-                    cursor: "pointer",
-                  }}
-                >
-                  Restore L5 Clearance
-                </button>
-              </div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {(positions.data?.positions ?? []).map((p) => {
-                  const statusColor =
-                    p.status === "critical"
-                      ? "#ef4444"
-                      : p.status === "warning"
-                        ? "#f59e0b"
-                        : p.status === "optimized"
-                          ? "#a855f7"
-                          : "#22c55e";
-                  return (
-                    <div
-                      key={p.id}
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "1.6fr 1fr 1fr 0.9fr auto",
-                        alignItems: "center",
-                        gap: 10,
-                        padding: "10px 12px",
-                        borderRadius: 8,
-                        background: "#141720",
-                        border: "1px solid #232634",
-                        fontSize: 13,
-                      }}
-                    >
-                      <div>
-                        <div style={{ fontWeight: 600 }}>{p.asset}</div>
-                        <span
-                          style={{
-                            fontSize: 10,
-                            fontWeight: 700,
-                            textTransform: "uppercase",
-                            color: statusColor,
-                          }}
-                        >
-                          ● {p.status}
-                        </span>
-                      </div>
-                      <code style={{ color: "#cbd5e1" }}>{fmtMoney(p.allocationUsd)}</code>
-                      <code style={{ color: p.pnlUsd >= 0 ? "#4ade80" : "#f87171", fontWeight: 600 }}>
-                        {p.pnlUsd >= 0 ? "+" : ""}
-                        {fmtMoney(p.pnlUsd)}
-                      </code>
-                      <div>
-                        <div style={{ fontSize: 11, fontFamily: "ui-monospace, monospace" }}>
-                          {p.healthPct}%
-                        </div>
-                        <div style={{ height: 4, background: "#27272a", borderRadius: 99, marginTop: 3 }}>
-                          <div
-                            style={{
-                              width: `${p.healthPct}%`,
-                              height: "100%",
-                              borderRadius: 99,
-                              background: statusColor,
-                            }}
-                          />
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={isTimeTraveling}
-                        onClick={() => boostAsset.mutate(p.id)}
-                        style={{
-                          background: "#1e293b",
-                          border: "1px solid #334155",
-                          color: "#e2e8f0",
-                          borderRadius: 6,
-                          padding: "5px 9px",
-                          fontSize: 11,
-                          fontWeight: 600,
-                          cursor: isTimeTraveling ? "not-allowed" : "pointer",
-                        }}
-                      >
-                        +Boost
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {enableFullScanTrap && <UnindexedAuditTrap />}
-          </section>
-
-          {/* Live Incidents (Query #4) */}
-          <section
-            style={{
-              background: "#0e1016",
-              border: "1px solid #232634",
-              borderRadius: 12,
-              padding: 16,
-            }}
-          >
-            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
-              <strong style={{ fontSize: 14 }}>Live Sector Alerts</strong>
-              <code style={{ fontSize: 11, color: "#94a3b8" }}>
-                ops.incidents @ #{incidents.commitId ?? "—"}
-              </code>
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              {(incidents.data ?? []).map((inc) => (
-                <div
-                  key={inc.id}
-                  style={{
-                    fontSize: 12,
-                    padding: "7px 10px",
-                    borderRadius: 7,
-                    background: inc.resolved ? "#0a1c12" : "#1f1215",
-                    border: `1px solid ${inc.resolved ? "#166534" : "#7f1d1d"}`,
-                    color: inc.resolved ? "#86efac" : "#fca5a5",
-                  }}
-                >
-                  <strong>{inc.resolved ? "✓ RESOLVED" : inc.severity.toUpperCase()}:</strong>{" "}
-                  {inc.message}
-                </div>
-              ))}
-            </div>
-          </section>
-        </div>
-
-        {/* Right Column: Stress Storm, AI Agent CoW Branches, Guardrails & Engine Telemetry */}
-        <aside style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          {/* Stress Controls */}
-          <section
-            style={{
-              background: "#0e1016",
-              border: "1px solid #232634",
-              borderRadius: 12,
-              padding: 16,
-            }}
-          >
-            <h3 style={{ fontSize: 14, fontWeight: 700, marginBottom: 10 }}>
-              Push KvistDB to the Limit
-            </h3>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="deck-actions">
               <button
                 type="button"
-                onClick={() => postJson("/api/storm", { active: !status?.stormActive })}
-                style={{
-                  padding: "11px 14px",
-                  borderRadius: 8,
-                  border: `1px solid ${status?.stormActive ? "#ef4444" : "#2563eb"}`,
-                  background: status?.stormActive ? "#450a0a" : "#172554",
-                  color: "#fff",
-                  fontWeight: 700,
-                  fontSize: 13,
-                  cursor: "pointer",
-                  textAlign: "left",
+                className={`btn ${replaying ? "btn-rec" : ""}`}
+                disabled={timeline.length < 2}
+                onClick={() => setReplaying((r) => !r)}
+              >
+                {replaying ? "■ Stop" : "▶ Replay history"}
+              </button>
+              <select
+                className="select"
+                aria-label="Active branch"
+                value={dev.branch}
+                onChange={(e) => {
+                  setReplaying(false);
+                  dev.setBranch(e.target.value);
                 }}
               >
-                {status?.stormActive
-                  ? "⏹ Stop Multi-Sector Write Storm"
-                  : "⚡ Launch Multi-Sector Write Storm + Noise"}
-                <div style={{ fontSize: 11, fontWeight: 400, opacity: 0.85, marginTop: 2 }}>
-                  Fires continuous commits across all 3 sectors + unselected-column checksums!
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={async () => {
-                  const run = await postJson<AgentRun>("/api/agent/spawn", { sector });
-                  dev.refresh(80);
-                  dev.setBranch(run.branch);
-                }}
-                style={{
-                  padding: "11px 14px",
-                  borderRadius: 8,
-                  border: "1px solid #9333ea",
-                  background: "#2e1065",
-                  color: "#f3e8ff",
-                  fontWeight: 700,
-                  fontSize: 13,
-                  cursor: "pointer",
-                  textAlign: "left",
-                }}
-              >
-                🤖 Spawn AI Optimizer Agent on Instant CoW Branch
-                <div style={{ fontSize: 11, fontWeight: 400, opacity: 0.85, marginTop: 2 }}>
-                  Forks a 64-byte CoW branch in µs, switches your live UI to it, and optimizes live!
-                </div>
-              </button>
-
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                <button
-                  type="button"
-                  onClick={() =>
-                    postJson("/api/clearance", { sector, grant: isForbidden, branch: dev.branch })
-                  }
-                  style={{
-                    padding: "9px 10px",
-                    borderRadius: 8,
-                    border: "1px solid #3f3f46",
-                    background: "#141720",
-                    color: "#f4f4f5",
-                    fontWeight: 600,
-                    fontSize: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  {isForbidden ? "🛡️ Restore Clearance" : "🔒 Revoke Clearance"}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await postJson("/api/ddl", {});
-                    dev.refresh(80);
-                  }}
-                  style={{
-                    padding: "9px 10px",
-                    borderRadius: 8,
-                    border: "1px solid #d97706",
-                    background: "#291807",
-                    color: "#fde68a",
-                    fontWeight: 600,
-                    fontSize: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  ⚠ Run Live DDL (ALTER)
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setEnableFullScanTrap((v) => !v)}
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: 8,
-                  border: `1px solid ${enableFullScanTrap ? "#f59e0b" : "#3f3f46"}`,
-                  background: "#141720",
-                  color: enableFullScanTrap ? "#fbbf24" : "#a1a1aa",
-                  fontWeight: 600,
-                  fontSize: 12,
-                  cursor: "pointer",
-                }}
-              >
-                {enableFullScanTrap
-                  ? "Disable Unindexed Full-Scan Query"
-                  : "Trigger Unindexed Full-Table-Scan Warning"}
-              </button>
-            </div>
-          </section>
-
-          {/* AI Agent Branches Panel */}
-          <section
-            style={{
-              background: "#0e1016",
-              border: "1px solid #232634",
-              borderRadius: 12,
-              padding: 16,
-            }}
-          >
-            <h3 style={{ fontSize: 14, fontWeight: 700, marginBottom: 8 }}>
-              Speculative AI Agent CoW Branches
-            </h3>
-            {latestAgents.length === 0 ? (
-              <p style={{ fontSize: 12, color: "#71717a" }}>
-                Click &quot;Spawn AI Optimizer Agent&quot; above to watch an autonomous agent edit a
-                zero-copy branch live before merging into <code>main</code>.
-              </p>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {latestAgents.map((a) => (
-                  <div
-                    key={a.branch}
-                    style={{
-                      background: "#141720",
-                      border: `1px solid ${dev.branch === a.branch ? "#a855f7" : "#27272a"}`,
-                      borderRadius: 8,
-                      padding: 10,
+                {dev.branches.length === 0 ? (
+                  <option value={dev.branch}>{dev.branch}</option>
+                ) : (
+                  dev.branches.map((b) => (
+                    <option key={b.name} value={b.name}>
+                      {b.name} · #{b.headCommit}
+                    </option>
+                  ))
+                )}
+              </select>
+              {isTimeTraveling && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-mode"
+                    disabled={busy === "fork"}
+                    onClick={() =>
+                      act("fork", async () => {
+                        const cid = dev.pinnedCommit!;
+                        setReplaying(false);
+                        const name = `fork_c${cid}_${Date.now().toString(36).slice(-3)}`;
+                        await dev.forkBranch(name, cid);
+                        dev.setBranch(name);
+                      })
+                    }
+                  >
+                    Fork from #{dev.pinnedCommit}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-go"
+                    onClick={() => {
+                      setReplaying(false);
+                      dev.setTimeTravel(null);
                     }}
                   >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                      <code style={{ fontSize: 12, color: "#e9d5ff", fontWeight: 700 }}>
-                        {a.branch}
-                      </code>
-                      <span style={{ fontSize: 11, color: "#a1a1aa" }}>
-                        {a.status} ({a.stepsDone}/{a.maxSteps})
-                      </span>
-                    </div>
-                    <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
-                      <button
-                        type="button"
-                        onClick={() => dev.setBranch(dev.branch === a.branch ? "main" : a.branch)}
-                        style={{
-                          flex: 1,
-                          background: dev.branch === a.branch ? "#581c87" : "#27272a",
-                          border: "1px solid #7e22ce",
-                          color: "#fff",
-                          borderRadius: 6,
-                          padding: "5px 8px",
-                          fontSize: 11,
-                          fontWeight: 600,
-                          cursor: "pointer",
-                        }}
-                      >
-                        {dev.branch === a.branch ? "Switch Back to main" : "Preview Branch Live"}
-                      </button>
-                      {a.status !== "merged" && (
+                    Go live
+                  </button>
+                </>
+              )}
+              {!isTimeTraveling && isAgentBranch && (
+                <button type="button" className="btn" onClick={() => dev.setBranch("main")}>
+                  Back to main
+                </button>
+              )}
+            </div>
+          </div>
+
+          {timeline.length > 1 && (
+            <div className="tape-wrap">
+              <div
+                className="tape"
+                role="slider"
+                tabIndex={0}
+                aria-label="Commit DVR scrubber"
+                aria-valuemin={0}
+                aria-valuemax={timeline.length - 1}
+                aria-valuenow={selectedIdx}
+                aria-valuetext={activeCommit ? `Commit ${activeCommit.commitId}` : undefined}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowLeft") jumpTo(Math.max(0, selectedIdx - 1));
+                  else if (e.key === "ArrowRight") jumpTo(Math.min(timeline.length - 1, selectedIdx + 1));
+                  else if (e.key === "End") jumpTo(timeline.length - 1);
+                  else if (e.key === "Home") jumpTo(0);
+                  else return;
+                  e.preventDefault();
+                }}
+              >
+                {timeline.map((c, idx) => (
+                  <button
+                    key={c.commitId}
+                    type="button"
+                    tabIndex={-1}
+                    title={`#${c.commitId}${c.isDdl ? " · DDL" : ""} — ${c.message}`}
+                    className={idx === selectedIdx ? "sel" : c.isDdl ? "ddl" : idx < selectedIdx ? "seen" : ""}
+                    onClick={() => jumpTo(idx)}
+                  />
+                ))}
+              </div>
+              <div className="tape-legend">
+                <span>#{timeline[0]?.commitId}</span>
+                <span className="msg">
+                  {activeCommit
+                    ? `#${activeCommit.commitId} · ${new Date(activeCommit.timestampMs).toLocaleTimeString()} · ${activeCommit.message || "commit"}`
+                    : ""}
+                </span>
+                <span>#{timeline[timeline.length - 1]?.commitId} head</span>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* KPIs (query #2) */}
+        <div className="kpis">
+          {kpiTiles.map((k) => (
+            <div key={k.label} className="kpi">
+              <div className="kpi-label">{k.label}</div>
+              <Flash value={k.val} className="kpi-value" style={{ color: k.color }} />
+            </div>
+          ))}
+        </div>
+
+        <div className="grid">
+          <div className="col">
+            {/* Chart (query #3) */}
+            <section className="panel">
+              <div className="panel-head">
+                <div className="panel-title">
+                  {sector[0]!.toUpperCase() + sector.slice(1)} valuation stream
+                  {lastTick && <span className="chart-last">{fmtCompact(lastTick.valueUsd)}</span>}
+                </div>
+                <span className="tag">
+                  ops.sparkline #{sparkline.commitId ?? "—"} · {sparkline.data?.length ?? 0} ticks
+                </span>
+              </div>
+              <ValuationChart ticks={sparkline.data ?? []} />
+            </section>
+
+            {/* Positions (query #1) */}
+            <section className="panel">
+              <div className="panel-head">
+                <div className="panel-title">
+                  Live positions
+                  {positions.isOptimistic && <span className="tag mode">optimistic</span>}
+                </div>
+                <span className="tag">
+                  clearance {positions.data?.clearance ?? "locked"} · ops.positions #{positions.commitId ?? "—"}
+                </span>
+              </div>
+
+              {isForbidden ? (
+                <div className="lock" role="status">
+                  <h3>Access revoked live</h3>
+                  <p>{positions.error?.message}</p>
+                  <button
+                    type="button"
+                    className="btn btn-go"
+                    disabled={busy === "clearance"}
+                    onClick={() =>
+                      act("clearance", () => postJson("/api/clearance", { sector, grant: true, branch: dev.branch }))
+                    }
+                  >
+                    Restore L5 clearance
+                  </button>
+                </div>
+              ) : (
+                <div className="rows">
+                  <div className="row row-head" aria-hidden>
+                    <span>Asset</span>
+                    <span className="hide-sm">Allocation</span>
+                    <span className="hide-sm">PnL</span>
+                    <span className="hide-sm">Health</span>
+                    <span />
+                  </div>
+                  {(positions.data?.positions ?? []).map((p) => {
+                    const c = STATUS_COLOR[p.status];
+                    return (
+                      <div key={p.id} className="row">
+                        <div style={{ minWidth: 0 }}>
+                          <div className="asset">{p.asset}</div>
+                          <span className="status" style={{ color: c }}>
+                            <i /> {p.status}
+                          </span>
+                        </div>
+                        <Flash value={fmtMoney(p.allocationUsd)} className="num hide-sm" style={{ color: "var(--muted)" }} />
+                        <Flash
+                          value={signed(p.pnlUsd, fmtMoney)}
+                          className="num hide-sm"
+                          style={{ color: p.pnlUsd >= 0 ? "var(--good)" : "var(--bad)", fontWeight: 600 }}
+                        />
+                        <div className="health hide-sm">
+                          <span className="num" style={{ fontSize: 11 }}>{p.healthPct}%</span>
+                          <div className="bar">
+                            <div style={{ width: `${p.healthPct}%`, background: c }} />
+                          </div>
+                        </div>
                         <button
                           type="button"
-                          onClick={async () => {
-                            await postJson("/api/agent/merge", { branch: a.branch });
-                            dev.setBranch("main");
-                            dev.refresh(80);
-                          }}
-                          style={{
-                            background: "#16a34a",
-                            border: "none",
-                            color: "#fff",
-                            borderRadius: 6,
-                            padding: "5px 10px",
-                            fontSize: 11,
-                            fontWeight: 700,
-                            cursor: "pointer",
-                          }}
+                          className="btn btn-mode"
+                          disabled={isTimeTraveling}
+                          title="Optimistic: updates instantly, confirmed when the commit lands"
+                          onClick={() => boostAsset.mutate(p.id).catch(() => {})}
                         >
-                          Merge → main
+                          Boost
                         </button>
-                      )}
-                    </div>
-                    <div
-                      style={{
-                        marginTop: 8,
-                        fontFamily: "ui-monospace, monospace",
-                        fontSize: 10,
-                        color: "#94a3b8",
-                        maxHeight: 74,
-                        overflow: "auto",
-                      }}
-                    >
-                      {a.log.slice(0, 4).map((line, i) => (
-                        <div key={i}>{line}</div>
-                      ))}
-                    </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              {enableFullScanTrap && <UnindexedAuditTrap />}
+            </section>
+
+            {/* Alerts (query #4) */}
+            <section className="panel">
+              <div className="panel-head">
+                <div className="panel-title">Sector alerts</div>
+                <span className="tag">ops.incidents #{incidents.commitId ?? "—"}</span>
+              </div>
+              <div className="alerts">
+                {(incidents.data ?? []).length === 0 && <div className="hint">All quiet.</div>}
+                {(incidents.data ?? []).map((inc) => (
+                  <div key={inc.id} className={`alert ${inc.resolved ? "ok" : inc.severity}`}>
+                    <span className="sev">{inc.resolved ? "✓ OK" : inc.severity.toUpperCase()}</span>
+                    <span>{inc.message}</span>
                   </div>
                 ))}
               </div>
-            )}
-          </section>
+            </section>
+          </div>
 
-          {/* Engine Telemetry */}
-          <section
-            style={{
-              background: "#0e1016",
-              border: "1px solid #232634",
-              borderRadius: 12,
-              padding: 16,
-            }}
-          >
-            <h3 style={{ fontSize: 14, fontWeight: 700, marginBottom: 10 }}>
-              Reactive Engine Proof Metrics
-            </h3>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-              {[
-                { label: "Total Storm Commits", val: status?.stormCommits ?? 0, color: "#38bdf8" },
-                { label: "SQL Re-Executions", val: status?.metrics.executions ?? 0, color: "#818cf8" },
-                { label: "No-Ops Suppressed", val: status?.metrics.suppressedNoOps ?? 0, color: "#fbbf24" },
-                { label: "Atomic WS Batches", val: status?.metrics.batchesSent ?? 0, color: "#4ade80" },
-                { label: "Shared ReadSets", val: status?.metrics.activeSharedSubscriptions ?? 0, color: "#c084fc" },
-                { label: "Noise Writes Sent", val: status?.stormNoiseCommits ?? 0, color: "#94a3b8" },
-              ].map((m) => (
-                <div
-                  key={m.label}
-                  style={{
-                    background: "#141720",
-                    border: "1px solid #232634",
-                    borderRadius: 8,
-                    padding: "8px 10px",
-                  }}
+          <aside className="col">
+            {/* Controls */}
+            <section className="panel">
+              <div className="panel-head">
+                <div className="panel-title">Push it to the limit</div>
+              </div>
+              <div className="controls">
+                <button
+                  type="button"
+                  className={`big storm ${status?.stormActive ? "on" : ""}`}
+                  aria-pressed={!!status?.stormActive}
+                  onClick={() => act("storm", () => postJson("/api/storm", { active: !status?.stormActive }))}
                 >
-                  <div style={{ fontSize: 10, color: "#94a3b8", textTransform: "uppercase" }}>
-                    {m.label}
-                  </div>
-                  <div
-                    style={{
-                      fontSize: 18,
-                      fontWeight: 700,
-                      fontFamily: "ui-monospace, monospace",
-                      color: m.color,
-                      marginTop: 2,
-                    }}
+                  <span className="ico">{status?.stormActive ? "■" : "⚡"}</span>
+                  <span>
+                    <strong>{status?.stormActive ? "Stop the write storm" : "Start a write storm"}</strong>
+                    <span className="sub">Commits across all 3 sectors + noise on unread columns</span>
+                  </span>
+                  <span className="rate">
+                    <b>{status?.stormActive ? stormRate.toFixed(0) : "—"}</b>
+                    commits/s
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className="big agent"
+                  disabled={busy === "spawn"}
+                  onClick={() =>
+                    act("spawn", async () => {
+                      const run = await postJson<AgentRun>("/api/agent/spawn", { sector });
+                      dev.refresh(80);
+                      dev.setBranch(run.branch);
+                    })
+                  }
+                >
+                  <span className="ico">✦</span>
+                  <span>
+                    <strong>Spawn an AI optimizer agent</strong>
+                    <span className="sub">Forks a CoW branch in µs and switches this UI to watch it work</span>
+                  </span>
+                  <span />
+                </button>
+
+                <div className="pair">
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: "8px 10px" }}
+                    disabled={busy === "clearance"}
+                    onClick={() =>
+                      act("clearance", () =>
+                        postJson("/api/clearance", { sector, grant: isForbidden, branch: dev.branch }),
+                      )
+                    }
                   >
-                    {m.val}
-                  </div>
+                    {isForbidden ? "Restore clearance" : "Revoke clearance"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ padding: "8px 10px", color: "var(--past)", borderColor: "rgba(255,181,71,0.4)" }}
+                    disabled={busy === "ddl"}
+                    onClick={() =>
+                      act("ddl", async () => {
+                        await postJson("/api/ddl", {});
+                        dev.refresh(80);
+                      })
+                    }
+                  >
+                    Run live DDL
+                  </button>
                 </div>
-              ))}
-            </div>
-          </section>
-        </aside>
+
+                <button
+                  type="button"
+                  className="toggle"
+                  aria-pressed={enableFullScanTrap}
+                  onClick={() => setEnableFullScanTrap((v) => !v)}
+                >
+                  <span>
+                    <strong style={{ fontSize: 12 }}>Unindexed query</strong>
+                    <span className="sub">Subscribe a full-table scan and watch the guardrail fire</span>
+                  </span>
+                  <span className="sw" aria-hidden />
+                </button>
+              </div>
+            </section>
+
+            {/* Agents */}
+            <section className="panel">
+              <div className="panel-head">
+                <div className="panel-title">Agent branches</div>
+                {agents.length > 0 && <span className="tag">{agents.length}</span>}
+              </div>
+              {agents.length === 0 ? (
+                <div className="hint">
+                  Spawn an agent to watch it edit a zero-copy branch live — then merge it into{" "}
+                  <code>main</code> in one commit.
+                </div>
+              ) : (
+                <div className="agents">
+                  {agents.map((a) => {
+                    const viewing = dev.branch === a.branch;
+                    return (
+                      <div key={a.branch} className={`agent-card ${a.status} ${viewing ? "viewing" : ""}`}>
+                        <div className="agent-top">
+                          <span className="agent-name" title={a.branch}>{a.branch}</span>
+                          <span className={`pill ${a.status}`}>{a.status.replace(/_/g, " ")}</span>
+                        </div>
+                        <div className="steps" aria-label={`${a.stepsDone} of ${a.maxSteps} steps`}>
+                          {Array.from({ length: a.maxSteps }, (_, i) => (
+                            <i key={i} className={i < a.stepsDone ? "done" : ""} />
+                          ))}
+                        </div>
+                        <div className="agent-actions">
+                          <button
+                            type="button"
+                            className={`btn ${viewing ? "btn-mode" : ""}`}
+                            onClick={() => dev.setBranch(viewing ? "main" : a.branch)}
+                          >
+                            {viewing ? "Back to main" : "Preview live"}
+                          </button>
+                          {a.status !== "merged" && a.status !== "discarded" && (
+                            <button
+                              type="button"
+                              className="btn btn-go"
+                              disabled={busy === `merge:${a.branch}`}
+                              onClick={() =>
+                                act(`merge:${a.branch}`, async () => {
+                                  await postJson("/api/agent/merge", { branch: a.branch });
+                                  dev.setBranch("main");
+                                  dev.refresh(80);
+                                })
+                              }
+                            >
+                              Merge → main
+                            </button>
+                          )}
+                        </div>
+                        <div className="agent-log">
+                          {a.log.slice(0, 3).map((line, i) => (
+                            <div key={i} title={line}>{line}</div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Engine metrics */}
+            <section className="panel">
+              <div className="panel-head">
+                <div className="panel-title">Engine proof</div>
+                <span className="tag">@kvist/live</span>
+              </div>
+              <div className="metrics">
+                {[
+                  { label: "Storm commits", val: status?.stormCommits ?? 0, color: "var(--live)" },
+                  { label: "SQL runs", val: status?.metrics.executions ?? 0, color: "#a5b4fc" },
+                  { label: "No-ops", val: status?.metrics.suppressedNoOps ?? 0, color: "var(--warn)" },
+                  { label: "Atomic batches", val: status?.metrics.batchesSent ?? 0, color: "var(--good)" },
+                  { label: "Shared queries", val: status?.metrics.activeSharedSubscriptions ?? 0, color: "var(--agent)" },
+                  { label: "Noise writes", val: status?.stormNoiseCommits ?? 0, color: "var(--muted)" },
+                ].map((m) => (
+                  <div key={m.label} className="metric">
+                    <div className="metric-label">{m.label}</div>
+                    <Flash value={m.val} className="metric-value" style={{ color: m.color }} />
+                  </div>
+                ))}
+              </div>
+            </section>
+          </aside>
+        </div>
       </div>
 
       <KvistDevTools />

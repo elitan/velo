@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import {
   KvistDevTools,
@@ -9,6 +9,7 @@ import {
 } from "@kvist/react";
 
 type TaskStatus = "todo" | "doing" | "done";
+type OrgId = "acme" | "beta";
 
 interface TaskItem {
   id: number;
@@ -38,6 +39,21 @@ interface Metrics {
   activeSharedSubscriptions: number;
 }
 
+type ExperimentId = "isolation" | "noop" | "rbac";
+
+interface ExperimentResult {
+  commitId: number;
+  delta: { executions: number; suppressedNoOps: number; batchesSent: number };
+  note: string;
+}
+
+const EMPTY_METRICS: Metrics = {
+  executions: 0,
+  suppressedNoOps: 0,
+  batchesSent: 0,
+  activeSharedSubscriptions: 0,
+};
+
 async function postJson<T>(url: string, body: unknown): Promise<T> {
   const res = await fetch(url, {
     method: "POST",
@@ -48,31 +64,89 @@ async function postJson<T>(url: string, body: unknown): Promise<T> {
   return (await res.json()) as T;
 }
 
-const NEXT_STATUS: Record<TaskStatus, TaskStatus> = {
-  todo: "doing",
-  doing: "done",
-  done: "todo",
-};
+async function fetchMetrics(): Promise<Metrics> {
+  const res = await fetch("/api/metrics");
+  if (!res.ok) throw new Error("metrics unavailable");
+  return (await res.json()) as Metrics;
+}
 
-const STATUS_STYLE: Record<TaskStatus, { bg: string; border: string; text: string; label: string }> =
-  {
-    todo: { bg: "#18181b", border: "#3f3f46", text: "#d4d4d8", label: "Todo" },
-    doing: { bg: "#172554", border: "#3b82f6", text: "#93c5fd", label: "In Progress" },
-    done: { bg: "#052e16", border: "#22c55e", text: "#86efac", label: "Done" },
-  };
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const COLUMNS: Array<{ status: TaskStatus; label: string; color: string; next: string }> = [
+  { status: "todo", label: "To do", color: "#8b968f", next: "Start" },
+  { status: "doing", label: "In progress", color: "#60a5fa", next: "Finish" },
+  { status: "done", label: "Done", color: "#4ade80", next: "Reopen" },
+];
+
+const NEXT_STATUS: Record<TaskStatus, TaskStatus> = { todo: "doing", doing: "done", done: "todo" };
+
+function hueFor(name: string): number {
+  let h = 0;
+  for (const ch of name) h = (h * 31 + ch.charCodeAt(0)) % 360;
+  return h;
+}
+
+/** Re-triggers a small "bump" animation whenever `value` changes (but not on first paint). */
+function Ticker({ value, style }: { value: ReactNode; style?: CSSProperties }) {
+  const prev = useRef(value);
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    if (prev.current !== value) {
+      prev.current = value;
+      setN((x) => x + 1);
+    }
+  }, [value]);
+  return (
+    <span key={n} className={n > 0 ? "stat-value bump" : "stat-value"} style={style}>
+      {value}
+    </span>
+  );
+}
+
+function KvistMark() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
+      <path d="M6 21V8" />
+      <path d="M6 13c0-3 2-5 6-5" />
+      <path d="M6 9c0-3 1.5-5 4-6" />
+      <circle cx="15" cy="8" r="2.5" fill="currentColor" stroke="none" />
+      <circle cx="11" cy="3" r="1.8" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+function ProgressRing({ pct }: { pct: number }) {
+  const r = 23;
+  const c = 2 * Math.PI * r;
+  return (
+    <div className="ring" title={`${pct}% done`}>
+      <svg width="56" height="56" viewBox="0 0 56 56">
+        <circle cx="28" cy="28" r={r} fill="none" stroke="var(--surface-3)" strokeWidth="5" />
+        <circle
+          cx="28"
+          cy="28"
+          r={r}
+          fill="none"
+          stroke="var(--mode)"
+          strokeWidth="5"
+          strokeLinecap="round"
+          strokeDasharray={c}
+          strokeDashoffset={c * (1 - pct / 100)}
+        />
+      </svg>
+      <div className="ring-label">{pct}%</div>
+    </div>
+  );
+}
 
 function SimpleDemoApp() {
-  const [orgId, setOrgId] = useState<"acme" | "beta">("acme");
+  const [orgId, setOrgId] = useState<OrgId>("acme");
   const [newTitle, setNewTitle] = useState("");
-  const [log, setLog] = useState<string[]>([
-    "Connected to KvistDB via Kysely + @kvist/live + @kvist/react",
-  ]);
-  const [metrics, setMetrics] = useState<Metrics>({
-    executions: 0,
-    suppressedNoOps: 0,
-    batchesSent: 0,
-    activeSharedSubscriptions: 0,
-  });
+  const [log, setLog] = useState<Array<{ t: string; line: string; id: number }>>([]);
+  const logId = useRef(0);
+  const [metrics, setMetrics] = useState<Metrics>(EMPTY_METRICS);
+  const [running, setRunning] = useState<ExperimentId | null>(null);
+  const [results, setResults] = useState<Partial<Record<ExperimentId, ExperimentResult>>>({});
 
   // Independent React hooks sharing ONE WebSocket — always advancing on the SAME CommitId!
   const board = useLiveQuery<BoardData>("tasks.board", { orgId });
@@ -80,12 +154,19 @@ function SimpleDemoApp() {
   const clock = useLiveQuery<string>("system.clock", null);
   const dev = useKvistDevState();
 
+  const otherOrg: OrgId = orgId === "acme" ? "beta" : "acme";
+  const isTimeTraveling = dev.pinnedCommit !== null;
+  const isForbidden = board.status === "error" && board.error?.code === "FORBIDDEN";
+  const readOnly = isTimeTraveling || isForbidden;
+
   function addLog(line: string) {
-    const t = new Date().toLocaleTimeString();
-    setLog((prev) => [`[${t}] ${line}`, ...prev.slice(0, 7)]);
+    const t = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    logId.current += 1;
+    const id = logId.current;
+    setLog((prev) => [{ t, line, id }, ...prev.slice(0, 6)]);
   }
 
-  // Keep DevTools commit list and server metrics fresh
+  // Keep the commit timeline fresh
   useEffect(() => {
     dev.refresh(40);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -95,8 +176,8 @@ function SimpleDemoApp() {
     let active = true;
     const poll = async () => {
       try {
-        const res = await fetch("/api/metrics");
-        if (active && res.ok) setMetrics((await res.json()) as Metrics);
+        const m = await fetchMetrics();
+        if (active) setMetrics(m);
       } catch {
         // ignore
       }
@@ -109,13 +190,13 @@ function SimpleDemoApp() {
     };
   }, []);
 
+  // Results describe the workspace they ran against; clear them on switch.
+  useEffect(() => setResults({}), [orgId]);
+
   // Commit-aware optimistic status flip!
   const flipStatus = useLiveMutation(
     (input: { id: number; status: TaskStatus }) =>
-      postJson<{ commitId: number }>("/api/tasks/status", {
-        ...input,
-        branch: dev.branch,
-      }),
+      postJson<{ commitId: number }>("/api/tasks/status", { ...input, branch: dev.branch }),
     {
       optimisticUpdate(store, { id, status }) {
         store.update<BoardData>("tasks.board", { orgId }, (prev) => {
@@ -135,60 +216,83 @@ function SimpleDemoApp() {
     },
   );
 
-  const createTask = useLiveMutation(
-    (title: string) =>
-      postJson<{ commitId: number }>("/api/tasks", { orgId, title, branch: dev.branch }),
+  const createTask = useLiveMutation((title: string) =>
+    postJson<{ commitId: number }>("/api/tasks", { orgId, title, branch: dev.branch }),
   );
 
   const deleteTask = useLiveMutation(
     (id: number) => postJson<{ commitId: number }>("/api/tasks/delete", { id, branch: dev.branch }),
+    {
+      optimisticUpdate(store, id) {
+        store.update<BoardData>("tasks.board", { orgId }, (prev) =>
+          prev ? { ...prev, tasks: prev.tasks.filter((t) => t.id !== id) } : prev,
+        );
+      },
+    },
   );
 
   async function handleAdd(e: React.FormEvent) {
     e.preventDefault();
-    if (!newTitle.trim() || dev.pinnedCommit !== null) return;
+    if (!newTitle.trim() || readOnly) return;
     const title = newTitle.trim();
     setNewTitle("");
     const res = await createTask.mutate(title);
-    addLog(`Created task "${title}" → Commit #${res.commitId}`);
+    addLog(`Added "${title}" → commit #${res.commitId}`);
   }
 
-  async function handleOtherOrgWrite() {
-    const other = orgId === "acme" ? "beta" : "acme";
-    const before = metrics.executions;
-    const res = await postJson<{ commitId: number }>("/api/tasks", {
-      orgId: other,
-      title: `Task in ${other.toUpperCase()} (${new Date().toLocaleTimeString()})`,
-      branch: dev.branch,
-    });
-    addLog(
-      `Inserted into "${other}" (Commit #${res.commitId}) — your "${orgId}" ReadSet didn't intersect (SQL execs stayed ${before})!`,
-    );
+  /** Runs a write and reports exactly what the reactive engine did in response. */
+  async function runExperiment(id: ExperimentId, write: () => Promise<{ commitId: number }>, note: string) {
+    if (running) return;
+    setRunning(id);
+    try {
+      const before = await fetchMetrics().catch(() => metrics);
+      const res = await write();
+      await sleep(700);
+      const after = await fetchMetrics().catch(() => before);
+      setMetrics(after);
+      const result: ExperimentResult = {
+        commitId: res.commitId,
+        note,
+        delta: {
+          executions: after.executions - before.executions,
+          suppressedNoOps: after.suppressedNoOps - before.suppressedNoOps,
+          batchesSent: after.batchesSent - before.batchesSent,
+        },
+      };
+      setResults((r) => ({ ...r, [id]: result }));
+      addLog(`${note} → commit #${res.commitId}`);
+    } catch (err) {
+      addLog(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setRunning(null);
+    }
   }
 
-  async function handleNoiseWrite() {
-    const res = await postJson<{ commitId: number }>("/api/tasks/noise", {
-      orgId,
-      branch: dev.branch,
-    });
-    addLog(
-      `Updated unselected column internal_audit (Commit #${res.commitId}) — SHA-256 matched, 0 WS frames pushed!`,
+  const runIsolation = () =>
+    runExperiment(
+      "isolation",
+      () =>
+        postJson<{ commitId: number }>("/api/tasks", {
+          orgId: otherOrg,
+          title: `Task in ${otherOrg.toUpperCase()} (${new Date().toLocaleTimeString()})`,
+          branch: dev.branch,
+        }),
+      `Wrote to ${otherOrg.toUpperCase()} — ${orgId.toUpperCase()} board untouched`,
     );
-  }
 
-  async function handleToggleAccess() {
-    const isRevoked = board.status === "error" && board.error?.code === "FORBIDDEN";
-    const res = await postJson<{ commitId: number }>("/api/access", {
-      orgId,
-      grant: isRevoked,
-      branch: dev.branch,
-    });
-    addLog(
-      isRevoked
-        ? `Restored org_members row (Commit #${res.commitId}) — ReadSet auto-recovered board!`
-        : `Deleted org_members row (Commit #${res.commitId}) — tasks untouched, board locked live!`,
+  const runNoop = () =>
+    runExperiment(
+      "noop",
+      () => postJson<{ commitId: number }>("/api/tasks/noise", { orgId, branch: dev.branch }),
+      "Changed internal_audit — result hash unchanged",
     );
-  }
+
+  const runRbac = () =>
+    runExperiment(
+      "rbac",
+      () => postJson<{ commitId: number }>("/api/access", { orgId, grant: isForbidden, branch: dev.branch }),
+      isForbidden ? "Restored membership — board back" : "Removed membership — board locked",
+    );
 
   const timeline = useMemo(() => [...dev.commits].reverse(), [dev.commits]);
   const selectedIdx = useMemo(() => {
@@ -197,578 +301,402 @@ function SimpleDemoApp() {
     const idx = timeline.findIndex((c) => c.commitId === dev.pinnedCommit);
     return idx === -1 ? timeline.length - 1 : idx;
   }, [timeline, dev.pinnedCommit]);
+  const pct = timeline.length > 1 ? (selectedIdx / (timeline.length - 1)) * 100 : 100;
 
-  const isTimeTraveling = dev.pinnedCommit !== null;
-  const isForbidden = board.status === "error" && board.error?.code === "FORBIDDEN";
+  function scrubTo(idx: number) {
+    const c = timeline[idx];
+    if (!c) return;
+    dev.setTimeTravel(idx === timeline.length - 1 ? null : c.commitId);
+  }
+
+  async function forkHere() {
+    const cid = dev.pinnedCommit;
+    if (cid === null) return;
+    const name = `fork_c${cid}_${Date.now().toString(36).slice(-3)}`;
+    try {
+      await dev.forkBranch(name, cid);
+      dev.setBranch(name);
+      addLog(`Forked branch "${name}" from commit #${cid}`);
+    } catch (err) {
+      addLog(`Fork failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  const tasks = board.data?.tasks ?? [];
+  const hooksInSync = board.commitId !== null && board.commitId === progress.commitId;
+  const liveCommit = board.commitId ?? dev.headCommit;
 
   return (
-    <div style={{ maxWidth: 1080, margin: "0 auto", padding: "28px 20px 96px" }}>
-      {/* Header */}
-      <header
-        style={{
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-          marginBottom: 20,
-        }}
-      >
-        <div>
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <span
-              style={{
-                width: 10,
-                height: 10,
-                borderRadius: 99,
-                background: isTimeTraveling ? "#f59e0b" : "#22c55e",
-                boxShadow: isTimeTraveling ? "0 0 12px #f59e0b" : "0 0 12px #22c55e",
-              }}
-            />
-            <h1 style={{ fontSize: 22, fontWeight: 700, letterSpacing: "-0.02em" }}>
-              Kvist Live Tasks
-            </h1>
-            <span
-              style={{
-                fontSize: 11,
-                fontFamily: "ui-monospace, monospace",
-                background: "#18181b",
-                border: "1px solid #27272a",
-                color: "#a1a1aa",
-                padding: "3px 8px",
-                borderRadius: 99,
-              }}
-            >
-              Demo 1 · Simple & Obvious
+    <div className="app" data-mode={isTimeTraveling ? "past" : "live"}>
+      <div className="wrap">
+        {/* Top bar */}
+        <header className="topbar">
+          <div className="brand">
+            <div className="brand-mark">
+              <KvistMark />
+            </div>
+            <div>
+              <h1>Kvist Live Tasks</h1>
+              <p>Demo 1 · Kysely + @kvist/live + @kvist/react</p>
+            </div>
+            <span className="conn" title="WebSocket connection">
+              <span className={`dot ${dev.connectionState === "open" ? (isTimeTraveling ? "past" : "on") : ""}`} />
+              {dev.connectionState}
             </span>
           </div>
-          <p style={{ color: "#a1a1aa", fontSize: 13, marginTop: 4 }}>
-            Standard Kysely SQL + KvistDB ReadSets + React — zero manual cache invalidation, atomic
-            commits, and instant time-travel.
-          </p>
-        </div>
-
-        {/* Workspace Switcher */}
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          {(["acme", "beta"] as const).map((w) => (
-            <button
-              key={w}
-              type="button"
-              onClick={() => setOrgId(w)}
-              style={{
-                padding: "7px 14px",
-                borderRadius: 8,
-                border: `1px solid ${orgId === w ? "#3b82f6" : "#27272a"}`,
-                background: orgId === w ? "#172554" : "#18181b",
-                color: orgId === w ? "#bfdbfe" : "#a1a1aa",
-                fontWeight: 600,
-                fontSize: 13,
-                cursor: "pointer",
-              }}
-            >
-              Workspace: {w.toUpperCase()}
-            </button>
-          ))}
-        </div>
-      </header>
-
-      {/* Prominent Inline Time-Travel & Branch Bar */}
-      <section
-        style={{
-          background: isTimeTraveling ? "#291807" : "#111114",
-          border: `1px solid ${isTimeTraveling ? "#d97706" : "#27272a"}`,
-          borderRadius: 12,
-          padding: "14px 16px",
-          marginBottom: 20,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            marginBottom: 10,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <strong style={{ fontSize: 13 }}>
-              {isTimeTraveling
-                ? `⏪ Time-Traveling at Commit #${dev.pinnedCommit} (Read-Only Snapshot)`
-                : `● Live on Branch "${dev.branch}" · Commit #${board.commitId ?? dev.headCommit}`}
-            </strong>
-            {clock.data && (
-              <span
-                style={{
-                  fontSize: 11,
-                  fontFamily: "ui-monospace, monospace",
-                  color: "#a1a1aa",
-                }}
-              >
-                SQL NOW(): {clock.data.slice(0, 19).replace("T", " ")} UTC
-              </span>
-            )}
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <select
-              aria-label="Branch"
-              value={dev.branch}
-              onChange={(e) => {
-                dev.setBranch(e.target.value);
-                addLog(`Switched live queries to CoW branch "${e.target.value}"`);
-              }}
-              style={{
-                background: "#18181b",
-                border: "1px solid #3f3f46",
-                color: "#f4f4f5",
-                borderRadius: 6,
-                padding: "4px 8px",
-                fontSize: 12,
-                fontFamily: "ui-monospace, monospace",
-              }}
-            >
-              {dev.branches.length === 0 ? (
-                <option value={dev.branch}>{dev.branch}</option>
-              ) : (
-                dev.branches.map((b) => (
-                  <option key={b.name} value={b.name}>
-                    branch: {b.name} (#{b.headCommit})
-                  </option>
-                ))
-              )}
-            </select>
-            {isTimeTraveling && (
-              <>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const cid = dev.pinnedCommit!;
-                    const name = `fork_c${cid}_${Date.now().toString(36).slice(-3)}`;
-                    await dev.forkBranch(name, cid);
-                    dev.setBranch(name);
-                    addLog(`Forked instant CoW branch "${name}" from Commit #${cid}!`);
-                  }}
-                  style={{
-                    background: "#27272a",
-                    border: "1px solid #f59e0b",
-                    color: "#fde68a",
-                    borderRadius: 6,
-                    padding: "4px 10px",
-                    fontSize: 12,
-                    fontWeight: 600,
-                    cursor: "pointer",
-                  }}
-                >
-                  Fork Branch from #{dev.pinnedCommit}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => dev.setTimeTravel(null)}
-                  style={{
-                    background: "#16a34a",
-                    border: "none",
-                    color: "#fff",
-                    borderRadius: 6,
-                    padding: "5px 10px",
-                    fontSize: 12,
-                    fontWeight: 600,
-                    cursor: "pointer",
-                  }}
-                >
-                  Return to Live
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-
-        {timeline.length > 1 && (
-          <div>
-            <input
-              type="range"
-              aria-label="Commit time-travel slider"
-              min={0}
-              max={timeline.length - 1}
-              value={selectedIdx}
-              onChange={(e) => {
-                const idx = Number(e.target.value);
-                const c = timeline[idx];
-                if (!c) return;
-                if (idx === timeline.length - 1) dev.setTimeTravel(null);
-                else dev.setTimeTravel(c.commitId);
-              }}
-              style={{ width: "100%", accentColor: isTimeTraveling ? "#f59e0b" : "#3b82f6" }}
-            />
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                fontSize: 11,
-                fontFamily: "ui-monospace, monospace",
-                color: "#71717a",
-                marginTop: 2,
-              }}
-            >
-              <span>Commit #{timeline[0]?.commitId}</span>
-              <span>Drag slider to scrub your live React app backward in time</span>
-              <span>Live HEAD #{timeline[timeline.length - 1]?.commitId}</span>
-            </div>
-          </div>
-        )}
-      </section>
-
-      {/* Main 2-column Layout */}
-      <div style={{ display: "grid", gridTemplateColumns: "1.45fr 1fr", gap: 20 }}>
-        {/* Left: Live Task Board */}
-        <section
-          style={{
-            background: "#111114",
-            border: "1px solid #27272a",
-            borderRadius: 12,
-            padding: 18,
-          }}
-        >
-          {/* Atomic Progress Bar (Query #2, always synced to exact same CommitId as Query #1!) */}
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              marginBottom: 14,
-            }}
-          >
-            <div>
-              <h2 style={{ fontSize: 16, fontWeight: 600 }}>
-                {orgId.toUpperCase()} Tasks{" "}
-                {board.isOptimistic && (
-                  <span style={{ fontSize: 11, color: "#60a5fa", marginLeft: 6 }}>
-                    (optimistic…)
-                  </span>
-                )}
-              </h2>
-              <div style={{ fontSize: 12, color: "#a1a1aa", marginTop: 2 }}>
-                Hook 1 (`tasks.board`) @ <code>#{board.commitId ?? "—"}</code> · Hook 2
-                (`tasks.progress`) @ <code>#{progress.commitId ?? "—"}</code>
-              </div>
-            </div>
-            {progress.data && (
-              <div style={{ textAlign: "right" }}>
-                <div style={{ fontSize: 18, fontWeight: 700, color: "#22c55e" }}>
-                  {progress.data.pct}%
-                </div>
-                <div style={{ fontSize: 11, color: "#a1a1aa" }}>
-                  {progress.data.done}/{progress.data.total} done
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Add Task Form */}
-          <form onSubmit={handleAdd} style={{ display: "flex", gap: 8, marginBottom: 16 }}>
-            <input
-              type="text"
-              placeholder={
-                isTimeTraveling
-                  ? "Return to Live to add tasks…"
-                  : `Add a live task to ${orgId.toUpperCase()}…`
-              }
-              disabled={isTimeTraveling || isForbidden}
-              value={newTitle}
-              onChange={(e) => setNewTitle(e.target.value)}
-              style={{
-                flex: 1,
-                background: "#18181b",
-                border: "1px solid #3f3f46",
-                color: "#f4f4f5",
-                borderRadius: 8,
-                padding: "9px 12px",
-                fontSize: 13,
-              }}
-            />
-            <button
-              type="submit"
-              disabled={isTimeTraveling || isForbidden || !newTitle.trim()}
-              style={{
-                background: "#2563eb",
-                color: "#fff",
-                border: "none",
-                borderRadius: 8,
-                padding: "9px 16px",
-                fontWeight: 600,
-                fontSize: 13,
-                cursor: isTimeTraveling || isForbidden ? "not-allowed" : "pointer",
-                opacity: isTimeTraveling || isForbidden || !newTitle.trim() ? 0.5 : 1,
-              }}
-            >
-              Add Task
-            </button>
-          </form>
-
-          {/* Task List OR Live RBAC Lock Screen */}
-          {isForbidden ? (
-            <div
-              style={{
-                padding: 28,
-                borderRadius: 10,
-                background: "#2a0e12",
-                border: "1px solid #ef4444",
-                textAlign: "center",
-              }}
-            >
-              <div style={{ fontSize: 28, marginBottom: 8 }}>🔒</div>
-              <div style={{ fontWeight: 700, fontSize: 15, color: "#fca5a5" }}>
-                {board.error?.message}
-              </div>
-              <p style={{ fontSize: 12, color: "#fda4af", marginTop: 6 }}>
-                <code>tasks</code> wasn&apos;t touched — deleting your row in{" "}
-                <code>org_members</code> invalidated this handler&apos;s ReadSet immediately!
-              </p>
-              <button
-                type="button"
-                onClick={handleToggleAccess}
-                style={{
-                  marginTop: 14,
-                  background: "#22c55e",
-                  color: "#052e16",
-                  border: "none",
-                  borderRadius: 8,
-                  padding: "8px 16px",
-                  fontWeight: 700,
-                  cursor: "pointer",
-                }}
-              >
-                Restore Access (Auto-Recovers Live!)
+          <div className="segmented" role="group" aria-label="Workspace">
+            {(["acme", "beta"] as const).map((w) => (
+              <button key={w} type="button" aria-pressed={orgId === w} onClick={() => setOrgId(w)}>
+                {w === "acme" ? "Acme" : "Beta"}
               </button>
+            ))}
+          </div>
+        </header>
+
+        <section className="hero">
+          <h2>
+            Every box here is a <em>live SQL query</em>. Change the data any way you like — the UI
+            follows, commit by commit.
+          </h2>
+          <p>
+            No cache keys, no invalidation. Plain Kysely on the server; KvistDB tracks what each
+            query read and re-runs it only when that data changes.
+          </p>
+        </section>
+
+        {/* Timeline */}
+        <section className="timeline" aria-label="Commit timeline">
+          <div className="tl-row">
+            <div className="tl-status">
+              <span className={`dot ${isTimeTraveling ? "past" : "on"}`} />
+              <span className="tl-label">{isTimeTraveling ? "Viewing the past" : "Live"}</span>
+              <span className="tl-commit">
+                {isTimeTraveling ? `commit #${dev.pinnedCommit} · read-only` : `${dev.branch} · commit #${liveCommit}`}
+              </span>
+              {clock.data && <span className="tl-clock">NOW() {clock.data.slice(11, 19)} UTC</span>}
             </div>
-          ) : board.status === "loading" ? (
-            <div style={{ padding: 24, color: "#71717a", textAlign: "center" }}>
-              Loading live snapshot…
+            <div className="tl-actions">
+              <select
+                className="select"
+                aria-label="Branch"
+                value={dev.branch}
+                onChange={(e) => {
+                  dev.setBranch(e.target.value);
+                  addLog(`Switched to branch "${e.target.value}"`);
+                }}
+              >
+                {dev.branches.length === 0 ? (
+                  <option value={dev.branch}>{dev.branch}</option>
+                ) : (
+                  dev.branches.map((b) => (
+                    <option key={b.name} value={b.name}>
+                      {b.name} · #{b.headCommit}
+                    </option>
+                  ))
+                )}
+              </select>
+              {isTimeTraveling && (
+                <>
+                  <button type="button" className="btn btn-past" onClick={forkHere}>
+                    Fork branch here
+                  </button>
+                  <button type="button" className="btn btn-primary" onClick={() => dev.setTimeTravel(null)}>
+                    Back to live
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {timeline.length > 1 ? (
+            <div className="scrub">
+              <input
+                type="range"
+                className="range"
+                aria-label="Commit time-travel slider"
+                min={0}
+                max={timeline.length - 1}
+                value={selectedIdx}
+                onChange={(e) => scrubTo(Number(e.target.value))}
+                style={{ "--pct": `${pct}%` } as CSSProperties}
+              />
+              <div className="ticks" aria-hidden>
+                {timeline.map((c, i) => (
+                  <span key={c.commitId} className={c.isDdl ? "ddl" : i <= selectedIdx ? "on" : ""} />
+                ))}
+              </div>
+              <div className="scrub-legend">
+                <span>#{timeline[0]?.commitId}</span>
+                <span className="hint">Drag to rewind the whole app to any commit</span>
+                <span>#{timeline[timeline.length - 1]?.commitId} now</span>
+              </div>
             </div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {(board.data?.tasks ?? []).map((t) => {
-                const st = STATUS_STYLE[t.status];
-                return (
-                  <div
-                    key={t.id}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      padding: "10px 12px",
-                      borderRadius: 8,
-                      background: "#18181b",
-                      border: "1px solid #27272a",
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                      <button
-                        type="button"
-                        disabled={isTimeTraveling}
-                        title="Click to cycle status (commit-aware optimistic update!)"
-                        onClick={async () => {
-                          const next = NEXT_STATUS[t.status];
-                          const res = await flipStatus.mutate({ id: t.id, status: next });
-                          addLog(`Task #${t.id} → "${next}" (Commit #${res.commitId})`);
-                        }}
-                        style={{
-                          background: st.bg,
-                          border: `1px solid ${st.border}`,
-                          color: st.text,
-                          borderRadius: 6,
-                          padding: "4px 9px",
-                          fontSize: 11,
-                          fontWeight: 600,
-                          cursor: isTimeTraveling ? "not-allowed" : "pointer",
-                          minWidth: 82,
-                        }}
-                      >
-                        {st.label}
-                      </button>
-                      <span
-                        style={{
-                          fontSize: 13,
-                          textDecoration: t.status === "done" ? "line-through" : "none",
-                          color: t.status === "done" ? "#71717a" : "#f4f4f5",
-                        }}
-                      >
-                        {t.title}
-                      </span>
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <span style={{ fontSize: 11, color: "#71717a" }}>{t.owner}</span>
-                      {!isTimeTraveling && (
-                        <button
-                          type="button"
-                          onClick={() => deleteTask.mutate(t.id)}
-                          style={{
-                            background: "transparent",
-                            border: "none",
-                            color: "#71717a",
-                            cursor: "pointer",
-                            fontSize: 14,
-                          }}
-                          title="Delete task"
-                        >
-                          ×
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+            <div className="scrub-legend" style={{ marginTop: 8 }}>
+              <span className="hint">Make a change below — each commit lands on this timeline.</span>
             </div>
           )}
         </section>
 
-        {/* Right: Proof-of-Superpowers Controls & Live Telemetry */}
-        <aside style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          <div
-            style={{
-              background: "#111114",
-              border: "1px solid #27272a",
-              borderRadius: 12,
-              padding: 16,
-            }}
-          >
-            <h3 style={{ fontSize: 14, fontWeight: 600, marginBottom: 10 }}>
-              Try the Reactive Superpowers
-            </h3>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <button
-                type="button"
-                onClick={handleOtherOrgWrite}
-                style={{
-                  textAlign: "left",
-                  background: "#18181b",
-                  border: "1px solid #3f3f46",
-                  color: "#f4f4f5",
-                  borderRadius: 8,
-                  padding: "10px 12px",
-                  cursor: "pointer",
-                }}
-              >
-                <div style={{ fontWeight: 600, fontSize: 13 }}>
-                  1. Write to Other Workspace ({orgId === "acme" ? "BETA" : "ACME"})
+        <div className="grid">
+          {/* Board */}
+          <section className="panel" aria-label="Task board">
+            <div className="panel-head">
+              <div>
+                <div className="panel-title">
+                  {orgId === "acme" ? "Acme" : "Beta"} board
+                  {board.data?.role && <span className="chip">{board.data.role}</span>}
                 </div>
-                <div style={{ fontSize: 11, color: "#a1a1aa", marginTop: 2 }}>
-                  Proves ReadSet key-range isolation: 0 SQL re-runs for your current board!
+                <div className="hooks">
+                  <span className="chip" title="useLiveQuery('tasks.board')">board #{board.commitId ?? "—"}</span>
+                  <span className="chip" title="useLiveQuery('tasks.progress')">progress #{progress.commitId ?? "—"}</span>
+                  {hooksInSync && (
+                    <span className="chip ok" title="Two independent hooks always land on the same commit — no tearing">
+                      ✓ same commit
+                    </span>
+                  )}
+                  {board.isOptimistic && <span className="chip info">optimistic</span>}
                 </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleNoiseWrite}
-                style={{
-                  textAlign: "left",
-                  background: "#18181b",
-                  border: "1px solid #3f3f46",
-                  color: "#f4f4f5",
-                  borderRadius: 8,
-                  padding: "10px 12px",
-                  cursor: "pointer",
-                }}
-              >
-                <div style={{ fontWeight: 600, fontSize: 13 }}>
-                  2. Update Unselected Column (No-Op)
-                </div>
-                <div style={{ fontSize: 11, color: "#a1a1aa", marginTop: 2 }}>
-                  Mutates <code>internal_audit</code> — SHA-256 hash matches, 0 WS frames pushed!
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleToggleAccess}
-                style={{
-                  textAlign: "left",
-                  background: isForbidden ? "#052e16" : "#18181b",
-                  border: `1px solid ${isForbidden ? "#22c55e" : "#3f3f46"}`,
-                  color: "#f4f4f5",
-                  borderRadius: 8,
-                  padding: "10px 12px",
-                  cursor: "pointer",
-                }}
-              >
-                <div style={{ fontWeight: 600, fontSize: 13 }}>
-                  3. {isForbidden ? "Restore My Workspace Access" : "Revoke My Workspace Access"}
-                </div>
-                <div style={{ fontSize: 11, color: "#a1a1aa", marginTop: 2 }}>
-                  Mutates <code>org_members</code> only — whole-function ReadSet locks/unlocks UI!
-                </div>
-              </button>
+              </div>
+              {progress.data && <ProgressRing pct={progress.data.pct} />}
             </div>
-          </div>
 
-          {/* Live Engine Telemetry */}
-          <div
-            style={{
-              background: "#111114",
-              border: "1px solid #27272a",
-              borderRadius: 12,
-              padding: 16,
-            }}
-          >
-            <h3 style={{ fontSize: 14, fontWeight: 600, marginBottom: 10 }}>
-              @kvist/live Server Telemetry
-            </h3>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-              {[
-                { label: "SQL Executions", value: metrics.executions, color: "#60a5fa" },
-                { label: "No-Ops Suppressed", value: metrics.suppressedNoOps, color: "#fbbf24" },
-                { label: "Atomic WS Batches", value: metrics.batchesSent, color: "#34d399" },
-                { label: "Active ReadSets", value: metrics.activeSharedSubscriptions, color: "#c084fc" },
-              ].map((m) => (
-                <div
-                  key={m.label}
-                  style={{
-                    background: "#18181b",
-                    border: "1px solid #27272a",
-                    borderRadius: 8,
-                    padding: "8px 10px",
-                  }}
-                >
-                  <div style={{ fontSize: 11, color: "#a1a1aa" }}>{m.label}</div>
-                  <div
-                    style={{
-                      fontSize: 20,
-                      fontWeight: 700,
-                      fontFamily: "ui-monospace, monospace",
-                      color: m.color,
-                      marginTop: 2,
-                    }}
-                  >
-                    {m.value}
+            <form onSubmit={handleAdd} className="add">
+              <input
+                type="text"
+                className="input"
+                placeholder={
+                  isTimeTraveling
+                    ? "Go back to live to add tasks"
+                    : isForbidden
+                      ? "No access to this workspace"
+                      : `Add a task to ${orgId === "acme" ? "Acme" : "Beta"}…`
+                }
+                disabled={readOnly}
+                value={newTitle}
+                onChange={(e) => setNewTitle(e.target.value)}
+              />
+              <button type="submit" className="btn btn-primary" disabled={readOnly || !newTitle.trim()}>
+                Add
+              </button>
+            </form>
+
+            {isForbidden ? (
+              <div className="lock" role="status">
+                <div className="lock-icon">
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
+                    <rect x="4" y="11" width="16" height="10" rx="2" />
+                    <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                  </svg>
+                </div>
+                <h3>{board.error?.message ?? "Access revoked"}</h3>
+                <p>
+                  Nothing in <code>tasks</code> changed. Your row in <code>org_members</code> was
+                  deleted — the query read it, so it re-ran and locked instantly.
+                </p>
+                <button type="button" className="btn btn-primary" disabled={running !== null} onClick={runRbac}>
+                  Restore access
+                </button>
+              </div>
+            ) : board.status === "loading" ? (
+              <div className="board">
+                {COLUMNS.map((c) => (
+                  <div key={c.status} className="col">
+                    <div className="skeleton" />
                   </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            ) : (
+              <div className="board">
+                {isTimeTraveling && <div className="past-veil" aria-hidden />}
+                {COLUMNS.map((col) => {
+                  const list = tasks.filter((t) => t.status === col.status);
+                  return (
+                    <div key={col.status} className="col">
+                      <div className="col-head">
+                        <span>
+                          <span className="swatch" style={{ background: col.color }} />
+                          {col.label}
+                        </span>
+                        <span className="count">{list.length}</span>
+                      </div>
+                      <div className="col-list">
+                        {list.length === 0 && <div className="empty">Nothing here</div>}
+                        {list.map((t) => (
+                          <article key={t.id} className="card" data-status={t.status}>
+                            <div className="card-title">{t.title}</div>
+                            <div className="card-foot">
+                              <span className="who">
+                                <span className="avatar" style={{ background: `hsl(${hueFor(t.owner)} 65% 68%)` }}>
+                                  {t.owner.slice(0, 1).toUpperCase()}
+                                </span>
+                                {t.owner}
+                              </span>
+                              <span className="card-actions">
+                                <button
+                                  type="button"
+                                  className="icon-btn advance"
+                                  disabled={readOnly}
+                                  title={`${col.next} (optimistic, confirmed by commit)`}
+                                  aria-label={`${col.next} "${t.title}"`}
+                                  onClick={async () => {
+                                    const next = NEXT_STATUS[t.status];
+                                    try {
+                                      const res = await flipStatus.mutate({ id: t.id, status: next });
+                                      addLog(`#${t.id} → ${next} · commit #${res.commitId}`);
+                                    } catch (err) {
+                                      addLog(`Update failed: ${err instanceof Error ? err.message : String(err)}`);
+                                    }
+                                  }}
+                                >
+                                  {t.status === "done" ? "↺" : "→"}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon-btn del"
+                                  disabled={readOnly}
+                                  title="Delete task"
+                                  aria-label={`Delete "${t.title}"`}
+                                  onClick={async () => {
+                                    try {
+                                      const res = await deleteTask.mutate(t.id);
+                                      addLog(`Deleted #${t.id} · commit #${res.commitId}`);
+                                    } catch (err) {
+                                      addLog(`Delete failed: ${err instanceof Error ? err.message : String(err)}`);
+                                    }
+                                  }}
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            </div>
+                          </article>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
 
-            <div
-              style={{
-                marginTop: 12,
-                fontFamily: "ui-monospace, monospace",
-                fontSize: 11,
-                color: "#a1a1aa",
-                display: "flex",
-                flexDirection: "column",
-                gap: 4,
-              }}
-            >
-              {log.map((line, i) => (
-                <div key={i} style={{ opacity: Math.max(0.45, 1 - i * 0.1) }}>
-                  {line}
-                </div>
-              ))}
-            </div>
-          </div>
-        </aside>
+          {/* Experiments + telemetry */}
+          <aside style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+            <section className="panel" aria-label="Experiments">
+              <div className="eyebrow">Try it · see what the engine did</div>
+              <div className="experiments">
+                <Experiment
+                  num={1}
+                  title={`Write to ${otherOrg === "acme" ? "Acme" : "Beta"} instead`}
+                  desc="Inserts a task in the other workspace. Your board read a different key range, so it should not move."
+                  disabled={running !== null || isTimeTraveling}
+                  running={running === "isolation"}
+                  result={results.isolation}
+                  highlight="executions"
+                  onClick={runIsolation}
+                />
+                <Experiment
+                  num={2}
+                  title="Change a column nobody shows"
+                  desc="Updates internal_audit on every task here. The query re-runs, but the result is identical — nothing is pushed."
+                  disabled={running !== null || isTimeTraveling || isForbidden}
+                  running={running === "noop"}
+                  result={results.noop}
+                  highlight="suppressedNoOps"
+                  onClick={runNoop}
+                />
+                <Experiment
+                  num={3}
+                  title={isForbidden ? "Restore my access" : "Revoke my access"}
+                  desc="Touches only org_members. The board's permission check read that row, so the whole board locks or unlocks live."
+                  tone={isForbidden ? "restore" : "danger"}
+                  disabled={running !== null || isTimeTraveling}
+                  running={running === "rbac"}
+                  result={results.rbac}
+                  onClick={runRbac}
+                />
+              </div>
+            </section>
+
+            <section className="panel" aria-label="Server telemetry">
+              <div className="eyebrow">@kvist/live server</div>
+              <div className="stats">
+                {[
+                  { label: "SQL runs", value: metrics.executions, color: "#93c5fd" },
+                  { label: "No-ops suppressed", value: metrics.suppressedNoOps, color: "#fcd34d" },
+                  { label: "Atomic batches", value: metrics.batchesSent, color: "#86efac" },
+                  { label: "Shared queries", value: metrics.activeSharedSubscriptions, color: "#d8b4fe" },
+                ].map((m) => (
+                  <div key={m.label} className="stat">
+                    <div className="stat-label">{m.label}</div>
+                    <Ticker value={m.value} style={{ color: m.color }} />
+                  </div>
+                ))}
+              </div>
+              <div className="log" aria-live="polite">
+                {log.length === 0 ? (
+                  <div className="log-line">
+                    <time>—</time>
+                    <span>Connected. Changes you make show up here.</span>
+                  </div>
+                ) : (
+                  log.map((l) => (
+                    <div key={l.id} className="log-line">
+                      <time>{l.t}</time>
+                      <span>{l.line}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </section>
+          </aside>
+        </div>
+
+        <p className="footer-note">
+          Open this page in a second tab — every change shows up in both, on the same commit.
+        </p>
       </div>
 
       <KvistDevTools />
     </div>
+  );
+}
+
+function Experiment(props: {
+  num: number;
+  title: string;
+  desc: string;
+  disabled: boolean;
+  running: boolean;
+  result?: ExperimentResult;
+  highlight?: keyof ExperimentResult["delta"];
+  tone?: "danger" | "restore";
+  onClick: () => void;
+}) {
+  const { result } = props;
+  const fmt = (n: number) => (n > 0 ? `+${n}` : String(n));
+  return (
+    <button type="button" className={`exp ${props.tone ?? ""}`} disabled={props.disabled} onClick={props.onClick}>
+      <span className="exp-num">{props.num}</span>
+      <span>
+        <span className="exp-title">{props.title}</span>
+        <span className="exp-desc">{props.desc}</span>
+        {props.running ? (
+          <span className="exp-running">committing · measuring…</span>
+        ) : result ? (
+          <span className="exp-result">
+            <span className="chip">commit #{result.commitId}</span>
+            <span className={`chip ${props.highlight === "executions" ? "ok" : ""}`}>
+              SQL runs {fmt(result.delta.executions)}
+            </span>
+            <span className={`chip ${props.highlight === "suppressedNoOps" ? "ok" : ""}`}>
+              no-ops {fmt(result.delta.suppressedNoOps)}
+            </span>
+            <span className="chip">batches {fmt(result.delta.batchesSent)}</span>
+          </span>
+        ) : null}
+      </span>
+    </button>
   );
 }
 
