@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -120,51 +120,13 @@ impl DagState {
 
     /// Find the Lowest Common Ancestor (LCA) of two commits in the Commit DAG.
     pub fn find_lca(&self, a: CommitId, b: CommitId) -> Result<CommitId> {
-        if a == b {
-            return Ok(a);
-        }
-        // BFS from `a` to collect all ancestors and their distance.
-        let mut anc_a: HashMap<CommitId, usize> = HashMap::new();
-        let mut q = VecDeque::new();
-        q.push_back((a, 0usize));
-        anc_a.insert(a, 0);
-        while let Some((cur, d)) = q.pop_front() {
-            if let Some(node) = self.commits.get(&cur.0) {
-                for p in [node.parent, node.second_parent].into_iter().flatten() {
-                    if let std::collections::hash_map::Entry::Vacant(e) = anc_a.entry(p) {
-                        e.insert(d + 1);
-                        q.push_back((p, d + 1));
-                    }
-                }
-            }
-        }
-
-        // BFS from `b` to find closest shared ancestor (prefer highest commit id on ties).
-        let mut visited_b: HashSet<CommitId> = HashSet::new();
-        let mut qb = VecDeque::new();
-        qb.push_back((b, 0usize));
-        visited_b.insert(b);
-        let mut best: Option<(usize, CommitId)> = None;
-        while let Some((cur, db)) = qb.pop_front() {
-            if let Some(&da) = anc_a.get(&cur) {
-                let score = da + db;
-                match best {
-                    None => best = Some((score, cur)),
-                    Some((bs, bid)) if score < bs || (score == bs && cur > bid) => {
-                        best = Some((score, cur));
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(node) = self.commits.get(&cur.0) {
-                for p in [node.parent, node.second_parent].into_iter().flatten() {
-                    if visited_b.insert(p) {
-                        qb.push_back((p, db + 1));
-                    }
-                }
-            }
-        }
-        best.map(|(_, id)| id)
+        // Commit ids only grow along parent links, so the largest shared id is a lowest common
+        // ancestor. (Shortest-path would pick ancient commits reached through merge shortcuts.)
+        let anc_a = self.ancestors([a]);
+        self.ancestors([b])
+            .into_iter()
+            .filter(|c| anc_a.contains(c))
+            .max()
             .ok_or(StoreError::NoCommonAncestor(a.0, b.0))
     }
 
@@ -185,24 +147,24 @@ impl DagState {
 
     /// Return all commits reachable from live branches, snapshots, and pinned reader commits.
     pub fn reachable_commits(&self, pinned: &[CommitId]) -> HashSet<CommitId> {
+        self.ancestors(
+            self.branches
+                .values()
+                .map(|b| b.head)
+                .chain(self.snapshots.values().map(|s| s.commit))
+                .chain(pinned.iter().copied()),
+        )
+    }
+
+    /// All commits reachable through parent links from `start`, including `start` itself.
+    fn ancestors(&self, start: impl IntoIterator<Item = CommitId>) -> HashSet<CommitId> {
         let mut seen = HashSet::new();
-        let mut stack: Vec<CommitId> = self
-            .branches
-            .values()
-            .map(|b| b.head)
-            .chain(self.snapshots.values().map(|s| s.commit))
-            .chain(pinned.iter().copied())
-            .collect();
+        let mut stack: Vec<CommitId> = start.into_iter().collect();
         while let Some(cid) = stack.pop() {
             if seen.insert(cid)
                 && let Some(node) = self.commits.get(&cid.0)
             {
-                if let Some(p) = node.parent {
-                    stack.push(p);
-                }
-                if let Some(p2) = node.second_parent {
-                    stack.push(p2);
-                }
+                stack.extend([node.parent, node.second_parent].into_iter().flatten());
             }
         }
         seen

@@ -224,6 +224,32 @@ impl Value {
         }
     }
 
+    /// Integer value for a cast. Unlike [`Self::as_i64`], floats round to the nearest integer
+    /// (ties to even, as in PostgreSQL) and out-of-range values are an error.
+    fn cast_i64(&self) -> SqlResult<i64> {
+        if let Self::Float64(f) = self {
+            let r = f.round_ties_even();
+            // `i64::MAX as f64` rounds up to 2^63, which is already out of range.
+            if !(r >= i64::MIN as f64 && r < i64::MAX as f64) {
+                return Err(SqlError::out_of_range("bigint"));
+            }
+            return Ok(r as i64);
+        }
+        Ok(self.as_i64()?.unwrap_or_default())
+    }
+
+    /// Like [`Self::cast_to`], but moves values that already have the right type.
+    pub fn into_type(self, target: &DataType) -> SqlResult<Value> {
+        match (&self, target) {
+            (Self::Int64(_), DataType::Int8)
+            | (Self::Float64(_), DataType::Float4 | DataType::Float8 | DataType::Numeric)
+            | (Self::Bool(_), DataType::Bool)
+            | (Self::Text(_), DataType::Text)
+            | (Self::Timestamp(_), DataType::Timestamp | DataType::Timestamptz) => Ok(self),
+            _ => self.cast_to(target),
+        }
+    }
+
     /// Coerce a value to the target column `DataType`.
     pub fn cast_to(&self, target: &DataType) -> SqlResult<Value> {
         if self.is_null() {
@@ -232,20 +258,20 @@ impl Value {
         match target {
             DataType::Bool => Ok(Value::Bool(self.as_bool()?.unwrap())),
             DataType::Int2 => {
-                let v = self.as_i64()?.unwrap();
+                let v = self.cast_i64()?;
                 if !(i16::MIN as i64..=i16::MAX as i64).contains(&v) {
-                    return Err(SqlError::invalid_value("smallint out of range"));
+                    return Err(SqlError::out_of_range("smallint"));
                 }
                 Ok(Value::Int64(v))
             }
             DataType::Int4 => {
-                let v = self.as_i64()?.unwrap();
+                let v = self.cast_i64()?;
                 if !(i32::MIN as i64..=i32::MAX as i64).contains(&v) {
-                    return Err(SqlError::invalid_value("integer out of range"));
+                    return Err(SqlError::out_of_range("integer"));
                 }
                 Ok(Value::Int64(v))
             }
-            DataType::Int8 => Ok(Value::Int64(self.as_i64()?.unwrap())),
+            DataType::Int8 => Ok(Value::Int64(self.cast_i64()?)),
             DataType::Float4 | DataType::Float8 | DataType::Numeric => {
                 Ok(Value::Float64(self.as_f64()?.unwrap()))
             }
@@ -270,7 +296,7 @@ impl Value {
             },
             DataType::Date => match self {
                 Self::Date(d) => Ok(Self::Date(*d)),
-                Self::Timestamp(us) => Ok(Self::Date((*us / 86_400_000_000) as i32)),
+                Self::Timestamp(us) => Ok(Self::Date(us.div_euclid(86_400_000_000) as i32)),
                 Self::Text(s) => parse_date(s).map(Self::Date),
                 _ => Err(SqlError::invalid_value("cannot cast to date")),
             },
@@ -506,6 +532,29 @@ fn encode_escaped_bytes(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(0x00);
 }
 
+/// Length of the first value in `key`, as written by [`encode_sort_key`].
+pub fn sort_key_value_len(key: &[u8]) -> Option<usize> {
+    let len = match key.first()? {
+        0xFF => 1,
+        0x01 => 2,
+        0x07 => 5,
+        0x02 | 0x03 | 0x08 => 9,
+        0x06 => 17,
+        0x04 | 0x05 | 0x09 => {
+            let mut i = 1;
+            loop {
+                match (key.get(i)?, key.get(i + 1)) {
+                    (0x00, Some(0x00)) => break i + 2,
+                    (0x00, _) => i += 2,
+                    _ => i += 1,
+                }
+            }
+        }
+        _ => return None,
+    };
+    (len <= key.len()).then_some(len)
+}
+
 /// Fast binary row encoding stored as the B+Tree leaf value.
 pub fn encode_row(values: &[Value]) -> Vec<u8> {
     let mut out = Vec::with_capacity(values.len() * 12);
@@ -592,30 +641,24 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
             *pos += 16;
             Ok(())
         } // Uuid
-        4 | 5 | 8 => {
-            if *pos + 4 > src.len() {
-                return Err(SqlError::internal("truncated varlen"));
-            }
-            let len = u32::from_le_bytes(src[*pos..*pos + 4].try_into().unwrap()) as usize;
-            *pos += 4 + len;
+        8 => {
+            *pos += 4;
             Ok(())
-        }
-        9 => {
+        } // Date
+        4 | 5 | 9 | 10 | 11 => {
             if *pos + 4 > src.len() {
-                return Err(SqlError::internal("truncated vector"));
-            }
-            let len = u32::from_le_bytes(src[*pos..*pos + 4].try_into().unwrap()) as usize;
-            *pos += 4 + len * 4;
-            Ok(())
-        }
-        10 => {
-            if *pos + 4 > src.len() {
-                return Err(SqlError::internal("truncated array"));
+                return Err(SqlError::internal("truncated row value"));
             }
             let len = u32::from_le_bytes(src[*pos..*pos + 4].try_into().unwrap()) as usize;
             *pos += 4;
-            for _ in 0..len {
-                skip_value(src, pos)?;
+            match tag {
+                10 => *pos += len * 4, // Vector
+                11 => {
+                    for _ in 0..len {
+                        skip_value(src, pos)?;
+                    }
+                } // Array
+                _ => *pos += len,      // Text | Bytea | Jsonb
             }
             Ok(())
         }

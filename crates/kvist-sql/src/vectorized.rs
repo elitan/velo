@@ -380,7 +380,7 @@ pub enum AggState {
         distinct: Option<HashSet<HashableValue>>,
     },
     Sum {
-        int_sum: i64,
+        int_sum: i128,
         float_sum: f64,
         is_float: bool,
         has_val: bool,
@@ -469,7 +469,7 @@ impl AggState {
                         if *is_float {
                             *float_sum += *i as f64;
                         } else {
-                            *int_sum = int_sum.wrapping_add(*i);
+                            *int_sum = int_sum.saturating_add(i128::from(*i));
                         }
                     }
                     Value::Float64(f) => {
@@ -586,7 +586,7 @@ impl AggState {
                                     if *isfa {
                                         *fa += n as f64;
                                     } else {
-                                        *ia = ia.wrapping_add(n);
+                                        *ia = ia.saturating_add(i128::from(n));
                                     }
                                 }
                                 HashableValue::FloatBits(bits) => {
@@ -611,7 +611,7 @@ impl AggState {
                     }
                     *fa += if isfb { fb } else { ib as f64 };
                 } else {
-                    *ia = ia.wrapping_add(ib);
+                    *ia = ia.saturating_add(ib);
                 }
             }
             (
@@ -680,7 +680,8 @@ impl AggState {
                 } else if is_float {
                     Value::Float64(float_sum)
                 } else {
-                    Value::Int64(int_sum)
+                    // PostgreSQL widens to NUMERIC; our closest type is a float.
+                    i64::try_from(int_sum).map_or(Value::Float64(int_sum as f64), Value::Int64)
                 }
             }
             Self::Avg { sum, count, .. } => {

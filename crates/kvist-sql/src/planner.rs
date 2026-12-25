@@ -278,6 +278,7 @@ pub fn plan_table_scan(
         && let (Some(first_ord), Some(lim)) = (order_by.first(), limit_hint)
         && order_by.len() == 1
         && first_ord.asc
+        && first_ord.nulls_first != Some(true)
         && let Some(col_name) = extract_col_name(&first_ord.expr)
     {
         if schema.primary_key.len() == 1

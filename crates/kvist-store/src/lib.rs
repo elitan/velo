@@ -27,9 +27,10 @@ pub use error::{Result, StoreError};
 pub use io::{Clock, OsFileIo, SimClock, SimIo, StorageIo, SystemClock};
 pub use page::{PAGE_SIZE, PageId};
 pub use store::{
-    KvistStore, MergeReport, ReadSnapshot, RowLockGuard, StoreConfig, StoreStats, WriteBatch,
-    next_prefix,
+    KvistStore, MergeReport, ReadSnapshot, RowLockGuard, SEQUENCE_KEY_PREFIX, StoreConfig,
+    StoreStats, WriteBatch, next_prefix,
 };
+pub use wal::KvOp;
 
 #[cfg(test)]
 mod tests {

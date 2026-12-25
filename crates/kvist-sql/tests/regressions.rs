@@ -1,0 +1,594 @@
+//! Regression tests for SQL-engine correctness bugs.
+
+use std::sync::{Arc, Barrier};
+
+use kvist_sql::{Session, SqlError, Value};
+use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
+
+fn store() -> KvistStore {
+    KvistStore::open_with_io(
+        Arc::new(SimIo::new()),
+        Arc::new(SimIo::new()),
+        Arc::new(SystemClock),
+        StoreConfig::default(),
+    )
+    .unwrap()
+}
+
+fn sess(s: &KvistStore) -> Session {
+    Session::new(s.clone(), "main")
+}
+
+fn run(s: &mut Session, sql: &str) {
+    s.execute_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// Rows of the last statement, rendered as `a|b;c|d`.
+fn q(s: &mut Session, sql: &str) -> String {
+    let res = s.execute_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    res.last()
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r.iter().map(Value::to_string).collect::<Vec<_>>().join("|"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn code(s: &mut Session, sql: &str) -> &'static str {
+    s.execute_sql(sql).map_or_else(|e| e.sqlstate(), |_| "ok")
+}
+
+/// Run `f(thread, session)` on `n` threads that start together.
+fn parallel(s: &KvistStore, n: usize, f: impl Fn(usize, &mut Session) + Send + Sync) {
+    let gate = Barrier::new(n);
+    std::thread::scope(|sc| {
+        for t in 0..n {
+            let (gate, f) = (&gate, &f);
+            sc.spawn(move || {
+                let mut se = sess(s);
+                gate.wait();
+                f(t, &mut se);
+            });
+        }
+    });
+}
+
+// ---- Wrong results ----
+
+#[test]
+fn projection_can_skip_any_column_type() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, d DATE, j JSONB, v VECTOR(2), a INT[], name TEXT);
+         INSERT INTO t VALUES (1, '2024-01-02', '{\"k\": [1,2,3]}', '[1,2]', '{1,2}', 'bob');",
+    );
+    assert_eq!(q(&mut s, "SELECT name FROM t WHERE id = 1"), "bob");
+    assert_eq!(q(&mut s, "SELECT max(name) FROM t"), "bob");
+}
+
+#[test]
+fn composite_index_leading_column_lookup() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT);
+         CREATE INDEX t_ab ON t (a, b);
+         INSERT INTO t VALUES (1, 7, 'x'), (2, 7, NULL), (3, 8, 'y');",
+    );
+    assert_eq!(q(&mut s, "SELECT id FROM t WHERE a = 7 ORDER BY id"), "1;2");
+}
+
+#[test]
+fn index_range_scan_finds_row_keys_that_look_like_prefixes() {
+    let st = store();
+    let mut s = sess(&st);
+    // The primary key's own bytes contain `0x02 <table id>`, the row-key prefix.
+    let id = 0x02_0000_0001_i64;
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, a INT);
+             CREATE INDEX t_a ON t (a);
+             INSERT INTO t VALUES ({id}, 5);"
+        ),
+    );
+    assert_eq!(q(&mut s, "SELECT id FROM t WHERE a > 1"), id.to_string());
+}
+
+#[test]
+fn fractional_and_out_of_range_comparisons_on_integer_keys() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT); CREATE INDEX t_a ON t (a);
+         INSERT INTO t VALUES (0, 0), (1, 1), (2, 2);",
+    );
+    for c in ["id", "a"] {
+        assert_eq!(q(&mut s, &format!("SELECT id FROM t WHERE {c} = 1.5")), "");
+        assert_eq!(
+            q(
+                &mut s,
+                &format!("SELECT id FROM t WHERE {c} < 1.5 ORDER BY id")
+            ),
+            "0;1"
+        );
+        assert_eq!(
+            q(
+                &mut s,
+                &format!("SELECT id FROM t WHERE {c} > -0.5 ORDER BY id")
+            ),
+            "0;1;2"
+        );
+        assert_eq!(
+            q(&mut s, &format!("SELECT id FROM t WHERE {c} = 9999999999")),
+            ""
+        );
+    }
+}
+
+#[test]
+fn limit_is_applied_after_distinct_aggregates_and_windows() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT);
+         INSERT INTO t VALUES (1, 1), (2, 1), (3, 2), (4, 2);",
+    );
+    assert_eq!(q(&mut s, "SELECT DISTINCT g FROM t LIMIT 2"), "1;2");
+    assert_eq!(
+        q(&mut s, "SELECT id, count(*) OVER () FROM t LIMIT 1"),
+        "1|4"
+    );
+    run(&mut s, "BEGIN");
+    assert_eq!(q(&mut s, "SELECT count(*) FROM t LIMIT 1"), "4");
+    run(&mut s, "COMMIT");
+}
+
+#[test]
+fn integer_overflow_is_an_error() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b BIGINT);
+         INSERT INTO t VALUES (1, 2147483647, 9223372036854775807);",
+    );
+    assert_eq!(code(&mut s, "UPDATE t SET a = a + 1 WHERE id = 1"), "22003");
+    assert_eq!(code(&mut s, "UPDATE t SET b = b + 1 WHERE id = 1"), "22003");
+    assert_eq!(code(&mut s, "SELECT b + 1 FROM t"), "22003");
+    assert_eq!(code(&mut s, "SELECT b * 2 FROM t WHERE id > 0"), "22003");
+}
+
+#[test]
+fn deeply_nested_sql_is_rejected_not_a_stack_overflow() {
+    // Tokio workers have 2 MiB stacks.
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let st = store();
+            let mut s = sess(&st);
+            let n = 20_000;
+            for sql in [
+                format!("SELECT {}1{}", "(".repeat(n), ")".repeat(n)),
+                format!("SELECT {}1", "- ".repeat(n)),
+                format!("SELECT {}true", "NOT ".repeat(n)),
+                format!("SELECT 1{}", " + 1".repeat(n)),
+                format!("SELECT 1{}", "::int".repeat(n)),
+                format!("{}SELECT 1{}", "(".repeat(n), ")".repeat(n)),
+                format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(n)),
+            ] {
+                assert_eq!(code(&mut s, &sql), "54001", "{}", &sql[..40]);
+            }
+            let ors = format!("SELECT 1 WHERE 1 = 2{}", " OR 1 = 1".repeat(200));
+            assert_eq!(q(&mut s, &ors), "1");
+            // Statements just inside the limits must fit on the stack too.
+            let (chain, nest) = if cfg!(debug_assertions) {
+                (240, 28)
+            } else {
+                (980, 60)
+            };
+            let ors = format!("SELECT 1 WHERE 1 = 2{}", " OR 1 = 1".repeat(chain));
+            assert_eq!(q(&mut s, &ors), "1");
+            let parens = format!("SELECT {}1{}", "(".repeat(nest), ")".repeat(nest));
+            assert_eq!(q(&mut s, &parens), "1");
+            let mut sub = "SELECT 1 AS x".to_string();
+            for _ in 0..nest / 3 {
+                sub = format!("SELECT x FROM ({sub}) AS s");
+            }
+            assert_eq!(q(&mut s, &sub), "1");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+// ---- Constraints and indexes ----
+
+#[test]
+fn copy_enforces_constraints_and_maintains_indexes() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, email TEXT UNIQUE, n INT NOT NULL DEFAULT 5);",
+    );
+    let mut copy = |cols: &[&str], data: &str| -> Result<u64, SqlError> {
+        let cols: Vec<String> = cols.iter().map(|c| (*c).to_string()).collect();
+        s.exec_copy_from_text("t", Some(&cols), '\t', data)
+    };
+    assert_eq!(copy(&["id", "email"], "1\ta\\tb\n2\tc\n").unwrap(), 2);
+    let c = |r: Result<u64, SqlError>| r.unwrap_err().sqlstate();
+    assert_eq!(c(copy(&["id", "email"], "1\tz\n")), "23505");
+    assert_eq!(c(copy(&["id", "email"], "3\tc\n")), "23505");
+    assert_eq!(c(copy(&["id", "email", "n"], "3\td\t\\N\n")), "23502");
+    assert_eq!(c(copy(&["id", "email"], "3\n")), "22P04");
+    assert_eq!(q(&mut s, "SELECT id, n FROM t WHERE email = 'c'"), "2|5");
+    assert_eq!(q(&mut s, "SELECT id FROM t WHERE email = E'a\\tb'"), "1");
+}
+
+#[test]
+fn alter_table_keeps_indexes_consistent() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (a INT, b INT, c INT, d INT);
+         CREATE INDEX t_b ON t (b); CREATE INDEX t_d ON t (d);
+         INSERT INTO t VALUES (1, 10, 100, 1000), (2, 20, 200, 2000);
+         ALTER TABLE t ADD PRIMARY KEY (a);",
+    );
+    assert_eq!(q(&mut s, "SELECT a FROM t WHERE d = 2000"), "2");
+    run(&mut s, "ALTER TABLE t DROP COLUMN b;");
+    assert_eq!(q(&mut s, "SELECT a FROM t WHERE d = 2000"), "2");
+    run(&mut s, "UPDATE t SET d = 5 WHERE a = 2;");
+    assert_eq!(q(&mut s, "SELECT a FROM t WHERE d = 5"), "2");
+    assert_eq!(q(&mut s, "SELECT a FROM t WHERE d = 2000"), "");
+    assert_eq!(code(&mut s, "ALTER TABLE t DROP COLUMN a"), "0A000");
+}
+
+#[test]
+fn truncate_clears_every_index_kind() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, j JSONB); CREATE INDEX t_j ON t USING gin (j);
+         INSERT INTO t VALUES (1, '{\"a\":1}'); TRUNCATE t;
+         INSERT INTO t VALUES (1, '{\"a\":2}');",
+    );
+    let snap = st.read_branch("main").unwrap();
+    assert_eq!(snap.scan_prefix(&[0x06]).unwrap().len(), 1);
+}
+
+#[test]
+fn self_referencing_cascade_terminates() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE e (id INT PRIMARY KEY, boss INT REFERENCES e(id) ON DELETE CASCADE);
+         INSERT INTO e VALUES (1, NULL), (2, 1);
+         UPDATE e SET boss = 2 WHERE id = 1;
+         DELETE FROM e WHERE id = 1;",
+    );
+    assert_eq!(q(&mut s, "SELECT count(*) FROM e"), "0");
+}
+
+// ---- Concurrency ----
+
+#[test]
+fn concurrent_serial_inserts_never_lose_rows() {
+    let st = store();
+    run(
+        &mut sess(&st),
+        "CREATE TABLE t (id SERIAL PRIMARY KEY, w INT); CREATE INDEX t_w ON t (w);",
+    );
+    parallel(&st, 8, |t, s| {
+        for i in 0..50 {
+            if i % 2 == 0 {
+                run(s, &format!("INSERT INTO t (w) VALUES ({t})"));
+            } else {
+                run(
+                    s,
+                    &format!("BEGIN; INSERT INTO t (w) VALUES ({t}); COMMIT;"),
+                );
+            }
+        }
+    });
+    let mut s = sess(&st);
+    assert_eq!(q(&mut s, "SELECT count(*) FROM t"), "400");
+    assert_eq!(q(&mut s, "SELECT count(*) FROM t WHERE w = 3"), "50");
+}
+
+#[test]
+fn concurrent_updates_on_indexed_tables_are_not_lost() {
+    let st = store();
+    run(
+        &mut sess(&st),
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT, tag INT); CREATE INDEX t_n ON t (n);
+         INSERT INTO t VALUES (1, 0, 9);",
+    );
+    parallel(&st, 6, |t, s| {
+        for _ in 0..30 {
+            match t % 3 {
+                0 => run(s, "UPDATE t SET n = n + 1 WHERE id = 1"),
+                1 => run(s, "UPDATE t SET n = n + 1 WHERE tag = 9"),
+                _ => run(s, "BEGIN; UPDATE t SET n = n + 1 WHERE tag = 9; COMMIT;"),
+            }
+        }
+    });
+    let mut s = sess(&st);
+    assert_eq!(q(&mut s, "SELECT n FROM t"), "180");
+    assert_eq!(q(&mut s, "SELECT id FROM t WHERE n = 180"), "1");
+}
+
+#[test]
+fn concurrent_inserts_respect_primary_and_unique_keys() {
+    for ddl in [
+        "CREATE TABLE t (k INT PRIMARY KEY, w INT)",
+        "CREATE TABLE t (w INT PRIMARY KEY, k INT UNIQUE)",
+    ] {
+        let st = store();
+        run(&mut sess(&st), ddl);
+        let ok = std::sync::atomic::AtomicUsize::new(0);
+        parallel(&st, 8, |t, s| {
+            for k in 0..30 {
+                let ins = format!("INSERT INTO t (k, w) VALUES ({k}, {})", t * 100 + k);
+                let sql = if t % 2 == 0 {
+                    ins
+                } else {
+                    format!("BEGIN; {ins}; COMMIT;")
+                };
+                match code(s, &sql) {
+                    "ok" => {
+                        ok.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    "23505" => run(s, "ROLLBACK"),
+                    other => panic!("unexpected SQLSTATE {other}"),
+                }
+            }
+        });
+        assert_eq!(ok.into_inner(), 30, "{ddl}");
+        assert_eq!(q(&mut sess(&st), "SELECT count(*) FROM t"), "30");
+    }
+}
+
+#[test]
+fn concurrent_create_table_gets_distinct_ids() {
+    let st = store();
+    parallel(&st, 8, |t, s| {
+        for i in 0..5 {
+            run(
+                s,
+                &format!(
+                    "CREATE TABLE t{t}_{i} (id INT PRIMARY KEY);
+                     INSERT INTO t{t}_{i} VALUES (1);"
+                ),
+            );
+        }
+    });
+    let mut s = sess(&st);
+    for t in 0..8 {
+        for i in 0..5 {
+            assert_eq!(q(&mut s, &format!("SELECT count(*) FROM t{t}_{i}")), "1");
+        }
+    }
+}
+
+#[test]
+fn create_index_does_not_miss_concurrent_inserts() {
+    let st = store();
+    run(
+        &mut sess(&st),
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT);
+         INSERT INTO t SELECT i, i FROM generate_series(1, 2000) AS i;",
+    );
+    parallel(&st, 3, |t, s| {
+        if t == 0 {
+            run(s, "CREATE INDEX t_a ON t (a)");
+        } else {
+            for i in 0..40 {
+                let id = 10_000 * t + i;
+                run(s, &format!("INSERT INTO t VALUES ({id}, {id})"));
+            }
+        }
+    });
+    let mut s = sess(&st);
+    assert_eq!(q(&mut s, "SELECT count(*) FROM t"), "2080");
+    assert_eq!(q(&mut s, "SELECT count(id) FROM t WHERE a + 0 > 0"), "2080");
+    for t in 1..3 {
+        for i in 0..40 {
+            let id = 10_000 * t + i;
+            let sql = format!("SELECT id FROM t WHERE a = {id}");
+            assert_eq!(q(&mut s, &sql), id.to_string());
+        }
+    }
+}
+
+#[test]
+fn serializable_commits_validate_atomically() {
+    // Classic write skew: at most one of the two rows may be switched off.
+    for _ in 0..150 {
+        let st = store();
+        run(
+            &mut sess(&st),
+            "CREATE TABLE d (id INT PRIMARY KEY, on_call INT); INSERT INTO d VALUES (0, 1), (1, 1);",
+        );
+        parallel(&st, 2, |t, s| {
+            run(s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+            if q(s, "SELECT count(*) FROM d WHERE on_call = 1") == "2" {
+                run(s, &format!("UPDATE d SET on_call = 0 WHERE id = {t}"));
+            }
+            let _ = s.execute_sql("COMMIT");
+        });
+        assert_ne!(q(&mut sess(&st), "SELECT sum(on_call) FROM d"), "0");
+    }
+}
+
+#[test]
+fn schema_cache_is_not_poisoned_by_old_snapshots() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(
+        &mut a,
+        "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);",
+    );
+    run(&mut b, "BEGIN ISOLATION LEVEL REPEATABLE READ;");
+    run(&mut a, "ALTER TABLE t ADD COLUMN n INT DEFAULT 7;");
+    assert_eq!(q(&mut b, "SELECT * FROM t WHERE id = 1"), "1");
+    run(&mut b, "COMMIT;");
+    assert_eq!(q(&mut b, "SELECT * FROM t WHERE id = 1"), "1|7");
+}
+
+// ---- Branch merges ----
+
+#[test]
+fn tables_created_on_different_branches_do_not_collide() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE BRANCH a FROM main; CREATE BRANCH b FROM main;
+         USE BRANCH a; CREATE TABLE ta (id INT PRIMARY KEY, x TEXT); INSERT INTO ta VALUES (1, 'a');
+         USE BRANCH b; CREATE TABLE tb (id INT PRIMARY KEY, y INT); INSERT INTO tb VALUES (2, 9);
+         USE BRANCH main; MERGE BRANCH a INTO main; MERGE BRANCH b INTO main;",
+    );
+    assert_eq!(q(&mut s, "SELECT * FROM ta"), "1|a");
+    assert_eq!(q(&mut s, "SELECT * FROM tb"), "2|9");
+}
+
+#[test]
+fn merging_different_added_columns_keeps_values_in_their_columns() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 10);
+         CREATE BRANCH feat FROM main;
+         ALTER TABLE t ADD COLUMN x TEXT; UPDATE t SET x = 'x1' WHERE id = 1;
+         INSERT INTO t VALUES (2, 20, 'x2');
+         USE BRANCH feat;
+         ALTER TABLE t ADD COLUMN y TEXT; UPDATE t SET y = 'y1' WHERE id = 1;
+         INSERT INTO t VALUES (3, 30, 'y3');
+         USE BRANCH main; MERGE BRANCH feat INTO main;",
+    );
+    assert_eq!(
+        q(&mut s, "SELECT id, n, x, y FROM t ORDER BY id"),
+        "1|10|x1|y1;2|20|x2|NULL;3|30|NULL|y3"
+    );
+}
+
+#[test]
+fn merging_a_schema_change_converts_rows_written_on_the_other_side() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, a TEXT, b TEXT); INSERT INTO t VALUES (1, 'a1', 'b1');
+         CREATE BRANCH feat FROM main;
+         INSERT INTO t VALUES (2, 'a2', 'b2');
+         USE BRANCH feat; ALTER TABLE t DROP COLUMN a; ALTER TABLE t ADD COLUMN c INT DEFAULT 3;
+         USE BRANCH main; MERGE BRANCH feat INTO main;",
+    );
+    assert_eq!(q(&mut s, "SELECT * FROM t ORDER BY id"), "1|b1|3;2|b2|3");
+}
+
+#[test]
+fn merged_indexes_cover_rows_from_both_branches() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT); CREATE INDEX t_ab ON t (a, b);
+         INSERT INTO t VALUES (1, 1, 1);
+         CREATE TABLE u (id INT PRIMARY KEY, x INT); INSERT INTO u VALUES (1, 5);
+         CREATE BRANCH feat FROM main;
+         UPDATE t SET a = 2 WHERE id = 1; INSERT INTO u VALUES (2, 6);
+         USE BRANCH feat;
+         UPDATE t SET b = 2 WHERE id = 1;
+         CREATE INDEX u_x ON u (x); INSERT INTO u VALUES (3, 7);
+         ALTER TABLE u RENAME COLUMN x TO y;
+         USE BRANCH main; MERGE BRANCH feat INTO main;",
+    );
+    // Both columns of one row changed on different sides: exactly one index entry must remain.
+    assert_eq!(q(&mut s, "SELECT id, a, b FROM t WHERE a = 2"), "1|2|2");
+    assert_eq!(q(&mut s, "SELECT count(*) FROM t WHERE a > 0"), "1");
+    let entries = st
+        .read_branch("main")
+        .unwrap()
+        .scan_prefix(&[0x03])
+        .unwrap();
+    assert_eq!(entries.len(), 1 + 3);
+    for (id, y) in [(1, 5), (2, 6), (3, 7)] {
+        let sql = format!("SELECT id FROM u WHERE y = {y}");
+        assert_eq!(q(&mut s, &sql), id.to_string());
+    }
+}
+
+#[test]
+fn recursive_views_are_rejected_not_a_stack_overflow() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY); CREATE VIEW v AS SELECT id FROM t;
+         CREATE OR REPLACE VIEW v AS SELECT id FROM v;",
+    );
+    assert_eq!(code(&mut s, "SELECT * FROM v"), "42P17");
+}
+
+#[test]
+fn upsert_and_ddl_edge_cases() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE p (id INT PRIMARY KEY, code TEXT UNIQUE, n INT CHECK (n >= 0));
+         CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE SET NULL);
+         INSERT INTO p VALUES (1, 'a', 1), (2, 'b', 2); INSERT INTO c VALUES (1, 1);
+         INSERT INTO p VALUES (1, 'z', 0) ON CONFLICT (id) DO UPDATE SET id = 9;",
+    );
+    assert_eq!(q(&mut s, "SELECT code FROM p WHERE id = 9"), "a");
+    assert_eq!(q(&mut s, "SELECT code FROM p WHERE id = 1"), "");
+    let dup = "INSERT INTO p VALUES (9, 'z', 0) ON CONFLICT (id) DO UPDATE SET code = 'b'";
+    assert_eq!(code(&mut s, dup), "23505");
+    run(
+        &mut s,
+        "ALTER TABLE p RENAME COLUMN n TO m; ALTER TABLE p RENAME TO q;",
+    );
+    assert_eq!(code(&mut s, "UPDATE q SET m = -1 WHERE id = 2"), "23514");
+    run(&mut s, "INSERT INTO c VALUES (2, 2);");
+    assert_eq!(code(&mut s, "INSERT INTO c VALUES (3, 77)"), "23503");
+    run(&mut s, "DELETE FROM q WHERE id = 2;");
+    assert_eq!(q(&mut s, "SELECT pid FROM c WHERE id = 2"), "NULL");
+    run(
+        &mut s,
+        "CREATE TABLE d (id INT PRIMARY KEY, x INT); INSERT INTO d VALUES (1, 1), (2, 1);",
+    );
+    assert_eq!(code(&mut s, "CREATE UNIQUE INDEX d_x ON d (x)"), "23505");
+}
+
+#[test]
+fn failed_commit_merge_keeps_the_speculative_session() {
+    let st = store();
+    let (mut s, mut o) = (sess(&st), sess(&st));
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 1);",
+    );
+    run(
+        &mut s,
+        "BEGIN SPECULATIVE; UPDATE t SET n = 2 WHERE id = 1;",
+    );
+    run(&mut o, "UPDATE t SET n = 3 WHERE id = 1;");
+    assert!(s.execute_sql("COMMIT MERGE").is_err());
+    run(&mut s, "ROLLBACK");
+    assert_eq!(s.branch(), "main");
+    assert_eq!(st.list_branches().len(), 1);
+}

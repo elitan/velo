@@ -1,0 +1,229 @@
+//! Regression tests for storage-engine correctness bugs.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use kvist_store::{
+    KvistStore, MergeStrategy, PAGE_SIZE, SimClock, SimIo, StorageIo, StoreConfig, StoreError,
+    WriteBatch,
+};
+
+type Kv = (Vec<u8>, Vec<u8>);
+
+fn open(data: &Arc<SimIo>, wal: &Arc<SimIo>) -> KvistStore {
+    KvistStore::open_with_io(
+        data.clone(),
+        wal.clone(),
+        Arc::new(SimClock::new(1_000)),
+        StoreConfig::default(),
+    )
+    .unwrap()
+}
+
+fn mem() -> KvistStore {
+    open(&Arc::new(SimIo::new()), &Arc::new(SimIo::new()))
+}
+
+fn dump(store: &KvistStore, branch: &str) -> Vec<Kv> {
+    store
+        .read_branch(branch)
+        .unwrap()
+        .range(None, None)
+        .unwrap()
+}
+
+/// `stats()` used to take the DAG lock before the writer lock (writers do the opposite).
+#[test]
+fn stats_does_not_deadlock_with_writers() {
+    let store = mem();
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    for t in 0..2u32 {
+        let (s, tx) = (store.clone(), tx.clone());
+        std::thread::spawn(move || {
+            for i in 0..3_000u32 {
+                s.put("main", format!("{t}:{i}"), "v").unwrap();
+            }
+            tx.send(()).unwrap();
+        });
+    }
+    let (s, st) = (store.clone(), stop.clone());
+    std::thread::spawn(move || {
+        while !st.load(Ordering::Relaxed) {
+            let _ = s.stats();
+        }
+    });
+    for _ in 0..2 {
+        rx.recv_timeout(Duration::from_secs(60))
+            .expect("writer deadlocked against stats()");
+    }
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// Large, unevenly sized cells used to overflow one side of a split and lose entries.
+#[test]
+fn uneven_cells_survive_leaf_and_internal_splits() {
+    let store = mem();
+    let mut expected = std::collections::BTreeMap::new();
+    let mut seed = 7u64;
+    for i in 0..4_000u64 {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let klen = if seed >> 60 < 6 { 900 } else { 12 };
+        let vlen = if (seed >> 50) & 7 < 3 { 880 } else { 5 };
+        let mut key = format!("{:08x}", (seed >> 20) as u32).into_bytes();
+        key.resize(klen, b'k');
+        let val = vec![(i % 251) as u8; vlen];
+        store.put("main", key.clone(), val.clone()).unwrap();
+        expected.insert(key, val);
+    }
+    assert!(dump(&store, "main") == expected.into_iter().collect::<Vec<_>>());
+}
+
+/// Appending bulk loads used the height of the *leftmost* spine to walk the *rightmost* one.
+#[test]
+fn bulk_append_onto_an_uneven_tree_keeps_every_key() {
+    for leaves in 173..176u32 {
+        let store = mem();
+        let mut expected: Vec<Kv> = Vec::new();
+        // Four 880-byte rows fill a leaf. When the internal page fills right before the last
+        // leaf, that leaf hangs directly off the root. Then append a single leaf of small rows.
+        for (n, size) in [(leaves * 4, 880), (128, 1), (5_000, 100), (128, 1)] {
+            let mut wb = WriteBatch::new("main");
+            for _ in 0..n {
+                let key = format!("{:010}", expected.len()).into_bytes();
+                wb.put(key.clone(), vec![b'x'; size]);
+                expected.push((key, vec![b'x'; size]));
+            }
+            store.commit(wb).unwrap();
+        }
+        assert!(dump(&store, "main") == expected, "{leaves} leaves");
+    }
+}
+
+/// The free list written by a checkpoint used to contain the pages holding that same checkpoint.
+#[test]
+fn checkpoint_metadata_is_not_on_its_own_free_list() {
+    let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+    let store = open(&data, &wal);
+    store.create_branch("tmp", "main").unwrap();
+    for i in 0..500u32 {
+        store.put("tmp", format!("t{i}"), vec![1u8; 200]).unwrap();
+    }
+    store.put("main", "keep", "me").unwrap();
+    store.delete_branch("tmp").unwrap();
+    assert!(store.gc_pages(true).unwrap() > 0);
+    drop(store);
+
+    // Reopen (free list comes from disk) and flush new pages, but lose the superblock flip.
+    let store = open(&data, &wal);
+    let mut superblocks = vec![0u8; 3 * PAGE_SIZE];
+    data.read_at(0, &mut superblocks).unwrap();
+    for i in 0..200u32 {
+        store.put("main", format!("n{i}"), vec![2u8; 200]).unwrap();
+    }
+    let mut wal_bytes = vec![0u8; wal.len().unwrap() as usize];
+    wal.read_at(0, &mut wal_bytes).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    data.write_at(0, &superblocks).unwrap();
+    wal.write_at(0, &wal_bytes).unwrap();
+
+    let store = open(&data, &wal);
+    assert_eq!(store.get("main", b"keep").unwrap().unwrap(), b"me");
+    assert_eq!(dump(&store, "main").len(), 201);
+}
+
+/// A database whose superblocks are both unreadable must not be reinitialised as empty.
+#[test]
+fn corrupt_superblocks_are_an_error_not_a_fresh_database() {
+    let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+    let store = open(&data, &wal);
+    store.put("main", "a", "1").unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    data.write_at(PAGE_SIZE as u64, &vec![0xAB; 2 * PAGE_SIZE])
+        .unwrap();
+    let res = KvistStore::open_with_io(
+        data,
+        wal,
+        Arc::new(SimClock::new(1_000)),
+        StoreConfig::default(),
+    );
+    assert!(matches!(res, Err(StoreError::CorruptSuperblock(_))));
+}
+
+/// The merge base must be the *latest* common ancestor, not the one with the shortest path.
+#[test]
+fn merge_base_is_the_latest_common_ancestor() {
+    let store = mem();
+    store.put("main", "k", "ancient").unwrap();
+    store.create_branch("old", "main").unwrap();
+    store.put("old", "o", "1").unwrap();
+    store.put("main", "k", "base").unwrap();
+    store.create_branch("feat", "main").unwrap();
+    for i in 0..10 {
+        store.put("main", format!("m{i}"), "1").unwrap();
+        store.put("feat", format!("f{i}"), "1").unwrap();
+    }
+    // Both sides merge `old`, which makes an ancient commit the nearest shared one.
+    for side in ["feat", "main"] {
+        store
+            .merge_branch("old", side, MergeStrategy::AbortOnConflict)
+            .unwrap();
+    }
+    store.put("main", "k", "newest").unwrap();
+    let rep = store.merge_branch("feat", "main", MergeStrategy::AbortOnConflict);
+    assert!(rep.is_ok(), "false conflict: {:?}", rep.err());
+    assert_eq!(store.get("main", b"k").unwrap().unwrap(), b"newest");
+}
+
+/// Disk whose `sync` can be made to fail once.
+struct FlakyIo {
+    inner: SimIo,
+    fail: AtomicBool,
+}
+
+impl StorageIo for FlakyIo {
+    fn read_at(&self, o: u64, b: &mut [u8]) -> kvist_store::Result<usize> {
+        self.inner.read_at(o, b)
+    }
+    fn write_at(&self, o: u64, b: &[u8]) -> kvist_store::Result<()> {
+        self.inner.write_at(o, b)
+    }
+    fn sync(&self) -> kvist_store::Result<()> {
+        if self.fail.swap(false, Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected fsync failure").into());
+        }
+        self.inner.sync()
+    }
+    fn len(&self) -> kvist_store::Result<u64> {
+        self.inner.len()
+    }
+    fn truncate(&self, l: u64) -> kvist_store::Result<()> {
+        self.inner.truncate(l)
+    }
+}
+
+/// After a failed fsync the kernel may have dropped the data: later writes must not report success.
+#[test]
+fn failed_fsync_stops_further_writes() {
+    let wal = Arc::new(FlakyIo {
+        inner: SimIo::new(),
+        fail: AtomicBool::new(false),
+    });
+    let store = KvistStore::open_with_io(
+        Arc::new(SimIo::new()),
+        wal.clone(),
+        Arc::new(SimClock::new(1_000)),
+        StoreConfig::default(),
+    )
+    .unwrap();
+    store.put("main", "a", "1").unwrap();
+    wal.fail.store(true, Ordering::SeqCst);
+    assert!(store.put("main", "b", "2").is_err());
+    assert!(store.put("main", "c", "3").is_err());
+    assert!(store.checkpoint().is_err());
+    assert_eq!(store.get("main", b"a").unwrap().unwrap(), b"1");
+}

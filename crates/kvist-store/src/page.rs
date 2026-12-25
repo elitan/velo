@@ -451,7 +451,7 @@ impl Page {
         let mut fresh = Page::new(PageKind::Leaf, tx);
         for (k, v) in &entries {
             let ok = fresh.leaf_put(k, v);
-            debug_assert!(ok, "compacted leaf must fit existing entries");
+            assert!(ok, "compacted leaf must fit existing entries");
         }
         self.data = fresh.data;
     }
@@ -460,7 +460,7 @@ impl Page {
         let mut p = Page::new(PageKind::Leaf, tx_id);
         for (k, v) in entries {
             let ok = p.leaf_put(k, v);
-            debug_assert!(ok, "rebuild_leaf overflow");
+            assert!(ok, "rebuild_leaf overflow");
         }
         p
     }
@@ -569,7 +569,7 @@ impl Page {
         p.set_extra(rightmost);
         for (i, (k, c)) in entries.iter().enumerate() {
             let ok = p.internal_insert_at(i, k, *c);
-            debug_assert!(ok, "rebuild_internal overflow");
+            assert!(ok, "rebuild_internal overflow");
         }
         p
     }

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use dashmap::DashMap;
+use dashmap::{DashMap, Entry};
 use kvist_core::{
     BranchLifecycleState, ComputeHandle, KvistError, PhaseTimings, Result, StorageUsage,
 };
@@ -249,6 +249,11 @@ impl KvistDbManager {
         if let Some(s) = self.stores.get(project_id) {
             return Ok(s.clone());
         }
+        // Hold the entry while opening, so concurrent callers share one store per directory.
+        let slot = match self.stores.entry(project_id.to_string()) {
+            Entry::Occupied(e) => return Ok(e.get().clone()),
+            Entry::Vacant(e) => e,
+        };
         let dir = self.project_dir(project_id);
         let store = KvistStore::open(&dir, StoreConfig::default())
             .map_err(|e| KvistError::Storage(format!("failed opening KvistDB store: {e}")))?;
@@ -259,7 +264,7 @@ impl KvistDbManager {
                 hook(&pid, branch, cid);
             });
         }
-        self.stores.insert(project_id.to_string(), store.clone());
+        slot.insert(store.clone());
         Ok(store)
     }
 
@@ -291,6 +296,22 @@ impl KvistDbManager {
             .map_err(|e| KvistError::Runtime(e.to_string()))?
             .port();
 
+        let slot = match self.listeners.entry(branch_id.to_string()) {
+            // Another caller bound this branch while we were binding: use theirs.
+            Entry::Occupied(e) => {
+                return Ok(ComputeHandle {
+                    branch_id: branch_id.to_string(),
+                    pid: std::process::id(),
+                    port: e.get().port,
+                    state: BranchLifecycleState::Running,
+                    pgdata_dir: self.project_dir(project_id),
+                    socket_dir: self.project_dir(project_id),
+                    started_at: e.get().started_at,
+                });
+            }
+            Entry::Vacant(e) => e,
+        };
+
         let (tx, mut rx) = watch::channel(false);
         let resolver = Arc::new(SingleStoreResolver {
             store,
@@ -302,15 +323,12 @@ impl KvistDbManager {
         });
 
         let now = chrono::Utc::now();
-        self.listeners.insert(
-            branch_id.to_string(),
-            BranchListener {
-                port,
-                project_id: project_id.to_string(),
-                started_at: now,
-                shutdown_tx: tx,
-            },
-        );
+        slot.insert(BranchListener {
+            port,
+            project_id: project_id.to_string(),
+            started_at: now,
+            shutdown_tx: tx,
+        });
 
         Ok(ComputeHandle {
             branch_id: branch_id.to_string(),

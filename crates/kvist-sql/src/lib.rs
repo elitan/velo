@@ -4,6 +4,7 @@
 
 pub mod ast;
 pub mod catalog;
+mod commit;
 pub mod compiled;
 pub mod error;
 pub mod eval;

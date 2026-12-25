@@ -46,6 +46,12 @@ pub enum StoreError {
     #[error("serialization error: {0}")]
     Serialization(String),
 
+    #[error("database is read-only after an I/O failure ({0}); restart to recover")]
+    Poisoned(String),
+
+    #[error("database directory is in use by another process: {0}")]
+    Locked(String),
+
     #[error("deadlock detected while waiting for row lock")]
     Deadlock,
 }

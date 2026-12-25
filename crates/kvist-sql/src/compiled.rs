@@ -4,7 +4,7 @@
 //! by compiling AST expressions ONCE into tight integer-indexed bytecode over `&[Value]`.
 
 use crate::ast::{BinaryOp, Expr, UnaryOp};
-use crate::error::SqlResult;
+use crate::error::{SqlError, SqlResult};
 use crate::types::Value;
 
 #[derive(Debug, Clone)]
@@ -330,6 +330,7 @@ impl CompiledExpr {
         }
     }
 
+    /// `None` on overflow or division by zero: `eval_val` then reports the error.
     /// Zero-allocation `i64` arithmetic fast path (used by TPC-H Q1/Q3/Q6/Q10/Q12!).
     #[inline]
     pub fn eval_i64(&self, row: &[Value]) -> Option<i64> {
@@ -339,18 +340,14 @@ impl CompiledExpr {
                 _ => None,
             },
             CompiledExpr::Lit(Value::Int64(n)) => Some(*n),
-            CompiledExpr::Add(a, b) => Some(a.eval_i64(row)?.wrapping_add(b.eval_i64(row)?)),
-            CompiledExpr::Sub(a, b) => Some(a.eval_i64(row)?.wrapping_sub(b.eval_i64(row)?)),
-            CompiledExpr::Mul(a, b) => Some(a.eval_i64(row)?.wrapping_mul(b.eval_i64(row)?)),
+            CompiledExpr::Add(a, b) => a.eval_i64(row)?.checked_add(b.eval_i64(row)?),
+            CompiledExpr::Sub(a, b) => a.eval_i64(row)?.checked_sub(b.eval_i64(row)?),
+            CompiledExpr::Mul(a, b) => a.eval_i64(row)?.checked_mul(b.eval_i64(row)?),
             CompiledExpr::Div(a, b) => {
                 let d = b.eval_i64(row)?;
-                if d == 0 {
-                    None
-                } else {
-                    Some(a.eval_i64(row)? / d)
-                }
+                a.eval_i64(row)?.checked_div(d)
             }
-            CompiledExpr::Neg(a) => Some(a.eval_i64(row)?.wrapping_neg()),
+            CompiledExpr::Neg(a) => a.eval_i64(row)?.checked_neg(),
             CompiledExpr::Case {
                 operand: None,
                 when_then,
@@ -433,7 +430,10 @@ impl CompiledExpr {
                 .map(|b| Value::Bool(!b))
                 .unwrap_or(Value::Null)),
             CompiledExpr::Neg(a) => match a.eval_val(row)? {
-                Value::Int64(n) => Ok(Value::Int64(-n)),
+                Value::Int64(n) => n
+                    .checked_neg()
+                    .map(Value::Int64)
+                    .ok_or_else(|| SqlError::out_of_range("bigint")),
                 Value::Float64(f) => Ok(Value::Float64(-f)),
                 _ => Ok(Value::Null),
             },
@@ -533,18 +533,18 @@ fn arith_val(a: Value, b: Value, op: BinaryOp) -> SqlResult<Value> {
         return Ok(Value::Null);
     }
     match (a, b) {
-        (Value::Int64(x), Value::Int64(y)) => Ok(match op {
-            BinaryOp::Add => Value::Int64(x.wrapping_add(y)),
-            BinaryOp::Sub => Value::Int64(x.wrapping_sub(y)),
-            BinaryOp::Mul => Value::Int64(x.wrapping_mul(y)),
-            BinaryOp::Div => {
-                if y == 0 {
-                    return Err(crate::error::SqlError::division_by_zero());
-                }
-                Value::Int64(x / y)
-            }
-            _ => Value::Null,
-        }),
+        (Value::Int64(x), Value::Int64(y)) => {
+            let res = match op {
+                BinaryOp::Add => x.checked_add(y),
+                BinaryOp::Sub => x.checked_sub(y),
+                BinaryOp::Mul => x.checked_mul(y),
+                BinaryOp::Div if y == 0 => return Err(SqlError::division_by_zero()),
+                BinaryOp::Div => x.checked_div(y),
+                _ => return Ok(Value::Null),
+            };
+            res.map(Value::Int64)
+                .ok_or_else(|| SqlError::out_of_range("bigint"))
+        }
         (x, y) => {
             let xf = x.as_f64()?.unwrap_or(0.0);
             let yf = y.as_f64()?.unwrap_or(0.0);
@@ -554,7 +554,7 @@ fn arith_val(a: Value, b: Value, op: BinaryOp) -> SqlResult<Value> {
                 BinaryOp::Mul => Value::Float64(xf * yf),
                 BinaryOp::Div => {
                     if yf == 0.0 {
-                        return Err(crate::error::SqlError::division_by_zero());
+                        return Err(SqlError::division_by_zero());
                     }
                     Value::Float64(xf / yf)
                 }

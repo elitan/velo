@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::BytesMut;
 use kvist_sql::ast::{BinaryOp, Expr, SelectItem, SetExpr, Statement, TableFactor};
@@ -195,13 +196,22 @@ impl PgWireServer {
     ) -> std::io::Result<()> {
         loop {
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                changed = shutdown.changed() => {
+                    // A dropped sender can never signal again; treat it as a shutdown.
+                    if changed.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
                 accept_res = listener.accept() => {
-                    let (stream, peer) = accept_res?;
+                    let (stream, peer) = match accept_res {
+                        Ok(conn) => conn,
+                        // Transient (client reset, out of file descriptors): keep serving.
+                        Err(e) => {
+                            warn!(error = %e, "pgwire accept failed");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    };
                     let _ = stream.set_nodelay(true);
                     let resolver = Arc::clone(&self.resolver);
                     let auth = self.auth.clone();
@@ -226,6 +236,8 @@ impl PgWireServer {
 #[derive(Clone)]
 struct FastPkSelectPlan {
     catalog_ver: u64,
+    /// Table ids and columns differ between branches, so the plan is only valid on this one.
+    branch: String,
     table_id: u32,
     num_cols: usize,
     /// 0-based parameter index (`$1` => `0`) for integer PK equality, or fixed literal PK.
@@ -284,6 +296,8 @@ fn compile_fast_pk_select(session: &Session, stmt: &Statement) -> Option<Arc<Fas
     else {
         return None;
     };
+    // Read before the schema: a concurrent DDL then invalidates the plan instead of being missed.
+    let catalog_ver = session.store().catalog_version();
     let schema = session.load_table_cached(tbl_name).ok()??;
     if schema.primary_key.len() != 1 {
         return None;
@@ -363,7 +377,8 @@ fn compile_fast_pk_select(session: &Session, stmt: &Statement) -> Option<Arc<Fas
     }
 
     Some(Arc::new(FastPkSelectPlan {
-        catalog_ver: session.store().catalog_version(),
+        catalog_ver,
+        branch: session.branch().to_string(),
         table_id: schema.id,
         num_cols: schema.columns.len(),
         pk_param_idx,
@@ -604,7 +619,8 @@ async fn handle_connection(
                                 let Some((ctype, cbody)) =
                                     read_pg_message(&mut stream, &mut read_buf).await?
                                 else {
-                                    break;
+                                    // The client vanished mid-COPY: discard the partial data.
+                                    return Ok(());
                                 };
                                 match ctype {
                                     b'd' => copy_buf.extend_from_slice(&cbody),
@@ -617,28 +633,47 @@ async fn handle_connection(
                                 }
                             }
                             if let Some(msg) = failed_msg {
-                                write_error_response(&mut out, "57014", &msg);
-                            } else {
-                                let text = String::from_utf8_lossy(&copy_buf);
-                                match session.exec_copy_from_text(
-                                    &table,
-                                    columns.as_deref(),
-                                    delimiter,
-                                    &text,
-                                ) {
+                                session.fail_transaction();
+                                write_error_response(
+                                    &mut out,
+                                    "57014",
+                                    &format!("COPY from stdin failed: {msg}"),
+                                );
+                            } else if let Ok(text) = std::str::from_utf8(&copy_buf) {
+                                match run_sync(|| {
+                                    session.exec_copy_from_text(
+                                        &table,
+                                        columns.as_deref(),
+                                        delimiter,
+                                        text,
+                                    )
+                                }) {
                                     Ok(n) => write_command_complete(&mut out, &format!("COPY {n}")),
                                     Err(e) => {
                                         write_error_response(&mut out, e.sqlstate(), &e.to_string())
                                     }
                                 }
+                            } else {
+                                session.fail_transaction();
+                                write_error_response(
+                                    &mut out,
+                                    "22021",
+                                    "invalid byte sequence for encoding \"UTF8\"",
+                                );
                             }
                         }
-                        Ok(None) => write_error_response(
-                            &mut out,
-                            "42P01",
-                            &format!("relation \"{table}\" does not exist"),
-                        ),
-                        Err(e) => write_error_response(&mut out, e.sqlstate(), &e.to_string()),
+                        Ok(None) => {
+                            session.fail_transaction();
+                            write_error_response(
+                                &mut out,
+                                "42P01",
+                                &format!("relation \"{table}\" does not exist"),
+                            );
+                        }
+                        Err(e) => {
+                            session.fail_transaction();
+                            write_error_response(&mut out, e.sqlstate(), &e.to_string());
+                        }
                     }
                 } else if let Ok(stmts) = kvist_sql::parse_sql(&sql)
                     && stmts.iter().any(|s| {
@@ -728,7 +763,7 @@ async fn handle_connection(
                 let (stmt_name, pos) = read_cstr(&body, 0);
                 let (sql, pos) = read_cstr(&body, pos);
                 let n_oids = if pos + 2 <= body.len() {
-                    i16::from_be_bytes([body[pos], body[pos + 1]]) as usize
+                    i16::from_be_bytes([body[pos], body[pos + 1]]).max(0) as usize
                 } else {
                     0
                 };
@@ -761,6 +796,7 @@ async fn handle_connection(
                         write_parse_complete(&mut out);
                     }
                     Err(e) => {
+                        session.fail_transaction();
                         write_error_response(&mut out, e.sqlstate(), &e.to_string());
                         skip_until_sync = true;
                     }
@@ -924,6 +960,7 @@ async fn handle_connection(
                 if session.tx_status_byte() == b'I'
                     && let Some(plan) = &portal.fast_pk
                     && session.store().catalog_version() == plan.catalog_ver
+                    && session.branch() == plan.branch
                 {
                     let pk_i64_opt = if let Some(pidx) = plan.pk_param_idx {
                         match portal.params.get(pidx) {

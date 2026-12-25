@@ -827,7 +827,7 @@ pub fn btree_put(
         let pid = alloc.alloc_page();
         let mut leaf = Page::new(PageKind::Leaf, alloc.tx_id);
         let ok = leaf.leaf_put(key, &val_owned);
-        debug_assert!(ok);
+        assert!(ok, "single entry must fit in fresh leaf");
         alloc.store_page(pid, leaf)?;
         return Ok(pid);
     }
@@ -847,7 +847,9 @@ pub fn btree_put(
     }
 }
 
-/// Compute B+Tree height (0 = empty, 1 = single leaf, 2 = internal -> leaf, ...).
+/// Height of the *rightmost* spine (0 = empty, 1 = single leaf, 2 = internal -> leaf, ...).
+/// Deletes and bulk loads can leave subtrees of different heights, and `append_at_depth` walks
+/// the rightmost one.
 fn btree_height(alloc: &PageAlloc<'_>, mut pid: PageId) -> Result<usize> {
     if pid == 0 {
         return Ok(0);
@@ -859,7 +861,7 @@ fn btree_height(alloc: &PageAlloc<'_>, mut pid: PageId) -> Result<usize> {
         if page.kind() == PageKind::Leaf {
             return Ok(h);
         }
-        pid = page.internal_child_at(0);
+        pid = page.extra();
     }
 }
 
@@ -927,7 +929,7 @@ fn build_sorted_subtree(
             level.push((cur_first_key.take().unwrap(), pid));
             cur_leaf = Page::new(PageKind::Leaf, alloc.tx_id);
             let ok = cur_leaf.leaf_put(k, &val_owned);
-            debug_assert!(ok, "single entry must fit in fresh leaf");
+            assert!(ok, "single entry must fit in fresh leaf");
         }
         if cur_first_key.is_none() {
             cur_first_key = Some(k.to_vec());
@@ -1137,13 +1139,28 @@ fn append_at_depth(
     }
 }
 
+/// Pick how many cells go left so that the fuller half is as small as possible.
+/// `promoted` cells (0 for leaves, 1 for internal nodes) right after the cut go to the parent.
+fn split_point(cells: impl Iterator<Item = usize>, promoted: usize) -> usize {
+    let cells: Vec<usize> = cells.collect();
+    let total: usize = cells.iter().sum();
+    let mut best = (usize::MAX, 1);
+    let mut left = 0;
+    for mid in 1..cells.len().saturating_sub(promoted) {
+        left += cells[mid - 1];
+        let up: usize = cells[mid..mid + promoted].iter().sum();
+        best = best.min((left.max(total - left - up), mid));
+    }
+    best.1
+}
+
 fn split_internal_entries(
     alloc: &mut PageAlloc<'_>,
     new_pid: PageId,
     mut entries: Vec<(Vec<u8>, PageId)>,
     rightmost: PageId,
 ) -> Result<PutResult> {
-    let mid = entries.len() / 2;
+    let mid = split_point(entries.iter().map(|(k, _)| 12 + k.len()), 1);
     let right_part = entries.split_off(mid + 1);
     let (promoted_sep, left_rightmost) = entries.pop().unwrap();
     let left_page = Page::rebuild_internal(alloc.tx_id, &entries, left_rightmost);
@@ -1211,20 +1228,12 @@ fn put_recursive(
                 Ok(i) => entries[i].1 = val.clone(),
                 Err(i) => entries.insert(i, (key.to_vec(), val.clone())),
             }
-            let total_bytes: usize = entries
-                .iter()
-                .map(|(k, v)| Page::leaf_cell_size(k.len(), v) + 2)
-                .sum();
-            let half = total_bytes / 2;
-            let mut acc = 0usize;
-            let mut mid = 1usize;
-            for (i, (k, v)) in entries.iter().enumerate() {
-                acc += Page::leaf_cell_size(k.len(), v) + 2;
-                if acc >= half {
-                    mid = (i + 1).min(entries.len() - 1).max(1);
-                    break;
-                }
-            }
+            let mid = split_point(
+                entries
+                    .iter()
+                    .map(|(k, v)| Page::leaf_cell_size(k.len(), v) + 2),
+                0,
+            );
             let right_entries = entries.split_off(mid);
             let sep_key = right_entries[0].0.clone();
 
@@ -1267,32 +1276,7 @@ fn put_recursive(
                     }
                     entries.insert(child_idx, (sep_key, left));
 
-                    let total_bytes: usize = entries.iter().map(|(k, _)| 12 + k.len()).sum();
-                    let half = total_bytes / 2;
-                    let mut acc = 0usize;
-                    let mut mid = entries.len() / 2;
-                    for (i, (k, _)) in entries.iter().enumerate() {
-                        acc += 12 + k.len();
-                        if acc >= half {
-                            mid = i.min(entries.len().saturating_sub(2)).max(1);
-                            break;
-                        }
-                    }
-                    let right_entries = entries.split_off(mid + 1);
-                    let (promote_key, left_rightmost) = entries.pop().unwrap();
-
-                    let left_page = Page::rebuild_internal(alloc.tx_id, &entries, left_rightmost);
-                    alloc.store_page(new_pid, left_page)?;
-
-                    let right_pid = alloc.alloc_page();
-                    let right_page = Page::rebuild_internal(alloc.tx_id, &right_entries, rightmost);
-                    alloc.store_page(right_pid, right_page)?;
-
-                    Ok(PutResult::Split {
-                        left: new_pid,
-                        sep_key: promote_key,
-                        right: right_pid,
-                    })
+                    split_internal_entries(alloc, new_pid, entries, rightmost)
                 }
             }
         }

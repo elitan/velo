@@ -7,7 +7,12 @@ use crate::types::{DataType, Value};
 
 pub fn parse_sql(sql: &str) -> SqlResult<Vec<Statement>> {
     let tokens = tokenize(sql)?;
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+        height: 0,
+    };
     let mut stmts = Vec::new();
     while !p.at_eof() {
         while p.eat(&Token::Semi) {}
@@ -28,12 +33,45 @@ pub fn parse_one(sql: &str) -> SqlResult<Statement> {
     Ok(stmts.remove(0))
 }
 
+/// How deeply expressions and subqueries may be nested, e.g. `((((1))))`.
+/// Unoptimized builds use several times more stack per level.
+const MAX_NESTING: usize = if cfg!(debug_assertions) { 32 } else { 64 };
+/// Maximum height of the syntax tree. Long operator chains (`a OR b OR ...`) are parsed in a loop
+/// but still build a tree that is evaluated and dropped recursively.
+const MAX_TREE_HEIGHT: usize = if cfg!(debug_assertions) { 250 } else { 1_000 };
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// Active `nested` calls.
+    depth: usize,
+    /// Height of the tallest syntax tree built so far inside the innermost `nested` call.
+    height: usize,
 }
 
 impl Parser {
+    /// Run a recursive production, failing cleanly instead of overflowing the thread's stack.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
+        if self.depth >= MAX_NESTING {
+            return Err(SqlError::too_complex());
+        }
+        self.depth += 1;
+        let outer = std::mem::take(&mut self.height);
+        let res = f(self).and_then(|v| self.grow().map(|()| v));
+        self.height = self.height.max(outer);
+        self.depth -= 1;
+        res
+    }
+
+    /// The tree under construction got one level taller.
+    fn grow(&mut self) -> SqlResult<()> {
+        self.height += 1;
+        if self.height > MAX_TREE_HEIGHT {
+            return Err(SqlError::too_complex());
+        }
+        Ok(())
+    }
+
     fn peek(&self) -> &Token {
         self.tokens.get(self.pos).unwrap_or(&Token::Eof)
     }
@@ -134,6 +172,10 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> SqlResult<Statement> {
+        self.nested(Self::parse_statement_inner)
+    }
+
+    fn parse_statement_inner(&mut self) -> SqlResult<Statement> {
         if self.is_kw("SELECT")
             || self.is_kw("WITH")
             || self.is_kw("VALUES")
@@ -193,6 +235,13 @@ impl Parser {
                     {
                         delimiter = ch;
                     }
+                } else if (self.eat_kw("FORMAT") && !self.is_kw("TEXT"))
+                    || self.is_kw("CSV")
+                    || self.is_kw("BINARY")
+                {
+                    return Err(SqlError::feature_not_supported(
+                        "COPY supports only the text format",
+                    ));
                 } else {
                     self.next();
                 }
@@ -1199,6 +1248,10 @@ impl Parser {
     }
 
     fn parse_query(&mut self) -> SqlResult<Query> {
+        self.nested(Self::parse_query_inner)
+    }
+
+    fn parse_query_inner(&mut self) -> SqlResult<Query> {
         let mut with = Vec::new();
         if self.eat_kw("WITH") {
             let _ = self.eat_kw("RECURSIVE");
@@ -1228,6 +1281,7 @@ impl Parser {
 
         let mut body = self.parse_set_expr_atom()?;
         while self.eat_kw("UNION") {
+            self.grow()?;
             let all = self.eat_kw("ALL");
             let right = self.parse_set_expr_atom()?;
             body = SetExpr::Union {
@@ -1415,6 +1469,10 @@ impl Parser {
     }
 
     fn parse_table_factor(&mut self) -> SqlResult<TableFactor> {
+        self.nested(Self::parse_table_factor_inner)
+    }
+
+    fn parse_table_factor_inner(&mut self) -> SqlResult<TableFactor> {
         if self.eat(&Token::LParen) {
             if self.is_kw("SELECT") || self.is_kw("WITH") || self.is_kw("VALUES") {
                 let query = self.parse_query()?;
@@ -1655,9 +1713,15 @@ impl Parser {
     }
 
     fn parse_expr_bp(&mut self, min_bp: u8) -> SqlResult<Expr> {
+        self.nested(|p| p.parse_expr_bp_inner(min_bp))
+    }
+
+    fn parse_expr_bp_inner(&mut self, min_bp: u8) -> SqlResult<Expr> {
         let mut lhs = self.parse_prefix_expr()?;
 
         loop {
+            // Every round wraps `lhs` in one more node.
+            self.grow()?;
             // Postfix `::type` cast (highest precedence)
             if self.eat(&Token::DoubleColon) {
                 let save = self.pos;

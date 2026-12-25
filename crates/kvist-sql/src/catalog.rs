@@ -3,13 +3,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::ast::{ColumnDef, ForeignKeyAction, IndexMethod, Query, TableConstraint};
 use crate::error::{SqlError, SqlResult};
-use crate::types::{DataType, Value, encode_sort_key};
+use crate::types::{DataType, Value, encode_sort_key, sort_key_value_len};
 
 pub const PREFIX_CAT_TABLE: &[u8] = b"\x01cat/tbl/";
 pub const PREFIX_CAT_VIEW: &[u8] = b"\x01cat/view/";
 pub const PREFIX_CAT_ENUM: &[u8] = b"\x01cat/enum/";
 pub const PREFIX_CAT_META: &[u8] = b"\x01cat/meta/";
-pub const PREFIX_CAT_SEQ: &[u8] = b"\x01cat/seq/";
+pub const PREFIX_CAT_SEQ: &[u8] = kvist_store::SEQUENCE_KEY_PREFIX;
 pub const PREFIX_ROW: u8 = 0x02;
 pub const PREFIX_IDX: u8 = 0x03;
 pub const PREFIX_FTS: u8 = 0x04;
@@ -281,6 +281,30 @@ pub fn encode_index_key(
     let mut k = encode_index_lookup_prefix(table_id, index_id, idx_values);
     k.extend_from_slice(row_key);
     k
+}
+
+/// Split the row key off a B-Tree index entry (`prefix | value per column | row key`).
+pub fn index_entry_row_key(entry: &[u8], columns: usize) -> SqlResult<&[u8]> {
+    let mut rest = entry.get(9..).unwrap_or_default();
+    for _ in 0..columns {
+        let len =
+            sort_key_value_len(rest).ok_or_else(|| SqlError::internal("corrupt index entry"))?;
+        rest = &rest[len..];
+    }
+    Ok(rest)
+}
+
+/// Counters that only ever grow. Concurrent writers never conflict on them: the larger value wins.
+pub fn is_counter_key(key: &[u8]) -> bool {
+    key.starts_with(PREFIX_CAT_SEQ) || key == next_table_id_key()
+}
+
+/// Table id embedded in a row key.
+pub fn row_key_table_id(key: &[u8]) -> Option<u32> {
+    if key.first() != Some(&PREFIX_ROW) {
+        return None;
+    }
+    Some(u32::from_be_bytes(key.get(1..5)?.try_into().ok()?))
 }
 
 /// Abstract read/write overlay so both autocommit and explicit MVCC transactions share one code path.

@@ -456,6 +456,11 @@ pub fn cold_recover_from_object_store(
         serde_json::from_slice(&manifest_bytes).map_err(|e| TierError::Manifest(e.to_string()))?;
 
     fs::create_dir_all(target_dir)?;
+    // A WAL left over from an earlier database here must not be replayed onto the restored pages.
+    match fs::remove_file(target_dir.join("kvist.wal")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     let data_path = target_dir.join("kvist.data");
     let mut file = File::create(&data_path)?;
     file.set_len(manifest.total_pages * PAGE_SIZE as u64)?;

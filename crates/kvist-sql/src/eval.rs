@@ -78,7 +78,7 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
                 },
                 UnaryOp::Neg => match v {
                     Value::Null => Ok(Value::Null),
-                    Value::Int64(i) => Ok(Value::Int64(-i)),
+                    Value::Int64(i) => i.checked_neg().map(Value::Int64).ok_or_else(int_range),
                     Value::Float64(f) => Ok(Value::Float64(-f)),
                     _ => Err(SqlError::invalid_value("cannot negate non-numeric value")),
                 },
@@ -241,19 +241,36 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
         ))),
         BinaryOp::Add => match (lv, rv) {
             (Value::Timestamp(us), Value::Int64(delta))
-            | (Value::Int64(delta), Value::Timestamp(us)) => {
-                Ok(Value::Timestamp(us.wrapping_add(delta)))
-            }
-            (l, r) => numeric_bin(l, r, |a, b| Ok(a.wrapping_add(b)), |a, b| Ok(a + b)),
+            | (Value::Int64(delta), Value::Timestamp(us)) => Ok(Value::Timestamp(
+                us.checked_add(delta).ok_or_else(ts_range)?,
+            )),
+            (l, r) => numeric_bin(
+                l,
+                r,
+                |a, b| a.checked_add(b).ok_or_else(int_range),
+                |a, b| Ok(a + b),
+            ),
         },
         BinaryOp::Sub => match (lv, rv) {
-            (Value::Timestamp(us), Value::Int64(delta)) => {
-                Ok(Value::Timestamp(us.wrapping_sub(delta)))
+            (Value::Timestamp(us), Value::Int64(delta)) => Ok(Value::Timestamp(
+                us.checked_sub(delta).ok_or_else(ts_range)?,
+            )),
+            (Value::Timestamp(a), Value::Timestamp(b)) => {
+                Ok(Value::Int64(a.checked_sub(b).ok_or_else(int_range)?))
             }
-            (Value::Timestamp(a), Value::Timestamp(b)) => Ok(Value::Int64(a.wrapping_sub(b))),
-            (l, r) => numeric_bin(l, r, |a, b| Ok(a.wrapping_sub(b)), |a, b| Ok(a - b)),
+            (l, r) => numeric_bin(
+                l,
+                r,
+                |a, b| a.checked_sub(b).ok_or_else(int_range),
+                |a, b| Ok(a - b),
+            ),
         },
-        BinaryOp::Mul => numeric_bin(lv, rv, |a, b| Ok(a.wrapping_mul(b)), |a, b| Ok(a * b)),
+        BinaryOp::Mul => numeric_bin(
+            lv,
+            rv,
+            |a, b| a.checked_mul(b).ok_or_else(int_range),
+            |a, b| Ok(a * b),
+        ),
         BinaryOp::Div => numeric_bin(
             lv,
             rv,
@@ -261,7 +278,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                 if b == 0 {
                     Err(SqlError::division_by_zero())
                 } else {
-                    Ok(a / b)
+                    a.checked_div(b).ok_or_else(int_range)
                 }
             },
             |a, b| {
@@ -279,7 +296,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                 if b == 0 {
                     Err(SqlError::division_by_zero())
                 } else {
-                    Ok(a % b)
+                    Ok(a.wrapping_rem(b))
                 }
             },
             |a, b| {
@@ -372,6 +389,14 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
         }
         BinaryOp::And | BinaryOp::Or => unreachable!(),
     }
+}
+
+fn int_range() -> SqlError {
+    SqlError::out_of_range("bigint")
+}
+
+fn ts_range() -> SqlError {
+    SqlError::out_of_range("timestamp")
 }
 
 fn numeric_bin<FI, FF>(lv: Value, rv: Value, fi: FI, ff: FF) -> SqlResult<Value>

@@ -1,0 +1,209 @@
+//! Regression tests for protocol-level failure handling, speaking raw wire protocol v3 where a
+//! real client library would be too well-behaved.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use kvist_sql::Session;
+use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
+use kvist_wire::PgWireServer;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+struct Server {
+    port: u16,
+    store: KvistStore,
+    _shutdown: watch::Sender<bool>,
+}
+
+async fn start() -> Server {
+    let store = KvistStore::open_with_io(
+        Arc::new(SimIo::new()),
+        Arc::new(SimIo::new()),
+        Arc::new(SystemClock),
+        StoreConfig::default(),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, mut rx) = watch::channel(false);
+    let srv = PgWireServer::new(store.clone());
+    tokio::spawn(async move { srv.serve_listener(listener, &mut rx).await });
+    Server {
+        port,
+        store,
+        _shutdown: tx,
+    }
+}
+
+struct Raw(TcpStream);
+
+impl Raw {
+    async fn connect(port: u16) -> Self {
+        let mut c = Raw(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        let mut body = 196_608i32.to_be_bytes().to_vec();
+        body.extend_from_slice(b"user\0postgres\0database\0postgres\0\0");
+        let mut msg = (body.len() as i32 + 4).to_be_bytes().to_vec();
+        msg.extend(body);
+        c.0.write_all(&msg).await.unwrap();
+        c.until(b'Z').await;
+        c
+    }
+
+    async fn send(&mut self, kind: u8, body: &[u8]) {
+        let mut msg = vec![kind];
+        msg.extend((body.len() as i32 + 4).to_be_bytes());
+        msg.extend(body);
+        self.0.write_all(&msg).await.unwrap();
+    }
+
+    /// Read messages up to and including the first of type `kind`.
+    async fn until(&mut self, kind: u8) -> Vec<(u8, Vec<u8>)> {
+        let mut msgs = Vec::new();
+        loop {
+            let read = async {
+                let k = self.0.read_u8().await.unwrap();
+                let len = self.0.read_i32().await.unwrap() as usize;
+                let mut body = vec![0; len - 4];
+                self.0.read_exact(&mut body).await.unwrap();
+                (k, body)
+            };
+            let msg = tokio::time::timeout(Duration::from_secs(10), read)
+                .await
+                .expect("server stopped responding");
+            let done = msg.0 == kind;
+            msgs.push(msg);
+            if done {
+                return msgs;
+            }
+        }
+    }
+
+    /// Wait for ReadyForQuery; returns the SQLSTATE of an error, if any, and the tx status byte.
+    async fn ready(&mut self) -> (Option<String>, u8) {
+        let msgs = self.until(b'Z').await;
+        let code = msgs.iter().find(|m| m.0 == b'E').map(|m| {
+            let field = m.1.split(|b| *b == 0).find(|f| f.first() == Some(&b'C'));
+            String::from_utf8(field.unwrap()[1..].to_vec()).unwrap()
+        });
+        (code, msgs.last().unwrap().1[0])
+    }
+
+    async fn query(&mut self, sql: &str) -> (Option<String>, u8) {
+        self.send(b'Q', format!("{sql}\0").as_bytes()).await;
+        self.ready().await
+    }
+
+    async fn start_copy(&mut self) {
+        self.send(b'Q', b"COPY t FROM STDIN\0").await;
+        self.until(b'G').await;
+    }
+}
+
+fn count(store: &KvistStore) -> String {
+    let mut s = Session::new(store.clone(), "main");
+    let res = s.execute_sql("SELECT count(*) FROM t").unwrap();
+    format!("{:?}", res[0].rows[0][0])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_during_copy_discards_the_data() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    c.query("CREATE TABLE t (id INT PRIMARY KEY)").await;
+    let empty = count(&srv.store);
+    c.start_copy().await;
+    c.send(b'd', b"1\n2\n").await;
+    c.0.shutdown().await.unwrap();
+    // The server closes its side once it is done with the connection.
+    let mut rest = Vec::new();
+    c.0.read_to_end(&mut rest).await.unwrap();
+    assert_eq!(count(&srv.store), empty);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn errors_outside_the_executor_abort_the_transaction() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    c.query("CREATE TABLE t (id INT PRIMARY KEY)").await;
+
+    // Client-side COPY failure.
+    c.query("BEGIN").await;
+    c.start_copy().await;
+    c.send(b'f', b"client gave up\0").await;
+    assert_eq!(c.ready().await, (Some("57014".into()), b'E'));
+    c.query("ROLLBACK").await;
+
+    // Data that is not UTF-8.
+    c.query("BEGIN").await;
+    c.start_copy().await;
+    c.send(b'd', b"1\n\xff\n").await;
+    c.send(b'c', b"").await;
+    assert_eq!(c.ready().await, (Some("22021".into()), b'E'));
+    c.query("ROLLBACK").await;
+
+    // Syntax errors, simple and extended protocol.
+    c.query("BEGIN").await;
+    assert_eq!(c.query("SELEC 1").await, (Some("42601".into()), b'E'));
+    c.query("ROLLBACK").await;
+    c.query("BEGIN").await;
+    c.send(b'P', b"\0SELEC 1\0\0\0").await;
+    c.send(b'S', b"").await;
+    assert_eq!(c.ready().await, (Some("42601".into()), b'E'));
+    c.query("ROLLBACK").await;
+    assert_eq!(c.query("SELECT 1").await, (None, b'I'));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn negative_parameter_count_does_not_kill_the_connection() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    c.send(b'P', b"\0SELECT 1\0\xff\xff").await;
+    c.send(b'S', b"").await;
+    assert_eq!(c.ready().await, (None, b'I'));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_point_lookup_follows_the_session_branch() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    // Same table name on both branches, but `v` is a different column with a different table id.
+    for sql in [
+        "CREATE BRANCH dev FROM main",
+        "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO t VALUES (1, 'main')",
+        "USE dev",
+        "CREATE TABLE t (id INT PRIMARY KEY, x INT, v TEXT)",
+        "INSERT INTO t VALUES (1, 7, 'dev')",
+        "USE main",
+    ] {
+        assert_eq!(c.query(sql).await.0, None, "{sql}");
+    }
+    c.send(b'P', b"s\0SELECT v FROM t WHERE id = 1\0\0\0").await;
+    c.send(b'S', b"").await;
+    assert_eq!(c.ready().await.0, None);
+    for branch in ["main", "dev"] {
+        let set = format!("USE {branch}");
+        assert_eq!(c.query(&set).await.0, None);
+        c.send(b'B', b"\0s\0\0\0\0\0\0\0").await;
+        c.send(b'E', b"\0\0\0\0\0").await;
+        c.send(b'S', b"").await;
+        let msgs = c.until(b'Z').await;
+        let row = &msgs.iter().find(|m| m.0 == b'D').expect("one row").1;
+        assert_eq!(&row[6..], branch.as_bytes());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listener_stops_when_the_shutdown_sender_is_dropped() {
+    let srv = start().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (tx, mut rx) = watch::channel(false);
+    let pg = PgWireServer::new(srv.store.clone());
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(5), pg.serve_listener(listener, &mut rx))
+        .await
+        .expect("must not spin forever")
+        .unwrap();
+}

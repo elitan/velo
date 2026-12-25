@@ -47,13 +47,20 @@ impl ReplicationPrimary {
     ) -> std::io::Result<()> {
         loop {
             tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
                 acc = listener.accept() => {
-                    let (stream, _) = acc?;
+                    let (stream, _) = match acc {
+                        Ok(conn) => conn,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "replication accept failed");
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    };
                     let store = self.store.clone();
                     let dir = self.store_dir.clone();
                     tokio::spawn(async move {
@@ -81,7 +88,7 @@ async fn handle_replica_conn(
         ));
     }
     let known_count = stream.read_u32().await? as usize;
-    let mut known: HashMap<PageId, [u8; 32]> = HashMap::with_capacity(known_count);
+    let mut known: HashMap<PageId, [u8; 32]> = HashMap::with_capacity(known_count.min(65_536));
     for _ in 0..known_count {
         let pid = stream.read_u64().await?;
         let mut hash = [0u8; 32];
