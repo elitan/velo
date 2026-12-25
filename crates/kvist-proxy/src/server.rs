@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use dashmap::DashMap;
+use kvist_core::{BranchLifecycleState, KvistError, Result};
 use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -15,7 +16,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
-use kvist_core::{BranchLifecycleState, Result, KvistError};
 
 use crate::protocol::{
     CancelRequest, HandshakeStep, KeySniffingStream, RouteResolution, encode_pg_error,
@@ -604,7 +604,9 @@ async fn connect_backend(port: u16) -> Result<TcpStream> {
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
         .await
-        .map_err(|_| KvistError::Proxy(format!("timed out connecting to backend 127.0.0.1:{port}")))?
+        .map_err(|_| {
+            KvistError::Proxy(format!("timed out connecting to backend 127.0.0.1:{port}"))
+        })?
         .map_err(|e| {
             KvistError::Proxy(format!(
                 "failed connecting to backend 127.0.0.1:{port}: {e}"

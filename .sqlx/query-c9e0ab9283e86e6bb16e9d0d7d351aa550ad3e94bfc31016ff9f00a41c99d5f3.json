@@ -189,6 +189,39 @@
             "name": "created_at"
           }
         }
+      },
+      {
+        "name": "sha256",
+        "ordinal": 17,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "name": "s3_key",
+        "ordinal": 18,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "s3_key"
+          }
+        }
+      },
+      {
+        "name": "verified_at",
+        "ordinal": 19,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "verified_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -211,7 +244,10 @@
       false,
       true,
       true,
-      false
+      false,
+      true,
+      true,
+      true
     ]
   },
   "hash": "c9e0ab9283e86e6bb16e9d0d7d351aa550ad3e94bfc31016ff9f00a41c99d5f3"

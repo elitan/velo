@@ -13,14 +13,14 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hmac::{Hmac, Mac};
+use kvist_engine::{EngineConfig, KvistEngine, MAX_SQL_ROWS, OrphanGcReport};
+use kvist_proxy::BranchRouteTable;
 use northstack::testing::Client;
 use northstack::{ErrorCode, Realtime};
 use serde_json::json;
 use sha2::Sha256;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
-use kvist_engine::{EngineConfig, MAX_SQL_ROWS, OrphanGcReport, KvistEngine};
-use kvist_proxy::BranchRouteTable;
 
 use server::alerts::{AlertSeverity, send_alert};
 use server::features::backups::types::{CreateBackupOutput, RecoveryOutput, VerifyBackupOutput};
@@ -30,7 +30,7 @@ use server::features::projects::types::CreateProjectOutput;
 use server::features::system::types::{
     AuthStatusOutput, ListAuditLogsOutput, SetupAdminOutput, SystemOverview,
 };
-use server::{AppState, MIGRATOR, KvistRuntimeConfig};
+use server::{AppState, KvistRuntimeConfig, MIGRATOR};
 
 #[tokio::test]
 async fn auth_fail_closed_guardrails_durability_checksums_metrics_and_gc() {

@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 
 use chrono::Utc;
-use kvist_core::{BranchLifecycleState, CloneStrategy, ComputeRuntime, KvistError, Result, WalLevel};
+use kvist_core::{
+    BranchLifecycleState, CloneStrategy, ComputeRuntime, KvistError, Result, WalLevel,
+};
 use kvist_proxy::BranchRoute;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -536,9 +538,7 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
         .unwrap_or_default()
         .into_iter()
         .collect();
-    let gc = engine
-        .gc_orphan_storage(&live_slots, &live_snapshots)
-        .await;
+    let gc = engine.gc_orphan_storage(&live_slots, &live_snapshots).await;
     if gc.removed_slots > 0 || gc.removed_snapshots > 0 {
         tracing::info!(
             removed_slots = gc.removed_slots,

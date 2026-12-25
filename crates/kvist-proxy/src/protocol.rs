@@ -2,8 +2,8 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use kvist_core::{KvistError, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use kvist_core::{Result, KvistError};
 
 const SSL_REQUEST_CODE: u32 = 80877103;
 const GSS_REQUEST_CODE: u32 = 80877104;
@@ -60,7 +60,11 @@ where
         match stream.read_exact(&mut len_buf).await {
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(HandshakeStep::Eof),
-            Err(e) => return Err(KvistError::Proxy(format!("failed reading startup len: {e}"))),
+            Err(e) => {
+                return Err(KvistError::Proxy(format!(
+                    "failed reading startup len: {e}"
+                )));
+            }
         }
 
         let total_len = u32::from_be_bytes(len_buf) as usize;

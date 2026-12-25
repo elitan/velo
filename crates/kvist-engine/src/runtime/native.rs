@@ -6,12 +6,12 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
+use kvist_core::{
+    BranchLifecycleState, ComputeConfig, ComputeHandle, ComputeRuntime, KvistError, Result,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::Command;
-use kvist_core::{
-    BranchLifecycleState, ComputeConfig, ComputeHandle, ComputeRuntime, Result, KvistError,
-};
 
 use crate::pg_bin::PostgresBinaries;
 
@@ -174,7 +174,9 @@ impl NativePostgresRuntime {
             ])
             .output()
             .await
-            .map_err(|e| KvistError::Runtime(format!("failed running psql to set password: {e}")))?;
+            .map_err(|e| {
+                KvistError::Runtime(format!("failed running psql to set password: {e}"))
+            })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(KvistError::Runtime(format!(

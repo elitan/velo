@@ -5,10 +5,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
+use kvist_core::{KvistError, Result, naming::quote_pg_ident, validate_identifier};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use ts_rs::TS;
-use kvist_core::{Result, KvistError, naming::quote_pg_ident, validate_identifier};
 
 use crate::pg_bin::PostgresBinaries;
 use crate::sql;
@@ -620,7 +620,9 @@ pub async fn delete_role(port: u16, role_name: &str) -> Result<()> {
     client
         .batch_execute(&format!("DROP ROLE {ident};"))
         .await
-        .map_err(|e| KvistError::Postgres(format!("drop role failed: {}", sql::format_pg_error(&e))))
+        .map_err(|e| {
+            KvistError::Postgres(format!("drop role failed: {}", sql::format_pg_error(&e)))
+        })
 }
 
 pub async fn list_databases_detailed(port: u16) -> Result<Vec<DatabaseInfo>> {

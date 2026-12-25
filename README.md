@@ -1,101 +1,173 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
-    <img src="docs/assets/logo-light.svg" alt="Kvist" width="230">
+    <img src="docs/assets/logo-light.svg" alt="Kvist" width="240">
   </picture>
 </p>
 
-<h3 align="center">Instant SQL database branching — in microseconds, with zero Postgres required.</h3>
+<h3 align="center">A Postgres-compatible SQL database built from scratch in Rust where branching costs microseconds.</h3>
 
 <p align="center">
-  Self-hosted Postgres-compatible branching in a single Rust binary, powered by <b>KvistDB</b> (native Rust CoW engine) or external PostgreSQL.<br>
-  Branch, diff, 3-way merge, subscribe live, or rewind to any historical commit in microseconds.
+  <b>Kvist</b> (Swedish for <i>twig / branch</i>) ships as a single Rust binary with two engines:<br>
+  <b>KvistDB</b> — a ground-up Copy-on-Write SQL engine with zero Postgres required — or <b>external PostgreSQL</b> orchestration on APFS/ZFS.<br>
+  Fork, diff, 3-way merge, time-travel, and subscribe live to SQL branches over standard PostgreSQL wire protocol v3.
 </p>
 
 <p align="center">
   <a href="https://github.com/elitan/kvist/actions/workflows/test.yml"><img src="https://github.com/elitan/kvist/actions/workflows/test.yml/badge.svg?branch=main" alt="CI status"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0c9b66" alt="MIT license"></a>
+  <a href="#benchmarks--correctness"><img src="https://img.shields.io/badge/pgbench%20RO-168.9k%20TPS-0c9b66" alt="168.9k TPS pgbench read-only"></a>
+  <a href="#benchmarks--correctness"><img src="https://img.shields.io/badge/Hermitage%20ACID-8%2F8%20SSI-0c9b66" alt="8/8 Hermitage Serializable"></a>
+  <a href="#benchmarks--correctness"><img src="https://img.shields.io/badge/DST%20Crash%20Audit-1M%20ops%20%C2%B7%200%20corruptions-0c9b66" alt="1M-op DST Crash Audit"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#features">Features</a> ·
-  <a href="#connect">Connect</a> ·
-  <a href="#performance">Performance</a> ·
+  <a href="#git-for-data-sql">Git-for-Data SQL</a> ·
+  <a href="#benchmarks--correctness">Benchmarks</a> ·
+  <a href="#8020-postgresql-compatibility">Compatibility</a> ·
+  <a href="#architecture">Architecture</a> ·
   <a href="#rest-api">REST API</a> ·
-  <a href="#before-you-deploy">Before you deploy</a>
+  <a href="#production--security">Production</a>
 </p>
 
 <p align="center">
-  <img src="docs/assets/demo.gif" alt="Creating the branch feat-checkout in 39.7 ms, changing its schema, comparing it with main, then opening point-in-time recovery from the command bar" width="100%">
+  <a href="docs/assets/kvist-git-studio.png"><img src="docs/assets/kvist-git-studio.png" alt="Kvist Git for Data Studio showing field-level branch diff, 3-way merge, and commit DAG" width="100%"></a>
 </p>
 
-<p align="center"><sub>Real Postgres 18 on a Mac, with clients querying <code>main</code> the whole time. Debug build.</sub></p>
+<p align="center"><sub><b>Git for Data Studio</b> on native KvistDB: O(Δ) row &amp; schema diff, visual 3-way merge conflict resolution, and commit DAG time-travel.</sub></p>
 
-Every branch is a real, writable Postgres server with all the data of its parent. Files are shared until you change them, so a branch costs almost no disk. Idle branches go to sleep, and the next connection wakes them.
+---
+
+## Why Kvist?
+
+Code has been cheap to branch for decades; databases have remained heavy, fragile, and expensive to copy. Kvist puts branching **inside the storage engine itself**:
+
+- **Microsecond branching, 0 KB idle RAM, any filesystem.** In native **KvistDB** mode, a branch is a single 64-bit pointer in a Copy-on-Write commit DAG. Spin up thousands of isolated databases for PR previews, parallel CI tests, and AI coding agents on macOS, Linux `ext4`, Windows, or Docker — no APFS, ZFS, or external Postgres binary required.
+- **Git-for-Data directly in SQL.** Run `CREATE BRANCH`, `SELECT * FROM users@main`, `AS OF '-5m'` zero-replay time-travel, `DIFF BRANCH`, 3-way `MERGE BRANCH`, and `BEGIN SPECULATIVE` transactions straight from `psql`, Drizzle, SQLx, or `tokio-postgres`.
+- **No `VACUUM`, no bloat, no PgBouncer.** 64-bit MVCC commit IDs with epoch-based CoW page reclamation eliminate table bloat and XID wraparound. Async Tokio sessions handle thousands of concurrent connections natively.
+- **Live Reactive SQL & Multi-Modal Built-In.** Native PostgreSQL `LISTEN` / `NOTIFY` + automatic `kvist_branch_<branch>` commit notifications power live auto-updating UI tables and reactive SQL subscriptions. Relational tables, **JSONB (GIN)**, **BM25 Full-Text**, and **HNSW Vector** indexes live on the exact same CoW pages — so your search and vector indexes branch in microseconds too.
+- **Full external PostgreSQL when you want it.** Need PL/pgSQL or C extensions? Set `KVIST_ENGINE=postgres` to orchestrate real PostgreSQL processes with warm streaming standbys (~23 ms branches) and two-tier scale-to-zero (`SIGSTOP` freeze + clean stop).
+
+---
 
 ## Quick start
 
-### Native KvistDB engine (zero Postgres install required!)
+### 1. Standalone `kvistdb` server (zero Postgres install)
 
-Run Kvist with the built-in native Rust Copy-on-Write engine (`KVIST_ENGINE=kvistdb`) — works on **any** OS or filesystem (macOS, Linux ext4, Windows, Docker) with sub-millisecond branching, 0 KB idle RAM per branch, native Git-for-Data SQL (`DIFF`/`MERGE`/`AS OF`), and live reactive SQL subscriptions:
+Run KvistDB directly as a single-binary PostgreSQL-compatible server on port `5432`:
 
 ```sh
 git clone https://github.com/elitan/kvist.git && cd kvist
-just setup
-just build
-KVIST_ENGINE=kvistdb HOST=127.0.0.1 ./target/release/app
+cargo run --release --bin kvistdb -- --listen 127.0.0.1:5432 --data-dir ./kvistdb-data
 ```
 
-Or run standalone `kvistdb` on port 5432 directly:
+Connect with `psql` or any PostgreSQL driver:
 
 ```sh
-cargo run --release --bin kvistdb -- --listen 127.0.0.1:5432 --data-dir ./kvistdb-data
 psql "postgresql://postgres@127.0.0.1:5432/postgres"
 ```
 
-### External PostgreSQL engine (`KVIST_ENGINE=postgres`)
+### 2. Full Kvist Control Plane + Web Dashboard (`KVIST_ENGINE=kvistdb`)
 
-You can also orchestrate local PostgreSQL instances on APFS/ZFS/Btrfs/reflink — Kvist auto-detects PostgreSQL on your `PATH`, in Homebrew, or in `/usr/lib/postgresql`, and falls back to native KvistDB automatically when PostgreSQL is absent.
+Run the embedded React dashboard, REST API, single-port proxy, PITR timeline, and Git for Data Studio — with zero Postgres required:
 
-Open [localhost:3000](http://localhost:3000). The first start creates a project with a `main` branch and sample data. Connect with any Postgres driver (`psql`, Drizzle, Prisma, SQLx, `tokio-postgres`):
+```sh
+just setup
+just build
+KVIST_ENGINE=kvistdb KVIST_AUTH_DISABLED=1 HOST=127.0.0.1 ./target/release/app
+```
+
+Open [http://localhost:3000](http://localhost:3000). On first start Kvist bootstraps a `default` project with a `main` branch and sample data. Connect any driver through the single-port proxy:
 
 ```sh
 psql "postgresql://postgres%40main@127.0.0.1:54320/postgres?sslmode=disable"
 ```
 
-## KvistDB Native Engine Highlights
+> Remove `KVIST_AUTH_DISABLED=1` when deploying — Kvist prompts you to create an Argon2id administrator account on first visit (or via `KVIST_ADMIN_EMAIL` / `KVIST_ADMIN_PASSWORD`).
 
-- **4 KB Slotted CoW B+Tree & 64-bit Commit DAG (`crates/kvist-store`):** O(1) ~100 µs branching (a single 64-bit pointer, 0 KB idle RAM), O(N) sorted bulk B+Tree loader, 64-shard `PageCache`, pipelined Early-Lock-Release WAL Group Commit, dual-superblock atomic checkpoints, epoch GC (zero `VACUUM`, zero bloat), and **1,000,000-op Deterministic Simulation Testing (DST)** surviving 49,815 simulated power cuts & torn 4 KB writes with zero corruption.
-- **Postgres-Dialect + Git-for-Data SQL (`crates/kvist-sql`):** Custom lexer/Pratt parser, lock-free compiled PK fast paths, PostgreSQL-default `READ COMMITTED` EvalPlanQual row locking + full **8/8 Hermitage Serializable SSI** (`BEGIN ISOLATION LEVEL SERIALIZABLE`), multi-core parallel B+Tree scans + ARM NEON SIMD aggregations, native `CREATE/DROP/RESET/DIFF/MERGE BRANCH`, `table@branch`, `AS OF` zero-replay time-travel, `BEGIN SPECULATIVE`/`COMMIT MERGE`, and branchable **JSONB (GIN) + BM25 Full-Text + HNSW Vector + Hybrid RRF Search**.
-- **PostgreSQL Wire Protocol v3 (`crates/kvist-wire`):** Simple + Extended Query (Text & Binary codecs), native `COPY ... FROM STDIN`, `psql` meta-commands (`\dt`, `\dn`, `\l`), **SCRAM-SHA-256** authentication, **`rustls` TLS (`SSLRequest`)**, and real async **`LISTEN` / `NOTIFY`** + automatic reactive `kvist_branch_<branch>` commit notifications.
-- **Cloud & Live Reactivity (`crates/kvist-db`):** Pure-Rust AWS SigV4 HTTP/HTTPS (`rustls`) S3/R2 immutable 4 KB page tiering with lazy on-demand page faulting, TCP CoW page-stream read replicas, and $O(\Delta)$ reactive CDC powering live auto-updating tables and SQL subscriptions in the dashboard.
+### 3. External PostgreSQL Mode (`KVIST_ENGINE=postgres`)
 
-### Verified Official Benchmarks & Compatibility Scorecard
+Kvist auto-detects local PostgreSQL binaries (`PATH`, Homebrew, `/usr/lib/postgresql`) and falls back to native KvistDB automatically when PostgreSQL is not installed. Force external Postgres explicitly with:
 
-| Benchmark / Official Test Suite | KvistDB (Native Rust) | Notes |
+```sh
+KVIST_ENGINE=postgres HOST=127.0.0.1 ./target/release/app
+```
+
+---
+
+## Git-for-Data SQL
+
+Every KvistDB extension runs over standard PostgreSQL wire protocol v3 — use them from `psql`, SQLx, Drizzle, or the built-in SQL editor:
+
+```sql
+-- 1. Branch in microseconds (O(1) 64-bit DAG pointer, 0 KB idle RAM)
+CREATE BRANCH feat_billing FROM main;
+USE BRANCH feat_billing;
+
+-- 2. Test schema migrations & mutations in full isolation
+ALTER TABLE workspaces ADD COLUMN seats INT DEFAULT 5;
+UPDATE workspaces SET plan = 'enterprise', seats = 50 WHERE slug = 'northstar-ai';
+
+-- 3. Cross-branch queries & zero-replay PITR time-travel
+SELECT slug, plan FROM workspaces@main;
+SELECT slug, plan FROM workspaces AS OF '-5m';
+
+-- 4. O(Δ) structural diff & 3-way schema + column-level merge
+DIFF BRANCH feat_billing WITH main;
+MERGE BRANCH feat_billing INTO main;
+
+-- 5. Speculative transactions (great for AI agents & dry-run migrations)
+BEGIN SPECULATIVE;
+DELETE FROM deployments WHERE status = 'failed';
+-- Inspect results, then either COMMIT MERGE or ROLLBACK in < 1 ms!
+ROLLBACK;
+
+-- 6. Live Reactive SQL & PostgreSQL LISTEN / NOTIFY
+LISTEN kvist_branch_main;          -- fires automatically on every commit to `main`
+NOTIFY deploys, 'release-v3.2';
+
+-- 7. Branchable Hybrid BM25 Full-Text + HNSW Vector Search (Reciprocal Rank Fusion)
+CREATE INDEX docs_fts ON docs USING fts(body);
+CREATE INDEX docs_vec ON docs USING hnsw(embedding vector_cosine_ops);
+SELECT id, title
+FROM docs
+ORDER BY rrf(bm25_score(body, 'instant cow branching'), embedding <=> '[0.12, 0.88, ...]') DESC
+LIMIT 10;
+```
+
+---
+
+## Benchmarks & Correctness
+
+Every metric below is measured against unmodified PostgreSQL tools (`pgbench`, `psql`), official third-party test suites (`sqllogictest`, Hermitage, PG Regress), and deterministic fault injection — no hand-waved claims.
+
+### KvistDB Native Rust Engine Scorecard
+
+| Benchmark / Verification Suite | Result | How It Achieves It |
 |---|---:|---|
-| **`pgbench -i -s 1`** (100k rows `COPY FROM STDIN` + PKs) | **0.10 s** (100 ms) | O(N) sorted bulk B+Tree leaf builder |
-| **`pgbench -S -c 16 -M prepared`** (Read-Only) | **168,873 TPS** | Zero-alloc pre-compiled PK plan + lock-free root |
-| **`pgbench` TPC-B RW `-c 8`** (`-s 1`, 0% failed) | **4,832 TPS** (uncontended: **9,508 TPS**) | `READ COMMITTED` EvalPlanQual + ELR group commit |
-| **TPC-H 25k `lineitem`** (Q1 / Q6 / Q12) | **2.8 ms / 2.6 ms / 1.0 ms** | Multi-core parallel B+Tree scans + NEON SIMD |
-| **Branch create / Snapshot / Rollback / 3-Way Merge** | **0.13 ms / 0.05 ms / 0.04 ms / 0.41 ms** | Live Dashboard Benchmark Lab (0 KB idle RAM) |
-| **Official `sqllogictest`** (9 suites) | **12,719 / 12,725 (99.95%)** | Runs in < 1 second |
-| **Official Hermitage ACID Matrix** | **8 / 8 FULL SERIALIZABLE** | G0, G1a, G1b, G1c, P4, G-single, G2, G2-item (SSI) |
-| **Real PostgreSQL Differential Oracle + PG Regress** | **100% row-for-row** | Plus real Drizzle ORM & `psql \dt/\dn/\l` |
-| **1,000,000-Op DST Crash & Torn-Write Audit** | **0 corruptions** | 49,815 crashes, 80,137 diffs, 53,399 merges |
+| **`pgbench -i -s 1`** (100k rows `COPY FROM STDIN` + PKs) | **0.10 s** (100 ms) | O(N) bottom-up sorted bulk B+Tree leaf builder |
+| **`pgbench -S -c 16 -M prepared`** (Read-Only) | **168,873 TPS** | Lock-free atomic root + 64-shard cache + pre-compiled PK fast path |
+| **`pgbench` TPC-B RW `-c 8`** (`-s 1`, 0% failed) | **4,832 TPS** | PostgreSQL-default `READ COMMITTED` EvalPlanQual + ELR WAL Group Commit |
+| **`pgbench` Uncontended RW `-c 8`** | **9,508 TPS** | Keyless lock-free append + two-phase pipelined WAL sync |
+| **TPC-H 25k `lineitem`** (Q1 / Q6 / Q12) | **2.8 ms / 2.6 ms / 1.0 ms** | Multi-core parallel B+Tree scans + ARM NEON SIMD aggregations |
+| **Branch / Snapshot / Rollback / 3-Way Merge** | **0.13 / 0.05 / 0.04 / 0.41 ms** | Live Dashboard Benchmark Lab (0 KB idle RAM per branch) |
+| **Official `sqllogictest`** (9 suites) | **12,719 / 12,725 (99.95%)** | Runs end-to-end in < 1 second |
+| **Official Hermitage ACID Matrix** | **8 / 8 FULL SERIALIZABLE** | G0, G1a, G1b, G1c, P4, G-single, G2, G2-item (`BEGIN ISOLATION LEVEL SERIALIZABLE`) |
+| **PostgreSQL Differential Oracle + PG Regress** | **100% row-for-row** | Cross-checked against local Postgres + real Drizzle ORM + `psql \dt/\dn/\l` |
+| **1,000,000-Op DST Crash & Torn-Write Audit** | **0 corruptions** | Survived 49,815 simulated power cuts, 80,137 diffs, 53,399 merges, 2.76M reclaimed pages |
 
 <details>
 <summary><b>Reproduce KvistDB benchmarks & audits locally</b></summary>
 
 ```sh
-# 1. Run full workspace tests, Hermitage ACID, PG differential oracle & PG regress
+# 1. Full workspace verification (unit, integration, Hermitage 8/8, PG differential oracle, PG regress, Drizzle, frontend build)
 just verify
 
-# 2. Run the 1,000,000-op parallel DST crash & torn-write audit (~60s)
+# 2. 1,000,000-op parallel Deterministic Simulation Testing (DST) crash & torn-write audit (~60s)
 cargo test --release -p kvist-store dst_one_million_ops -- --ignored --nocapture
 
-# 3. Run unmodified PostgreSQL pgbench against standalone kvistdb
+# 3. Unmodified PostgreSQL pgbench against standalone kvistdb
 cargo build --release --bin kvistdb
 ./target/release/kvistdb --listen 127.0.0.1:16432 --data-dir /tmp/kvistdb-bench &
 pgbench -h 127.0.0.1 -p 16432 -U postgres -i -s 1 postgres
@@ -105,98 +177,127 @@ pgbench -h 127.0.0.1 -p 16432 -U postgres -c 8 -j 4 -T 5 -M prepared postgres
 
 </details>
 
-## Features
+<details>
+<summary><b>External PostgreSQL engine benchmarks (<code>KVIST_ENGINE=postgres</code> on APFS &amp; OpenZFS)</b></summary>
 
-- **Instant branches.** Fork any branch from a warm standby, a live parent or a snapshot. Set an expiry and preview databases clean up after themselves.
-- **Scale to zero, in two steps.** An idle branch is first frozen (0% CPU, wakes in about 2 to 5 ms), then stopped (0 MB RAM, wakes in 24 to 40 ms). Clients just connect. Root branches stay awake.
-- **Point-in-time recovery.** Pick a second on the timeline, in your own time zone, and get `main` back as it was. The window is yours to set, from off to a year.
-- **Backup vault.** Scheduled, compressed full backups. Keep them for days, for years or forever, and pin the ones that matter.
-- **Snapshots and rollback.** Capture a branch before a risky migration. Roll back and keep the same connection string.
-- **Schema diff.** Compare the schema of any two branches, line by line.
-- **Monitoring.** Live metrics, active sessions, slow queries from `pg_stat_statements`, and Postgres logs.
-- **Roles and databases.** Each branch has its own, with SCRAM-SHA-256 passwords.
-- **Branch protection.** A protected branch can't be deleted, reset or restored over.
-- **SQL editor, table browser and `⌘K`.** Jump to any branch, page or action from the keyboard.
+<br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg">
+  <img src="docs/assets/benchmarks-light.svg" alt="External Postgres latencies on macOS APFS and Linux OpenZFS" width="100%">
+</picture>
+
+| Operation (50,000 rows + index) | macOS (APFS `clonefile`) | Linux (OpenZFS 2.2) |
+|---|---:|---:|
+| Branch from warm standby (best / avg) | 22.1 ms / 23.1 ms | 27.7 ms / 30.0 ms |
+| Branch from clean snapshot | 29.6 ms | 100.6 ms |
+| Branch from live parent (with checkpoint) | 34.5 ms | 121.7 ms |
+| Wake a frozen branch (`SIGCONT` → `SELECT 1`) | 1.58 ms | 5.02 ms |
+| Wake a stopped branch (10 concurrent clients) | 24.4 ms | 40.0 ms |
+| Capture COW snapshot / Rollback | 7.7 ms / 34.8 ms | 85.6 ms / 116.6 ms |
+| Point-in-time recovery (snapshot + WAL replay) | 244–269 ms | — |
+
+Measure your own machine anytime with `just bench`, or press **Run live benchmark** in the dashboard.
+
+</details>
+
+---
+
+## 80/20 PostgreSQL Compatibility
+
+KvistDB focuses on the **80% of PostgreSQL that powers ~95% of modern applications** while skipping decades of legacy C surface area — and when you need the remaining 20%, `KVIST_ENGINE=postgres` is one environment variable away.
+
+| Supported in KvistDB Today | Intentionally Out of Scope (Use `KVIST_ENGINE=postgres`) |
+|---|---|
+| **Wire Protocol v3:** Simple & Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`), Text + Binary codecs, `COPY ... FROM STDIN`, `LISTEN`/`NOTIFY`, **SCRAM-SHA-256**, **`rustls` TLS (`SSLRequest`)** | PL/pgSQL & server-side stored procedures / triggers |
+| **Clients & ORMs:** `psql` (including `\dt`, `\dn`, `\l`), `sqlx`, `tokio-postgres`, `node-postgres`, `postgres.js`, **Drizzle ORM** migrations & CRUD | PostgreSQL C extension ABI (`pg_stat_statements`, PostGIS, etc.) |
+| **Types:** `INT`/`BIGINT`/`SMALLINT`, `FLOAT`/`DOUBLE`, `NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`, `BYTEA`, `UUID`, `DATE`/`TIMESTAMP`/`TIMESTAMPTZ`, `JSONB`, Arrays, `SERIAL`/`IDENTITY`, `VECTOR(N)` | Table inheritance, rules, XML, geometric & range types |
+| **SQL & ACID:** `SELECT/INSERT/UPDATE/DELETE`, `ON CONFLICT DO UPDATE/NOTHING`, `RETURNING`, `ALTER TABLE`, `JOIN`s, `GROUP BY`/`HAVING`, `DISTINCT ON`, CTEs (`WITH`, recursive), subqueries, window functions, `::cast`, `ILIKE`, POSIX regex (`~`/`~*`), `PK`/`UNIQUE`/`FK`/`CHECK`, `READ COMMITTED` (EvalPlanQual) + **8/8 Serializable SSI**, savepoints | Two-phase commit (`PREPARE TRANSACTION`) and logical replication slots |
+| **Beyond Postgres:** 64-bit Commit DAG, microsecond branches, `DIFF`/`MERGE BRANCH`, `table@branch`, `AS OF` PITR, `BEGIN SPECULATIVE`, branchable JSONB GIN + BM25 FTS + HNSW Vector + RRF, pure-Rust HTTPS S3/R2 4 KB page tiering, TCP CoW read replicas | `VACUUM` tuning, autovacuum bloat, and PgBouncer |
+
+---
+
+## Dashboard & UI
+
+Kvist embeds a fast React + shadcn/ui control plane compiled directly into the single Rust binary:
 
 <table>
   <tr>
-    <td width="50%"><a href="docs/assets/pitr.png"><img src="docs/assets/pitr.png" alt="Point-in-time recovery with a timeline, time zone picker and exact time"></a><br><sub><b>Point-in-time recovery.</b> Branch to a second, or restore in place.</sub></td>
-    <td width="50%"><a href="docs/assets/schema-diff.png"><img src="docs/assets/schema-diff.png" alt="Schema diff between main and pr-1284-invoices with added and removed lines"></a><br><sub><b>Schema diff.</b> See what a pull request does to the schema.</sub></td>
+    <td width="50%"><a href="docs/assets/kvist-branches.png"><img src="docs/assets/kvist-branches.png" alt="Redesigned Kvist Branches overview with branch tree, filters, and engine metrics"></a><br><sub><b>Branches overview.</b> Filterable branch tree, one-click fork, connection URIs, and live engine telemetry.</sub></td>
+    <td width="50%"><a href="docs/assets/kvist-git-studio.png"><img src="docs/assets/kvist-git-studio.png" alt="Git for Data Studio showing table-grouped field diffs, merge conflict resolution, and commit DAG"></a><br><sub><b>Git for Data Studio.</b> Table-grouped field diffs, interactive 3-way merge conflict resolution, and visual commit DAG.</sub></td>
   </tr>
   <tr>
-    <td width="50%"><a href="docs/assets/query-performance.png"><img src="docs/assets/query-performance.png" alt="Query performance table sorted by total time"></a><br><sub><b>Query performance.</b> Total, mean, max, calls and cache hits.</sub></td>
-    <td width="50%"><a href="docs/assets/command-bar.png"><img src="docs/assets/command-bar.png" alt="Command bar listing branches and actions"></a><br><sub><b>Command bar.</b> Every branch and action behind <kbd>⌘K</kbd>.</sub></td>
+    <td width="50%"><a href="docs/assets/pitr.png"><img src="docs/assets/pitr.png" alt="Point-in-time recovery timeline with time zone picker"></a><br><sub><b>Point-in-time recovery.</b> Jump to any timestamp — zero-replay on KvistDB or snapshot + WAL replay on Postgres.</sub></td>
+    <td width="50%"><a href="docs/assets/schema-diff.png"><img src="docs/assets/schema-diff.png" alt="Line-by-line schema diff between two branches"></a><br><sub><b>Schema diff &amp; live SQL studio.</b> Compare DDL line by line, browse live-updating tables, and run reactive SQL subscriptions.</sub></td>
   </tr>
 </table>
 
+---
+
+## Architecture
+
+### Native KvistDB Engine (`KVIST_ENGINE=kvistdb`)
+
+```mermaid
+flowchart LR
+  Clients["Postgres Clients\n(psql · SQLx · Drizzle · Apps)"] --> Wire["kvist-wire\nPG v3 · Binary/Text · TLS · SCRAM\nLISTEN/NOTIFY · COPY"]
+  Browser["Dashboard & REST\n(React · SSE · /api/v1)"] --> Server["server (northstack)\nAuth · RBAC · Jobs · Audit · Metrics"]
+  Server --> Manager["kvist-db\nMulti-project Manager · S3/R2 Tiering\nCoW Read Replicas · Commit Hooks"]
+  Wire --> Sql["kvist-sql\nPratt Parser · Compiled PK Fast Path\nParallel + NEON Vectorized Executor\nREAD COMMITTED + 8/8 SSI · FTS/HNSW"]
+  Manager --> Sql
+  Sql --> Store["kvist-store\n4 KB Slotted CoW B+Tree · 64-Shard Cache\nELR WAL Group Commit · Dual Superblock\n64-bit Commit/Branch DAG · O(Δ) Diff/Merge"]
+```
+
+<details>
+<summary><b>External PostgreSQL orchestration architecture (<code>KVIST_ENGINE=postgres</code>)</b></summary>
+
+<br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+  <img src="docs/assets/architecture-light.svg" alt="External Postgres architecture: single Kvist proxy routing to per-branch Postgres instances on APFS/ZFS" width="100%">
+</picture>
+
+</details>
+
+### Workspace Crate Map
+
+| Path | Responsibility |
+|---|---|
+| `crates/kvist-store` | 4 KB slotted CoW B+Tree, overflow pages, O(N) bulk loader, 64-shard `PageCache`, Early-Lock-Release WAL group commit, dual-superblock checkpoints, 64-bit Commit/Branch DAG, epoch GC, O(Δ) diff & 3-way merge, `StorageIo` trait + DST crash simulator |
+| `crates/kvist-sql` | Hand-rolled Postgres + Git-for-Data lexer/Pratt parser, versioned catalog, cost-based planner, compiled OLTP fast path, parallel + ARM NEON vectorized executor, `READ COMMITTED` EvalPlanQual + 8/8 Serializable SSI, JSONB GIN, BM25 FTS, HNSW vector & RRF |
+| `crates/kvist-wire` | Hand-rolled PostgreSQL Wire Protocol v3 server (Simple + Extended Query, Binary & Text codecs, `COPY FROM STDIN`, SCRAM-SHA-256, `rustls` TLS, async `LISTEN`/`NOTIFY`, virtual `pg_catalog`/`information_schema`) |
+| `crates/kvist-db` | Standalone `kvistdb` binary, embeddable Rust library API (`kvist_db::open`), `KvistDbManager`, pure-Rust HTTPS AWS SigV4 S3/R2 4 KB page tiering, and TCP CoW read-replica streaming |
+| `crates/kvist-core` | Shared control-plane traits, lifecycle states, and timing types |
+| `crates/kvist-engine` | External PostgreSQL orchestration: APFS/ZFS/reflink storage drivers, warm streaming standby pool, two-tier freeze/stop, compressed backups, and WAL PITR |
+| `crates/kvist-proxy` | Single-port PostgreSQL wire proxy with `@branch` / `options=endpoint=` / SNI routing, TLS termination, connection limits, and wake-on-connect |
+| `server` | Thin [northstack](https://github.com/elitan/northstack) control plane: RPC procedures, REST API, Argon2id auth, audit logs, Prometheus `/metrics`, S3 backup replication, webhook alerts, and SSE realtime hub |
+| `web` | Embedded React + TypeScript + shadcn/ui dashboard (Branches, Git for Data Studio, Live SQL Editor, Tables, Backups & PITR, Benchmark Lab, Settings) |
+| `cli` | `northstack` workspace tooling (`just check`, `just verify`, `just dev`) |
+
+---
+
 ## Connect
 
-All branches share one port. Put the branch name in the user name:
+All branches share one proxy port (`54320` by default). Put the branch name in the username:
 
 ```sh
 psql "postgresql://postgres%40feat-checkout@127.0.0.1:54320/postgres?sslmode=disable"
 ```
 
-Or use Neon-style options, if your driver doesn't like an `@` in the user name:
+Or use Neon-compatible options if your driver dislikes `@` in the username:
 
 ```sh
 psql "postgresql://postgres@127.0.0.1:54320/postgres?sslmode=disable&options=endpoint%3Dfeat-checkout"
 ```
 
-These short names work for your first project. In other projects, add the project name: `my-project%2Ffeat-checkout`. The dashboard has the exact string for every branch, ready to copy.
+For non-default projects, prefix with the project slug (`my-project%2Ffeat-checkout`). When proxy TLS is enabled (`KVIST_PROXY_TLS_CERT` + `KVIST_PROXY_TLS_KEY`), use `sslmode=require` (SNI subdomain routing is also supported via `KVIST_PROXY_SNI_DOMAIN`).
 
-## Performance
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg">
-  <img src="docs/assets/benchmarks-light.svg" alt="Bar chart of the latencies in the table below, on macOS APFS and Linux OpenZFS" width="100%">
-</picture>
-
-<details>
-<summary><b>All numbers and how they were measured</b></summary>
-
-<br>
-
-| Operation | macOS, APFS | Linux, OpenZFS |
-|---|---:|---:|
-| Branch from warm standby, best | 22.1 ms | 27.7 ms |
-| Branch from warm standby, average | 23.1 ms | 30.0 ms |
-| Branch from clean snapshot | 29.6 ms | 100.6 ms |
-| Branch from live parent, with checkpoint | 34.5 ms | 121.7 ms |
-| Wake a frozen branch, to first `SELECT 1` | 1.58 ms | 5.02 ms |
-| Wake a stopped branch, 10 clients at once | 24.4 ms | 40.0 ms |
-| Take a snapshot | 7.7 ms | 85.6 ms |
-| Roll back to a snapshot | 34.8 ms | 116.6 ms |
-| Point-in-time recovery | 244 to 269 ms | not measured |
-| Schema diff | about 70 ms | not measured |
-
-- **Data:** a table with 50,000 rows and an index.
-- **macOS:** APFS `clonefile(2)`, PostgreSQL 18.6.
-- **Linux:** Hetzner `cx33` (4 vCPU, 8 GB RAM), Ubuntu 24.04, OpenZFS 2.2.2, PostgreSQL 16.16.
-- **Disk on ZFS:** a snapshot of a 31.1 MB database used 396 KB of its own, with 1.84x LZ4 compression.
-
-These are results from a quiet machine. A busy parent takes longer, because the new branch first waits for the latest writes. Point-in-time recovery also depends on how much history there is to replay.
-
-</details>
-
-Measure your own machine with `just bench`, or press **Run live benchmark** in the dashboard.
-
-## How it works
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
-  <img src="docs/assets/architecture-light.svg" alt="Clients reach one Kvist process, which routes to one Postgres process per branch on shared copy-on-write storage" width="100%">
-</picture>
-
-- **Fast creates.** Kvist keeps a standby streaming from each active parent. A new branch waits until the standby has the parent's latest write, then promotes it. The next standby starts in the background.
-- **Fast wakes.** A frozen branch is paused with `SIGSTOP` and stays in memory. If many clients hit a sleeping branch at once, it is woken only once.
-- **Fast recovery.** Kvist clones the nearest snapshot or unpacks a backup, then replays the write-ahead log up to the second you picked. Restoring in place takes a safety snapshot first.
-
-Kvist uses APFS on macOS and OpenZFS on Linux. On Linux, put `KVIST_DATA_DIR` on a ZFS dataset and run Kvist as a non-root user that is allowed to create and mount datasets. On other file systems Kvist still works, but it makes full copies, which are slower and use more disk.
+---
 
 ## REST API
 
-Give every pull request its own database:
+Give every pull request or AI agent its own isolated database:
 
 ```sh
 curl -X POST http://localhost:3000/api/v1/branches \
@@ -205,72 +306,72 @@ curl -X POST http://localhost:3000/api/v1/branches \
   -d '{"name": "pr-42", "ttlHours": 24}'
 ```
 
-The response has the connection string in `branch.connection.uri`. Delete the branch when you are done, or let it expire.
-
-| Method | Path under `/api/v1` | |
+| Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/projects` | List projects |
-| `GET` `POST` | `/branches` | List or create branches |
-| `GET` `DELETE` | `/branches/{slug}` | Read or delete a branch |
-| `POST` | `/branches/{slug}/reset` | Reset to the parent's data |
-| `POST` | `/branches/{slug}/snapshots` | Take a snapshot |
-| `GET` | `/branches/{slug}/schema-diff` | Compare schemas |
-| `GET` | `/branches/{slug}/metrics` | Live metrics |
-| `GET` | `/branches/{slug}/logs` | Postgres logs |
-| `GET` | `/branches/{slug}/roles` | List roles |
-| `GET` | `/branches/{slug}/databases` | List databases |
-| `GET` | `/openapi.json` | OpenAPI document for the core endpoints |
+| `GET` | `/api/v1/health` | Deep readiness check (SQLite, root branches, disk headroom) |
+| `GET` | `/metrics` | Prometheus metrics exposition (token or session protected) |
+| `GET` | `/api/v1/projects` | List projects |
+| `GET` `POST` | `/api/v1/branches` | List or create branches |
+| `GET` `DELETE` | `/api/v1/branches/{slug}` | Inspect or delete a branch |
+| `POST` | `/api/v1/branches/{slug}/reset` | Atomically reset branch to its parent |
+| `POST` | `/api/v1/branches/{slug}/snapshots` | Capture an instant COW snapshot |
+| `GET` | `/api/v1/branches/{slug}/schema-diff` | Compare schemas against parent |
+| `GET` | `/api/v1/branches/{slug}/metrics` | Live branch metrics |
+| `GET` | `/api/v1/branches/{slug}/logs` | Branch logs |
+| `GET` | `/api/v1/branches/{slug}/roles` | List roles |
+| `GET` | `/api/v1/branches/{slug}/databases` | List databases |
+| `GET` | `/api/v1/openapi.json` | OpenAPI 3 specification |
 
-Create API keys in the dashboard under **API & Settings**.
+---
 
-## Before you deploy
+## Production & Security
 
-Kvist is built for localhost and private networks. Know this before you put it on a server:
+Kvist ships with production hardening out of the box:
 
-- **The dashboard has no login.** Anyone who can open it can run SQL. It listens on all interfaces unless you set `HOST=127.0.0.1`. To share it, use a private network or a reverse proxy with authentication.
-- **The REST API is open until you create the first API key.** Keys protect the REST API only, not the dashboard.
-- **The `postgres` user needs no password through the proxy.** Other roles do. The proxy listens on `127.0.0.1` by default. Keep it on a network you trust.
-- **The proxy has no TLS yet.** Use `sslmode=disable`, and a VPN or SSH tunnel between machines.
-- **Branches favor speed over crash safety.** Child branches run with `fsync` off, so a power cut can damage them. Root branches use normal Postgres durability.
-- **Backups stay on the same machine.** There is no S3 upload yet, so copy `KVIST_DATA_DIR/backups` somewhere else.
-- **Cancel requests don't reach Postgres yet.** `Ctrl+C` in `psql` won't stop a running query through the proxy.
+- **Authenticated Dashboard & Fail-Closed REST API:** Dashboard RPCs and SSE require login by default (`KVIST_AUTH_DISABLED=1` opts out for local dev). First start presents an Argon2id admin setup screen (or headless bootstrap via `KVIST_ADMIN_EMAIL` + `KVIST_ADMIN_PASSWORD`). `/api/v1/*` fails closed until you create an API key in **API & Settings** (or explicitly opt into `KVIST_ALLOW_OPEN_API=1`).
+- **TLS & SCRAM-SHA-256 Authentication:** Both the embedded proxy (`KVIST_PROXY_TLS_CERT`/`KEY`, `KVIST_PROXY_REQUIRE_TLS`) and standalone `kvistdb` (`--tls-cert`/`--tls-key`, `--password`) support `rustls` TLS (`SSLRequest`) and RFC 5802 SCRAM-SHA-256.
+- **Crash-Safe Durability & Protected-Branch Guardrails:** KvistDB commits through a checksummed WAL with group commit + dual-superblock checkpoints (audited across 1M DST ops). Protected branches block deletes, resets, in-place restores, and unconfirmed mutating SQL in the SQL editor, recording an immutable trail in `audit_logs`.
+- **SHA-256 Verified Backups & Off-Site S3/R2 Replication:** Compressed backups record SHA-256 checksums, reject tampered archives on restore, and replicate archives + WAL segments off-site via AWS SigV4 (`KVIST_S3_ACCESS_KEY_ID` / `KVIST_S3_SECRET_ACCESS_KEY`).
+- **Observability & Alerting:** Prometheus `/metrics`, deep `/api/v1/health`, orphan storage garbage collection, and HMAC-SHA256 signed operational alert webhooks (`KVIST_ALERT_WEBHOOK_URL` / `KVIST_ALERT_WEBHOOK_SECRET`).
+
+---
 
 ## Configuration
 
-Set these as environment variables. All are optional.
+All environment variables are optional (see [`.env.example`](.env.example)):
 
-| Variable | Default | |
+| Variable | Default | Description |
 |---|---|---|
-| `HOST` | `0.0.0.0` | Dashboard and API address |
-| `PORT` | `3000` | Dashboard and API port |
-| `DATABASE_URL` | `sqlite:data/app.db` | Kvist's own state |
-| `KVIST_DATA_DIR` | `data/kvist` | Branches, snapshots, backups and WAL |
-| `KVIST_PROXY_HOST` | `127.0.0.1` | Postgres proxy address |
-| `KVIST_PROXY_PORT` | `54320` | Postgres proxy port |
-| `KVIST_FREEZE_TIMEOUT_SECS` | `60` | Idle time before a branch is frozen, `0` for never |
-| `KVIST_IDLE_TIMEOUT_SECS` | `300` | Idle time before a branch is stopped, `0` for never |
-| `KVIST_WARM_POOL_SIZE` | `1` | Standbys per active parent, 1 to 8 |
-| `KVIST_STORAGE` | `auto` | `apfs`, `zfs` or `copy` |
-| `KVIST_ZFS_DATASET` | detected | ZFS dataset to use |
-| `KVIST_PG_BIN` | detected | Folder with the Postgres binaries |
+| `KVIST_ENGINE` | auto | `kvistdb` (native Rust CoW engine) or `postgres` (external PostgreSQL); auto-falls back to `kvistdb` if Postgres is not installed |
+| `HOST` / `PORT` | `0.0.0.0` / `3000` | Dashboard and REST API bind address & port |
+| `DATABASE_URL` | `sqlite:data/app.db` | Control-plane SQLite database |
+| `KVIST_DATA_DIR` | `data/kvist` | Storage directory for KvistDB stores, Postgres slots, snapshots, backups, and WAL |
+| `KVIST_PROXY_HOST` / `KVIST_PROXY_PORT` | `127.0.0.1` / `54320` | Single-port PostgreSQL wire proxy address & port |
+| `KVIST_PROXY_TLS_CERT` / `KVIST_PROXY_TLS_KEY` | unset | PEM certificate & key to enable TLS (`SSLRequest`) on the proxy |
+| `KVIST_PROXY_REQUIRE_TLS` | `false` | Reject non-TLS proxy connections |
+| `KVIST_PROXY_SNI_DOMAIN` | unset | Optional base domain for SNI branch routing |
+| `KVIST_AUTH_DISABLED` | `false` | Set `1` to disable dashboard login for local development |
+| `KVIST_ADMIN_EMAIL` / `KVIST_ADMIN_PASSWORD` | unset | Optional headless first-run admin bootstrap |
+| `KVIST_ALLOW_OPEN_API` | `false` | Allow unauthenticated `/api/v1/*` when zero API keys exist |
+| `KVIST_POSTGRES_PASSWORD` | unset | Require SCRAM-SHA-256 password on external Postgres branches |
+| `KVIST_S3_ACCESS_KEY_ID` / `KVIST_S3_SECRET_ACCESS_KEY` | unset | Credentials for S3 / Cloudflare R2 / MinIO off-site backups & page tiering |
+| `KVIST_ALERT_WEBHOOK_URL` / `KVIST_ALERT_WEBHOOK_SECRET` | unset | Webhook endpoint & HMAC-SHA256 secret for operational alerts |
+| `METRICS_TOKEN` / `KVIST_PUBLIC_METRICS` | unset / `false` | Bearer token or public access for Prometheus `/metrics` |
+| `KVIST_FREEZE_TIMEOUT_SECS` / `KVIST_IDLE_TIMEOUT_SECS` | `60` / `300` | External Postgres idle freeze (`SIGSTOP`) & clean stop timeouts (`0` disables) |
+| `KVIST_STORAGE` / `KVIST_ZFS_DATASET` / `KVIST_PG_BIN` | `auto` / detected | External Postgres storage driver (`apfs`/`zfs`/`copy`), ZFS dataset, and Postgres bin path |
+
+---
 
 ## Development
 
 ```sh
-just dev      # API on :3000, proxy on :54320, Vite on :5173
-just check    # after each change: migrate, generate types, compile, typecheck
-just verify   # before you finish: check, format, lint, test, build the frontend
+just dev        # API on :3000, proxy on :54320, Vite on :5173
+just check      # Fast loop: migrate, generate DB/TS types, compile, typecheck
+just verify     # Full gate: check, fmt, clippy, workspace tests, offline sqlx, frontend build
+just test-rust  # Run all Rust unit, integration, Hermitage, DST & PG differential tests
 ```
 
-| Path | What is in it |
-|---|---|
-| `crates/kvist-core` | Shared types and traits |
-| `crates/kvist-engine` | Storage, Postgres processes, snapshots and recovery |
-| `crates/kvist-proxy` | Postgres proxy, wake on connect, idle handling |
-| `server` | API, background jobs and SQLite state |
-| `web` | React dashboard |
-
-The server and dashboard are built with [northstack](https://github.com/elitan/northstack). Its conventions are in [`docs/northstack.md`](docs/northstack.md).
+The control plane and dashboard are built with [northstack](https://github.com/elitan/northstack) — see [`docs/northstack.md`](docs/northstack.md) for conventions.
 
 ## License
 

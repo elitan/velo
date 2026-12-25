@@ -22,7 +22,7 @@ pub use observability::{
 
 pub use engine::{
     BranchCreateOptions, BranchCreated, BranchResetResult, BranchSnapshotCreated, EngineConfig,
-    OrphanGcReport, KvistEngine, WarmPoolStatus,
+    KvistEngine, OrphanGcReport, WarmPoolStatus,
 };
 pub use pg_bin::PostgresBinaries;
 pub use runtime::NativePostgresRuntime;
