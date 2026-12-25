@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import net from "node:net";
@@ -10,6 +10,7 @@ import {
   kvistdbBranches,
   kyselyAdapter,
   pgPoolAdapter,
+  surviveLostConnections,
   toTrpcSubscription,
   KvistLiveSession,
   type KvistBranches,
@@ -823,5 +824,105 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
       expect((await engine.listBranches()).map((b) => b.name)).toEqual(["main"]);
       await engine.close();
     });
+
+    it("works with a >120-char data directory path", async () => {
+      const root = mkdtempSync(join(tmpdir(), "kvist-long-sdk-"));
+      const longDir = join(root, `worktree-${"a".repeat(50)}`, `nested-${"b".repeat(50)}`, "data");
+      expect(longDir.length).toBeGreaterThan(120);
+      mkdirSync(longDir, { recursive: true });
+
+      const port = await getFreePort();
+      const repoRoot = resolve(import.meta.dir, "../../..");
+      const binPath = join(repoRoot, "target/debug/kvistdb");
+      const proc = Bun.spawn([binPath, "--data-dir", longDir, "--listen", `127.0.0.1:${port}`], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const longPools: Pool[] = [];
+      try {
+        await waitForPort(port);
+        const longBranches = kvistdbBranches({ dataDir: longDir });
+        const longMainUrl = await longBranches.url("main");
+        const mainPool = new Pool({ connectionString: longMainUrl, max: 2 });
+        longPools.push(mainPool);
+
+        await mainPool.query("CREATE TABLE items (id INT PRIMARY KEY); INSERT INTO items VALUES (1), (2);");
+        const agentUrl = await longBranches.create("agent_long", { from: "main" });
+        const listed = await longBranches.list();
+        expect(listed.map((b) => b.name)).toEqual(["agent_long", "main"]);
+
+        const agentPool = surviveLostConnections(new Pool({ connectionString: agentUrl, max: 2 }));
+        longPools.push(agentPool);
+        await agentPool.query("DELETE FROM items");
+        expect(Number((await agentPool.query("SELECT COUNT(*) FROM items")).rows[0]?.count)).toBe(0);
+        expect(Number((await mainPool.query("SELECT COUNT(*) FROM items")).rows[0]?.count)).toBe(2);
+
+        const history = await longBranches.commits("main", 10);
+        expect(history.length).toBeGreaterThanOrEqual(2);
+
+        await longBranches.reset("agent_long", { from: "main" });
+        expect(Number((await agentPool.query("SELECT COUNT(*) FROM items")).rows[0]?.count)).toBe(2);
+
+        await longBranches.delete("agent_long");
+        expect((await longBranches.list()).map((b) => b.name)).toEqual(["main"]);
+
+        // Symlink + `..` traversal must resolve symlinks before collapsing `..` (matching Rust).
+        const realSub = join(root, `worktree-${"a".repeat(50)}`, `nested-${"b".repeat(50)}`, "sub");
+        mkdirSync(realSub, { recursive: true });
+        const decoyParent = join(root, `decoy-${"c".repeat(50)}`);
+        mkdirSync(decoyParent, { recursive: true });
+        symlinkSync(realSub, join(decoyParent, "link"));
+        const viaSymlinkDotDot = `${decoyParent}/link/../data`;
+        expect((await kvistdbBranches({ dataDir: viaSymlinkDotDot }).list()).map((b) => b.name)).toEqual([
+          "main",
+        ]);
+
+        // Concurrent requests on a >120-char path all succeed without collisions.
+        const concurrent = await Promise.all(
+          Array.from({ length: 6 }, () => longBranches.list()),
+        );
+        expect(concurrent.every((rows) => rows.length === 1 && rows[0]?.name === "main")).toBe(true);
+
+        // Private XDG_RUNTIME_DIR is completely cleaned up on both success and failure.
+        const prevXdg = process.env.XDG_RUNTIME_DIR;
+        const privRuntime = mkdtempSync("/tmp/kv-rx-");
+        chmodSync(privRuntime, 0o700);
+        const unsafeRuntime = mkdtempSync("/tmp/kv-ru-");
+        chmodSync(unsafeRuntime, 0o777);
+        try {
+          process.env.XDG_RUNTIME_DIR = privRuntime;
+          expect((await longBranches.list()).map((b) => b.name)).toEqual(["main"]);
+          const missingDir = join(longDir, "does-not-exist");
+          await expect(kvistdbBranches({ dataDir: missingDir }).list()).rejects.toThrow(missingDir);
+          expect(readdirSync(privRuntime)).toEqual([]);
+
+          // Unsafe non-sticky 0777 XDG_RUNTIME_DIR is refused and falls back safely.
+          process.env.XDG_RUNTIME_DIR = unsafeRuntime;
+          expect((await longBranches.list()).map((b) => b.name)).toEqual(["main"]);
+          expect(readdirSync(unsafeRuntime)).toEqual([]);
+        } finally {
+          if (prevXdg === undefined) delete process.env.XDG_RUNTIME_DIR;
+          else process.env.XDG_RUNTIME_DIR = prevXdg;
+          rmSync(privRuntime, { recursive: true, force: true });
+          rmSync(unsafeRuntime, { recursive: true, force: true });
+        }
+      } finally {
+        for (const p of longPools) {
+          try {
+            await p.end();
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          proc.kill();
+          await proc.exited;
+        } catch {
+          // ignore
+        }
+        rmSync(root, { recursive: true, force: true });
+      }
+    }, 20_000);
   });
 });
