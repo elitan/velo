@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-use crate::db::{Branch, Project};
+use crate::db::{Branch, Project, ProjectWalLevel};
 use crate::ops::BranchConnectionInfo;
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -39,6 +39,23 @@ pub struct CreateProjectInput {
     #[serde(default)]
     #[ts(optional)]
     pub seed_demo_data: Option<bool>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub wal_level: Option<ProjectWalLevel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProjectWalLevelInput {
+    pub id: Uuid,
+    pub wal_level: ProjectWalLevel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProjectWalLevelOutput {
+    pub project: Project,
+    pub restarted_branches: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

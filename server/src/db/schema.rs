@@ -136,6 +136,20 @@ pub enum BranchCloneStrategy {
     CrashCow,
 }
 
+/// Values of `projects.wal_level`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, sqlx::Type, TS,
+)]
+pub enum ProjectWalLevel {
+    #[default]
+    #[serde(rename = "replica")]
+    #[sqlx(rename = "replica")]
+    Replica,
+    #[serde(rename = "logical")]
+    #[sqlx(rename = "logical")]
+    Logical,
+}
+
 /// Bearer API tokens for Velo's public /api/v1 REST API.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow, TS)]
 #[serde(rename_all = "camelCase")]
@@ -256,6 +270,7 @@ pub struct Project {
     pub auto_scale_to_zero: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub wal_level: ProjectWalLevel,
 }
 
 /// Immutable Copy-on-Write snapshot of a branch for instant rollback or time-travel branching.

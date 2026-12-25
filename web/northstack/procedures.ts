@@ -73,6 +73,8 @@ import type { SystemOverview } from "./types/SystemOverview";
 import type { TableRowsPage } from "./types/TableRowsPage";
 import type { UpdateBackupPolicyInput } from "./types/UpdateBackupPolicyInput";
 import type { UpdateBranchExpiryInput } from "./types/UpdateBranchExpiryInput";
+import type { UpdateProjectWalLevelInput } from "./types/UpdateProjectWalLevelInput";
+import type { UpdateProjectWalLevelOutput } from "./types/UpdateProjectWalLevelOutput";
 import type { WakeBranchOutput } from "./types/WakeBranchOutput";
 
 export type Procedures = {
@@ -118,6 +120,7 @@ export type Procedures = {
   "projects.delete": { kind: "mutation"; input: ProjectIdInput; output: DeleteProjectOutput };
   "projects.get": { kind: "query"; input: ProjectIdInput; output: ProjectSummary };
   "projects.list": { kind: "query"; input: null; output: ListProjectsOutput };
+  "projects.updateWalLevel": { kind: "mutation"; input: UpdateProjectWalLevelInput; output: UpdateProjectWalLevelOutput };
   "snapshots.create": { kind: "mutation"; input: CreateSnapshotInput; output: CreateSnapshotOutput };
   "snapshots.delete": { kind: "mutation"; input: SnapshotIdInput; output: DeleteSnapshotOutput };
   "snapshots.list": { kind: "query"; input: ListSnapshotsInput; output: ListSnapshotsOutput };

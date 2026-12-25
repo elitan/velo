@@ -11,19 +11,20 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::db::{Branch, BranchCloneStrategy, Project};
+use crate::db::{Branch, BranchCloneStrategy, Project, ProjectWalLevel};
 use crate::features::api_keys::verify_bearer_token;
 use crate::features::branches::types::CreateBranchInput;
 use crate::features::branches::{
     create_branch_inner, delete_branch_inner, list_branches_inner, reset_branch_inner,
 };
+use crate::features::projects::create_project_inner;
 use crate::features::snapshots::create_snapshot_inner;
 use crate::features::snapshots::types::CreateSnapshotInput;
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/openapi.json", get(openapi_spec))
-        .route("/api/v1/projects", get(list_projects))
+        .route("/api/v1/projects", get(list_projects).post(create_project))
         .route("/api/v1/branches", get(list_branches).post(create_branch))
         .route(
             "/api/v1/branches/{slug}",
@@ -106,6 +107,46 @@ async fn list_projects(State(state): State<AppState>, headers: HeaderMap) -> Res
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestCreateProject {
+    name: String,
+    slug: Option<String>,
+    seed_demo_data: Option<bool>,
+    wal_level: Option<ProjectWalLevel>,
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<RestCreateProject>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers).await {
+        return resp;
+    }
+    match create_project_inner(
+        &state,
+        &body.name,
+        body.slug.as_deref(),
+        body.seed_demo_data.unwrap_or(false),
+        body.wal_level.unwrap_or(ProjectWalLevel::Replica),
+    )
+    .await
+    {
+        Ok(out) => {
+            state
+                .realtime
+                .invalidate_many(["projects", "branches", "system"]);
+            (StatusCode::CREATED, Json(out)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
         )
             .into_response(),
     }
@@ -597,7 +638,10 @@ async fn openapi_spec() -> Json<serde_json::Value> {
         },
         "servers": [{ "url": "/api/v1" }],
         "paths": {
-            "/projects": { "get": { "summary": "List PostgreSQL projects" } },
+            "/projects": {
+                "get": { "summary": "List PostgreSQL projects" },
+                "post": { "summary": "Create a new PostgreSQL project (supports walLevel: replica | logical)" }
+            },
             "/branches": {
                 "get": { "summary": "List all branches with live telemetry and proxy connection strings" },
                 "post": { "summary": "Create a new COW PostgreSQL branch (WarmStandby / CheckpointCow)" }

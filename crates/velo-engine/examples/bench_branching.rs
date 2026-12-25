@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use velo_core::{BranchLifecycleState, CloneStrategy};
+use velo_core::{BranchLifecycleState, CloneStrategy, WalLevel};
 use velo_engine::{BranchCreateOptions, EngineConfig, VeloEngine, execute_sql};
 
 #[tokio::main]
@@ -86,6 +86,7 @@ async fn main() -> anyhow::Result<()> {
                 parent_state: BranchLifecycleState::Running,
                 strategy: CloneStrategy::CrashCow,
                 ephemeral_tuning: true,
+                wal_level: WalLevel::Replica,
             })
             .await?;
         let verify = execute_sql(
@@ -117,6 +118,7 @@ async fn main() -> anyhow::Result<()> {
                 parent_state: BranchLifecycleState::Running,
                 strategy: CloneStrategy::CheckpointCow,
                 ephemeral_tuning: true,
+                wal_level: WalLevel::Replica,
             })
             .await?;
         let verify = execute_sql(
@@ -146,6 +148,7 @@ async fn main() -> anyhow::Result<()> {
             parent_state: BranchLifecycleState::Running,
             strategy: CloneStrategy::CheckpointCow,
             ephemeral_tuning: true,
+            wal_level: WalLevel::Replica,
         })
         .await?;
     engine.stop_branch("clean-base").await?;
@@ -162,6 +165,7 @@ async fn main() -> anyhow::Result<()> {
                 parent_state: BranchLifecycleState::Stopped,
                 strategy: CloneStrategy::CleanSnapshot,
                 ephemeral_tuning: true,
+                wal_level: WalLevel::Replica,
             })
             .await?;
         let verify = execute_sql(
@@ -187,7 +191,12 @@ async fn main() -> anyhow::Result<()> {
     let mut warm_times = Vec::new();
     for i in 0..3 {
         engine
-            .prepare_warm_standby(&root.slot_id, root.handle.port, Some(root.handle.pid))
+            .prepare_warm_standby(
+                &root.slot_id,
+                root.handle.port,
+                Some(root.handle.pid),
+                WalLevel::Replica,
+            )
             .await?;
         // Write a fresh row to root AFTER standby is ready to prove 0-staleness WAL catchup!
         let marker = format!("live-write-{i}");
@@ -209,6 +218,7 @@ async fn main() -> anyhow::Result<()> {
                 parent_state: BranchLifecycleState::Running,
                 strategy: CloneStrategy::WarmStandby,
                 ephemeral_tuning: true,
+                wal_level: WalLevel::Replica,
             })
             .await?;
         let verify = execute_sql(
@@ -245,6 +255,7 @@ async fn main() -> anyhow::Result<()> {
             parent_state: BranchLifecycleState::Running,
             strategy: CloneStrategy::CheckpointCow,
             ephemeral_tuning: true,
+            wal_level: WalLevel::Replica,
         })
         .await?;
 
@@ -314,6 +325,7 @@ async fn main() -> anyhow::Result<()> {
             &scale_branch.slot_id,
             &snap.snapshot_slot_id,
             true,
+            WalLevel::Replica,
         )
         .await?;
     let restored_count = execute_sql(

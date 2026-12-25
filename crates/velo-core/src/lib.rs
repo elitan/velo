@@ -12,5 +12,5 @@ pub use naming::{
 pub use traits::{ComputeRuntime, StorageBackend};
 pub use types::{
     BranchLifecycleState, BranchMetrics, CloneStrategy, ComputeConfig, ComputeHandle, PhaseTimings,
-    StorageUsage,
+    StorageUsage, WalLevel,
 };

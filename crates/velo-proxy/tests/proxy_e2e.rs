@@ -10,7 +10,7 @@ use dashmap::DashMap;
 use tokio::net::TcpListener;
 use tokio_postgres::NoTls;
 use tokio_util::sync::CancellationToken;
-use velo_core::{BranchLifecycleState, CloneStrategy, Result};
+use velo_core::{BranchLifecycleState, CloneStrategy, Result, WalLevel};
 use velo_engine::{BranchCreateOptions, EngineConfig, VeloEngine, execute_sql};
 use velo_proxy::{
     BranchLifecycleController, BranchRoute, BranchRouteTable, ProxyConfig, ProxyServer, WakeOutcome,
@@ -111,6 +111,7 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
             parent_state: BranchLifecycleState::Running,
             strategy: CloneStrategy::CheckpointCow,
             ephemeral_tuning: true,
+            wal_level: WalLevel::Replica,
         })
         .await
         .unwrap();
@@ -252,7 +253,13 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
     .await
     .unwrap();
     let rolled = engine
-        .rollback_branch_to_snapshot("b-feat", &feat.slot_id, &snap.snapshot_slot_id, true)
+        .rollback_branch_to_snapshot(
+            "b-feat",
+            &feat.slot_id,
+            &snap.snapshot_slot_id,
+            true,
+            WalLevel::Replica,
+        )
         .await
         .unwrap();
     controller

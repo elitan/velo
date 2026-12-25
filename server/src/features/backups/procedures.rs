@@ -17,7 +17,9 @@ use crate::errors::map_velo_err;
 use crate::features::branches::list_branches_inner;
 use crate::features::snapshots::create_snapshot_inner;
 use crate::features::snapshots::types::CreateSnapshotInput;
-use crate::ops::{build_branch_route, is_default_project, log_branch_event, to_lifecycle_state};
+use crate::ops::{
+    build_branch_route, is_default_project, log_branch_event, to_lifecycle_state, to_wal_level,
+};
 
 pub async fn ensure_backup_policy(db: &SqlitePool, project_id: Uuid) -> RpcResult<BackupPolicy> {
     if let Some(existing) = sqlx::query_as!(
@@ -468,7 +470,13 @@ pub async fn recover_from_backup(
             let created = ctx
                 .state
                 .engine
-                .restore_branch_from_archive(&branch_id.to_string(), &archive_path, true, None)
+                .restore_branch_from_archive(
+                    &branch_id.to_string(),
+                    &archive_path,
+                    true,
+                    None,
+                    to_wal_level(project.wal_level),
+                )
                 .await
                 .map_err(map_velo_err)?;
 
@@ -510,6 +518,7 @@ pub async fn recover_from_backup(
                     &archive_path,
                     !target.is_root,
                     wal_dir,
+                    to_wal_level(project.wal_level),
                 )
                 .await
                 .map_err(map_velo_err)?;
@@ -662,6 +671,7 @@ pub async fn recover_pitr(
                     input.target_time,
                     true,
                     None,
+                    to_wal_level(project.wal_level),
                 )
                 .await
                 .map_err(map_velo_err)?;
@@ -702,6 +712,7 @@ pub async fn recover_pitr(
                     input.target_time,
                     !target.is_root,
                     new_wal,
+                    to_wal_level(project.wal_level),
                 )
                 .await
                 .map_err(map_velo_err)?;

@@ -217,8 +217,6 @@ impl ComputeRuntime for NativePostgresRuntime {
                 "-c",
                 "logging_collector=off",
                 "-c",
-                "wal_level=replica",
-                "-c",
                 "max_wal_senders=8",
                 "-c",
                 "wal_keep_size=64MB",
@@ -227,6 +225,8 @@ impl ComputeRuntime for NativePostgresRuntime {
                 "-c",
                 "ssl=off",
             ])
+            .arg("-c")
+            .arg(format!("wal_level={}", config.wal_level.as_str()))
             .arg("-c")
             .arg(format!("shared_buffers={}", config.shared_buffers))
             .arg("-c")

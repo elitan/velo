@@ -14,6 +14,7 @@ pub fn rpc() -> Rpc<AppState> {
         .query("projects.list", procedures::list)
         .query("projects.get", procedures::get)
         .mutation("projects.create", procedures::create)
+        .mutation("projects.updateWalLevel", procedures::update_wal_level)
         .mutation("projects.delete", procedures::delete)
 }
 

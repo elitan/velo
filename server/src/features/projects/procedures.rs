@@ -3,14 +3,18 @@ use std::time::Duration;
 use chrono::Utc;
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use uuid::Uuid;
-use velo_core::normalize_slug;
+use velo_core::{BranchLifecycleState, ComputeRuntime, normalize_slug};
 use velo_engine::execute_sql;
 
 use super::types::*;
 use crate::AppState;
-use crate::db::{Branch, BranchCloneStrategy, BranchEventType, BranchStatus, Project};
+use crate::db::{
+    Branch, BranchCloneStrategy, BranchEventType, BranchStatus, Project, ProjectWalLevel,
+};
 use crate::errors::map_velo_err;
-use crate::ops::{build_branch_route, build_connection_info, is_default_project, log_branch_event};
+use crate::ops::{
+    build_branch_route, build_connection_info, is_default_project, log_branch_event, to_wal_level,
+};
 
 pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListProjectsOutput> {
     let projects = sqlx::query_as!(Project, r#"SELECT * FROM projects ORDER BY created_at ASC"#)
@@ -127,6 +131,7 @@ pub async fn create(
         &input.name,
         input.slug.as_deref(),
         input.seed_demo_data.unwrap_or(false),
+        input.wal_level.unwrap_or(ProjectWalLevel::Replica),
     )
     .await?;
     if let Some(rt) = ctx.realtime() {
@@ -140,6 +145,7 @@ pub async fn create_project_inner(
     raw_name: &str,
     raw_slug: Option<&str>,
     seed_demo_data: bool,
+    wal_level: ProjectWalLevel,
 ) -> RpcResult<CreateProjectOutput> {
     let name = raw_name.trim();
     ensure!(!name.is_empty(), "project name is required");
@@ -157,10 +163,11 @@ pub async fn create_project_inner(
     let wal_dir = state
         .engine
         .project_wal_archive_dir(&project_id.to_string());
+    let engine_wal_level = to_wal_level(wal_level);
 
     let created = state
         .engine
-        .create_root_branch_with_wal(&root_branch_id.to_string(), Some(wal_dir))
+        .create_root_branch_with_wal(&root_branch_id.to_string(), Some(wal_dir), engine_wal_level)
         .await
         .map_err(map_velo_err)?;
 
@@ -206,14 +213,15 @@ pub async fn create_project_inner(
     let mut tx = northstack::db::begin(&state.db).await?;
     let project = sqlx::query_as!(
         Project,
-        r#"INSERT INTO projects (id, slug, name, pg_version, default_database, warm_pool_enabled, auto_scale_to_zero, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, true, true, $6, $6)
+        r#"INSERT INTO projects (id, slug, name, pg_version, default_database, warm_pool_enabled, auto_scale_to_zero, wal_level, created_at, updated_at)
+           VALUES ($1, $2, $3, $4, $5, true, true, $6, $7, $7)
            RETURNING *"#,
         project_id,
         slug,
         name,
         pg_version,
         default_db,
+        wal_level,
         now
     )
     .fetch_one(&mut *tx)
@@ -270,6 +278,7 @@ pub async fn create_project_inner(
             root_branch.slot_id.clone(),
             created.handle.port,
             Some(created.handle.pid),
+            engine_wal_level,
         );
     }
 
@@ -334,4 +343,122 @@ pub async fn delete(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<Dele
     }
 
     Ok(DeleteProjectOutput { deleted })
+}
+
+pub async fn update_wal_level(
+    ctx: Ctx<AppState>,
+    input: UpdateProjectWalLevelInput,
+) -> RpcResult<UpdateProjectWalLevelOutput> {
+    let project = sqlx::query_as!(Project, r#"SELECT * FROM projects WHERE id = $1"#, input.id)
+        .fetch_optional(&ctx.state.db)
+        .await?
+        .ok_or_else(|| RpcError::not_found("project not found"))?;
+
+    if project.wal_level == input.wal_level {
+        return Ok(UpdateProjectWalLevelOutput {
+            project,
+            restarted_branches: 0,
+        });
+    }
+
+    let now = Utc::now();
+    let updated = sqlx::query_as!(
+        Project,
+        r#"UPDATE projects SET wal_level = $1, updated_at = $2 WHERE id = $3 RETURNING *"#,
+        input.wal_level,
+        now,
+        project.id
+    )
+    .fetch_one(&ctx.state.db)
+    .await?;
+
+    let branches = sqlx::query_as!(
+        Branch,
+        r#"SELECT * FROM branches WHERE project_id = $1 ORDER BY is_root DESC, created_at ASC"#,
+        project.id
+    )
+    .fetch_all(&ctx.state.db)
+    .await?;
+
+    let engine_wal_level = to_wal_level(updated.wal_level);
+    let mut restarted_branches = 0i64;
+
+    for branch in &branches {
+        // Drop any pre-warmed standbys running with the old wal_level.
+        ctx.state.engine.clear_warm_standbys(&branch.slot_id).await;
+
+        let bid = branch.id.to_string();
+        let is_live = match ctx.state.engine.get_handle(&bid) {
+            Some(handle) => ctx.state.engine.runtime().is_alive(&handle).await,
+            None => false,
+        };
+        if !is_live {
+            continue;
+        }
+
+        ctx.state
+            .engine
+            .stop_branch(&bid)
+            .await
+            .map_err(map_velo_err)?;
+
+        let wal_dir = if branch.is_root {
+            Some(
+                ctx.state
+                    .engine
+                    .project_wal_archive_dir(&project.id.to_string()),
+            )
+        } else {
+            None
+        };
+
+        let (handle, _) = ctx
+            .state
+            .engine
+            .start_existing_branch_with_wal(
+                &bid,
+                &branch.slot_id,
+                !branch.is_root,
+                wal_dir,
+                engine_wal_level,
+            )
+            .await
+            .map_err(map_velo_err)?;
+
+        let port_i64 = i64::from(handle.port);
+        let status = BranchStatus::Running;
+        let ts = Utc::now();
+        sqlx::query!(
+            r#"UPDATE branches SET status = $1, backend_port = $2, updated_at = $3 WHERE id = $4"#,
+            status,
+            port_i64,
+            ts,
+            branch.id
+        )
+        .execute(&ctx.state.db)
+        .await?;
+
+        ctx.state
+            .routes
+            .update_backend(&bid, handle.port, BranchLifecycleState::Running, None);
+        restarted_branches += 1;
+
+        if branch.is_root && updated.warm_pool_enabled {
+            ctx.state.engine.spawn_warm_standby_replenish(
+                branch.slot_id.clone(),
+                handle.port,
+                Some(handle.pid),
+                engine_wal_level,
+            );
+        }
+    }
+
+    if let Some(rt) = ctx.realtime() {
+        rt.invalidate_many(["projects", "branches", "system"]);
+    }
+
+    Ok(UpdateProjectWalLevelOutput {
+        project: updated,
+        restarted_branches,
+    })
 }

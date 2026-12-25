@@ -7,8 +7,9 @@ use velo_engine::{BranchCreateOptions, execute_sql};
 
 use super::types::*;
 use crate::AppState;
-use crate::db::{Branch, BranchEvent};
+use crate::db::{Branch, BranchEvent, ProjectWalLevel};
 use crate::errors::map_velo_err;
+use crate::ops::to_wal_level;
 
 pub async fn overview(ctx: Ctx<AppState>, _input: ()) -> RpcResult<SystemOverview> {
     let project_count = sqlx::query_scalar!(r#"SELECT COUNT(*) AS "c!: i64" FROM projects"#)
@@ -101,12 +102,26 @@ pub async fn run_benchmark(
         .get_handle(&root.id.to_string())
         .ok_or_else(|| RpcError::bad_request("root branch must be running to benchmark"))?;
 
+    let project_wal_level = sqlx::query_scalar!(
+        r#"SELECT wal_level AS "wal_level: ProjectWalLevel" FROM projects WHERE id = $1"#,
+        root.project_id
+    )
+    .fetch_optional(&ctx.state.db)
+    .await?
+    .unwrap_or(ProjectWalLevel::Replica);
+    let wal_level = to_wal_level(project_wal_level);
+
     let mut steps = Vec::new();
     let engine = &ctx.state.engine;
 
     // 1. WarmStandby promotion (ensure standby exists first)
     let _ = engine
-        .prepare_warm_standby(&root.slot_id, root_handle.port, Some(root_handle.pid))
+        .prepare_warm_standby(
+            &root.slot_id,
+            root_handle.port,
+            Some(root_handle.pid),
+            wal_level,
+        )
         .await;
     let warm_id = format!("bench-warm-{}", Uuid::now_v7());
     let warm = engine
@@ -118,6 +133,7 @@ pub async fn run_benchmark(
             parent_state: BranchLifecycleState::Running,
             strategy: CloneStrategy::WarmStandby,
             ephemeral_tuning: true,
+            wal_level,
         })
         .await
         .map_err(map_velo_err)?;
@@ -138,6 +154,7 @@ pub async fn run_benchmark(
         root.slot_id.clone(),
         root_handle.port,
         Some(root_handle.pid),
+        wal_level,
     );
 
     // 2. Live CheckpointCow clone
@@ -151,6 +168,7 @@ pub async fn run_benchmark(
             parent_state: BranchLifecycleState::Running,
             strategy: CloneStrategy::CheckpointCow,
             ephemeral_tuning: true,
+            wal_level,
         })
         .await
         .map_err(map_velo_err)?;
@@ -219,7 +237,13 @@ pub async fn run_benchmark(
     });
 
     let rolled = engine
-        .rollback_branch_to_snapshot(&ckpt_id, &ckpt.slot_id, &snap.snapshot_slot_id, true)
+        .rollback_branch_to_snapshot(
+            &ckpt_id,
+            &ckpt.slot_id,
+            &snap.snapshot_slot_id,
+            true,
+            wal_level,
+        )
         .await
         .map_err(map_velo_err)?;
     steps.push(BenchmarkStep {

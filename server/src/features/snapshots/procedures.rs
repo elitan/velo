@@ -5,9 +5,9 @@ use velo_core::BranchLifecycleState;
 
 use super::types::*;
 use crate::AppState;
-use crate::db::{Branch, BranchEventType, BranchStatus, Snapshot};
+use crate::db::{Branch, BranchEventType, BranchStatus, ProjectWalLevel, Snapshot};
 use crate::errors::map_velo_err;
-use crate::ops::{log_branch_event, to_lifecycle_state};
+use crate::ops::{log_branch_event, to_lifecycle_state, to_wal_level};
 
 pub async fn list(ctx: Ctx<AppState>, input: ListSnapshotsInput) -> RpcResult<ListSnapshotsOutput> {
     let snapshots = match (input.branch_id, input.project_id) {
@@ -171,6 +171,14 @@ pub async fn rollback_snapshot_inner(
     .await?
     .ok_or_else(|| RpcError::not_found("snapshot not found"))?;
 
+    let wal_level = sqlx::query_scalar!(
+        r#"SELECT wal_level AS "wal_level: ProjectWalLevel" FROM projects WHERE id = $1"#,
+        branch.project_id
+    )
+    .fetch_optional(&state.db)
+    .await?
+    .unwrap_or(ProjectWalLevel::Replica);
+
     let rolled = state
         .engine
         .rollback_branch_to_snapshot(
@@ -178,6 +186,7 @@ pub async fn rollback_snapshot_inner(
             &branch.slot_id,
             &snapshot.slot_id,
             !branch.is_root,
+            to_wal_level(wal_level),
         )
         .await
         .map_err(map_velo_err)?;
