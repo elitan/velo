@@ -39,10 +39,10 @@ pub fn view_oid(idx: usize) -> i64 {
     24576 + idx as i64
 }
 
-/// Deterministic OID for a user enum (`60000 + idx`).
+/// Deterministic OID for a user enum (`500000 + idx`, disjoint from table/view/index OIDs).
 #[inline]
 pub fn enum_type_oid(idx: usize) -> i64 {
-    60000 + idx as i64
+    500_000 + idx as i64
 }
 
 /// Standard PostgreSQL default btree `pg_opclass.oid` for a column's data type.
@@ -1535,6 +1535,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("datcollate", DataType::Text),
                     col("datctype", DataType::Text),
                     col("datlocale", DataType::Text),
+                    col("daticulocale", DataType::Text),
                     col("daticurules", DataType::Text),
                     col("datacl", DataType::Array(Box::new(DataType::Text))),
                     col("datistemplate", DataType::Bool),
@@ -1550,6 +1551,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     Value::Text("c".into()),
                     Value::Text("en_US.UTF-8".into()),
                     Value::Text("en_US.UTF-8".into()),
+                    Value::Null,
                     Value::Null,
                     Value::Null,
                     Value::Array(Vec::new()),
@@ -1568,6 +1570,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Text("c".into()),
                             Value::Text("en_US.UTF-8".into()),
                             Value::Text("en_US.UTF-8".into()),
+                            Value::Null,
                             Value::Null,
                             Value::Null,
                             Value::Array(Vec::new()),

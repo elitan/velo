@@ -88,6 +88,9 @@ pub enum BranchEventType {
     #[serde(rename = "reset")]
     #[sqlx(rename = "reset")]
     Reset,
+    #[serde(rename = "merged")]
+    #[sqlx(rename = "merged")]
+    Merged,
     #[serde(rename = "deleted")]
     #[sqlx(rename = "deleted")]
     Deleted,

@@ -777,6 +777,19 @@ pub fn load_table_in_schema<V: KvView + ?Sized>(
     Ok(Some(schema_obj))
 }
 
+/// Strip an optional `[PREFIX_DB_NS, db_name..., 0x00]` namespace prefix from a physical key.
+#[inline]
+pub fn strip_db_namespace(key: &[u8]) -> &[u8] {
+    if key.first() == Some(&PREFIX_DB_NS) {
+        match key[1..].iter().position(|&b| b == 0x00) {
+            Some(pos) => &key[pos + 2..],
+            None => key,
+        }
+    } else {
+        key
+    }
+}
+
 pub fn resolve_table_in_search_path<V: KvView + ?Sized>(
     view: &V,
     schema: Option<&str>,
@@ -790,10 +803,6 @@ pub fn resolve_table_in_search_path<V: KvView + ?Sized>(
         if let Some(tbl) = load_table_in_schema(view, sp, name)? {
             return Ok(Some(tbl));
         }
-    }
-    // Fallback to public if not in search_path
-    if !search_path.iter().any(|s| s.eq_ignore_ascii_case("public")) {
-        return load_table_in_schema(view, "public", name);
     }
     Ok(None)
 }
@@ -1007,9 +1016,9 @@ pub fn encode_numeric_typmod(precision: Option<u16>, scale: Option<u16>) -> i32 
 
 /// Decode PostgreSQL `format_type(type_oid, typmod)` string.
 pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> String {
-    // Check custom enum OIDs (60000 + index)
-    if type_oid >= 60000 {
-        let idx = (type_oid - 60000) as usize;
+    // Check custom enum OIDs (500_000 + index)
+    if type_oid >= 500_000 {
+        let idx = (type_oid - 500_000) as usize;
         if let Some(e) = enums.get(idx) {
             return if e.schema == "public" {
                 e.name.clone()

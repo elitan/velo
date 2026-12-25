@@ -511,4 +511,331 @@ mod tests {
         let sc = rrf_sql[0].rows[0][0].as_f64().unwrap().unwrap();
         assert!((sc - (2.0 / 61.0)).abs() < 1e-9);
     }
+
+    #[test]
+    fn reactive_read_sets_track_secondary_indexes_permissions_and_ddl() {
+        let data_io = Arc::new(SimIo::new());
+        let wal_io = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1_700_000_000_000));
+        let store =
+            KvistStore::open_with_io(data_io, wal_io, clock.clone(), StoreConfig::default())
+                .unwrap();
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<kvist_store::CommitEvent>::new()));
+        let ev_clone = Arc::clone(&events);
+        store.on_commit_event(move |ev| {
+            ev_clone.lock().unwrap().push(ev.clone());
+        });
+
+        let mut sess = Session::new(store.clone(), "main");
+        sess.execute_sql(
+            "CREATE TABLE org_members (id INT PRIMARY KEY, org_id TEXT, user_id TEXT, role TEXT);
+             CREATE INDEX idx_members_org ON org_members (org_id);
+             CREATE TABLE orders (id INT PRIMARY KEY, org_id TEXT, total INT);
+             CREATE INDEX idx_orders_org ON orders (org_id);
+             INSERT INTO org_members VALUES (1, 'org_a', 'alice', 'admin'), (2, 'org_b', 'bob', 'admin');
+             INSERT INTO orders VALUES (10, 'org_a', 100), (20, 'org_b', 200);",
+        )
+        .unwrap();
+
+        // Register a multi-query reactive transaction (org_members + orders for org_a)
+        let reg_res = sess
+            .execute_sql(
+                "BEGIN READ ONLY;
+                 SET LOCAL kvist.track_reads = on;
+                 SELECT role FROM org_members WHERE org_id = 'org_a';
+                 SELECT id, total FROM orders WHERE org_id = 'org_a';
+                 SELECT kvist_register_read_set('sub_alice_dash');
+                 COMMIT;",
+            )
+            .unwrap();
+        let summary_json = reg_res[4].rows[0][0].to_pg_text();
+        let summary: kvist_store::RegisterSummary = serde_json::from_str(&summary_json).unwrap();
+        assert_eq!(summary.id, "sub_alice_dash");
+        assert!(summary.ranges >= 2, "expected index ranges tracked");
+        assert!(
+            summary.full_table_scans.is_empty(),
+            "indexed queries must not trigger full_table_scans"
+        );
+
+        // Also register an unindexed full-table scan query -> must report full_table_scans!
+        let fts_res = sess
+            .execute_sql(
+                "BEGIN READ ONLY;
+                 SET LOCAL kvist.track_reads = on;
+                 SELECT id FROM orders WHERE total > 50;
+                 SELECT kvist_register_read_set('sub_full_scan');
+                 COMMIT;",
+            )
+            .unwrap();
+        let fts_summary: kvist_store::RegisterSummary =
+            serde_json::from_str(&fts_res[3].rows[0][0].to_pg_text()).unwrap();
+        assert_eq!(fts_summary.full_table_scans, vec!["orders"]);
+
+        events.lock().unwrap().clear();
+
+        // 1. Unrelated write in org_b: must NOT invalidate sub_alice_dash (but DOES invalidate sub_full_scan)!
+        sess.execute_sql("INSERT INTO orders VALUES (21, 'org_b', 300);")
+            .unwrap();
+        let last_ev = events.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            store.reactive().match_commit(&last_ev),
+            vec!["sub_full_scan"]
+        );
+
+        // 2. Phantom INSERT into org_a (secondary index key!): MUST invalidate sub_alice_dash!
+        sess.execute_sql("INSERT INTO orders VALUES (11, 'org_a', 150);")
+            .unwrap();
+        let last_ev = events.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            store.reactive().match_commit(&last_ev),
+            vec!["sub_alice_dash", "sub_full_scan"]
+        );
+
+        // 3. Permission revocation in org_members (even though orders didn't change!): MUST invalidate sub_alice_dash!
+        sess.execute_sql("DELETE FROM org_members WHERE id = 1;")
+            .unwrap();
+        let last_ev = events.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            store.reactive().match_commit(&last_ev),
+            vec!["sub_alice_dash"]
+        );
+
+        // 4. DDL on orders: MUST invalidate both!
+        sess.execute_sql("ALTER TABLE orders ADD COLUMN note TEXT;")
+            .unwrap();
+        let last_ev = events.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            store.reactive().match_commit(&last_ev),
+            vec!["sub_alice_dash", "sub_full_scan"]
+        );
+
+        // Cleanup by prefix
+        let cleaned = sess
+            .execute_sql("SELECT kvist_unregister_read_sets_by_prefix('sub_');")
+            .unwrap();
+        assert_eq!(cleaned[0].rows[0][0], Value::Int64(2));
+        assert_eq!(store.reactive().active_count(), 0);
+    }
+
+    #[test]
+    fn as_of_commit_pinning_deterministic_now_readonly_and_fork() {
+        let data_io = Arc::new(SimIo::new());
+        let wal_io = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1_700_000_000_000));
+        let store =
+            KvistStore::open_with_io(data_io, wal_io, clock.clone(), StoreConfig::default())
+                .unwrap();
+
+        let mut sess = Session::new(store.clone(), "main");
+        sess.execute_sql("CREATE TABLE items (id INT PRIMARY KEY, qty INT);")
+            .unwrap();
+        clock.advance(60_000);
+        sess.execute_sql("INSERT INTO items VALUES (1, 10);")
+            .unwrap();
+        let c1 = sess.execute_sql("SELECT kvist_current_commit();").unwrap()[0].rows[0][0]
+            .as_i64()
+            .unwrap()
+            .unwrap();
+        let c1_ts_ms = store
+            .commit_timestamp_ms(kvist_store::CommitId(c1 as u64))
+            .unwrap();
+
+        clock.advance(120_000);
+        sess.execute_sql("UPDATE items SET qty = 99 WHERE id = 1;")
+            .unwrap();
+        sess.execute_sql("ALTER TABLE items ADD COLUMN tag TEXT;")
+            .unwrap();
+
+        // Pin via SET LOCAL inside a transaction: sees old data, old schema, AND deterministic NOW()!
+        let pinned = sess
+            .execute_sql(&format!(
+                "BEGIN READ ONLY;
+                 SET LOCAL kvist.as_of_commit = {c1};
+                 SELECT qty, NOW() FROM items WHERE id = 1;
+                 SELECT kvist_current_commit();
+                 COMMIT;"
+            ))
+            .unwrap();
+        assert_eq!(pinned[2].rows[0][0], Value::Int64(10));
+        assert_eq!(
+            pinned[2].rows[0][1],
+            Value::Timestamp((c1_ts_ms as i64) * 1_000)
+        );
+        assert_eq!(pinned[3].rows[0][0], Value::Int64(c1));
+
+        // After COMMIT, SET LOCAL cleared cleanly — back to latest commit!
+        let latest = sess
+            .execute_sql("SELECT qty FROM items WHERE id = 1;")
+            .unwrap();
+        assert_eq!(latest[0].rows[0][0], Value::Int64(99));
+
+        // Writes while pinned to kvist.as_of_commit are rejected with SQLSTATE 25006
+        sess.execute_sql(&format!("SET kvist.as_of_commit = {c1};"))
+            .unwrap();
+        let err = sess
+            .execute_sql("UPDATE items SET qty = 5 WHERE id = 1;")
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "25006");
+        sess.execute_sql("SET kvist.as_of_commit = 'latest';")
+            .unwrap();
+
+        // Fork a branch from historical commit c1 via SQL function
+        let forked = sess
+            .execute_sql(&format!(
+                "SELECT kvist_fork_branch_at_commit('debug_c1', {c1});"
+            ))
+            .unwrap();
+        assert_eq!(forked[0].rows[0][0], Value::Int64(c1));
+
+        // SET LOCAL kvist.branch switches branch only for the transaction, then restores!
+        let br_check = sess
+            .execute_sql(
+                "BEGIN READ ONLY;
+                 SET LOCAL kvist.branch = 'debug_c1';
+                 SELECT qty FROM items WHERE id = 1;
+                 COMMIT;",
+            )
+            .unwrap();
+        assert_eq!(br_check[2].rows[0][0], Value::Int64(10));
+        assert_eq!(sess.branch(), "main");
+
+        // SHOW COMMITS flags DDL commits accurately
+        let commits = sess.execute_sql("SHOW COMMITS LIMIT 10;").unwrap();
+        assert_eq!(commits[0].columns.len(), 5);
+        assert_eq!(commits[0].columns[4].name, "is_ddl");
+        assert_eq!(
+            commits[0].rows[0][4],
+            Value::Bool(true),
+            "most recent commit was ALTER TABLE (DDL)"
+        );
+        assert_eq!(
+            commits[0].rows[1][4],
+            Value::Bool(false),
+            "prior commit was UPDATE (non-DDL)"
+        );
+    }
+
+    #[test]
+    fn reactive_review_regressions_set_local_write_guard_staleness_and_groupby() {
+        let data_io = Arc::new(SimIo::new());
+        let wal_io = Arc::new(SimIo::new());
+        let clock = Arc::new(SimClock::new(1_700_000_000_000));
+        let store =
+            KvistStore::open_with_io(data_io, wal_io, clock.clone(), StoreConfig::default())
+                .unwrap();
+
+        let mut sess = Session::new(store.clone(), "main");
+        sess.execute_sql(
+            "CREATE TABLE orders (id INT PRIMARY KEY, org_id TEXT, total INT);
+             CREATE INDEX idx_ord_org ON orders (org_id);
+             INSERT INTO orders VALUES (1, 'org_a', 100), (2, 'org_a', 200), (3, 'org_b', 50);
+             CREATE BRANCH other FROM main;",
+        )
+        .unwrap();
+        let c1 = sess.execute_sql("SELECT kvist_current_commit();").unwrap()[0].rows[0][0]
+            .as_i64()
+            .unwrap()
+            .unwrap();
+
+        // 1. Negative commit id is rejected (Token::Minus preserved!)
+        assert!(sess.execute_sql("SET kvist.as_of_commit = -1;").is_err());
+
+        // 2. SET LOCAL outside a transaction is a no-op (never poisons session state!)
+        sess.execute_sql(&format!("SET LOCAL kvist.as_of_commit = {c1};"))
+            .unwrap();
+        assert!(!sess.is_as_of_pinned());
+        sess.execute_sql("SET LOCAL kvist.branch = 'other';")
+            .unwrap();
+        assert_eq!(sess.branch(), "main");
+
+        // 3. SET LOCAL kvist.as_of_commit = 'latest' overrides a session-level pin!
+        sess.execute_sql("INSERT INTO orders VALUES (4, 'org_a', 300);")
+            .unwrap();
+        sess.execute_sql(&format!("SET kvist.as_of_commit = {c1};"))
+            .unwrap();
+        assert!(sess.is_as_of_pinned());
+        let override_res = sess
+            .execute_sql(
+                "BEGIN READ ONLY;
+                 SET LOCAL kvist.as_of_commit = 'latest';
+                 SELECT COUNT(*) FROM orders WHERE org_id = 'org_a';
+                 COMMIT;",
+            )
+            .unwrap();
+        assert_eq!(override_res[2].rows[0][0], Value::Int64(3));
+        sess.execute_sql("SET kvist.as_of_commit = 'latest';")
+            .unwrap();
+
+        // 4. Reject branch switch after staging writes in a transaction (SQLSTATE 25001)
+        sess.execute_sql("BEGIN; INSERT INTO orders VALUES (9, 'org_a', 10);")
+            .unwrap();
+        let br_err = sess
+            .execute_sql("SET LOCAL kvist.branch = 'other';")
+            .unwrap_err();
+        assert_eq!(br_err.sqlstate(), "25001");
+        sess.execute_sql("ROLLBACK;").unwrap();
+
+        // 5. Reject cross-branch @branch reads while track_reads is active
+        sess.execute_sql("BEGIN READ ONLY; SET LOCAL kvist.track_reads = on;")
+            .unwrap();
+        assert!(
+            sess.execute_sql("SELECT id FROM orders@other WHERE org_id = 'org_a';")
+                .is_err()
+        );
+        sess.execute_sql("ROLLBACK;").unwrap();
+
+        // 6. Reject empty or short prefix on kvist_unregister_read_sets_by_prefix
+        assert!(
+            sess.execute_sql("SELECT kvist_unregister_read_sets_by_prefix('');")
+                .is_err()
+        );
+        assert!(
+            sess.execute_sql("SELECT kvist_unregister_read_sets_by_prefix('ab');")
+                .is_err()
+        );
+
+        // 7. Single-table indexed WHERE + GROUP BY uses index (no false full_table_scans!)
+        let grp = sess
+            .execute_sql(
+                "BEGIN READ ONLY;
+                 SET LOCAL kvist.track_reads = on;
+                 SELECT org_id, COUNT(*) FROM orders WHERE org_id = 'org_a' GROUP BY org_id;
+                 SELECT kvist_register_read_set('sub_grp_a');
+                 COMMIT;",
+            )
+            .unwrap();
+        let grp_summary: kvist_store::RegisterSummary =
+            serde_json::from_str(&grp[3].rows[0][0].to_pg_text()).unwrap();
+        assert!(
+            grp_summary.full_table_scans.is_empty(),
+            "indexed WHERE + GROUP BY must not trigger full_table_scans: {:?}",
+            grp_summary.full_table_scans
+        );
+
+        // 8. Concurrent commit between read and kvist_register_read_set sets stale=true!
+        let mut reader = Session::new(store.clone(), "main");
+        let mut writer = Session::new(store.clone(), "main");
+        reader
+            .execute_sql(
+                "BEGIN READ ONLY;
+                 SET LOCAL kvist.track_reads = on;
+                 SELECT id FROM orders WHERE org_id = 'org_a';",
+            )
+            .unwrap();
+        // Concurrent writer inserts a matching row in org_a BEFORE reader registers!
+        writer
+            .execute_sql("INSERT INTO orders VALUES (99, 'org_a', 555);")
+            .unwrap();
+        let reg = reader
+            .execute_sql("SELECT kvist_register_read_set('sub_race_a'); COMMIT;")
+            .unwrap();
+        let race_summary: kvist_store::RegisterSummary =
+            serde_json::from_str(&reg[0].rows[0][0].to_pg_text()).unwrap();
+        assert!(
+            race_summary.stale,
+            "concurrent matching commit before registration must report stale=true"
+        );
+        assert!(race_summary.head_commit > race_summary.commit_id);
+    }
 }

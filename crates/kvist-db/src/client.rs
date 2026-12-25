@@ -1,0 +1,849 @@
+//! PostgreSQL Wire Protocol v3 client helpers, observability types, and host utilities
+//! for querying KvistDB branches over loopback TCP (`tokio-postgres`).
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use kvist_core::{KvistError, Result, naming::quote_pg_ident, validate_identifier};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio_postgres::{NoTls, SimpleQueryMessage};
+use ts_rs::TS;
+
+/// Maximum rows returned from a single SQL Editor query before truncation.
+pub const MAX_SQL_ROWS: usize = 5_000;
+/// Maximum approximate UTF-8 byte payload returned from a single SQL Editor query (10 MiB).
+pub const MAX_SQL_BYTES: usize = 10 * 1024 * 1024;
+
+/// Output of an arbitrary SQL query executed over PG wire against a KvistDB branch.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(rename = "QueryResult")]
+pub struct WireQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub row_count: usize,
+    pub truncated: bool,
+    pub command: String,
+    pub duration_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct TableInfo {
+    pub schema: String,
+    pub name: String,
+    pub row_estimate: i64,
+    pub total_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SchemaColumn {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub default_value: Option<String>,
+    pub ordinal: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct TableRowsPage {
+    pub database: String,
+    pub schema: String,
+    pub table: String,
+    pub columns: Vec<SchemaColumn>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub row_ids: Vec<String>,
+    pub offset: i64,
+    pub limit: i64,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskUsage {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+    pub used_percent: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanGcReport {
+    pub removed_slots: usize,
+    pub removed_snapshots: usize,
+    pub reclaimed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveSession {
+    pub pid: i32,
+    pub username: String,
+    pub database: String,
+    pub state: String,
+    pub application_name: String,
+    pub query: String,
+    pub duration_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchObservability {
+    pub database: String,
+    pub database_size_bytes: i64,
+    pub wal_lsn: String,
+    pub in_recovery: bool,
+    pub active_backends: i64,
+    pub idle_backends: i64,
+    pub waiting_backends: i64,
+    pub max_connections: i64,
+    pub cache_hit_ratio: f64,
+    pub xact_commit: i64,
+    pub xact_rollback: i64,
+    pub tup_fetched: i64,
+    pub tup_inserted: i64,
+    pub tup_updated: i64,
+    pub tup_deleted: i64,
+    pub deadlocks: i64,
+    pub temp_bytes: i64,
+    pub sessions: Vec<ActiveSession>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryStatRow {
+    pub query: String,
+    pub calls: i64,
+    pub total_exec_time_ms: f64,
+    pub mean_exec_time_ms: f64,
+    pub max_exec_time_ms: f64,
+    pub rows: i64,
+    pub shared_blks_hit: i64,
+    pub shared_blks_read: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryStatsResult {
+    pub enabled: bool,
+    pub queries: Vec<QueryStatRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct LogEntry {
+    pub line_number: usize,
+    pub timestamp: Option<String>,
+    pub level: String,
+    pub message: String,
+    pub raw: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleInfo {
+    pub name: String,
+    pub superuser: bool,
+    pub can_login: bool,
+    pub can_create_db: bool,
+    pub replication: bool,
+    pub connection_limit: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseInfo {
+    pub name: String,
+    pub owner: String,
+    pub size_bytes: i64,
+    pub encoding: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffLine {
+    /// `"context"`, `"added"`, or `"removed"`.
+    pub kind: String,
+    pub content: String,
+    pub base_line: Option<usize>,
+    pub target_line: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaDiffResult {
+    pub base_label: String,
+    pub target_label: String,
+    pub database: String,
+    pub identical: bool,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub duration_ms: f64,
+    pub lines: Vec<DiffLine>,
+    pub unified_diff: String,
+}
+
+/// Inspect filesystem free/total disk space for `path` using POSIX `statvfs(2)`.
+pub fn disk_usage_for_path(path: &Path) -> Result<DiskUsage> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let probe = if path.exists() {
+            path
+        } else {
+            path.parent().unwrap_or(Path::new("/"))
+        };
+        let c_path = CString::new(probe.as_os_str().as_bytes())
+            .map_err(|e| KvistError::Storage(format!("invalid path for statvfs: {e}")))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(KvistError::Storage(format!(
+                "statvfs({}) failed: {err}",
+                probe.display()
+            )));
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let block_size = stat.f_frsize as u64;
+        #[allow(clippy::unnecessary_cast)]
+        let total_bytes = (stat.f_blocks as u64).saturating_mul(block_size);
+        #[allow(clippy::unnecessary_cast)]
+        let available_bytes = (stat.f_bavail as u64).saturating_mul(block_size);
+        let used_bytes = total_bytes.saturating_sub(available_bytes);
+        let used_percent = if total_bytes > 0 {
+            ((used_bytes as f64 / total_bytes as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        Ok(DiskUsage {
+            total_bytes,
+            available_bytes,
+            used_bytes,
+            used_percent,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(DiskUsage {
+            total_bytes: 0,
+            available_bytes: u64::MAX,
+            used_bytes: 0,
+            used_percent: 0.0,
+        })
+    }
+}
+
+/// Compute lowercase hex SHA-256 digest of a file or directory (hashing all files in sorted order).
+pub async fn sha256_path(path: &Path) -> Result<String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || sha256_path_sync(&path))
+        .await
+        .map_err(|e| KvistError::Storage(format!("sha256 task failed: {e}")))?
+}
+
+fn sha256_path_sync(path: &Path) -> Result<String> {
+    let mut hasher = Sha256::new();
+    if path.is_dir() {
+        let mut files = Vec::new();
+        collect_files_sorted(path, path, &mut files)?;
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, abs) in files {
+            hasher.update(rel.as_bytes());
+            hasher.update([0u8]);
+            hash_file_into(&abs, &mut hasher)?;
+        }
+    } else {
+        hash_file_into(path, &mut hasher)?;
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn collect_files_sorted(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, std::path::PathBuf)>,
+) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if p.is_dir() {
+            collect_files_sorted(root, &p, out)?;
+        } else if p.is_file() {
+            let rel = p
+                .strip_prefix(root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .to_string();
+            out.push((rel, p));
+        }
+    }
+    Ok(())
+}
+
+fn hash_file_into(path: &Path, hasher: &mut Sha256) -> Result<()> {
+    let mut file = File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(())
+}
+
+/// Verify that a backup file or directory matches its recorded SHA-256 checksum.
+pub async fn verify_backup_sha256(path: &Path, expected_hex: &str) -> Result<()> {
+    let actual = sha256_path(path).await?;
+    if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+        return Err(KvistError::Conflict(format!(
+            "backup archive checksum mismatch for {}: expected {}, got {}",
+            path.display(),
+            expected_hex.trim(),
+            actual
+        )));
+    }
+    Ok(())
+}
+
+/// Connect directly to a local KvistDB branch listener using `tokio-postgres`.
+pub async fn connect_local(port: u16, database: &str) -> Result<tokio_postgres::Client> {
+    let mut cfg = tokio_postgres::Config::new();
+    cfg.host("127.0.0.1")
+        .port(port)
+        .user("postgres")
+        .dbname(database);
+    let (client, connection) = tokio::time::timeout(Duration::from_secs(5), cfg.connect(NoTls))
+        .await
+        .map_err(|_| KvistError::Postgres(format!("connect timed out on port {port}")))?
+        .map_err(|e| KvistError::Postgres(format!("connect failed on port {port}: {e}")))?;
+
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            tracing::debug!(error = %e, "kvistdb wire client connection closed");
+        }
+    });
+
+    Ok(client)
+}
+
+/// Execute arbitrary SQL using PostgreSQL Simple Query protocol against a KvistDB branch.
+pub async fn execute_sql(
+    port: u16,
+    database: &str,
+    sql_text: &str,
+    timeout: Duration,
+) -> Result<WireQueryResult> {
+    execute_sql_at_commit(port, database, sql_text, None, timeout).await
+}
+
+pub async fn execute_sql_at_commit(
+    port: u16,
+    database: &str,
+    sql_text: &str,
+    as_of_commit: Option<i64>,
+    timeout: Duration,
+) -> Result<WireQueryResult> {
+    let sql_trimmed = sql_text.trim();
+    if sql_trimmed.is_empty() {
+        return Err(KvistError::InvalidInput("SQL cannot be empty".into()));
+    }
+
+    let client = connect_local(port, database).await?;
+    let timeout_ms = timeout.as_millis().min(300_000);
+    let _ = client
+        .batch_execute(&format!("SET statement_timeout = {timeout_ms};"))
+        .await;
+
+    if let Some(cid) = as_of_commit {
+        if cid <= 0 {
+            return Err(KvistError::InvalidInput(
+                "as_of_commit must be a positive commit id".into(),
+            ));
+        }
+        client
+            .batch_execute(&format!("SET kvist.as_of_commit = {cid};"))
+            .await
+            .map_err(|e| KvistError::Postgres(format_pg_error(&e)))?;
+    }
+
+    let started = Instant::now();
+    let messages = tokio::time::timeout(timeout, client.simple_query(sql_trimmed))
+        .await
+        .map_err(|_| KvistError::Postgres(format!("query timed out after {timeout_ms}ms")))?
+        .map_err(|e| KvistError::Postgres(format_pg_error(&e)))?;
+
+    let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    let mut columns: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut truncated = false;
+    let mut command = String::from("OK");
+    let mut affected: Option<usize> = None;
+
+    for msg in messages {
+        match msg {
+            SimpleQueryMessage::Row(row) => {
+                if columns.is_empty() {
+                    columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+                }
+                if rows.len() >= MAX_SQL_ROWS || total_bytes >= MAX_SQL_BYTES {
+                    truncated = true;
+                    continue;
+                }
+                let mut vals = Vec::with_capacity(row.len());
+                for idx in 0..row.len() {
+                    let v = row.get(idx).map(ToString::to_string);
+                    if let Some(ref s) = v {
+                        total_bytes = total_bytes.saturating_add(s.len());
+                    }
+                    vals.push(v);
+                }
+                rows.push(vals);
+            }
+            SimpleQueryMessage::CommandComplete(count) => {
+                affected = Some(count as usize);
+                if rows.is_empty() {
+                    command = format!("{count} rows affected");
+                } else {
+                    command = format!("SELECT {count}");
+                }
+            }
+            SimpleQueryMessage::RowDescription(desc) if columns.is_empty() => {
+                columns = desc.iter().map(|c| c.name().to_string()).collect();
+            }
+            _ => {}
+        }
+    }
+
+    let row_count = if !rows.is_empty() {
+        rows.len()
+    } else {
+        affected.unwrap_or(0)
+    };
+
+    Ok(WireQueryResult {
+        columns,
+        rows,
+        row_count,
+        truncated,
+        command,
+        duration_ms,
+    })
+}
+
+/// Conservative classifier returning `true` when SQL may mutate schema or data
+/// (anything other than plain read-only `SELECT`, `SHOW`, `VALUES`, `TABLE`, or non-ANALYZE `EXPLAIN`).
+pub fn is_mutating_sql(sql: &str) -> bool {
+    let cleaned = strip_sql_comments_and_strings(sql);
+    let mut saw_statement = false;
+    for stmt in cleaned.split(';') {
+        let trimmed = stmt.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        saw_statement = true;
+        let upper = trimmed.to_ascii_uppercase();
+        let first_word = upper.split_whitespace().next().unwrap_or("");
+        let is_read_only_head = matches!(first_word, "SELECT" | "SHOW" | "VALUES" | "TABLE")
+            || (first_word == "EXPLAIN" && !upper.contains("ANALYZE"));
+
+        if !is_read_only_head {
+            return true;
+        }
+
+        if contains_sql_keyword(&upper, "INSERT")
+            || contains_sql_keyword(&upper, "UPDATE")
+            || contains_sql_keyword(&upper, "DELETE")
+            || contains_sql_keyword(&upper, "DROP")
+            || contains_sql_keyword(&upper, "ALTER")
+            || contains_sql_keyword(&upper, "TRUNCATE")
+            || contains_sql_keyword(&upper, "CREATE")
+            || contains_sql_keyword(&upper, "GRANT")
+            || contains_sql_keyword(&upper, "KVIST_FORK_BRANCH_AT_COMMIT")
+            || contains_sql_keyword(&upper, "REVOKE")
+        {
+            return true;
+        }
+    }
+    !saw_statement
+}
+
+fn contains_sql_keyword(upper_sql: &str, keyword: &str) -> bool {
+    upper_sql
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == keyword)
+}
+
+fn strip_sql_comments_and_strings(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+pub async fn list_databases(port: u16) -> Result<Vec<String>> {
+    let client = connect_local(port, "postgres").await?;
+    let rows = client
+        .query(
+            "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname",
+            &[],
+        )
+        .await
+        .map_err(|e| KvistError::Postgres(format_pg_error(&e)))?;
+    Ok(rows.into_iter().map(|r| r.get(0)).collect())
+}
+
+pub async fn list_schemas(port: u16, database: &str) -> Result<Vec<String>> {
+    let client = connect_local(port, database).await?;
+    let rows = client
+        .query(
+            "SELECT schema_name FROM information_schema.schemata \
+             WHERE schema_name NOT LIKE 'pg_%' AND schema_name <> 'information_schema' \
+             ORDER BY CASE WHEN schema_name = 'public' THEN 0 ELSE 1 END, schema_name",
+            &[],
+        )
+        .await
+        .map_err(|e| KvistError::Postgres(format_pg_error(&e)))?;
+    Ok(rows.into_iter().map(|r| r.get(0)).collect())
+}
+
+pub async fn list_tables(port: u16, database: &str, schema: &str) -> Result<Vec<TableInfo>> {
+    let client = connect_local(port, database).await?;
+    let rows = client
+        .query(
+            "SELECT n.nspname, c.relname, \
+                    GREATEST(c.reltuples::bigint, 0) AS row_est, \
+                    COALESCE(pg_total_relation_size(c.oid), 0)::bigint AS total_bytes \
+             FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm') \
+             ORDER BY c.relname",
+            &[&schema],
+        )
+        .await
+        .map_err(|e| KvistError::Postgres(format_pg_error(&e)))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| TableInfo {
+            schema: r.get(0),
+            name: r.get(1),
+            row_estimate: r.get(2),
+            total_bytes: r.get(3),
+        })
+        .collect())
+}
+
+pub async fn get_table_rows(
+    port: u16,
+    database: &str,
+    schema: &str,
+    table: &str,
+    offset: i64,
+    limit: i64,
+) -> Result<TableRowsPage> {
+    let started = Instant::now();
+    let limit = limit.clamp(1, 200);
+    let offset = offset.max(0);
+    let client = connect_local(port, database).await?;
+
+    let col_rows = client
+        .query(
+            "SELECT column_name, data_type, (is_nullable = 'YES'), column_default, ordinal_position::int \
+             FROM information_schema.columns \
+             WHERE table_schema = $1 AND table_name = $2 \
+             ORDER BY ordinal_position",
+            &[&schema, &table],
+        )
+        .await
+        .map_err(|e| KvistError::Postgres(format_pg_error(&e)))?;
+
+    let columns: Vec<SchemaColumn> = col_rows
+        .into_iter()
+        .map(|r| SchemaColumn {
+            name: r.get(0),
+            data_type: r.get(1),
+            nullable: r.get(2),
+            default_value: r.get(3),
+            ordinal: r.get(4),
+        })
+        .collect();
+
+    if columns.is_empty() {
+        return Ok(TableRowsPage {
+            database: database.to_string(),
+            schema: schema.to_string(),
+            table: table.to_string(),
+            columns,
+            rows: vec![],
+            row_ids: vec![],
+            offset,
+            limit,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    let select_cols = columns
+        .iter()
+        .map(|c| format!("{}::text", quote_pg_ident(&c.name)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let fq = format!("{}.{}", quote_pg_ident(schema), quote_pg_ident(table));
+    let query = format!("SELECT {select_cols} FROM {fq} LIMIT {limit} OFFSET {offset}");
+
+    let data_rows = client
+        .query(&query, &[])
+        .await
+        .map_err(|e| KvistError::Postgres(format_pg_error(&e)))?;
+
+    let mut rows = Vec::with_capacity(data_rows.len());
+    let mut row_ids = Vec::with_capacity(data_rows.len());
+
+    for (idx, row) in data_rows.into_iter().enumerate() {
+        row_ids.push(format!("({},0)", offset + idx as i64 + 1));
+        let mut vals = Vec::with_capacity(columns.len());
+        for i in 0..columns.len() {
+            vals.push(row.get::<_, Option<String>>(i));
+        }
+        rows.push(vals);
+    }
+
+    Ok(TableRowsPage {
+        database: database.to_string(),
+        schema: schema.to_string(),
+        table: table.to_string(),
+        columns,
+        rows,
+        row_ids,
+        offset,
+        limit,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+pub async fn list_roles(port: u16) -> Result<Vec<RoleInfo>> {
+    let client = connect_local(port, "postgres").await?;
+    let rows = client
+        .query(
+            "SELECT rolname, rolsuper, rolcanlogin, rolcreatedb, rolreplication, rolconnlimit
+             FROM pg_roles
+             WHERE rolname NOT LIKE 'pg_%'
+             ORDER BY rolname = 'postgres' DESC, rolname ASC",
+            &[],
+        )
+        .await
+        .map_err(|e| KvistError::Postgres(format!("failed listing roles: {e}")))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| RoleInfo {
+            name: r.get(0),
+            superuser: r.get(1),
+            can_login: r.get(2),
+            can_create_db: r.get(3),
+            replication: r.get(4),
+            connection_limit: r.get(5),
+        })
+        .collect())
+}
+
+pub async fn create_role(
+    port: u16,
+    role_name: &str,
+    password: &str,
+    superuser: bool,
+    can_create_db: bool,
+) -> Result<()> {
+    let name = validate_identifier(role_name)?;
+    let ident = quote_pg_ident(&name);
+    let escaped_pw = password.replace('\'', "''");
+    let mut attrs = vec!["LOGIN"];
+    if superuser {
+        attrs.push("SUPERUSER");
+    }
+    if can_create_db {
+        attrs.push("CREATEDB");
+    }
+    let sql = format!(
+        "CREATE ROLE {ident} WITH {} PASSWORD '{escaped_pw}';",
+        attrs.join(" ")
+    );
+    let client = connect_local(port, "postgres").await?;
+    client
+        .batch_execute(&sql)
+        .await
+        .map_err(|e| KvistError::Postgres(format!("create role failed: {}", format_pg_error(&e))))
+}
+
+pub async fn reset_role_password(port: u16, role_name: &str, new_password: &str) -> Result<()> {
+    let name = validate_identifier(role_name)?;
+    let ident = quote_pg_ident(&name);
+    let escaped_pw = new_password.replace('\'', "''");
+    let sql = format!("ALTER ROLE {ident} WITH PASSWORD '{escaped_pw}';");
+    let client = connect_local(port, "postgres").await?;
+    client.batch_execute(&sql).await.map_err(|e| {
+        KvistError::Postgres(format!(
+            "reset role password failed: {}",
+            format_pg_error(&e)
+        ))
+    })
+}
+
+pub async fn delete_role(port: u16, role_name: &str) -> Result<()> {
+    let name = validate_identifier(role_name)?;
+    if name == "postgres" {
+        return Err(KvistError::InvalidInput(
+            "cannot delete built-in 'postgres' role".into(),
+        ));
+    }
+    let ident = quote_pg_ident(&name);
+    let client = connect_local(port, "postgres").await?;
+    client
+        .batch_execute(&format!("DROP ROLE {ident};"))
+        .await
+        .map_err(|e| KvistError::Postgres(format!("drop role failed: {}", format_pg_error(&e))))
+}
+
+pub async fn list_databases_detailed(port: u16) -> Result<Vec<DatabaseInfo>> {
+    let client = connect_local(port, "postgres").await?;
+    let rows = client
+        .query(
+            "SELECT
+                d.datname,
+                pg_get_userbyid(d.datdba),
+                pg_database_size(d.datname)::bigint,
+                pg_encoding_to_char(d.encoding)
+             FROM pg_database d
+             WHERE d.datistemplate = false
+             ORDER BY d.datname = 'postgres' DESC, d.datname ASC",
+            &[],
+        )
+        .await
+        .map_err(|e| KvistError::Postgres(format!("failed listing databases: {e}")))?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| DatabaseInfo {
+            name: r.get(0),
+            owner: r.get(1),
+            size_bytes: r.get(2),
+            encoding: r.get(3),
+        })
+        .collect())
+}
+
+pub async fn create_database(port: u16, db_name: &str, owner: Option<&str>) -> Result<()> {
+    let name = validate_identifier(db_name)?;
+    let ident = quote_pg_ident(&name);
+    let owner_clause = match owner.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(o) => format!(" OWNER {}", quote_pg_ident(&validate_identifier(o)?)),
+        None => String::new(),
+    };
+    let client = connect_local(port, "postgres").await?;
+    client
+        .batch_execute(&format!("CREATE DATABASE {ident}{owner_clause};"))
+        .await
+        .map_err(|e| {
+            KvistError::Postgres(format!("create database failed: {}", format_pg_error(&e)))
+        })
+}
+
+pub async fn delete_database(port: u16, db_name: &str) -> Result<()> {
+    let name = validate_identifier(db_name)?;
+    if name == "postgres" {
+        return Err(KvistError::InvalidInput(
+            "cannot drop built-in 'postgres' database".into(),
+        ));
+    }
+    let ident = quote_pg_ident(&name);
+    let client = connect_local(port, "postgres").await?;
+    client
+        .batch_execute(&format!("DROP DATABASE {ident} WITH (FORCE);"))
+        .await
+        .map_err(|e| KvistError::Postgres(format!("drop database failed: {}", format_pg_error(&e))))
+}
+
+fn format_pg_error(err: &tokio_postgres::Error) -> String {
+    if let Some(db) = err.as_db_error() {
+        let mut msg = db.message().to_string();
+        if let Some(detail) = db.detail() {
+            msg.push_str(&format!(" ({detail})"));
+        }
+        if let Some(hint) = db.hint() {
+            msg.push_str(&format!(" — hint: {hint}"));
+        }
+        return msg;
+    }
+    err.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_read_only_vs_mutating_sql() {
+        assert!(!is_mutating_sql("SELECT 1"));
+        assert!(!is_mutating_sql(
+            "-- comment\nSELECT * FROM users WHERE name = 'DROP TABLE x';"
+        ));
+        assert!(!is_mutating_sql("/* block */ SHOW max_connections;"));
+        assert!(!is_mutating_sql("EXPLAIN SELECT * FROM orders"));
+        assert!(is_mutating_sql("EXPLAIN ANALYZE DELETE FROM orders"));
+        assert!(is_mutating_sql("INSERT INTO users VALUES (1)"));
+        assert!(is_mutating_sql("UPDATE users SET active = false"));
+        assert!(is_mutating_sql("DELETE FROM users"));
+        assert!(is_mutating_sql("DROP TABLE users"));
+        assert!(is_mutating_sql("SELECT 1; TRUNCATE orders;"));
+        assert!(is_mutating_sql(
+            "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d"
+        ));
+    }
+}

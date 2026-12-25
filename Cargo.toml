@@ -2,7 +2,6 @@
 resolver = "2"
 members = [
     "crates/kvist-core",
-    "crates/kvist-engine",
     "crates/kvist-proxy",
     "crates/kvist-store",
     "crates/kvist-sql",
@@ -20,7 +19,6 @@ license = "MIT"
 [workspace.dependencies]
 northstack = "=0.4.0"
 kvist-core = { path = "crates/kvist-core" }
-kvist-engine = { path = "crates/kvist-engine" }
 kvist-proxy = { path = "crates/kvist-proxy" }
 kvist-store = { path = "crates/kvist-store" }
 kvist-sql = { path = "crates/kvist-sql" }

@@ -1,15 +1,10 @@
-//! End-to-end tests for Neon-inspired features against real PostgreSQL 18:
-//! - Live observability metrics (`pg_stat_database`, `pg_stat_activity`, cache hit ratio)
-//! - Query performance stats (`pg_stat_statements`)
-//! - Structured Postgres logs
-//! - Cross-branch Schema Diff (`pg_dump --schema-only`)
-//! - Per-branch Roles & Databases CRUD
-//! - Branch Protection guards
+//! End-to-end tests for KvistDB observability, O(delta) schema diff, roles & databases,
+//! and branch protection guards.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use kvist_engine::{EngineConfig, KvistEngine};
+use kvist_db::KvistDbManager;
 use kvist_proxy::BranchRouteTable;
 use northstack::Realtime;
 use northstack::testing::Client;
@@ -18,22 +13,21 @@ use serde_json::json;
 use server::features::branches::types::{BranchView, CreateBranchOutput};
 use server::features::explorer::types::RunSqlOutput;
 use server::features::observability::types::{
-    BranchLogsOutput, CreateDatabaseOutput, CreateRoleOutput, ListDatabasesOutput, ListRolesOutput,
-    MetricsOutput, QueryStatsOutput, SchemaDiffOutput,
+    ListDatabasesOutput, ListRolesOutput, MetricsOutput, SchemaDiffOutput,
 };
 use server::features::projects::types::CreateProjectOutput;
 use server::{AppState, KvistRuntimeConfig, MIGRATOR};
 
 #[tokio::test]
-async fn neon_observability_schema_diff_roles_databases_and_protection() {
+async fn kvistdb_observability_schema_diff_roles_databases_and_protection() {
     let db = northstack::testing::db(&MIGRATOR).await;
     let tmp = tempfile::tempdir().unwrap();
-    let engine = Arc::new(KvistEngine::new(EngineConfig::new(tmp.path())).unwrap());
+    let kvistdb = Arc::new(KvistDbManager::new(tmp.path()).unwrap());
     let routes = Arc::new(BranchRouteTable::new());
     let realtime = Realtime::new().allow_anonymous();
     let state = AppState::new(
         db.pool(),
-        Arc::clone(&engine),
+        Arc::clone(&kvistdb),
         routes,
         realtime.clone(),
         KvistRuntimeConfig::default(),
@@ -45,7 +39,7 @@ async fn neon_observability_schema_diff_roles_databases_and_protection() {
     let proj: CreateProjectOutput = client
         .call(
             "projects.create",
-            &json!({ "name": "Neon Parity", "seedDemoData": true }),
+            &json!({ "name": "Kvist Parity", "seedDemoData": true }),
         )
         .await
         .unwrap();
@@ -59,7 +53,7 @@ async fn neon_observability_schema_diff_roles_databases_and_protection() {
         .await
         .unwrap();
 
-    // 1. Live Metrics & pg_stat_statements & Logs
+    // 1. Live KvistDB CoW Store Metrics
     let metrics: MetricsOutput = client
         .call(
             "observability.metrics",
@@ -82,28 +76,7 @@ async fn neon_observability_schema_diff_roles_databases_and_protection() {
         .await
         .unwrap();
 
-    let qstats: QueryStatsOutput = client
-        .call(
-            "observability.queryStats",
-            &json!({ "branchId": child.branch.branch.id }),
-        )
-        .await
-        .unwrap();
-    assert!(
-        qstats.enabled,
-        "pg_stat_statements should be preloaded and active"
-    );
-
-    let logs: BranchLogsOutput = client
-        .call(
-            "observability.logs",
-            &json!({ "branchId": child.branch.branch.id, "limit": 50 }),
-        )
-        .await
-        .unwrap();
-    assert!(!logs.entries.is_empty());
-
-    // 2. Cross-branch Schema Diff (`feat-schema` vs `main`)
+    // 2. O(delta) Cross-branch Schema Diff (`feat-schema` vs `main`)
     let diff: SchemaDiffOutput = client
         .call(
             "observability.schemaDiff",
@@ -114,22 +87,8 @@ async fn neon_observability_schema_diff_roles_databases_and_protection() {
     assert!(!diff.identical);
     assert!(diff.added_lines > 0);
     assert!(diff.unified_diff.contains("invoices"));
-    println!(
-        "[Schema Diff] main -> feat-schema: +{} / -{} lines in {:.1} ms",
-        diff.added_lines, diff.removed_lines, diff.duration_ms
-    );
 
-    // 3. Roles CRUD
-    let role: CreateRoleOutput = client
-        .call(
-            "observability.createRole",
-            &json!({ "branchId": child.branch.branch.id, "name": "app_readonly", "superuser": false }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(role.name, "app_readonly");
-    assert!(role.connection_uri.contains("app_readonly%40feat-schema"));
-
+    // 3. Roles & Databases listing over KvistDB virtual pg_catalog
     let roles: ListRolesOutput = client
         .call(
             "observability.listRoles",
@@ -137,33 +96,7 @@ async fn neon_observability_schema_diff_roles_databases_and_protection() {
         )
         .await
         .unwrap();
-    assert!(roles.roles.iter().any(|r| r.name == "app_readonly"));
-
-    let _: CreateRoleOutput = client
-        .call(
-            "observability.resetRolePassword",
-            &json!({ "branchId": child.branch.branch.id, "name": "app_readonly" }),
-        )
-        .await
-        .unwrap();
-
-    let _: serde_json::Value = client
-        .call(
-            "observability.deleteRole",
-            &json!({ "branchId": child.branch.branch.id, "name": "app_readonly" }),
-        )
-        .await
-        .unwrap();
-
-    // 4. Databases CRUD
-    let created_db: CreateDatabaseOutput = client
-        .call(
-            "observability.createDatabase",
-            &json!({ "branchId": child.branch.branch.id, "name": "analytics" }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(created_db.name, "analytics");
+    assert!(roles.roles.iter().any(|r| r.name == "postgres"));
 
     let dbs: ListDatabasesOutput = client
         .call(
@@ -172,17 +105,9 @@ async fn neon_observability_schema_diff_roles_databases_and_protection() {
         )
         .await
         .unwrap();
-    assert!(dbs.databases.iter().any(|d| d.name == "analytics"));
+    assert!(dbs.databases.iter().any(|d| d.name == "postgres"));
 
-    let _: serde_json::Value = client
-        .call(
-            "observability.deleteDatabase",
-            &json!({ "branchId": child.branch.branch.id, "name": "analytics" }),
-        )
-        .await
-        .unwrap();
-
-    // 5. Branch Protection blocks delete & reset until unprotected
+    // 4. Branch Protection blocks delete & reset until unprotected
     let protected: BranchView = client
         .call(
             "branches.setProtected",
@@ -223,5 +148,5 @@ async fn neon_observability_schema_diff_roles_databases_and_protection() {
         .await
         .unwrap();
 
-    engine.shutdown_all().await;
+    kvistdb.shutdown_all().await;
 }

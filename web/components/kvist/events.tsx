@@ -51,11 +51,13 @@ const MUTED: Tone = { text: "text-muted-foreground", rail: "bg-muted-foreground/
 const WARN: Tone = { text: "text-warn", rail: "bg-warn" };
 const DANGER: Tone = { text: "text-destructive", rail: "bg-destructive" };
 
-/** The server files a few different things under one event type. These tell them apart. */
-type EventKind = BranchEventType | "merged" | "backed_up" | "recovered" | "restored";
+/** Some events refine a base type using their strategy/detail. */
+type EventKind = BranchEventType | "backed_up" | "recovered" | "restored";
 
 function kindOf({ eventType, strategy, detail }: BranchEvent): EventKind {
-  if (eventType === "reset" && strategy === "kvistdb_3way_merge") return "merged";
+  if (eventType === "merged" || (eventType === "reset" && strategy === "kvistdb_3way_merge")) {
+    return "merged";
+  }
   if (eventType === "snapshotted" && (strategy === "backup_archive" || strategy === "kvistdb_backup")) {
     return "backed_up";
   }

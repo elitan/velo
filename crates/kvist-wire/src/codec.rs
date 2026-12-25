@@ -195,11 +195,19 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> Option<Vec
         },
         DataType::Date => match val {
             Value::Date(d) => Some((*d - PG_EPOCH_UNIX_DAYS).to_be_bytes().to_vec()),
-            other => Some(other.to_pg_text().into_bytes()),
+            other => match other.cast_to(&DataType::Date) {
+                Ok(Value::Date(d)) => Some((d - PG_EPOCH_UNIX_DAYS).to_be_bytes().to_vec()),
+                _ => Some(other.to_pg_text().into_bytes()),
+            },
         },
         DataType::Timestamp | DataType::Timestamptz => match val {
             Value::Timestamp(us) => Some((*us - PG_EPOCH_UNIX_MICROS).to_be_bytes().to_vec()),
-            other => Some(other.to_pg_text().into_bytes()),
+            other => match other.cast_to(col_type) {
+                Ok(Value::Timestamp(us)) => {
+                    Some((us - PG_EPOCH_UNIX_MICROS).to_be_bytes().to_vec())
+                }
+                _ => Some(other.to_pg_text().into_bytes()),
+            },
         },
         DataType::Jsonb => {
             let s = val.to_pg_text();
@@ -226,8 +234,8 @@ fn decode_pg_binary_array(bytes: &[u8], inner: &DataType) -> SqlResult<Value> {
     if ndim == 0 {
         return Ok(Value::Array(Vec::new()));
     }
-    if ndim < 0 {
-        return Err(SqlError::invalid_value("negative array dimensions"));
+    if !(1..=6).contains(&ndim) {
+        return Err(SqlError::invalid_value("invalid binary array dimensions"));
     }
     let mut pos = 12usize;
     let mut total_elems = 1usize;
@@ -237,7 +245,18 @@ fn decode_pg_binary_array(bytes: &[u8], inner: &DataType) -> SqlResult<Value> {
         }
         let dim_len = i32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
         pos += 8; // dim_len + lower_bound
-        total_elems = total_elems.saturating_mul(dim_len.max(0) as usize);
+        if dim_len < 0 {
+            return Err(SqlError::invalid_value("negative array dimension length"));
+        }
+        total_elems = total_elems
+            .checked_mul(dim_len as usize)
+            .ok_or_else(|| SqlError::invalid_value("binary array dimension overflow"))?;
+    }
+    let max_possible = (bytes.len().saturating_sub(pos)) / 4;
+    if total_elems > max_possible {
+        return Err(SqlError::invalid_value(
+            "binary array element count exceeds payload size",
+        ));
     }
     let use_oid = if elem_oid != 0 {
         elem_oid
@@ -417,7 +436,7 @@ pub fn write_data_row(buf: &mut BytesMut, row: &[Value], cols: &[ColumnInfo], fo
                 buf.put_i32(s.len() as i32);
                 buf.extend_from_slice(s);
             }
-            (Value::Text(s), _, _) => {
+            (Value::Text(s), DataType::Text, _) | (Value::Text(s), _, 0) => {
                 let b = s.as_bytes();
                 buf.put_i32(b.len() as i32);
                 buf.extend_from_slice(b);

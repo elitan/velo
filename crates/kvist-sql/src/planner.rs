@@ -138,10 +138,9 @@ pub fn plan_table_scan(
         && matches!(op, BinaryOp::VecL2 | BinaryOp::VecCosine)
         && let Some(col_name) = extract_col_name(left)
         && let Some(col_idx) = schema.col_index(col_name)
-        && let Some(idx) = schema
-            .indexes
-            .iter()
-            .find(|i| i.method == IndexMethod::Hnsw && i.columns == vec![col_idx])
+        && let Some(idx) = schema.indexes.iter().find(|i| {
+            i.method == IndexMethod::Hnsw && i.where_clause.is_none() && i.columns == vec![col_idx]
+        })
     {
         return ScanPlan::HnswVectorScan {
             table: schema.name.clone(),
@@ -165,10 +164,9 @@ pub fn plan_table_scan(
         && args.len() == 2
         && let Some(col_name) = extract_col_name(&args[0])
         && let Some(col_idx) = schema.col_index(col_name)
-        && let Some(idx) = schema
-            .indexes
-            .iter()
-            .find(|i| i.method == IndexMethod::Bm25 && i.columns == vec![col_idx])
+        && let Some(idx) = schema.indexes.iter().find(|i| {
+            i.method == IndexMethod::Bm25 && i.where_clause.is_none() && i.columns == vec![col_idx]
+        })
     {
         return ScanPlan::Bm25FtsScan {
             table: schema.name.clone(),
@@ -200,11 +198,12 @@ pub fn plan_table_scan(
         }
     }
 
-    // 4. Secondary B-Tree equality lookup (skip partial & expression indexes unless matched explicitly)
+    // 4. Secondary B-Tree single-column equality lookup (skip partial, expression, and composite indexes)
     for idx in &schema.indexes {
         if idx.method == IndexMethod::BTree
             && idx.where_clause.is_none()
             && idx.expressions.is_empty()
+            && idx.columns.len() == 1
             && let Some(&first_col) = idx.columns.first()
         {
             let idx_col = &schema.columns[first_col].name;
@@ -225,6 +224,7 @@ pub fn plan_table_scan(
     // 5. CoW GIN JSONB `@>` index lookup
     for idx in &schema.indexes {
         if idx.method == IndexMethod::Gin
+            && idx.where_clause.is_none()
             && let Some(&first_col) = idx.columns.first()
         {
             let idx_col = &schema.columns[first_col].name;
@@ -256,9 +256,11 @@ pub fn plan_table_scan(
         }
     }
 
-    // 7. Secondary B-Tree Range Scan
+    // 7. Secondary B-Tree Range Scan (skip partial & expression indexes)
     for idx in &schema.indexes {
         if idx.method == IndexMethod::BTree
+            && idx.where_clause.is_none()
+            && idx.expressions.is_empty()
             && idx.columns.len() == 1
             && let Some(&cidx) = idx.columns.first()
         {
@@ -297,6 +299,8 @@ pub fn plan_table_scan(
         }
         for idx in &schema.indexes {
             if idx.method == IndexMethod::BTree
+                && idx.where_clause.is_none()
+                && idx.expressions.is_empty()
                 && idx.columns.len() == 1
                 && schema.columns[idx.columns[0]]
                     .name

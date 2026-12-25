@@ -9,8 +9,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use chrono::{DateTime, Utc};
-use kvist_core::BranchLifecycleState;
-use kvist_engine::inspect_wal_archive;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -113,7 +111,7 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
     {
         let _ = writeln!(
             out,
-            "# HELP kvist_branches_total Number of Postgres branches by lifecycle state."
+            "# HELP kvist_branches_total Number of KvistDB branches by lifecycle state."
         );
         let _ = writeln!(out, "# TYPE kvist_branches_total gauge");
         let _ = writeln!(
@@ -176,7 +174,7 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
 
     let _ = writeln!(
         out,
-        "# HELP kvist_proxy_wakes_total Total scale-to-zero wakes per branch."
+        "# HELP kvist_proxy_wakes_total Total listener wakes per branch."
     );
     let _ = writeln!(out, "# TYPE kvist_proxy_wakes_total counter");
     for s in &stats {
@@ -207,7 +205,7 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
         }
     }
 
-    // 3. Per-project backup & WAL archive metrics
+    // 3. Per-project backup metrics
     if let Ok(projects) =
         sqlx::query_as!(Project, r#"SELECT * FROM projects ORDER BY created_at ASC"#)
             .fetch_all(&state.db)
@@ -216,7 +214,7 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
         let now = Utc::now();
         let _ = writeln!(
             out,
-            "# HELP kvist_backups_ready_total Number of ready full backups per project."
+            "# HELP kvist_backups_ready_total Number of ready CoW page backups per project."
         );
         let _ = writeln!(out, "# TYPE kvist_backups_ready_total gauge");
         let _ = writeln!(
@@ -224,16 +222,6 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
             "# HELP kvist_backup_latest_age_seconds Age in seconds of newest ready backup."
         );
         let _ = writeln!(out, "# TYPE kvist_backup_latest_age_seconds gauge");
-        let _ = writeln!(
-            out,
-            "# HELP kvist_wal_archive_files Number of archived WAL segments per project."
-        );
-        let _ = writeln!(out, "# TYPE kvist_wal_archive_files gauge");
-        let _ = writeln!(
-            out,
-            "# HELP kvist_wal_archive_bytes Total bytes of archived WAL segments per project."
-        );
-        let _ = writeln!(out, "# TYPE kvist_wal_archive_bytes gauge");
 
         for proj in projects {
             let p = escape_label(&proj.slug);
@@ -258,53 +246,29 @@ async fn prometheus_metrics(State(state): State<AppState>, headers: HeaderMap) -
                     );
                 }
             }
-            if let Some(ref eng) = state.engine {
-                let wal_dir = eng.project_wal_archive_dir(&proj.id.to_string());
-                let wal = inspect_wal_archive(&wal_dir).await;
-                let _ = writeln!(
-                    out,
-                    "kvist_wal_archive_files{{project=\"{p}\"}} {}",
-                    wal.file_count
-                );
-                let _ = writeln!(
-                    out,
-                    "kvist_wal_archive_bytes{{project=\"{p}\"}} {}",
-                    wal.total_bytes
-                );
-            }
         }
     }
 
-    // 4. Host disk headroom & warm pool (Postgres engine mode)
-    if let Some(ref eng) = state.engine {
-        if let Ok(disk) = eng.host_disk_usage() {
-            let _ = writeln!(
-                out,
-                "# HELP kvist_disk_available_bytes Available bytes on KVIST_DATA_DIR filesystem."
-            );
-            let _ = writeln!(out, "# TYPE kvist_disk_available_bytes gauge");
-            let _ = writeln!(out, "kvist_disk_available_bytes {}", disk.available_bytes);
-            let _ = writeln!(
-                out,
-                "# HELP kvist_disk_total_bytes Total bytes on KVIST_DATA_DIR filesystem."
-            );
-            let _ = writeln!(out, "# TYPE kvist_disk_total_bytes gauge");
-            let _ = writeln!(out, "kvist_disk_total_bytes {}", disk.total_bytes);
-            let _ = writeln!(
-                out,
-                "# HELP kvist_disk_used_percent Percentage of KVIST_DATA_DIR filesystem used."
-            );
-            let _ = writeln!(out, "# TYPE kvist_disk_used_percent gauge");
-            let _ = writeln!(out, "kvist_disk_used_percent {:.1}", disk.used_percent);
-        }
-
-        let warm = eng.warm_pool_status();
+    // 4. Host disk headroom
+    if let Ok(disk) = state.kvistdb.host_disk_usage() {
         let _ = writeln!(
             out,
-            "# HELP kvist_warm_standbys_ready Pre-warmed streaming standbys ready."
+            "# HELP kvist_disk_available_bytes Available bytes on KVIST_DATA_DIR filesystem."
         );
-        let _ = writeln!(out, "# TYPE kvist_warm_standbys_ready gauge");
-        let _ = writeln!(out, "kvist_warm_standbys_ready {}", warm.ready_standbys);
+        let _ = writeln!(out, "# TYPE kvist_disk_available_bytes gauge");
+        let _ = writeln!(out, "kvist_disk_available_bytes {}", disk.available_bytes);
+        let _ = writeln!(
+            out,
+            "# HELP kvist_disk_total_bytes Total bytes on KVIST_DATA_DIR filesystem."
+        );
+        let _ = writeln!(out, "# TYPE kvist_disk_total_bytes gauge");
+        let _ = writeln!(out, "kvist_disk_total_bytes {}", disk.total_bytes);
+        let _ = writeln!(
+            out,
+            "# HELP kvist_disk_used_percent Percentage of KVIST_DATA_DIR filesystem used."
+        );
+        let _ = writeln!(out, "# TYPE kvist_disk_used_percent gauge");
+        let _ = writeln!(out, "kvist_disk_used_percent {:.1}", disk.used_percent);
     }
 
     (
@@ -325,23 +289,13 @@ async fn deep_health(State(state): State<AppState>) -> Response {
 
     let mut healthy_roots = 0usize;
     for b in &root_branches {
-        if let Some(ref kdb) = state.kvistdb {
-            if kdb.get_handle(&b.id.to_string()).is_some() {
-                healthy_roots += 1;
-            }
-        } else if let Some(ref eng) = state.engine
-            && let Some(h) = eng.get_handle(&b.id.to_string())
-            && h.state == BranchLifecycleState::Running
-        {
+        if state.kvistdb.get_handle(&b.id.to_string()).is_some() {
             healthy_roots += 1;
         }
     }
 
-    let disk = state.engine.as_ref().and_then(|e| e.host_disk_usage().ok());
-    let disk_ok = state
-        .engine
-        .as_ref()
-        .is_none_or(|e| e.check_disk_headroom().is_ok());
+    let disk = state.kvistdb.host_disk_usage().ok();
+    let disk_ok = state.kvistdb.check_disk_headroom().is_ok();
     let active_connections: u32 = state
         .routes
         .all_stats()
@@ -361,6 +315,7 @@ async fn deep_health(State(state): State<AppState>) -> Response {
         status,
         Json(json!({
             "status": if ok { "ok" } else { "degraded" },
+            "engine": "kvistdb",
             "sqlite": sqlite_ok,
             "rootBranchesTotal": root_branches.len(),
             "rootBranchesHealthy": healthy_roots,

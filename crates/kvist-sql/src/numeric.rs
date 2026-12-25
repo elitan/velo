@@ -215,12 +215,12 @@ impl PgNumeric {
             dec_digits.push(b - b'0');
         }
         // Display scale = max(0, frac_part.len() - exp)
-        let dscale_i32 = (frac_part.len() as i32) - exp;
-        let dscale = dscale_i32.clamp(0, 16_383) as u16;
+        let exp_i64 = exp as i64;
+        let dscale_i64 = (frac_part.len() as i64) - exp_i64;
+        let dscale = dscale_i64.clamp(0, 16_383) as u16;
 
         // Position of decimal point relative to dec_digits:
-        // int_len_eff = int_part.len() as i32 + exp
-        let int_len_eff = (int_part.len() as i32) + exp;
+        let int_len_eff = (int_part.len() as i64) + exp_i64;
 
         // Strip leading and trailing zero decimal digits to avoid giant allocations on `0e1000`
         let first_nz = dec_digits.iter().position(|&d| d != 0);
@@ -230,12 +230,11 @@ impl PgNumeric {
         let last_nz = dec_digits.iter().rposition(|&d| d != 0).unwrap();
         let trimmed = &dec_digits[first_nz..=last_nz];
         // Power of 10 of trimmed[0]:
-        // dec_digits[0] has power int_len_eff - 1
-        let ms_pow10 = int_len_eff - 1 - (first_nz as i32);
+        let ms_pow10 = int_len_eff - 1 - (first_nz as i64);
 
         // Group decimal digits into base-10000 groups aligned at 10^0 boundary.
         // Group index g covers powers [4g, 4g+3].
-        let ls_pow10 = ms_pow10 - (trimmed.len() as i32 - 1);
+        let ls_pow10 = ms_pow10 - (trimmed.len() as i64 - 1);
         let ms_group = ms_pow10.div_euclid(4);
         let ls_group = ls_pow10.div_euclid(4);
         if !(-16_383..=16_383).contains(&ms_group) || !(-16_383..=16_383).contains(&ls_group) {
@@ -243,6 +242,9 @@ impl PgNumeric {
                 "numeric field overflow: \"{raw}\""
             )));
         }
+        let ms_pow10 = ms_pow10 as i32;
+        let ms_group = ms_group as i32;
+        let ls_group = ls_group as i32;
 
         let num_groups = (ms_group - ls_group + 1) as usize;
         let mut digits = vec![0u16; num_groups];
@@ -539,21 +541,19 @@ impl PgNumeric {
         }
 
         // PostgreSQL select_div_scale rule:
-        // sweight = 0 - first non-zero digit weight of other; rscale = max(16, ...)
-        let sweight = if other.weight < 0 {
-            (-other.weight) as i32
-        } else {
-            0
-        };
-        let mut rscale = (16 - sweight * 4).max(16);
-        rscale = rscale.max(self.dscale as i32).max(other.dscale as i32);
-        let rscale = rscale.min(1000) as u16;
+        // Ensure at least 16 significant digits even when |self| << |other| (e.g. 1 / 1e20).
+        let qweight = self.weight as i32 - other.weight as i32;
+        let min_sig_scale = if qweight < 0 { 16 + (-qweight) * 4 } else { 16 };
+        let rscale = min_sig_scale
+            .max(self.dscale as i32)
+            .max(other.dscale as i32)
+            .clamp(16, 1000) as u16;
 
         self.div_with_scale(other, rscale)
     }
 
-    /// Divide `self / other` and round half-away-from-zero to `rscale` decimal fractional digits.
-    pub fn div_with_scale(&self, other: &Self, rscale: u16) -> SqlResult<Self> {
+    /// Divide `self / other` and either round half-away-from-zero or truncate to `rscale` decimal digits.
+    fn div_internal(&self, other: &Self, rscale: u16, round_result: bool) -> SqlResult<Self> {
         if other.is_zero() {
             return Err(SqlError::division_by_zero());
         }
@@ -564,6 +564,9 @@ impl PgNumeric {
         // Compute base-10,000 long division with 2 guard groups beyond rscale.
         let rweight = self.weight as i32 - other.weight as i32;
         let min_q_group = -((rscale as i32 + 3) / 4) - 2;
+        if rweight < min_q_group {
+            return Ok(Self::zero_with_scale(rscale));
+        }
         let q_len = (rweight - min_q_group + 1).max(1) as usize;
         let neg = self.neg ^ other.neg;
 
@@ -669,7 +672,16 @@ impl PgNumeric {
             special: NumericSpecial::Normal,
         };
         raw.normalize();
-        Ok(raw.round(rscale as i32))
+        if round_result {
+            Ok(raw.round(rscale as i32))
+        } else {
+            Ok(raw.trunc(rscale as i32))
+        }
+    }
+
+    /// Divide `self / other` and round half-away-from-zero to `rscale` decimal fractional digits.
+    pub fn div_with_scale(&self, other: &Self, rscale: u16) -> SqlResult<Self> {
+        self.div_internal(other, rscale, true)
     }
 
     pub fn rem(&self, other: &Self) -> SqlResult<Self> {
@@ -685,9 +697,23 @@ impl PgNumeric {
         if !other.is_finite() {
             return Ok(self.clone());
         }
-        let q = self.div_with_scale(other, 4)?.trunc(0);
+        // Truncating integer quotient (NO rounding — prevents `99999 % 100000 == -1`!).
+        let q = self.div_internal(other, 0, false)?;
         let prod = q.mul(other);
         let mut r = self.sub(&prod);
+        // Guard against any 1-ULP underestimate from long division
+        let abs_other = other.abs();
+        while !r.is_zero() && r.abs().cmp(&abs_other) != Ordering::Less {
+            if r.neg == self.neg {
+                r = if self.neg {
+                    r.add(&abs_other)
+                } else {
+                    r.sub(&abs_other)
+                };
+            } else {
+                break;
+            }
+        }
         r.dscale = self.dscale.max(other.dscale);
         Ok(r)
     }
@@ -857,7 +883,12 @@ impl PgNumeric {
         if !self.is_finite() {
             return Ok(self.clone());
         }
-        let rounded = if let Some(s) = scale {
+        let eff_scale = if precision.is_some() {
+            Some(scale.unwrap_or(0))
+        } else {
+            scale
+        };
+        let rounded = if let Some(s) = eff_scale {
             self.round(s as i32)
         } else {
             self.clone()

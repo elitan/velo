@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ use crate::dag::{BranchInfo, CommitId, CommitNode, DagState, MergeStrategy, Snap
 use crate::error::{Result, StoreError};
 use crate::io::{Clock, OsFileIo, StorageIo, SystemClock};
 use crate::page::PageId;
+use crate::reactive::{CommitEvent, ReactiveRegistry};
 use crate::superblock::{FIRST_DATA_PAGE, Superblock};
 use crate::wal::{KvOp, Wal, WalOp};
 
@@ -131,9 +132,26 @@ impl RowLockTable {
     }
 }
 
-/// Re-entrant PostgreSQL advisory lock table keyed by `(database, key: i64)` with owner tracking.
+/// Returns `true` if `key` is a catalog key (`0x01` prefix, or `[0x10, db..., 0x00, 0x01, ...]`).
+#[inline]
+fn is_catalog_key(key: &[u8]) -> bool {
+    let inner = if key.first() == Some(&0x10) {
+        match key[1..].iter().position(|&b| b == 0x00) {
+            Some(pos) => &key[pos + 2..],
+            None => key,
+        }
+    } else {
+        key
+    };
+    inner.first() == Some(&0x01)
+}
+
+type AdvisoryLockMap = HashMap<(String, bool, i64), (u64, u32, u32)>;
+
+/// Re-entrant PostgreSQL advisory lock table keyed by `(database, is_two_key, key: i64)`
+/// with per-session owner tracking and separate session/transaction reference counts.
 struct AdvisoryLockTable {
-    state: Mutex<HashMap<(String, i64), (u64, u32)>>,
+    state: Mutex<AdvisoryLockMap>,
     cvar: Condvar,
 }
 
@@ -145,18 +163,30 @@ impl AdvisoryLockTable {
         }
     }
 
-    fn lock(&self, owner: u64, database: &str, key: i64) -> Result<()> {
-        let lk = (database.to_ascii_lowercase(), key);
+    fn lock(
+        &self,
+        owner: u64,
+        database: &str,
+        is_two_key: bool,
+        key: i64,
+        is_xact: bool,
+    ) -> Result<()> {
+        let lk = (database.to_ascii_lowercase(), is_two_key, key);
         let mut map = self.state.lock().unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match map.get_mut(&lk) {
                 None => {
-                    map.insert(lk, (owner, 1));
+                    let counts = if is_xact { (0, 1) } else { (1, 0) };
+                    map.insert(lk, (owner, counts.0, counts.1));
                     return Ok(());
                 }
-                Some((cur_owner, count)) if *cur_owner == owner => {
-                    *count = count.saturating_add(1);
+                Some((cur_owner, sess_cnt, xact_cnt)) if *cur_owner == owner => {
+                    if is_xact {
+                        *xact_cnt = xact_cnt.saturating_add(1);
+                    } else {
+                        *sess_cnt = sess_cnt.saturating_add(1);
+                    }
                     return Ok(());
                 }
                 Some(_) => {
@@ -170,7 +200,7 @@ impl AdvisoryLockTable {
                         .unwrap();
                     map = guard;
                     if timeout_res.timed_out()
-                        && let Some((cur_owner, _)) = map.get(&lk)
+                        && let Some((cur_owner, _, _)) = map.get(&lk)
                         && *cur_owner != owner
                     {
                         return Err(StoreError::Deadlock);
@@ -180,43 +210,91 @@ impl AdvisoryLockTable {
         }
     }
 
-    fn try_lock(&self, owner: u64, database: &str, key: i64) -> bool {
-        let lk = (database.to_ascii_lowercase(), key);
+    fn try_lock(
+        &self,
+        owner: u64,
+        database: &str,
+        is_two_key: bool,
+        key: i64,
+        is_xact: bool,
+    ) -> bool {
+        let lk = (database.to_ascii_lowercase(), is_two_key, key);
         let mut map = self.state.lock().unwrap();
         match map.get_mut(&lk) {
             None => {
-                map.insert(lk, (owner, 1));
+                let counts = if is_xact { (0, 1) } else { (1, 0) };
+                map.insert(lk, (owner, counts.0, counts.1));
                 true
             }
-            Some((cur_owner, count)) if *cur_owner == owner => {
-                *count = count.saturating_add(1);
+            Some((cur_owner, sess_cnt, xact_cnt)) if *cur_owner == owner => {
+                if is_xact {
+                    *xact_cnt = xact_cnt.saturating_add(1);
+                } else {
+                    *sess_cnt = sess_cnt.saturating_add(1);
+                }
                 true
             }
             Some(_) => false,
         }
     }
 
-    fn unlock(&self, owner: u64, database: &str, key: i64) -> bool {
-        let lk = (database.to_ascii_lowercase(), key);
+    fn unlock_session(&self, owner: u64, database: &str, is_two_key: bool, key: i64) -> bool {
+        let lk = (database.to_ascii_lowercase(), is_two_key, key);
         let mut map = self.state.lock().unwrap();
-        if let Some((cur_owner, count)) = map.get_mut(&lk)
+        if let Some((cur_owner, sess_cnt, xact_cnt)) = map.get_mut(&lk)
             && *cur_owner == owner
+            && *sess_cnt > 0
         {
-            if *count <= 1 {
+            *sess_cnt -= 1;
+            if *sess_cnt == 0 && *xact_cnt == 0 {
                 map.remove(&lk);
                 self.cvar.notify_all();
-            } else {
-                *count -= 1;
             }
             return true;
         }
         false
     }
 
-    fn unlock_all(&self, owner: u64) {
+    fn unlock_session_all(&self, owner: u64) {
+        let mut map = self.state.lock().unwrap();
+        let mut freed = false;
+        map.retain(|_, (cur_owner, sess_cnt, xact_cnt)| {
+            if *cur_owner == owner {
+                *sess_cnt = 0;
+                if *xact_cnt == 0 {
+                    freed = true;
+                    return false;
+                }
+            }
+            true
+        });
+        if freed {
+            self.cvar.notify_all();
+        }
+    }
+
+    fn unlock_xact_all(&self, owner: u64) {
+        let mut map = self.state.lock().unwrap();
+        let mut freed = false;
+        map.retain(|_, (cur_owner, sess_cnt, xact_cnt)| {
+            if *cur_owner == owner {
+                *xact_cnt = 0;
+                if *sess_cnt == 0 {
+                    freed = true;
+                    return false;
+                }
+            }
+            true
+        });
+        if freed {
+            self.cvar.notify_all();
+        }
+    }
+
+    fn unlock_everything(&self, owner: u64) {
         let mut map = self.state.lock().unwrap();
         let before = map.len();
-        map.retain(|_, (cur_owner, _)| *cur_owner != owner);
+        map.retain(|_, (cur_owner, _, _)| *cur_owner != owner);
         if map.len() != before {
             self.cvar.notify_all();
         }
@@ -241,6 +319,20 @@ impl Drop for RowLockGuard {
 
 /// Callback invoked in nanoseconds whenever a new `CommitId` lands on a branch.
 pub type CommitListener = Arc<dyn Fn(&str, CommitId) + Send + Sync>;
+
+/// Rich callback invoked after the WAL `fsync` barrier completes with full `CommitEvent` metadata.
+pub type CommitEventListener = Arc<dyn Fn(&CommitEvent) + Send + Sync>;
+
+/// Store-aware commit event listener that receives `&KvistStore` without creating an `Arc` cycle!
+pub type CommitStoreEventListener = Arc<dyn Fn(&KvistStore, &CommitEvent) + Send + Sync>;
+
+struct PendingNotify {
+    branch: String,
+    commit_id: CommitId,
+    timestamp_ms: u64,
+    written_keys: Vec<Vec<u8>>,
+    full_branch_invalidation: bool,
+}
 
 /// Shared immutable/concurrent resources enabling lock-free parallel MVCC reads!
 struct StoreShared {
@@ -270,6 +362,19 @@ struct StoreShared {
     implicit_rowid_seq: AtomicU64,
     /// Reactive commit listeners (powers live CDC, SSE invalidation, and PG `LISTEN`/`NOTIFY`).
     commit_listeners: RwLock<Vec<CommitListener>>,
+    /// Rich post-fsync commit event listeners (powers table-level invalidation & ReadSet reactivity).
+    commit_event_listeners: RwLock<Vec<CommitEventListener>>,
+    /// Store-aware post-fsync commit event listeners (no `Arc<StoreShared>` capture cycle).
+    commit_store_event_listeners: RwLock<Vec<CommitStoreEventListener>>,
+    /// Pending durable notifications queued by WAL LSN so group-commit callbacks fire in strict order.
+    pending_notifies: Mutex<BTreeMap<u64, PendingNotify>>,
+    /// Serializes ordered draining of `pending_notifies` after WAL `fsync`.
+    notify_dispatch_lock: Mutex<()>,
+    /// Lock-free fast-path flags avoiding RwLock contention on hot write paths when no listeners exist.
+    has_commit_listeners: AtomicBool,
+    has_commit_event_listeners: AtomicBool,
+    /// In-memory Convex-style ReadSet registry shared across all sessions on this store.
+    reactive: Arc<ReactiveRegistry>,
 }
 
 impl StoreShared {
@@ -315,7 +420,7 @@ impl StoreShared {
                     let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(ops.len());
                     for kv in ops {
                         if let KvOp::Put { key, value } = kv {
-                            if key.first() == Some(&0x01) {
+                            if is_catalog_key(key) {
                                 touched_cat = true;
                             }
                             pairs.push((key.as_slice(), value.as_slice()));
@@ -338,13 +443,13 @@ impl StoreShared {
                     for kv in ops {
                         match kv {
                             KvOp::Put { key, value } => {
-                                if key.first() == Some(&0x01) {
+                                if is_catalog_key(key) {
                                     touched_cat = true;
                                 }
                                 root = btree_put(&mut alloc, root, key, value)?;
                             }
                             KvOp::Delete { key } => {
-                                if key.first() == Some(&0x01) {
+                                if is_catalog_key(key) {
                                     touched_cat = true;
                                 }
                                 root = btree_delete(&mut alloc, root, key)?.0;
@@ -357,6 +462,59 @@ impl StoreShared {
                     self.catalog_version.fetch_add(1, Ordering::Release);
                 }
                 let cid = dag.add_commit(Some(head), None, root, *timestamp_ms, message.clone());
+                dag.branches.get_mut(branch).unwrap().head = cid;
+                ws.superblock.commit_seq = cid.0;
+                Ok(Some(cid))
+            }
+            WalOp::CommitMergeBatch {
+                branch,
+                second_parent,
+                ops,
+                timestamp_ms,
+                message,
+            } => {
+                let head = dag.branch(branch)?.head;
+                let base_root = dag.commit(head)?.root_page;
+                let tx_id = ws.next_tx_id;
+                ws.next_tx_id += 1;
+
+                let mut root = base_root;
+                let mut alloc = PageAlloc::new(
+                    &*self.data_io,
+                    &self.cache,
+                    &mut ws.superblock.next_page_id,
+                    &mut dag.free_pages,
+                    tx_id,
+                );
+                alloc.defer_hashes = true;
+                let mut touched_cat = false;
+                for kv in ops {
+                    match kv {
+                        KvOp::Put { key, value } => {
+                            if key.first() == Some(&0x01) {
+                                touched_cat = true;
+                            }
+                            root = btree_put(&mut alloc, root, key, value)?;
+                        }
+                        KvOp::Delete { key } => {
+                            if key.first() == Some(&0x01) {
+                                touched_cat = true;
+                            }
+                            root = btree_delete(&mut alloc, root, key)?.0;
+                        }
+                    }
+                }
+                alloc.finish_batch(root)?;
+                if touched_cat {
+                    self.catalog_version.fetch_add(1, Ordering::Release);
+                }
+                let cid = dag.add_commit(
+                    Some(head),
+                    Some(*second_parent),
+                    root,
+                    *timestamp_ms,
+                    message.clone(),
+                );
                 dag.branches.get_mut(branch).unwrap().head = cid;
                 ws.superblock.commit_seq = cid.0;
                 Ok(Some(cid))
@@ -749,6 +907,7 @@ impl Drop for ReadSnapshot {
 /// Write batch builder targeting a branch.
 pub struct WriteBatch {
     branch: String,
+    second_parent: Option<CommitId>,
     ops: Vec<KvOp>,
     message: String,
 }
@@ -757,9 +916,15 @@ impl WriteBatch {
     pub fn new(branch: impl Into<String>) -> Self {
         Self {
             branch: branch.into(),
+            second_parent: None,
             ops: Vec::new(),
             message: String::new(),
         }
+    }
+
+    pub fn with_second_parent(mut self, second_parent: CommitId) -> Self {
+        self.second_parent = Some(second_parent);
+        self
     }
 
     pub fn with_message(mut self, msg: impl Into<String>) -> Self {
@@ -894,6 +1059,13 @@ impl KvistStore {
             session_id_seq: AtomicU64::new(1),
             implicit_rowid_seq: AtomicU64::new(init_rowid),
             commit_listeners: RwLock::new(Vec::new()),
+            commit_event_listeners: RwLock::new(Vec::new()),
+            commit_store_event_listeners: RwLock::new(Vec::new()),
+            pending_notifies: Mutex::new(BTreeMap::new()),
+            notify_dispatch_lock: Mutex::new(()),
+            has_commit_listeners: AtomicBool::new(false),
+            has_commit_event_listeners: AtomicBool::new(false),
+            reactive: Arc::new(ReactiveRegistry::new()),
         });
 
         {
@@ -932,13 +1104,60 @@ impl KvistStore {
     where
         F: FnOnce(),
     {
-        let notify_branch: Option<String> = match &op {
-            WalOp::CommitBatch { branch, .. } => Some(branch.clone()),
-            WalOp::MergeBranch { target, .. } => Some(target.clone()),
-            WalOp::RestoreSnapshot { target_branch, .. } => Some(target_branch.clone()),
-            WalOp::ResetBranch { name, .. } => Some(name.clone()),
-            _ => None,
-        };
+        let has_simple_listeners = self.shared.has_commit_listeners.load(Ordering::Relaxed);
+        let has_event_listeners = self
+            .shared
+            .has_commit_event_listeners
+            .load(Ordering::Relaxed);
+        let notify_meta: Option<(String, u64, Vec<Vec<u8>>, bool)> =
+            if !has_simple_listeners && !has_event_listeners {
+                None
+            } else {
+                match &op {
+                    WalOp::CommitBatch {
+                        branch,
+                        ops,
+                        timestamp_ms,
+                        ..
+                    }
+                    | WalOp::CommitMergeBatch {
+                        branch,
+                        ops,
+                        timestamp_ms,
+                        ..
+                    } => {
+                        let mut written = Vec::new();
+                        if has_event_listeners {
+                            written.reserve(ops.len());
+                            for kv in ops {
+                                match kv {
+                                    KvOp::Put { key, .. } | KvOp::Delete { key } => {
+                                        written.push(key.clone());
+                                    }
+                                }
+                            }
+                            written.sort();
+                            written.dedup();
+                        }
+                        Some((branch.clone(), *timestamp_ms, written, false))
+                    }
+                    WalOp::MergeBranch {
+                        target,
+                        timestamp_ms,
+                        ..
+                    } => Some((target.clone(), *timestamp_ms, Vec::new(), true)),
+                    WalOp::RestoreSnapshot { target_branch, .. } => Some((
+                        target_branch.clone(),
+                        self.shared.clock.now_ms(),
+                        Vec::new(),
+                        true,
+                    )),
+                    WalOp::ResetBranch { name, .. } => {
+                        Some((name.clone(), self.shared.clock.now_ms(), Vec::new(), true))
+                    }
+                    _ => None,
+                }
+            };
 
         let (cid, my_lsn, need_sync) = {
             let mut ws = self.shared.write_state.lock().unwrap();
@@ -946,6 +1165,23 @@ impl KvistStore {
             let lsn = ws.wal.append_batch(&*self.shared.wal_io, &[op], false)?;
             let sync = self.shared.config.sync_wal_on_commit;
             let did_ckpt = self.shared.maybe_auto_checkpoint(&mut ws)?;
+            // Enqueue durable notification under `write_state` so LSN ordering is exact!
+            if let (
+                Some((branch, timestamp_ms, written_keys, full_branch_invalidation)),
+                Some(new_cid),
+            ) = (notify_meta, cid)
+            {
+                self.shared.pending_notifies.lock().unwrap().insert(
+                    lsn,
+                    PendingNotify {
+                        branch,
+                        commit_id: new_cid,
+                        timestamp_ms,
+                        written_keys,
+                        full_branch_invalidation,
+                    },
+                );
+            }
             let (lock, _) = &*self.fsync_coord;
             let mut fs = lock.lock().unwrap();
             if lsn > fs.written_lsn {
@@ -960,14 +1196,6 @@ impl KvistStore {
         // Early Lock Release: op is applied & WAL-buffered at `my_lsn`, so waiting writers
         // can immediately read our version and append at `LSN > my_lsn` while we fsync!
         on_applied();
-
-        // Fire reactive commit listeners (zero lock when empty)
-        if let (Some(branch_name), Some(new_cid)) = (notify_branch, cid) {
-            let listeners = self.shared.commit_listeners.read().unwrap();
-            for cb in listeners.iter() {
-                cb(&branch_name, new_cid);
-            }
-        }
 
         if need_sync {
             let (lock, cv) = &*self.fsync_coord;
@@ -999,6 +1227,9 @@ impl KvistStore {
                             let msg = e.to_string();
                             fs.last_error = Some(msg.clone());
                             cv.notify_all();
+                            drop(fs);
+                            // Memory already mutated via ELR: trigger full-branch resync so subscribers never go stale.
+                            self.drain_pending_notifies(my_lsn, true);
                             return Err(StoreError::Io(std::io::Error::other(msg)));
                         }
                     }
@@ -1008,13 +1239,72 @@ impl KvistStore {
                     if let Some(err) = &fs.last_error
                         && fs.synced_lsn < my_lsn
                     {
-                        return Err(StoreError::Io(std::io::Error::other(err.clone())));
+                        let err_cloned = err.clone();
+                        drop(fs);
+                        self.drain_pending_notifies(my_lsn, true);
+                        return Err(StoreError::Io(std::io::Error::other(err_cloned)));
                     }
                 }
             }
         }
 
+        // Fire reactive commit listeners AFTER the durable WAL fsync barrier in strict LSN order!
+        if has_simple_listeners || has_event_listeners {
+            self.drain_pending_notifies(my_lsn, false);
+        }
+
         Ok(cid)
+    }
+
+    fn drain_pending_notifies(&self, up_to_lsn: u64, force_resync: bool) {
+        let _dispatch_guard = self.shared.notify_dispatch_lock.lock().unwrap();
+        let ready: Vec<PendingNotify> = {
+            let mut map = self.shared.pending_notifies.lock().unwrap();
+            let split_key = up_to_lsn.saturating_add(1);
+            let rest = map.split_off(&split_key);
+            let ready_map = std::mem::replace(&mut *map, rest);
+            ready_map.into_values().collect()
+        };
+        if ready.is_empty() {
+            return;
+        }
+        let has_simple = self.shared.has_commit_listeners.load(Ordering::Acquire);
+        let has_ev = self
+            .shared
+            .has_commit_event_listeners
+            .load(Ordering::Acquire);
+
+        for item in ready {
+            if has_simple {
+                let listeners = self.shared.commit_listeners.read().unwrap();
+                for cb in listeners.iter() {
+                    cb(&item.branch, item.commit_id);
+                }
+            }
+            if has_ev {
+                let ev = CommitEvent {
+                    branch: item.branch,
+                    commit_id: item.commit_id,
+                    timestamp_ms: item.timestamp_ms,
+                    written_keys: if force_resync {
+                        Vec::new()
+                    } else {
+                        item.written_keys
+                    },
+                    full_branch_invalidation: item.full_branch_invalidation || force_resync,
+                };
+                let ev_listeners = self.shared.commit_event_listeners.read().unwrap();
+                for cb in ev_listeners.iter() {
+                    cb(&ev);
+                }
+                drop(ev_listeners);
+
+                let store_listeners = self.shared.commit_store_event_listeners.read().unwrap();
+                for cb in store_listeners.iter() {
+                    cb(self, &ev);
+                }
+            }
+        }
     }
 
     fn execute_wal_op(&self, op: WalOp) -> Result<Option<CommitId>> {
@@ -1231,13 +1521,64 @@ impl KvistStore {
 
     // ---- Write API ----
 
-    /// Register a reactive commit listener invoked whenever a branch advances to a new `CommitId`.
+    /// Register a reactive commit listener invoked after durable WAL `fsync` whenever a branch advances.
     pub fn on_commit(&self, cb: impl Fn(&str, CommitId) + Send + Sync + 'static) {
         self.shared
             .commit_listeners
             .write()
             .unwrap()
             .push(Arc::new(cb));
+        self.shared
+            .has_commit_listeners
+            .store(true, Ordering::Release);
+    }
+
+    /// Register a rich durable commit listener receiving written keys and branch invalidation metadata.
+    pub fn on_commit_event(&self, cb: impl Fn(&CommitEvent) + Send + Sync + 'static) {
+        self.shared
+            .commit_event_listeners
+            .write()
+            .unwrap()
+            .push(Arc::new(cb));
+        self.shared
+            .has_commit_event_listeners
+            .store(true, Ordering::Release);
+    }
+
+    /// Register a store-aware durable commit listener (receives `&KvistStore` with zero `Arc` cycle!).
+    pub fn on_commit_event_with_store(
+        &self,
+        cb: impl Fn(&KvistStore, &CommitEvent) + Send + Sync + 'static,
+    ) {
+        self.shared
+            .commit_store_event_listeners
+            .write()
+            .unwrap()
+            .push(Arc::new(cb));
+        self.shared
+            .has_commit_event_listeners
+            .store(true, Ordering::Release);
+    }
+
+    /// Access the store's shared Convex-style reactive `ReadSet` registry.
+    pub fn reactive(&self) -> &Arc<ReactiveRegistry> {
+        &self.shared.reactive
+    }
+
+    /// Lookup commit metadata (timestamp, parents, message) for `commit`.
+    pub fn commit_node(&self, commit: CommitId) -> Result<CommitNode> {
+        self.shared.dag.read().unwrap().commit(commit).cloned()
+    }
+
+    /// Lookup a commit's timestamp in milliseconds since Unix epoch.
+    pub fn commit_timestamp_ms(&self, commit: CommitId) -> Option<u64> {
+        self.shared
+            .dag
+            .read()
+            .unwrap()
+            .commits
+            .get(&commit.0)
+            .map(|c| c.timestamp_ms)
     }
 
     /// Lock-free unique monotonic implicit rowid for tables without an explicit PRIMARY KEY.
@@ -1272,20 +1613,70 @@ impl KvistStore {
         self.shared.session_id_seq.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn advisory_lock(&self, owner: u64, database: &str, key: i64) -> Result<()> {
-        self.shared.advisory_locks.lock(owner, database, key)
+    pub fn advisory_lock(
+        &self,
+        owner: u64,
+        database: &str,
+        is_two_key: bool,
+        key: i64,
+    ) -> Result<()> {
+        self.shared
+            .advisory_locks
+            .lock(owner, database, is_two_key, key, false)
     }
 
-    pub fn try_advisory_lock(&self, owner: u64, database: &str, key: i64) -> bool {
-        self.shared.advisory_locks.try_lock(owner, database, key)
+    pub fn try_advisory_lock(
+        &self,
+        owner: u64,
+        database: &str,
+        is_two_key: bool,
+        key: i64,
+    ) -> bool {
+        self.shared
+            .advisory_locks
+            .try_lock(owner, database, is_two_key, key, false)
     }
 
-    pub fn advisory_unlock(&self, owner: u64, database: &str, key: i64) -> bool {
-        self.shared.advisory_locks.unlock(owner, database, key)
+    pub fn advisory_lock_xact(
+        &self,
+        owner: u64,
+        database: &str,
+        is_two_key: bool,
+        key: i64,
+    ) -> Result<()> {
+        self.shared
+            .advisory_locks
+            .lock(owner, database, is_two_key, key, true)
+    }
+
+    pub fn try_advisory_lock_xact(
+        &self,
+        owner: u64,
+        database: &str,
+        is_two_key: bool,
+        key: i64,
+    ) -> bool {
+        self.shared
+            .advisory_locks
+            .try_lock(owner, database, is_two_key, key, true)
+    }
+
+    pub fn advisory_unlock(&self, owner: u64, database: &str, is_two_key: bool, key: i64) -> bool {
+        self.shared
+            .advisory_locks
+            .unlock_session(owner, database, is_two_key, key)
     }
 
     pub fn advisory_unlock_all(&self, owner: u64) {
-        self.shared.advisory_locks.unlock_all(owner);
+        self.shared.advisory_locks.unlock_session_all(owner);
+    }
+
+    pub fn advisory_unlock_xact_all(&self, owner: u64) {
+        self.shared.advisory_locks.unlock_xact_all(owner);
+    }
+
+    pub fn advisory_release_session(&self, owner: u64) {
+        self.shared.advisory_locks.unlock_everything(owner);
     }
 
     pub fn commit(&self, batch: WriteBatch) -> Result<CommitId> {
@@ -1300,15 +1691,22 @@ impl KvistStore {
         on_applied: impl FnOnce(),
     ) -> Result<CommitId> {
         let ts = self.shared.clock.now_ms();
-        let cid = self.execute_wal_op_elr(
-            WalOp::CommitBatch {
+        let wal_op = match batch.second_parent {
+            Some(second_parent) => WalOp::CommitMergeBatch {
+                branch: batch.branch,
+                second_parent,
+                ops: batch.ops,
+                timestamp_ms: ts,
+                message: batch.message,
+            },
+            None => WalOp::CommitBatch {
                 branch: batch.branch,
                 ops: batch.ops,
                 timestamp_ms: ts,
                 message: batch.message,
             },
-            on_applied,
-        )?;
+        };
+        let cid = self.execute_wal_op_elr(wal_op, on_applied)?;
         Ok(cid.unwrap())
     }
 

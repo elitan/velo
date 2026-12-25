@@ -12,7 +12,6 @@ path = "src/main.rs"
 northstack.workspace = true
 kvist-core.workspace = true
 kvist-db.workspace = true
-kvist-engine.workspace = true
 kvist-proxy.workspace = true
 
 anyhow.workspace = true

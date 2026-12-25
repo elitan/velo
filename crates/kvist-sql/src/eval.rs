@@ -1,7 +1,37 @@
+use std::cell::Cell;
 use std::cmp::Ordering;
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use uuid::Uuid;
+
+thread_local! {
+    /// When a session is pinned to `kvist.as_of_commit`, `NOW()` / `CURRENT_TIMESTAMP` /
+    /// `CURRENT_DATE` evaluate deterministically against that commit's DAG timestamp!
+    static PINNED_NOW_US: Cell<Option<i64>> = const { Cell::new(None) };
+}
+
+/// Scoped RAII guard that pins SQL `NOW()` / `CURRENT_DATE` for deterministic time-travel queries.
+pub struct PinnedNowGuard {
+    prev: Option<i64>,
+}
+
+impl Drop for PinnedNowGuard {
+    fn drop(&mut self) {
+        PINNED_NOW_US.with(|c| c.set(self.prev));
+    }
+}
+
+pub fn pin_now_us(ts_us: Option<i64>) -> PinnedNowGuard {
+    let prev = PINNED_NOW_US.with(|c| c.replace(ts_us));
+    PinnedNowGuard { prev }
+}
+
+#[inline]
+fn effective_now_us() -> i64 {
+    PINNED_NOW_US
+        .with(|c| c.get())
+        .unwrap_or_else(|| Utc::now().timestamp_micros())
+}
 
 use crate::ast::{BinaryOp, Expr, UnaryOp};
 use crate::error::{SqlError, SqlResult};
@@ -772,10 +802,11 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             Ok(Value::Text(val.into()))
         }
         "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => {
-            Ok(Value::Timestamp(Utc::now().timestamp_micros()))
+            Ok(Value::Timestamp(effective_now_us()))
         }
         "current_date" => {
-            let days = Utc::now().timestamp() / 86_400;
+            let secs = effective_now_us().div_euclid(1_000_000);
+            let days = secs.div_euclid(86_400);
             Ok(Value::Date(days as i32))
         }
         "gen_random_uuid" | "uuid_generate_v4" => Ok(Value::Uuid(Uuid::new_v4())),

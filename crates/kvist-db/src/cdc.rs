@@ -71,10 +71,11 @@ pub fn poll_cdc_changes(
                 new_value,
             } => (key, CdcOp::Update, Some(old_value), Some(new_value)),
         };
-        if key.first() != Some(&PREFIX_ROW) || key.len() < 5 {
+        let inner_key = kvist_sql::catalog::strip_db_namespace(&key);
+        if inner_key.first() != Some(&PREFIX_ROW) || inner_key.len() < 5 {
             continue;
         }
-        let tid = u32::from_be_bytes(key[1..5].try_into().unwrap());
+        let tid = u32::from_be_bytes(inner_key[1..5].try_into().unwrap());
         let schema = id_to_table.get(&tid);
         let table_name = schema
             .map(|s| s.name.clone())

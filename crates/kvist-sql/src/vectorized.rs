@@ -235,7 +235,12 @@ impl HashableValue {
         match v {
             Value::Null => Self::Null,
             Value::Bool(b) => Self::Bool(*b),
-            Value::Int64(i) => Self::Int64(*i),
+            Value::Int64(i) => {
+                // Canonical numeric key so `int = numeric` matches in Hash Joins, GROUP BY, UNION, INTERSECT
+                let mut k = Vec::new();
+                crate::numeric::PgNumeric::from_i64(*i).encode_sort_key(&mut k);
+                Self::Bytes(k)
+            }
             Value::Float64(f) => {
                 // Normalize -0.0 to +0.0
                 let norm = if *f == 0.0 { 0.0f64 } else { *f };
@@ -246,7 +251,7 @@ impl HashableValue {
                 n.encode_sort_key(&mut k);
                 Self::Bytes(k)
             }
-            Value::Interval(iv) => Self::Bytes(iv.to_pg_binary().to_vec()),
+            Value::Interval(iv) => Self::Bytes(iv.total_micros_for_cmp().to_be_bytes().to_vec()),
             Value::Text(s) => Self::Text(s.clone()),
             Value::Bytea(b) => Self::Bytes(b.clone()),
             Value::Uuid(u) => Self::Bytes(u.as_bytes().to_vec()),
@@ -733,6 +738,12 @@ impl AggState {
                             }
                         }
                     }
+                } else if cb == 0 {
+                    // Nothing to merge from empty chunk
+                } else if *ca == 0 {
+                    *na = nb;
+                    *sa = sb;
+                    *ca = cb;
                 } else if let (Some(a_n), Some(b_n)) = (na.as_mut(), nb) {
                     *a_n = a_n.add(&b_n);
                     *ca += cb;

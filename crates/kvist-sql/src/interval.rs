@@ -8,6 +8,7 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,7 @@ pub const MICROS_PER_HOUR: i64 = 60 * MICROS_PER_MIN;
 pub const MICROS_PER_DAY: i64 = 24 * MICROS_PER_HOUR;
 
 /// PostgreSQL-native 3-part interval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct PgInterval {
     pub months: i32,
     pub days: i32,
@@ -146,11 +147,7 @@ impl PgInterval {
             )));
         }
 
-        let mut iv = Self {
-            months: months as i32,
-            days: days as i32,
-            micros,
-        };
+        let mut iv = Self::from_checked_parts(months, days, micros)?;
         if overall_neg {
             iv = iv.neg();
         }
@@ -210,6 +207,10 @@ impl PgInterval {
                 let u = tokens[i + 1];
                 i += 2;
                 u
+            } else if i + 1 < tokens.len() && tokens[i + 1].contains(':') {
+                // PostgreSQL SQL-standard `D HH:MM:SS` syntax: bare number before `:` is days
+                i += 1;
+                "day"
             } else {
                 i += 1;
                 "second"
@@ -218,11 +219,7 @@ impl PgInterval {
             apply_unit(val, unit, &mut months, &mut days, &mut micros, s)?;
         }
 
-        let mut iv = Self {
-            months: months as i32,
-            days: days as i32,
-            micros,
-        };
+        let mut iv = Self::from_checked_parts(months, days, micros)?;
         if ago {
             iv = iv.neg();
         }
@@ -236,13 +233,21 @@ impl PgInterval {
             let mut days = 0i64;
             let mut micros = 0i64;
             apply_unit(val, unit, &mut months, &mut days, &mut micros, raw)?;
-            return Ok(Self {
-                months: months as i32,
-                days: days as i32,
-                micros,
-            });
+            return Self::from_checked_parts(months, days, micros);
         }
         Self::parse(s)
+    }
+
+    fn from_checked_parts(months: i64, days: i64, micros: i64) -> SqlResult<Self> {
+        let months = i32::try_from(months)
+            .map_err(|_| SqlError::invalid_value("interval field value out of range"))?;
+        let days = i32::try_from(days)
+            .map_err(|_| SqlError::invalid_value("interval field value out of range"))?;
+        Ok(Self {
+            months,
+            days,
+            micros,
+        })
     }
 
     #[allow(clippy::should_implement_trait)]
@@ -333,7 +338,11 @@ impl PgInterval {
             "millisecond" | "milliseconds" => Ok(((self.micros % MICROS_PER_MIN) as f64) / 1_000.0),
             "microsecond" | "microseconds" => Ok((self.micros % MICROS_PER_MIN) as f64),
             "epoch" => {
-                let s = (self.months as f64) * 30.0 * 86_400.0
+                // PostgreSQL EXTRACT(EPOCH FROM interval): 1 full year = 365.25 days, remaining months = 30 days
+                let years = (self.months / 12) as f64;
+                let rem_months = (self.months % 12) as f64;
+                let s = years * 365.25 * 86_400.0
+                    + rem_months * 30.0 * 86_400.0
                     + (self.days as f64) * 86_400.0
                     + (self.micros as f64) / 1_000_000.0;
                 Ok(s)
@@ -426,6 +435,20 @@ impl PgInterval {
     }
 }
 
+impl PartialEq for PgInterval {
+    fn eq(&self, other: &Self) -> bool {
+        self.total_micros_for_cmp() == other.total_micros_for_cmp()
+    }
+}
+
+impl Eq for PgInterval {}
+
+impl Hash for PgInterval {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.total_micros_for_cmp().hash(state);
+    }
+}
+
 impl PartialOrd for PgInterval {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -489,8 +512,22 @@ fn parse_hms_micros(tok: &str) -> SqlResult<i64> {
     } else {
         0
     };
-    let total = h * MICROS_PER_HOUR + m * MICROS_PER_MIN + s_us;
-    Ok(if neg { -total } else { total })
+    let total = h
+        .checked_mul(MICROS_PER_HOUR)
+        .and_then(|v| {
+            m.checked_mul(MICROS_PER_MIN)
+                .and_then(|mv| v.checked_add(mv))
+        })
+        .and_then(|v| v.checked_add(s_us))
+        .ok_or_else(|| SqlError::invalid_value(format!("interval out of range: \"{tok}\"")))?;
+    let signed = if neg {
+        total
+            .checked_neg()
+            .ok_or_else(|| SqlError::invalid_value(format!("interval out of range: \"{tok}\"")))?
+    } else {
+        total
+    };
+    Ok(signed)
 }
 
 fn apply_unit(

@@ -296,8 +296,9 @@ pub fn sql_three_way_merge(
     }
 
     let conflict_keys: HashSet<Vec<u8>> = raw_conflicts.iter().map(|c| c.key.clone()).collect();
-    let mut wb =
-        WriteBatch::new(target).with_message(format!("SQL 3-way merge '{source}' into '{target}'"));
+    let mut wb = WriteBatch::new(target)
+        .with_second_parent(snap_src.commit_id())
+        .with_message(format!("SQL 3-way merge '{source}' into '{target}'"));
     let mut applied = 0usize;
     let mut schema_merges = 0usize;
     let mut column_merges = 0usize;

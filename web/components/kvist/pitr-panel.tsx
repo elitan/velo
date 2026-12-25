@@ -195,17 +195,14 @@ function Recovery({
             </p>
           </div>
           <div className="flex flex-wrap-reverse items-center gap-2 max-sm:w-full max-sm:[&>*]:w-full">
-            {/* The native engine always recovers to a new branch, whatever it is asked for. */}
-            {isNative ? null : (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => openDialog({ kind: "restore-in-place", source })}
-              >
-                <HistoryIcon />
-                Restore in place
-              </Button>
-            )}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => openDialog({ kind: "restore-in-place", source })}
+            >
+              <HistoryIcon />
+              Restore in place
+            </Button>
             <Button size="sm" onClick={() => openDialog({ kind: "recover-to-branch", source })}>
               <GitBranchPlusIcon />
               Branch from this moment

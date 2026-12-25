@@ -1,7 +1,8 @@
 use std::time::Duration;
 
-use kvist_engine::{
-    execute_sql, get_table_rows, is_mutating_sql, list_databases, list_schemas, list_tables,
+use kvist_db::{
+    execute_sql_at_commit, get_table_rows, is_mutating_sql, list_databases, list_schemas,
+    list_tables,
 };
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 
@@ -108,7 +109,7 @@ pub async fn run_sql(ctx: Ctx<AppState>, input: RunSqlInput) -> RpcResult<RunSql
         .map_err(map_kvist_err)?;
     let db = input.database.as_deref().unwrap_or("postgres");
 
-    let result = execute_sql(port, db, sql, Duration::from_secs(30))
+    let result = execute_sql_at_commit(port, db, sql, input.as_of_commit, Duration::from_secs(30))
         .await
         .map_err(map_kvist_err)?;
     if !result.command.starts_with("SELECT")
