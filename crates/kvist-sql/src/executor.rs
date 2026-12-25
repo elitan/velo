@@ -36,8 +36,15 @@ use crate::vectorized::{AggState, GroupKey, HashableValue, JoinKeys, vectorized_
 
 mod ddl;
 mod fast;
+mod select;
+mod windows;
 
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
+use select::{
+    Grouping, OutputPlan, SortKey, check_unambiguous, collect_aggregates, collect_windows,
+    contains_aggregate, contains_window, merge_using_columns, resolve_group_by, rewrite_aggregates,
+    rewrite_windows, star_columns,
+};
 
 /// Results of `WITH` queries by lower-case name.
 type CteMap = HashMap<String, (Vec<ColumnInfo>, Vec<Vec<Value>>)>;
@@ -79,7 +86,9 @@ impl QueryResult {
     }
 }
 
-type OverlayMap = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+/// `None` for a deleted key.
+type OverlayValue = Option<Vec<u8>>;
+type OverlayMap = BTreeMap<Vec<u8>, OverlayValue>;
 type ReadRangeList = Vec<(Option<Vec<u8>>, Option<Vec<u8>>)>;
 type OuterScopeStack = Vec<(Vec<(Option<String>, String)>, Vec<Value>)>;
 
@@ -435,6 +444,10 @@ struct StatementState {
     snapshot: Option<(Arc<ReadSnapshot>, u64)>,
     /// Catalog version of a cached schema used before `snapshot` was taken.
     cat_ver: Option<u64>,
+    /// What the statement replaced in the overlay of the open transaction, in this order.
+    replaced: Vec<(Vec<u8>, Option<OverlayValue>)>,
+    /// What it added to `schema_deps` of the open transaction.
+    new_deps: Vec<Vec<u8>>,
 }
 
 /// Interactive SQL session bound to one branch of a `KvistStore` and an isolated database.
@@ -902,9 +915,13 @@ impl Session {
         // Pin SQL `NOW()` / `CURRENT_DATE` to the commit timestamp when time-traveling!
         let _now_guard = pin_now_us(self.effective_pinned_now_us());
         self.start_interrupt()?;
+        let staged = self.tx.as_ref().map_or(0, |tx| tx.staged.len());
         let mut attempt = 0;
         let res = loop {
             attempt += 1;
+            if attempt > 1 {
+                self.undo_statement(staged);
+            }
             self.subquery_cache.get_mut().clear();
             self.retry.set(false);
             self.needs_ctid.set(false);
@@ -934,6 +951,23 @@ impl Session {
             self.fail_transaction();
         }
         res
+    }
+
+    /// Take back what the running statement added to the open transaction, except for row locks.
+    /// There were `staged` write sets before it.
+    fn undo_statement(&mut self, staged: usize) {
+        let Some(tx) = &mut self.tx else { return };
+        let done = self.statement.get_mut();
+        for (key, old) in done.replaced.drain(..).rev() {
+            match old {
+                Some(old) => tx.overlay.insert(key, old),
+                None => tx.overlay.remove(&key),
+            };
+        }
+        for key in done.new_deps.drain(..) {
+            tx.schema_deps.remove(&key);
+        }
+        tx.staged.truncate(staged);
     }
 
     /// From now on, the running statement can be cancelled or time out.
@@ -1565,6 +1599,7 @@ impl Session {
             let key = [db_prefix, key].concat();
             if !tx.schema_deps.contains_key(&key) {
                 let seen = tx.snapshot.kv_get(&key)?;
+                self.statement.get_mut().new_deps.push(key.clone());
                 tx.schema_deps.insert(key, seen);
             }
         }
@@ -1587,11 +1622,14 @@ impl Session {
                 return Err(SqlError::serialization_failure());
             }
         }
+        let replaced = &mut self.statement.get_mut().replaced;
         for op in batch.into_ops() {
-            match op {
-                KvOp::Put { key, value } => tx.overlay.insert(key, Some(value)),
-                KvOp::Delete { key } => tx.overlay.insert(key, None),
+            let (key, value) = match op {
+                KvOp::Put { key, value } => (key, Some(value)),
+                KvOp::Delete { key } => (key, None),
             };
+            let old = tx.overlay.insert(key.clone(), value);
+            replaced.push((key, old));
         }
         tx.staged.push(ws);
         Ok(())
@@ -3242,63 +3280,81 @@ impl Session {
         }
         let (lim_val, off_val) = self.limit_and_offset(query, params)?;
 
-        let (cols, mut rows, pre_order_bindings) = self.exec_set_expr(
-            &query.body,
+        let plan = OutputPlan::new(&query.body, &query.order_by)?;
+        let rewritten = plan.rewrite(&query.body);
+        let limit_hint =
+            (lim_val.map(|l| l.saturating_add(off_val))).filter(|_| plan.distinct_on.is_empty());
+        let (mut cols, mut rows, pre_order_bindings) = self.exec_set_expr(
+            rewritten.as_ref().unwrap_or(&query.body),
             params,
             ctes,
             &query.order_by,
-            lim_val.map(|l| l.saturating_add(off_val)),
+            limit_hint,
         )?;
+        let width = cols.len().saturating_sub(plan.hidden.len());
+        if !cols.is_empty() {
+            plan.check_width(width)?;
+        }
+        let key_column = |key: &SortKey| match key {
+            SortKey::Column(i) => Some(*i),
+            SortKey::Hidden(i) => Some(width + i),
+            SortKey::Expr => None,
+        };
 
-        // Apply ORDER BY
-        if !query.order_by.is_empty() {
-            let order_keys = rows
-                .iter()
-                .enumerate()
-                .map(|(ridx, proj_row)| {
-                    // Try evaluating ORDER BY against output columns first (for aliases/ordinal),
-                    // falling back to pre-projection table columns!
-                    let mut names: Vec<(Option<String>, String)> =
-                        cols.iter().map(|c| (None, c.name.clone())).collect();
-                    let mut vals = proj_row.clone();
-                    if let Some((pre_names, pre_rows)) = &pre_order_bindings
-                        && let Some(pr) = pre_rows.get(ridx)
+        if !plan.sort.is_empty() {
+            // Names in expressions refer to output columns first, then to those of the tables.
+            let mut names: Vec<(Option<String>, String)> =
+                cols.iter().map(|c| (None, c.name.clone())).collect();
+            if let Some((pre_names, _)) = &pre_order_bindings {
+                names.extend_from_slice(pre_names);
+            }
+            let has_exprs = plan.sort.contains(&SortKey::Expr);
+            let mut keyed = Vec::with_capacity(rows.len());
+            for (ridx, row) in rows.into_iter().enumerate() {
+                let mut vals = Vec::new();
+                if has_exprs {
+                    vals.extend_from_slice(&row);
+                    if let Some((_, pre_rows)) = &pre_order_bindings
+                        && let Some(pre) = pre_rows.get(ridx)
                     {
-                        names.extend_from_slice(pre_names);
-                        vals.extend_from_slice(pr);
-                    }
-                    let env = RowEnv {
-                        col_names: &names,
-                        values: &vals,
-                        params,
-                        active_branch: &self.branch,
-                    };
-                    let mut keys = Vec::with_capacity(query.order_by.len());
-                    for ob in &query.order_by {
-                        if let Expr::Literal(Value::Int64(ord)) = &ob.expr {
-                            let idx = (*ord - 1) as usize;
-                            keys.push(proj_row.get(idx).cloned().unwrap_or(Value::Null));
-                        } else {
-                            keys.push(self.eval_expr_full(&ob.expr, &env, ctes)?);
-                        }
-                    }
-                    Ok(keys)
-                })
-                .collect::<SqlResult<Vec<Vec<Value>>>>()?;
-
-            let mut indexed: Vec<(usize, Vec<Value>)> = rows.into_iter().enumerate().collect();
-            indexed.sort_by(|(ia, _), (ib, _)| {
-                for (k_i, ob) in query.order_by.iter().enumerate() {
-                    let va = &order_keys[*ia][k_i];
-                    let vb = &order_keys[*ib][k_i];
-                    let cmp = compare_order_values(va, vb, ob.asc, ob.nulls_first);
-                    if cmp != Ordering::Equal {
-                        return cmp;
+                        vals.extend_from_slice(pre);
                     }
                 }
-                Ordering::Equal
+                let env = RowEnv {
+                    col_names: &names,
+                    values: &vals,
+                    params,
+                    active_branch: &self.branch,
+                };
+                let mut keys = Vec::with_capacity(plan.sort.len());
+                for (key, ob) in plan.sort.iter().zip(&query.order_by) {
+                    keys.push(match key_column(key) {
+                        Some(i) => row.get(i).cloned().unwrap_or(Value::Null),
+                        None => self.eval_expr_full(&ob.expr, &env, ctes)?,
+                    });
+                }
+                keyed.push((keys, row));
+            }
+            keyed.sort_by(|(a, _), (b, _)| {
+                (query.order_by.iter().enumerate())
+                    .map(|(i, ob)| compare_order_values(&a[i], &b[i], ob.asc, ob.nulls_first))
+                    .find(|c| c.is_ne())
+                    .unwrap_or(Ordering::Equal)
             });
-            rows = indexed.into_iter().map(|(_, r)| r).collect();
+            rows = keyed.into_iter().map(|(_, row)| row).collect();
+        }
+
+        if !plan.distinct_on.is_empty() {
+            let mut seen: HashSet<GroupKey> = HashSet::new();
+            let keys: Vec<usize> = plan.distinct_on.iter().filter_map(key_column).collect();
+            rows.retain(|row| {
+                let key = keys.iter().map(|&i| HashableValue::from_value(&row[i]));
+                seen.insert(GroupKey(key.collect()))
+            });
+        }
+        if !plan.hidden.is_empty() {
+            cols.truncate(width);
+            rows.iter_mut().for_each(|row| row.truncate(width));
         }
 
         // Apply OFFSET & LIMIT
@@ -3429,6 +3485,7 @@ impl Session {
         sel: &SelectStmt,
         params: &[Value],
         ctes: &CteMap,
+        order_by: &[OrderByExpr],
     ) -> SqlResult<
         Option<(
             Vec<ColumnInfo>,
@@ -3496,6 +3553,17 @@ impl Session {
             .collect();
         let col_types: Vec<DataType> = schema.columns.iter().map(|c| c.data_type.clone()).collect();
 
+        // The general path reports errors, and knows about columns that depend on the primary key.
+        let Ok(group_by) = resolve_group_by(sel, &col_bindings) else {
+            return Ok(None);
+        };
+        if (Grouping::new(&group_by, &col_bindings))
+            .check_output(&sel.projection, order_by)
+            .is_err()
+        {
+            return Ok(None);
+        }
+
         // Collect aggregate expressions and compile WHERE, GROUP BY, and AGG args!
         let mut agg_exprs: Vec<Expr> = Vec::new();
         for item in &sel.projection {
@@ -3515,8 +3583,8 @@ impl Session {
             }
             None => None,
         };
-        let mut group_c = Vec::with_capacity(sel.group_by.len());
-        for ge in &sel.group_by {
+        let mut group_c = Vec::with_capacity(group_by.len());
+        for ge in &group_by {
             let Some(c) = compile_expr(ge, &col_bindings, params) else {
                 return Ok(None);
             };
@@ -3995,7 +4063,7 @@ impl Session {
             );
         if !has_outer
             && has_aggs_early
-            && let Some(fast) = self.try_streaming_single_table_agg(sel, params, ctes)?
+            && let Some(fast) = self.try_streaming_single_table_agg(sel, params, ctes, order_by)?
         {
             return Ok(fast);
         }
@@ -4143,6 +4211,19 @@ impl Session {
             (names, types, cur_rows)
         };
 
+        if !sel.joins.is_empty() {
+            let items = sel.projection.iter().filter_map(|i| match i {
+                SelectItem::Expr { expr, .. } => Some(expr),
+                _ => None,
+            });
+            for e in (items.chain(&sel.where_clause))
+                .chain(&sel.group_by)
+                .chain(&sel.having)
+            {
+                check_unambiguous(e, &col_bindings)?;
+            }
+        }
+
         // 2. Apply any remaining (unpushed) WHERE conjuncts (compiled when possible!)
         let remaining_preds: Vec<&Expr> = conjuncts
             .iter()
@@ -4214,8 +4295,11 @@ impl Session {
             );
 
         if has_aggs {
+            let group_by = resolve_group_by(sel, &col_bindings)?;
+            self.check_grouping(sel, &group_by, &col_bindings, order_by, ctes)?;
             let (out_cols, out_rows, group_samples) = self.exec_vectorized_aggregation(
                 sel,
+                &group_by,
                 &col_bindings,
                 &col_types,
                 &rows,
@@ -4353,6 +4437,9 @@ impl Session {
         names.extend(rnames);
         types.extend(rtypes);
 
+        if let Some(on) = &join.on {
+            check_unambiguous(on, &names)?;
+        }
         if !used_hash_join {
             cur_rows = self.nested_loop_join(
                 &cur_rows,
@@ -4366,7 +4453,11 @@ impl Session {
                 ctes,
             )?;
         }
-        Ok((names, types, cur_rows))
+        let joined = (names, types, cur_rows);
+        Ok(match join.using.is_empty() {
+            true => joined,
+            false => merge_using_columns(joined, join, lwidth),
+        })
     }
 
     fn scan_from_and_joins(
@@ -4417,6 +4508,11 @@ impl Session {
         Vec<DataType>,
         Vec<Vec<Value>>,
     )> {
+        if !join.using.is_empty() {
+            return Err(SqlError::feature_not_supported(
+                "JOIN LATERAL ... USING: use ON",
+            ));
+        }
         let lwidth = left_names.len();
         let mut right_names: Option<Vec<(Option<String>, String)>> = None;
         let mut right_types: Option<Vec<DataType>> = None;
@@ -4934,10 +5030,10 @@ impl Session {
                 negated,
             } => {
                 let v = self.eval_expr_full(expr, env, ctes)?;
-                if v.is_null() {
+                let qr = self.exec_subquery(subquery, env, ctes)?;
+                if v.is_null() && !qr.rows.is_empty() {
                     return Ok(Value::Null);
                 }
-                let qr = self.exec_subquery(subquery, env, ctes)?;
                 let mut saw_null = false;
                 for r in &qr.rows {
                     let item = r.first().cloned().unwrap_or(Value::Null);
@@ -5458,10 +5554,40 @@ impl Session {
         }
     }
 
-    #[allow(clippy::type_complexity)]
+    /// Fails if the query uses columns that can differ within a group.
+    fn check_grouping(
+        &self,
+        sel: &SelectStmt,
+        group_by: &[Expr],
+        bindings: &[(Option<String>, String)],
+        order_by: &[OrderByExpr],
+        ctes: &CteMap,
+    ) -> SqlResult<()> {
+        let mut grouping = Grouping::new(group_by, bindings);
+        for tf in sel.from.iter().chain(sel.joins.iter().map(|j| &j.right)) {
+            if let TableFactor::Table {
+                schema,
+                name,
+                alias,
+                ..
+            } = tf
+                && !(schema.is_none() && ctes.contains_key(&name.to_ascii_lowercase()))
+                && let Some(table) = self.resolve_table_cached(schema.as_deref(), name)?
+            {
+                grouping.add_table(alias.as_ref().unwrap_or(name), &table);
+            }
+        }
+        if let Some(h) = &sel.having {
+            grouping.check(h)?;
+        }
+        grouping.check_output(&sel.projection, order_by)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn exec_vectorized_aggregation(
         &self,
         sel: &SelectStmt,
+        group_by: &[Expr],
         col_bindings: &[(Option<String>, String)],
         col_types: &[DataType],
         rows: &[Vec<Value>],
@@ -5501,7 +5627,7 @@ impl Session {
         let compiled_groups: Option<Vec<CompiledExpr>> = if has_special_agg {
             None
         } else {
-            sel.group_by
+            group_by
                 .iter()
                 .map(|ge| compile_expr(ge, col_bindings, params))
                 .collect()
@@ -5573,8 +5699,8 @@ impl Session {
                     params,
                     active_branch: &self.branch,
                 };
-                let mut gvals = Vec::with_capacity(sel.group_by.len());
-                for ge in &sel.group_by {
+                let mut gvals = Vec::with_capacity(group_by.len());
+                for ge in group_by {
                     gvals.push(self.eval_expr_full(ge, &env, ctes)?);
                 }
                 let gkey = GroupKey(gvals.iter().map(HashableValue::from_value).collect());
@@ -5725,12 +5851,9 @@ impl Session {
             for (p_idx, item) in sel.projection.iter().enumerate() {
                 match item {
                     SelectItem::Wildcard => {
-                        for (i, (_, cname)) in col_bindings.iter().enumerate() {
-                            if cname == "ctid" {
-                                continue;
-                            }
+                        for i in star_columns(col_bindings) {
                             cols_meta.push(ColumnInfo {
-                                name: cname.clone(),
+                                name: col_bindings[i].1.clone(),
                                 data_type: col_types[i].clone(),
                             });
                             proj_row.push(ext_vals[i].clone());
@@ -5807,166 +5930,22 @@ impl Session {
             }
         }
 
-        let mut win_columns: Vec<Vec<Value>> = Vec::with_capacity(win_exprs.len());
-        for we in &win_exprs {
-            let Expr::Function {
-                name,
-                args,
-                over: Some(spec),
-                ..
-            } = we
-            else {
-                win_columns.push(vec![Value::Null; rows.len()]);
-                continue;
-            };
-
-            // Partition row indices
-            let mut partitions: HashMap<GroupKey, Vec<usize>> = HashMap::new();
-            for (ridx, r) in rows.iter().enumerate() {
-                let env = RowEnv {
-                    col_names: col_bindings,
-                    values: r,
-                    params,
-                    active_branch: &self.branch,
-                };
-                let mut pkeys = Vec::with_capacity(spec.partition_by.len());
-                for pe in &spec.partition_by {
-                    pkeys.push(HashableValue::from_value(&eval_expr(pe, &env)?));
-                }
-                partitions.entry(GroupKey(pkeys)).or_default().push(ridx);
-            }
-
-            let mut results = vec![Value::Null; rows.len()];
-            for mut indices in partitions.into_values() {
-                // Sort partition by ORDER BY
-                let mut sort_keys: HashMap<usize, Vec<Value>> = HashMap::new();
-                if !spec.order_by.is_empty() {
-                    for &ri in &indices {
-                        let env = RowEnv {
-                            col_names: col_bindings,
-                            values: &rows[ri],
-                            params,
-                            active_branch: &self.branch,
-                        };
-                        let mut ks = Vec::with_capacity(spec.order_by.len());
-                        for ob in &spec.order_by {
-                            ks.push(eval_expr(&ob.expr, &env)?);
-                        }
-                        sort_keys.insert(ri, ks);
-                    }
-                    indices.sort_by(|a, b| {
-                        let ka = &sort_keys[a];
-                        let kb = &sort_keys[b];
-                        for (i, ob) in spec.order_by.iter().enumerate() {
-                            let c = compare_order_values(&ka[i], &kb[i], ob.asc, ob.nulls_first);
-                            if c != Ordering::Equal {
-                                return c;
-                            }
-                        }
-                        Ordering::Equal
-                    });
-                }
-
-                let fname = name.to_ascii_lowercase();
-                let eval_arg0 = |ri: usize| -> SqlResult<Value> {
-                    if let Some(a0) = args.first()
-                        && !matches!(a0, Expr::Wildcard)
-                    {
-                        let env = RowEnv {
-                            col_names: col_bindings,
-                            values: &rows[ri],
-                            params,
-                            active_branch: &self.branch,
-                        };
-                        eval_expr(a0, &env)
-                    } else {
-                        Ok(Value::Int64(1))
-                    }
-                };
-
-                match fname.as_str() {
-                    "row_number" => {
-                        for (pos, &ri) in indices.iter().enumerate() {
-                            results[ri] = Value::Int64((pos + 1) as i64);
-                        }
-                    }
-                    "rank" | "dense_rank" => {
-                        let is_dense = fname == "dense_rank";
-                        let mut cur_rank = 1i64;
-                        for (pos, &ri) in indices.iter().enumerate() {
-                            if pos > 0 && !spec.order_by.is_empty() {
-                                let prev = &sort_keys[&indices[pos - 1]];
-                                let curr = &sort_keys[&ri];
-                                if prev != curr {
-                                    cur_rank = if is_dense {
-                                        cur_rank + 1
-                                    } else {
-                                        (pos + 1) as i64
-                                    };
-                                }
-                            }
-                            results[ri] = Value::Int64(cur_rank);
-                        }
-                    }
-                    "lag" | "lead" => {
-                        let offset = args
-                            .get(1)
-                            .and_then(|e| {
-                                eval_expr(e, &RowEnv::empty(params, &self.branch))
-                                    .ok()
-                                    .and_then(|v| v.as_i64().ok().flatten())
-                            })
-                            .unwrap_or(1) as isize;
-                        for (pos, &ri) in indices.iter().enumerate() {
-                            let target = if fname == "lag" {
-                                pos as isize - offset
-                            } else {
-                                pos as isize + offset
-                            };
-                            if target >= 0 && (target as usize) < indices.len() {
-                                results[ri] = eval_arg0(indices[target as usize])?;
-                            } else {
-                                results[ri] = Value::Null;
-                            }
-                        }
-                    }
-                    _ => {
-                        // Aggregate window function (running if ORDER BY present, whole-partition otherwise)
-                        if spec.order_by.is_empty() {
-                            let mut st = AggState::new(&fname, false, None)
-                                .unwrap_or(AggState::CountStar(0));
-                            for &ri in &indices {
-                                st.update(&eval_arg0(ri)?);
-                            }
-                            let val = st.finalize();
-                            for &ri in &indices {
-                                results[ri] = val.clone();
-                            }
-                        } else {
-                            let mut st = AggState::new(&fname, false, None)
-                                .unwrap_or(AggState::CountStar(0));
-                            for &ri in &indices {
-                                st.update(&eval_arg0(ri)?);
-                                results[ri] = st.clone().finalize();
-                            }
-                        }
-                    }
-                }
-            }
-            win_columns.push(results);
-        }
+        let win_columns = (win_exprs.iter())
+            .map(|w| self.eval_window(w, col_bindings, rows, params))
+            .collect::<SqlResult<Vec<_>>>()?;
 
         // Now project using `__win_<i>` placeholders
         let mut ext_names = col_bindings.to_vec();
         let mut ext_types = col_types.to_vec();
         for (i, wcol) in win_columns.iter().enumerate() {
             ext_names.push((None, format!("__win_{i}")));
-            ext_types.push(
-                wcol.iter()
-                    .find(|v| !v.is_null())
-                    .map(|v| v.data_type())
-                    .unwrap_or(DataType::Int8),
-            );
+            let sample = wcol.iter().find(|v| !v.is_null()).unwrap_or(&Value::Null);
+            ext_types.push(infer_expr_type(
+                &win_exprs[i],
+                sample,
+                col_bindings,
+                col_types,
+            ));
         }
         let rewritten_proj: Vec<SelectItem> = sel
             .projection
@@ -6010,16 +5989,14 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
+        let star = star_columns(col_bindings);
         let mut out_cols = Vec::new();
         for (p_idx, item) in projection.iter().enumerate() {
             match item {
                 SelectItem::Wildcard => {
-                    for (i, (_, cname)) in col_bindings.iter().enumerate() {
-                        if cname == "ctid" {
-                            continue;
-                        }
+                    for &i in &star {
                         out_cols.push(ColumnInfo {
-                            name: cname.clone(),
+                            name: col_bindings[i].1.clone(),
                             data_type: col_types[i].clone(),
                         });
                     }
@@ -6083,11 +6060,7 @@ impl Session {
                 for item in projection {
                     match item {
                         SelectItem::Wildcard => {
-                            for (i, (_, cname)) in col_bindings.iter().enumerate() {
-                                if cname != "ctid" {
-                                    col_vals.push(Err(r[i].clone()));
-                                }
-                            }
+                            col_vals.extend(star.iter().map(|&i| Err(r[i].clone())));
                         }
                         SelectItem::QualifiedWildcard(q) => {
                             for (i, (tbl, cname)) in col_bindings.iter().enumerate() {
@@ -6186,11 +6159,7 @@ impl Session {
             for item in projection {
                 match item {
                     SelectItem::Wildcard => {
-                        for (i, (_, cname)) in col_bindings.iter().enumerate() {
-                            if cname != "ctid" {
-                                prow.push(r[i].clone());
-                            }
-                        }
+                        prow.extend(star.iter().map(|&i| r[i].clone()));
                     }
                     SelectItem::QualifiedWildcard(q) => {
                         for (i, (tbl, cname)) in col_bindings.iter().enumerate() {
@@ -7097,44 +7066,6 @@ fn is_agg_name(name: &str) -> bool {
     )
 }
 
-fn contains_aggregate(expr: &Expr) -> bool {
-    match expr {
-        Expr::Function {
-            name, args, over, ..
-        } => {
-            if over.is_none() && is_agg_name(name) {
-                return true;
-            }
-            args.iter().any(contains_aggregate)
-        }
-        Expr::Binary { left, right, .. } => contains_aggregate(left) || contains_aggregate(right),
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            contains_aggregate(expr)
-        }
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => {
-            operand.as_deref().is_some_and(contains_aggregate)
-                || when_then
-                    .iter()
-                    .any(|(w, t)| contains_aggregate(w) || contains_aggregate(t))
-                || else_expr.as_deref().is_some_and(contains_aggregate)
-        }
-        _ => false,
-    }
-}
-
-fn contains_window(expr: &Expr) -> bool {
-    match expr {
-        Expr::Function { over, args, .. } => over.is_some() || args.iter().any(contains_window),
-        Expr::Binary { left, right, .. } => contains_window(left) || contains_window(right),
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => contains_window(expr),
-        _ => false,
-    }
-}
-
 fn contains_subquery(expr: &Expr) -> bool {
     match expr {
         Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => true,
@@ -7183,148 +7114,6 @@ fn contains_subquery(expr: &Expr) -> bool {
                 || else_expr.as_deref().is_some_and(contains_subquery)
         }
         _ => false,
-    }
-}
-
-fn collect_aggregates(expr: &Expr, out: &mut Vec<Expr>) {
-    match expr {
-        Expr::Function {
-            name, over: None, ..
-        } if is_agg_name(name) => {
-            out.push(expr.clone());
-        }
-        Expr::Function { args, .. } => {
-            for a in args {
-                collect_aggregates(a, out);
-            }
-        }
-        Expr::Binary { left, right, .. } => {
-            collect_aggregates(left, out);
-            collect_aggregates(right, out);
-        }
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            collect_aggregates(expr, out);
-        }
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => {
-            if let Some(o) = operand {
-                collect_aggregates(o, out);
-            }
-            for (w, t) in when_then {
-                collect_aggregates(w, out);
-                collect_aggregates(t, out);
-            }
-            if let Some(el) = else_expr {
-                collect_aggregates(el, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn rewrite_aggregates(expr: &Expr, aggs: &[Expr]) -> Expr {
-    if let Some(idx) = aggs
-        .iter()
-        .position(|a| format!("{a:?}") == format!("{expr:?}"))
-    {
-        return Expr::Identifier(format!("__agg_{idx}"));
-    }
-    match expr {
-        Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(rewrite_aggregates(left, aggs)),
-            op: *op,
-            right: Box::new(rewrite_aggregates(right, aggs)),
-        },
-        Expr::Unary { op, expr } => Expr::Unary {
-            op: *op,
-            expr: Box::new(rewrite_aggregates(expr, aggs)),
-        },
-        Expr::Cast {
-            expr,
-            data_type,
-            numeric_precision,
-            numeric_scale,
-        } => Expr::Cast {
-            expr: Box::new(rewrite_aggregates(expr, aggs)),
-            data_type: data_type.clone(),
-            numeric_precision: *numeric_precision,
-            numeric_scale: *numeric_scale,
-        },
-        Expr::Function {
-            name,
-            args,
-            distinct,
-            over,
-            filter,
-            order_by,
-        } => Expr::Function {
-            name: name.clone(),
-            args: args.iter().map(|a| rewrite_aggregates(a, aggs)).collect(),
-            distinct: *distinct,
-            over: over.clone(),
-            filter: filter.clone(),
-            order_by: order_by.clone(),
-        },
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => Expr::Case {
-            operand: operand
-                .as_ref()
-                .map(|o| Box::new(rewrite_aggregates(o, aggs))),
-            when_then: when_then
-                .iter()
-                .map(|(w, t)| (rewrite_aggregates(w, aggs), rewrite_aggregates(t, aggs)))
-                .collect(),
-            else_expr: else_expr
-                .as_ref()
-                .map(|e| Box::new(rewrite_aggregates(e, aggs))),
-        },
-        other => other.clone(),
-    }
-}
-
-fn collect_windows(expr: &Expr, out: &mut Vec<Expr>) {
-    match expr {
-        Expr::Function { over: Some(_), .. } => out.push(expr.clone()),
-        Expr::Binary { left, right, .. } => {
-            collect_windows(left, out);
-            collect_windows(right, out);
-        }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => collect_windows(expr, out),
-        _ => {}
-    }
-}
-
-fn rewrite_windows(expr: &Expr, wins: &[Expr]) -> Expr {
-    if let Some(idx) = wins
-        .iter()
-        .position(|w| format!("{w:?}") == format!("{expr:?}"))
-    {
-        return Expr::Identifier(format!("__win_{idx}"));
-    }
-    match expr {
-        Expr::Binary { left, op, right } => Expr::Binary {
-            left: Box::new(rewrite_windows(left, wins)),
-            op: *op,
-            right: Box::new(rewrite_windows(right, wins)),
-        },
-        Expr::Cast {
-            expr,
-            data_type,
-            numeric_precision,
-            numeric_scale,
-        } => Expr::Cast {
-            expr: Box::new(rewrite_windows(expr, wins)),
-            data_type: data_type.clone(),
-            numeric_precision: *numeric_precision,
-            numeric_scale: *numeric_scale,
-        },
-        other => other.clone(),
     }
 }
 
@@ -7467,6 +7256,7 @@ fn infer_expr_type(
             | "row_number"
             | "rank"
             | "dense_rank"
+            | "ntile"
             | "length"
             | "char_length"
             | "octet_length"
@@ -7488,7 +7278,14 @@ fn infer_expr_type(
                 Some(other) => other,
                 None => DataType::Text,
             },
-            "avg" | "bm25_score" | "round" | "sqrt" => DataType::Float8,
+            "first_value" | "last_value" | "nth_value" | "lag" | "lead" | "min" | "max" => args
+                .first()
+                .map(|a| infer_expr_type(a, &Value::Null, bindings, types))
+                .unwrap_or(DataType::Text),
+            "sum" => DataType::Int8,
+            "avg" | "bm25_score" | "round" | "sqrt" | "percent_rank" | "cume_dist" => {
+                DataType::Float8
+            }
             "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg"
             | "json_build_object" | "jsonb_build_object" | "json_build_array"
             | "jsonb_build_array" | "to_json" | "to_jsonb" | "row_to_json" => DataType::Jsonb,

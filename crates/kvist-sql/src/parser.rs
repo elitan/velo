@@ -2807,6 +2807,69 @@ impl Parser {
         }
     }
 
+    fn parse_window_frame(&mut self) -> SqlResult<Option<Box<WindowFrame>>> {
+        let by_rows = self.eat_kw("ROWS");
+        if !by_rows && !self.eat_kw("RANGE") {
+            if self.is_kw("GROUPS") {
+                return Err(SqlError::feature_not_supported("GROUPS in a window frame"));
+            }
+            return Ok(None);
+        }
+        let (start, end) = if self.eat_kw("BETWEEN") {
+            let start = self.parse_frame_bound(by_rows)?;
+            self.expect_kw("AND")?;
+            (start, self.parse_frame_bound(by_rows)?)
+        } else {
+            (self.parse_frame_bound(by_rows)?, FrameBound::CurrentRow)
+        };
+        let order = |b: &FrameBound| match b {
+            FrameBound::UnboundedPreceding => 0,
+            FrameBound::Preceding(_) => 1,
+            FrameBound::CurrentRow => 2,
+            FrameBound::Following(_) => 3,
+            FrameBound::UnboundedFollowing => 4,
+        };
+        if order(&start) == 4 || order(&end) == 0 || order(&start) > order(&end) {
+            return Err(SqlError::Pg {
+                code: "42P20",
+                message: "window frame ends before it starts".into(),
+            });
+        }
+        if self.is_kw("EXCLUDE") {
+            return Err(SqlError::feature_not_supported("EXCLUDE in a window frame"));
+        }
+        Ok(Some(Box::new(WindowFrame {
+            by_rows,
+            start,
+            end,
+        })))
+    }
+
+    fn parse_frame_bound(&mut self, by_rows: bool) -> SqlResult<FrameBound> {
+        if self.eat_kw("CURRENT") {
+            self.expect_kw("ROW")?;
+            return Ok(FrameBound::CurrentRow);
+        }
+        if self.eat_kw("UNBOUNDED") {
+            if self.eat_kw("PRECEDING") {
+                return Ok(FrameBound::UnboundedPreceding);
+            }
+            self.expect_kw("FOLLOWING")?;
+            return Ok(FrameBound::UnboundedFollowing);
+        }
+        if !by_rows {
+            return Err(SqlError::feature_not_supported(
+                "RANGE with an offset in a window frame",
+            ));
+        }
+        let offset = Box::new(self.parse_expr()?);
+        if self.eat_kw("PRECEDING") {
+            return Ok(FrameBound::Preceding(offset));
+        }
+        self.expect_kw("FOLLOWING")?;
+        Ok(FrameBound::Following(offset))
+    }
+
     fn parse_function_call(&mut self, name: String) -> SqlResult<Expr> {
         let mut distinct = false;
         let mut args = Vec::new();
@@ -2862,14 +2925,12 @@ impl Parser {
                 self.expect_kw("BY")?;
                 win_order_by = self.parse_order_by_list()?;
             }
-            // Consume optional ROWS/RANGE frame clauses
-            while !matches!(self.peek(), Token::RParen | Token::Eof) {
-                self.next();
-            }
+            let frame = self.parse_window_frame()?;
             self.expect(&Token::RParen)?;
             Some(WindowSpec {
                 partition_by,
                 order_by: win_order_by,
+                frame,
             })
         } else {
             None

@@ -948,7 +948,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         }
         "abs" => match eval_arg(args, 0, env)? {
             Value::Null => Ok(Value::Null),
-            Value::Int64(i) => Ok(Value::Int64(i.abs())),
+            Value::Int64(i) => (i.checked_abs().map(Value::Int64)).ok_or_else(int_range),
             Value::Numeric(n) => Ok(Value::Numeric(n.abs())),
             Value::Float64(f) => Ok(Value::Float64(f.abs())),
             other => Ok(Value::Float64(other.as_f64()?.unwrap_or(0.0).abs())),
@@ -1537,13 +1537,16 @@ pub fn sql_like(text: &str, pattern: &str, case_insensitive: bool) -> bool {
     let mut star_ti = 0usize;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
-            ti += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '%' {
+        // `\` takes the next character literally.
+        let escaped = p.get(pi) == Some(&'\\');
+        let wanted = p.get(pi + usize::from(escaped));
+        if !escaped && wanted == Some(&'%') {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
+        } else if (!escaped && wanted == Some(&'_')) || wanted == Some(&t[ti]) {
+            ti += 1;
+            pi += 1 + usize::from(escaped);
         } else if let Some(sp) = star_pi {
             pi = sp + 1;
             star_ti += 1;

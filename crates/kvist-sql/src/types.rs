@@ -500,14 +500,14 @@ impl Value {
         match (self, other) {
             (Self::Bool(a), Self::Bool(b)) => Some(a.cmp(b)),
             (Self::Int64(a), Self::Int64(b)) => Some(a.cmp(b)),
-            (Self::Float64(a), Self::Float64(b)) => a.partial_cmp(b),
-            (Self::Int64(a), Self::Float64(b)) => (*a as f64).partial_cmp(b),
-            (Self::Float64(a), Self::Int64(b)) => a.partial_cmp(&(*b as f64)),
+            (Self::Float64(a), Self::Float64(b)) => Some(cmp_f64(*a, *b)),
+            (Self::Int64(a), Self::Float64(b)) => Some(cmp_f64(*a as f64, *b)),
+            (Self::Float64(a), Self::Int64(b)) => Some(cmp_f64(*a, *b as f64)),
             (Self::Numeric(a), Self::Numeric(b)) => Some(a.cmp(b)),
             (Self::Numeric(a), Self::Int64(b)) => Some(a.cmp(&PgNumeric::from_i64(*b))),
             (Self::Int64(a), Self::Numeric(b)) => Some(PgNumeric::from_i64(*a).cmp(b)),
-            (Self::Numeric(a), Self::Float64(b)) => a.to_f64().partial_cmp(b),
-            (Self::Float64(a), Self::Numeric(b)) => a.partial_cmp(&b.to_f64()),
+            (Self::Numeric(a), Self::Float64(b)) => Some(cmp_f64(a.to_f64(), *b)),
+            (Self::Float64(a), Self::Numeric(b)) => Some(cmp_f64(*a, b.to_f64())),
             (Self::Interval(a), Self::Interval(b)) => Some(a.cmp(b)),
             (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
             (Self::Bytea(a), Self::Bytea(b)) => Some(a.cmp(b)),
@@ -520,6 +520,11 @@ impl Value {
             _ => Some(self.to_pg_text().cmp(&other.to_pg_text())),
         }
     }
+}
+
+/// PostgreSQL's order: NaN equals itself and is larger than anything else.
+fn cmp_f64(a: f64, b: f64) -> Ordering {
+    (a.partial_cmp(&b)).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
 }
 
 impl Value {

@@ -404,3 +404,34 @@ fn commits_that_wait_for_locks_time_out() {
     run(&mut a, "COMMIT");
     assert_eq!(q(&mut b, "SELECT state FROM jobs WHERE id = 1"), "a");
 }
+
+/// A statement that runs again after losing a race used to keep what its first try had written.
+#[test]
+fn retried_statements_apply_their_writes_once() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(
+        &mut a,
+        "CREATE TABLE a (id INT PRIMARY KEY, n INT); INSERT INTO a VALUES (1, 0);
+         CREATE TABLE b (id INT PRIMARY KEY, n INT); INSERT INTO b VALUES (1, 0);
+         CREATE TABLE log (x INT);
+         BEGIN; UPDATE b SET n = n + 1 WHERE id = 1;",
+    );
+    std::thread::scope(|sc| {
+        let other = sc.spawn(move || {
+            run(
+                &mut b,
+                "BEGIN; INSERT INTO log VALUES (0); UPDATE a SET n = 10;
+                 WITH u AS (UPDATE a SET n = n + 1 WHERE id = 1 RETURNING n),
+                      l AS (INSERT INTO log VALUES (1) RETURNING x)
+                 UPDATE b SET n = b.n + 1 FROM u WHERE b.id = 1;
+                 COMMIT;",
+            );
+        });
+        sleep(ms(100));
+        run(&mut a, "COMMIT");
+        other.join().unwrap();
+    });
+    assert_eq!(q(&mut a, "SELECT a.n, b.n FROM a, b"), "11|2");
+    assert_eq!(q(&mut a, "SELECT x FROM log ORDER BY x"), "0;1");
+}

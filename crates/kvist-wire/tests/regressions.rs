@@ -505,3 +505,23 @@ async fn a_waiting_commit_can_be_cancelled() {
     assert_eq!(a.query("COMMIT").await, (None, b'I'));
     assert_eq!(values(&srv.store), "[[Int64(1)], [Int64(0)]]");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn joins_with_using_are_described_like_their_rows() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    let setup = "CREATE TABLE t (a INT, id INT); INSERT INTO t VALUES (5, 1);
+                 CREATE TABLE u (id INT, b TEXT); INSERT INTO u VALUES (1, 'x')";
+    assert_eq!(c.query(setup).await.0, None);
+    c.send(b'P', b"\0SELECT * FROM t JOIN u USING (id)\0\0\0")
+        .await;
+    c.send(b'B', b"\0\0\0\0\0\0\0\0").await;
+    c.send(b'D', b"P\0").await;
+    c.send(b'E', b"\0\0\0\0\0").await;
+    c.send(b'S', b"").await;
+    let msgs = c.until(b'Z').await;
+    let body = |kind: u8| &msgs.iter().find(|m| m.0 == kind).unwrap().1;
+    let columns = body(b'T');
+    assert_eq!(columns[..5], *b"\0\x03id\0");
+    assert_eq!(body(b'D')[..], *b"\0\x03\0\0\0\x011\0\0\0\x015\0\0\0\x01x");
+}

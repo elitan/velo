@@ -550,6 +550,25 @@ pub enum UnaryOp {
 pub struct WindowSpec {
     pub partition_by: Vec<Expr>,
     pub order_by: Vec<OrderByExpr>,
+    #[serde(default)]
+    pub frame: Option<Box<WindowFrame>>,
+}
+
+/// `ROWS BETWEEN start AND end`, or `RANGE`, where rows that sort the same belong together.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowFrame {
+    pub by_rows: bool,
+    pub start: FrameBound,
+    pub end: FrameBound,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FrameBound {
+    UnboundedPreceding,
+    Preceding(Box<Expr>),
+    CurrentRow,
+    Following(Box<Expr>),
+    UnboundedFollowing,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

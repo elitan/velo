@@ -832,3 +832,225 @@ fn savepoints_do_not_revive_a_failed_transaction() {
     run(&mut s, "COMMIT");
     assert_eq!(q(&mut s, "SELECT * FROM t"), "1");
 }
+
+/// Three rows in two groups and one without, plus a table with one matching row.
+const GROUPS: &str = "CREATE TABLE c (id INT PRIMARY KEY, grp TEXT, name TEXT, n INT);
+     INSERT INTO c VALUES (1, 'a', 'x', 5), (2, 'a', 'y', 5), (3, 'b', 'z', 7), (4, NULL, NULL, NULL);
+     CREATE TABLE o (id INT, tag TEXT); INSERT INTO o VALUES (1, 't'), (9, 'u');";
+
+/// Every expected result was checked against PostgreSQL 18; five digits or letters are an error.
+fn check_all(setup: &str, cases: &[(&str, &str)]) {
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, setup);
+    for (sql, want) in cases {
+        let is_code = want.len() == 5 && want.bytes().all(|b| b.is_ascii_alphanumeric());
+        let got = match is_code {
+            true => code(&mut s, sql).to_string(),
+            false => q(&mut s, sql),
+        };
+        assert_eq!(got, *want, "{sql}");
+    }
+}
+
+#[test]
+fn order_by_can_use_anything_the_query_computes() {
+    let cases = [
+        (
+            "SELECT grp, count(*) FROM c GROUP BY grp ORDER BY count(*) DESC, grp LIMIT 2",
+            "a|2;b|1",
+        ),
+        (
+            "SELECT max(id) FROM c GROUP BY grp ORDER BY sum(n) DESC NULLS LAST, max(id)",
+            "2;3;4",
+        ),
+        (
+            "SELECT id FROM c ORDER BY sum(id) OVER (ORDER BY id DESC)",
+            "4;3;2;1",
+        ),
+        (
+            "SELECT DISTINCT upper(name) FROM c WHERE id < 4 ORDER BY upper(name) DESC",
+            "Z;Y;X",
+        ),
+        (
+            "SELECT DISTINCT grp FROM c WHERE id < 4 ORDER BY c.grp",
+            "a;b",
+        ),
+        ("SELECT id AS name FROM c ORDER BY name DESC", "4;3;2;1"),
+        ("SELECT DISTINCT name FROM c ORDER BY id", "42P10"),
+        ("SELECT id FROM c ORDER BY 2", "42P10"),
+        ("SELECT id FROM c ORDER BY 0", "42P10"),
+        (
+            "SELECT id FROM c UNION SELECT id FROM o ORDER BY 2",
+            "42P10",
+        ),
+    ];
+    check_all(GROUPS, &cases);
+}
+
+#[test]
+fn distinct_on_keeps_the_first_row_in_order() {
+    let cases = [
+        (
+            "SELECT DISTINCT ON (grp) grp, id FROM c WHERE id < 4 ORDER BY grp, id DESC",
+            "a|2;b|3",
+        ),
+        (
+            "SELECT DISTINCT ON (grp) name FROM c WHERE id < 4 ORDER BY grp, id DESC",
+            "y;z",
+        ),
+        (
+            "SELECT DISTINCT ON (grp) * FROM c WHERE id < 4 ORDER BY grp, id DESC",
+            "2|a|y|5;3|b|z|7",
+        ),
+        (
+            "SELECT DISTINCT ON (1) grp, id FROM c ORDER BY 1, 2 DESC LIMIT 1",
+            "a|2",
+        ),
+        ("SELECT DISTINCT ON (grp) id FROM c ORDER BY id", "42P10"),
+    ];
+    check_all(GROUPS, &cases);
+}
+
+#[test]
+fn grouped_queries_only_return_what_is_the_same_in_a_group() {
+    let cases = [
+        (
+            "SELECT grp, count(*) FROM c WHERE id < 4 GROUP BY 1 ORDER BY 1",
+            "a|2;b|1",
+        ),
+        (
+            "SELECT upper(grp) u, count(*) FROM c WHERE id < 4 GROUP BY u ORDER BY u",
+            "A|2;B|1",
+        ),
+        (
+            "SELECT upper(c.grp) FROM c WHERE id < 4 GROUP BY upper(grp) ORDER BY 1",
+            "A;B",
+        ),
+        // Used to return NULL for the names.
+        (
+            "SELECT id, name FROM c WHERE id < 4 GROUP BY id ORDER BY id",
+            "1|x;2|y;3|z",
+        ),
+        (
+            "SELECT id, name, count(*) FROM c JOIN o USING (id) GROUP BY id",
+            "1|x|1",
+        ),
+        (
+            "SELECT grp FROM c GROUP BY grp HAVING count(*) IN (2, 3)",
+            "a",
+        ),
+        (
+            "SELECT id FROM c GROUP BY id ORDER BY name DESC NULLS LAST",
+            "3;2;1;4",
+        ),
+        ("SELECT grp, name FROM c GROUP BY grp", "42803"),
+        ("SELECT * FROM c GROUP BY grp", "42803"),
+        ("SELECT grp FROM c GROUP BY grp ORDER BY name", "42803"),
+        ("SELECT 1 FROM c GROUP BY grp HAVING name = 'x'", "42803"),
+        ("SELECT name, count(*) FROM c", "42803"),
+        ("SELECT count(*) FROM c GROUP BY 1", "42803"),
+        ("SELECT grp FROM c GROUP BY 2", "42P10"),
+    ];
+    check_all(GROUPS, &cases);
+}
+
+#[test]
+fn window_functions_follow_frames_and_peers() {
+    let cases = [
+        (
+            "first_value(name) OVER (PARTITION BY grp ORDER BY id DESC)",
+            "y;y;z",
+        ),
+        ("last_value(id) OVER (ORDER BY n)", "2;2;3"),
+        ("last_value(id) OVER ()", "3;3;3"),
+        ("coalesce(nth_value(id, 2) OVER (ORDER BY id), 0)", "0;2;2"),
+        ("ntile(2) OVER (ORDER BY id)", "1;1;2"),
+        ("ntile(5) OVER (ORDER BY id)", "1;2;3"),
+        ("lead(id, 2, -1) OVER (ORDER BY id)", "3;-1;-1"),
+        ("coalesce(lag(id) OVER (ORDER BY id), 0)", "0;1;2"),
+        ("sum(id) OVER (ORDER BY n)", "3;3;6"),
+        ("rank() OVER (ORDER BY n)", "1;1;3"),
+        ("dense_rank() OVER (ORDER BY n)", "1;1;2"),
+        ("percent_rank() OVER (ORDER BY n)", "0;0;1"),
+        ("count(*) FILTER (WHERE id > 1) OVER ()", "2;2;2"),
+        (
+            "sum(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)",
+            "3;6;5",
+        ),
+        (
+            "sum(id) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)",
+            "6;5;3",
+        ),
+        (
+            "count(*) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING)",
+            "0;0;1",
+        ),
+        ("count(*) OVER (ORDER BY id ROWS 1 PRECEDING)", "1;2;2"),
+        ("sum(id) OVER (ORDER BY id RANGE 1 PRECEDING)", "0A000"),
+        ("sum(id) OVER (ORDER BY id ROWS -1 PRECEDING)", "22013"),
+        (
+            "sum(id) OVER (ROWS BETWEEN CURRENT ROW AND 1 PRECEDING)",
+            "42P20",
+        ),
+        ("sum(DISTINCT id) OVER ()", "0A000"),
+        ("ntile(0) OVER ()", "22014"),
+        ("bogus(id) OVER ()", "42883"),
+    ];
+    let sql: Vec<_> = (cases.iter())
+        .map(|(f, want)| (format!("SELECT {f} FROM c WHERE id < 4 ORDER BY id"), *want))
+        .collect();
+    let cases: Vec<_> = sql.iter().map(|(sql, want)| (&**sql, *want)).collect();
+    check_all(GROUPS, &cases);
+}
+
+#[test]
+fn using_merges_the_columns() {
+    let ids = "SELECT id FROM c FULL JOIN o USING (id) ORDER BY id";
+    let cases = [
+        (ids, "1;2;3;4;9"),
+        ("SELECT * FROM c JOIN o USING (id)", "1|a|x|5|t"),
+        (
+            "SELECT id, tag FROM c RIGHT JOIN o USING (id) ORDER BY 1",
+            "1|t;9|u",
+        ),
+        (
+            "SELECT * FROM c x JOIN o USING (id) JOIN c z USING (id)",
+            "1|a|x|5|t|a|x|5",
+        ),
+        ("SELECT o.* FROM c JOIN o USING (id)", "1|t"),
+        ("SELECT id FROM c, o", "42702"),
+        ("SELECT 1 FROM c, o WHERE id = 1", "42702"),
+        ("SELECT 1 FROM c JOIN o ON id = 1", "42702"),
+    ];
+    check_all(GROUPS, &cases);
+}
+
+#[test]
+fn comparisons_match_postgres() {
+    let cases = [
+        (
+            "SELECT '50% off' LIKE '50%', '50% off' NOT LIKE '%f'",
+            "t|f",
+        ),
+        (
+            r"SELECT '50x' LIKE '50\%', '50%' LIKE '50\%', 'a_b' LIKE 'a\_b', 'acb' LIKE 'a\_b'",
+            "f|t|t|f",
+        ),
+        (
+            "SELECT id FROM c WHERE n NOT IN (SELECT id FROM o WHERE false) ORDER BY id",
+            "1;2;3;4",
+        ),
+        ("SELECT NULL::int IN (SELECT id FROM o) IS NULL", "t"),
+        (
+            "SELECT 'NaN'::float8 = 'NaN'::float8, 'NaN'::float8 > 1e300",
+            "t|t",
+        ),
+        (
+            "SELECT x FROM (VALUES ('NaN'::float8), (2), (1.5)) v(x) ORDER BY x",
+            "1.5;2;NaN",
+        ),
+        ("SELECT abs((-9223372036854775808)::bigint)", "22003"),
+    ];
+    check_all(GROUPS, &cases);
+}

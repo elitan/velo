@@ -2323,92 +2323,107 @@ fn describe_query_columns(
                     prefix: &db_pref,
                 };
                 let mut tbl_cols: Vec<(String, DataType)> = Vec::new();
-                let mut push_factor = |tf: &TableFactor| match tf {
-                    TableFactor::Table { schema, name, .. } => {
-                        if schema.is_none()
-                            && let Some(cc) = cte_schemas.get(&name.to_ascii_lowercase())
-                        {
-                            for c in cc {
-                                tbl_cols.push((c.name.clone(), c.data_type.clone()));
-                            }
-                        } else if let Ok(Some(vt)) = kvist_sql::pg_catalog::resolve_virtual_table(
-                            &scoped,
-                            snap,
-                            schema.as_deref(),
-                            name,
-                            session.database(),
-                        ) {
-                            for c in vt.columns {
-                                tbl_cols.push((c.name, c.data_type));
-                            }
-                        } else if let Ok(Some(t)) =
-                            session.resolve_table_cached(schema.as_deref(), name)
-                        {
-                            for c in &t.columns {
-                                tbl_cols.push((c.name.clone(), c.data_type.clone()));
-                            }
-                        }
-                    }
-                    TableFactor::Subquery {
-                        query: sq,
-                        col_aliases,
-                        ..
-                    } => {
-                        let scols = describe_query_columns(session, snap, sq);
-                        for (i, c) in scols.into_iter().enumerate() {
-                            let cname = col_aliases.get(i).cloned().unwrap_or(c.name);
-                            tbl_cols.push((cname, c.data_type));
-                        }
-                    }
-                    TableFactor::GenerateSeries { start, alias, .. } => {
-                        let start_dt = infer_describe_type(session, snap, start, &[]);
-                        let out_dt = match start_dt {
-                            DataType::Timestamp | DataType::Timestamptz | DataType::Date => {
-                                DataType::Timestamptz
-                            }
-                            _ => DataType::Int8,
-                        };
-                        tbl_cols.push((
-                            alias.clone().unwrap_or_else(|| "generate_series".into()),
-                            out_dt,
-                        ));
-                    }
-                    TableFactor::Unnest {
-                        exprs,
-                        with_ordinality,
-                        alias,
-                        col_aliases,
-                        ..
-                    } => {
-                        for (i, expr) in exprs.iter().enumerate() {
-                            let cname = col_aliases.get(i).cloned().unwrap_or_else(|| {
-                                if exprs.len() == 1 {
-                                    alias.clone().unwrap_or_else(|| "unnest".into())
-                                } else {
-                                    format!("unnest{}", i + 1)
-                                }
-                            });
-                            let elem_dt = match infer_describe_type(session, snap, expr, &tbl_cols)
+                let push_factor =
+                    |tf: &TableFactor, tbl_cols: &mut Vec<(String, DataType)>| match tf {
+                        TableFactor::Table { schema, name, .. } => {
+                            if schema.is_none()
+                                && let Some(cc) = cte_schemas.get(&name.to_ascii_lowercase())
                             {
-                                DataType::Array(inner) => *inner,
-                                other => other,
+                                for c in cc {
+                                    tbl_cols.push((c.name.clone(), c.data_type.clone()));
+                                }
+                            } else if let Ok(Some(vt)) =
+                                kvist_sql::pg_catalog::resolve_virtual_table(
+                                    &scoped,
+                                    snap,
+                                    schema.as_deref(),
+                                    name,
+                                    session.database(),
+                                )
+                            {
+                                for c in vt.columns {
+                                    tbl_cols.push((c.name, c.data_type));
+                                }
+                            } else if let Ok(Some(t)) =
+                                session.resolve_table_cached(schema.as_deref(), name)
+                            {
+                                for c in &t.columns {
+                                    tbl_cols.push((c.name.clone(), c.data_type.clone()));
+                                }
+                            }
+                        }
+                        TableFactor::Subquery {
+                            query: sq,
+                            col_aliases,
+                            ..
+                        } => {
+                            let scols = describe_query_columns(session, snap, sq);
+                            for (i, c) in scols.into_iter().enumerate() {
+                                let cname = col_aliases.get(i).cloned().unwrap_or(c.name);
+                                tbl_cols.push((cname, c.data_type));
+                            }
+                        }
+                        TableFactor::GenerateSeries { start, alias, .. } => {
+                            let start_dt = infer_describe_type(session, snap, start, &[]);
+                            let out_dt = match start_dt {
+                                DataType::Timestamp | DataType::Timestamptz | DataType::Date => {
+                                    DataType::Timestamptz
+                                }
+                                _ => DataType::Int8,
                             };
-                            tbl_cols.push((cname, elem_dt));
+                            tbl_cols.push((
+                                alias.clone().unwrap_or_else(|| "generate_series".into()),
+                                out_dt,
+                            ));
                         }
-                        if *with_ordinality {
-                            let cname = col_aliases
-                                .get(exprs.len())
-                                .cloned()
-                                .unwrap_or_else(|| "ordinality".into());
-                            tbl_cols.push((cname, DataType::Int8));
+                        TableFactor::Unnest {
+                            exprs,
+                            with_ordinality,
+                            alias,
+                            col_aliases,
+                            ..
+                        } => {
+                            for (i, expr) in exprs.iter().enumerate() {
+                                let cname = col_aliases.get(i).cloned().unwrap_or_else(|| {
+                                    if exprs.len() == 1 {
+                                        alias.clone().unwrap_or_else(|| "unnest".into())
+                                    } else {
+                                        format!("unnest{}", i + 1)
+                                    }
+                                });
+                                let elem_dt =
+                                    match infer_describe_type(session, snap, expr, tbl_cols) {
+                                        DataType::Array(inner) => *inner,
+                                        other => other,
+                                    };
+                                tbl_cols.push((cname, elem_dt));
+                            }
+                            if *with_ordinality {
+                                let cname = col_aliases
+                                    .get(exprs.len())
+                                    .cloned()
+                                    .unwrap_or_else(|| "ordinality".into());
+                                tbl_cols.push((cname, DataType::Int8));
+                            }
                         }
-                    }
-                };
+                    };
                 for tf in &sel.from {
-                    push_factor(tf);
+                    push_factor(tf, &mut tbl_cols);
                 }
                 for j in &sel.joins {
-                    push_factor(&j.right);
+                    let left = tbl_cols.len();
+                    push_factor(&j.right, &mut tbl_cols);
+                    // Columns merged by `USING` come first, and only once.
+                    for (i, name) in j.using.iter().enumerate() {
+                        let named = |c: &(String, DataType)| c.0.eq_ignore_ascii_case(name);
+                        if let Some(l) = tbl_cols[..left].iter().position(named)
+                            && let Some(r) = tbl_cols[left..].iter().position(named)
+                        {
+                            tbl_cols.remove(left + r);
+                            let col = tbl_cols.remove(l);
+                            tbl_cols.insert(i, col);
+                        }
+                    }
                 }
                 return resolve_projection_schema(session, snap, &sel.projection, &tbl_cols);
             }
@@ -2606,6 +2621,7 @@ fn infer_describe_type(
             | "row_number"
             | "rank"
             | "dense_rank"
+            | "ntile"
             | "pg_database_size"
             | "pg_total_relation_size"
             | "pg_relation_size"
@@ -2640,7 +2656,7 @@ fn infer_describe_type(
                 Some(DataType::Numeric) => DataType::Numeric,
                 _ => DataType::Int8,
             },
-            "min" | "max" => args
+            "min" | "max" | "first_value" | "last_value" | "nth_value" | "lag" | "lead" => args
                 .first()
                 .map(|a| infer_describe_type(session, snap, a, tbl_cols))
                 .unwrap_or(DataType::Text),
@@ -2665,9 +2681,8 @@ fn infer_describe_type(
                     _ => DataType::Float8,
                 }
             }
-            "bm25_score" | "rrf_score" | "sqrt" | "random" | "extract" | "date_part" => {
-                DataType::Float8
-            }
+            "bm25_score" | "rrf_score" | "sqrt" | "random" | "extract" | "date_part"
+            | "percent_rank" | "cume_dist" => DataType::Float8,
             "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg"
             | "json_build_object" | "jsonb_build_object" | "json_build_array"
             | "jsonb_build_array" | "to_json" | "to_jsonb" | "row_to_json" => DataType::Jsonb,
