@@ -7,12 +7,12 @@ These statements work over the standard PostgreSQL wire protocol, so you can run
 ## Branches
 
 ```sql
-CREATE BRANCH feat_billing FROM main;
+CREATE BRANCH agent_1 FROM main;
 CREATE BRANCH last_hour FROM main AS OF '-1h';   -- branch from the past
-USE BRANCH feat_billing;
+USE BRANCH agent_1;
 SHOW BRANCHES;
-RESET BRANCH feat_billing TO main;
-DROP BRANCH feat_billing;
+RESET BRANCH agent_1 TO main;
+DROP BRANCH agent_1;
 ```
 
 ## Read across branches and time
@@ -21,17 +21,6 @@ DROP BRANCH feat_billing;
 SELECT * FROM users@main;
 SELECT * FROM users AS OF '-5m';
 ```
-
-## Diff and merge
-
-```sql
-DIFF BRANCH main WITH feat_billing;              -- old values from main, new from the branch
-MERGE BRANCH feat_billing INTO main;             -- stops if there is a conflict
-MERGE BRANCH feat_billing INTO main WITH (CONFLICT = 'source');  -- the branch wins
-MERGE BRANCH feat_billing INTO main WITH (CONFLICT = 'target');  -- main wins
-```
-
-A merge covers both rows and schema. It compares both branches with their common ancestor, down to the column.
 
 ## Speculative transactions
 
@@ -62,3 +51,14 @@ FROM docs
 ORDER BY rrf(bm25_score(body, 'instant branching'), embedding <=> '[0.12, 0.88, 0.10]') DESC
 LIMIT 10;
 ```
+
+## Diff and merge
+
+```sql
+DIFF BRANCH main WITH agent_1;              -- old values from main, new from the branch
+MERGE BRANCH agent_1 INTO main;             -- stops if there is a conflict
+MERGE BRANCH agent_1 INTO main WITH (CONFLICT = 'source');  -- the branch wins
+MERGE BRANCH agent_1 INTO main WITH (CONFLICT = 'target');  -- main wins
+```
+
+A merge covers both rows and schema. It compares both branches with their common ancestor, down to the column.

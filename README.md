@@ -5,11 +5,11 @@
   </picture>
 </p>
 
-<h1 align="center">Branch your database like you branch your code.</h1>
+<h1 align="center">Give every AI agent its own database.</h1>
 
 <p align="center">
-  Kvist is a Postgres-compatible database with branch, diff, merge and undo built in.<br>
-  Get an instant branch of all your data. Break it. Then merge it or throw it away.
+  Kvist is a Postgres-compatible database that branches instantly.<br>
+  Each agent gets its own copy of your data. If it breaks something, throw the branch away.
 </p>
 
 <p align="center">
@@ -19,30 +19,32 @@
 
 <p align="center">
   <a href="#install">Install</a> ·
-  <a href="#what-you-can-do-with-it">Examples</a> ·
+  <a href="#use-it-with-your-agents">Use it with agents</a> ·
   <a href="#why-trust-a-new-database">Why trust it?</a> ·
   <a href="#when-not-to-use-kvist">When not to use it</a> ·
   <a href="#docs">Docs</a>
 </p>
 
 <p align="center">
-  <img src="docs/assets/demo.svg" alt="A psql session that creates a branch in 0.2 ms, changes two rows, diffs the branch against main and merges it" width="860">
+  <img src="docs/assets/demo.svg" alt="An agent gets its own branch and deletes every user on it. The main branch still has all three users." width="860">
 </p>
 
-| | Without branches | With Kvist |
-|---|---|---|
-| **Test a migration on real data** | Dump, restore, wait | `CREATE BRANCH` |
-| **Undo a bad `UPDATE`** | Find a backup and restore it | `AS OF '-5m'` |
-| **Give every pull request a database** | Share one staging database | One API call |
-| **Let an AI agent change data** | Hope for the best | Review the diff, then merge |
+Agents do better work with real data, but one bad command can ruin it. If they all share one test database, they also break each other's work.
+
+With Kvist, every agent gets its own branch:
+
+- **Instant.** Creating 1,000 branches of a 100,000-row database took 66 ms on an M5 Mac.
+- **Tiny.** Those 1,000 branches added about 1 MB of disk. A branch only stores what the agent changes.
+- **Separate.** Each branch has its own connection string. Data and schema changes stay on that branch.
+- **Disposable.** Drop the branch when the task is done. There is nothing to restore.
 
 ## Install
 
 Paste this into Claude Code, Codex, Cursor or any other coding agent:
 
 ```text
-Install Kvist on this machine. It is a Postgres-compatible database with
-Git-style branches: https://github.com/elitan/kvist
+Install Kvist on this machine. It is a Postgres-compatible database that
+gives every AI agent its own branch: https://github.com/elitan/kvist
 
 1. Check that git, a C compiler, stable Rust and psql are installed.
    Ask me before you install anything that is missing.
@@ -51,15 +53,15 @@ Git-style branches: https://github.com/elitan/kvist
    --listen 127.0.0.1:5433 --data-dir ~/.kvist/data
    If the port is taken, use the next free one. Never listen on a public
    address, because this server has no password.
-4. Test it with psql as user postgres, database postgres. On a new branch
-   called kvist_test, create a small table and add a row. Show me
-   DIFF BRANCH main WITH kvist_test, then switch back to main and drop
-   the branch.
+4. Test it with psql as user postgres, database postgres. Run
+   CREATE BRANCH kvist_test FROM main, then USE BRANCH kvist_test. Create
+   a small table there and show me that it does not exist on main. Then
+   switch back to main and drop the branch.
 5. Give me the connection string and the commands to stop and restart it.
-6. Ask if I also want the web dashboard. If I do, follow
-   docs/self-hosting.md in the repo.
+6. Ask if I want you to add the Kvist instructions for agents, found in
+   README.md in the repo, to a project of mine.
 
-Do not change any of my existing projects or databases.
+Do not change any of my existing projects or databases without asking.
 ```
 
 <details>
@@ -70,7 +72,7 @@ You need [Rust](https://rustup.rs) and a C compiler.
 ```sh
 git clone https://github.com/elitan/kvist.git && cd kvist
 cargo build --release --bin kvistdb
-./target/release/kvistdb --listen 127.0.0.1:5433 --data-dir ./kvistdb-data
+./target/release/kvistdb --listen 127.0.0.1:5433 --data-dir ~/.kvist/data
 ```
 
 Then connect from another terminal:
@@ -81,61 +83,64 @@ psql "postgresql://postgres@127.0.0.1:5433/postgres"
 
 </details>
 
-## What you can do with it
+## Use it with your agents
 
-### Try a migration on real data
+### 1. Tell your agents to branch
 
-```sql
-CREATE BRANCH add_seats FROM main;
-USE BRANCH add_seats;
-ALTER TABLE workspaces ADD COLUMN seats INT DEFAULT 5;
+Load your development data into `main`, then add this to your project's `AGENTS.md` or `CLAUDE.md`:
 
-DIFF BRANCH main WITH add_seats;     -- see every schema and row change
-MERGE BRANCH add_seats INTO main;    -- or DROP BRANCH, and it never happened
+```md
+## Database
+
+Never change anything on the `main` database branch. For each task:
+
+1. Create a branch with a short, unique name, such as my_task:
+   psql "postgresql://postgres@127.0.0.1:5433/postgres" -c "CREATE BRANCH my_task FROM main"
+2. Use only this connection string during the task:
+   postgresql://postgres%40my_task@127.0.0.1:5433/postgres
+3. When the task is done, drop the branch:
+   psql "postgresql://postgres@127.0.0.1:5433/postgres" -c "DROP BRANCH my_task"
 ```
 
-### Let an AI agent work without fear
+The branch name is part of the username, so your app only needs a different connection string.
+
+### 2. Run as many as you like
 
 ```sql
-BEGIN SPECULATIVE;
-DELETE FROM deployments;             -- oops, no WHERE
-SELECT count(*) FROM deployments;    -- 0
-ROLLBACK;                            -- everything is back
+CREATE BRANCH agent_1 FROM main;
+CREATE BRANCH agent_2 FROM main;
+CREATE BRANCH agent_3 FROM main;
 ```
 
-When the result looks right, use `COMMIT MERGE` instead.
+All three can run migrations, add data and drop tables at the same time without affecting each other.
 
-### Undo a mistake
+### 3. Start over when one goes wrong
 
 ```sql
-SELECT * FROM plans AS OF '-5m';     -- look at the data five minutes ago
-
-CREATE BRANCH before_oops FROM main AS OF '-5m';
-RESET BRANCH main TO before_oops;    -- put all of main back to that point
+RESET BRANCH agent_2 TO main;    -- a fresh copy of main
+DROP BRANCH agent_3;             -- or throw it away
 ```
 
-### Give every pull request its own database
+### Create branches from your own platform
+
+The [full Kvist server](docs/self-hosting.md) adds a REST API and a web dashboard. Give a branch a time limit and it deletes itself:
 
 ```sh
 curl -X POST http://localhost:3000/api/v1/branches \
   -H "Authorization: Bearer $KVIST_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"name": "pr-42", "ttlHours": 24}'
+  -d '{"name": "agent-42", "ttlHours": 24}'
 ```
 
-You get back a connection string. The branch deletes itself after 24 hours. This uses the [full Kvist server](docs/self-hosting.md), which also includes a dashboard:
+The response includes the connection string to give your agent.
 
-<p align="center">
-  <a href="docs/assets/kvist-git-studio.png"><img src="docs/assets/kvist-git-studio.png" alt="The Kvist dashboard showing changed rows and columns between a branch and main, with a merge button" width="100%"></a>
-</p>
+### Works with your tools
 
-Works with `psql`, Drizzle, `node-postgres`, `postgres.js` and `tokio-postgres`.
+Use `psql`, Drizzle, `node-postgres`, `postgres.js` or `tokio-postgres`. [Vector and full-text search](docs/sql.md#full-text-and-vector-search) are built in, and the indexes branch with your data.
 
-Kvist also has [full-text search, vector search and live updates](docs/sql.md). The search indexes branch along with your data.
+## How is it that fast?
 
-## How is a copy that fast?
-
-A new branch doesn't copy anything. It points to the same data as its parent, and only the parts you change are written again. Diffs are fast for the same reason: Kvist skips everything the two branches still share. [Read about the architecture](docs/architecture.md).
+A new branch doesn't copy anything. It points to the same data as its parent, and only the parts an agent changes are written again. [Read about the architecture](docs/architecture.md).
 
 ## Why trust a new database?
 
@@ -156,7 +161,8 @@ cargo test --release -p kvist-store dst_one_million_ops -- --ignored --nocapture
 
 ## When not to use Kvist
 
-- **You need a proven production database.** Kvist is young. Keep backups, and don't make it the only home for data you can't lose.
+- **You need to contain an agent you don't trust.** Branches protect against mistakes, not attacks. An agent that can connect to the server can also switch to `main`.
+- **You need a proven production database.** Kvist is young. Keep the original of any data you can't lose somewhere else.
 - **You need the most transactions per second.** In our `pgbench` runs, PostgreSQL was about 1.5× faster at reads and 2.5× faster at writes.
 - **You rely on Postgres extensions, triggers or PL/pgSQL.** Kvist speaks the Postgres protocol but is not Postgres, and doesn't support them. See [what works and what doesn't](docs/compatibility.md).
 
@@ -165,13 +171,13 @@ cargo test --release -p kvist-store dst_one_million_ops -- --ignored --nocapture
 | | Choose it when |
 |---|---|
 | **[PostgreSQL](https://www.postgresql.org)** | You want the proven default and don't need branches |
-| **[Neon](https://neon.com)** | You want real Postgres with branches, hosted for you, and don't need to merge data back |
-| **[Doltgres](https://github.com/dolthub/doltgresql)** | You want a more established Postgres-compatible database with Git-style version control |
-| **Kvist** | You want to self-host fast branches with diff, merge, undo and a dashboard |
+| **[Neon](https://neon.com)** | You want real Postgres with branches, hosted for you |
+| **[Doltgres](https://github.com/dolthub/doltgresql)** | You want full version control for your data |
+| **Kvist** | You want instant, disposable databases for agents on your own machine or server |
 
 ## Docs
 
-- [Branching SQL](docs/sql.md): every branch, diff, merge and time travel command
+- [Branching SQL](docs/sql.md): every branch command, time travel and search
 - [Self-hosting](docs/self-hosting.md): dashboard, REST API, security and configuration
 - [Compatibility](docs/compatibility.md): supported Postgres features and known gaps
 - [Benchmarks](docs/benchmarks.md): speed and correctness results
