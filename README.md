@@ -173,15 +173,14 @@ Create API keys in the dashboard under **API & Settings**.
 
 ## Before you deploy
 
-Velo is built for localhost and private networks. Know this before you put it on a server:
+Velo ships ready for self-hosted production behind whichever HTTP reverse proxy you prefer (Caddy, Nginx, Traefik, Cloudflare Tunnel, etc.):
 
-- **The dashboard has no login.** Anyone who can open it can run SQL. It listens on all interfaces unless you set `HOST=127.0.0.1`. To share it, use a private network or a reverse proxy with authentication.
-- **The REST API is open until you create the first API key.** Keys protect the REST API only, not the dashboard.
-- **The `postgres` user needs no password through the proxy.** Other roles do. The proxy listens on `127.0.0.1` by default. Keep it on a network you trust.
-- **The proxy has no TLS yet.** Use `sslmode=disable`, and a VPN or SSH tunnel between machines.
-- **Branches favor speed over crash safety.** Child branches run with `fsync` off, so a power cut can damage them. Root branches use normal Postgres durability.
-- **Backups stay on the same machine.** There is no S3 upload yet, so copy `VELO_DATA_DIR/backups` somewhere else.
-- **Cancel requests don't reach Postgres yet.** `Ctrl+C` in `psql` won't stop a running query through the proxy.
+- **Dashboard, RPC & SSE authentication are enabled by default.** On first start, open `/login` to create the administrator account (or set `VELO_ADMIN_EMAIL` and `VELO_ADMIN_PASSWORD` for headless installs). Set `VELO_AUTH_DISABLED=1` only for local development.
+- **The REST API fails closed by default.** Create an API key under **API & Settings** before calling `/api/v1/*` (or set `VELO_ALLOW_OPEN_API=1` for local dev).
+- **Postgres proxy TLS, SCRAM auth & `CancelRequest`.** Set `VELO_POSTGRES_PASSWORD` to require SCRAM-SHA-256 on TCP connections, and set `VELO_PROXY_TLS_CERT` + `VELO_PROXY_TLS_KEY` (plus `VELO_PROXY_REQUIRE_TLS=1` and optional `VELO_PROXY_SNI_DOMAIN`) for native Postgres TLS and SNI routing. `Ctrl+C` (`CancelRequest`) forwards cleanly to the active branch backend.
+- **Configurable durability.** Root branches always run with full Postgres durability (`fsync=on`). Child branches default to fast ephemeral mode (`fsync=off`), or you can opt into crash-safe durability per branch or globally with `VELO_BRANCH_DURABILITY=durable`.
+- **Off-site S3 / R2 backups & integrity verification.** Configure an S3/R2 target in **Backups & PITR** and provide `VELO_S3_ACCESS_KEY_ID` + `VELO_S3_SECRET_ACCESS_KEY`. Every archive is SHA-256 checksummed and verified before restore, WAL segments sync off-site for PITR, and Velo's own SQLite control-plane DB supports scheduled `VACUUM INTO` backups (`BACKUP_S3_*` / `app backup`).
+- **Observability & alerting.** Scrape Prometheus metrics at `/metrics` (authenticated via `METRICS_TOKEN`, API key, or session), probe `/api/v1/health` or `/readyz`, and set `VELO_ALERT_WEBHOOK_URL` (+ optional `VELO_ALERT_WEBHOOK_SECRET` HMAC signing) for backup/archiver/disk alerts.
 
 ## Configuration
 
@@ -193,10 +192,27 @@ Set these as environment variables. All are optional.
 | `PORT` | `3000` | Dashboard and API port |
 | `DATABASE_URL` | `sqlite:data/app.db` | Velo's own state |
 | `VELO_DATA_DIR` | `data/velo` | Branches, snapshots, backups and WAL |
+| `VELO_AUTH_DISABLED` | `false` | Set `1` to disable dashboard/RPC login in local dev |
+| `VELO_ALLOW_OPEN_API` | `false` | Set `1` to allow keyless `/api/v1/*` when no API keys exist |
+| `VELO_ADMIN_EMAIL` / `VELO_ADMIN_PASSWORD` | unset | Seed initial administrator account on first boot |
 | `VELO_PROXY_HOST` | `127.0.0.1` | Postgres proxy address |
 | `VELO_PROXY_PORT` | `54320` | Postgres proxy port |
+| `VELO_POSTGRES_PASSWORD` | unset | Enforce SCRAM-SHA-256 password auth for `postgres` over TCP |
+| `VELO_PROXY_TLS_CERT` / `VELO_PROXY_TLS_KEY` | unset | PEM cert & key for native Postgres TLS (`SSLRequest`) |
+| `VELO_PROXY_REQUIRE_TLS` | `false` | Reject non-TLS Postgres connections (`28000`) |
+| `VELO_PROXY_SNI_DOMAIN` | unset | Base domain for SNI branch routing (`<branch>.<domain>`) |
+| `VELO_PROXY_MAX_CONNECTIONS` | `1024` | Global max concurrent proxy connections (`53300`) |
+| `VELO_PROXY_MAX_CONNECTIONS_PER_BRANCH` | `256` | Per-branch max concurrent proxy connections |
+| `VELO_SHUTDOWN_DRAIN_SECS` | `5` | Grace period to drain active proxy connections on shutdown |
 | `VELO_FREEZE_TIMEOUT_SECS` | `60` | Idle time before a branch is frozen, `0` for never |
 | `VELO_IDLE_TIMEOUT_SECS` | `300` | Idle time before a branch is stopped, `0` for never |
+| `VELO_ROOT_SHARED_BUFFERS` / `VELO_ROOT_MAX_CONNECTIONS` | `128MB` / `100` | Postgres tuning for root & durable branches |
+| `VELO_BRANCH_SHARED_BUFFERS` / `VELO_BRANCH_MAX_CONNECTIONS` | `32MB` / `100` | Postgres tuning for child branches |
+| `VELO_BRANCH_DURABILITY` | `fast` | `fast` (`fsync=off`) or `durable` (`fsync=on`) for new child branches |
+| `VELO_MIN_FREE_DISK_MB` | `256` | Minimum free disk headroom before creating branches/backups (`0` disables) |
+| `VELO_S3_ACCESS_KEY_ID` / `VELO_S3_SECRET_ACCESS_KEY` | unset | Credentials for off-site S3 / R2 backup & WAL replication |
+| `VELO_ALERT_WEBHOOK_URL` / `VELO_ALERT_WEBHOOK_SECRET` | unset | Webhook URL + optional HMAC-SHA256 secret for ops alerts |
+| `METRICS_TOKEN` / `VELO_PUBLIC_METRICS` | unset / `false` | Bearer token (or public opt-in) for Prometheus `/metrics` |
 | `VELO_WARM_POOL_SIZE` | `1` | Standbys per active parent, 1 to 8 |
 | `VELO_STORAGE` | `auto` | `apfs`, `zfs` or `copy` |
 | `VELO_ZFS_DATASET` | detected | ZFS dataset to use |

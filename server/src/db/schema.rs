@@ -152,6 +152,18 @@ pub struct ApiKey {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// Audit log of high-impact control-plane actions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditLog {
+    pub id: uuid::Uuid,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub detail: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
 /// Per-project backup schedule, PITR window (0h = off), and long-term retention policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sqlx::FromRow, TS)]
 #[serde(rename_all = "camelCase")]
@@ -198,6 +210,9 @@ pub struct Backup {
     pub error_message: Option<String>,
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    pub sha256: Option<String>,
+    pub s3_key: Option<String>,
+    pub verified_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Latency and lifecycle timeline for every branch operation.
@@ -241,6 +256,7 @@ pub struct Branch {
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub protected: bool,
+    pub durable: bool,
 }
 
 /// A PostgreSQL database project containing a tree of COW branches.

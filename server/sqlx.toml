@@ -7,6 +7,10 @@
 'revoked_at' = "chrono::DateTime<chrono::Utc>"
 'created_at' = "chrono::DateTime<chrono::Utc>"
 
+[macros.table-overrides.'audit_logs']
+'id' = "uuid::Uuid"
+'created_at' = "chrono::DateTime<chrono::Utc>"
+
 [macros.table-overrides.'backup_policies']
 'project_id' = "uuid::Uuid"
 'updated_at' = "chrono::DateTime<chrono::Utc>"
@@ -20,6 +24,7 @@
 'storage_backend' = "crate::db::BackupStorage"
 'expires_at' = "chrono::DateTime<chrono::Utc>"
 'created_at' = "chrono::DateTime<chrono::Utc>"
+'verified_at' = "chrono::DateTime<chrono::Utc>"
 
 [macros.table-overrides.'branch_events']
 'id' = "uuid::Uuid"

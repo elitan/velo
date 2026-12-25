@@ -25,6 +25,7 @@ pub fn rpc() -> Rpc<AppState> {
         .mutation("branches.reset", procedures::reset)
         .mutation("branches.updateExpiry", procedures::update_expiry)
         .mutation("branches.setProtected", procedures::set_protected)
+        .mutation("branches.setDurable", procedures::set_durable)
 }
 
 pub fn jobs() -> Jobs<AppState> {

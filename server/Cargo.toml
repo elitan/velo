@@ -15,11 +15,15 @@ velo-engine.workspace = true
 velo-proxy.workspace = true
 
 anyhow.workspace = true
+argon2 = "0.5"
 async-trait.workspace = true
 axum = "0.8"
 chrono.workspace = true
 dashmap.workspace = true
+hex = "0.4"
+hmac = "0.12"
 rand.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true

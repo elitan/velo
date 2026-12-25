@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT slot_id FROM branches",
+  "describe": {
+    "columns": [
+      {
+        "name": "slot_id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "slot_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9a2284a6eb6da5a34511d5d7d3f1d8128a268e4d9c9d767146f2100f57f6c483"
+}

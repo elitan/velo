@@ -2,13 +2,22 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use northstack::{Ctx, RpcError, RpcResult, ensure};
+use serde_json::json;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 use velo_core::{BranchLifecycleState, ComputeRuntime, normalize_slug};
-use velo_engine::{PitrAnchor, flush_wal_archive, inspect_wal_archive};
+use velo_engine::{
+    PitrAnchor, flush_wal_archive, inspect_wal_archive, query_archiver_stats, sha256_file,
+    verify_archive_sha256,
+};
 
+use super::s3::{
+    backup_s3_key, delete_backup_from_s3, download_backup_from_s3, hydrate_missing_wal_from_s3,
+    resolve_s3_storage, s3_credentials_configured, test_s3_connectivity, upload_backup_to_s3,
+};
 use super::types::*;
 use crate::AppState;
+use crate::alerts::{AlertSeverity, send_alert};
 use crate::db::{
     Backup, BackupKind, BackupPolicy, BackupStatus, BackupStorage, Branch, BranchCloneStrategy,
     BranchEventType, BranchStatus, Project, Snapshot,
@@ -18,6 +27,7 @@ use crate::features::branches::list_branches_inner;
 use crate::features::snapshots::create_snapshot_inner;
 use crate::features::snapshots::types::CreateSnapshotInput;
 use crate::ops::{build_branch_route, is_default_project, log_branch_event, to_lifecycle_state};
+use crate::security::{record_audit, require_auth};
 
 pub async fn ensure_backup_policy(db: &SqlitePool, project_id: Uuid) -> RpcResult<BackupPolicy> {
     if let Some(existing) = sqlx::query_as!(
@@ -48,6 +58,7 @@ pub async fn ensure_backup_policy(db: &SqlitePool, project_id: Uuid) -> RpcResul
 }
 
 pub async fn get_policy(ctx: Ctx<AppState>, input: ProjectBackupInput) -> RpcResult<BackupPolicy> {
+    require_auth(&ctx).await?;
     ensure_backup_policy(&ctx.state.db, input.project_id).await
 }
 
@@ -55,6 +66,7 @@ pub async fn update_policy(
     ctx: Ctx<AppState>,
     input: UpdateBackupPolicyInput,
 ) -> RpcResult<BackupPolicy> {
+    let actor = require_auth(&ctx).await?;
     ensure!(
         (0..=8760).contains(&input.pitr_retention_hours),
         "pitrRetentionHours must be between 0 (off) and 8760 (365 days)"
@@ -129,6 +141,20 @@ pub async fn update_policy(
     if let Some(rt) = ctx.realtime() {
         rt.invalidate("backups");
     }
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "backups.update_policy",
+        &input.project_id.to_string(),
+        Some(&format!(
+            "pitr={}h, retention={}d, schedule={}h, s3={}",
+            updated.pitr_retention_hours,
+            updated.backup_retention_days,
+            updated.schedule_interval_hours,
+            updated.s3_enabled
+        )),
+    )
+    .await;
     Ok(updated)
 }
 
@@ -136,6 +162,7 @@ pub async fn status(
     ctx: Ctx<AppState>,
     input: ProjectBackupInput,
 ) -> RpcResult<BackupStatusOutput> {
+    require_auth(&ctx).await?;
     let policy = ensure_backup_policy(&ctx.state.db, input.project_id).await?;
     let wal_dir = ctx
         .state
@@ -211,6 +238,17 @@ pub async fn status(
         None
     };
 
+    let archiver = if let Some(bid) = root_branch_id
+        && let Some(h) = ctx.state.engine.get_handle(&bid.to_string())
+        && h.state == BranchLifecycleState::Running
+    {
+        query_archiver_stats(h.port).await.ok()
+    } else {
+        None
+    };
+
+    let disk = ctx.state.engine.host_disk_usage().ok();
+
     Ok(BackupStatusOutput {
         policy,
         pitr_enabled,
@@ -223,10 +261,15 @@ pub async fn status(
         total_compressed_bytes: backup_agg.compressed,
         total_logical_bytes: backup_agg.logical,
         latest_backup_at: backup_agg.latest,
+        s3_credentials_configured: s3_credentials_configured(),
+        archiver,
+        disk_available_bytes: disk.as_ref().map(|d| d.available_bytes),
+        disk_used_percent: disk.as_ref().map(|d| d.used_percent),
     })
 }
 
 pub async fn list(ctx: Ctx<AppState>, input: ProjectBackupInput) -> RpcResult<ListBackupsOutput> {
+    require_auth(&ctx).await?;
     let backups = sqlx::query_as!(
         Backup,
         r#"SELECT * FROM backups WHERE project_id = $1 ORDER BY created_at DESC"#,
@@ -238,7 +281,16 @@ pub async fn list(ctx: Ctx<AppState>, input: ProjectBackupInput) -> RpcResult<Li
 }
 
 pub async fn create(ctx: Ctx<AppState>, input: CreateBackupInput) -> RpcResult<CreateBackupOutput> {
+    let actor = require_auth(&ctx).await?;
     let backup = create_backup_inner(&ctx.state, input).await?;
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "backups.create",
+        &backup.name,
+        Some(&format!("storage={:?}", backup.storage_backend)),
+    )
+    .await;
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["backups", "system"]);
     }
@@ -315,17 +367,41 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
     };
 
     let status = BackupStatus::Ready;
-    let storage = BackupStorage::Local;
+    let mut storage = BackupStorage::Local;
+    let mut s3_key: Option<String> = None;
+
+    if policy.s3_enabled {
+        let s3_client = resolve_s3_storage(&policy).map_err(RpcError::bad_request)?;
+        if let Some(s3) = s3_client {
+            let key = backup_s3_key(input.project_id, backup_id);
+            if let Err(err) = upload_backup_to_s3(&s3, &archive_path, &key).await {
+                send_alert(
+                    &state.config,
+                    AlertSeverity::Critical,
+                    "backup.s3_upload_failed",
+                    &format!("S3 upload failed for backup '{name}': {err}"),
+                    json!({ "projectId": input.project_id, "backupId": backup_id }),
+                )
+                .await;
+                return Err(RpcError::internal(err));
+            }
+            storage = BackupStorage::S3;
+            s3_key = Some(key);
+        }
+    }
+
     let logical_i64 = res.logical_bytes as i64;
     let compressed_i64 = res.compressed_bytes as i64;
+    let sha256 = Some(res.sha256.clone());
+    let verified_at = Some(completed_at);
 
     let backup = sqlx::query_as!(
         Backup,
         r#"INSERT INTO backups
            (id, project_id, branch_id, branch_slug, name, kind, status, storage_backend,
             archive_path, logical_bytes, compressed_bytes, wal_lsn, duration_ms, pinned,
-            error_message, expires_at, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, $15, $16)
+            error_message, expires_at, created_at, sha256, s3_key, verified_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, $15, $16, $17, $18, $19)
            RETURNING *"#,
         backup_id,
         input.project_id,
@@ -342,7 +418,10 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
         res.duration_ms,
         pinned,
         expires_at,
-        completed_at
+        completed_at,
+        sha256,
+        s3_key,
+        verified_at
     )
     .fetch_one(&state.db)
     .await?;
@@ -369,6 +448,7 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
 }
 
 pub async fn pin(ctx: Ctx<AppState>, input: PinBackupInput) -> RpcResult<Backup> {
+    require_auth(&ctx).await?;
     let existing = sqlx::query_as!(Backup, r#"SELECT * FROM backups WHERE id = $1"#, input.id)
         .fetch_optional(&ctx.state.db)
         .await?
@@ -397,6 +477,7 @@ pub async fn pin(ctx: Ctx<AppState>, input: PinBackupInput) -> RpcResult<Backup>
 }
 
 pub async fn delete(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<DeleteBackupOutput> {
+    let actor = require_auth(&ctx).await?;
     let backup = sqlx::query_as!(Backup, r#"SELECT * FROM backups WHERE id = $1"#, input.id)
         .fetch_optional(&ctx.state.db)
         .await?
@@ -406,6 +487,14 @@ pub async fn delete(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Delet
         "backup is pinned — unpin it before deleting"
     );
 
+    if let Some(ref key) = backup.s3_key
+        && let Ok(policy) = ensure_backup_policy(&ctx.state.db, backup.project_id).await
+        && let Ok(Some(s3)) = resolve_s3_storage(&policy)
+        && let Err(err) = delete_backup_from_s3(&s3, key).await
+    {
+        tracing::warn!(key, error = %err, "failed deleting backup object from S3");
+    }
+
     let _ = tokio::fs::remove_file(&backup.archive_path).await;
     let deleted = sqlx::query!(r#"DELETE FROM backups WHERE id = $1"#, backup.id)
         .execute(&ctx.state.db)
@@ -413,10 +502,114 @@ pub async fn delete(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Delet
         .rows_affected()
         > 0;
 
+    if deleted {
+        record_audit(&ctx.state.db, &actor, "backups.delete", &backup.name, None).await;
+    }
+
     if let Some(rt) = ctx.realtime() {
         rt.invalidate("backups");
     }
     Ok(DeleteBackupOutput { deleted })
+}
+
+/// Re-verify a backup archive's SHA-256 checksum (downloading from S3 if missing locally).
+pub async fn verify(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<VerifyBackupOutput> {
+    require_auth(&ctx).await?;
+    let backup = sqlx::query_as!(Backup, r#"SELECT * FROM backups WHERE id = $1"#, input.id)
+        .fetch_optional(&ctx.state.db)
+        .await?
+        .ok_or_else(|| RpcError::not_found("backup not found"))?;
+
+    let archive_path = ensure_local_backup_archive(&ctx.state, &backup).await?;
+    let actual = sha256_file(&archive_path).await.map_err(map_velo_err)?;
+    let valid = match backup.sha256.as_deref() {
+        Some(expected) if !expected.is_empty() => actual.eq_ignore_ascii_case(expected),
+        _ => true,
+    };
+
+    let now = Utc::now();
+    if valid {
+        sqlx::query!(
+            r#"UPDATE backups SET sha256 = COALESCE(sha256, $1), verified_at = $2 WHERE id = $3"#,
+            actual,
+            now,
+            backup.id
+        )
+        .execute(&ctx.state.db)
+        .await?;
+    }
+
+    if let Some(rt) = ctx.realtime() {
+        rt.invalidate("backups");
+    }
+    Ok(VerifyBackupOutput {
+        valid,
+        sha256: actual,
+        verified_at: now,
+    })
+}
+
+/// Test off-site S3 / R2 connectivity using the project's saved backup policy + env credentials.
+pub async fn test_s3(ctx: Ctx<AppState>, input: ProjectBackupInput) -> RpcResult<TestS3Output> {
+    require_auth(&ctx).await?;
+    let policy = ensure_backup_policy(&ctx.state.db, input.project_id).await?;
+    let s3 = match resolve_s3_storage(&policy) {
+        Ok(Some(s3)) => s3,
+        Ok(None) => {
+            return Ok(TestS3Output {
+                ok: false,
+                message: "S3 off-site replication is currently disabled for this project.".into(),
+                object_count: None,
+            });
+        }
+        Err(msg) => {
+            return Ok(TestS3Output {
+                ok: false,
+                message: msg,
+                object_count: None,
+            });
+        }
+    };
+
+    match test_s3_connectivity(&s3).await {
+        Ok(count) => Ok(TestS3Output {
+            ok: true,
+            message: format!(
+                "Connected to S3 bucket '{}' successfully ({count} objects visible under prefix).",
+                policy.s3_bucket.as_deref().unwrap_or("")
+            ),
+            object_count: Some(count),
+        }),
+        Err(err) => Ok(TestS3Output {
+            ok: false,
+            message: format!("S3 connectivity check failed: {err}"),
+            object_count: None,
+        }),
+    }
+}
+
+async fn ensure_local_backup_archive(state: &AppState, backup: &Backup) -> RpcResult<PathBuf> {
+    let archive_path = PathBuf::from(&backup.archive_path);
+    if archive_path.exists() {
+        return Ok(archive_path);
+    }
+
+    if let Some(ref key) = backup.s3_key {
+        let policy = ensure_backup_policy(&state.db, backup.project_id).await?;
+        if let Some(s3) = resolve_s3_storage(&policy).map_err(RpcError::bad_request)? {
+            let downloaded = download_backup_from_s3(&s3, key, &archive_path)
+                .await
+                .map_err(RpcError::internal)?;
+            if downloaded {
+                return Ok(archive_path);
+            }
+        }
+    }
+
+    Err(RpcError::not_found(format!(
+        "backup archive '{}' not found locally or in S3",
+        backup.name
+    )))
 }
 
 /// Recover a long-term full backup (e.g. 10 days or 6 months ago) either as a safe new branch
@@ -425,6 +618,7 @@ pub async fn recover_from_backup(
     ctx: Ctx<AppState>,
     input: RecoverFromBackupInput,
 ) -> RpcResult<RecoveryOutput> {
+    let actor = require_auth(&ctx).await?;
     let backup = sqlx::query_as!(
         Backup,
         r#"SELECT * FROM backups WHERE id = $1"#,
@@ -446,7 +640,7 @@ pub async fn recover_from_backup(
     .fetch_one(&ctx.state.db)
     .await?;
 
-    let archive_path = PathBuf::from(&backup.archive_path);
+    let archive_path = ensure_local_backup_archive(&ctx.state, &backup).await?;
     let anchor_kind = format!("backup_archive:{}", backup.name);
 
     let out = match input.mode {
@@ -468,7 +662,13 @@ pub async fn recover_from_backup(
             let created = ctx
                 .state
                 .engine
-                .restore_branch_from_archive(&branch_id.to_string(), &archive_path, true, None)
+                .restore_branch_from_archive_verified(
+                    &branch_id.to_string(),
+                    &archive_path,
+                    backup.sha256.as_deref(),
+                    !ctx.state.engine.config().default_child_durable,
+                    None,
+                )
                 .await
                 .map_err(map_velo_err)?;
 
@@ -505,16 +705,17 @@ pub async fn recover_from_backup(
             let created = ctx
                 .state
                 .engine
-                .restore_branch_from_archive(
+                .restore_branch_from_archive_verified(
                     &target.id.to_string(),
                     &archive_path,
-                    !target.is_root,
+                    backup.sha256.as_deref(),
+                    !target.is_root && !target.durable,
                     wal_dir,
                 )
                 .await
                 .map_err(map_velo_err)?;
 
-            finalize_in_place_restore(
+            let res = finalize_in_place_restore(
                 &ctx.state,
                 &project,
                 &target,
@@ -523,9 +724,32 @@ pub async fn recover_from_backup(
                 safety_name,
                 anchor_kind,
             )
-            .await?
+            .await?;
+
+            send_alert(
+                &ctx.state.config,
+                AlertSeverity::Info,
+                "backup.restore_in_place",
+                &format!(
+                    "Restored branch '{}' in-place from backup '{}'",
+                    target.slug, backup.name
+                ),
+                json!({ "project": project.slug, "branch": target.slug, "backup": backup.name, "actor": actor }),
+            )
+            .await;
+
+            res
         }
     };
+
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "backups.recover_from_backup",
+        &out.branch.branch.slug,
+        Some(&format!("mode={:?}, backup={}", input.mode, backup.name)),
+    )
+    .await;
 
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["branches", "snapshots", "backups", "projects", "system"]);
@@ -540,6 +764,7 @@ pub async fn recover_pitr(
     ctx: Ctx<AppState>,
     input: RecoverPitrInput,
 ) -> RpcResult<RecoveryOutput> {
+    let actor = require_auth(&ctx).await?;
     let policy = ensure_backup_policy(&ctx.state.db, input.project_id).await?;
     ensure!(
         policy.pitr_retention_hours > 0,
@@ -620,10 +845,18 @@ pub async fn recover_pitr(
             PitrAnchor::SnapshotSlot(s.slot_id),
             format!("cow_snapshot:{}", s.name),
         ),
-        (_, Some(b)) => (
-            PitrAnchor::BackupArchive(PathBuf::from(b.archive_path)),
-            format!("backup_archive:{}", b.name),
-        ),
+        (_, Some(b)) => {
+            let local_archive = ensure_local_backup_archive(&ctx.state, &b).await?;
+            if let Some(ref expected) = b.sha256 {
+                verify_archive_sha256(&local_archive, expected)
+                    .await
+                    .map_err(map_velo_err)?;
+            }
+            (
+                PitrAnchor::BackupArchive(local_archive),
+                format!("backup_archive:{}", b.name),
+            )
+        }
         (None, None) => {
             return Err(RpcError::bad_request(
                 "No snapshot or backup anchor exists at or before that timestamp yet. Take a backup or snapshot first.",
@@ -635,6 +868,13 @@ pub async fn recover_pitr(
         .state
         .engine
         .project_wal_archive_dir(&project.id.to_string());
+
+    if policy.s3_enabled
+        && let Ok(Some(s3)) = resolve_s3_storage(&policy)
+        && let Err(err) = hydrate_missing_wal_from_s3(&s3, project.id, &wal_dir).await
+    {
+        tracing::warn!(project = %project.slug, error = %err, "failed hydrating WAL segments from S3 before PITR");
+    }
 
     let out = match input.mode {
         RecoveryMode::NewBranch => {
@@ -700,7 +940,7 @@ pub async fn recover_pitr(
                     anchor,
                     &wal_dir,
                     input.target_time,
-                    !target.is_root,
+                    !target.is_root && !target.durable,
                     new_wal,
                 )
                 .await
@@ -718,6 +958,39 @@ pub async fn recover_pitr(
             .await?
         }
     };
+
+    if input.mode == RecoveryMode::RestoreInPlace {
+        send_alert(
+            &ctx.state.config,
+            AlertSeverity::Info,
+            "pitr.restore_in_place",
+            &format!(
+                "Restored '{}' in-place to {} via PITR",
+                out.branch.branch.slug,
+                input.target_time.to_rfc3339()
+            ),
+            json!({
+                "project": project.slug,
+                "branch": out.branch.branch.slug,
+                "targetTime": input.target_time.to_rfc3339(),
+                "actor": actor,
+            }),
+        )
+        .await;
+    }
+
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "backups.recover_pitr",
+        &out.branch.branch.slug,
+        Some(&format!(
+            "mode={:?}, target={}",
+            input.mode,
+            input.target_time.to_rfc3339()
+        )),
+    )
+    .await;
 
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["branches", "snapshots", "backups", "projects", "system"]);

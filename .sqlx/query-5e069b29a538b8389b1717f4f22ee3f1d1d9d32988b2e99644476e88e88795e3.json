@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id, archive_path FROM backups\n               WHERE project_id = $1 AND pinned = false AND expires_at IS NOT NULL AND expires_at <= $2",
+  "query": "SELECT id, archive_path, s3_key FROM backups\n               WHERE project_id = $1 AND pinned = false AND expires_at IS NOT NULL AND expires_at <= $2",
   "describe": {
     "columns": [
       {
@@ -24,6 +24,17 @@
             "name": "archive_path"
           }
         }
+      },
+      {
+        "name": "s3_key",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "s3_key"
+          }
+        }
       }
     ],
     "parameters": {
@@ -31,8 +42,9 @@
     },
     "nullable": [
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "3426495f47931709a28a3b0a72e1cab203b28a2fc6d2a79c2310d065a2f0de0b"
+  "hash": "5e069b29a538b8389b1717f4f22ee3f1d1d9d32988b2e99644476e88e88795e3"
 }

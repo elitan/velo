@@ -1,26 +1,50 @@
 import type { ReactNode } from "react";
-import { ExternalLinkIcon } from "lucide-react";
+import { ExternalLinkIcon, Trash2Icon } from "lucide-react";
 import { api } from "northstack";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { formatDuration, shortPgVersion } from "@/lib/format";
+import { formatBytes, formatDuration, shortPgVersion } from "@/lib/format";
 import { PanelBoundary, SkeletonRows } from "./panel-boundary";
 import { Section } from "./section";
 
 export function EngineConfigSection() {
+  const gc = api.system.gcOrphans.useMutation({
+    onSuccess: (report) => {
+      if (report.removedSlots === 0 && report.removedSnapshots === 0) {
+        toast.success("No orphaned slots or snapshots found");
+      } else {
+        toast.success(
+          `Reclaimed ${report.removedSlots} slots and ${report.removedSnapshots} snapshots (${formatBytes(report.reclaimedBytes)})`,
+        );
+      }
+    },
+  });
+
   return (
     <Section
-      title="Engine and proxy"
+      title="Engine, security & proxy"
       description="Read from the environment when Velo starts. Change a variable, then restart."
       actions={
-        <Button variant="outline" size="sm" asChild>
-          <a href="/_admin" target="_blank" rel="noreferrer">
-            Ops console
-            <ExternalLinkIcon />
-          </a>
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={gc.isPending}
+            onClick={() => gc.mutate(null)}
+          >
+            <Trash2Icon />
+            {gc.isPending ? "Scanning…" : "GC orphans"}
+          </Button>
+          <Button variant="outline" size="sm" asChild>
+            <a href="/_admin" target="_blank" rel="noreferrer">
+              Ops console
+              <ExternalLinkIcon />
+            </a>
+          </Button>
+        </div>
       }
     >
-      <PanelBoundary fallback={<SkeletonRows rows={6} />}>
+      <PanelBoundary fallback={<SkeletonRows rows={10} />}>
         <EngineConfig />
       </PanelBoundary>
     </Section>
@@ -30,8 +54,41 @@ export function EngineConfigSection() {
 function EngineConfig() {
   const o = api.system.overview.useQuery(null);
   const rows: Array<{ label: string; value: ReactNode; env?: string }> = [
+    {
+      label: "Dashboard auth",
+      value: o.authRequired ? "Required" : "Disabled (dev)",
+      env: "VELO_AUTH_DISABLED",
+    },
     { label: "Proxy host", value: o.proxyHost, env: "VELO_PROXY_HOST" },
     { label: "Proxy port", value: o.proxyPort, env: "VELO_PROXY_PORT" },
+    {
+      label: "Proxy TLS",
+      value: o.proxyTlsEnabled ? "Enabled" : "Off",
+      env: "VELO_PROXY_TLS_CERT",
+    },
+    {
+      label: "Postgres password",
+      value: o.postgresPasswordRequired ? "SCRAM-SHA-256 required" : "Local trust",
+      env: "VELO_POSTGRES_PASSWORD",
+    },
+    {
+      label: "S3 credentials",
+      value: o.s3CredentialsConfigured ? "Configured" : "Not set",
+      env: "VELO_S3_ACCESS_KEY_ID",
+    },
+    {
+      label: "Alert webhook",
+      value: o.alertWebhookConfigured ? "Configured" : "Off",
+      env: "VELO_ALERT_WEBHOOK_URL",
+    },
+    {
+      label: "Host disk free",
+      value:
+        o.diskAvailableBytes !== null
+          ? `${formatBytes(o.diskAvailableBytes)} (${o.diskUsedPercent ?? 0}% used)`
+          : "Unknown",
+      env: "VELO_MIN_FREE_DISK_MB",
+    },
     {
       label: "Storage driver",
       value: `${o.storageDriver}${o.isCow ? "" : " (no copy-on-write)"}`,

@@ -3,6 +3,7 @@
 
 mod jobs;
 mod procedures;
+pub mod s3;
 pub mod types;
 
 pub use procedures::ensure_backup_policy;
@@ -20,6 +21,8 @@ pub fn rpc() -> Rpc<AppState> {
         .mutation("backups.create", procedures::create)
         .mutation("backups.pin", procedures::pin)
         .mutation("backups.delete", procedures::delete)
+        .mutation("backups.verify", procedures::verify)
+        .mutation("backups.testS3", procedures::test_s3)
         .mutation("backups.recoverFromBackup", procedures::recover_from_backup)
         .mutation("backups.recoverPitr", procedures::recover_pitr)
 }

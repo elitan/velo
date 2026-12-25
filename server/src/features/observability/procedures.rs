@@ -7,11 +7,13 @@ use crate::AppState;
 use crate::db::{Branch, Project};
 use crate::errors::map_velo_err;
 use crate::ops::{ensure_branch_running, is_default_project};
+use crate::security::{record_audit, require_auth};
 
 pub async fn metrics(
     ctx: Ctx<AppState>,
     input: BranchObservabilityInput,
 ) -> RpcResult<MetricsOutput> {
+    require_auth(&ctx).await?;
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_velo_err)?;
@@ -25,6 +27,7 @@ pub async fn query_stats(
     ctx: Ctx<AppState>,
     input: QueryStatsInput,
 ) -> RpcResult<QueryStatsOutput> {
+    require_auth(&ctx).await?;
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_velo_err)?;
@@ -39,6 +42,7 @@ pub async fn reset_query_stats(
     ctx: Ctx<AppState>,
     input: BranchObservabilityInput,
 ) -> RpcResult<ResetQueryStatsOutput> {
+    require_auth(&ctx).await?;
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_velo_err)?;
@@ -50,6 +54,7 @@ pub async fn reset_query_stats(
 }
 
 pub async fn logs(ctx: Ctx<AppState>, input: BranchLogsInput) -> RpcResult<BranchLogsOutput> {
+    require_auth(&ctx).await?;
     let branch = sqlx::query_as!(
         Branch,
         r#"SELECT * FROM branches WHERE id = $1"#,
@@ -80,6 +85,7 @@ pub async fn schema_diff(
     ctx: Ctx<AppState>,
     input: SchemaDiffInput,
 ) -> RpcResult<SchemaDiffOutput> {
+    require_auth(&ctx).await?;
     let target = sqlx::query_as!(
         Branch,
         r#"SELECT * FROM branches WHERE id = $1"#,
@@ -134,6 +140,7 @@ pub async fn list_roles(
     ctx: Ctx<AppState>,
     input: BranchObservabilityInput,
 ) -> RpcResult<ListRolesOutput> {
+    require_auth(&ctx).await?;
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_velo_err)?;
@@ -145,6 +152,7 @@ pub async fn create_role(
     ctx: Ctx<AppState>,
     input: CreateRoleInput,
 ) -> RpcResult<CreateRoleOutput> {
+    let actor = require_auth(&ctx).await?;
     let name = input.name.trim();
     ensure!(!name.is_empty(), "role name is required");
     let password = input
@@ -169,6 +177,14 @@ pub async fn create_role(
     .map_err(map_velo_err)?;
 
     let uri = role_proxy_uri(&ctx.state, input.branch_id, name, &password).await?;
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "roles.create",
+        name,
+        Some(&format!("branch={}", input.branch_id)),
+    )
+    .await;
     Ok(CreateRoleOutput {
         name: name.to_string(),
         password,
@@ -180,6 +196,7 @@ pub async fn reset_role_password(
     ctx: Ctx<AppState>,
     input: ResetRolePasswordInput,
 ) -> RpcResult<CreateRoleOutput> {
+    let actor = require_auth(&ctx).await?;
     let name = input.name.trim();
     ensure!(!name.is_empty(), "role name is required");
     let password = input
@@ -198,6 +215,14 @@ pub async fn reset_role_password(
         .map_err(map_velo_err)?;
 
     let uri = role_proxy_uri(&ctx.state, input.branch_id, name, &password).await?;
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "roles.reset_password",
+        name,
+        Some(&format!("branch={}", input.branch_id)),
+    )
+    .await;
     Ok(CreateRoleOutput {
         name: name.to_string(),
         password,
@@ -209,12 +234,21 @@ pub async fn delete_role(
     ctx: Ctx<AppState>,
     input: DeleteRoleInput,
 ) -> RpcResult<DeleteRoleOutput> {
+    let actor = require_auth(&ctx).await?;
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_velo_err)?;
     eng::delete_role(port, &input.name)
         .await
         .map_err(map_velo_err)?;
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "roles.delete",
+        &input.name,
+        Some(&format!("branch={}", input.branch_id)),
+    )
+    .await;
     Ok(DeleteRoleOutput { deleted: true })
 }
 
@@ -222,6 +256,7 @@ pub async fn list_databases(
     ctx: Ctx<AppState>,
     input: BranchObservabilityInput,
 ) -> RpcResult<ListDatabasesOutput> {
+    require_auth(&ctx).await?;
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_velo_err)?;
@@ -235,6 +270,7 @@ pub async fn create_database(
     ctx: Ctx<AppState>,
     input: CreateDatabaseInput,
 ) -> RpcResult<CreateDatabaseOutput> {
+    let actor = require_auth(&ctx).await?;
     let name = input.name.trim();
     ensure!(!name.is_empty(), "database name is required");
     let port = ensure_branch_running(&ctx.state, input.branch_id)
@@ -243,6 +279,14 @@ pub async fn create_database(
     eng::create_database(port, name, input.owner.as_deref())
         .await
         .map_err(map_velo_err)?;
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "databases.create",
+        name,
+        Some(&format!("branch={}", input.branch_id)),
+    )
+    .await;
     Ok(CreateDatabaseOutput {
         name: name.to_string(),
     })
@@ -252,12 +296,21 @@ pub async fn delete_database(
     ctx: Ctx<AppState>,
     input: DeleteDatabaseInput,
 ) -> RpcResult<DeleteDatabaseOutput> {
+    let actor = require_auth(&ctx).await?;
     let port = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_velo_err)?;
     eng::delete_database(port, &input.name)
         .await
         .map_err(map_velo_err)?;
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "databases.delete",
+        &input.name,
+        Some(&format!("branch={}", input.branch_id)),
+    )
+    .await;
     Ok(DeleteDatabaseOutput { deleted: true })
 }
 
@@ -283,8 +336,13 @@ async fn role_proxy_uri(
     } else {
         format!("{}/{}", project.slug, branch.slug)
     };
+    let sslmode = if state.config.proxy_tls_enabled() {
+        "require"
+    } else {
+        "disable"
+    };
     Ok(format!(
-        "postgresql://{role_name}%40{route_key}:{password}@{}:{}/{}?sslmode=disable",
+        "postgresql://{role_name}%40{route_key}:{password}@{}:{}/{}?sslmode={sslmode}",
         state.config.proxy_host, state.config.proxy_port, project.default_database
     ))
 }

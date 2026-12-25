@@ -85,6 +85,7 @@ export function CreateBranchDialog({
   const [strategy, setStrategy] = useState<BranchCloneStrategy>("warm_standby");
   const [ttl, setTtl] = useState(NO_TTL);
   const [autoScaleToZero, setAutoScaleToZero] = useState(true);
+  const [durable, setDurable] = useState(false);
 
   const create = api.branches.create.useMutation({
     onSuccess: async ({ branch, timings }) => {
@@ -109,6 +110,7 @@ export function CreateBranchDialog({
       name: name.trim(),
       ttlHours: ttl === NO_TTL ? undefined : Number(ttl),
       autoScaleToZero,
+      durable: durable || undefined,
     };
     create.mutate(
       snapshot
@@ -212,6 +214,21 @@ export function CreateBranchDialog({
                 onCheckedChange={setAutoScaleToZero}
               />
             </div>
+          </div>
+
+          <div className="flex items-start justify-between gap-3 rounded-md border px-3 py-2.5">
+            <div>
+              <Label htmlFor="branch-durable">Crash-safe durability (fsync)</Label>
+              <p id="branch-durable-hint" className="mt-1 text-xs text-muted-foreground">
+                Keep fsync &amp; autovacuum enabled for long-lived staging branches.
+              </p>
+            </div>
+            <Switch
+              id="branch-durable"
+              aria-describedby="branch-durable-hint"
+              checked={durable}
+              onCheckedChange={setDurable}
+            />
           </div>
 
           <FormError message={create.error?.message} />

@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"count!: i64\", MAX(created_at) AS \"latest: DateTime<Utc>\"\n                   FROM backups WHERE project_id = $1 AND status = 'ready'",
+  "describe": {
+    "columns": [
+      {
+        "name": "count!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "latest: DateTime<Utc>",
+        "ordinal": 1,
+        "type_info": "Datetime",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "a712df6a9d9ddf94f22d66c5d50e890ad4fb79dcf428c60d7b5d8ce90cc12a74"
+}

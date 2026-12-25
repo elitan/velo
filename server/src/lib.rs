@@ -1,15 +1,18 @@
 //! Velo v3 — Single-binary Rust + northstack PostgreSQL branching control plane.
 
+pub mod alerts;
 pub mod controller;
 pub mod db;
 pub mod errors;
 pub mod features;
+pub mod metrics;
 pub mod ops;
+pub mod security;
 pub mod state;
 
 pub use state::{AppState, VeloRuntimeConfig};
 
-use northstack::{Admin, App, Realtime};
+use northstack::{Admin, App, Auth, BackupConfig, Realtime};
 use sqlx::migrate::Migrator;
 
 /// App SQLite migrations from `server/migrations`.
@@ -20,17 +23,45 @@ pub static MIGRATOR: Migrator = sqlx::migrate!();
 #[folder = "../web/dist"]
 struct Assets;
 
-/// Wire up every feature, realtime hub, background jobs, cron, admin panel, and REST API.
+/// Wire up every feature, authentication, realtime hub, background jobs, cron,
+/// automated SQLite backups, admin panel, Prometheus `/metrics`, and REST API.
 pub fn build() -> App<AppState> {
-    build_with_realtime(Realtime::new().allow_anonymous())
+    let runtime_cfg = VeloRuntimeConfig::from_env();
+    let realtime = if runtime_cfg.auth_required {
+        Realtime::new()
+    } else {
+        Realtime::new().allow_anonymous()
+    };
+    build_with_options(realtime, runtime_cfg.allow_signup)
 }
 
 pub fn build_with_realtime(realtime: Realtime) -> App<AppState> {
+    let allow_signup = std::env::var("VELO_ALLOW_SIGNUP")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+        .unwrap_or(false);
+    build_with_options(realtime, allow_signup)
+}
+
+pub fn build_with_options(realtime: Realtime, allow_signup: bool) -> App<AppState> {
+    let mut admin = Admin::new().allow(|_| true);
+    if matches!(
+        std::env::var("VELO_ADMIN_ALLOW_LOCALHOST")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE")
+    ) {
+        admin = admin.allow_localhost();
+    }
+
     App::new()
         .migrations(&MIGRATOR)
         .frontend::<Assets>()
+        .auth(Auth::new().allow_signup(allow_signup).oauth_from_env())
+        .backups(BackupConfig::from_env())
         .realtime(realtime)
-        .admin(Admin::new().allow_localhost())
+        .admin(admin)
         .rpc(features::system::rpc())
         .rpc(features::projects::rpc())
         .rpc(features::branches::rpc())
@@ -43,5 +74,5 @@ pub fn build_with_realtime(realtime: Realtime) -> App<AppState> {
         .jobs(features::backups::jobs())
         .cron(features::branches::cron())
         .cron(features::backups::cron())
-        .routes(features::rest::router())
+        .routes(features::rest::router().merge(metrics::router()))
 }

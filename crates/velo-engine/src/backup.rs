@@ -2,6 +2,7 @@
 //! and Snapshot-Accelerated Continuous Point-in-Time Recovery (PITR).
 
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -10,6 +11,7 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use ts_rs::TS;
 use velo_core::{Result, VeloError};
 
@@ -28,8 +30,46 @@ pub struct WalArchiveStats {
 pub struct BackupArchiveResult {
     pub logical_bytes: u64,
     pub compressed_bytes: u64,
+    pub sha256: String,
     pub wal_lsn: Option<String>,
     pub duration_ms: f64,
+}
+
+/// Compute lowercase hex SHA-256 digest of a file on disk.
+pub async fn sha256_file(path: &Path) -> Result<String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || sha256_file_sync(&path))
+        .await
+        .map_err(|e| VeloError::Storage(format!("sha256 task failed: {e}")))?
+}
+
+fn sha256_file_sync(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Verify that a backup archive matches its recorded SHA-256 checksum before restoring.
+pub async fn verify_archive_sha256(archive_path: &Path, expected_hex: &str) -> Result<()> {
+    let actual = sha256_file(archive_path).await?;
+    if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+        return Err(VeloError::Conflict(format!(
+            "backup archive checksum mismatch for {}: expected {}, got {}",
+            archive_path.display(),
+            expected_hex.trim(),
+            actual
+        )));
+    }
+    Ok(())
 }
 
 /// Source base used to initialize a PITR recovery slot before replaying WAL.

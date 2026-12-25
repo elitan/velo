@@ -48,6 +48,10 @@ pub struct RunSqlInput {
     #[ts(optional)]
     pub database: Option<String>,
     pub sql: String,
+    /// Required to execute mutating SQL against a protected branch.
+    #[serde(default)]
+    #[ts(optional)]
+    pub confirm_protected_write: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

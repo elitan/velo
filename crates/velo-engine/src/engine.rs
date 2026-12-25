@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,8 +14,10 @@ use velo_core::{
 
 use crate::backup::{
     BackupArchiveResult, PitrAnchor, compress_pgdata_to_tar_gz, configure_pitr_recovery,
-    extract_tar_gz_to_pgdata, flush_wal_archive, wait_for_pitr_promotion,
+    extract_tar_gz_to_pgdata, flush_wal_archive, sha256_file, verify_archive_sha256,
+    wait_for_pitr_promotion,
 };
+use crate::observability::{DiskUsage, disk_usage_for_path};
 use crate::runtime::NativePostgresRuntime;
 use crate::sql;
 use crate::storage::{StorageKind, create_storage_backend};
@@ -24,8 +26,23 @@ use crate::storage::{StorageKind, create_storage_backend};
 pub struct EngineConfig {
     pub data_dir: PathBuf,
     pub storage_kind: StorageKind,
+    /// `shared_buffers` for root / durable branches (`VELO_ROOT_SHARED_BUFFERS`, default `"128MB"`).
+    pub root_shared_buffers: String,
+    /// `max_connections` for root / durable branches (`VELO_ROOT_MAX_CONNECTIONS`, default `100`).
+    pub root_max_connections: u32,
+    /// `shared_buffers` for ephemeral child branches (`VELO_BRANCH_SHARED_BUFFERS`, default `"32MB"`).
     pub shared_buffers: String,
+    /// `max_connections` for ephemeral child branches (`VELO_BRANCH_MAX_CONNECTIONS`, default `64`).
     pub max_connections: u32,
+    /// Optional `work_mem` override (`VELO_WORK_MEM`).
+    pub work_mem: Option<String>,
+    /// Optional `postgres` superuser password (`VELO_POSTGRES_PASSWORD`). When set, TCP
+    /// connections enforce SCRAM-SHA-256 authentication instead of `trust`.
+    pub postgres_password: Option<String>,
+    /// When true (`VELO_BRANCH_DURABILITY=durable`), child branches run with `fsync=on` by default.
+    pub default_child_durable: bool,
+    /// Minimum free disk bytes required before creating branches or backups (`VELO_MIN_FREE_DISK_MB`, `0` disables).
+    pub min_free_disk_bytes: u64,
     pub enable_warm_standby: bool,
     /// Number of pre-warmed streaming standbys kept ready per active parent branch.
     pub warm_pool_size: usize,
@@ -38,15 +55,61 @@ impl EngineConfig {
             .and_then(|v| v.parse().ok())
             .unwrap_or(1usize)
             .clamp(1, 8);
+        let root_shared_buffers = std::env::var("VELO_ROOT_SHARED_BUFFERS")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "128MB".into());
+        let root_max_connections = std::env::var("VELO_ROOT_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100u32)
+            .clamp(16, 2000);
+        let shared_buffers = std::env::var("VELO_BRANCH_SHARED_BUFFERS")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "32MB".into());
+        let max_connections = std::env::var("VELO_BRANCH_MAX_CONNECTIONS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(root_max_connections)
+            .clamp(16, 2000);
+        let work_mem = std::env::var("VELO_WORK_MEM")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let postgres_password = std::env::var("VELO_POSTGRES_PASSWORD")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let default_child_durable = std::env::var("VELO_BRANCH_DURABILITY")
+            .ok()
+            .map(|v| v.trim().eq_ignore_ascii_case("durable"))
+            .unwrap_or(false);
+        let min_free_disk_mb: u64 = std::env::var("VELO_MIN_FREE_DISK_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256);
         Self {
             data_dir: data_dir.into(),
             storage_kind: StorageKind::Auto,
-            shared_buffers: "32MB".into(),
-            max_connections: 64,
+            root_shared_buffers,
+            root_max_connections,
+            shared_buffers,
+            max_connections,
+            work_mem,
+            postgres_password,
+            default_child_durable,
+            min_free_disk_bytes: min_free_disk_mb.saturating_mul(1024 * 1024),
             enable_warm_standby: true,
             warm_pool_size,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OrphanGcReport {
+    pub removed_slots: usize,
+    pub removed_snapshots: usize,
+    pub reclaimed_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +201,9 @@ impl VeloEngine {
         {
             config.data_dir = cwd.join(&config.data_dir);
         }
+        if config.postgres_password.is_some() {
+            sql::set_postgres_password(config.postgres_password.clone());
+        }
         let storage = create_storage_backend(config.storage_kind, &config.data_dir);
         let runtime = Arc::new(NativePostgresRuntime::discover()?);
         Ok(Self {
@@ -150,6 +216,157 @@ impl VeloEngine {
             clone_locks: DashMap::new(),
             warming_in_flight: DashMap::new(),
         })
+    }
+
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    /// Inspect filesystem disk space for `data_dir` and error if free space is below
+    /// `config.min_free_disk_bytes`.
+    pub fn check_disk_headroom(&self) -> Result<DiskUsage> {
+        let usage = disk_usage_for_path(&self.config.data_dir)?;
+        if self.config.min_free_disk_bytes > 0
+            && usage.available_bytes < self.config.min_free_disk_bytes
+        {
+            return Err(VeloError::Storage(format!(
+                "insufficient free disk space ({:.1} MB available, minimum {:.1} MB required)",
+                usage.available_bytes as f64 / 1_048_576.0,
+                self.config.min_free_disk_bytes as f64 / 1_048_576.0
+            )));
+        }
+        Ok(usage)
+    }
+
+    pub fn host_disk_usage(&self) -> Result<DiskUsage> {
+        disk_usage_for_path(&self.config.data_dir)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_config_for(
+        &self,
+        branch_id: String,
+        slot_id: &str,
+        pgdata_dir: PathBuf,
+        port: u16,
+        ephemeral_tuning: bool,
+        primary_conninfo: Option<String>,
+        wal_archive_dir: Option<PathBuf>,
+    ) -> ComputeConfig {
+        let (shared_buffers, mut max_connections) = if ephemeral_tuning {
+            (
+                self.config.shared_buffers.clone(),
+                self.config.max_connections,
+            )
+        } else {
+            (
+                self.config.root_shared_buffers.clone(),
+                self.config.root_max_connections,
+            )
+        };
+        // PostgreSQL hot standby / PITR archive recovery requires `max_connections` >= primary's.
+        if primary_conninfo.is_some() || pgdata_dir.join("recovery.signal").exists() {
+            max_connections = max_connections.max(self.config.root_max_connections);
+        }
+        ComputeConfig {
+            branch_id,
+            pgdata_dir,
+            socket_dir: self.socket_dir_for_slot(slot_id),
+            log_file: self.log_file_for_slot(slot_id),
+            port,
+            listen_host: "127.0.0.1".into(),
+            ephemeral_tuning,
+            shared_buffers,
+            max_connections,
+            work_mem: self.config.work_mem.clone(),
+            primary_conninfo,
+            wal_archive_dir,
+        }
+    }
+
+    async fn start_compute_with_auth(&self, cfg: &ComputeConfig) -> Result<ComputeHandle> {
+        let require_pw = self.config.postgres_password.is_some();
+        NativePostgresRuntime::write_pg_hba(&cfg.pgdata_dir, require_pw).await?;
+        let handle = self.runtime.start(cfg).await?;
+        if let Some(ref pw) = self.config.postgres_password
+            && cfg.primary_conninfo.is_none()
+        {
+            // Ensure existing/cloned clusters have the configured SCRAM-SHA-256 password applied.
+            if sql::connect_local(handle.port, "postgres").await.is_err() {
+                self.runtime
+                    .sync_postgres_password(&handle.socket_dir, handle.port, pw)
+                    .await?;
+            }
+        }
+        Ok(handle)
+    }
+
+    /// Garbage-collect orphaned slot and snapshot directories/datasets not referenced by SQLite
+    /// or active warm standbys (e.g. left behind after an unclean crash mid-clone).
+    pub async fn gc_orphan_storage(
+        &self,
+        live_slot_ids: &HashSet<String>,
+        live_snapshot_ids: &HashSet<String>,
+    ) -> OrphanGcReport {
+        let mut report = OrphanGcReport::default();
+
+        // Collect all currently active warm-standby slot IDs so we never delete them
+        let mut protected_slots = live_slot_ids.clone();
+        for entry in self.warm_standbys.iter() {
+            for sb in entry.value().iter() {
+                protected_slots.insert(sb.slot_id.clone());
+            }
+        }
+
+        let slots_dir = self.config.data_dir.join("slots");
+        if let Ok(mut entries) = tokio::fs::read_dir(&slots_dir).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || protected_slots.contains(&name) {
+                    continue;
+                }
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let bytes = self
+                    .storage
+                    .disk_usage(&path)
+                    .await
+                    .map(|u| u.unique_bytes)
+                    .unwrap_or(0);
+                if self.storage.remove_dir(&path).await.is_ok() {
+                    report.removed_slots += 1;
+                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+                }
+            }
+        }
+
+        let snaps_dir = self.config.data_dir.join("snapshots");
+        if let Ok(mut entries) = tokio::fs::read_dir(&snaps_dir).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || live_snapshot_ids.contains(&name) {
+                    continue;
+                }
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let bytes = self
+                    .storage
+                    .disk_usage(&path)
+                    .await
+                    .map(|u| u.unique_bytes)
+                    .unwrap_or(0);
+                if self.storage.remove_dir(&path).await.is_ok() {
+                    report.removed_snapshots += 1;
+                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+                }
+            }
+        }
+
+        report
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -283,7 +500,9 @@ impl VeloEngine {
         }
 
         self.storage.prepare_dir(&tpl).await?;
-        self.runtime.init_cluster(&tpl).await?;
+        self.runtime
+            .init_cluster(&tpl, self.config.postgres_password.as_deref())
+            .await?;
         Ok(tpl)
     }
 
@@ -298,6 +517,7 @@ impl VeloEngine {
         branch_id: &str,
         wal_archive_dir: Option<PathBuf>,
     ) -> Result<BranchCreated> {
+        self.check_disk_headroom()?;
         let total_start = Instant::now();
         let template = self.ensure_template_cluster().await?;
 
@@ -309,22 +529,18 @@ impl VeloEngine {
         let clone_ms = elapsed_ms(clone_start);
 
         let port = NativePostgresRuntime::allocate_port()?;
-        let cfg = ComputeConfig {
-            branch_id: branch_id.to_string(),
-            pgdata_dir: dst_pgdata.clone(),
-            socket_dir: self.socket_dir_for_slot(&slot_id),
-            log_file: self.log_file_for_slot(&slot_id),
+        let cfg = self.compute_config_for(
+            branch_id.to_string(),
+            &slot_id,
+            dst_pgdata.clone(),
             port,
-            listen_host: "127.0.0.1".into(),
-            ephemeral_tuning: false,
-            shared_buffers: self.config.shared_buffers.clone(),
-            max_connections: self.config.max_connections,
-            primary_conninfo: None,
+            false,
+            None,
             wal_archive_dir,
-        };
+        );
 
         let boot_start = Instant::now();
-        let handle = self.runtime.start(&cfg).await?;
+        let handle = self.start_compute_with_auth(&cfg).await?;
         let ready_ms = elapsed_ms(boot_start);
 
         self.handles.insert(branch_id.to_string(), handle.clone());
@@ -350,8 +566,11 @@ impl VeloEngine {
     /// Automatically uses a pre-warmed streaming standby when `CloneStrategy::WarmStandby` is
     /// requested, the parent is actively running, and a standby is ready; otherwise falls back to COW.
     pub async fn create_branch(&self, opts: BranchCreateOptions) -> Result<BranchCreated> {
+        self.check_disk_headroom()?;
         // Fast path: promote an already-booted, pre-connected streaming warm standby!
-        if opts.strategy == CloneStrategy::WarmStandby
+        // Only promote warm standby when ephemeral tuning matches (warm standbys run with ephemeral tuning).
+        if opts.ephemeral_tuning
+            && opts.strategy == CloneStrategy::WarmStandby
             && opts.parent_state == BranchLifecycleState::Running
             && opts.parent_port.is_some()
         {
@@ -519,22 +738,18 @@ impl VeloEngine {
 
         // Step 4: Spawn native PostgreSQL and wait until wire-ready
         let port = NativePostgresRuntime::allocate_port()?;
-        let cfg = ComputeConfig {
-            branch_id: opts.branch_id.clone(),
-            pgdata_dir: dst_pgdata.clone(),
-            socket_dir: self.socket_dir_for_slot(&slot_id),
-            log_file: self.log_file_for_slot(&slot_id),
+        let cfg = self.compute_config_for(
+            opts.branch_id.clone(),
+            &slot_id,
+            dst_pgdata.clone(),
             port,
-            listen_host: "127.0.0.1".into(),
-            ephemeral_tuning: opts.ephemeral_tuning,
-            shared_buffers: self.config.shared_buffers.clone(),
-            max_connections: self.config.max_connections,
-            primary_conninfo: None,
-            wal_archive_dir: None,
-        };
+            opts.ephemeral_tuning,
+            None,
+            None,
+        );
 
         let boot_start = Instant::now();
-        let handle = match self.runtime.start(&cfg).await {
+        let handle = match self.start_compute_with_auth(&cfg).await {
             Ok(h) => h,
             Err(err) => {
                 let _ = self.storage.remove_dir(&self.slot_dir_path(&slot_id)).await;
@@ -639,21 +854,17 @@ impl VeloEngine {
 
         let port = NativePostgresRuntime::allocate_port()?;
         let conninfo = format!("host=127.0.0.1 port={parent_port} user=postgres");
-        let cfg = ComputeConfig {
-            branch_id: format!("warm-standby-{parent_slot_id}"),
-            pgdata_dir: dst_pgdata,
-            socket_dir: self.socket_dir_for_slot(&slot_id),
-            log_file: self.log_file_for_slot(&slot_id),
+        let cfg = self.compute_config_for(
+            format!("warm-standby-{parent_slot_id}"),
+            &slot_id,
+            dst_pgdata,
             port,
-            listen_host: "127.0.0.1".into(),
-            ephemeral_tuning: true,
-            shared_buffers: self.config.shared_buffers.clone(),
-            max_connections: self.config.max_connections,
-            primary_conninfo: Some(conninfo),
-            wal_archive_dir: None,
-        };
+            true,
+            Some(conninfo),
+            None,
+        );
 
-        let handle = match self.runtime.start(&cfg).await {
+        let handle = match self.start_compute_with_auth(&cfg).await {
             Ok(h) => h,
             Err(err) => {
                 let _ = self.storage.remove_dir(&self.slot_dir_path(&slot_id)).await;
@@ -811,22 +1022,18 @@ impl VeloEngine {
         let prepare_ms = elapsed_ms(prepare_start);
 
         let port = NativePostgresRuntime::allocate_port()?;
-        let cfg = ComputeConfig {
-            branch_id: branch_id.to_string(),
-            pgdata_dir: dst_pgdata.clone(),
-            socket_dir: self.socket_dir_for_slot(&slot_id),
-            log_file: self.log_file_for_slot(&slot_id),
+        let cfg = self.compute_config_for(
+            branch_id.to_string(),
+            &slot_id,
+            dst_pgdata.clone(),
             port,
-            listen_host: "127.0.0.1".into(),
             ephemeral_tuning,
-            shared_buffers: self.config.shared_buffers.clone(),
-            max_connections: self.config.max_connections,
-            primary_conninfo: None,
-            wal_archive_dir: None,
-        };
+            None,
+            None,
+        );
 
         let boot_start = Instant::now();
-        let handle = match self.runtime.start(&cfg).await {
+        let handle = match self.start_compute_with_auth(&cfg).await {
             Ok(h) => h,
             Err(err) => {
                 let _ = self.storage.remove_dir(&self.slot_dir_path(&slot_id)).await;
@@ -916,21 +1123,17 @@ impl VeloEngine {
         }
 
         let port = NativePostgresRuntime::allocate_port()?;
-        let cfg = ComputeConfig {
-            branch_id: branch_id.to_string(),
-            pgdata_dir: pgdata,
-            socket_dir: self.socket_dir_for_slot(slot_id),
-            log_file: self.log_file_for_slot(slot_id),
+        let cfg = self.compute_config_for(
+            branch_id.to_string(),
+            slot_id,
+            pgdata,
             port,
-            listen_host: "127.0.0.1".into(),
             ephemeral_tuning,
-            shared_buffers: self.config.shared_buffers.clone(),
-            max_connections: self.config.max_connections,
-            primary_conninfo: None,
+            None,
             wal_archive_dir,
-        };
+        );
 
-        let handle = self.runtime.start(&cfg).await?;
+        let handle = self.start_compute_with_auth(&cfg).await?;
         self.handles.insert(branch_id.to_string(), handle.clone());
         Ok((handle, elapsed_ms(started)))
     }
@@ -945,6 +1148,7 @@ impl VeloEngine {
         branch_state: BranchLifecycleState,
         archive_path: &Path,
     ) -> Result<BackupArchiveResult> {
+        self.check_disk_headroom()?;
         let total_start = Instant::now();
         let src_pgdata = self.slot_pgdata_path(branch_slot_id);
         if !src_pgdata.exists() {
@@ -975,10 +1179,12 @@ impl VeloEngine {
         let comp_res = compress_pgdata_to_tar_gz(&stage_pgdata, archive_path).await;
         let _ = self.storage.remove_dir(&stage_dir).await;
         let (logical_bytes, compressed_bytes) = comp_res?;
+        let sha256 = sha256_file(archive_path).await?;
 
         Ok(BackupArchiveResult {
             logical_bytes,
             compressed_bytes,
+            sha256,
             wal_lsn,
             duration_ms: elapsed_ms(total_start),
         })
@@ -992,6 +1198,29 @@ impl VeloEngine {
         ephemeral_tuning: bool,
         wal_archive_dir: Option<PathBuf>,
     ) -> Result<BranchCreated> {
+        self.restore_branch_from_archive_verified(
+            branch_id,
+            archive_path,
+            None,
+            ephemeral_tuning,
+            wal_archive_dir,
+        )
+        .await
+    }
+
+    /// Restore a compressed `.tar.gz` full backup with optional SHA-256 integrity verification.
+    pub async fn restore_branch_from_archive_verified(
+        &self,
+        branch_id: &str,
+        archive_path: &Path,
+        expected_sha256: Option<&str>,
+        ephemeral_tuning: bool,
+        wal_archive_dir: Option<PathBuf>,
+    ) -> Result<BranchCreated> {
+        self.check_disk_headroom()?;
+        if let Some(expected) = expected_sha256.filter(|s| !s.trim().is_empty()) {
+            verify_archive_sha256(archive_path, expected).await?;
+        }
         let total_start = Instant::now();
         let slot_id = uuid::Uuid::now_v7().to_string();
         let dst_pgdata = self.slot_pgdata_path(&slot_id);
@@ -1005,22 +1234,18 @@ impl VeloEngine {
         let prepare_ms = elapsed_ms(prep_start);
 
         let port = NativePostgresRuntime::allocate_port()?;
-        let cfg = ComputeConfig {
-            branch_id: branch_id.to_string(),
-            pgdata_dir: dst_pgdata.clone(),
-            socket_dir: self.socket_dir_for_slot(&slot_id),
-            log_file: self.log_file_for_slot(&slot_id),
+        let cfg = self.compute_config_for(
+            branch_id.to_string(),
+            &slot_id,
+            dst_pgdata.clone(),
             port,
-            listen_host: "127.0.0.1".into(),
             ephemeral_tuning,
-            shared_buffers: self.config.shared_buffers.clone(),
-            max_connections: self.config.max_connections,
-            primary_conninfo: None,
+            None,
             wal_archive_dir,
-        };
+        );
 
         let boot_start = Instant::now();
-        let handle = match self.runtime.start(&cfg).await {
+        let handle = match self.start_compute_with_auth(&cfg).await {
             Ok(h) => h,
             Err(err) => {
                 let _ = self.storage.remove_dir(&self.slot_dir_path(&slot_id)).await;
@@ -1089,22 +1314,18 @@ impl VeloEngine {
         let prepare_ms = elapsed_ms(prep_start);
 
         let port = NativePostgresRuntime::allocate_port()?;
-        let cfg = ComputeConfig {
-            branch_id: branch_id.to_string(),
-            pgdata_dir: dst_pgdata.clone(),
-            socket_dir: self.socket_dir_for_slot(&slot_id),
-            log_file: self.log_file_for_slot(&slot_id),
+        let cfg = self.compute_config_for(
+            branch_id.to_string(),
+            &slot_id,
+            dst_pgdata.clone(),
             port,
-            listen_host: "127.0.0.1".into(),
             ephemeral_tuning,
-            shared_buffers: self.config.shared_buffers.clone(),
-            max_connections: self.config.max_connections,
-            primary_conninfo: None,
-            wal_archive_dir: new_wal_archive_dir,
-        };
+            None,
+            new_wal_archive_dir,
+        );
 
         let boot_start = Instant::now();
-        let handle = match self.runtime.start(&cfg).await {
+        let handle = match self.start_compute_with_auth(&cfg).await {
             Ok(h) => h,
             Err(err) => {
                 let _ = self.storage.remove_dir(&self.slot_dir_path(&slot_id)).await;
