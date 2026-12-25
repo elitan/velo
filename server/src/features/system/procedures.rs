@@ -1,16 +1,95 @@
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use northstack::{Ctx, RpcError, RpcResult};
 use uuid::Uuid;
 use velo_core::{BranchLifecycleState, CloneStrategy};
-use velo_engine::{BranchCreateOptions, execute_sql};
+use velo_engine::{BranchCreateOptions, OrphanGcReport, execute_sql};
 
 use super::types::*;
 use crate::AppState;
-use crate::db::{Branch, BranchEvent};
+use crate::db::{AuditLog, Branch, BranchEvent};
 use crate::errors::map_velo_err;
+use crate::features::backups::s3::s3_credentials_configured;
+use crate::security::{has_any_users, record_audit, require_auth, setup_first_admin};
+
+/// Public query so the frontend knows whether to show first-run admin setup, `/login`, or the dashboard.
+pub async fn auth_status(ctx: Ctx<AppState>, _input: ()) -> RpcResult<AuthStatusOutput> {
+    let has_users = has_any_users(&ctx.state.db).await?;
+    let user_email = ctx.user().map(|u| u.email.clone());
+    Ok(AuthStatusOutput {
+        auth_required: ctx.state.config.auth_required,
+        has_users,
+        allow_signup: ctx.state.config.allow_signup,
+        signed_in: user_email.is_some(),
+        user_email,
+    })
+}
+
+/// Public one-time bootstrap to create the initial administrator account when zero users exist.
+pub async fn setup_admin(
+    ctx: Ctx<AppState>,
+    input: SetupAdminInput,
+) -> RpcResult<SetupAdminOutput> {
+    let email = setup_first_admin(
+        &ctx.state.db,
+        &input.email,
+        &input.password,
+        input.name.as_deref(),
+    )
+    .await?;
+    Ok(SetupAdminOutput { email })
+}
+
+pub async fn audit_logs(
+    ctx: Ctx<AppState>,
+    input: ListAuditLogsInput,
+) -> RpcResult<ListAuditLogsOutput> {
+    require_auth(&ctx).await?;
+    let limit = input.limit.unwrap_or(50).clamp(1, 200);
+    let logs = sqlx::query_as!(
+        AuditLog,
+        r#"SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT $1"#,
+        limit
+    )
+    .fetch_all(&ctx.state.db)
+    .await?;
+    Ok(ListAuditLogsOutput { logs })
+}
+
+pub async fn gc_orphans(ctx: Ctx<AppState>, _input: ()) -> RpcResult<OrphanGcReport> {
+    let actor = require_auth(&ctx).await?;
+    let live_slots: HashSet<String> = sqlx::query_scalar!(r#"SELECT slot_id FROM branches"#)
+        .fetch_all(&ctx.state.db)
+        .await?
+        .into_iter()
+        .collect();
+    let live_snapshots: HashSet<String> = sqlx::query_scalar!(r#"SELECT slot_id FROM snapshots"#)
+        .fetch_all(&ctx.state.db)
+        .await?
+        .into_iter()
+        .collect();
+    let report = ctx
+        .state
+        .engine
+        .gc_orphan_storage(&live_slots, &live_snapshots)
+        .await;
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "system.gc_orphans",
+        "storage",
+        Some(&format!(
+            "removed {} slots, {} snapshots ({} bytes)",
+            report.removed_slots, report.removed_snapshots, report.reclaimed_bytes
+        )),
+    )
+    .await;
+    Ok(report)
+}
 
 pub async fn overview(ctx: Ctx<AppState>, _input: ()) -> RpcResult<SystemOverview> {
+    require_auth(&ctx).await?;
     let project_count = sqlx::query_scalar!(r#"SELECT COUNT(*) AS "c!: i64" FROM projects"#)
         .fetch_one(&ctx.state.db)
         .await?;
@@ -44,6 +123,8 @@ pub async fn overview(ctx: Ctx<AppState>, _input: ()) -> RpcResult<SystemOvervie
     let total_proxy_connections: u64 = stats.iter().map(|s| s.total_connections).sum();
     let warm_pool = ctx.state.engine.warm_pool_status();
 
+    let disk = ctx.state.engine.host_disk_usage().ok();
+
     Ok(SystemOverview {
         pg_version: ctx.state.engine.pg_version().to_string(),
         storage_driver: ctx.state.engine.storage().driver_name().to_string(),
@@ -65,6 +146,14 @@ pub async fn overview(ctx: Ctx<AppState>, _input: ()) -> RpcResult<SystemOvervie
         avg_branch_create_ms: branch_counts.avg_create,
         avg_wake_ms: branch_counts.avg_wake,
         recent_events,
+        auth_required: ctx.state.config.auth_required,
+        proxy_tls_enabled: ctx.state.config.proxy_tls_enabled(),
+        postgres_password_required: ctx.state.engine.config().postgres_password.is_some(),
+        alert_webhook_configured: ctx.state.config.alert_webhook_url.is_some(),
+        s3_credentials_configured: s3_credentials_configured(),
+        disk_available_bytes: disk.as_ref().map(|d| d.available_bytes),
+        disk_total_bytes: disk.as_ref().map(|d| d.total_bytes),
+        disk_used_percent: disk.as_ref().map(|d| d.used_percent),
     })
 }
 
@@ -74,6 +163,7 @@ pub async fn run_benchmark(
     ctx: Ctx<AppState>,
     input: RunBenchmarkInput,
 ) -> RpcResult<BenchmarkResult> {
+    require_auth(&ctx).await?;
     let root = match input.project_id {
         Some(pid) => {
             sqlx::query_as!(

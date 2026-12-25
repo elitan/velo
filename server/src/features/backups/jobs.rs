@@ -1,10 +1,14 @@
 use chrono::{Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
-use velo_engine::prune_wal_archive_before;
+use serde_json::json;
+use velo_core::BranchLifecycleState;
+use velo_engine::{prune_wal_archive_before, query_archiver_stats};
 
 use super::procedures::{create_backup_inner, ensure_backup_policy};
+use super::s3::{delete_backup_from_s3, resolve_s3_storage, sync_wal_dir_to_s3};
 use super::types::CreateBackupInput;
 use crate::AppState;
+use crate::alerts::{AlertSeverity, send_alert};
 use crate::db::{BackupKind, Branch, Project};
 use crate::features::snapshots::create_snapshot_inner;
 use crate::features::snapshots::types::CreateSnapshotInput;
@@ -73,8 +77,72 @@ pub async fn run_backup_maintenance(
                 .await
                 {
                     tracing::warn!(project = %project.slug, error = %err, "scheduled backup failed");
+                    send_alert(
+                        &state.config,
+                        AlertSeverity::Critical,
+                        "backup.scheduled_failed",
+                        &format!(
+                            "Scheduled backup failed for project '{}': {err}",
+                            project.slug
+                        ),
+                        json!({ "project": project.slug, "projectId": project.id }),
+                    )
+                    .await;
                 }
             }
+        }
+
+        // 1b. Sync local WAL archive segments to S3 if off-site target is enabled
+        let s3_storage = if policy.s3_enabled {
+            match resolve_s3_storage(&policy) {
+                Ok(s) => s,
+                Err(msg) => {
+                    tracing::warn!(project = %project.slug, error = %msg, "invalid S3 policy during maintenance");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(ref s3) = s3_storage {
+            let wal_dir = state
+                .engine
+                .project_wal_archive_dir(&project.id.to_string());
+            if let Err(err) = sync_wal_dir_to_s3(s3, project.id, &wal_dir).await {
+                tracing::warn!(project = %project.slug, error = %err, "WAL S3 sync failed");
+                send_alert(
+                    &state.config,
+                    AlertSeverity::Warning,
+                    "backup.wal_s3_sync_failed",
+                    &format!("WAL S3 sync failed for project '{}': {err}", project.slug),
+                    json!({ "project": project.slug }),
+                )
+                .await;
+            }
+        }
+
+        // 1c. Check root branch pg_stat_archiver health
+        if let Some(ref root_branch) = root
+            && let Some(h) = state.engine.get_handle(&root_branch.id.to_string())
+            && h.state == BranchLifecycleState::Running
+            && let Ok(archiver) = query_archiver_stats(h.port).await
+            && archiver.failed_count > 0
+        {
+            send_alert(
+                &state.config,
+                AlertSeverity::Warning,
+                "backup.wal_archiver_errors",
+                &format!(
+                    "WAL archiver reported {} failures on project '{}'",
+                    archiver.failed_count, project.slug
+                ),
+                json!({
+                    "project": project.slug,
+                    "failedCount": archiver.failed_count,
+                    "lastFailedWal": archiver.last_failed_wal,
+                }),
+            )
+            .await;
         }
 
         // 2. Fast local COW PITR anchor snapshot check
@@ -111,9 +179,9 @@ pub async fn run_backup_maintenance(
             }
         }
 
-        // 3. Prune expired unpinned backups
+        // 3. Prune expired unpinned backups (local + S3)
         let expired = sqlx::query!(
-            r#"SELECT id, archive_path FROM backups
+            r#"SELECT id, archive_path, s3_key FROM backups
                WHERE project_id = $1 AND pinned = false AND expires_at IS NOT NULL AND expires_at <= $2"#,
             project.id,
             now
@@ -122,6 +190,9 @@ pub async fn run_backup_maintenance(
         .await?;
 
         for b in expired {
+            if let (Some(s3), Some(key)) = (&s3_storage, b.s3_key.as_deref()) {
+                let _ = delete_backup_from_s3(s3, key).await;
+            }
             let _ = tokio::fs::remove_file(&b.archive_path).await;
             let _ = sqlx::query!(r#"DELETE FROM backups WHERE id = $1"#, b.id)
                 .execute(&state.db)
@@ -208,6 +279,18 @@ pub async fn run_backup_maintenance(
             let cutoff = needed_from - ChronoDuration::hours(1);
             let _ = prune_wal_archive_before(&wal_dir, cutoff).await;
         }
+    }
+
+    // Check host disk headroom and alert if low
+    if let Err(err) = state.engine.check_disk_headroom() {
+        send_alert(
+            &state.config,
+            AlertSeverity::Critical,
+            "system.low_disk_space",
+            &err.to_string(),
+            json!({ "dataDir": state.engine.data_dir().display().to_string() }),
+        )
+        .await;
     }
 
     state.realtime.invalidate_many(["backups", "snapshots"]);

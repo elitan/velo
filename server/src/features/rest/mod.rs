@@ -58,7 +58,16 @@ async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Response
     };
 
     if active_keys == 0 {
-        return Ok(());
+        if state.config.allow_open_api {
+            return Ok(());
+        }
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "No API keys configured. Create an API key in the Velo dashboard (or set VELO_ALLOW_OPEN_API=1 for local dev)."
+            })),
+        )
+            .into_response());
     }
 
     let Some(auth) = headers
@@ -174,6 +183,7 @@ struct RestCreateBranch {
     parent: Option<String>,
     strategy: Option<BranchCloneStrategy>,
     ttl_hours: Option<f64>,
+    durable: Option<bool>,
 }
 
 async fn create_branch(
@@ -233,6 +243,7 @@ async fn create_branch(
             strategy: body.strategy,
             ttl_hours: body.ttl_hours,
             auto_scale_to_zero: None,
+            durable: body.durable,
         },
     )
     .await

@@ -7,13 +7,16 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::Utc;
 use dashmap::DashMap;
-use tokio::net::TcpListener;
+use rustls_pki_types::pem::PemObject;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_postgres::NoTls;
 use tokio_util::sync::CancellationToken;
 use velo_core::{BranchLifecycleState, CloneStrategy, Result};
 use velo_engine::{BranchCreateOptions, EngineConfig, VeloEngine, execute_sql};
 use velo_proxy::{
-    BranchLifecycleController, BranchRoute, BranchRouteTable, ProxyConfig, ProxyServer, WakeOutcome,
+    BranchLifecycleController, BranchRoute, BranchRouteTable, ProxyConfig, ProxyServer,
+    ProxyTlsConfig, WakeOutcome,
 };
 
 struct TestController {
@@ -164,6 +167,7 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
             freeze_after: None,
             stop_after: None,
             idle_check_interval: Duration::from_secs(60),
+            ..ProxyConfig::default()
         },
         Arc::clone(&routes),
         Arc::clone(&controller) as Arc<dyn BranchLifecycleController>,
@@ -271,5 +275,207 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
     );
 
     shutdown.cancel();
+    engine.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn proxy_cancel_request_tls_sni_and_connection_limits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(VeloEngine::new(EngineConfig::new(tmp.path())).unwrap());
+    let routes = Arc::new(BranchRouteTable::new());
+    let controller = Arc::new(TestController {
+        engine: Arc::clone(&engine),
+        slots: DashMap::new(),
+    });
+
+    let main_branch = engine.create_root_branch("b-main").await.unwrap();
+    controller
+        .slots
+        .insert("b-main".into(), main_branch.slot_id.clone());
+    routes.upsert(BranchRoute {
+        branch_id: "b-main".into(),
+        project_slug: "acme".into(),
+        branch_slug: "main".into(),
+        route_keys: vec!["main".into(), "acme/main".into(), "acme.main".into()],
+        backend_port: main_branch.handle.port,
+        state: BranchLifecycleState::Running,
+        is_root: true,
+        auto_scale_to_zero: false,
+        last_active_at: Utc::now(),
+        last_wake_ms: None,
+    });
+    routes.set_default_branch(Some("b-main".into()));
+
+    // 1. Test CancelRequest + per-branch max_connections = 1
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let shutdown = CancellationToken::new();
+    let server = ProxyServer::new(
+        ProxyConfig {
+            bind_addr: listener.local_addr().unwrap(),
+            freeze_after: None,
+            stop_after: None,
+            idle_check_interval: Duration::from_secs(60),
+            max_connections: 10,
+            max_connections_per_branch: 1,
+            ..ProxyConfig::default()
+        },
+        Arc::clone(&routes),
+        Arc::clone(&controller) as Arc<dyn BranchLifecycleController>,
+    );
+    let ps = shutdown.clone();
+    tokio::spawn(async move {
+        let _ = server.serve_listener(listener, ps).await;
+    });
+
+    let conn_str = format!("host=127.0.0.1 port={proxy_port} user=postgres dbname=postgres");
+    let (client, conn) = tokio_postgres::connect(&conn_str, NoTls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // Second concurrent connection should fail with SQLSTATE 53300 (too_many_connections)
+    let second_err = tokio_postgres::connect(&conn_str, NoTls)
+        .await
+        .err()
+        .expect("second connection should exceed max_connections_per_branch");
+    assert_eq!(
+        second_err.code().map(|c| c.code()),
+        Some("53300"),
+        "expected 53300, got: {second_err}"
+    );
+
+    // Start a 10-second query and cancel it via CancelRequest (`Ctrl+C`)
+    let cancel_token = client.cancel_token();
+    let started = Instant::now();
+    let cancel_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        cancel_token.cancel_query(NoTls).await.unwrap();
+    });
+    let sleep_res = client.simple_query("SELECT pg_sleep(10)").await;
+    cancel_task.await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(sleep_res.is_err(), "pg_sleep(10) should be cancelled");
+    assert_eq!(
+        sleep_res.unwrap_err().code().map(|c| c.code()),
+        Some("57014"),
+        "expected query_canceled (57014)"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "CancelRequest took too long: {elapsed:?}"
+    );
+    drop(client);
+    shutdown.cancel();
+
+    // 2. Test TLS (`SSLRequest` -> 'S' -> TLS handshake -> SNI routing) + require_tls enforcement
+    let cert_path = tmp.path().join("server.crt");
+    let key_path = tmp.path().join("server.key");
+    let status = std::process::Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            key_path.to_str().unwrap(),
+            "-out",
+            cert_path.to_str().unwrap(),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=main.db.velo.local",
+            "-addext",
+            "basicConstraints=CA:FALSE",
+            "-addext",
+            "subjectAltName=DNS:main.db.velo.local",
+        ])
+        .status()
+        .expect("openssl required for TLS proxy test");
+    assert!(status.success(), "openssl cert generation failed");
+
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_port = tls_listener.local_addr().unwrap().port();
+    let tls_shutdown = CancellationToken::new();
+    let tls_server = ProxyServer::new(
+        ProxyConfig {
+            bind_addr: tls_listener.local_addr().unwrap(),
+            freeze_after: None,
+            stop_after: None,
+            idle_check_interval: Duration::from_secs(60),
+            tls: Some(ProxyTlsConfig {
+                cert_path: cert_path.clone(),
+                key_path: key_path.clone(),
+                require_tls: true,
+                sni_base_domain: Some("db.velo.local".into()),
+            }),
+            ..ProxyConfig::default()
+        },
+        Arc::clone(&routes),
+        Arc::clone(&controller) as Arc<dyn BranchLifecycleController>,
+    );
+    let ts = tls_shutdown.clone();
+    tokio::spawn(async move {
+        let _ = tls_server.serve_listener(tls_listener, ts).await;
+    });
+
+    // Plaintext connection must be rejected with 28000 when require_tls = true
+    let plain_url = format!("host=127.0.0.1 port={tls_port} user=postgres dbname=postgres");
+    let plain_err = tokio_postgres::connect(&plain_url, NoTls)
+        .await
+        .err()
+        .expect("plaintext should be rejected when require_tls=true");
+    assert_eq!(
+        plain_err.code().map(|c| c.code()),
+        Some("28000"),
+        "expected 28000, got: {plain_err}"
+    );
+
+    // Send PostgreSQL SSLRequest -> expect 'S' -> complete TLS handshake with SNI `main.db.velo.local`
+    // -> send v3 StartupMessage -> receive AuthenticationOk ('R')!
+    let mut tcp = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
+    let mut ssl_req = [0u8; 8];
+    ssl_req[0..4].copy_from_slice(&8u32.to_be_bytes());
+    ssl_req[4..8].copy_from_slice(&80877103u32.to_be_bytes());
+    tcp.write_all(&ssl_req).await.unwrap();
+    let mut reply = [0u8; 1];
+    tcp.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[0], b'S', "proxy should accept SSLRequest with 'S'");
+
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pki_types::CertificateDer::pem_file_iter(&cert_path)
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap()
+    {
+        roots.add(cert).unwrap();
+    }
+    #[allow(deprecated)]
+    let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+    let server_name =
+        rustls_pki_types::ServerName::try_from("main.db.velo.local".to_string()).unwrap();
+    let mut tls_stream = connector.connect(server_name, tcp).await.unwrap();
+
+    let startup = velo_proxy::protocol::encode_v3_startup(&[
+        ("user".into(), "postgres".into()),
+        ("database".into(), "postgres".into()),
+    ]);
+    tls_stream.write_all(&startup).await.unwrap();
+    let mut tag = [0u8; 1];
+    tls_stream.read_exact(&mut tag).await.unwrap();
+    assert_eq!(
+        tag[0], b'R',
+        "expected AuthenticationOk ('R') over TLS + SNI route"
+    );
+
+    tls_shutdown.cancel();
     engine.shutdown_all().await;
 }

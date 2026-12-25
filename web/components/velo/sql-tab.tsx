@@ -76,8 +76,15 @@ export function SqlTab({ view }: { view: BranchView }) {
     setSql(next);
   }
 
-  function execute() {
-    if (canRun) run.mutate({ branchId: branch.id, database, sql });
+  function execute(confirmProtectedWrite?: boolean) {
+    if (canRun) {
+      run.mutate({
+        branchId: branch.id,
+        database,
+        sql,
+        confirmProtectedWrite,
+      });
+    }
   }
 
   function onKeyDown(event: KeyboardEvent) {
@@ -127,7 +134,7 @@ export function SqlTab({ view }: { view: BranchView }) {
               </>
             )}
           </div>
-          <Button size="sm" disabled={!canRun} onClick={execute}>
+          <Button size="sm" disabled={!canRun} onClick={() => execute()}>
             <PlayIcon />
             {run.isPending ? "Running…" : "Run"}
             <kbd className="font-sans text-xs opacity-60">{IS_MAC ? "⌘↵" : "Ctrl ↵"}</kbd>
@@ -141,7 +148,20 @@ export function SqlTab({ view }: { view: BranchView }) {
             role="alert"
             className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3"
           >
-            <p className="text-sm font-medium text-destructive">Query failed</p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-sm font-medium text-destructive">Query failed</p>
+              {branch.protected &&
+              run.error.message.toLowerCase().includes("confirm protected write") ? (
+                <Button
+                  size="xs"
+                  variant="destructive"
+                  disabled={!canRun}
+                  onClick={() => execute(true)}
+                >
+                  Confirm &amp; run on protected branch
+                </Button>
+              ) : null}
+            </div>
             <pre className="mt-1 font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground">
               {run.error.message}
             </pre>
@@ -192,7 +212,12 @@ function QueryResultPanel({ result }: { result: QueryResult }) {
         <Ms value={result.duration_ms} className="text-sm text-live" />
         <span>{plural(result.row_count, "row")}</span>
         <span className="font-mono">{result.command}</span>
-        {result.rows.length > shown.length ? (
+        {result.truncated ? (
+          <span className="text-warn">
+            Server truncated output at {formatCount(result.row_count)} rows to protect memory. Add a
+            LIMIT to narrow it down.
+          </span>
+        ) : result.rows.length > shown.length ? (
           <span className="text-warn">
             Showing the first {formatCount(shown.length)}. Add a LIMIT to narrow it down.
           </span>

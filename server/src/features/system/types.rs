@@ -2,7 +2,47 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-use crate::db::BranchEvent;
+use crate::db::{AuditLog, BranchEvent};
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthStatusOutput {
+    pub auth_required: bool,
+    pub has_users: bool,
+    pub allow_signup: bool,
+    pub signed_in: bool,
+    pub user_email: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupAdminInput {
+    pub email: String,
+    pub password: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupAdminOutput {
+    pub email: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ListAuditLogsInput {
+    #[serde(default)]
+    #[ts(optional)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ListAuditLogsOutput {
+    pub logs: Vec<AuditLog>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +67,14 @@ pub struct SystemOverview {
     pub avg_branch_create_ms: Option<f64>,
     pub avg_wake_ms: Option<f64>,
     pub recent_events: Vec<BranchEvent>,
+    pub auth_required: bool,
+    pub proxy_tls_enabled: bool,
+    pub postgres_password_required: bool,
+    pub alert_webhook_configured: bool,
+    pub s3_credentials_configured: bool,
+    pub disk_available_bytes: Option<u64>,
+    pub disk_total_bytes: Option<u64>,
+    pub disk_used_percent: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

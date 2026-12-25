@@ -11,8 +11,10 @@ use crate::AppState;
 use crate::db::{Branch, BranchCloneStrategy, BranchEventType, BranchStatus, Project};
 use crate::errors::map_velo_err;
 use crate::ops::{build_branch_route, build_connection_info, is_default_project, log_branch_event};
+use crate::security::{record_audit, require_auth};
 
 pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListProjectsOutput> {
+    require_auth(&ctx).await?;
     let projects = sqlx::query_as!(Project, r#"SELECT * FROM projects ORDER BY created_at ASC"#)
         .fetch_all(&ctx.state.db)
         .await?;
@@ -69,6 +71,7 @@ pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListProjectsOutpu
 }
 
 pub async fn get(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<ProjectSummary> {
+    require_auth(&ctx).await?;
     let project = sqlx::query_as!(Project, r#"SELECT * FROM projects WHERE id = $1"#, input.id)
         .fetch_optional(&ctx.state.db)
         .await?
@@ -122,6 +125,7 @@ pub async fn create(
     ctx: Ctx<AppState>,
     input: CreateProjectInput,
 ) -> RpcResult<CreateProjectOutput> {
+    let actor = require_auth(&ctx).await?;
     let out = create_project_inner(
         &ctx.state,
         &input.name,
@@ -129,6 +133,14 @@ pub async fn create(
         input.seed_demo_data.unwrap_or(false),
     )
     .await?;
+    record_audit(
+        &ctx.state.db,
+        &actor,
+        "projects.create",
+        &out.project.slug,
+        None,
+    )
+    .await;
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["projects", "branches", "system"]);
     }
@@ -290,6 +302,7 @@ pub async fn create_project_inner(
 }
 
 pub async fn delete(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<DeleteProjectOutput> {
+    let actor = require_auth(&ctx).await?;
     let project = sqlx::query_as!(Project, r#"SELECT * FROM projects WHERE id = $1"#, input.id)
         .fetch_optional(&ctx.state.db)
         .await?
@@ -328,6 +341,17 @@ pub async fn delete(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<Dele
         .await?
         .rows_affected()
         > 0;
+
+    if deleted {
+        record_audit(
+            &ctx.state.db,
+            &actor,
+            "projects.delete",
+            &project.slug,
+            None,
+        )
+        .await;
+    }
 
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["projects", "branches", "snapshots", "system"]);

@@ -246,7 +246,12 @@ function PolicyForm({ projectId, rootSlug }: { projectId: string; rootSlug: stri
             onChange={(next) => change({ backupRetentionDays: Number(next) })}
           />
         </PolicyRow>
-        <OffsiteFields form={form} onChange={change} missingBucket={missingBucket} />
+        <OffsiteFields
+          projectId={projectId}
+          form={form}
+          onChange={change}
+          missingBucket={missingBucket}
+        />
       </div>
 
       <footer className="flex flex-wrap items-center justify-between gap-3 border-t px-4 py-3">
@@ -336,15 +341,27 @@ function PolicyRow({
 }
 
 function OffsiteFields({
+  projectId,
   form,
   onChange,
   missingBucket,
 }: {
+  projectId: string;
   form: BackupPolicy;
   onChange: (patch: Draft) => void;
   missingBucket: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const status = api.backups.status.useQuery({ projectId });
+  const testS3 = api.backups.testS3.useMutation({
+    onSuccess: (res) => {
+      if (res.ok) {
+        toast.success(res.message);
+      } else {
+        toast.error(res.message);
+      }
+    },
+  });
   return (
     <Collapsible.Root open={open} onOpenChange={setOpen}>
       <Collapsible.Trigger className="flex w-full items-center gap-2 px-4 py-3.5 text-left text-sm font-medium transition-colors outline-none hover:bg-accent/40 focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:ring-inset">
@@ -358,16 +375,33 @@ function OffsiteFields({
         </span>
       </Collapsible.Trigger>
       <Collapsible.Content className="flex flex-col gap-5 px-4 pt-1 pb-5">
-        <p className="max-w-prose text-xs text-warn">
-          Velo saves this target but doesn't upload to it yet. Backups stay on this machine for now.
+        <p className="max-w-prose text-xs text-muted-foreground">
+          Uploads compressed full backups and WAL segments off-site using AWS SigV4. Credentials
+          are read from{" "}
+          <code className="font-mono text-foreground">VELO_S3_ACCESS_KEY_ID</code> and{" "}
+          <code className="font-mono text-foreground">VELO_S3_SECRET_ACCESS_KEY</code>:{" "}
+          <span className={status.s3CredentialsConfigured ? "text-live" : "text-warn"}>
+            {status.s3CredentialsConfigured ? "detected" : "not set in environment"}
+          </span>
+          .
         </p>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <Switch
             id="s3-enabled"
             checked={form.s3Enabled}
             onCheckedChange={(s3Enabled) => onChange({ s3Enabled })}
           />
-          <Label htmlFor="s3-enabled">Use an off-site target</Label>
+          <Label htmlFor="s3-enabled">Replicate backups &amp; WAL to S3 / R2</Label>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            className="ml-auto"
+            disabled={!form.s3Enabled || testS3.isPending}
+            onClick={() => testS3.mutate({ projectId })}
+          >
+            {testS3.isPending ? "Testing…" : "Test S3 connection"}
+          </Button>
         </div>
         <div className="grid max-w-3xl gap-4 sm:grid-cols-2">
           <TextField

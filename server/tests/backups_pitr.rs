@@ -70,7 +70,8 @@ async fn continuous_pitr_and_long_term_backup_recovery_e2e() {
             "explorer.runSql",
             &json!({
                 "branchId": proj.root_branch.id,
-                "sql": "CREATE TABLE ledger (id INT PRIMARY KEY, label TEXT); INSERT INTO ledger VALUES (1, 't1-initial');"
+                "sql": "CREATE TABLE ledger (id INT PRIMARY KEY, label TEXT); INSERT INTO ledger VALUES (1, 't1-initial');",
+                "confirmProtectedWrite": true
             }),
         )
         .await
@@ -105,7 +106,8 @@ async fn continuous_pitr_and_long_term_backup_recovery_e2e() {
             "explorer.runSql",
             &json!({
                 "branchId": proj.root_branch.id,
-                "sql": "INSERT INTO ledger VALUES (2, 't2-after-backup');"
+                "sql": "INSERT INTO ledger VALUES (2, 't2-after-backup');",
+                "confirmProtectedWrite": true
             }),
         )
         .await
@@ -121,7 +123,8 @@ async fn continuous_pitr_and_long_term_backup_recovery_e2e() {
             "explorer.runSql",
             &json!({
                 "branchId": proj.root_branch.id,
-                "sql": "DELETE FROM ledger;"
+                "sql": "DELETE FROM ledger;",
+                "confirmProtectedWrite": true
             }),
         )
         .await
