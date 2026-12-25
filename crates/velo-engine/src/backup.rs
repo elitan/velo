@@ -217,6 +217,7 @@ fn append_pgdata_recursive<W: std::io::Write>(
             "postmaster.pid" | "postmaster.opts" | "standby.signal" | "recovery.signal"
         ) || rel_str.starts_with("pg_dynshmem/")
             || rel_str.starts_with("pg_stat_tmp/")
+            || rel_str.starts_with("pg_replslot/")
         {
             continue;
         }
@@ -276,13 +277,14 @@ pub async fn configure_pitr_recovery(
     wal_archive_dir: &Path,
     target_time: DateTime<Utc>,
 ) -> Result<()> {
-    // Ensure stale runtime files are removed first
+    // Ensure stale runtime files and inherited replication slots are removed first
     for file in ["postmaster.pid", "postmaster.opts", "standby.signal"] {
         let p = pgdata.join(file);
         if p.exists() {
             let _ = tokio::fs::remove_file(&p).await;
         }
     }
+    crate::engine::clear_replication_slots(pgdata).await;
 
     // Write recovery.signal so Postgres enters archive recovery mode
     tokio::fs::write(pgdata.join("recovery.signal"), b"").await?;

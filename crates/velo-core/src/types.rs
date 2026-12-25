@@ -77,6 +77,24 @@ pub struct StorageUsage {
     pub unique_bytes: u64,
 }
 
+/// PostgreSQL `wal_level` setting for a project and all of its branches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WalLevel {
+    #[default]
+    Replica,
+    Logical,
+}
+
+impl WalLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Replica => "replica",
+            Self::Logical => "logical",
+        }
+    }
+}
+
 /// Configuration for launching a branch compute process.
 #[derive(Debug, Clone)]
 pub struct ComputeConfig {
@@ -86,6 +104,8 @@ pub struct ComputeConfig {
     pub log_file: PathBuf,
     pub port: u16,
     pub listen_host: String,
+    /// PostgreSQL `wal_level` (`replica` or `logical`).
+    pub wal_level: WalLevel,
     /// Whether this branch is ephemeral/dev (enables fast startup tuning).
     pub ephemeral_tuning: bool,
     /// Optional custom memory budget for shared_buffers (e.g. "32MB").

@@ -9,7 +9,8 @@ use velo_core::{BranchLifecycleState, ComputeRuntime, Result, VeloError};
 use velo_engine::VeloEngine;
 use velo_proxy::{BranchLifecycleController, WakeOutcome};
 
-use crate::db::{BranchEventType, BranchStatus};
+use crate::db::{BranchEventType, BranchStatus, ProjectWalLevel};
+use crate::ops::to_wal_level;
 
 /// Connects `velo-proxy`'s wake-on-connect & two-tier idle reaper directly to
 /// `VeloEngine`, SQLite state, and `northstack::Realtime` SSE invalidations.
@@ -52,7 +53,10 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
 
         // Tier-2 cold wake path: start cleanly stopped PGDATA slot (~20ms!)
         let row = sqlx::query!(
-            r#"SELECT project_id, slot_id, is_root, durable FROM branches WHERE id = $1"#,
+            r#"SELECT b.project_id, b.slot_id, b.is_root, b.durable, p.wal_level AS "wal_level: ProjectWalLevel"
+               FROM branches b
+               JOIN projects p ON p.id = b.project_id
+               WHERE b.id = $1"#,
             branch_id
         )
         .fetch_optional(&self.db)
@@ -72,7 +76,13 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
         let ephemeral = !row.is_root && !row.durable;
         let (handle, wake_ms) = self
             .engine
-            .start_existing_branch_with_wal(branch_id_str, &row.slot_id, ephemeral, wal_dir)
+            .start_existing_branch_with_wal(
+                branch_id_str,
+                &row.slot_id,
+                ephemeral,
+                wal_dir,
+                to_wal_level(row.wal_level),
+            )
             .await?;
 
         self.record_wake(branch_id, handle.port, wake_ms, false)

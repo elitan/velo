@@ -69,6 +69,7 @@ export const api = {
     delete: mutation("projects.delete"),
     get: query("projects.get"),
     list: query("projects.list"),
+    updateWalLevel: mutation("projects.updateWalLevel"),
   },
   snapshots: {
     create: mutation("snapshots.create"),

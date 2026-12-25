@@ -9,12 +9,13 @@ use velo_engine::BranchCreateOptions;
 use super::types::*;
 use crate::AppState;
 use crate::db::{
-    Branch, BranchCloneStrategy, BranchEvent, BranchEventType, BranchStatus, Project, Snapshot,
+    Branch, BranchCloneStrategy, BranchEvent, BranchEventType, BranchStatus, Project,
+    ProjectWalLevel, Snapshot,
 };
 use crate::errors::map_velo_err;
 use crate::ops::{
     build_branch_route, build_connection_info, ensure_branch_running, from_clone_strategy,
-    is_default_project, log_branch_event, to_clone_strategy, to_lifecycle_state,
+    is_default_project, log_branch_event, to_clone_strategy, to_lifecycle_state, to_wal_level,
 };
 use crate::security::{record_audit, require_auth};
 
@@ -188,6 +189,8 @@ pub async fn create_branch_inner(
         .durable
         .unwrap_or(state.engine.config().default_child_durable);
 
+    let engine_wal_level = to_wal_level(project.wal_level);
+
     let (parent_branch, created) = if let Some(snapshot_id) = input.from_snapshot_id {
         let snapshot = sqlx::query_as!(
             Snapshot,
@@ -209,7 +212,12 @@ pub async fn create_branch_inner(
 
         let created = state
             .engine
-            .create_branch_from_snapshot(&branch_id.to_string(), &snapshot.slot_id, !durable)
+            .create_branch_from_snapshot(
+                &branch_id.to_string(),
+                &snapshot.slot_id,
+                !durable,
+                engine_wal_level,
+            )
             .await
             .map_err(map_velo_err)?;
         (parent, created)
@@ -259,6 +267,7 @@ pub async fn create_branch_inner(
                 parent_state,
                 strategy: to_clone_strategy(strategy),
                 ephemeral_tuning: !durable,
+                wal_level: engine_wal_level,
             })
             .await
             .map_err(map_velo_err)?;
@@ -275,6 +284,7 @@ pub async fn create_branch_inner(
                 parent.slot_id.clone(),
                 p_port,
                 parent_handle.as_ref().map(|h| h.pid),
+                engine_wal_level,
             );
         }
 
@@ -525,6 +535,15 @@ pub async fn reset_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<
         .map(|h| h.state)
         .unwrap_or_else(|| to_lifecycle_state(parent.status));
 
+    let project_wal_level = sqlx::query_scalar!(
+        r#"SELECT wal_level AS "wal_level: ProjectWalLevel" FROM projects WHERE id = $1"#,
+        branch.project_id
+    )
+    .fetch_optional(&state.db)
+    .await?
+    .unwrap_or(ProjectWalLevel::Replica);
+    let engine_wal_level = to_wal_level(project_wal_level);
+
     // Boot replacement slot FIRST, then atomically swap SQLite + proxy route!
     let created = state
         .engine
@@ -539,6 +558,7 @@ pub async fn reset_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<
             parent_state,
             strategy: velo_core::CloneStrategy::WarmStandby,
             ephemeral_tuning: !branch.durable,
+            wal_level: engine_wal_level,
         })
         .await
         .map_err(map_velo_err)?;
@@ -592,6 +612,7 @@ pub async fn reset_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<
             parent.slot_id.clone(),
             p_port,
             parent_handle.as_ref().map(|h| h.pid),
+            engine_wal_level,
         );
     }
 

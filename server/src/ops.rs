@@ -7,10 +7,19 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use ts_rs::TS;
 use uuid::Uuid;
-use velo_core::{BranchLifecycleState, CloneStrategy, ComputeRuntime, Result, VeloError};
+use velo_core::{BranchLifecycleState, CloneStrategy, ComputeRuntime, Result, VeloError, WalLevel};
 use velo_proxy::BranchRoute;
 
-use crate::db::{Branch, BranchCloneStrategy, BranchEventType, BranchStatus, Project};
+use crate::db::{
+    Branch, BranchCloneStrategy, BranchEventType, BranchStatus, Project, ProjectWalLevel,
+};
+
+pub fn to_wal_level(level: ProjectWalLevel) -> WalLevel {
+    match level {
+        ProjectWalLevel::Replica => WalLevel::Replica,
+        ProjectWalLevel::Logical => WalLevel::Logical,
+    }
+}
 use crate::state::{AppState, VeloRuntimeConfig};
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -170,6 +179,15 @@ pub async fn ensure_branch_running(state: &AppState, branch_id: Uuid) -> Result<
         .map_err(|e| VeloError::Runtime(format!("db error: {e}")))?
         .ok_or_else(|| VeloError::NotFound(format!("branch {branch_id} not found")))?;
 
+    let wal_level = sqlx::query_scalar!(
+        r#"SELECT wal_level AS "wal_level: ProjectWalLevel" FROM projects WHERE id = $1"#,
+        branch.project_id
+    )
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| VeloError::Runtime(format!("db error: {e}")))?
+    .unwrap_or(ProjectWalLevel::Replica);
+
     let wal_dir = if branch.is_root {
         Some(
             state
@@ -183,7 +201,13 @@ pub async fn ensure_branch_running(state: &AppState, branch_id: Uuid) -> Result<
     let ephemeral = !branch.is_root && !branch.durable;
     let (handle, wake_ms) = state
         .engine
-        .start_existing_branch_with_wal(&bid, &branch.slot_id, ephemeral, wal_dir)
+        .start_existing_branch_with_wal(
+            &bid,
+            &branch.slot_id,
+            ephemeral,
+            wal_dir,
+            to_wal_level(wal_level),
+        )
         .await?;
 
     mark_branch_running(state, branch_id, handle.port, Some(wake_ms), false).await?;
@@ -308,6 +332,7 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
             "Default",
             Some("default"),
             true,
+            ProjectWalLevel::Replica,
         )
         .await?;
         return Ok(());
@@ -343,6 +368,7 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
                 let wal_dir = state
                     .engine
                     .project_wal_archive_dir(&project.id.to_string());
+                let wal_level = to_wal_level(project.wal_level);
                 match state
                     .engine
                     .start_existing_branch_with_wal(
@@ -350,6 +376,7 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
                         &branch.slot_id,
                         false,
                         Some(wal_dir),
+                        wal_level,
                     )
                     .await
                 {
@@ -382,6 +409,7 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
                                 branch.slot_id.clone(),
                                 handle.port,
                                 Some(handle.pid),
+                                wal_level,
                             );
                         }
                     }

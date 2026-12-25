@@ -26,7 +26,9 @@ use crate::errors::map_velo_err;
 use crate::features::branches::list_branches_inner;
 use crate::features::snapshots::create_snapshot_inner;
 use crate::features::snapshots::types::CreateSnapshotInput;
-use crate::ops::{build_branch_route, is_default_project, log_branch_event, to_lifecycle_state};
+use crate::ops::{
+    build_branch_route, is_default_project, log_branch_event, to_lifecycle_state, to_wal_level,
+};
 use crate::security::{record_audit, require_auth};
 
 pub async fn ensure_backup_policy(db: &SqlitePool, project_id: Uuid) -> RpcResult<BackupPolicy> {
@@ -668,6 +670,7 @@ pub async fn recover_from_backup(
                     backup.sha256.as_deref(),
                     !ctx.state.engine.config().default_child_durable,
                     None,
+                    to_wal_level(project.wal_level),
                 )
                 .await
                 .map_err(map_velo_err)?;
@@ -711,6 +714,7 @@ pub async fn recover_from_backup(
                     backup.sha256.as_deref(),
                     !target.is_root && !target.durable,
                     wal_dir,
+                    to_wal_level(project.wal_level),
                 )
                 .await
                 .map_err(map_velo_err)?;
@@ -902,6 +906,7 @@ pub async fn recover_pitr(
                     input.target_time,
                     true,
                     None,
+                    to_wal_level(project.wal_level),
                 )
                 .await
                 .map_err(map_velo_err)?;
@@ -942,6 +947,7 @@ pub async fn recover_pitr(
                     input.target_time,
                     !target.is_root && !target.durable,
                     new_wal,
+                    to_wal_level(project.wal_level),
                 )
                 .await
                 .map_err(map_velo_err)?;

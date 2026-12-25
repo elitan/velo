@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "INSERT INTO projects (id, slug, name, pg_version, default_database, warm_pool_enabled, auto_scale_to_zero, created_at, updated_at)\n           VALUES ($1, $2, $3, $4, $5, true, true, $6, $6)\n           RETURNING *",
+  "query": "INSERT INTO projects (id, slug, name, pg_version, default_database, warm_pool_enabled, auto_scale_to_zero, wal_level, created_at, updated_at)\n           VALUES ($1, $2, $3, $4, $5, true, true, $6, $7, $7)\n           RETURNING *",
   "describe": {
     "columns": [
       {
@@ -101,12 +101,24 @@
             "name": "updated_at"
           }
         }
+      },
+      {
+        "name": "wal_level",
+        "ordinal": 9,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "wal_level"
+          }
+        }
       }
     ],
     "parameters": {
-      "Right": 6
+      "Right": 7
     },
     "nullable": [
+      false,
       false,
       false,
       false,
@@ -118,5 +130,5 @@
       false
     ]
   },
-  "hash": "cc1ad1e2f5d88dc32282eb6b0593254be447f7a0e43d7f4ac72658044bdfb46f"
+  "hash": "4739b7efd04265da268ea5f781c9b96fec0d7e4a13a28e8fdfc763e8866e9975"
 }

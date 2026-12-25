@@ -48,6 +48,7 @@
 'id' = "uuid::Uuid"
 'created_at' = "chrono::DateTime<chrono::Utc>"
 'updated_at' = "chrono::DateTime<chrono::Utc>"
+'wal_level' = "crate::db::ProjectWalLevel"
 
 [macros.table-overrides.'snapshots']
 'id' = "uuid::Uuid"

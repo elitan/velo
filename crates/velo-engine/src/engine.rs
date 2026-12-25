@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 use ts_rs::TS;
 use velo_core::{
     BranchLifecycleState, CloneStrategy, ComputeConfig, ComputeHandle, ComputeRuntime,
-    PhaseTimings, Result, StorageBackend, StorageUsage, VeloError,
+    PhaseTimings, Result, StorageBackend, StorageUsage, VeloError, WalLevel,
 };
 
 use crate::backup::{
@@ -121,6 +121,7 @@ pub struct BranchCreateOptions {
     pub parent_state: BranchLifecycleState,
     pub strategy: CloneStrategy,
     pub ephemeral_tuning: bool,
+    pub wal_level: WalLevel,
 }
 
 #[derive(Debug, Clone)]
@@ -249,6 +250,7 @@ impl VeloEngine {
         slot_id: &str,
         pgdata_dir: PathBuf,
         port: u16,
+        wal_level: WalLevel,
         ephemeral_tuning: bool,
         primary_conninfo: Option<String>,
         wal_archive_dir: Option<PathBuf>,
@@ -275,6 +277,7 @@ impl VeloEngine {
             log_file: self.log_file_for_slot(slot_id),
             port,
             listen_host: "127.0.0.1".into(),
+            wal_level,
             ephemeral_tuning,
             shared_buffers,
             max_connections,
@@ -508,7 +511,8 @@ impl VeloEngine {
 
     /// Create a brand-new root/production branch by COW-cloning the cached clean template.
     pub async fn create_root_branch(&self, branch_id: &str) -> Result<BranchCreated> {
-        self.create_root_branch_with_wal(branch_id, None).await
+        self.create_root_branch_with_wal(branch_id, None, WalLevel::Replica)
+            .await
     }
 
     /// Create a root/production branch with optional WAL archiving enabled for continuous PITR.
@@ -516,6 +520,7 @@ impl VeloEngine {
         &self,
         branch_id: &str,
         wal_archive_dir: Option<PathBuf>,
+        wal_level: WalLevel,
     ) -> Result<BranchCreated> {
         self.check_disk_headroom()?;
         let total_start = Instant::now();
@@ -534,6 +539,7 @@ impl VeloEngine {
             &slot_id,
             dst_pgdata.clone(),
             port,
+            wal_level,
             false,
             None,
             wal_archive_dir,
@@ -743,6 +749,7 @@ impl VeloEngine {
             &slot_id,
             dst_pgdata.clone(),
             port,
+            opts.wal_level,
             opts.ephemeral_tuning,
             None,
             None,
@@ -788,6 +795,7 @@ impl VeloEngine {
         parent_slot_id: &str,
         parent_port: u16,
         parent_pid: Option<u32>,
+        wal_level: WalLevel,
     ) -> Result<()> {
         if !self.config.enable_warm_standby {
             return Ok(());
@@ -819,7 +827,7 @@ impl VeloEngine {
                 break;
             }
             if let Err(err) = self
-                .prepare_warm_standby_inner(parent_slot_id, parent_port, parent_pid)
+                .prepare_warm_standby_inner(parent_slot_id, parent_port, parent_pid, wal_level)
                 .await
             {
                 last_err = Err(err);
@@ -835,6 +843,7 @@ impl VeloEngine {
         parent_slot_id: &str,
         parent_port: u16,
         parent_pid: Option<u32>,
+        wal_level: WalLevel,
     ) -> Result<()> {
         let src_pgdata = self.slot_pgdata_path(parent_slot_id);
         if !src_pgdata.exists() {
@@ -859,6 +868,7 @@ impl VeloEngine {
             &slot_id,
             dst_pgdata,
             port,
+            wal_level,
             true,
             Some(conninfo),
             None,
@@ -907,6 +917,7 @@ impl VeloEngine {
         parent_slot_id: String,
         parent_port: u16,
         parent_pid: Option<u32>,
+        wal_level: WalLevel,
     ) {
         if !self.config.enable_warm_standby {
             return;
@@ -914,7 +925,7 @@ impl VeloEngine {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
             if let Err(err) = engine
-                .prepare_warm_standby(&parent_slot_id, parent_port, parent_pid)
+                .prepare_warm_standby(&parent_slot_id, parent_port, parent_pid, wal_level)
                 .await
             {
                 tracing::debug!(
@@ -924,6 +935,20 @@ impl VeloEngine {
                 );
             }
         });
+    }
+
+    /// Stop and remove any pre-warmed standbys attached to `parent_slot_id`
+    /// (e.g. when a project's `wal_level` changes).
+    pub async fn clear_warm_standbys(&self, parent_slot_id: &str) {
+        if let Some((_, queue)) = self.warm_standbys.remove(parent_slot_id) {
+            for standby in queue {
+                let _ = self.runtime.stop(&standby.handle).await;
+                let _ = self
+                    .storage
+                    .remove_dir(&self.slot_dir_path(&standby.slot_id))
+                    .await;
+            }
+        }
     }
 
     pub fn warm_pool_status(&self) -> WarmPoolStatus {
@@ -1000,6 +1025,7 @@ impl VeloEngine {
         branch_id: &str,
         snapshot_slot_id: &str,
         ephemeral_tuning: bool,
+        wal_level: WalLevel,
     ) -> Result<BranchCreated> {
         let total_start = Instant::now();
         let src_pgdata = self.snapshot_pgdata_path(snapshot_slot_id);
@@ -1027,6 +1053,7 @@ impl VeloEngine {
             &slot_id,
             dst_pgdata.clone(),
             port,
+            wal_level,
             ephemeral_tuning,
             None,
             None,
@@ -1069,11 +1096,12 @@ impl VeloEngine {
         old_slot_id: &str,
         snapshot_slot_id: &str,
         ephemeral_tuning: bool,
+        wal_level: WalLevel,
     ) -> Result<BranchResetResult> {
         let old_handle = self.handles.get(branch_id).map(|h| h.clone());
 
         let created = self
-            .create_branch_from_snapshot(branch_id, snapshot_slot_id, ephemeral_tuning)
+            .create_branch_from_snapshot(branch_id, snapshot_slot_id, ephemeral_tuning, wal_level)
             .await?;
 
         // Tear down old process + slot asynchronously after new slot is already live!
@@ -1101,8 +1129,14 @@ impl VeloEngine {
         slot_id: &str,
         ephemeral_tuning: bool,
     ) -> Result<(ComputeHandle, f64)> {
-        self.start_existing_branch_with_wal(branch_id, slot_id, ephemeral_tuning, None)
-            .await
+        self.start_existing_branch_with_wal(
+            branch_id,
+            slot_id,
+            ephemeral_tuning,
+            None,
+            WalLevel::Replica,
+        )
+        .await
     }
 
     /// Start an existing branch slot with optional WAL archiving enabled (for root branches).
@@ -1112,6 +1146,7 @@ impl VeloEngine {
         slot_id: &str,
         ephemeral_tuning: bool,
         wal_archive_dir: Option<PathBuf>,
+        wal_level: WalLevel,
     ) -> Result<(ComputeHandle, f64)> {
         let started = Instant::now();
         let pgdata = self.slot_pgdata_path(slot_id);
@@ -1128,6 +1163,7 @@ impl VeloEngine {
             slot_id,
             pgdata,
             port,
+            wal_level,
             ephemeral_tuning,
             None,
             wal_archive_dir,
@@ -1197,6 +1233,7 @@ impl VeloEngine {
         archive_path: &Path,
         ephemeral_tuning: bool,
         wal_archive_dir: Option<PathBuf>,
+        wal_level: WalLevel,
     ) -> Result<BranchCreated> {
         self.restore_branch_from_archive_verified(
             branch_id,
@@ -1204,6 +1241,7 @@ impl VeloEngine {
             None,
             ephemeral_tuning,
             wal_archive_dir,
+            wal_level,
         )
         .await
     }
@@ -1216,6 +1254,7 @@ impl VeloEngine {
         expected_sha256: Option<&str>,
         ephemeral_tuning: bool,
         wal_archive_dir: Option<PathBuf>,
+        wal_level: WalLevel,
     ) -> Result<BranchCreated> {
         self.check_disk_headroom()?;
         if let Some(expected) = expected_sha256.filter(|s| !s.trim().is_empty()) {
@@ -1239,6 +1278,7 @@ impl VeloEngine {
             &slot_id,
             dst_pgdata.clone(),
             port,
+            wal_level,
             ephemeral_tuning,
             None,
             wal_archive_dir,
@@ -1276,6 +1316,7 @@ impl VeloEngine {
     /// Snapshot-Accelerated Continuous Point-in-Time Recovery (PITR):
     /// clones the nearest prior COW snapshot (~5ms) or extracts a backup archive, replays
     /// archived WAL segments up to `target_time`, and promotes cleanly to a writable branch!
+    #[allow(clippy::too_many_arguments)]
     pub async fn restore_branch_pitr(
         &self,
         branch_id: &str,
@@ -1284,6 +1325,7 @@ impl VeloEngine {
         target_time: chrono::DateTime<chrono::Utc>,
         ephemeral_tuning: bool,
         new_wal_archive_dir: Option<PathBuf>,
+        wal_level: WalLevel,
     ) -> Result<BranchCreated> {
         let total_start = Instant::now();
         let slot_id = uuid::Uuid::now_v7().to_string();
@@ -1319,6 +1361,7 @@ impl VeloEngine {
             &slot_id,
             dst_pgdata.clone(),
             port,
+            wal_level,
             ephemeral_tuning,
             None,
             new_wal_archive_dir,
@@ -1497,6 +1540,23 @@ async fn strip_recovery_auto_conf(pgdata: &Path) {
     }
 }
 
+/// Drop any replication slots inherited from a parent PGDATA clone so unconsumed
+/// slots never pin WAL segments on child or restored branches.
+pub(crate) async fn clear_replication_slots(pgdata: &Path) {
+    let replslot_dir = pgdata.join("pg_replslot");
+    let Ok(mut entries) = tokio::fs::read_dir(&replslot_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let _ = if entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false) {
+            tokio::fs::remove_dir_all(&path).await
+        } else {
+            tokio::fs::remove_file(&path).await
+        };
+    }
+}
+
 async fn prepare_writable_clone(pgdata: &Path) -> Result<()> {
     for file in [
         "postmaster.pid",
@@ -1510,6 +1570,7 @@ async fn prepare_writable_clone(pgdata: &Path) -> Result<()> {
         }
     }
     strip_recovery_auto_conf(pgdata).await;
+    clear_replication_slots(pgdata).await;
     Ok(())
 }
 
@@ -1521,6 +1582,7 @@ async fn prepare_standby_clone(pgdata: &Path) -> Result<()> {
         }
     }
     strip_recovery_auto_conf(pgdata).await;
+    clear_replication_slots(pgdata).await;
     tokio::fs::write(pgdata.join("standby.signal"), b"").await?;
     Ok(())
 }
