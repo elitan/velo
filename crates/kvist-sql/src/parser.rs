@@ -500,7 +500,14 @@ impl Parser {
             self.expect_kw("INTO")?;
             let target = self.parse_ident()?;
             let mut strategy = MergeStrategy::AbortOnConflict;
-            if self.eat_kw("WITH") {
+            if self.eat_kw("PREFER") {
+                strategy = if self.eat_kw("SOURCE") {
+                    MergeStrategy::SourceWins
+                } else {
+                    self.expect_kw("TARGET")?;
+                    MergeStrategy::TargetWins
+                };
+            } else if self.eat_kw("WITH") {
                 let _ = self.eat(&Token::LParen);
                 while !self.at_eof() && !matches!(self.peek(), Token::RParen | Token::Semi) {
                     if self.eat_kw("CONFLICT") {

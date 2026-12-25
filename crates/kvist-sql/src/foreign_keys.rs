@@ -140,12 +140,29 @@ pub(crate) fn check_references<'a>(
     schema: &TableSchema,
     rows: impl IntoIterator<Item = &'a Row> + Clone,
 ) -> SqlResult<()> {
+    match missing_references(view, effects, schema, rows)?.first() {
+        None => Ok(()),
+        Some((_, parent)) => Err(SqlError::foreign_key_violation(format!(
+            "insert or update on table \"{}\" violates foreign key constraint referencing \"{parent}\"",
+            schema.name
+        ))),
+    }
+}
+
+/// Position of a row for every missing key that `rows` reference, and the table it is missing in.
+pub(crate) fn missing_references<'a>(
+    view: &dyn KvView,
+    effects: &mut Effects,
+    schema: &TableSchema,
+    rows: impl IntoIterator<Item = &'a Row> + Clone,
+) -> SqlResult<Vec<(usize, String)>> {
+    let mut missing = Vec::new();
     for fk in &schema.foreign_keys {
         let parent = load_table(view, &fk.ref_table)?
             .ok_or_else(|| SqlError::undefined_table(&fk.ref_table))?;
         let ref_cols = referenced_columns(fk, &parent)?;
         let mut seen = HashSet::new();
-        for row in rows.clone() {
+        for (i, row) in rows.clone().into_iter().enumerate() {
             let Some(vals) = key_of(row, &fk.columns) else {
                 continue;
             };
@@ -157,10 +174,7 @@ pub(crate) fn check_references<'a>(
                 continue;
             }
             if !key_exists(view, &parent, &ref_cols, &vals)? {
-                return Err(SqlError::foreign_key_violation(format!(
-                    "insert or update on table \"{}\" violates foreign key constraint referencing \"{}\"",
-                    schema.name, fk.ref_table
-                )));
+                missing.push((i, parent.name.clone()));
             }
             // The parent must not be deleted before this commits.
             effects
@@ -169,7 +183,7 @@ pub(crate) fn check_references<'a>(
         }
         effects.tables.push(parent.name);
     }
-    Ok(())
+    Ok(missing)
 }
 
 /// Rows of `child` whose `cols` hold one of `keys` (encoded as by `encode_row_key(0, ..)`).

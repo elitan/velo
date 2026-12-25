@@ -302,3 +302,103 @@ fn concurrent_parent_deletes_leave_no_orphans() {
         assert_eq!(q(&mut sess(&st), orphans), "0");
     }
 }
+
+/// `setup` runs on main, then `main` and `feat` on their own branches.
+fn diverge(setup: &str, main: &str, feat: &str) -> (kvist_store::KvistStore, kvist_sql::Session) {
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, setup);
+    run(&mut s, "CREATE BRANCH feat FROM main;");
+    run(&mut s, main);
+    run(&mut s, "USE BRANCH feat;");
+    run(&mut s, feat);
+    run(&mut s, "USE BRANCH main;");
+    (st, s)
+}
+
+#[test]
+fn merges_report_constraints_that_only_break_together() {
+    let users = "CREATE TABLE u (id INT PRIMARY KEY, email TEXT UNIQUE, n INT);
+                 INSERT INTO u VALUES (1, 'a', 0), (2, 'b', 0);";
+    let fk = "CREATE TABLE p (id INT PRIMARY KEY, n INT); INSERT INTO p VALUES (1, 0), (2, 0);
+              CREATE TABLE c (id INT PRIMARY KEY, p INT REFERENCES p ON DELETE CASCADE);
+              INSERT INTO c VALUES (1, 1);";
+    let cases = [
+        // Same new value on two different rows
+        (
+            "23505",
+            users,
+            "INSERT INTO u VALUES (3, 'x', 0)",
+            "INSERT INTO u VALUES (4, 'x', 0)",
+        ),
+        (
+            "23505",
+            users,
+            "UPDATE u SET email = 'x' WHERE id = 1",
+            "UPDATE u SET email = 'x' WHERE id = 2",
+        ),
+        // ... together with a row changed on both sides
+        (
+            "23505",
+            users,
+            "INSERT INTO u VALUES (3, 'x', 0); UPDATE u SET n = 1 WHERE id = 1",
+            "INSERT INTO u VALUES (4, 'x', 0); UPDATE u SET email = 'aa' WHERE id = 1",
+        ),
+        // New constraint on one side, rows that break it on the other
+        (
+            "23505",
+            users,
+            "UPDATE u SET n = id; ALTER TABLE u ADD UNIQUE (n)",
+            "INSERT INTO u VALUES (5, 'q', 1)",
+        ),
+        (
+            "23514",
+            users,
+            "ALTER TABLE u ADD CHECK (n < 5)",
+            "INSERT INTO u VALUES (5, 'q', 7)",
+        ),
+        // Parent deleted on one side, referenced on the other
+        (
+            "23503",
+            fk,
+            "DELETE FROM p WHERE id = 2",
+            "INSERT INTO c VALUES (2, 2)",
+        ),
+        (
+            "23503",
+            fk,
+            "INSERT INTO c VALUES (2, 2)",
+            "DELETE FROM p WHERE id = 2",
+        ),
+    ];
+    for (i, (want, setup, main, feat)) in cases.into_iter().enumerate() {
+        let (st, mut s) = diverge(setup, main, feat);
+        let head = st.branch_head("main").unwrap();
+        for how in ["", " PREFER SOURCE", " PREFER TARGET"] {
+            let sql = format!("MERGE BRANCH feat INTO main{how}");
+            assert_eq!(code(&mut s, &sql), want, "case {i}{how}");
+        }
+        assert_eq!(st.branch_head("main").unwrap(), head);
+        let (_, _, conflicts) = kvist_sql::preview_sql_merge(&st, "feat", "main").unwrap();
+        assert_eq!(conflicts.len(), 1, "case {i}: {conflicts:?}");
+    }
+}
+
+#[test]
+fn merges_that_keep_constraints_still_work() {
+    let (_st, mut s) = diverge(
+        "CREATE TABLE u (id INT PRIMARY KEY, email TEXT UNIQUE);
+         INSERT INTO u VALUES (1, 'a'), (2, 'b');
+         CREATE TABLE c (id INT PRIMARY KEY, u INT REFERENCES u ON DELETE CASCADE);
+         INSERT INTO c VALUES (1, 1);",
+        "DELETE FROM u WHERE id = 2; INSERT INTO u VALUES (3, 'c'), (6, NULL); INSERT INTO c VALUES (3, 3);",
+        // Takes over the value of a row deleted here as well, and removes a parent with its child.
+        "DELETE FROM u; INSERT INTO u VALUES (4, 'a'), (5, NULL); INSERT INTO c VALUES (4, 4);",
+    );
+    run(&mut s, "MERGE BRANCH feat INTO main");
+    assert_eq!(
+        q(&mut s, "SELECT * FROM u ORDER BY id"),
+        "3|c;4|a;5|NULL;6|NULL"
+    );
+    assert_eq!(q(&mut s, "SELECT * FROM c ORDER BY id"), "3|3;4|4");
+}

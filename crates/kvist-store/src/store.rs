@@ -1930,6 +1930,32 @@ impl KvistStore {
         })
     }
 
+    /// Merge exactly these two commits. `None` if either branch has moved on since.
+    pub fn merge_branch_at(
+        &self,
+        (source, source_head): (&str, CommitId),
+        (target, target_head): (&str, CommitId),
+        strategy: MergeStrategy,
+    ) -> Result<Option<CommitId>> {
+        let op = WalOp::MergeBranch {
+            source: source.to_string(),
+            target: target.to_string(),
+            strategy,
+            timestamp_ms: self.shared.clock.now_ms(),
+        };
+        let mut moved = false;
+        let check = |_: &mut WalOp| {
+            moved = self.branch_head(source)? != source_head
+                || self.branch_head(target)? != target_head;
+            match moved {
+                true => Err(StoreError::MergeConflict { count: 0 }),
+                false => Ok(()),
+            }
+        };
+        let res = self.execute_wal_op_elr(op, check, || {});
+        if moved { Ok(None) } else { res }
+    }
+
     // ---- Introspection, Checkpointing & Epoch GC ----
 
     #[inline]

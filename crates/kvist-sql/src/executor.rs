@@ -5940,7 +5940,7 @@ fn arbiter_columns(schema: &TableSchema, target: &ConflictTarget) -> SqlResult<O
 }
 
 /// Lookup prefix for `row` in a unique index, or `None` if the index does not constrain it.
-fn unique_prefix(table_id: u32, idx: &IndexSchema, row: &[Value]) -> Option<Vec<u8>> {
+pub(crate) fn unique_prefix(table_id: u32, idx: &IndexSchema, row: &[Value]) -> Option<Vec<u8>> {
     if !idx.unique || idx.method != IndexMethod::BTree {
         return None;
     }
