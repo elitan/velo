@@ -167,6 +167,12 @@ export class KvistLiveClient {
         return;
       }
       this.connectionState = "open";
+      // The branch may have been reset to an older commit while we were away, so accept whatever
+      // the server sends first.
+      this.serverCommitId = 0;
+      this.headCommit = 0;
+      this.dropConfirmedOverlays(Number.POSITIVE_INFINITY);
+      for (const entry of this.subs.values()) entry.commitId = null;
       // Restore non-default branch & time-travel pin BEFORE re-subscribing!
       if (this.branch !== "main") {
         this.sendRaw({ type: "set_branch", branch: this.branch });
@@ -278,8 +284,10 @@ export class KvistLiveClient {
 
     this.pinnedCommit = batch.pinnedCommit;
     if (isLiveBatch) {
-      this.serverCommitId = Math.max(this.serverCommitId, batch.commitId);
-      this.headCommit = Math.max(this.headCommit, batch.commitId);
+      this.serverCommitId = batch.rewound
+        ? batch.commitId
+        : Math.max(this.serverCommitId, batch.commitId);
+      this.headCommit = batch.rewound ? batch.commitId : Math.max(this.headCommit, batch.commitId);
     }
 
     const touchedKeys = new Set<string>();
@@ -291,6 +299,7 @@ export class KvistLiveClient {
         isLiveBatch &&
         !branchChanged &&
         !modeChanged &&
+        !batch.rewound &&
         entry.commitId !== null &&
         batch.commitId < entry.commitId
       ) {
@@ -307,17 +316,8 @@ export class KvistLiveClient {
 
     // Expire live optimistic overlays ONLY on live batches whose commitId reached the mutation commit!
     if (isLiveBatch) {
-      for (let i = this.overlays.length - 1; i >= 0; i--) {
-        const ov = this.overlays[i]!;
-        if (ov.resolvedCommitId !== null && batch.commitId >= ov.resolvedCommitId) {
-          for (const key of ov.patches.keys()) {
-            const entry = this.subs.get(key);
-            if (entry) entry.cachedSnapshot = undefined;
-            touchedKeys.add(key);
-          }
-          this.overlays.splice(i, 1);
-        }
-      }
+      const upTo = batch.rewound ? Number.POSITIVE_INFINITY : batch.commitId;
+      for (const key of this.dropConfirmedOverlays(upTo)) touchedKeys.add(key);
     }
 
     // Notify all affected hooks together
@@ -325,6 +325,22 @@ export class KvistLiveClient {
       this.notifySub(key);
     }
     this.notifyDev();
+  }
+
+  /** Remove optimistic updates whose commit is at or below `upTo`; returns the affected queries. */
+  private dropConfirmedOverlays(upTo: number): Set<string> {
+    const touched = new Set<string>();
+    for (let i = this.overlays.length - 1; i >= 0; i--) {
+      const ov = this.overlays[i]!;
+      if (ov.resolvedCommitId === null || ov.resolvedCommitId > upTo) continue;
+      for (const key of ov.patches.keys()) {
+        const entry = this.subs.get(key);
+        if (entry) entry.cachedSnapshot = undefined;
+        touched.add(key);
+      }
+      this.overlays.splice(i, 1);
+    }
+    return touched;
   }
 
   private applyDevState(msg: LiveDevStateMessage): void {

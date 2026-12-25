@@ -12,7 +12,7 @@ use kvist_store::{
 use kvist_wire::PgWireServer;
 use tokio::sync::watch;
 
-/// Embeddable KvistDB handle (like SQLite, with 200ns branching, Git-for-Data SQL, and PG wire server).
+/// Embeddable KvistDB handle (like SQLite, with 200ns branching, and a PG wire server).
 #[derive(Clone)]
 pub struct KvistDb {
     store: KvistStore,

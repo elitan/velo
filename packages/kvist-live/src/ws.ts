@@ -63,7 +63,7 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
     this.engine = engine;
     this.socket = socket;
     this.auth = opts.auth;
-    this.branch = sanitizeIdent(opts.branch ?? "main", "branch");
+    this.branch = sanitizeIdent(opts.branch ?? engine.defaultBranch, "branch");
     this.allowDevTools = opts.allowDevTools ?? false;
     this.subscriber = {
       id: this.id,
@@ -150,6 +150,9 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
             return;
           }
           const validatedCommit = sanitizeCommitId(msg.commitId);
+          if (validatedCommit !== null) {
+            await this.engine.assertCommit(this.branch, validatedCommit);
+          }
           this.pinnedCommit = validatedCommit;
           await this.rebindAllSubscriptions();
           await this.pushDevState();
@@ -163,7 +166,7 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
           }
           const validatedBranch = sanitizeIdent(msg.branch, "branch");
           // Verify branch exists BEFORE mutating session branch state!
-          await this.engine.currentCommit(validatedBranch);
+          await this.engine.openBranch(validatedBranch);
           this.branch = validatedBranch;
           this.pinnedCommit = null; // snap to head of the new branch
           await this.rebindAllSubscriptions();
@@ -194,13 +197,12 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
           if (validatedCommit === null) {
             throw new Error("fork_branch requires a positive integer commitId");
           }
-          const cid = await this.engine.forkBranchAtCommit(validatedBranch, validatedCommit);
-          this.send({
-            type: "forked",
-            requestId: msg.requestId,
-            branch: validatedBranch,
-            commitId: cid,
-          });
+          const forked = await this.engine.forkBranchAtCommit(
+            validatedBranch,
+            validatedCommit,
+            this.branch,
+          );
+          this.send({ type: "forked", requestId: msg.requestId, ...forked });
           await this.pushDevState();
           break;
         }
@@ -259,7 +261,7 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
   private async pushDevState(limit = 50): Promise<void> {
     const [headCommit, commits, branches] = await Promise.all([
       this.engine.currentCommit(this.branch),
-      this.engine.listCommits(this.branch, limit),
+      this.engine.hasBranches ? this.engine.listCommits(this.branch, limit) : [],
       this.engine.listBranches(),
     ]);
     this.send({

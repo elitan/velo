@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::BytesMut;
 use kvist_sql::ast::{BinaryOp, Expr, SelectItem, SetExpr, Statement, TableFactor};
@@ -16,11 +17,13 @@ use kvist_store::{CommitEvent, KvistStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
+use tokio::time::{Instant, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
 use crate::auth::{
-    AuthMode, ScramServerState, write_auth_sasl, write_auth_sasl_continue, write_auth_sasl_final,
+    AuthMode, ScramServerState, random_password, write_auth_sasl, write_auth_sasl_continue,
+    write_auth_sasl_final,
 };
 use crate::codec::*;
 
@@ -28,6 +31,8 @@ const SSL_REQUEST_CODE: u32 = 80877103;
 const GSS_REQUEST_CODE: u32 = 80877104;
 const CANCEL_REQUEST_CODE: u32 = 80877102;
 const PROTOCOL_V3_0: u32 = 196608;
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
+const BRANCH_DELETED: &str = "this branch was deleted";
 const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 
 static NEXT_BACKEND_PID: AtomicI32 = AtomicI32::new(1000);
@@ -123,18 +128,45 @@ struct NotifyMsg {
     pid: i32,
 }
 
-/// Reusable, cycle-free broadcast hub attached once per `KvistStore` and shared across all
-/// `PgWireServer` branch listeners for that store (zero `Arc` cycles, zero O(branches) amplification!).
-#[derive(Clone)]
+const NOTIFY_QUEUE_LEN: usize = 4096;
+
+/// Delivers notifications to the clients listening on a branch. Shared by all servers of a store.
+///
+/// Every branch has its own queue: notifications never cross branches, and a busy branch cannot
+/// make clients of another one lose events. Queues exist only while someone listens.
+#[derive(Clone, Default)]
 pub struct NotifyHub {
-    tx: broadcast::Sender<NotifyMsg>,
+    queues: Arc<Mutex<HashMap<String, broadcast::Sender<NotifyMsg>>>>,
 }
 
 impl NotifyHub {
     pub fn for_store(store: &KvistStore) -> Self {
-        let (tx, _) = broadcast::channel(4096);
-        attach_store_notifications(store, &tx);
-        Self { tx }
+        let hub = Self::default();
+        attach_store_notifications(store, &hub);
+        hub
+    }
+
+    fn subscribe(&self, branch: &str) -> broadcast::Receiver<NotifyMsg> {
+        let mut queues = self.queues.lock().unwrap();
+        queues.retain(|_, tx| tx.receiver_count() > 0);
+        queues
+            .entry(branch.to_string())
+            .or_insert_with(|| broadcast::channel(NOTIFY_QUEUE_LEN).0)
+            .subscribe()
+    }
+
+    fn queue(&self, branch: &str) -> Option<broadcast::Sender<NotifyMsg>> {
+        let queues = self.queues.lock().unwrap();
+        queues
+            .get(branch)
+            .filter(|tx| tx.receiver_count() > 0)
+            .cloned()
+    }
+
+    fn send(&self, branch: &str, msg: NotifyMsg) {
+        if let Some(tx) = self.queue(branch) {
+            let _ = tx.send(msg);
+        }
     }
 }
 
@@ -186,17 +218,29 @@ fn extract_changed_tables_and_ddl(store: &KvistStore, ev: &CommitEvent) -> (Vec<
     (out, ddl)
 }
 
-fn attach_store_notifications(store: &KvistStore, notify_tx: &broadcast::Sender<NotifyMsg>) {
-    let tx_hook = notify_tx.clone();
+/// Read-set invalidations for the connection's own branch.
+const REACTIVE_CHANNEL: &str = "kvist_reactive";
+
+/// Every commit on `branch`.
+fn branch_channel(branch: &str) -> String {
+    format!("kvist_branch_{}", branch.to_ascii_lowercase())
+}
+
+fn attach_store_notifications(store: &KvistStore, hub: &NotifyHub) {
+    // Closing the queue wakes idle listeners, which then see that their branch is gone.
+    let queues = hub.queues.clone();
+    store.on_branch_delete(move |branch| {
+        queues.lock().unwrap().remove(branch);
+    });
+    let hub = hub.clone();
     // Uses `on_commit_event_with_store` so the closure never captures `KvistStore` (zero `Arc` cycle!).
     store.on_commit_event_with_store(move |store_ref, ev| {
-        // Fast-path skip: if no PG wire client is listening, pay ZERO catalog/ReadSet overhead!
-        if tx_hook.receiver_count() == 0 {
+        // Skip the catalog and read-set work if nobody listens on this branch.
+        let Some(queue) = hub.queue(&ev.branch) else {
             return;
-        }
+        };
 
         let (tables, ddl) = extract_changed_tables_and_ddl(store_ref, ev);
-        let branch_lower = ev.branch.to_ascii_lowercase();
 
         // 1. Branch-level enriched commit notification (`kvist_branch_<branch>`).
         let branch_payload = serde_json::json!({
@@ -209,13 +253,13 @@ fn attach_store_notifications(store: &KvistStore, notify_tx: &broadcast::Sender<
             "resync": ev.full_branch_invalidation,
         })
         .to_string();
-        let _ = tx_hook.send(NotifyMsg {
-            channel: format!("kvist_branch_{branch_lower}"),
+        let _ = queue.send(NotifyMsg {
+            channel: branch_channel(&ev.branch),
             payload: branch_payload,
             pid: 0,
         });
 
-        // 2. Convex-grade ReadSet reactive invalidation (`kvist_reactive` & `kvist_reactive_<branch>`).
+        // 2. Convex-grade ReadSet reactive invalidation (`kvist_reactive`).
         let invalidated = store_ref.reactive().match_commit(ev);
         if !invalidated.is_empty() || ev.full_branch_invalidation {
             let reactive_payload = serde_json::json!({
@@ -229,13 +273,8 @@ fn attach_store_notifications(store: &KvistStore, notify_tx: &broadcast::Sender<
                 "resync": ev.full_branch_invalidation,
             })
             .to_string();
-            let _ = tx_hook.send(NotifyMsg {
-                channel: "kvist_reactive".into(),
-                payload: reactive_payload.clone(),
-                pid: 0,
-            });
-            let _ = tx_hook.send(NotifyMsg {
-                channel: format!("kvist_reactive_{branch_lower}"),
+            let _ = queue.send(NotifyMsg {
+                channel: REACTIVE_CHANNEL.into(),
                 payload: reactive_payload,
                 pid: 0,
             });
@@ -251,13 +290,12 @@ pub struct PgWireServer {
     resolver: Arc<dyn StoreResolver>,
     auth: AuthMode,
     tls: Option<TlsAcceptor>,
-    notify_tx: broadcast::Sender<NotifyMsg>,
+    hub: NotifyHub,
 }
 
 impl PgWireServer {
     pub fn new(store: KvistStore) -> Self {
-        let (notify_tx, _) = broadcast::channel(4096);
-        attach_store_notifications(&store, &notify_tx);
+        let hub = NotifyHub::for_store(&store);
         Self {
             resolver: Arc::new(SingleStoreResolver {
                 store,
@@ -265,30 +303,30 @@ impl PgWireServer {
             }),
             auth: AuthMode::Trust,
             tls: None,
-            notify_tx,
+            hub,
         }
     }
 
     pub fn with_resolver(resolver: Arc<dyn StoreResolver>) -> Self {
-        let (notify_tx, _) = broadcast::channel(4096);
+        let hub = NotifyHub::default();
         Self {
             resolver,
             auth: AuthMode::Trust,
             tls: None,
-            notify_tx,
+            hub,
         }
     }
 
     /// Wire a shared per-store `NotifyHub` onto this server (avoids duplicate listeners per branch).
     pub fn with_notify_hub(mut self, hub: &NotifyHub) -> Self {
-        self.notify_tx = hub.tx.clone();
+        self.hub = hub.clone();
         self
     }
 
     /// Wire durable CoW commit & reactive ReadSet invalidation notifications from `store`
     /// onto this server's `LISTEN`/`NOTIFY` hub (`kvist_branch_<branch>` and `kvist_reactive`).
     pub fn with_store_notifications(self, store: &KvistStore) -> Self {
-        attach_store_notifications(store, &self.notify_tx);
+        attach_store_notifications(store, &self.hub);
         self
     }
 
@@ -331,10 +369,10 @@ impl PgWireServer {
                     let resolver = Arc::clone(&self.resolver);
                     let auth = self.auth.clone();
                     let tls = self.tls.clone();
-                    let notify_tx = self.notify_tx.clone();
+                    let hub = self.hub.clone();
                     tokio::spawn(async move {
                         if let Err(e) =
-                            handle_connection(stream, resolver, auth, tls, notify_tx).await
+                            handle_connection(stream, resolver, auth, tls, hub).await
                         {
                             debug!(%peer, error = %e, "pgwire connection closed");
                         }
@@ -404,7 +442,6 @@ fn compile_fast_pk_select(session: &Session, stmt: &Statement) -> Option<Arc<Fas
     let TableFactor::Table {
         schema: None,
         name: tbl_name,
-        branch: None,
         as_of: None,
         alias,
     } = &sel.from[0]
@@ -570,18 +607,43 @@ async fn handle_connection(
     resolver: Arc<dyn StoreResolver>,
     auth: AuthMode,
     tls: Option<TlsAcceptor>,
-    notify_tx: broadcast::Sender<NotifyMsg>,
+    hub: NotifyHub,
 ) -> std::io::Result<()> {
-    let Some((mut stream, database, user, route_token)) = read_startup(tcp, tls).await? else {
+    let login_deadline = Instant::now() + LOGIN_TIMEOUT;
+    let Some((mut stream, database, user, route_token)) =
+        timeout_at(login_deadline, read_startup(tcp, tls)).await??
+    else {
         return Ok(());
     };
 
     let mut out = BytesMut::with_capacity(4096);
     let mut read_buf = BytesMut::with_capacity(16 * 1024);
 
+    // Read the branch id before the password: if the branch is replaced during the handshake, the
+    // id no longer matches below and the old password does not open the new branch.
+    let resolved = resolver
+        .resolve(&database, &user, route_token.as_deref())
+        .map(|(store, branch)| {
+            let id = store.branch_id(&branch);
+            (store, branch, id)
+        });
+
     // Optional SCRAM-SHA-256 authentication challenge-response (RFC 5802 / PostgreSQL wire standard)
-    if let AuthMode::ScramSha256(users) = &auth {
-        let Some(expected_pw) = users.get(&user) else {
+    let expected_pw = match &auth {
+        AuthMode::Trust => None,
+        AuthMode::ScramSha256(users) => Some(users.get(&user).cloned()),
+        // An unknown branch runs the same handshake against a random password, so a client
+        // can't find out which branches exist.
+        AuthMode::PerBranch(password_for) => Some(Some(
+            resolved
+                .as_ref()
+                .ok()
+                .and_then(|(_, branch, _)| password_for(branch))
+                .unwrap_or_else(random_password),
+        )),
+    };
+    if let Some(expected_pw) = expected_pw {
+        let Some(expected_pw) = expected_pw else {
             write_error_response(
                 &mut out,
                 "28P01",
@@ -594,10 +656,12 @@ async fn handle_connection(
         stream.write_all(&out).await?;
         out.clear();
 
-        let Some((b'p', init_body)) = read_pg_message(&mut stream, &mut read_buf).await? else {
+        let Some((b'p', init_body)) =
+            timeout_at(login_deadline, read_pg_message(&mut stream, &mut read_buf)).await??
+        else {
             return Ok(());
         };
-        let (scram, server_first) = match ScramServerState::handle_initial(expected_pw, &init_body)
+        let (scram, server_first) = match ScramServerState::handle_initial(&expected_pw, &init_body)
         {
             Ok(pair) => pair,
             Err(msg) => {
@@ -610,7 +674,9 @@ async fn handle_connection(
         stream.write_all(&out).await?;
         out.clear();
 
-        let Some((b'p', final_body)) = read_pg_message(&mut stream, &mut read_buf).await? else {
+        let Some((b'p', final_body)) =
+            timeout_at(login_deadline, read_pg_message(&mut stream, &mut read_buf)).await??
+        else {
             return Ok(());
         };
         let server_final = match scram.handle_final(&final_body) {
@@ -628,8 +694,8 @@ async fn handle_connection(
         write_auth_sasl_final(&mut out, &server_final);
     }
 
-    let (store, branch) = match resolver.resolve(&database, &user, route_token.as_deref()) {
-        Ok(pair) => pair,
+    let (store, branch, branch_id) = match resolved {
+        Ok(found) => found,
         Err(msg) => {
             write_error_response(&mut out, "3D000", &msg);
             stream.write_all(&out).await?;
@@ -667,6 +733,11 @@ async fn handle_connection(
     };
 
     let mut session = Session::new_for_database(store, branch, active_db);
+    if branch_id.is_none() || session.branch_id() != branch_id {
+        write_error_response(&mut out, "57P01", BRANCH_DELETED);
+        stream.write_all(&out).await?;
+        return Ok(());
+    }
 
     // Send standard PostgreSQL v3 startup sequence
     write_auth_ok(&mut out);
@@ -690,22 +761,15 @@ async fn handle_connection(
     let mut portals: HashMap<String, Portal> = HashMap::new();
     let mut unnamed_portal: Option<Portal> = None;
     let mut listened_channels: HashSet<String> = HashSet::new();
-    let mut notify_rx = notify_tx.subscribe();
+    // Set while the client listens on at least one channel.
+    let mut notify_rx: Option<broadcast::Receiver<NotifyMsg>> = None;
     let mut skip_until_sync = false;
 
     loop {
-        let (msg_type, body) = if listened_channels.is_empty() {
-            match read_pg_message(&mut stream, &mut read_buf).await {
-                Ok(Some(msg)) => msg,
-                Ok(None) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                    write_error_response(&mut out, "08P01", "invalid message length");
-                    stream.write_all(&out).await?;
-                    break;
-                }
-                Err(e) => return Err(e),
-            }
-        } else {
+        if listened_channels.is_empty() {
+            notify_rx = None;
+        }
+        let (msg_type, body) = if let Some(notify_rx) = &mut notify_rx {
             tokio::select! {
                 biased;
                 msg_res = read_pg_message(&mut stream, &mut read_buf) => {
@@ -721,6 +785,11 @@ async fn handle_connection(
                     }
                 }
                 notif = notify_rx.recv() => {
+                    if !session.is_branch_current() {
+                        write_error_response(&mut out, "57P01", BRANCH_DELETED);
+                        stream.write_all(&out).await?;
+                        break;
+                    }
                     match notif {
                         Ok(n) if listened_channels.contains(&n.channel) => {
                             write_notification_response(&mut out, n.pid, &n.channel, &n.payload);
@@ -728,52 +797,25 @@ async fn handle_connection(
                             out.clear();
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            // Slow LISTEN consumer overflowed the 4096-event ring: emit a synthetic
-                            // resync notification per channel (including `allBranches: true` on global
-                            // `kvist_reactive` so multi-branch listeners catch up on EVERY branch!).
-                            let mut channels: Vec<String> = listened_channels
-                                .iter()
-                                .filter(|c| {
-                                    c.starts_with("kvist_branch_") || c.starts_with("kvist_reactive")
-                                })
-                                .cloned()
-                                .collect();
-                            channels.sort();
-                            for ch in channels {
-                                let (target_branch, all_branches) =
-                                    if let Some(b) = ch.strip_prefix("kvist_branch_") {
-                                        (b.to_string(), false)
-                                    } else if let Some(b) = ch.strip_prefix("kvist_reactive_") {
-                                        (b.to_string(), false)
-                                    } else {
-                                        ("*".to_string(), true)
-                                    };
-                                let head_cid = if all_branches {
-                                    session
-                                        .store()
-                                        .branch_head(session.branch())
-                                        .map(|c| c.0)
-                                        .unwrap_or(0)
-                                } else {
-                                    session
-                                        .store()
-                                        .branch_head(&target_branch)
-                                        .map(|c| c.0)
-                                        .unwrap_or(0)
-                                };
-                                let payload = serde_json::json!({
-                                    "branch": target_branch,
-                                    "allBranches": all_branches,
-                                    "commit": head_cid,
-                                    "commitId": head_cid,
-                                    "resync": true,
-                                    "skipped": skipped,
-                                    "invalidated": [],
-                                    "tables": [],
-                                    "ddl": false,
-                                })
-                                .to_string();
-                                write_notification_response(&mut out, 0, &ch, &payload);
+                            // This client fell too far behind and lost events: tell it to
+                            // re-read its branch.
+                            let branch = session.branch();
+                            let head = session.store().branch_head(branch).map_or(0, |c| c.0);
+                            let payload = serde_json::json!({
+                                "branch": branch,
+                                "commit": head,
+                                "commitId": head,
+                                "resync": true,
+                                "skipped": skipped,
+                                "invalidated": [],
+                                "tables": [],
+                                "ddl": false,
+                            })
+                            .to_string();
+                            for ch in [branch_channel(branch), REACTIVE_CHANNEL.to_string()] {
+                                if listened_channels.contains(&ch) {
+                                    write_notification_response(&mut out, 0, &ch, &payload);
+                                }
                             }
                             if !out.is_empty() {
                                 stream.write_all(&out).await?;
@@ -785,7 +827,25 @@ async fn handle_connection(
                     continue;
                 }
             }
+        } else {
+            match read_pg_message(&mut stream, &mut read_buf).await {
+                Ok(Some(msg)) => msg,
+                Ok(None) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    write_error_response(&mut out, "08P01", "invalid message length");
+                    stream.write_all(&out).await?;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
         };
+        // `out` can hold rows read by an earlier message, possibly after the branch was replaced.
+        if msg_type != b'X' && !session.is_branch_current() {
+            out.clear();
+            write_error_response(&mut out, "57P01", BRANCH_DELETED);
+            stream.write_all(&out).await?;
+            break;
+        }
 
         if skip_until_sync && msg_type != b'S' && msg_type != b'X' && msg_type != b'Q' {
             continue;
@@ -825,7 +885,8 @@ async fn handle_connection(
                                 let Some((ctype, cbody)) =
                                     read_pg_message(&mut stream, &mut read_buf).await?
                                 else {
-                                    break;
+                                    // The client disconnected before finishing: store nothing.
+                                    return Ok(());
                                 };
                                 match ctype {
                                     b'd' => copy_buf.extend_from_slice(&cbody),
@@ -876,6 +937,7 @@ async fn handle_connection(
                         match st {
                             Statement::Listen { channel } => {
                                 listened_channels.insert(channel.to_ascii_lowercase());
+                                notify_rx.get_or_insert_with(|| hub.subscribe(session.branch()));
                                 write_command_complete(&mut out, "LISTEN");
                             }
                             Statement::Unlisten { channel } => {
@@ -888,11 +950,14 @@ async fn handle_connection(
                                 write_command_complete(&mut out, "UNLISTEN");
                             }
                             Statement::Notify { channel, payload } => {
-                                let _ = notify_tx.send(NotifyMsg {
-                                    channel: channel.to_ascii_lowercase(),
-                                    payload: payload.unwrap_or_default(),
-                                    pid,
-                                });
+                                hub.send(
+                                    session.branch(),
+                                    NotifyMsg {
+                                        channel: channel.to_ascii_lowercase(),
+                                        payload: payload.unwrap_or_default(),
+                                        pid,
+                                    },
+                                );
                                 write_command_complete(&mut out, "NOTIFY");
                             }
                             other => match run_sync(|| session.execute_stmt(&other, &[])) {
@@ -1247,6 +1312,7 @@ async fn handle_connection(
                 match stmt.as_ref() {
                     Statement::Listen { channel } => {
                         listened_channels.insert(channel.to_ascii_lowercase());
+                        notify_rx.get_or_insert_with(|| hub.subscribe(session.branch()));
                         write_command_complete(&mut out, "LISTEN");
                         continue;
                     }
@@ -1261,11 +1327,14 @@ async fn handle_connection(
                         continue;
                     }
                     Statement::Notify { channel, payload } => {
-                        let _ = notify_tx.send(NotifyMsg {
-                            channel: channel.to_ascii_lowercase(),
-                            payload: payload.clone().unwrap_or_default(),
-                            pid,
-                        });
+                        hub.send(
+                            session.branch(),
+                            NotifyMsg {
+                                channel: channel.to_ascii_lowercase(),
+                                payload: payload.clone().unwrap_or_default(),
+                                pid,
+                            },
+                        );
                         write_command_complete(&mut out, "NOTIFY");
                         continue;
                     }
@@ -1666,96 +1735,6 @@ fn describe_statement_columns(session: &Session, stmt: &Statement) -> Vec<Column
             name: name.clone(),
             data_type: DataType::Text,
         }],
-        Statement::ShowBranches => vec![
-            ColumnInfo {
-                name: "name".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "head_commit".into(),
-                data_type: DataType::Int8,
-            },
-            ColumnInfo {
-                name: "active".into(),
-                data_type: DataType::Bool,
-            },
-            ColumnInfo {
-                name: "created_at_ms".into(),
-                data_type: DataType::Int8,
-            },
-        ],
-        Statement::ShowSnapshots => vec![
-            ColumnInfo {
-                name: "name".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "commit_id".into(),
-                data_type: DataType::Int8,
-            },
-            ColumnInfo {
-                name: "created_at_ms".into(),
-                data_type: DataType::Int8,
-            },
-        ],
-        Statement::ShowCommits { .. } => vec![
-            ColumnInfo {
-                name: "commit_id".into(),
-                data_type: DataType::Int8,
-            },
-            ColumnInfo {
-                name: "parent_id".into(),
-                data_type: DataType::Int8,
-            },
-            ColumnInfo {
-                name: "timestamp_ms".into(),
-                data_type: DataType::Int8,
-            },
-            ColumnInfo {
-                name: "message".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "is_ddl".into(),
-                data_type: DataType::Bool,
-            },
-        ],
-        Statement::DiffBranch { .. } => vec![
-            ColumnInfo {
-                name: "kind".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "table_name".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "change".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "old_value".into(),
-                data_type: DataType::Text,
-            },
-            ColumnInfo {
-                name: "new_value".into(),
-                data_type: DataType::Text,
-            },
-        ],
-        Statement::MergeBranch { .. } => vec![
-            ColumnInfo {
-                name: "new_commit".into(),
-                data_type: DataType::Int8,
-            },
-            ColumnInfo {
-                name: "applied_changes".into(),
-                data_type: DataType::Int8,
-            },
-            ColumnInfo {
-                name: "conflicts".into(),
-                data_type: DataType::Int8,
-            },
-        ],
         Statement::Explain { .. } => vec![ColumnInfo {
             name: "QUERY PLAN".into(),
             data_type: DataType::Text,
@@ -1900,8 +1879,7 @@ fn infer_describe_type(
             | "generate_subscripts"
             | "kvist_current_commit"
             | "kvist_last_commit"
-            | "kvist_unregister_read_sets_by_prefix"
-            | "kvist_fork_branch_at_commit" => DataType::Int8,
+            | "kvist_unregister_read_sets_by_prefix" => DataType::Int8,
             "unnest" => match args
                 .first()
                 .map(|a| infer_describe_type(session, snap, a, tbl_cols))
@@ -1958,8 +1936,7 @@ fn infer_describe_type(
             | "fts_match"
             | "bool_and"
             | "bool_or"
-            | "kvist_unregister_read_set"
-            | "kvist_commit_is_ddl" => DataType::Bool,
+            | "kvist_unregister_read_set" => DataType::Bool,
             "now" | "pg_postmaster_start_time" => DataType::Timestamptz,
             "gen_random_uuid" | "uuidv7" => DataType::Uuid,
             "greatest" | "least" | "coalesce" | "nullif" => args

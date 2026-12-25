@@ -1,5 +1,3 @@
-use kvist_store::MergeStrategy;
-
 use crate::ast::*;
 use crate::error::{SqlError, SqlResult};
 use crate::lexer::{Token, tokenize};
@@ -135,7 +133,42 @@ impl Parser {
         }
     }
 
+    /// Branches are managed outside SQL so a connection can never leave its own branch.
+    /// Reject the old branch commands explicitly: several of them (`SHOW BRANCHES`,
+    /// `RESET BRANCH x`, `BEGIN SPECULATIVE`) would otherwise parse as ordinary Postgres statements.
+    fn reject_branch_sql(&self) -> SqlResult<()> {
+        const REMOVED: &[(&str, &str)] = &[
+            ("CREATE", "BRANCH"),
+            ("DROP", "BRANCH"),
+            ("USE", "BRANCH"),
+            ("RESET", "BRANCH"),
+            ("DIFF", "BRANCH"),
+            ("MERGE", "BRANCH"),
+            ("SHOW", "BRANCHES"),
+            ("SHOW", "COMMITS"),
+            ("SHOW", "SNAPSHOTS"),
+            ("CREATE", "SNAPSHOT"),
+            ("DROP", "SNAPSHOT"),
+            ("RESTORE", "SNAPSHOT"),
+            ("BEGIN", "SPECULATIVE"),
+            ("START", "SPECULATIVE"),
+            ("COMMIT", "MERGE"),
+            ("END", "MERGE"),
+        ];
+        match REMOVED
+            .iter()
+            .find(|(a, b)| self.is_kw(a) && self.is_kw_at(1, b))
+        {
+            Some((a, b)) => Err(SqlError::feature_not_supported(format!(
+                "{a} {b} is not available in SQL; manage branches with the `kvistdb branch` \
+                 command, the REST API or the dashboard"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     fn parse_statement(&mut self) -> SqlResult<Statement> {
+        self.reject_branch_sql()?;
         if self.is_kw("WITH") {
             return self.parse_with_statement();
         }
@@ -217,10 +250,6 @@ impl Parser {
             return Ok(Statement::Analyze);
         }
         if self.eat_kw("BEGIN") || self.eat_kw("START") {
-            if self.eat_kw("SPECULATIVE") {
-                let _ = self.eat_kw("TRANSACTION");
-                return Ok(Statement::BeginSpeculative);
-            }
             let _ = self.eat_kw("TRANSACTION") || self.eat_kw("WORK");
             let mut isolation: Option<IsolationLevel> = None;
             while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
@@ -242,9 +271,6 @@ impl Parser {
             return Ok(Statement::Begin { isolation });
         }
         if self.eat_kw("COMMIT") || self.eat_kw("END") {
-            if self.eat_kw("MERGE") {
-                return Ok(Statement::CommitMerge);
-            }
             let _ = self.eat_kw("TRANSACTION") || self.eat_kw("WORK");
             return Ok(Statement::Commit);
         }
@@ -328,28 +354,6 @@ impl Parser {
             });
         }
         if self.eat_kw("SHOW") {
-            if self.eat_kw("BRANCHES") {
-                return Ok(Statement::ShowBranches);
-            }
-            if self.eat_kw("SNAPSHOTS") {
-                return Ok(Statement::ShowSnapshots);
-            }
-            if self.eat_kw("COMMITS") {
-                let branch = if self.eat_kw("ON") {
-                    Some(self.parse_ident()?)
-                } else {
-                    None
-                };
-                let limit = if self.eat_kw("LIMIT") {
-                    match self.next() {
-                        Token::IntLit(n) => Some(n.max(0) as usize),
-                        _ => return Err(SqlError::syntax("expected integer after LIMIT")),
-                    }
-                } else {
-                    None
-                };
-                return Ok(Statement::ShowCommits { branch, limit });
-            }
             let mut name = self.parse_ident()?;
             if self.eat(&Token::Dot) {
                 let part = self.parse_ident()?;
@@ -379,12 +383,6 @@ impl Parser {
                 inner: Box::new(inner),
             });
         }
-        // Native Git-for-Data SQL
-        if self.eat_kw("USE") {
-            let _ = self.eat_kw("BRANCH");
-            let name = self.parse_ident()?;
-            return Ok(Statement::UseBranch { name });
-        }
         if self.eat_kw("RESET") {
             if self.eat_kw("VIEW") {
                 let if_exists = self.parse_if_exists()?;
@@ -406,80 +404,11 @@ impl Parser {
                     if_exists,
                 });
             }
-            if self.eat_kw("BRANCH") {
-                let name = self.parse_ident()?;
-                let target = if self.eat_kw("TO") {
-                    Some(self.parse_ident()?)
-                } else {
-                    None
-                };
-                return Ok(Statement::ResetBranch { name, target });
-            }
             // Standard PG RESET <param>
             while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
                 self.next();
             }
             return Ok(Statement::Empty);
-        }
-        if self.eat_kw("RESTORE") {
-            self.expect_kw("SNAPSHOT")?;
-            let name = self.parse_ident()?;
-            let target_branch = if self.eat_kw("INTO") || self.eat_kw("TO") {
-                Some(self.parse_ident()?)
-            } else {
-                None
-            };
-            return Ok(Statement::RestoreSnapshot {
-                name,
-                target_branch,
-            });
-        }
-        if self.eat_kw("DIFF") {
-            let _ = self.eat_kw("BRANCH");
-            let branch_a = self.parse_ident()?;
-            if !(self.eat_kw("WITH") || self.eat_kw("AND") || self.eat_kw("VS")) {
-                return Err(SqlError::syntax("expected WITH after branch name in DIFF"));
-            }
-            let branch_b = self.parse_ident()?;
-            let table = if self.eat_kw("TABLE") {
-                Some(self.parse_ident()?)
-            } else {
-                None
-            };
-            return Ok(Statement::DiffBranch {
-                branch_a,
-                branch_b,
-                table,
-            });
-        }
-        if self.eat_kw("MERGE") {
-            let _ = self.eat_kw("BRANCH");
-            let source = self.parse_ident()?;
-            self.expect_kw("INTO")?;
-            let target = self.parse_ident()?;
-            let mut strategy = MergeStrategy::AbortOnConflict;
-            if self.eat_kw("WITH") {
-                let _ = self.eat(&Token::LParen);
-                while !self.at_eof() && !matches!(self.peek(), Token::RParen | Token::Semi) {
-                    if self.eat_kw("CONFLICT") {
-                        let _ = self.eat(&Token::Eq);
-                        let mode = self.parse_string_lit()?;
-                        strategy = match mode.to_ascii_lowercase().as_str() {
-                            "source" | "source_wins" | "theirs" => MergeStrategy::SourceWins,
-                            "target" | "target_wins" | "ours" => MergeStrategy::TargetWins,
-                            _ => MergeStrategy::AbortOnConflict,
-                        };
-                    } else {
-                        self.next();
-                    }
-                }
-                let _ = self.eat(&Token::RParen);
-            }
-            return Ok(Statement::MergeBranch {
-                source,
-                target,
-                strategy,
-            });
         }
         // Gracefully ignore harmless Postgres session/metadata commands
         if self.eat_kw("DEALLOCATE")
@@ -575,36 +504,6 @@ impl Parser {
                 if_not_exists,
                 template,
             });
-        }
-        if self.eat_kw("BRANCH") {
-            let if_not_exists = self.parse_if_not_exists()?;
-            let name = self.parse_ident()?;
-            let from = if self.eat_kw("FROM") {
-                Some(self.parse_ident()?)
-            } else {
-                None
-            };
-            let as_of = if self.eat_kw("AS") {
-                self.expect_kw("OF")?;
-                Some(self.parse_string_lit()?)
-            } else {
-                None
-            };
-            return Ok(Statement::CreateBranch {
-                name,
-                from,
-                as_of,
-                if_not_exists,
-            });
-        }
-        if self.eat_kw("SNAPSHOT") {
-            let name = self.parse_ident()?;
-            let from_branch = if self.eat_kw("FROM") || self.eat_kw("OF") || self.eat_kw("ON") {
-                Some(self.parse_ident()?)
-            } else {
-                None
-            };
-            return Ok(Statement::CreateSnapshot { name, from_branch });
         }
         let unique = self.eat_kw("UNIQUE");
         if self.eat_kw("INDEX") {
@@ -1223,16 +1122,6 @@ impl Parser {
                 if_exists,
             });
         }
-        if self.eat_kw("BRANCH") {
-            let if_exists = self.parse_if_exists()?;
-            let name = self.parse_ident()?;
-            return Ok(Statement::DropBranch { name, if_exists });
-        }
-        if self.eat_kw("SNAPSHOT") {
-            let if_exists = self.parse_if_exists()?;
-            let name = self.parse_ident()?;
-            return Ok(Statement::DropSnapshot { name, if_exists });
-        }
         Err(SqlError::syntax(format!(
             "unsupported DROP target {:?}",
             self.peek()
@@ -1392,18 +1281,11 @@ impl Parser {
                 let mut row = Vec::new();
                 if !matches!(self.peek(), Token::RParen) {
                     loop {
-                        if self.eat_kw("DEFAULT") {
-                            row.push(Expr::Function {
-                                name: "__kvist_default".into(),
-                                args: Vec::new(),
-                                distinct: false,
-                                over: None,
-                                filter: None,
-                                order_by: Vec::new(),
-                            });
+                        row.push(if self.eat_kw("DEFAULT") {
+                            Expr::Default
                         } else {
-                            row.push(self.parse_expr()?);
-                        }
+                            self.parse_expr()?
+                        });
                         if !self.eat(&Token::Comma) {
                             break;
                         }
@@ -2106,13 +1988,12 @@ impl Parser {
                 lateral,
             });
         }
-        // Native Git-for-Data: `users@feat`
-        let branch = if self.eat(&Token::At) {
-            Some(self.parse_ident()?)
-        } else {
-            None
-        };
-        // Native Git-for-Data: `AS OF '-5m'` (look ahead so `AS alias` still works!)
+        if matches!(self.peek(), Token::At) {
+            return Err(SqlError::feature_not_supported(
+                "table@branch is not available in SQL; connect to the other branch instead",
+            ));
+        }
+        // Time travel on this branch's own history: `AS OF '-5m'` (look ahead so `AS alias` still works!)
         let as_of = if self.is_kw("AS") && self.is_kw_at(1, "OF") {
             self.next();
             self.next();
@@ -2146,7 +2027,6 @@ impl Parser {
         Ok(TableFactor::Table {
             schema,
             name,
-            branch,
             as_of,
             alias,
         })

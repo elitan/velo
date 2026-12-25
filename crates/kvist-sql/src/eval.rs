@@ -301,6 +301,7 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
         }
         Expr::Function { name, args, .. } => eval_scalar_function(name, args, env),
         Expr::Wildcard => Err(SqlError::syntax("unexpected '*' in scalar expression")),
+        Expr::Default => Err(SqlError::syntax("DEFAULT is not allowed in this context")),
         Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => {
             Err(SqlError::internal("subquery must be evaluated by executor"))
         }

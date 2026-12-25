@@ -1192,6 +1192,7 @@ dependencies = [
 name = "kvist-db"
 version = "0.3.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "dashmap",
  "kvist-core",
@@ -1199,6 +1200,7 @@ dependencies = [
  "kvist-store",
  "kvist-wire",
  "libc",
+ "rand 0.9.5",
  "rust_decimal",
  "rustls",
  "serde",

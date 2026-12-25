@@ -1,15 +1,15 @@
 # KvistDB Reactive TypeScript & React SDK (`@kvist/live` + `@kvist/react`)
 
-Convex-grade whole-function reactivity, atomic commit snapshots, commit-aware optimistic updates, live UI time-travel scrubbing, and CoW branch preview — over standard PostgreSQL wire with **Kysely, Drizzle, raw `pg`, and tRPC**.
+Convex-grade whole-function reactivity, atomic commit snapshots, commit-aware optimistic updates, live UI time-travel scrubbing, and branch preview — over standard PostgreSQL wire with **Kysely, Drizzle, raw `pg`, and tRPC**.
 
 ## Architecture
 
 KvistDB exposes 4 lightweight SQL primitives over standard PostgreSQL wire protocol:
 
-- `SET [LOCAL] kvist.as_of_commit = <commit_id | 'latest'>` — pins every query in the transaction to one atomic `CommitId` snapshot and pins `NOW()` / `CURRENT_DATE` to that commit's DAG timestamp.
+- `SET [LOCAL] kvist.as_of_commit = <commit_id | 'latest'>` — pins every query in the transaction to one atomic `CommitId` snapshot and pins `NOW()` / `CURRENT_DATE` to that commit's timestamp. Only commits in the connection's own branch history are accepted.
 - `SET [LOCAL] kvist.track_reads = on` — accumulates all `PREFIX_ROW`, `PREFIX_IDX`, `PREFIX_FTS`, `PREFIX_GIN`, `PREFIX_VEC`, and `PREFIX_CAT_*` keys/ranges touched across all queries in the transaction.
 - `SELECT kvist_register_read_set($1)` / `kvist_unregister_read_set($1)` — registers the unioned `ReadSet` in KvistDB's in-memory matcher (returning key/range counts and any unindexed `fullTableScans`).
-- `LISTEN kvist_reactive` — pushes post-`fsync` invalidation batches `{ branch, commitId, invalidated, tables, ddl, resync }` only for subscriptions whose read data actually intersected the commit's writes.
+- `LISTEN kvist_reactive` — for the connection's own branch only, pushes post-`fsync` invalidation batches `{ branch, commitId, invalidated, tables, ddl, resync }` only for subscriptions whose read data actually intersected the commit's writes.
 
 ## Quick Start (Kysely + React)
 
@@ -73,10 +73,39 @@ export function Dashboard({ orgId }: { orgId: string }) {
 }
 ```
 
+## Branches
+
+A connection never leaves its branch, so the engine opens a separate connection pool for each one. Branches are listed and created outside SQL, over the same socket as the `kvistdb branch` commands:
+
+```ts
+import { createKvistLive, kvistdbBranches, kyselyAdapter, surviveLostConnections } from "@kvist/live";
+
+const branches = kvistdbBranches({ dataDir: "./kvistdb-data" }); // default: same as `kvistdb`
+
+export const kvistLive = createKvistLive({
+  runner: kyselyAdapter(db),
+  connectionString, // `kvistdb branch url main`
+  branches,
+  connect: (url) => {
+    // Node would otherwise exit when a branch is deleted while its pool is open.
+    const pool = surviveLostConnections(new Pool({ connectionString: url }));
+    return kyselyAdapter(new Kysely<Database>({ dialect: new PostgresDialect({ pool }) }));
+  },
+});
+
+const { branch } = await kvistLive.forkBranchAtCommit("agent_1", await kvistLive.currentCommit());
+await kvistLive.mutate((trx) => trx.deleteFrom("orders").execute(), { branch }); // main is untouched
+await kvistLive.deleteBranch(branch);
+```
+
+- The branch switcher, "fork" button and commit list in `KvistDevTools` need `branches` and `connect`. Without them the engine uses only the branch in `connectionString`.
+- `kvistdbBranches()` can open every branch. Keep it in your backend and give each agent only its own connection string (`branches.url("agent_1")`).
+- It needs `kvistdb` on the same machine. For another setup, pass your own object with the `KvistBranches` methods.
+
 ## ORM Adapters
 
 - **Kysely:** `kyselyAdapter(db)`
-- **Drizzle:** `drizzleAdapter(db, (sqlText, params) => ...)`
+- **Drizzle:** `drizzleAdapter(db, (sqlText, params) => ...)`. In `connect`, also pass `() => pool.end()` as the third argument.
 - **Raw `pg.Pool`:** `pgPoolAdapter(pool)`
 - **tRPC v11:** `toTrpcSubscription(kvistLive, queryDef, { input, auth, signal })`
 

@@ -1,4 +1,3 @@
-use kvist_store::MergeStrategy;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{DataType, Value};
@@ -113,9 +112,7 @@ pub enum Statement {
     Begin {
         isolation: Option<IsolationLevel>,
     },
-    BeginSpeculative,
     Commit,
-    CommitMerge,
     Rollback {
         to_savepoint: Option<String>,
     },
@@ -143,53 +140,6 @@ pub enum Statement {
         analyze: bool,
         inner: Box<Statement>,
     },
-    // ---- Native Git-for-Data SQL ----
-    CreateBranch {
-        name: String,
-        from: Option<String>,
-        as_of: Option<String>,
-        if_not_exists: bool,
-    },
-    DropBranch {
-        name: String,
-        if_exists: bool,
-    },
-    ResetBranch {
-        name: String,
-        target: Option<String>,
-    },
-    UseBranch {
-        name: String,
-    },
-    ShowBranches,
-    CreateSnapshot {
-        name: String,
-        from_branch: Option<String>,
-    },
-    DropSnapshot {
-        name: String,
-        if_exists: bool,
-    },
-    RestoreSnapshot {
-        name: String,
-        target_branch: Option<String>,
-    },
-    ShowSnapshots,
-    DiffBranch {
-        branch_a: String,
-        branch_b: String,
-        table: Option<String>,
-    },
-    MergeBranch {
-        source: String,
-        target: String,
-        strategy: MergeStrategy,
-    },
-    ShowCommits {
-        branch: Option<String>,
-        limit: Option<usize>,
-    },
-    /// Ephemeral/speculative branch check: no-op placeholder or explicit command.
     Empty,
 }
 
@@ -482,7 +432,6 @@ pub enum TableFactor {
     Table {
         schema: Option<String>,
         name: String,
-        branch: Option<String>,
         as_of: Option<String>,
         alias: Option<String>,
     },
@@ -665,4 +614,6 @@ pub enum Expr {
     },
     ArrayLiteral(Vec<Expr>),
     Wildcard,
+    /// `DEFAULT` as an `INSERT ... VALUES` cell. The executor treats the column as omitted.
+    Default,
 }

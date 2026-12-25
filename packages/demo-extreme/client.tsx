@@ -52,7 +52,7 @@ interface AgentRun {
   sector: Sector;
   stepsDone: number;
   maxSteps: number;
-  status: "running" | "ready_to_merge" | "merged" | "discarded";
+  status: "running" | "done";
   log: string[];
 }
 
@@ -725,8 +725,8 @@ function MissionControlApp() {
               </div>
               {agents.length === 0 ? (
                 <div className="hint">
-                  Spawn an agent to watch it edit a zero-copy branch live — then merge it into{" "}
-                  <code>main</code> in one commit.
+                  Spawn an agent to watch it edit its own branch live. <code>main</code> never changes, and
+                  the branch is gone when you delete it.
                 </div>
               ) : (
                 <div className="agents">
@@ -736,7 +736,7 @@ function MissionControlApp() {
                       <div key={a.branch} className={`agent-card ${a.status} ${viewing ? "viewing" : ""}`}>
                         <div className="agent-top">
                           <span className="agent-name" title={a.branch}>{a.branch}</span>
-                          <span className={`pill ${a.status}`}>{a.status.replace(/_/g, " ")}</span>
+                          <span className={`pill ${a.status}`}>{a.status}</span>
                         </div>
                         <div className="steps" aria-label={`${a.stepsDone} of ${a.maxSteps} steps`}>
                           {Array.from({ length: a.maxSteps }, (_, i) => (
@@ -751,22 +751,20 @@ function MissionControlApp() {
                           >
                             {viewing ? "Back to main" : "Preview live"}
                           </button>
-                          {a.status !== "merged" && a.status !== "discarded" && (
-                            <button
-                              type="button"
-                              className="btn btn-go"
-                              disabled={busy === `merge:${a.branch}`}
-                              onClick={() =>
-                                act(`merge:${a.branch}`, async () => {
-                                  await postJson("/api/agent/merge", { branch: a.branch });
-                                  dev.setBranch("main");
-                                  dev.refresh(80);
-                                })
-                              }
-                            >
-                              Merge → main
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={busy === `delete:${a.branch}`}
+                            onClick={() =>
+                              act(`delete:${a.branch}`, async () => {
+                                if (viewing) dev.setBranch("main");
+                                await postJson("/api/agent/delete", { branch: a.branch });
+                                dev.refresh(80);
+                              })
+                            }
+                          >
+                            Delete branch
+                          </button>
                         </div>
                         <div className="agent-log">
                           {a.log.slice(0, 3).map((line, i) => (

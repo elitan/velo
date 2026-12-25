@@ -213,12 +213,13 @@ pub struct RegisterSummary {
 }
 
 /// Concurrent in-memory registry of active reactive `ReadSet`s scoped to a `KvistStore`.
+///
+/// Subscription IDs are chosen by clients, so they are scoped to a branch: a client can never
+/// replace or remove another branch's subscription by reusing its ID.
 #[derive(Default)]
 pub struct ReactiveRegistry {
     /// `branch -> (sub_id -> ReadSet)`
     by_branch: RwLock<HashMap<String, HashMap<String, ReadSet>>>,
-    /// `sub_id -> branch` for O(1) unregister / branch rebind
-    id_to_branch: RwLock<HashMap<String, String>>,
 }
 
 impl ReactiveRegistry {
@@ -253,64 +254,55 @@ impl ReactiveRegistry {
             stale,
             head_commit,
         };
-        let branch = read_set.branch.clone();
 
-        let mut id_map = self.id_to_branch.write().unwrap();
-        if !id_map.contains_key(&id) && id_map.len() >= MAX_REACTIVE_SUBSCRIPTIONS {
+        let mut by_branch = self.by_branch.write().unwrap();
+        let exists = by_branch
+            .get(&read_set.branch)
+            .is_some_and(|subs| subs.contains_key(&id));
+        if !exists
+            && by_branch.values().map(HashMap::len).sum::<usize>() >= MAX_REACTIVE_SUBSCRIPTIONS
+        {
             return Err("reactive subscription limit reached for store");
         }
-        let mut by_branch = self.by_branch.write().unwrap();
-        if let Some(prev_branch) = id_map.insert(id.clone(), branch.clone())
-            && prev_branch != branch
-            && let Some(prev_map) = by_branch.get_mut(&prev_branch)
-        {
-            prev_map.remove(&id);
-            if prev_map.is_empty() {
-                by_branch.remove(&prev_branch);
-            }
-        }
-        by_branch.entry(branch).or_default().insert(id, read_set);
+        by_branch
+            .entry(read_set.branch.clone())
+            .or_default()
+            .insert(id, read_set);
         Ok(summary)
     }
 
-    /// Remove a single subscription ID. Returns `true` if it existed.
-    pub fn unregister(&self, id: &str) -> bool {
-        let mut id_map = self.id_to_branch.write().unwrap();
-        let Some(branch) = id_map.remove(id) else {
+    /// Remove one of `branch`'s subscriptions. Returns `true` if it existed.
+    pub fn unregister(&self, branch: &str, id: &str) -> bool {
+        let mut by_branch = self.by_branch.write().unwrap();
+        let Some(subs) = by_branch.get_mut(branch) else {
             return false;
         };
-        let mut by_branch = self.by_branch.write().unwrap();
-        if let Some(bmap) = by_branch.get_mut(&branch) {
-            bmap.remove(id);
-            if bmap.is_empty() {
-                by_branch.remove(&branch);
-            }
+        let existed = subs.remove(id).is_some();
+        if subs.is_empty() {
+            by_branch.remove(branch);
         }
-        true
+        existed
     }
 
-    /// Remove all subscriptions whose ID starts with `prefix` (useful when a backend server disconnects).
-    pub fn unregister_by_prefix(&self, prefix: &str) -> usize {
-        let mut id_map = self.id_to_branch.write().unwrap();
-        let to_remove: Vec<(String, String)> = id_map
-            .iter()
-            .filter(|(k, _)| k.starts_with(prefix))
-            .map(|(k, b)| (k.clone(), b.clone()))
-            .collect();
-        if to_remove.is_empty() {
-            return 0;
-        }
+    /// Remove `branch`'s subscriptions whose ID starts with `prefix` (useful when a backend
+    /// server disconnects).
+    pub fn unregister_by_prefix(&self, branch: &str, prefix: &str) -> usize {
         let mut by_branch = self.by_branch.write().unwrap();
-        for (id, branch) in &to_remove {
-            id_map.remove(id);
-            if let Some(bmap) = by_branch.get_mut(branch) {
-                bmap.remove(id);
-                if bmap.is_empty() {
-                    by_branch.remove(branch);
-                }
-            }
+        let Some(subs) = by_branch.get_mut(branch) else {
+            return 0;
+        };
+        let before = subs.len();
+        subs.retain(|id, _| !id.starts_with(prefix));
+        let removed = before - subs.len();
+        if subs.is_empty() {
+            by_branch.remove(branch);
         }
-        to_remove.len()
+        removed
+    }
+
+    /// Remove every subscription on a deleted branch.
+    pub fn remove_branch(&self, branch: &str) {
+        self.by_branch.write().unwrap().remove(branch);
     }
 
     /// Return all sorted subscription IDs on `event.branch` whose `ReadSet` intersects `event`.
@@ -329,7 +321,12 @@ impl ReactiveRegistry {
     }
 
     pub fn active_count(&self) -> usize {
-        self.id_to_branch.read().unwrap().len()
+        self.by_branch
+            .read()
+            .unwrap()
+            .values()
+            .map(HashMap::len)
+            .sum()
     }
 }
 
@@ -390,7 +387,15 @@ mod tests {
         };
         assert_eq!(reg.match_commit(&ev_merge), vec!["sub_a", "sub_b"]);
 
-        assert_eq!(reg.unregister_by_prefix("sub_"), 3);
+        // Another branch can neither replace nor remove these subscriptions.
+        reg.register("sub_a", ReadSet::new("exp", CommitId(10)));
+        assert_eq!(reg.match_commit(&ev_alice), vec!["sub_a"]);
+        assert!(!reg.unregister("exp", "sub_b"));
+        assert_eq!(reg.unregister_by_prefix("exp", "sub_"), 2);
+        assert_eq!(reg.match_commit(&ev_merge), vec!["sub_a", "sub_b"]);
+
+        assert!(reg.unregister("main", "sub_a"));
+        reg.remove_branch("main");
         assert_eq!(reg.active_count(), 0);
     }
 }
