@@ -13,6 +13,7 @@ pub fn rpc() -> Rpc<AppState> {
         .mutation("system.setupAdmin", procedures::setup_admin)
         .query("system.overview", procedures::overview)
         .query("system.auditLogs", procedures::audit_logs)
+        .query("system.auditActions", procedures::audit_actions)
         .mutation("system.gcOrphans", procedures::gc_orphans)
         .mutation("system.runBenchmark", procedures::run_benchmark)
 }

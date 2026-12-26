@@ -24,7 +24,7 @@ use crate::features::branches::list_branches_inner;
 use crate::features::snapshots::create_snapshot_inner;
 use crate::features::snapshots::types::CreateSnapshotInput;
 use crate::ops::{build_branch_route, is_default_project, log_branch_event};
-use crate::security::{record_audit, require_auth};
+use crate::security::{AuditScope, audit, require_auth};
 
 pub async fn ensure_backup_policy(db: &SqlitePool, project_id: Uuid) -> RpcResult<BackupPolicy> {
     if let Some(existing) = sqlx::query_as!(
@@ -138,8 +138,9 @@ pub async fn update_policy(
     if let Some(rt) = ctx.realtime() {
         rt.invalidate("backups");
     }
-    record_audit(
-        &ctx.state.db,
+    audit(
+        &ctx.state,
+        AuditScope::project(input.project_id),
         &actor,
         "backups.update_policy",
         &input.project_id.to_string(),
@@ -260,8 +261,9 @@ pub async fn list(ctx: Ctx<AppState>, input: ProjectBackupInput) -> RpcResult<Li
 pub async fn create(ctx: Ctx<AppState>, input: CreateBackupInput) -> RpcResult<CreateBackupOutput> {
     let actor = require_auth(&ctx).await?;
     let backup = create_backup_inner(&ctx.state, input).await?;
-    record_audit(
-        &ctx.state.db,
+    audit(
+        &ctx.state,
+        AuditScope::project(backup.project_id),
         &actor,
         "backups.create",
         &backup.name,
@@ -582,7 +584,15 @@ pub async fn delete(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Delet
     );
 
     if deleted {
-        record_audit(&ctx.state.db, &actor, "backups.delete", &backup.name, None).await;
+        audit(
+            &ctx.state,
+            AuditScope::project(backup.project_id),
+            &actor,
+            "backups.delete",
+            &backup.name,
+            None,
+        )
+        .await;
     }
 
     if let Some(rt) = ctx.realtime() {
@@ -941,8 +951,9 @@ pub async fn recover_from_backup(
         }
     };
 
-    record_audit(
-        &ctx.state.db,
+    audit(
+        &ctx.state,
+        &out.branch.branch,
         &actor,
         "backups.recover_from_backup",
         &out.branch.branch.slug,
@@ -1139,8 +1150,9 @@ pub async fn recover_pitr(
         }
     };
 
-    record_audit(
-        &ctx.state.db,
+    audit(
+        &ctx.state,
+        &out.branch.branch,
         &actor,
         "backups.recover_pitr",
         &out.branch.branch.slug,

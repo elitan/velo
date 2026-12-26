@@ -28,7 +28,7 @@ pub use error::{SqlError, SqlResult};
 pub use executor::{
     CompiledFor, PkUpdate, QueryResult, RowLockWait, Session, commit_touches_catalog,
 };
-pub use interrupt::Interrupt;
+pub use interrupt::{ClientWait, Interrupt, SESSION_TERMINATED};
 pub use interval::PgInterval;
 pub use merge::{
     SqlDiffRow, SqlMergeConflict, SqlMergeReport, compute_sql_diff, preview_sql_merge,

@@ -1,4 +1,4 @@
-import { useDeferredValue, useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import {
   ArchiveIcon,
   CameraIcon,
@@ -23,7 +23,7 @@ import { cn } from "@/lib/utils";
 import { CopyButton } from "./copy-button";
 import { MICRO_BAR_MAX_MS, MicroBar, Ms } from "./latency";
 import { PanelBoundary } from "./panel-boundary";
-import { matches } from "./search-list";
+import { Pager } from "./pager";
 import { Segmented } from "./segmented";
 import {
   clockTime,
@@ -43,6 +43,7 @@ import {
 } from "./stream";
 import { StreamSkeleton } from "./stream-skeleton";
 import { TimeAgo } from "./time";
+import { PAGE_SIZE, useUrlFilters, useUrlSearch } from "./use-url-filters";
 
 type Tone = { text: string; rail: string };
 const LIVE: Tone = { text: "text-live", rail: "bg-live" };
@@ -95,27 +96,14 @@ const EVENT_FILTERS: ReadonlyArray<{ value: EventFilter; label: string }> = [
   { value: "rewrites", label: "Merges & resets" },
 ];
 
-const FILTER_OF: Record<EventKind, Exclude<EventFilter, "all">> = {
-  created: "branches",
-  warm_promoted: "branches",
-  deleted: "branches",
-  password_rotated: "branches",
-  frozen: "compute",
-  thawed: "compute",
-  stopped: "compute",
-  cold_woken: "compute",
-  recovered: "branches",
-  snapshotted: "copies",
-  backed_up: "copies",
-  merged: "rewrites",
-  rolled_back: "rewrites",
-  reset: "rewrites",
-  restored: "rewrites",
+/** Every refined kind stays in the group of its base type. */
+const FILTER_TYPES: Record<EventFilter, BranchEventType[] | undefined> = {
+  all: undefined,
+  branches: ["created", "warm_promoted", "deleted", "password_rotated"],
+  compute: ["frozen", "thawed", "stopped", "cold_woken"],
+  copies: ["snapshotted"],
+  rewrites: ["merged", "rolled_back", "reset"],
 };
-
-/** The most the server returns in one call. */
-const PROJECT_LIMIT = 200;
-const BRANCH_LIMIT = 100;
 
 const HINTS: ReadonlyArray<[string, string]> = [
   ["↑↓", "move"],
@@ -160,47 +148,48 @@ function barScale(events: BranchEvent[]): number {
   return [1, 10].find((max) => slowest <= max) ?? MICRO_BAR_MAX_MS;
 }
 
-type Scope = { projectId: string } | { branchId: string };
+type Scope = { projectId?: string } | { branchId: string };
 
 /**
- * Branch operations newest first, grouped by day, with filters and search.
- * Pass a project for the whole project, or a branch for one branch's history.
+ * Branch operations newest first, grouped by day, with filters, search and pages.
+ * Pass a project, a branch for one branch's history, or nothing for everything.
  */
-export function EventStream({ scope }: { scope: Scope }) {
-  const [filter, setFilter] = useState<EventFilter>("all");
-  const [query, setQuery] = useState("");
-  const shownQuery = useDeferredValue(query.trim());
-  const showBranch = "projectId" in scope;
+export function EventStream({ scope, toolbar }: { scope: Scope; toolbar?: ReactNode }) {
+  const { params, set } = useUrlFilters();
+  const { text, setText, query, settling } = useUrlSearch();
+  const showBranch = !("branchId" in scope);
+  const filter = EVENT_FILTERS.find((f) => f.value === params.get("type"))?.value ?? "all";
 
   return (
     <StreamPanel
       toolbar={
         <>
+          {toolbar}
           <Segmented
             aria-label="Event type"
             value={filter}
             options={EVENT_FILTERS}
-            onChange={setFilter}
+            onChange={(next) => set({ type: next === "all" ? undefined : next })}
           />
           <StreamSearch
-            value={query}
-            onChange={setQuery}
+            value={text}
+            onChange={setText}
             label={showBranch ? "Search branch or event" : "Search events"}
             className="sm:ml-auto sm:max-w-72"
           />
         </>
       }
     >
+      <StreamProgress active={settling} />
       <PanelBoundary fallback={<StreamSkeleton />}>
         <EventRows
           scope={scope}
           showBranch={showBranch}
           filter={filter}
-          query={shownQuery}
-          stale={shownQuery !== query.trim()}
+          query={query}
           onClearFilters={() => {
-            setFilter("all");
-            setQuery("");
+            setText("");
+            set({ type: undefined, q: undefined });
           }}
         />
       </PanelBoundary>
@@ -213,21 +202,26 @@ function EventRows({
   showBranch,
   filter,
   query,
-  stale,
   onClearFilters,
 }: {
   scope: Scope;
   showBranch: boolean;
   filter: EventFilter;
   query: string;
-  stale: boolean;
   onClearFilters: () => void;
 }) {
-  const limit = showBranch ? PROJECT_LIMIT : BRANCH_LIMIT;
-  const { events } = api.branches.events.useQuery({ ...scope, limit });
+  const { offset } = useUrlFilters();
+  const { events, total } = api.branches.events.useQuery({
+    ...scope,
+    types: FILTER_TYPES[filter],
+    search: query || undefined,
+    limit: PAGE_SIZE,
+    offset,
+  });
   const { open, toggle } = useToggleSet();
+  const isFiltered = filter !== "all" || query !== "";
 
-  if (events.length === 0) {
+  if (total === 0 && !isFiltered) {
     return (
       <StreamEmpty>
         <HistoryIcon aria-hidden="true" className="size-5 opacity-60" />
@@ -240,34 +234,20 @@ function EventRows({
     );
   }
 
-  const shown = events.filter(
-    (event) =>
-      (filter === "all" || FILTER_OF[kindOf(event)] === filter) &&
-      matches(
-        query,
-        showBranch ? event.branchSlug : "",
-        EVENTS[kindOf(event)].label,
-        event.detail ?? "",
-        event.strategy ? strategyLabel(event.strategy) : "",
-      ),
-  );
-  const total =
-    events.length < limit ? plural(events.length, "event") : `the latest ${limit} events`;
   const scale = barScale(events);
-  const days = groupRuns(shown, (event) => dayLabel(new Date(event.createdAt)));
+  const days = groupRuns(events, (event) => dayLabel(new Date(event.createdAt)));
 
   return (
     <>
-      <StreamProgress active={stale} />
-      {shown.length === 0 ? (
+      {events.length === 0 ? (
         <StreamEmpty>
-          <p>Nothing in {total} matches.</p>
+          <p>{total === 0 ? "No event matches." : "There is nothing on this page."}</p>
           <Button type="button" variant="outline" size="sm" onClick={onClearFilters}>
-            Clear filters
+            {isFiltered ? "Clear filters" : "Show the newest"}
           </Button>
         </StreamEmpty>
       ) : (
-        <StreamBody label="Events, newest first" className="@container">
+        <StreamBody key={offset} label="Events, newest first" className="@container">
           {days.map((day) => (
             <DaySection key={day.key} label={day.key} count={plural(day.rows.length, "event")}>
               {day.rows.map((event) => (
@@ -286,9 +266,7 @@ function EventRows({
         </StreamBody>
       )}
       <StreamFooter>
-        <p role="status">
-          {shown.length === events.length ? total : `${shown.length} of ${total}`}
-        </p>
+        <Pager shown={events.length} total={total} noun="event" />
         <div className="flex items-center gap-4">
           <KeyHints hints={HINTS} />
           <p>Bars 0–{scale} ms</p>

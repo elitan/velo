@@ -1,11 +1,14 @@
+use chrono::{DateTime, Utc};
 use kvist_db::OrphanGcReport;
 use northstack::{Ctx, RpcError, RpcResult};
+use uuid::Uuid;
 
 use super::types::*;
 use crate::AppState;
-use crate::db::{AuditLog, Branch, BranchEvent};
+use crate::db::{Branch, BranchEvent};
 use crate::errors::map_kvist_err;
-use crate::security::{has_any_users, record_audit, require_auth, setup_first_admin};
+use crate::ops::search_words;
+use crate::security::{AuditScope, audit, has_any_users, require_auth, setup_first_admin};
 
 /// Public query so the frontend knows whether to show first-run admin setup, `/login`, or the dashboard.
 pub async fn auth_status(ctx: Ctx<AppState>, _input: ()) -> RpcResult<AuthStatusOutput> {
@@ -41,21 +44,69 @@ pub async fn audit_logs(
 ) -> RpcResult<ListAuditLogsOutput> {
     require_auth(&ctx).await?;
     let limit = input.limit.unwrap_or(50).clamp(1, 200);
+    let offset = input.offset.unwrap_or(0).max(0);
+    let action = input.action.filter(|a| !a.is_empty());
+    let words = search_words(input.search.as_deref());
     let logs = sqlx::query_as!(
-        AuditLog,
-        r#"SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT $1"#,
-        limit
+        AuditLogView,
+        r#"SELECT a.id AS "id!: Uuid", a.actor, a.action, a.target, a.detail,
+                  a.project_id AS "project_id: Uuid", p.name AS "project_name?",
+                  a.branch_id AS "branch_id: Uuid", b.slug AS "branch_slug?",
+                  a.created_at AS "created_at!: DateTime<Utc>"
+           FROM audit_logs a
+           LEFT JOIN projects p ON p.id = a.project_id
+           LEFT JOIN branches b ON b.id = a.branch_id
+           WHERE ($1 IS NULL OR a.project_id = $1)
+             AND ($2 IS NULL OR a.action = $2 OR (substr($2, -1) = '.' AND instr(a.action, $2) = 1))
+             AND NOT EXISTS (SELECT 1 FROM json_each($3) AS word
+                             WHERE instr(lower(concat_ws(' ', a.actor, a.action, replace(a.action, '_', ' '),
+                                                         a.target, a.detail)), word.value) = 0)
+           ORDER BY a.created_at DESC, a.id DESC LIMIT $4 OFFSET $5"#,
+        input.project_id,
+        action,
+        words,
+        limit,
+        offset
     )
     .fetch_all(&ctx.state.db)
     .await?;
-    Ok(ListAuditLogsOutput { logs })
+    let total = sqlx::query_scalar!(
+        r#"SELECT COUNT(*) AS "n!: i64" FROM audit_logs a
+           WHERE ($1 IS NULL OR a.project_id = $1)
+             AND ($2 IS NULL OR a.action = $2 OR (substr($2, -1) = '.' AND instr(a.action, $2) = 1))
+             AND NOT EXISTS (SELECT 1 FROM json_each($3) AS word
+                             WHERE instr(lower(concat_ws(' ', a.actor, a.action, replace(a.action, '_', ' '),
+                                                         a.target, a.detail)), word.value) = 0)"#,
+        input.project_id,
+        action,
+        words
+    )
+    .fetch_one(&ctx.state.db)
+    .await?;
+    Ok(ListAuditLogsOutput { logs, total })
+}
+
+/// What the audit log can be filtered by.
+pub async fn audit_actions(
+    ctx: Ctx<AppState>,
+    input: AuditActionsInput,
+) -> RpcResult<AuditActionsOutput> {
+    require_auth(&ctx).await?;
+    let actions = sqlx::query_scalar!(
+        r#"SELECT DISTINCT action FROM audit_logs WHERE ($1 IS NULL OR project_id = $1) ORDER BY action"#,
+        input.project_id
+    )
+    .fetch_all(&ctx.state.db)
+    .await?;
+    Ok(AuditActionsOutput { actions })
 }
 
 pub async fn gc_orphans(ctx: Ctx<AppState>, _input: ()) -> RpcResult<OrphanGcReport> {
     let actor = require_auth(&ctx).await?;
     let report = OrphanGcReport::default();
-    record_audit(
-        &ctx.state.db,
+    audit(
+        &ctx.state,
+        AuditScope::default(),
         &actor,
         "system.gc_orphans",
         "storage",

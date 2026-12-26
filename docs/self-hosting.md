@@ -154,6 +154,7 @@ Only an `admin` key without a project or prefix can create projects or call the 
   - *Upgrading from earlier versions:* Existing branches automatically receive a `v1` password on upgrade, so passwordless connection strings will be rejected until updated from the dashboard Connect card or `/api/v1/branches/{slug}/connection` (set `KVIST_DB_AUTH_DISABLED=1` only as a temporary local-dev opt-out).
 - **Crash-Safe Durability & Protected-Branch Guardrails:** KvistDB commits through a checksummed WAL with Early-Lock-Release group commit and dual-superblock atomic checkpoints (audited across 1M DST ops). Protected branches block deletes, resets, in-place restores, and unconfirmed mutating SQL in the SQL editor, recording an immutable trail in `audit_logs`.
 - **SHA-256 Verified CoW Backups & S3/R2 Page Tiering:** Immutable 4 KB page vaults record SHA-256 checksums, reject tampered backups on restore, and support off-site S3 / Cloudflare R2 replication via AWS SigV4 (`KVIST_S3_ACCESS_KEY_ID` / `KVIST_S3_SECRET_ACCESS_KEY`).
+- **Live Sessions, Query Statistics & Slow Query Log:** Every branch's **Monitoring** tab shows who is connected (and can cancel a query or end a session), the queries that take the most time, and the latest slow and failed ones. String and number values are replaced with `?` before anything is stored, and it all stays in memory: at most 256 queries and 256 log entries per branch, gone after a restart.
 - **Observability & Alerting:** Prometheus `/metrics`, deep `/api/v1/health`, and HMAC-SHA256 signed operational alert webhooks (`KVIST_ALERT_WEBHOOK_URL` / `KVIST_ALERT_WEBHOOK_SECRET`).
 
 ## Configuration
@@ -178,4 +179,5 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 | `KVIST_S3_ACCESS_KEY_ID` / `KVIST_S3_SECRET_ACCESS_KEY` | unset | Credentials for S3 / Cloudflare R2 / MinIO off-site backups & page tiering |
 | `KVIST_ALERT_WEBHOOK_URL` / `KVIST_ALERT_WEBHOOK_SECRET` | unset | Webhook endpoint & HMAC-SHA256 secret for operational alerts |
 | `METRICS_TOKEN` / `KVIST_PUBLIC_METRICS` | unset / `false` | Bearer token or public access for Prometheus `/metrics` |
+| `KVIST_SLOW_QUERY_MS` | `250` | Log queries that take at least this long (`0` logs all, `-1` logs only failed ones) |
 | `KVIST_IDLE_TIMEOUT_SECS` | `0` | Optional idle timeout to close branch wire listeners (`0` keeps them bound) |

@@ -1,8 +1,10 @@
-//! Neon-grade observability: live Postgres metrics, query performance (`pg_stat_statements`),
-//! structured Postgres logs, cross-branch Schema Diff, and per-branch Roles & Databases.
+//! Live sessions, query statistics, slow and failed queries, storage metrics, cross-branch Schema
+//! Diff, and per-branch Roles & Databases.
 
 mod procedures;
 pub mod types;
+
+pub use procedures::branch_metrics;
 
 use northstack::{Cron, Jobs, Rpc};
 
@@ -11,6 +13,12 @@ use crate::AppState;
 pub fn rpc() -> Rpc<AppState> {
     Rpc::new()
         .query("observability.metrics", procedures::metrics)
+        .query("observability.sessions", procedures::sessions)
+        .mutation("observability.cancelQuery", procedures::cancel_query)
+        .mutation(
+            "observability.terminateSession",
+            procedures::terminate_session,
+        )
         .query("observability.queryStats", procedures::query_stats)
         .mutation(
             "observability.resetQueryStats",

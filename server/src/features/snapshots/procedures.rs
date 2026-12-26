@@ -8,7 +8,7 @@ use crate::AppState;
 use crate::db::{Branch, BranchEventType, BranchStatus, Snapshot};
 use crate::errors::map_kvist_err;
 use crate::ops::log_branch_event;
-use crate::security::{record_audit, require_auth};
+use crate::security::{audit, require_auth};
 
 pub async fn list(ctx: Ctx<AppState>, input: ListSnapshotsInput) -> RpcResult<ListSnapshotsOutput> {
     require_auth(&ctx).await?;
@@ -47,8 +47,17 @@ pub async fn create(
     ctx: Ctx<AppState>,
     input: CreateSnapshotInput,
 ) -> RpcResult<CreateSnapshotOutput> {
-    require_auth(&ctx).await?;
+    let actor = require_auth(&ctx).await?;
     let out = create_snapshot_inner(&ctx.state, input).await?;
+    audit(
+        &ctx.state,
+        &out.snapshot,
+        &actor,
+        "snapshots.create",
+        &out.snapshot.name,
+        None,
+    )
+    .await;
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["snapshots", "branches", "system"]);
     }
@@ -134,14 +143,22 @@ pub async fn rollback(
     input: RollbackSnapshotInput,
 ) -> RpcResult<RollbackSnapshotOutput> {
     let actor = require_auth(&ctx).await?;
-    let target_id = input.branch_id;
     let snap_id = input.snapshot_id;
+    let target = sqlx::query_as!(
+        Branch,
+        r#"SELECT * FROM branches WHERE id = $1"#,
+        input.branch_id
+    )
+    .fetch_optional(&ctx.state.db)
+    .await?
+    .ok_or_else(|| RpcError::not_found("branch not found"))?;
     let out = rollback_snapshot_inner(&ctx.state, input).await?;
-    record_audit(
-        &ctx.state.db,
+    audit(
+        &ctx.state,
+        &target,
         &actor,
         "snapshots.rollback",
-        &target_id.to_string(),
+        &target.slug,
         Some(&format!("snapshot={snap_id}")),
     )
     .await;
@@ -271,7 +288,15 @@ pub async fn delete(ctx: Ctx<AppState>, input: SnapshotIdInput) -> RpcResult<Del
         > 0;
 
     if deleted {
-        record_audit(&ctx.state.db, &actor, "snapshots.delete", &snap.name, None).await;
+        audit(
+            &ctx.state,
+            &snap,
+            &actor,
+            "snapshots.delete",
+            &snap.name,
+            None,
+        )
+        .await;
     }
 
     if let Some(rt) = ctx.realtime() {

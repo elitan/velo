@@ -13,7 +13,7 @@ use crate::db::{
 };
 use crate::errors::map_kvist_err;
 use crate::ops::{build_branch_route, build_connection_info, is_default_project, log_branch_event};
-use crate::security::{record_audit, require_auth};
+use crate::security::{audit, require_auth};
 
 pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListProjectsOutput> {
     require_auth(&ctx).await?;
@@ -164,8 +164,9 @@ pub async fn create(
         input.wal_level.unwrap_or(ProjectWalLevel::Replica),
     )
     .await?;
-    record_audit(
-        &ctx.state.db,
+    audit(
+        &ctx.state,
+        &out.project,
         &actor,
         "projects.create",
         &out.project.slug,
@@ -507,7 +508,15 @@ pub async fn delete_project_inner(
     }
 
     if deleted {
-        record_audit(&state.db, actor, "projects.delete", &project.slug, None).await;
+        audit(
+            state,
+            &project,
+            actor,
+            "projects.delete",
+            &project.slug,
+            None,
+        )
+        .await;
     }
 
     // API keys limited to this project went with it.
@@ -539,8 +548,9 @@ pub async fn update_wal_level(
     .fetch_one(&ctx.state.db)
     .await?;
 
-    record_audit(
-        &ctx.state.db,
+    audit(
+        &ctx.state,
+        &updated,
         &actor,
         "projects.update_wal_level",
         &updated.slug,

@@ -55,6 +55,7 @@ export const api = {
     runSql: mutation("explorer.runSql"),
   },
   observability: {
+    cancelQuery: mutation("observability.cancelQuery"),
     createDatabase: mutation("observability.createDatabase"),
     createRole: mutation("observability.createRole"),
     deleteDatabase: mutation("observability.deleteDatabase"),
@@ -67,6 +68,8 @@ export const api = {
     resetQueryStats: mutation("observability.resetQueryStats"),
     resetRolePassword: mutation("observability.resetRolePassword"),
     schemaDiff: query("observability.schemaDiff"),
+    sessions: query("observability.sessions"),
+    terminateSession: mutation("observability.terminateSession"),
   },
   projects: {
     create: mutation("projects.create"),
@@ -82,6 +85,7 @@ export const api = {
     rollback: mutation("snapshots.rollback"),
   },
   system: {
+    auditActions: query("system.auditActions"),
     auditLogs: query("system.auditLogs"),
     authStatus: query("system.authStatus"),
     gcOrphans: mutation("system.gcOrphans"),

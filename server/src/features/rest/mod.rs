@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Json};
 use axum::routing::{MethodRouter, delete, get, patch, post};
 use chrono::{DateTime, Utc};
 use kvist_db::admin::OnConflict;
-use kvist_db::is_mutating_sql;
+use kvist_db::{MAX_LOG_ENTRIES, is_mutating_sql};
 use northstack::{ErrorCode, RpcError};
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
@@ -33,11 +33,12 @@ use crate::features::branches::{
 };
 use crate::features::explorer::run_sql_inner;
 use crate::features::explorer::types::RunSqlInput;
+use crate::features::observability::branch_metrics;
 use crate::features::projects::{create_project_inner, delete_project_inner};
 use crate::features::snapshots::create_snapshot_inner;
 use crate::features::snapshots::types::CreateSnapshotInput;
 use crate::ops::{build_connection_info, ensure_branch_running, is_default_project};
-use crate::security::{Principal, record_audit};
+use crate::security::{Principal, audit};
 
 type Route = (&'static str, String, MethodRouter<AppState>);
 
@@ -179,8 +180,9 @@ async fn create_project(
         body.wal_level.unwrap_or(ProjectWalLevel::Replica),
     )
     .await?;
-    record_audit(
-        &state.db,
+    audit(
+        &state,
+        &out.project,
         &caller.actor,
         "projects.create",
         &out.project.slug,
@@ -327,8 +329,9 @@ async fn new_branch(state: &AppState, caller: &Principal, body: RestCreateBranch
         },
     )
     .await?;
-    record_audit(
-        &state.db,
+    audit(
+        state,
+        &out.branch.branch,
         &caller.actor,
         "branches.create",
         &out.branch.branch.slug,
@@ -446,8 +449,9 @@ async fn delete_branch(
         other => other?,
     };
     if deleted {
-        record_audit(
-            &state.db,
+        audit(
+            &state,
+            &branch,
             &caller.actor,
             "branches.delete",
             &branch.slug,
@@ -515,8 +519,9 @@ async fn reset_branch(
     let (_, branch) = path.load(&state, &caller, ApiKeyRole::Write).await?;
     load_parent(&state, &caller, &branch).await?;
     let out = reset_branch_inner(&state, branch.id).await?;
-    record_audit(
-        &state.db,
+    audit(
+        &state,
+        &branch,
         &caller.actor,
         "branches.reset",
         &branch.slug,
@@ -569,8 +574,9 @@ async fn create_snapshot(
         },
     )
     .await?;
-    record_audit(
-        &state.db,
+    audit(
+        &state,
+        &branch,
         &caller.actor,
         "snapshots.create",
         &out.snapshot.name,
@@ -733,18 +739,7 @@ async fn get_metrics(
     path: BranchPath,
 ) -> RestResult {
     let (project, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
-    let branch_id = branch.id.to_string();
-    let active = state
-        .routes
-        .all_stats()
-        .into_iter()
-        .find(|s| s.branch_id == branch_id)
-        .map_or(0, |s| i64::from(s.active_connections));
-    let metrics = state.kvistdb.branch_observability(
-        &project.id.to_string(),
-        &project.default_database,
-        active,
-    )?;
+    let metrics = branch_metrics(&state, &branch, &project.default_database)?;
     Ok(Json(metrics).into_response())
 }
 
@@ -753,8 +748,13 @@ async fn get_logs(
     Caller(caller): Caller,
     path: BranchPath,
 ) -> RestResult {
-    path.load(&state, &caller, ApiKeyRole::Read).await?;
-    Ok(Json(json!({ "entries": [] })).into_response())
+    let (project, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
+    let entries = state.kvistdb.telemetry().query_log(
+        &project.id.to_string(),
+        &branch.id.to_string(),
+        MAX_LOG_ENTRIES,
+    );
+    Ok(Json(json!({ "entries": entries })).into_response())
 }
 
 async fn get_roles(

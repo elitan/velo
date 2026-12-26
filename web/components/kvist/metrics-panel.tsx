@@ -1,50 +1,51 @@
-import { api, type ActiveSession, type BranchObservability, type BranchView } from "northstack";
-import { Badge } from "@/components/ui/badge";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import { formatBytes, formatCount, formatMs, formatPercent, hidePasswords, plural } from "@/lib/format";
+import { api, type BranchObservability, type BranchView } from "northstack";
+import { formatBytes, formatCount, formatDateTime, formatPercent, plural } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { CopyButton } from "./copy-button";
 import { Section, Stat } from "./section";
-import { useLiveQuery } from "./use-live-query";
+import { TimeAgo } from "./time";
 
 const POLL_MS = 3_000;
 
-export function MetricsPanel({ view, database }: { view: BranchView; database: string }) {
-  const { data } = useLiveQuery(
-    api.observability.metrics,
-    { branchId: view.branch.id, database },
-    [view],
-    { pollMs: POLL_MS },
+/** The server stops counting commits here. */
+const MAX_COUNTED_COMMITS = 10_000;
+
+export function MetricsPanel({ view }: { view: BranchView }) {
+  const { id: branchId, projectId, slug } = view.branch;
+  const metrics = api.observability.metrics.useQuery(
+    { projectId, branchId },
+    { refetchInterval: POLL_MS },
   );
-  const sessions = data.sessions.filter((session) => !isOwnSession(session));
 
   return (
     <div className="flex flex-col gap-4">
       <div className="grid gap-4 lg:grid-cols-2">
-        <CacheHealth ratio={data.cacheHitRatio} />
-        <Connections metrics={data} ownCount={data.sessions.length - sessions.length} />
+        <Connections metrics={metrics} />
+        <CacheHealth ratio={metrics.cacheHitRatio} />
       </div>
-      <Counters metrics={data} />
       <Section
-        title="Active sessions"
-        description="Everyone connected right now, busiest first. This page's own connection is left out."
+        title="Work done"
+        description={
+          metrics.countersSince ? (
+            <>
+              By everyone connected to {slug} since{" "}
+              <time dateTime={metrics.countersSince}>{formatDateTime(metrics.countersSince)}</time>.
+            </>
+          ) : (
+            `Nobody has connected to ${slug} since Kvist started.`
+          )
+        }
       >
-        <Sessions sessions={sessions} />
+        <Counters metrics={metrics} />
+      </Section>
+      <Section
+        title="Storage"
+        description={`Branches share their pages, so sizes are for all of ${view.projectSlug}.`}
+      >
+        <Storage metrics={metrics} />
       </Section>
     </div>
   );
-}
-
-/** Reading metrics takes a connection of its own, which would always show up as one busy session. */
-function isOwnSession({ applicationName, query }: ActiveSession): boolean {
-  return applicationName === "" && /^SELECT\s+pid,\s+coalesce\(usename, ''\)/.test(query);
 }
 
 function cacheVerdict(ratio: number) {
@@ -61,7 +62,7 @@ function cacheVerdict(ratio: number) {
       label: "Fair",
       fill: "bg-warn",
       text: "text-warn",
-      hint: "Some reads go to disk. Normal right after a wake or a big scan.",
+      hint: "Some reads go to disk. Normal right after a restart or a big scan.",
     };
   }
   return {
@@ -72,7 +73,19 @@ function cacheVerdict(ratio: number) {
   };
 }
 
-function CacheHealth({ ratio }: { ratio: number }) {
+function CacheHealth({ ratio }: { ratio: number | null }) {
+  if (ratio === null) {
+    return (
+      <Section>
+        <div className="flex h-full flex-col gap-3 p-4">
+          <h3 className="text-xs text-muted-foreground">Cache hit ratio</h3>
+          <p className="text-sm text-muted-foreground">
+            Nothing has been read yet. The ratio shows up after the first query.
+          </p>
+        </div>
+      </Section>
+    );
+  }
   const { label, fill, text, hint } = cacheVerdict(ratio);
   return (
     <Section>
@@ -98,30 +111,40 @@ function CacheHealth({ ratio }: { ratio: number }) {
             style={{ width: `${Math.min(100, ratio)}%` }}
           />
         </div>
-        <p className="text-xs text-muted-foreground">{hint}</p>
+        <p className="text-xs text-muted-foreground">{hint} Counts the whole project.</p>
       </div>
     </Section>
   );
 }
 
-function Connections({ metrics, ownCount }: { metrics: BranchObservability; ownCount: number }) {
-  const active = Math.max(0, metrics.activeBackends - ownCount);
-  const idle = metrics.idleBackends;
-  const max = metrics.maxConnections;
+function Connections({ metrics }: { metrics: BranchObservability }) {
+  const { activeBackends, idleBackends, idleInTransactionBackends, maxConnections: max } = metrics;
   const used = [
-    { label: "active", count: active, dot: "bg-live" },
-    { label: "idle", count: idle, dot: "bg-idle" },
+    { label: "active", count: activeBackends, dot: "bg-live" },
+    { label: "idle in transaction", count: idleInTransactionBackends, dot: "bg-warn" },
+    { label: "idle", count: idleBackends, dot: "bg-idle" },
   ];
-  const free = { label: "free", count: Math.max(0, max - active - idle), dot: "bg-foreground/15" };
+  const open = activeBackends + idleBackends + idleInTransactionBackends;
+  const free = { label: "free", count: Math.max(0, max - open), dot: "bg-foreground/15" };
   return (
     <Section>
       <div className="flex h-full flex-col gap-3 p-4">
-        <h3 className="text-xs text-muted-foreground">Connections</h3>
+        <div className="flex items-baseline justify-between gap-2">
+          <h3 className="text-xs text-muted-foreground">Connections</h3>
+          <a
+            href="?tab=monitoring&view=sessions"
+            className="text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+          >
+            Show sessions
+          </a>
+        </div>
         <p className="flex items-baseline gap-2 tabular-nums">
-          <span className="text-2xl font-semibold tracking-tight">{active + idle}</span>
+          <span className="text-2xl font-semibold tracking-tight">{formatCount(open)}</span>
           <span className="text-xs text-muted-foreground">of {formatCount(max)} max</span>
           {metrics.waitingBackends > 0 ? (
-            <span className="text-xs text-warn">{metrics.waitingBackends} waiting</span>
+            <span className="text-xs text-warn">
+              {metrics.waitingBackends} waiting for a lock
+            </span>
           ) : null}
         </p>
         <div
@@ -151,114 +174,77 @@ function Connections({ metrics, ownCount }: { metrics: BranchObservability; ownC
   );
 }
 
+const STATS = "grid grid-cols-2 gap-px bg-border md:grid-cols-4";
+const count = (n: number) => <span className="tabular-nums">{formatCount(n)}</span>;
+
 function Counters({ metrics }: { metrics: BranchObservability }) {
-  const { xactCommit, xactRollback, deadlocks, tempBytes } = metrics;
+  const { xactCommit, xactRollback, deadlocks, conflicts } = metrics;
   const total = xactCommit + xactRollback;
-  const count = (n: number) => <span className="tabular-nums">{formatCount(n)}</span>;
   return (
-    <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border bg-border md:grid-cols-4">
+    <dl className={STATS}>
+      <Stat label="Transactions committed">{count(xactCommit)}</Stat>
       <Stat
-        label="Commits"
-        detail={
-          deadlocks > 0 ? (
-            <span className="text-warn">{plural(deadlocks, "deadlock")}</span>
-          ) : (
-            "No deadlocks"
-          )
-        }
-      >
-        {count(xactCommit)}
-      </Stat>
-      <Stat
-        label="Rollbacks"
+        label="Rolled back"
         detail={total > 0 ? `${formatPercent((xactRollback / total) * 100)} of transactions` : null}
       >
         {count(xactRollback)}
       </Stat>
       <Stat
-        label="Database size"
-        detail={tempBytes > 0 ? `${formatBytes(tempBytes)} spilled to temp files` : "No temp files"}
+        label="Failed queries"
+        detail={
+          <a
+            href="?tab=monitoring&view=logs"
+            className="underline-offset-2 hover:text-foreground hover:underline"
+          >
+            Show the latest
+          </a>
+        }
+      >
+        {count(metrics.errors)}
+      </Stat>
+      <Stat label="Write conflicts" detail={deadlocks > 0 ? plural(deadlocks, "deadlock") : "No deadlocks"}>
+        {count(conflicts)}
+      </Stat>
+      <Stat label="Rows returned">{count(metrics.tupFetched)}</Stat>
+      <Stat label="Rows inserted">{count(metrics.tupInserted)}</Stat>
+      <Stat label="Rows updated">{count(metrics.tupUpdated)}</Stat>
+      <Stat label="Rows deleted">{count(metrics.tupDeleted)}</Stat>
+    </dl>
+  );
+}
+
+function Storage({ metrics }: { metrics: BranchObservability }) {
+  const { commitCount, lastCommitAt } = metrics;
+  return (
+    <dl className={STATS}>
+      <Stat
+        label="Data file"
+        detail={metrics.freeBytes > 0 ? `${formatBytes(metrics.freeBytes)} free inside` : null}
       >
         <span className="tabular-nums">{formatBytes(metrics.databaseSizeBytes)}</span>
       </Stat>
-      <Stat
-        label="Current WAL LSN"
-        detail={metrics.inRecovery ? "Replaying, read only" : "Write position"}
-      >
+      <Stat label="Write-ahead log" detail="Since the last checkpoint">
+        <span className="tabular-nums">{formatBytes(metrics.walBytes)}</span>
+      </Stat>
+      <Stat label="Current WAL LSN" detail="Write position">
         <span className="-my-1.5 flex items-center gap-1 font-mono">
           {metrics.walLsn}
           <CopyButton value={metrics.walLsn} label="WAL LSN" />
         </span>
       </Stat>
-      <Stat label="Tuples inserted">{count(metrics.tupInserted)}</Stat>
-      <Stat label="Tuples updated">{count(metrics.tupUpdated)}</Stat>
-      <Stat label="Tuples deleted">{count(metrics.tupDeleted)}</Stat>
-      <Stat label="Tuples fetched">{count(metrics.tupFetched)}</Stat>
+      <Stat
+        label="Commits on this branch"
+        detail={
+          lastCommitAt ? (
+            <>
+              Last one <TimeAgo iso={lastCommitAt} />
+            </>
+          ) : null
+        }
+      >
+        {count(commitCount)}
+        {commitCount >= MAX_COUNTED_COMMITS ? "+" : ""}
+      </Stat>
     </dl>
-  );
-}
-
-function Sessions({ sessions }: { sessions: ActiveSession[] }) {
-  if (sessions.length === 0) {
-    return (
-      <p className="px-4 py-6 text-sm text-muted-foreground">
-        Nobody is connected. Sessions show up here as soon as a client connects.
-      </p>
-    );
-  }
-  return (
-    <Table>
-      <TableHeader>
-        <TableRow className="hover:bg-transparent [&>th]:text-xs [&>th]:font-normal [&>th]:text-muted-foreground">
-          <TableHead className="pl-4">State</TableHead>
-          <TableHead>Role</TableHead>
-          <TableHead className="hidden md:table-cell">Database</TableHead>
-          <TableHead className="hidden lg:table-cell">Client</TableHead>
-          <TableHead className="w-full">Query</TableHead>
-          <TableHead className="text-right">For</TableHead>
-          <TableHead className="hidden pr-4 text-right sm:table-cell">PID</TableHead>
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        {sessions.map((session) => (
-          <TableRow key={session.pid} className="[&>td]:text-xs">
-            <TableCell className="pl-4">
-              <SessionState state={session.state} />
-            </TableCell>
-            <TableCell className="font-mono">{session.username}</TableCell>
-            <TableCell className="hidden font-mono md:table-cell">{session.database}</TableCell>
-            <TableCell className="hidden text-muted-foreground lg:table-cell">
-              {session.applicationName || "–"}
-            </TableCell>
-            <TableCell className="w-full max-w-0">
-              <code className="block truncate font-mono" title={hidePasswords(session.query)}>
-                {hidePasswords(session.query).replace(/\s+/g, " ") || "–"}
-              </code>
-            </TableCell>
-            <TableCell className="text-right font-mono tabular-nums">
-              {formatMs(Math.max(0, session.durationMs))}
-            </TableCell>
-            <TableCell className="hidden pr-4 text-right font-mono text-muted-foreground tabular-nums sm:table-cell">
-              {session.pid}
-            </TableCell>
-          </TableRow>
-        ))}
-      </TableBody>
-    </Table>
-  );
-}
-
-function sessionTone(state: string): string {
-  // A transaction left open holds locks and blocks vacuum.
-  if (state.startsWith("idle in transaction")) return "border-warn/25 bg-warn/10 text-warn";
-  if (state === "active") return "border-live/25 bg-live/10 text-live";
-  return "text-muted-foreground";
-}
-
-function SessionState({ state }: { state: string }) {
-  return (
-    <Badge variant="outline" className={cn("font-normal", sessionTone(state))}>
-      {state}
-    </Badge>
   );
 }
