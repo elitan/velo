@@ -7,7 +7,7 @@ export type SqlRequest = {
   /** Set after the user agreed to change a protected branch. */
   confirmProtectedWrite?: boolean;
 };
-export type SqlOutput = { request: SqlRequest } & ({ result: QueryResult } | { error: string });
+export type SqlOutput = { request: SqlRequest } & ({ result: QueryResult } | { error: string; isRefused: boolean });
 type Session = {
   sql?: string;
   database?: string;

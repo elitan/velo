@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState, type CSSProperties } from "react";
 import { ChevronDownIcon, HistoryIcon, PlayIcon, RadioIcon } from "lucide-react";
-import { api, type BranchView, type QueryResult } from "northstack";
+import { api, RpcClientError, type BranchView, type QueryResult } from "northstack";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -107,7 +107,14 @@ export function SqlTab({ view }: { view: BranchView }) {
   function send(request: SqlRequest) {
     run.mutate(
       { branchId: branch.id, ...request },
-      { onError: (error) => show({ request, error: error.message }), onSettled: catchUp },
+      {
+        onError: (error) => {
+          // The server refuses to change a protected branch until the user agrees to it.
+          const isRefused = error instanceof RpcClientError && error.code === "FORBIDDEN";
+          show({ request, error: error.message, isRefused });
+        },
+        onSettled: catchUp,
+      },
     );
   }
 
@@ -277,7 +284,7 @@ export function SqlTab({ view }: { view: BranchView }) {
             live={live !== null}
             updates={updates}
             onConfirm={
-              needsConfirmation(output, branch)
+              "error" in output && output.isRefused
                 ? () => send({ ...output.request, confirmProtectedWrite: true })
                 : undefined
             }
@@ -406,12 +413,6 @@ function CommitPinSelect({
       </SelectContent>
     </Select>
   );
-}
-
-/** The server refuses to change a protected branch until the user agrees to it. */
-function needsConfirmation(output: SqlOutput, branch: BranchView["branch"]): boolean {
-  const { sql, confirmProtectedWrite } = output.request;
-  return "error" in output && branch.protected && !confirmProtectedWrite && !isReadOnly(sql);
 }
 
 type OutputProps = {
