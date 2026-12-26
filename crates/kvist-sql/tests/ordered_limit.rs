@@ -682,7 +682,7 @@ fn a_page_reads_about_as_many_rows_as_it_returns() {
     let (st, events) = with_events();
     let mut s = sess(&st);
     posts(&mut s);
-    for (sql, inside, outside) in [
+    let cases = [
         ("SELECT * FROM posts ORDER BY id DESC LIMIT 20", 2990, 2900),
         (
             "SELECT * FROM posts WHERE id < 2000 ORDER BY id DESC LIMIT 20",
@@ -695,14 +695,14 @@ fn a_page_reads_about_as_many_rows_as_it_returns() {
             100,
         ),
         ("SELECT * FROM posts WHERE status = 'live' LIMIT 20", 5, 100),
-    ] {
+    ];
+    for (i, (sql, inside, outside)) in cases.into_iter().enumerate() {
         track(&mut s, sql);
         let mut hits = |id: i32| {
             events.lock().unwrap().clear();
-            run(
-                &mut s,
-                &format!("UPDATE posts SET tags = NULL WHERE id = {id}"),
-            );
+            // Another value each time: a write that changes nothing is not reported.
+            let write = format!("UPDATE posts SET tags = ARRAY['{i}'] WHERE id = {id}");
+            run(&mut s, &write);
             let events = events.lock().unwrap();
             !st.reactive()
                 .match_commit(events.last().unwrap())

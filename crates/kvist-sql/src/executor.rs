@@ -60,6 +60,8 @@ mod fast;
 mod first_table;
 mod joins;
 mod levels;
+#[cfg(test)]
+mod netting_tests;
 mod ordered;
 #[cfg(test)]
 mod savepoint_tests;
@@ -2336,6 +2338,16 @@ impl Session {
                 None => wb.delete(k),
             };
         }
+        // Statements of a `READ COMMITTED` transaction may each have seen another commit. Then
+        // there is no single one that all of them are checked against.
+        if wb.len() > 1
+            && let Some(first) = tx.staged.first()
+            && tx.staged.iter().all(|ws| ws.has_same_base(first))
+        {
+            let changed_rows = tx.staged.iter().find(|ws| !ws.has_only_new_rows());
+            let ws = changed_rows.unwrap_or(first);
+            wb = ws.net_changes(wb, &self.interrupt)?;
+        }
         // Not under the write lock of the store.
         let read_ranges = tx.take_read_ranges();
         // Detects Write-Write (G0/P4) AND Read-Write anti-dependencies (G2-item) atomically with
@@ -2946,6 +2958,9 @@ impl Session {
         }
         let (snap, cat_ver) = self.statement_snapshot()?;
         let ws = WriteSet::new((snap, cat_ver), db_prefix, &batch, effects);
+        if batch.len() > 1 {
+            batch = ws.net_changes(batch, &self.interrupt)?;
+        }
         let mut locks = std::mem::take(&mut self.statement_locks);
         if !ws.is_locked_by(&locks) {
             // Never wait for a lock while holding others from an earlier attempt.
@@ -3318,6 +3333,7 @@ impl Session {
             return Err(columns::write_to_generated(&schema.columns[c]));
         }
         let mut effects = Effects::on(schema);
+        effects.only_new_rows = ins.on_conflict.is_none();
         let rules = self.row_rules(schema)?;
         let is_plain = ins.on_conflict.is_none()
             && ins.returning.is_empty()
