@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use kvist_core::{KvistError, Result};
 use rand::RngCore;
 use sha2::Sha256;
@@ -332,23 +332,18 @@ pub fn encode_pg_error(sqlstate: &str, message: &str) -> Vec<u8> {
     out
 }
 
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(msg);
-    let res = mac.finalize().into_bytes();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&res);
-    out
-}
-
+/// Takes exactly as long as `pbkdf2_sha256` in `kvist-wire`, see there.
 fn pbkdf2_sha256_dummy(password: &[u8], salt: &[u8], iterations: u32) {
-    let mut salt_block = Vec::with_capacity(salt.len() + 4);
-    salt_block.extend_from_slice(salt);
-    salt_block.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac_sha256(password, &salt_block);
+    let keyed = HmacSha256::new_from_slice(password).expect("HMAC accepts any key length");
+    let mut first = keyed.clone();
+    first.update(salt);
+    first.update(&1u32.to_be_bytes());
+    let mut u: [u8; 32] = first.finalize().into_bytes().into();
     let mut out = u;
     for _ in 1..iterations {
-        u = hmac_sha256(password, &u);
+        let mut round = keyed.clone();
+        round.update(&u);
+        u = round.finalize().into_bytes().into();
         for (o, b) in out.iter_mut().zip(u.iter()) {
             *o ^= *b;
         }

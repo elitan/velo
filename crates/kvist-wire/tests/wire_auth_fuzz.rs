@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
 use kvist_wire::{AuthMode, PgWireServer};
 use rand::prelude::*;
