@@ -66,16 +66,13 @@ function ChangesSummary({
   });
   useDiffSync(branch.projectId, branch, { id: parentId, slug: parentSlug });
   const tables = groupByTable(diff.rows);
-  const conflicts = diff.conflicts.length;
   return (
     <Section
       title={`Compared with ${parentSlug}`}
       description={
         tables.length === 0
           ? "Same tables, same rows."
-          : conflicts > 0
-            ? `${plural(conflicts, "conflict")} to resolve before you can merge.`
-            : "Can merge without conflicts."
+          : `${plural(tables.length, "table")} differ${tables.length === 1 ? "s" : ""}.`
       }
       actions={
         <Button variant="outline" size="sm" asChild>

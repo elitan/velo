@@ -282,24 +282,6 @@ fn branch_delta_push_pull_stays_consistent_across_interleaved_pushes() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn embedded_merge_branch_enforces_unique_constraints() {
-    let db = KvistDb::open_in_memory().unwrap();
-    db.execute("CREATE TABLE users (id INT PRIMARY KEY, email TEXT UNIQUE)")
-        .unwrap();
-    db.create_branch("feat", "main").unwrap();
-    db.execute_on("main", "INSERT INTO users VALUES (1, 'dup@example.com')")
-        .unwrap();
-    db.execute_on("feat", "INSERT INTO users VALUES (2, 'dup@example.com')")
-        .unwrap();
-
-    let res = db.merge_branch("feat", "main", kvist_store::MergeStrategy::AbortOnConflict);
-    assert!(
-        res.is_err(),
-        "embedded merge_branch must reject conflicting UNIQUE values"
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backup_archive_disaster_recovery_when_live_snapshot_is_missing() {
     let dir = temp_dir("bk-archive");

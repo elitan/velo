@@ -145,8 +145,7 @@ curl -X POST http://localhost:3000/api/v1/branches \
 | `GET` | `/api/v1/branches/{slug}/logs` | Latest slow and failed queries |
 | `GET` `POST` | `/api/v1/branches/{slug}/snapshots` | List or capture instant CoW snapshots |
 | `GET` | `/api/v1/branches/{slug}/schema-diff` | O(Δ) schema diff against the parent, or `?base=` |
-| `GET` | `/api/v1/branches/{slug}/data-diff` | Changed rows and merge conflicts against the parent, or `?base=` |
-| `POST` | `/api/v1/branches/{slug}/merge` | Merge into the parent, or a `target` |
+| `GET` | `/api/v1/branches/{slug}/data-diff` | Changed rows against the parent, or `?base=` |
 | `POST` | `/api/v1/branches/{slug}/query` | Run SQL |
 | `GET` | `/api/v1/branches/{slug}/metrics` | Live KvistDB CoW store metrics |
 | `GET` | `/api/v1/branches/{slug}/roles` | List roles |
@@ -174,7 +173,7 @@ Create keys in **API & Settings**. Each key has a role:
 | Role | Allows |
 |---|---|
 | `read` | See branches, without passwords, and run SQL that only reads |
-| `write` | Also create, change, merge, reset and delete branches, and get their connection strings |
+| `write` | Also create, change, reset and delete branches, and get their connection strings |
 | `admin` | Also change branch protection, and create and delete projects |
 
 You can limit a key further:

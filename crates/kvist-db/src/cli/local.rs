@@ -6,14 +6,9 @@ use std::time::Duration;
 use kvist_core::naming::normalize_slug;
 use serde::de::DeserializeOwned;
 
-use super::{Backend, Branch, Diff, Merged, rfc3339};
-use crate::admin::{
-    BranchCommand, BranchDetails, BranchEntry, DiffReply, OnConflict, send_command,
-};
-use crate::{
-    SchemaDiffResult, SqlMergeReport, WireQueryResult, check_syntax, execute_sql_url,
-    is_mutating_sql,
-};
+use super::{Backend, Branch, Diff, rfc3339};
+use crate::admin::{BranchCommand, BranchDetails, BranchEntry, DiffReply, send_command};
+use crate::{SchemaDiffResult, WireQueryResult, check_syntax, execute_sql_url, is_mutating_sql};
 
 const MAIN: &str = "main";
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -140,7 +135,6 @@ impl Backend for Local {
             base: reply.base,
             rows: reply.rows.into_iter().map(Into::into).collect(),
             truncated: reply.truncated,
-            conflicts: reply.conflicts.into_iter().map(Into::into).collect(),
         })
     }
 
@@ -148,27 +142,6 @@ impl Backend for Local {
         self.send(&BranchCommand::SchemaDiff {
             name: name.into(),
             base: base.unwrap_or(MAIN).into(),
-        })
-    }
-
-    fn merge(
-        &self,
-        name: &str,
-        into: Option<&str>,
-        strategy: OnConflict,
-        _confirm_protected: bool,
-    ) -> Result<Merged, String> {
-        let into = into.unwrap_or(MAIN);
-        let report: SqlMergeReport = self.send(&BranchCommand::Merge {
-            source: name.into(),
-            target: into.into(),
-            on_conflict: strategy,
-        })?;
-        Ok(Merged {
-            name: name.into(),
-            into: into.into(),
-            applied: report.applied as u64,
-            conflicts: report.conflicts.into_iter().map(Into::into).collect(),
         })
     }
 

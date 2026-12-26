@@ -140,7 +140,7 @@ function NativeEngine() {
         {[
           ["No data is copied", "A new branch points at its parent's commit. Pages are copied one at a time, when you change them."],
           ["No process to start", "Every branch runs inside Kvist itself, so there is no database server to boot or keep warm."],
-          ["Only changes are read", "Comparing and merging skip every page two branches still share, however big the database is."],
+          ["Only changes are read", "A comparison skips every page two branches still share, however big the database is."],
         ].map(([term, detail]) => (
           <div key={term} className="bg-card px-4 py-3">
             <dt className="text-sm font-medium">{term}</dt>

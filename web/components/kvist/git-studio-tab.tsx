@@ -1,7 +1,5 @@
-import { useMemo, useState } from "react";
-import { ArrowRightIcon, GitMergeIcon } from "lucide-react";
-import { api, navigate, type BranchListItem, type BranchView, type DataDiffOutput } from "northstack";
-import { toast } from "sonner";
+import { useMemo } from "react";
+import { api, navigate, type BranchListItem, type BranchView } from "northstack";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -11,14 +9,12 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { groupByTable } from "@/lib/data-diff";
-import { formatMs, plural } from "@/lib/format";
+import { plural } from "@/lib/format";
 import { CommitGraph } from "./commit-graph";
-import { ConfirmDialog } from "./confirm-dialog";
-import { ChangeCounts, ConflictList, TableDiffs, type Side } from "./data-diff";
+import { ChangeCounts, TableDiffs } from "./data-diff";
 import { Ms } from "./latency";
 import { PanelBoundary, SkeletonRows } from "./panel-boundary";
 import { Section } from "./section";
-import { Segmented } from "./segmented";
 import { StatusDot } from "./status";
 import { useAllBranches } from "./use-active-project";
 import { useCommitListSync, useDiffSync, useIsNativeEngine } from "./use-native-engine";
@@ -30,7 +26,7 @@ export function GitStudioTab({ view, location }: { view: BranchView; location: {
       <Section>
         <div className="flex flex-col items-start gap-3 p-6">
           <div>
-            <h2 className="text-sm font-medium">Row diffs and merges need the KvistDB engine</h2>
+            <h2 className="text-sm font-medium">Row diffs need the KvistDB engine</h2>
             <p className="mt-1 max-w-prose text-sm text-muted-foreground">
               This server does not expose a commit history to compare. Comparing schemas still works.
             </p>
@@ -69,12 +65,12 @@ function Studio({ view, into }: { view: BranchView; into?: string }) {
               Changes on {branch.slug} compared with {target.branch.slug}
             </h2>
             <span className="truncate font-medium">{branch.name}</span>
-            <ArrowRightIcon aria-label="into" className="size-3.5 text-muted-foreground" />
+            <span className="text-muted-foreground">compared with</span>
             <Select
               value={target.branch.id}
               onValueChange={(id) => navigate(`?tab=git-studio&into=${id}`, { replace: true })}
             >
-              <SelectTrigger size="sm" aria-label="Merge into" className="max-w-64 min-w-40">
+              <SelectTrigger size="sm" aria-label="Compare with" className="max-w-64 min-w-40">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent position="popper">
@@ -100,10 +96,10 @@ function Studio({ view, into }: { view: BranchView; into?: string }) {
       ) : (
         <Section>
           <div className="p-6">
-            <h2 className="text-sm font-medium">Nothing to merge with yet</h2>
+            <h2 className="text-sm font-medium">Nothing to compare with yet</h2>
             <p className="mt-1 max-w-prose text-sm text-muted-foreground">
               {branch.slug} is the only branch in this project. Branch from it, change some data, and
-              review the difference here before you merge it back.
+              review the difference here.
             </p>
           </div>
         </Section>
@@ -127,7 +123,6 @@ function Changes({ source, target }: { source: BranchView; target: BranchListIte
     targetBranchId: target.branch.id,
   });
   const tables = useMemo(() => groupByTable(diff.rows), [diff.rows]);
-  const [keep, setKeep] = useState<Side | null>(null);
   const from = source.branch.slug;
   const to = target.branch.slug;
 
@@ -142,144 +137,24 @@ function Changes({ source, target }: { source: BranchView; target: BranchListIte
     );
   }
 
-  const conflictCount = diff.conflicts.length;
   const sum = (kind: "added" | "removed" | "modified") =>
     tables.reduce((total, table) => total + table[kind], 0);
 
   return (
     <>
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 border-b px-4 py-3">
-        <div className="min-w-0">
-          <p className="flex flex-wrap items-center gap-x-3 text-sm">
-            {plural(tables.length, "table")} differ{tables.length === 1 ? "s" : ""}
-            <ChangeCounts added={sum("added")} removed={sum("removed")} modified={sum("modified")} />
-            <span className="text-xs text-muted-foreground">
-              Compared in <Ms value={diff.durationMs} />
-            </span>
-          </p>
-          <p className="mt-0.5 max-w-prose text-xs text-muted-foreground">
-            How {from} looks next to {to} right now. A merge only carries over what changed on {from}.
-          </p>
-        </div>
-        <MergeButton source={source} target={target} diff={diff} keep={keep} />
+      <div className="border-b px-4 py-3">
+        <p className="flex flex-wrap items-center gap-x-3 text-sm">
+          {plural(tables.length, "table")} differ{tables.length === 1 ? "s" : ""}
+          <ChangeCounts added={sum("added")} removed={sum("removed")} modified={sum("modified")} />
+          <span className="text-xs text-muted-foreground">
+            Compared in <Ms value={diff.durationMs} />
+          </span>
+        </p>
+        <p className="mt-0.5 max-w-prose text-xs text-muted-foreground">
+          How {from} looks next to {to} right now.
+        </p>
       </div>
-      {conflictCount > 0 ? (
-        <section className="border-b border-l-2 border-l-warn bg-warn/[0.04] px-4 py-3">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-            <div>
-              <h3 id="conflicts" className="text-sm font-medium">
-                {plural(conflictCount, "conflict")}
-              </h3>
-              <p className="text-xs text-muted-foreground">
-                Both branches changed the same data. Choose which side to keep.
-              </p>
-            </div>
-            <Segmented<Side>
-              aria-labelledby="conflicts"
-              value={keep ?? ("" as Side)}
-              onChange={setKeep}
-              options={[
-                { value: "target", label: `Keep ${to}` },
-                { value: "source", label: `Keep ${from}` },
-              ]}
-            />
-          </div>
-          <ConflictList
-            conflicts={diff.conflicts}
-            sourceSlug={from}
-            targetSlug={to}
-            keep={keep}
-          />
-        </section>
-      ) : null}
       <TableDiffs tables={tables} diff={diff} />
     </>
-  );
-}
-
-function MergeButton({
-  source,
-  target,
-  diff,
-  keep,
-}: {
-  source: BranchView;
-  target: BranchListItem;
-  diff: DataDiffOutput;
-  keep: Side | null;
-}) {
-  const [confirming, setConfirming] = useState(false);
-  const from = source.branch.slug;
-  const to = target.branch.slug;
-  const hasConflicts = diff.conflicts.length > 0;
-  const isUndecided = hasConflicts && keep === null;
-  const merge = api.branches.merge.useMutation({
-    onSuccess: (result) => {
-      setConfirming(false);
-      const automatic = result.schemaMerges + result.columnMerges;
-      toast.success(`Merged ${from} into ${to} in ${formatMs(result.durationMs)}`, {
-        description: [
-          `${plural(result.applied, "change")} in commit #${result.newCommit}`,
-          automatic > 0 ? `${automatic} combined automatically` : "",
-        ]
-          .filter(Boolean)
-          .join(", "),
-        action: { label: `Open ${to}`, onClick: () => navigate(`/branches/${target.branch.id}`) },
-      });
-    },
-  });
-
-  return (
-    <div className="flex items-center gap-3">
-      <span className="text-xs text-muted-foreground">
-        {isUndecided ? "Resolve the conflicts first" : hasConflicts ? null : "No conflicts"}
-      </span>
-      <Button
-        size="sm"
-        disabled={isUndecided}
-        onClick={() => {
-          merge.reset();
-          setConfirming(true);
-        }}
-      >
-        <GitMergeIcon />
-        Merge into {to}
-      </Button>
-      <ConfirmDialog
-        open={confirming}
-        onOpenChange={setConfirming}
-        title={`Merge ${from} into ${to}?`}
-        description={
-          <>
-            <p>
-              Everything that changed on {from} is written to {to} as one commit. {from} stays as it
-              is.
-            </p>
-            {hasConflicts ? (
-              <p>
-                {plural(diff.conflicts.length, "conflict")} resolved by keeping{" "}
-                {keep === "source" ? from : to}.
-              </p>
-            ) : null}
-            {target.branch.protected ? <p>{to} is a protected branch.</p> : null}
-            <p>Capture a snapshot of {to} first if you may want to undo this.</p>
-          </>
-        }
-        confirmLabel={`Merge into ${to}`}
-        pendingLabel="Merging…"
-        pending={merge.isPending}
-        error={merge.error?.message}
-        onConfirm={() =>
-          merge.mutate({
-            sourceBranchId: source.branch.id,
-            targetBranchId: target.branch.id,
-            // Without a choice, stop if a conflict appeared since the diff was read.
-            strategy: hasConflicts && keep ? keep : "abort",
-            // The dialog said so. If it became protected since then, the server refuses.
-            confirmProtectedWrite: target.branch.protected,
-          })
-        }
-      />
-    </div>
   );
 }

@@ -10,7 +10,7 @@ flowchart LR
   Server --> Manager["kvist-db\nMulti-project Manager · Backup archives\nCommit Hooks"]
   Wire --> Sql["kvist-sql\nPratt Parser · Compiled PK Fast Path\nParallel + NEON Vectorized Executor\nREAD COMMITTED + 8/8 SSI · FTS/HNSW"]
   Manager --> Sql
-  Sql --> Store["kvist-store\n4 KB Slotted CoW B+Tree · 64-Shard Cache\nELR WAL Group Commit · Dual Superblock\n64-bit Commit/Branch DAG · O(Δ) Diff/Merge"]
+  Sql --> Store["kvist-store\n4 KB Slotted CoW B+Tree · 64-Shard Cache\nELR WAL Group Commit · Dual Superblock\n64-bit Commit/Branch DAG · O(Δ) Diff"]
 ```
 
 This is the full server. The standalone `kvistdb` has no proxy and no dashboard: clients connect straight to `kvist-wire`, and the `kvistdb branch` commands use a Unix socket in the data folder.
@@ -38,7 +38,7 @@ These parts of `kvist-db` have no setting in `kvistdb` or the full server. You c
 
 | Path | Responsibility |
 |---|---|
-| `crates/kvist-store` | 4 KB slotted CoW B+Tree, overflow pages, O(N) bulk loader, 64-shard `PageCache`, Early-Lock-Release WAL group commit, dual-superblock checkpoints, background writeback, 64-bit Commit/Branch DAG, epoch GC, O(Δ) diff & 3-way merge, `StorageIo` trait + DST crash simulator |
+| `crates/kvist-store` | 4 KB slotted CoW B+Tree, overflow pages, O(N) bulk loader, 64-shard `PageCache`, Early-Lock-Release WAL group commit, dual-superblock checkpoints, background writeback, 64-bit Commit/Branch DAG, epoch GC, O(Δ) diff, `StorageIo` trait + DST crash simulator |
 | `crates/kvist-sql` | Hand-rolled Postgres lexer/Pratt parser, versioned catalog, virtual `pg_catalog`/`information_schema`, cost-based planner, compiled OLTP fast path, parallel + ARM NEON vectorized executor, `READ COMMITTED` EvalPlanQual + 8/8 Serializable SSI, sequences, `COPY` formats, JSONB GIN, `tsvector`/`tsquery`, BM25 FTS, HNSW vector & RRF |
 | `crates/kvist-wire` | Hand-rolled PostgreSQL Wire Protocol v3 server (Simple + Extended Query, Binary & Text codecs, `COPY`, structured error fields, SCRAM-SHA-256, `rustls` TLS, async `LISTEN`/`NOTIFY`, live sessions and query statistics) |
 | `crates/kvist-db` | Standalone `kvistdb` server, branch commands (local, or remote through the REST API) and MCP server, embeddable Rust library API (`kvist_db::open`), `KvistDbManager`, PG-wire client helpers, pure-Rust HTTPS AWS SigV4 S3/R2 4 KB page tiering, and TCP CoW read replicas and change data capture (library API) |

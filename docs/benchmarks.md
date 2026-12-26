@@ -20,7 +20,7 @@ Measured on an Apple M5 (10 cores, macOS) with PostgreSQL 18.6 on the same machi
 
 Both engines returned identical results for all five TPC-H queries.
 
-With 10,000 rows and 25 changed, a diff took 33 µs and a merge 0.12 ms. These and the branch time are measured inside the process.
+With 10,000 rows and 25 changed, a diff took 33 µs. This and the branch time are measured inside the process.
 
 Running `kvistdb branch create` takes about 2.5 ms, including starting the command. Creating 1,000 branches of a 100,000-row database, one request at a time, took 59 ms. Disk use grew by about 1 MB and server memory by about 0.4 MB.
 

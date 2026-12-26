@@ -16,7 +16,6 @@ kvistdb branch create test_1 --ttl 2h          # deletes itself after two hours
 kvistdb branch list
 kvistdb branch info agent_1                    # when it was created and expires
 kvistdb branch diff agent_1                    # what changed compared to main
-kvistdb branch merge agent_1                   # merge into main
 kvistdb branch url agent_1                     # print the connection string again
 kvistdb branch reset agent_1                   # a fresh copy of main
 kvistdb branch delete agent_1
@@ -33,9 +32,9 @@ kvistdb branch reset main --from before
 
 The commands find the server through its data folder. They use `./kvistdb-data` if it exists, and `~/.kvist/data` otherwise. Pass `--data-dir` if yours is somewhere else.
 
-`diff` compares with `main`, or with another branch if you pass `--base`. `merge` changes `main`, or the branch you pass with `--into`.
+`diff` compares with `main`, or with another branch if you pass `--base`.
 
-A merge that conflicts changes nothing. Choose a side with `--strategy source` (the branch you merge) or `--strategy target`.
+Branches don't merge back. To bring a schema change to `main`, run the same migration there, and check with `diff` that nothing else differs.
 
 ## Run a command on a branch
 
@@ -84,9 +83,8 @@ kvistdb branch create agent_1 --ttl 2h
 
 Set `KVIST_PROJECT` or pass `--project` to choose a project. You can also pass `--url` and `--api-key`, but other users of the machine can see a key in the command line. A few things differ:
 
-- `reset`, `diff` and `merge` use the branch's parent instead of `main` by default, and `reset` only works with the parent.
+- `reset` and `diff` use the branch's parent instead of `main` by default, and `reset` only works with the parent.
 - A branch doesn't expire while it is protected or has child branches.
-- Merging into a protected branch, which `main` is by default, needs `--confirm-protected`.
 - Time limits are checked once a minute, not every second.
 - `--data-dir` always means a local `kvistdb`, also when `KVIST_URL` is set.
 
@@ -117,4 +115,4 @@ Start the server with `--no-password` to turn passwords off. Every client that c
 
 ## The full server
 
-The [full Kvist server](self-hosting.md) also manages branches through its dashboard and REST API, using the same per-branch SCRAM-SHA-256 password and permanent branch ID isolation model (plus password rotation from the dashboard or `POST /api/v1/branches/{slug}/rotate-password`). The dashboard can also compare and merge branches.
+The [full Kvist server](self-hosting.md) also manages branches through its dashboard and REST API, using the same per-branch SCRAM-SHA-256 password and permanent branch ID isolation model (plus password rotation from the dashboard or `POST /api/v1/branches/{slug}/rotate-password`). The dashboard can also compare branches.

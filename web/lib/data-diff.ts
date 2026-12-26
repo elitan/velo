@@ -1,4 +1,4 @@
-import type { DataDiffRowView, MergeConflictView } from "northstack";
+import type { DataDiffRowView } from "northstack";
 
 type Fields = Record<string, unknown>;
 
@@ -136,35 +136,4 @@ export function groupByTable(rows: DataDiffRowView[]): TableDiff[] {
     table.rows.push({ kind, key: rowKey(parseFields(row.newValue ?? row.oldValue)), fields });
   }
   return [...tables.values()];
-}
-
-export type ConflictField = {
-  name: string;
-  base: string | null;
-  target: string | null;
-  source: string | null;
-};
-
-/** The fields both sides changed, or null when a side deleted the row or it can't be read as one. */
-export function conflictFields(conflict: MergeConflictView): ConflictField[] | null {
-  const base = parseFields(conflict.baseValue);
-  const target = parseFields(conflict.targetValue);
-  const source = parseFields(conflict.sourceValue);
-  if (!target || !source) return null;
-  const fields = fieldNames(target, source)
-    .map((name) => ({
-      name,
-      base: show(field(base, name)),
-      target: show(field(target, name)),
-      source: show(field(source, name)),
-    }))
-    .filter((field) => field.target !== field.source);
-  return fields.length > 0 ? fields : null;
-}
-
-export function conflictKey(conflict: MergeConflictView): string {
-  return (
-    rowKey(parseFields(conflict.targetValue ?? conflict.sourceValue ?? conflict.baseValue)) ??
-    conflict.keyDesc
-  );
 }

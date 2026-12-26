@@ -8,8 +8,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::{Backend, Branch, Conflict, Diff, DiffRow, Merged, rfc3339, without_secrets};
-use crate::admin::OnConflict;
+use super::{Backend, Branch, Diff, DiffRow, rfc3339, without_secrets};
 use crate::http;
 use crate::{SchemaDiffResult, WireQueryResult};
 
@@ -105,13 +104,6 @@ struct DiffReply {
     target_slug: String,
     rows: Vec<DiffRow>,
     truncated: bool,
-    conflicts: Vec<Conflict>,
-}
-
-#[derive(Deserialize)]
-struct MergeReply {
-    applied: u64,
-    conflicts: Vec<Conflict>,
 }
 
 #[derive(Deserialize)]
@@ -360,47 +352,11 @@ impl Backend for Remote {
             base: reply.target_slug,
             rows: reply.rows,
             truncated: reply.truncated,
-            conflicts: reply.conflicts,
         })
     }
 
     fn schema_diff(&self, name: &str, base: Option<&str>) -> Result<SchemaDiffResult, String> {
         Ok(self.call("GET", &self.compare(name, "/schema-diff", base), None)?)
-    }
-
-    fn merge(
-        &self,
-        name: &str,
-        into: Option<&str>,
-        strategy: OnConflict,
-        confirm_protected: bool,
-    ) -> Result<Merged, String> {
-        let into = match into {
-            Some(into) => slug(into),
-            None => self
-                .info(name)?
-                .parent
-                .ok_or_else(|| format!("{name} has no parent; pass a branch with --into"))?,
-        };
-        let body = json!({
-            "target": into,
-            "strategy": strategy,
-            "confirmProtectedWrite": confirm_protected,
-        });
-        let reply: MergeReply = self
-            .call("POST", &self.one(name, "/merge"), Some(body))
-            .map_err(|f| match f.status {
-                Some(403) if f.message.contains("confirmProtectedWrite") => {
-                    format!("{into} is protected; pass --confirm-protected to merge into it")
-                }
-                _ => f.message,
-            })?;
-        Ok(Merged {
-            name: slug(name),
-            into,
-            applied: reply.applied,
-            conflicts: reply.conflicts,
-        })
     }
 
     fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, String> {

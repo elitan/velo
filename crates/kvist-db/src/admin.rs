@@ -20,10 +20,9 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use kvist_core::naming::normalize_slug;
-use kvist_sql::commit_touches_catalog;
 use kvist_sql::types::parse_as_of_timestamp_ms;
-use kvist_sql::{SqlDiffRow, SqlMergeConflict};
-use kvist_store::{BranchInfo, CommitId, KvistStore, MergeStrategy, StoreError};
+use kvist_sql::{SqlDiffRow, commit_touches_catalog};
+use kvist_store::{BranchInfo, CommitId, KvistStore, StoreError};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -102,33 +101,6 @@ pub enum BranchCommand {
         name: String,
         base: String,
     },
-    Merge {
-        source: String,
-        target: String,
-        #[serde(default)]
-        on_conflict: OnConflict,
-    },
-}
-
-/// Which side of a merge wins when both branches changed the same thing.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OnConflict {
-    /// Change nothing and report the conflict.
-    #[default]
-    Abort,
-    Source,
-    Target,
-}
-
-impl From<OnConflict> for MergeStrategy {
-    fn from(v: OnConflict) -> Self {
-        match v {
-            OnConflict::Abort => Self::AbortOnConflict,
-            OnConflict::Source => Self::SourceWins,
-            OnConflict::Target => Self::TargetWins,
-        }
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -175,8 +147,6 @@ pub struct DiffReply {
     pub name: String,
     pub rows: Vec<SqlDiffRow>,
     pub truncated: bool,
-    /// What a merge of `name` into `base` would conflict on.
-    pub conflicts: Vec<SqlMergeConflict>,
 }
 
 /// Entry in the reply to [`BranchCommand::Commits`], newest first.
@@ -844,8 +814,6 @@ impl AdminServer {
                 let (name, base) = (self.find(name), self.find(base));
                 let mut rows = kvist_sql::compute_sql_diff(&self.store, &base, &name, None)
                     .map_err(|e| e.to_string())?;
-                let (_, _, conflicts) = kvist_sql::preview_sql_merge(&self.store, &name, &base)
-                    .map_err(|e| e.to_string())?;
                 let truncated = rows.len() > MAX_DIFF_ROWS;
                 rows.truncate(MAX_DIFF_ROWS);
                 to_value(&DiffReply {
@@ -853,7 +821,6 @@ impl AdminServer {
                     name,
                     rows,
                     truncated,
-                    conflicts,
                 })
             }
             BranchCommand::SchemaDiff { name, base } => {
@@ -862,24 +829,6 @@ impl AdminServer {
                 let rows = kvist_sql::compute_sql_schema_diff(&self.store, &base, &name)
                     .map_err(|e| e.to_string())?;
                 to_value(&schema_diff_result(rows, &base, &name, "postgres", started))
-            }
-            BranchCommand::Merge {
-                source,
-                target,
-                on_conflict,
-            } => {
-                let (source, target) = (self.find(source), self.find(target));
-                if source == target {
-                    return Err(format!("cannot merge '{source}' into itself"));
-                }
-                let report = kvist_sql::sql_three_way_merge(
-                    &self.store,
-                    &source,
-                    &target,
-                    on_conflict.into(),
-                )
-                .map_err(|e| e.to_string())?;
-                to_value(&report)
             }
         }
     }

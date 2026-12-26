@@ -1,10 +1,8 @@
 import { useState } from "react";
 import { ChevronRightIcon } from "lucide-react";
-import type { DataDiffOutput, MergeConflictView } from "northstack";
+import type { DataDiffOutput } from "northstack";
 import { Button } from "@/components/ui/button";
 import {
-  conflictFields,
-  conflictKey,
   type ColumnChange,
   type FieldChange,
   type RowChange,
@@ -51,7 +49,7 @@ export function TableDiffs({ tables, diff }: { tables: TableDiff[]; diff: DataDi
       ))}
       {diff.truncated ? (
         <p className="px-4 py-3 text-xs text-warn">
-          Only the first {formatCount(diff.rows.length)} differences are listed. A merge still includes all of them.
+          Only the first {formatCount(diff.rows.length)} differences are listed.
         </p>
       ) : null}
     </div>
@@ -190,94 +188,4 @@ function Value({ value }: { value: string | null }) {
   if (value === null) return <NullValue />;
   if (value === "") return <span className="opacity-60">''</span>;
   return value.length > 160 ? <span title={value}>{value.slice(0, 160)}…</span> : value;
-}
-
-export type Side = "source" | "target";
-
-/** What both branches changed, side by side. The side that would be kept is marked. */
-export function ConflictList({
-  conflicts,
-  sourceSlug,
-  targetSlug,
-  keep,
-}: {
-  conflicts: MergeConflictView[];
-  sourceSlug: string;
-  targetSlug: string;
-  keep: Side | null;
-}) {
-  const [showAll, setShowAll] = useState(false);
-  const shown = showAll ? conflicts : conflicts.slice(0, ROWS_SHOWN);
-  const side = (which: Side) =>
-    cn("min-w-0 break-words transition-opacity", keep !== null && keep !== which && "line-through opacity-50");
-  return (
-    <>
-      <div className="overflow-x-auto">
-        <table className="w-full text-left text-xs">
-          <thead className="text-muted-foreground [&_th]:py-1.5 [&_th]:pr-4 [&_th]:font-normal">
-            <tr>
-              <th scope="col">Where</th>
-              <th scope="col" className="hidden sm:table-cell">
-                Before the split
-              </th>
-              <th scope="col">{targetSlug}</th>
-              <th scope="col">{sourceSlug}</th>
-            </tr>
-          </thead>
-          <tbody className="font-mono [&_td]:border-t [&_td]:border-border/60 [&_td]:py-1.5 [&_td]:pr-4 [&_td]:align-top">
-            {shown.flatMap((conflict, i) => {
-              const where = [conflict.tableName, conflictKey(conflict)].filter(Boolean).join(", ");
-              const fields = conflictFields(conflict);
-              if (!fields) {
-                return (
-                  <tr key={i}>
-                    <td>{where}</td>
-                    <td className="hidden text-muted-foreground sm:table-cell">
-                      <Side value={conflict.baseValue} />
-                    </td>
-                    <td className={side("target")}>
-                      <Side value={conflict.targetValue} />
-                    </td>
-                    <td className={side("source")}>
-                      <Side value={conflict.sourceValue} />
-                    </td>
-                  </tr>
-                );
-              }
-              return fields.map((field) => (
-                <tr key={`${i}-${field.name}`}>
-                  <td>
-                    {where}, <span className="text-muted-foreground">{field.name}</span>
-                  </td>
-                  <td className="hidden text-muted-foreground sm:table-cell">
-                    <Value value={field.base} />
-                  </td>
-                  <td className={side("target")}>
-                    <Value value={field.target} />
-                  </td>
-                  <td className={side("source")}>
-                    <Value value={field.source} />
-                  </td>
-                </tr>
-              ));
-            })}
-          </tbody>
-        </table>
-      </div>
-      {conflicts.length > shown.length ? (
-        <Button variant="ghost" size="xs" className="mt-1" onClick={() => setShowAll(true)}>
-          Show all {plural(conflicts.length, "conflict")}
-        </Button>
-      ) : null}
-    </>
-  );
-}
-
-/** A whole row or table on one side of a conflict. */
-function Side({ value }: { value: string | null }) {
-  return value === null ? (
-    <span className="font-sans text-muted-foreground">Not there</span>
-  ) : (
-    <Value value={value} />
-  );
 }

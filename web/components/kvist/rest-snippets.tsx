@@ -89,21 +89,8 @@ function buildEndpoints(origin: string, project: string): Endpoint[] {
       id: "data-diff",
       method: "GET",
       path: "/api/v1/branches/{slug}/data-diff",
-      about: "The rows a branch changed compared to its parent, and what a merge would conflict on.",
+      about: "The rows a branch changed compared to its parent.",
       curl: [`curl ${branch("/data-diff")} \\`, auth].join("\n"),
-    },
-    {
-      id: "merge",
-      method: "POST",
-      path: "/api/v1/branches/{slug}/merge",
-      about:
-        "Merge a branch into its parent. Conflicts change nothing, unless you choose a side with strategy. A protected parent needs confirmProtectedWrite.",
-      curl: [
-        `curl -X POST ${branch("/merge")} \\`,
-        `${auth} \\`,
-        `${json} \\`,
-        `  -d '{"strategy":"abort"}'`,
-      ].join("\n"),
     },
     {
       id: "update",

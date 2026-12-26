@@ -572,7 +572,7 @@ fn a_transaction_ranks_with_its_own_changes() {
 }
 
 #[test]
-fn bm25_totals_survive_branches_and_merges() {
+fn bm25_totals_survive_branches() {
     let st = store();
     let text = format!(
         "{DOCS}; INSERT INTO docs VALUES (1, 'alpha beta'), (2, 'beta'), (3, 'gamma gamma alpha');
@@ -584,10 +584,6 @@ fn bm25_totals_survive_branches_and_merges() {
     script(&st, &text);
     check_bm25(&st, "main");
     check_bm25(&st, "dev");
-    script(&st, "MERGE BRANCH dev");
-    check_bm25(&st, "main");
-    let mut s = sess(&st);
-    assert_eq!(q(&mut s, "SELECT id FROM docs ORDER BY id"), "1;3;10;20");
 }
 
 #[test]

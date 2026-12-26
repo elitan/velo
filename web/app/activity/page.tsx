@@ -89,7 +89,7 @@ export default function ActivityPage() {
         />
       ) : (
         <NoProject>
-          Its creates, wakes, snapshots and merges show up here with their latency.
+          Its creates, wakes, snapshots and resets show up here with their latency.
         </NoProject>
       )}
     </Page>

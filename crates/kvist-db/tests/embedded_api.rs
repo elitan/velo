@@ -3,7 +3,7 @@
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use kvist_db::{KvistDb, MergeStrategy, Session, SqlError, Value};
+use kvist_db::{KvistDb, Session, SqlError, Value};
 use kvist_store::StoreError;
 
 fn seeded() -> KvistDb {
@@ -135,10 +135,6 @@ fn branch_errors_say_what_is_wrong() {
         Err(SqlError::Store(StoreError::BranchNotFound(_)))
     ));
     assert!(matches!(
-        db.merge_branch("nope", "main", MergeStrategy::AbortOnConflict),
-        Err(SqlError::Store(StoreError::BranchNotFound(_)))
-    ));
-    assert!(matches!(
         db.create_branch("main", "main"),
         Err(StoreError::BranchAlreadyExists(_))
     ));
@@ -179,18 +175,6 @@ fn a_session_never_moves_to_a_new_branch_with_the_same_name() {
         .unwrap_err();
     in_tx.execute_sql("COMMIT").unwrap_err();
     assert_eq!(ids(&db, "a"), ["1"]);
-}
-
-#[test]
-fn a_merge_into_itself_changes_nothing() {
-    let db = seeded();
-    let report = db
-        .merge_branch("main", "main", MergeStrategy::AbortOnConflict)
-        .unwrap();
-    assert_eq!(report.conflicts.len(), 0);
-    assert_eq!(ids(&db, "main"), ["1"]);
-    let (diff, _) = db.diff_branches("main", "main").unwrap();
-    assert!(diff.is_empty());
 }
 
 #[test]

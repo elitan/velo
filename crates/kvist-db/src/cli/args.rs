@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use super::Target;
 use super::exec::ExecOptions;
-use crate::admin::OnConflict;
 
 pub const USAGE: &str = "\
 Kvist: a Postgres-compatible database that branches instantly
@@ -24,8 +23,6 @@ Manage branches of the running server:
   kvistdb branch info <NAME>        Show a branch and when it expires
   kvistdb branch diff <NAME> [--base <BRANCH>]
                                     Show what a branch changed
-  kvistdb branch merge <NAME> [--into <BRANCH>] [--strategy <abort|source|target>]
-                                    Merge a branch. `source` or `target` wins conflicts
   kvistdb branch reset <NAME> [--from <BRANCH>]
                                     Replace a branch with a fresh copy
   kvistdb branch delete <NAME>      Delete a branch
@@ -48,8 +45,7 @@ Options:
                      How far back --at and time travel reach. Default: 168 (7 days).
                      Older history is dropped hourly; branches are always kept
   --from <BRANCH>    Branch to copy. Default: main
-  --base, --into <BRANCH>
-                     Branch to compare with or merge into. Default: main
+  --base <BRANCH>    Branch to compare with. Default: main
   --at <TIME>        Copy the branch as it was, e.g. -5m, -2h or a timestamp
   --ttl <DURATION>   Delete the branch after this time, e.g. 30m, 2h or 1d
   --ephemeral        Delete the branch when the command ends
@@ -60,9 +56,7 @@ Use a Kvist server instead of a local data directory (branch and mcp):
   --url <URL>        Address of its dashboard, or set KVIST_URL
   --api-key <KEY>    Or set KVIST_API_KEY, which keeps the key out of process lists
   --project <SLUG>   Or set KVIST_PROJECT. Default: the project of the key
-  --confirm-protected
-                     Let `branch merge` change a protected branch
-There, `reset`, `diff` and `merge` use the parent of the branch instead of main";
+There, `reset` and `diff` use the parent of the branch instead of main";
 
 #[derive(Debug)]
 pub struct ServeOptions {
@@ -105,12 +99,6 @@ pub enum Action {
     Diff {
         name: String,
         base: Option<String>,
-    },
-    Merge {
-        name: String,
-        into: Option<String>,
-        strategy: OnConflict,
-        confirm_protected: bool,
     },
     Reset {
         name: String,
@@ -157,15 +145,6 @@ fn parse_retention(value: &str) -> Result<Option<Duration>, String> {
     Ok(Some(Duration::from_secs(u64::from(hours) * 3600)))
 }
 
-fn parse_strategy(value: &str) -> Result<OnConflict, String> {
-    match value {
-        "abort" => Ok(OnConflict::Abort),
-        "source" => Ok(OnConflict::Source),
-        "target" => Ok(OnConflict::Target),
-        _ => Err("--strategy must be abort, source or target".into()),
-    }
-}
-
 fn default_data_dir(home: Option<OsString>) -> PathBuf {
     let local = PathBuf::from("kvistdb-data");
     match home {
@@ -191,8 +170,6 @@ pub fn parse_args(
     let mut at = None;
     let mut ttl = None;
     let mut base = None;
-    let mut into = None;
-    let mut strategy = None;
     let mut url = None;
     let mut api_key = None;
     let mut project = None;
@@ -225,7 +202,7 @@ pub fn parse_args(
                 let v = value_str()?;
                 listen = Some(v.parse().map_err(|_| format!("invalid address: {v}"))?);
             }
-            "--no-password" | "--ephemeral" | "--json" | "--confirm-protected" => {}
+            "--no-password" | "--ephemeral" | "--json" => {}
             "--tls-cert" => cert = Some(PathBuf::from(value_os()?)),
             "--tls-key" => key = Some(PathBuf::from(value_os()?)),
             "--retention-hours" => retention = Some(parse_retention(&value_str()?)?),
@@ -233,8 +210,6 @@ pub fn parse_args(
             "--at" => at = Some(value_str()?),
             "--ttl" => ttl = Some(parse_ttl(&value_str()?)?),
             "--base" => base = Some(value_str()?),
-            "--into" => into = Some(value_str()?),
-            "--strategy" => strategy = Some(parse_strategy(&value_str()?)?),
             "--url" | "--api-key" | "--project" => {
                 let value = value_str()?;
                 // Most likely a variable that is not set.
@@ -275,7 +250,6 @@ pub fn parse_args(
             "create" => &["--from", "--at", "--ttl"],
             "reset" => &["--from"],
             "diff" => &["--base"],
-            "merge" => &["--into", "--strategy", "--confirm-protected"],
             "exec" => &["--from", "--ttl", "--ephemeral"],
             _ => &[],
         },
@@ -299,12 +273,6 @@ pub fn parse_args(
         ["branch", "diff", n] => Some(Action::Diff {
             name: name(n),
             base,
-        }),
-        ["branch", "merge", n] => Some(Action::Merge {
-            name: name(n),
-            into,
-            strategy: strategy.unwrap_or_default(),
-            confirm_protected: has("--confirm-protected"),
         }),
         ["branch", "reset", n] => Some(Action::Reset {
             name: name(n),
@@ -442,9 +410,9 @@ mod tests {
                 && o.retention == Some(Duration::from_secs(7200))
         ));
         assert!(matches!(
-            parse("branch merge a --into b --strategy source --json"),
-            Ok(Command::Branch { json: true, action: Action::Merge { into, strategy, .. }, .. })
-                if into.as_deref() == Some("b") && strategy == OnConflict::Source
+            parse("branch diff a --base b --json"),
+            Ok(Command::Branch { json: true, action: Action::Diff { name, base }, .. })
+                if name == "a" && base.as_deref() == Some("b")
         ));
         // Everything after `--` belongs to the command.
         assert!(matches!(
@@ -477,7 +445,7 @@ mod tests {
             "branch exec a",
             "branch exec a --",
             "branch exec a ls",
-            "branch merge a --strategy ours",
+            "branch merge a",
             "branch list --url http://x --data-dir d",
             "branch list --api-key k",
             "mcp --json",

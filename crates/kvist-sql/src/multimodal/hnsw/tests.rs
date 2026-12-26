@@ -563,11 +563,6 @@ fn branches_have_their_own_graph() {
         .unwrap();
     assert_eq!(check_table(&store, "main"), 150);
     assert_eq!(check_table(&store, "dev"), 20);
-
-    // Both sides change the graph, so merging has to bring them together.
-    let strategy = kvist_store::MergeStrategy::AbortOnConflict;
-    crate::sql_three_way_merge(&store, "dev", "main", strategy).unwrap();
-    assert_eq!(check_table(&store, "main"), 50);
 }
 
 #[test]

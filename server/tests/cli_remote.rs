@@ -172,7 +172,7 @@ async fn cli_and_mcp_drive_a_remote_server() {
     assert_eq!(info["name"], "feature-login");
     cli.text(&["delete", "Feature/Login"]).await;
 
-    // Work on the branch, look at it, and merge it.
+    // Work on the branch, and look at it.
     let query = |branch: &str, sql: &str| json!({ "branch": branch, "sql": sql });
     let change = "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)";
     cli.tool("query_sql", query("agent-1", change))
@@ -186,10 +186,12 @@ async fn cli_and_mcp_drive_a_remote_server() {
         .await
         .unwrap();
     assert_eq!(diff["identical"], false);
-    cli.fails(&["merge", "agent-1"], "--confirm-protected")
-        .await;
-    let merged = cli.text(&["merge", "agent-1", "--confirm-protected"]).await;
-    assert!(merged.starts_with("Merged agent-1 into main"), "{merged}");
+    // The same change on `main`, which the reset below brings to the branch.
+    let main = cli.json(&["info", "main"]).await;
+    let on_main = json!({
+        "branchId": main["id"], "sql": change, "confirmProtectedWrite": true,
+    });
+    let _: Value = rpc.call("explorer.runSql", &on_main).await.unwrap();
     cli.fails(&["reset", "agent-1", "--from", "other"], "which is main")
         .await;
     assert_eq!(
@@ -248,12 +250,6 @@ async fn cli_and_mcp_drive_a_remote_server() {
     let scoped = login(json!({ "role": "write", "branchPrefix": "agent-" })).await;
     assert_eq!(scoped.text(&["list"]).await, "agent-1");
     scoped.fails(&["create", "x"], "outside the scope").await;
-    scoped
-        .fails(
-            &["merge", "agent-1", "--confirm-protected"],
-            "outside the scope",
-        )
-        .await;
     assert_eq!(scoped.text(&["delete", "agent-1"]).await, "Deleted agent-1");
 
     kvistdb.shutdown_all().await;

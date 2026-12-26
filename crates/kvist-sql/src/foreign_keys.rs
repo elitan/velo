@@ -151,44 +151,12 @@ pub(crate) fn check_references<'a>(
     schema: &TableSchema,
     rows: impl IntoIterator<Item = &'a Row> + Clone,
 ) -> SqlResult<()> {
-    match missing_references(view, effects, schema, rows)?.first() {
-        None => Ok(()),
-        Some(m) => Err(SqlError::foreign_key_violation(
-            format!(
-                "insert or update on table \"{}\" violates foreign key constraint \"{}\"",
-                schema.name, m.constraint
-            ),
-            format!("Key {} is not present in table \"{}\".", m.key, m.parent),
-            schema,
-            &m.constraint,
-        )),
-    }
-}
-
-/// A key that a row references, but that does not exist.
-pub(crate) struct Missing {
-    /// Position of the row.
-    pub row: usize,
-    pub parent: String,
-    pub constraint: String,
-    /// Its columns and values.
-    pub key: String,
-}
-
-/// Every missing key that `rows` reference.
-pub(crate) fn missing_references<'a>(
-    view: &dyn KvView,
-    effects: &mut Effects,
-    schema: &TableSchema,
-    rows: impl IntoIterator<Item = &'a Row> + Clone,
-) -> SqlResult<Vec<Missing>> {
-    let mut missing = Vec::new();
     for fk in &schema.foreign_keys {
         let parent = load_table_in_schema(view, &fk.ref_schema, &fk.ref_table)?
             .ok_or_else(|| SqlError::undefined_table(&fk.ref_table))?;
         let ref_cols = referenced_columns(fk, &parent)?;
         let mut seen = HashSet::new();
-        for (i, row) in rows.clone().into_iter().enumerate() {
+        for row in rows.clone() {
             let Some(vals) = key_of(row, &fk.columns) else {
                 continue;
             };
@@ -203,12 +171,17 @@ pub(crate) fn missing_references<'a>(
                 continue;
             }
             if !is_exact || !key_exists(view, &parent, &ref_cols, &vals)? {
-                missing.push(Missing {
-                    row: i,
-                    parent: parent.name.clone(),
-                    constraint: fk.constraint_name(&schema.name),
-                    key: describe_key(schema, &fk.columns, row, false),
-                });
+                let constraint = fk.constraint_name(&schema.name);
+                let key = describe_key(schema, &fk.columns, row, false);
+                return Err(SqlError::foreign_key_violation(
+                    format!(
+                        "insert or update on table \"{}\" violates foreign key constraint \"{constraint}\"",
+                        schema.name
+                    ),
+                    format!("Key {key} is not present in table \"{}\".", parent.name),
+                    schema,
+                    &constraint,
+                ));
             }
             // The parent must not be deleted before this commits.
             effects
@@ -217,7 +190,7 @@ pub(crate) fn missing_references<'a>(
         }
         effects.catalog.push(parent.catalog_key());
     }
-    Ok(missing)
+    Ok(())
 }
 
 /// Rows of `child` whose `cols` hold one of `keys` (encoded as by `encode_row_key(0, ..)`).

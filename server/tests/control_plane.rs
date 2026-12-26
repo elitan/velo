@@ -224,7 +224,7 @@ async fn full_branching_snapshot_sql_and_benchmark_lifecycle() {
         )
         .await
         .unwrap();
-    assert_eq!(bench.steps.len(), 5);
+    assert_eq!(bench.steps.len(), 4);
 
     // 7. Cleanly delete branch
     let _: serde_json::Value = h

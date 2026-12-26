@@ -5,10 +5,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use kvist_sql::ast::Statement;
-use kvist_sql::{QueryResult, Session, SqlMergeReport, SqlResult, parse_sql};
+use kvist_sql::{QueryResult, Session, SqlResult, parse_sql};
 use kvist_store::{
-    BranchInfo, CommitId, DiffEntry, DiffStats, KvistStore, MergeStrategy, SimIo, SnapshotInfo,
-    StoreConfig, StoreStats, SystemClock, VacuumReport,
+    BranchInfo, CommitId, DiffEntry, DiffStats, KvistStore, SimIo, SnapshotInfo, StoreConfig,
+    StoreStats, SystemClock, VacuumReport,
 };
 use kvist_wire::PgWireServer;
 use tokio::sync::watch;
@@ -105,15 +105,6 @@ impl KvistDb {
         b: &str,
     ) -> kvist_store::Result<(Vec<DiffEntry>, DiffStats)> {
         self.store.diff_branches(a, b)
-    }
-
-    pub fn merge_branch(
-        &self,
-        source: &str,
-        target: &str,
-        strategy: MergeStrategy,
-    ) -> SqlResult<SqlMergeReport> {
-        kvist_sql::sql_three_way_merge(&self.store, source, target, strategy)
     }
 
     pub fn checkpoint(&self) -> kvist_store::Result<()> {

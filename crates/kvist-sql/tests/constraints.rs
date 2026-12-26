@@ -3,8 +3,8 @@
 mod common;
 
 use common::*;
-use kvist_sql::{Session, sql_three_way_merge};
-use kvist_store::{Clock, KvistStore, MergeStrategy, SystemClock};
+use kvist_sql::Session;
+use kvist_store::{Clock, KvistStore, SystemClock};
 
 #[test]
 fn where_reports_errors_instead_of_dropping_rows() {
@@ -305,175 +305,6 @@ fn concurrent_parent_deletes_leave_no_orphans() {
     }
 }
 
-/// `setup` runs on main, then `main` and `feat` on their own branches.
-fn diverge(setup: &str, main: &str, feat: &str) -> (kvist_store::KvistStore, kvist_sql::Session) {
-    let st = store();
-    let text =
-        format!("{setup}; CREATE BRANCH feat; {main}; USE BRANCH feat; {feat}; USE BRANCH main");
-    let s = script(&st, &text);
-    (st, s)
-}
-
-#[test]
-fn merges_report_constraints_that_only_break_together() {
-    let users = "CREATE TABLE u (id INT PRIMARY KEY, email TEXT UNIQUE, n INT);
-                 INSERT INTO u VALUES (1, 'a', 0), (2, 'b', 0);";
-    let fk = "CREATE TABLE p (id INT PRIMARY KEY, n INT); INSERT INTO p VALUES (1, 0), (2, 0);
-              CREATE TABLE c (id INT PRIMARY KEY, p INT REFERENCES p ON DELETE CASCADE);
-              INSERT INTO c VALUES (1, 1);";
-    let cases = [
-        // Same new value on two different rows
-        (
-            "23505",
-            users,
-            "INSERT INTO u VALUES (3, 'x', 0)",
-            "INSERT INTO u VALUES (4, 'x', 0)",
-        ),
-        (
-            "23505",
-            users,
-            "UPDATE u SET email = 'x' WHERE id = 1",
-            "UPDATE u SET email = 'x' WHERE id = 2",
-        ),
-        // ... together with a row changed on both sides
-        (
-            "23505",
-            users,
-            "INSERT INTO u VALUES (3, 'x', 0); UPDATE u SET n = 1 WHERE id = 1",
-            "INSERT INTO u VALUES (4, 'x', 0); UPDATE u SET email = 'aa' WHERE id = 1",
-        ),
-        // New constraint on one side, rows that break it on the other
-        (
-            "23505",
-            users,
-            "UPDATE u SET n = id; ALTER TABLE u ADD UNIQUE (n)",
-            "INSERT INTO u VALUES (5, 'q', 1)",
-        ),
-        (
-            "23514",
-            users,
-            "ALTER TABLE u ADD CHECK (n < 5)",
-            "INSERT INTO u VALUES (5, 'q', 7)",
-        ),
-        // Parent deleted on one side, referenced on the other
-        (
-            "23503",
-            fk,
-            "DELETE FROM p WHERE id = 2",
-            "INSERT INTO c VALUES (2, 2)",
-        ),
-        (
-            "23503",
-            fk,
-            "INSERT INTO c VALUES (2, 2)",
-            "DELETE FROM p WHERE id = 2",
-        ),
-        // Different columns of the same row.
-        (
-            "23514",
-            "CREATE TABLE r (id INT PRIMARY KEY, x INT, y INT, CHECK (x < y));
-             INSERT INTO r VALUES (1, 0, 10);",
-            "UPDATE r SET x = 8",
-            "UPDATE r SET y = 5",
-        ),
-        // The rows with the new foreign key did not change, on either side of the merge.
-        (
-            "23503",
-            "CREATE TABLE p (id INT PRIMARY KEY); INSERT INTO p VALUES (1);
-             CREATE TABLE c (id INT PRIMARY KEY, p INT); INSERT INTO c VALUES (1, 1);",
-            "DELETE FROM p",
-            "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p",
-        ),
-        (
-            "23503",
-            "CREATE TABLE p (id INT PRIMARY KEY); INSERT INTO p VALUES (1);
-             CREATE TABLE c (id INT PRIMARY KEY, p INT); INSERT INTO c VALUES (1, 1);",
-            "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES p",
-            "DELETE FROM p",
-        ),
-    ];
-    for (i, (want, setup, main, feat)) in cases.into_iter().enumerate() {
-        let (st, _) = diverge(setup, main, feat);
-        let head = st.branch_head("main").unwrap();
-        for how in [
-            MergeStrategy::AbortOnConflict,
-            MergeStrategy::SourceWins,
-            MergeStrategy::TargetWins,
-        ] {
-            let e = sql_three_way_merge(&st, "feat", "main", how).unwrap_err();
-            assert_eq!(e.sqlstate(), want, "case {i} {how:?}");
-        }
-        assert_eq!(st.branch_head("main").unwrap(), head);
-        let (_, _, conflicts) = kvist_sql::preview_sql_merge(&st, "feat", "main").unwrap();
-        assert_eq!(conflicts.len(), 1, "case {i}: {conflicts:?}");
-    }
-}
-
-#[test]
-fn merges_that_keep_constraints_still_work() {
-    let (st, mut s) = diverge(
-        "CREATE TABLE u (id INT PRIMARY KEY, email TEXT UNIQUE);
-         INSERT INTO u VALUES (1, 'a'), (2, 'b');
-         CREATE TABLE c (id INT PRIMARY KEY, u INT REFERENCES u ON DELETE CASCADE);
-         INSERT INTO c VALUES (1, 1);",
-        "DELETE FROM u WHERE id = 2; INSERT INTO u VALUES (3, 'c'), (6, NULL); INSERT INTO c VALUES (3, 3);",
-        // Takes over the value of a row deleted here as well, and removes a parent with its child.
-        "DELETE FROM u; INSERT INTO u VALUES (4, 'a'), (5, NULL); INSERT INTO c VALUES (4, 4);",
-    );
-    sql_three_way_merge(&st, "feat", "main", MergeStrategy::AbortOnConflict).unwrap();
-    assert_eq!(
-        q(&mut s, "SELECT * FROM u ORDER BY id"),
-        "3|c;4|a;5|NULL;6|NULL"
-    );
-    assert_eq!(q(&mut s, "SELECT * FROM c ORDER BY id"), "3|3;4|4");
-}
-
-/// Merging used to drop the table along with the new rows, or leave rows without a table.
-#[test]
-fn merging_a_dropped_table_that_the_other_side_changed_is_a_conflict() {
-    use MergeStrategy::{AbortOnConflict, SourceWins, TargetWins};
-    let setup =
-        "CREATE TABLE t (id SERIAL PRIMARY KEY, v TEXT UNIQUE); INSERT INTO t (v) VALUES ('a');";
-    let keep = [
-        "INSERT INTO t (v) VALUES ('b')",
-        "ALTER TABLE t ADD COLUMN w INT",
-        "UPDATE t SET v = 'c'; INSERT INTO t (v) VALUES ('d')",
-    ];
-    for change in keep {
-        for dropped_by_feat in [true, false] {
-            let run_merge = |how| {
-                let (main, feat) = match dropped_by_feat {
-                    true => (change, "DROP TABLE t"),
-                    false => ("DROP TABLE t", change),
-                };
-                let (st, s) = diverge(setup, main, feat);
-                (sql_three_way_merge(&st, "feat", "main", how), s)
-            };
-            assert!(run_merge(AbortOnConflict).0.is_err(), "{change}");
-            for how in [SourceWins, TargetWins] {
-                let (res, mut s) = run_merge(how);
-                assert_eq!(res.unwrap().conflicts.len(), 1, "{change}");
-                if (how == SourceWins) == dropped_by_feat {
-                    assert_eq!(code(&mut s, "SELECT * FROM t"), "42P01", "{change}");
-                    run(&mut s, "CREATE TABLE t (id INT)");
-                    assert_eq!(q(&mut s, "SELECT * FROM t"), "");
-                    continue;
-                }
-                // The table is complete, with its indexes and sequence.
-                let rows = q(&mut s, "SELECT count(*) FROM t");
-                run(&mut s, "INSERT INTO t (v) VALUES ('new')");
-                assert_ne!(q(&mut s, "SELECT count(*) FROM t"), rows);
-                assert_eq!(code(&mut s, "INSERT INTO t (v) VALUES ('new')"), "23505");
-                assert_eq!(q(&mut s, "SELECT v FROM t WHERE v = 'new'"), "new");
-            }
-        }
-    }
-    // Nothing is lost if the other side did not touch the table.
-    let (st, mut s) = diverge(setup, "CREATE TABLE o (id INT)", "DROP TABLE t");
-    sql_three_way_merge(&st, "feat", "main", AbortOnConflict).unwrap();
-    assert_eq!(code(&mut s, "SELECT * FROM t"), "42P01");
-}
-
 #[test]
 fn cascades_only_follow_exact_keys() {
     let st = store();
@@ -674,8 +505,6 @@ fn deletes_follow_the_foreign_keys_of_their_branch() {
     run(&mut main, "DELETE FROM c WHERE p = 2");
     assert!(cascades(&mut b, 3));
 
-    sql_three_way_merge(&st, "b", "main", MergeStrategy::AbortOnConflict).unwrap();
-    assert!(cascades(&mut main, 4));
     st.restore_snapshot("before", "main").unwrap();
     assert!(!cascades(&mut main, 5));
     assert!(cascades(&mut b, 5));

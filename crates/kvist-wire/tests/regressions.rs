@@ -1226,7 +1226,7 @@ async fn prepared_inserts_store_the_same_bytes_as_other_inserts() {
 
 /// Compiled plans, cached column descriptions and cached schemas all depend on the version.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prepared_statements_follow_resets_restores_and_merges() {
+async fn prepared_statements_follow_resets_and_restores() {
     let srv = start().await;
     let st = &srv.store;
     let mut c = Raw::connect(srv.port).await;
@@ -1241,7 +1241,7 @@ async fn prepared_statements_follow_resets_restores_and_merges() {
     st.create_branch("b", "main").unwrap();
     let ddl = "DROP TABLE t; CREATE TABLE t (id INT PRIMARY KEY, x INT, v TEXT);
                INSERT INTO t VALUES (1, 7, 'new')";
-    let steps: [(&str, &str, &dyn Fn()); 6] = [
+    let steps: [(&str, &str, &dyn Fn()); 4] = [
         ("DDL on another branch", "old", &|| {
             Session::new(st.clone(), "b").execute_sql(ddl).unwrap();
         }),
@@ -1249,13 +1249,6 @@ async fn prepared_statements_follow_resets_restores_and_merges() {
             st.reset_branch_to_branch("main", "b").unwrap()
         }),
         ("restore", "old", &|| {
-            st.restore_snapshot("before", "main").unwrap();
-        }),
-        ("merge", "new", &|| {
-            let how = kvist_store::MergeStrategy::AbortOnConflict;
-            st.merge_branch("b", "main", how).unwrap();
-        }),
-        ("restore again", "old", &|| {
             st.restore_snapshot("before", "main").unwrap();
         }),
         ("restored backup", "new", &|| {

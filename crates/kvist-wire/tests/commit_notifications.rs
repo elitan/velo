@@ -5,12 +5,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kvist_sql::Session;
 use kvist_sql::catalog::{
     DbScopedView, PREFIX_CAT_ENUM, PREFIX_CAT_SEQUENCE, PREFIX_CAT_TABLE, PREFIX_CAT_VIEW,
     list_tables, row_key_table_id, strip_db_namespace,
 };
-use kvist_sql::{Session, sql_three_way_merge};
-use kvist_store::{CommitEvent, KvistStore, MergeStrategy, SimIo, StoreConfig, SystemClock};
+use kvist_store::{CommitEvent, KvistStore, SimIo, StoreConfig, SystemClock};
 use kvist_wire::PgWireServer;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -266,16 +266,16 @@ async fn commits_announce_the_table_names_of_their_own_snapshot() {
     let mut on_dev = srv.listen("dev", &DEV).await;
     let mut dev = srv.session("dev");
     run(&mut dev, "INSERT INTO b VALUES (20, 'd', 1)");
-    run(&mut dev, "ALTER TABLE b RENAME TO merged_b");
-    run(&mut dev, "INSERT INTO merged_b VALUES (21, 'd', 1)");
+    run(&mut dev, "ALTER TABLE b RENAME TO new_b");
+    run(&mut dev, "INSERT INTO new_b VALUES (21, 'd', 1)");
     let got = on_dev.received().await;
     assert_eq!(got, srv.expected("dev", &DEV));
-    assert_eq!(tables(&got), ["b", "b,merged_b", "merged_b"]);
+    assert_eq!(tables(&got), ["b", "b,new_b", "new_b"]);
 
-    // Merge, reset and restore change the names under the listener's feet.
-    sql_three_way_merge(&srv.store, "dev", "main", MergeStrategy::SourceWins).unwrap();
+    // Resets and restores change the names under the listener's feet.
+    srv.store.reset_branch_to_branch("main", "dev").unwrap();
     let mut main = srv.session("main");
-    run(&mut main, "INSERT INTO merged_b VALUES (30, 'm', 1)");
+    run(&mut main, "INSERT INTO new_b VALUES (30, 'm', 1)");
     srv.store.reset_branch("main", old_head).unwrap();
     let mut main = srv.session("main");
     run(&mut main, "INSERT INTO b VALUES (31, 'm', 1)");
@@ -288,7 +288,7 @@ async fn commits_announce_the_table_names_of_their_own_snapshot() {
     assert_eq!(got, srv.expected("main", &MAIN));
     let names = tables(&got);
     assert_eq!(names.last().unwrap(), "b");
-    assert!(names.iter().any(|n| n == "merged_b"), "{names:?}");
+    assert!(names.iter().any(|n| n == "new_b"), "{names:?}");
 }
 
 /// Sequences are schema, but their values are not.
@@ -370,12 +370,8 @@ async fn random_schema_changes_announce_the_right_names() {
         let branch = ["main", "dev"][rnd(2)];
         let other = if branch == "main" { "dev" } else { "main" };
         if step % 50 == 49 {
-            match rnd(3) {
-                0 => {
-                    let _ =
-                        sql_three_way_merge(&srv.store, other, branch, MergeStrategy::SourceWins);
-                }
-                1 => srv.store.reset_branch_to_branch(branch, other).unwrap(),
+            match rnd(2) {
+                0 => srv.store.reset_branch_to_branch(branch, other).unwrap(),
                 _ => {
                     let name = format!("snap{step}");
                     srv.store.create_snapshot(&name, other).unwrap();
