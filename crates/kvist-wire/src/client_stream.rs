@@ -153,3 +153,55 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ClientStream<S> {
         Pin::new(&mut inner.stream).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    use super::*;
+
+    /// The client may stop reading in the middle of a probe.
+    #[tokio::test]
+    async fn a_probe_that_does_not_fit_is_finished_before_the_next_message() {
+        let (mut client, server) = duplex(60);
+        let mut stream = ClientStream::new(server);
+        let look = stream.watch();
+        stream.write_all(&[b'a'; 50]).await.unwrap();
+        assert_eq!(look(), Some(LONGEST_PAUSE), "nothing to find out");
+        assert!(stream.0.lock().unwrap().probe.is_empty());
+
+        client.shutdown().await.unwrap();
+        for _ in 0..3 {
+            stream.0.lock().unwrap().next_probe = None;
+            assert!(look().is_some(), "it may still read");
+        }
+        let mut probe = BytesMut::new();
+        write_parameter_status(&mut probe, "server_encoding", "UTF8");
+        assert_eq!(stream.0.lock().unwrap().probe, probe[10..], "only a part");
+
+        let answer = async {
+            stream.write_all(&[b'b'; 500]).await.unwrap();
+            stream.shutdown().await.unwrap();
+        };
+        let mut got = Vec::new();
+        let ((), read) = tokio::join!(answer, client.read_to_end(&mut got));
+        read.unwrap();
+        assert!(got == [&[b'a'; 50][..], &probe, &[b'b'; 500]].concat());
+    }
+
+    #[tokio::test]
+    async fn what_is_read_ahead_is_not_lost() {
+        let (mut client, server) = duplex(100);
+        let mut stream = ClientStream::new(server);
+        let look = stream.watch();
+        client.write_all(b"first ").await.unwrap();
+        assert!(look().is_some());
+        client.write_all(b"second").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut got = String::new();
+        stream.read_to_string(&mut got).await.unwrap();
+        assert_eq!(got, "first second");
+        drop(client);
+        assert_eq!(look(), None);
+    }
+}

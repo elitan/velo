@@ -1737,6 +1737,75 @@ async fn a_client_that_only_stops_sending_gets_its_answers() {
     assert_eq!(values(&srv.store), "[[Int64(3)], [Int64(0)]]");
 }
 
+/// The kinds of the messages up to ReadyForQuery, without the probes, of which there must be some.
+fn kinds_without_probes(msgs: &[(u8, Vec<u8>)]) -> String {
+    let probe = (b'S', b"server_encoding\0UTF8\0".to_vec());
+    assert!(msgs.contains(&probe), "never looked for the client");
+    let rest = msgs.iter().filter(|m| **m != probe);
+    rest.map(|m| char::from(m.0)).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_stops_sending_gets_the_answer_to_an_execute() {
+    let srv = start().await;
+    let (mut a, _, _) = two_writers(&srv).await;
+    let every = b"client_connection_check_interval\x0020\0";
+    let (mut b, _) = Raw::connect_with(srv.port, every).await;
+    let sql = format!("\0{BUMP} 1 AND v >= 0 RETURNING v\0\0\0");
+    b.send(b'P', sql.as_bytes()).await;
+    b.send(b'B', b"\0\0\0\0\0\0\0\0").await;
+    b.send(b'E', b"\0\0\0\0\0").await;
+    b.send(b'S', b"").await;
+    b.0.shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.query("COMMIT").await, (None, b'I'));
+    let msgs = b.until(b'Z').await;
+    assert_eq!(kinds_without_probes(&msgs), "12DCZ");
+    assert!(msgs.contains(&(b'D', b"\0\x01\0\0\0\x012".to_vec())));
+    assert_eq!(values(&srv.store), "[[Int64(2)], [Int64(0)]]");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_stops_sending_after_copy_done_keeps_its_rows() {
+    let srv = start().await;
+    let (mut a, _, _) = two_writers(&srv).await;
+    // The upload has to wait for this key.
+    let insert = "INSERT INTO t VALUES (3, 0)";
+    assert_eq!(a.query(insert).await, (None, b'T'));
+    let every = b"client_connection_check_interval\x0020\0";
+    let (mut b, _) = Raw::connect_with(srv.port, every).await;
+    b.start_copy().await;
+    b.send(b'd', b"3\t30\n4\t40\n").await;
+    b.send(b'c', b"").await;
+    b.0.shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.query("ROLLBACK").await, (None, b'I'));
+    let msgs = b.until(b'Z').await;
+    assert_eq!(kinds_without_probes(&msgs), "CZ");
+    assert!(msgs.contains(&(b'C', b"COPY 2\0".to_vec())));
+    let all = "[[Int64(0)], [Int64(0)], [Int64(30)], [Int64(40)]]";
+    assert_eq!(values(&srv.store), all);
+}
+
+/// More than fits in the buffers, for a client that takes its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_client_that_stops_sending_gets_a_whole_copy() {
+    let srv = start().await;
+    let every = b"client_connection_check_interval\x001\0";
+    let (mut c, _) = Raw::connect_with(srv.port, every).await;
+    let x = "x".repeat(1000);
+    let sql = format!("COPY (SELECT g, '{x}' FROM generate_series(1, 10000) g) TO STDOUT\0");
+    c.send(b'Q', sql.as_bytes()).await;
+    c.0.shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let msgs = c.until(b'Z').await;
+    let want = format!("H{}cCZ", "d".repeat(10_000));
+    // Without the thousands of kinds in the message if it fails.
+    assert!(kinds_without_probes(&msgs) == want, "{:?}", msgs.last());
+    let rows = msgs.iter().filter(|m| m.0 == b'd');
+    assert!((rows.zip(1..)).all(|(m, g)| m.1 == format!("{g}\t{x}\n").as_bytes()));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_goes_on_without_its_client() {
     let srv = start().await;
