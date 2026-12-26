@@ -774,8 +774,9 @@ impl KvistDbManager {
         )
     }
 
-    /// Zero-replay PITR in-place restore: reset `target_branch_slug` to the exact historical commit
-    /// at or before `target_timestamp_ms` from `source_branch_slug`!
+    /// Zero-replay PITR in-place restore: give `target_branch_slug` the content of the exact
+    /// historical commit at or before `target_timestamp_ms` from `source_branch_slug`! What this
+    /// undoes stays in the history, so it can be undone as well.
     pub fn restore_branch_pitr_in_place(
         &self,
         project_id: &str,
@@ -802,15 +803,14 @@ impl KvistDbManager {
     ) -> Result<f64> {
         let t0 = Instant::now();
         let store = self.get_or_open_store(project_id)?;
-        let tmp = format!("_pitr_tmp_{}", chrono::Utc::now().timestamp_micros());
         store
-            .create_branch_at_time(&tmp, source_branch_slug, target_timestamp_ms)
+            .restore_branch_at_time(
+                target_branch_slug,
+                expected_target_branch_id,
+                source_branch_slug,
+                target_timestamp_ms,
+            )
             .map_err(store_err)?;
-        let res = store
-            .reset_branch_to_branch_if_id(target_branch_slug, expected_target_branch_id, &tmp)
-            .map_err(store_err);
-        let _ = store.delete_branch(&tmp);
-        res?;
         Ok(round4(t0.elapsed().as_secs_f64() * 1000.0))
     }
 
@@ -995,14 +995,12 @@ impl KvistDbManager {
         let t0 = Instant::now();
         let store = self.get_or_open_store(project_id)?;
         let snap_name = format!("_bk_{backup_id}");
-        let strategy = if store.read_snapshot(&snap_name).is_ok() {
+        let snapshots = store.list_snapshots();
+        let strategy = if let Some(snap) = snapshots.into_iter().find(|s| s.name == snap_name) {
+            let now_ms = chrono::Utc::now().timestamp_millis() as u64;
             store
-                .create_branch(new_branch_slug, "main")
+                .create_branch_at_commit(new_branch_slug, snap.commit, now_ms)
                 .map_err(store_err)?;
-            if let Err(e) = store.restore_snapshot(&snap_name, new_branch_slug) {
-                let _ = store.delete_branch(new_branch_slug);
-                return Err(store_err(e));
-            }
             "kvistdb_backup_restore"
         } else {
             let store_clone = store.clone();

@@ -515,10 +515,15 @@ impl StoreShared {
             }
             WalOp::ResetBranch { name, .. } => (name, self.clock.now_ms(), None),
             WalOp::PublishBranchRoot {
-                target,
+                target: branch,
                 timestamp_ms,
                 ..
-            } => (target, *timestamp_ms, None),
+            }
+            | WalOp::RestoreCommit {
+                branch,
+                timestamp_ms,
+                ..
+            } => (branch, *timestamp_ms, None),
             _ => return None,
         };
         let mut written_keys = Vec::new();
@@ -907,6 +912,31 @@ impl StoreShared {
                     cid
                 };
                 self.sequences.lock().remove(target);
+                ws.superblock.commit_seq = cid.0;
+                self.catalog_version.fetch_add(1, Ordering::Release);
+                Ok(Some(cid))
+            }
+            WalOp::RestoreCommit {
+                branch,
+                commit,
+                timestamp_ms,
+                message,
+            } => {
+                let head = dag.branch(branch)?.head;
+                let root = dag.commit(*commit)?.root_page;
+                // Content from elsewhere is merged in, or a later merge with where it came from
+                // would start too far back.
+                let foreign = dag.find_lca(head, *commit).ok() != Some(*commit);
+                let second_parent = foreign.then_some(*commit);
+                let cid = dag.add_commit(
+                    Some(head),
+                    second_parent,
+                    root,
+                    *timestamp_ms,
+                    message.clone(),
+                );
+                dag.branches.get_mut(branch).unwrap().head = cid;
+                self.sequences.lock().remove(branch);
                 ws.superblock.commit_seq = cid.0;
                 self.catalog_version.fetch_add(1, Ordering::Release);
                 Ok(Some(cid))
@@ -2288,21 +2318,23 @@ impl KvistStore {
         from_branch: &str,
         timestamp_ms: u64,
     ) -> Result<CommitId> {
-        let from_commit = {
-            let dag = self.shared.dag.read();
-            let found = dag.commit_at(from_branch, timestamp_ms)?;
-            // `commit_at` falls back to the oldest commit, which is usually an empty database.
-            let oldest_ms = dag.commit(found)?.timestamp_ms;
-            if oldest_ms > timestamp_ms {
-                return Err(StoreError::BeforeHistory {
-                    branch: from_branch.to_string(),
-                    oldest_ms,
-                });
-            }
-            found
-        };
+        let from_commit = self.commit_at_time(from_branch, timestamp_ms)?;
         let ts = self.shared.clock.now_ms();
         self.create_branch_at_commit(name, from_commit, ts)
+    }
+
+    fn commit_at_time(&self, branch: &str, timestamp_ms: u64) -> Result<CommitId> {
+        let dag = self.shared.dag.read();
+        let found = dag.commit_at(branch, timestamp_ms)?;
+        // `commit_at` falls back to the oldest commit, which is usually an empty database.
+        let oldest_ms = dag.commit(found)?.timestamp_ms;
+        if oldest_ms > timestamp_ms {
+            return Err(StoreError::BeforeHistory {
+                branch: branch.to_string(),
+                oldest_ms,
+            });
+        }
+        Ok(found)
     }
 
     pub fn create_branch_at_commit(
@@ -2472,24 +2504,60 @@ impl KvistStore {
 
     /// Atomically restore `snapshot` onto `target_branch` only if its immutable branch ID matches
     /// `expected_target_id` (when `Some`), validated under `write_state`.
+    ///
+    /// This is a new commit, like all restores: what it undoes stays in the history.
     pub fn restore_snapshot_if_id(
         &self,
         snapshot: &str,
         target_branch: &str,
         expected_target_id: Option<u64>,
     ) -> Result<CommitId> {
+        let find = || {
+            let dag = self.shared.dag.read();
+            let found = dag.snapshots.get(snapshot).map(|s| s.commit);
+            found.ok_or_else(|| StoreError::SnapshotNotFound(snapshot.to_string()))
+        };
+        let message = format!("restore snapshot {snapshot}");
+        self.restore_commit(target_branch, expected_target_id, message, find)
+    }
+
+    /// Give `target_branch` the content that `source_branch` had at `timestamp_ms`.
+    pub fn restore_branch_at_time(
+        &self,
+        target_branch: &str,
+        expected_target_id: Option<u64>,
+        source_branch: &str,
+        timestamp_ms: u64,
+    ) -> Result<CommitId> {
+        let message = format!("restore {source_branch} at {timestamp_ms}");
+        self.restore_commit(target_branch, expected_target_id, message, || {
+            self.commit_at_time(source_branch, timestamp_ms)
+        })
+    }
+
+    /// `find` runs under `write_state`, so that the commit it finds cannot be pruned meanwhile.
+    fn restore_commit(
+        &self,
+        branch: &str,
+        expected_id: Option<u64>,
+        message: String,
+        find: impl FnOnce() -> Result<CommitId>,
+    ) -> Result<CommitId> {
+        let op = WalOp::RestoreCommit {
+            branch: branch.to_string(),
+            commit: CommitId(0),
+            timestamp_ms: self.shared.clock.now_ms(),
+            message,
+        };
         let staged = self.stage(
-            WalOp::RestoreSnapshot {
-                snapshot: snapshot.to_string(),
-                target_branch: target_branch.to_string(),
-            },
-            |_op| {
-                if let Some(exp) = expected_target_id {
-                    let dag = self.shared.dag.read();
-                    let info = dag.branch(target_branch)?;
-                    if info.id != exp {
-                        return Err(StoreError::BranchNotFound(target_branch.to_string()));
-                    }
+            op,
+            |op| {
+                let id = self.shared.dag.read().branch(branch)?.id;
+                if expected_id.is_some_and(|expected| expected != id) {
+                    return Err(StoreError::BranchNotFound(branch.to_string()));
+                }
+                if let WalOp::RestoreCommit { commit, .. } = op {
+                    *commit = find()?;
                 }
                 Ok(())
             },
@@ -2497,7 +2565,7 @@ impl KvistStore {
         )?;
         let cid = staged.commit;
         staged.wait()?;
-        Ok(cid.unwrap())
+        Ok(cid.expect("a restore always makes a commit"))
     }
 
     pub fn diff_branches(
