@@ -18,7 +18,7 @@ use kvist_sql::catalog::{
     TableNameLookup, encode_row_key_i64_stack,
 };
 use kvist_sql::copy::write_record;
-use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single};
+use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single, encode_value};
 use kvist_sql::{
     ChannelAction, ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate, QueryResult,
     SESSION_TERMINATED, Session, SqlError, SqlResult, TableSchema, Value, parse_one,
@@ -873,28 +873,22 @@ impl KeylessInsertPlan {
         row.extend_from_slice(&(self.cols.len() as u16).to_le_bytes());
         let now = session.now_us();
         for col in &self.cols {
-            let (tag, val) = match col {
+            let val = match col {
                 InsertCol::Int {
                     arg,
                     nullable,
                     data_type,
                 } => match arg.get(Some(portal)) {
-                    Some(v) if check_int_range(v, data_type).is_ok() => (2, v),
-                    None if *nullable && arg.is_null(portal) => {
-                        row.push(0);
-                        continue;
-                    }
+                    Some(v) if check_int_range(v, data_type).is_ok() => Value::Int64(v),
+                    None if *nullable && arg.is_null(portal) => Value::Null,
                     // The general executor has the right error for this.
                     _ => return Ok(None),
                 },
-                InsertCol::Now { zoned } => (if *zoned { 7 } else { 14 }, now),
-                InsertCol::Null => {
-                    row.push(0);
-                    continue;
-                }
+                InsertCol::Now { zoned: true } => Value::Timestamp(now),
+                InsertCol::Now { zoned: false } => Value::LocalTimestamp(now),
+                InsertCol::Null => Value::Null,
             };
-            row.push(tag);
-            row.extend_from_slice(&val.to_le_bytes());
+            encode_value(&val, &mut row);
         }
         let table = CompiledFor {
             catalog_key: &self.catalog_key,
@@ -3273,5 +3267,28 @@ fn read_cstr(buf: &[u8], start: usize) -> (String, usize) {
             String::from_utf8_lossy(&buf[start..]).to_string(),
             buf.len(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kvist_store::{SimIo, StoreConfig, SystemClock};
+
+    use super::*;
+
+    /// `prepared_inserts_store_the_same_bytes_as_other_inserts` checks what such a plan writes.
+    #[test]
+    fn inserts_of_integers_and_times_without_a_key_need_no_planning() {
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let clock = Arc::new(SystemClock);
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+        let mut session = Session::new(store, "main");
+        let create = "CREATE TABLE t (local TIMESTAMP, zoned TIMESTAMPTZ, a INT2, b INT4, c INT8,
+                                      no_param INT, no_time TIMESTAMP, omitted TEXT, last INT)";
+        session.execute_sql(create).unwrap();
+        let insert = "INSERT INTO t (local, zoned, a, b, c, no_param, no_time, last)
+                      VALUES (now(), now(), 7, $1, 9000000000, $2, NULL, 9)";
+        let plan = FastPlan::compile(&session, &parse_one(insert).unwrap());
+        assert!(matches!(plan, Some(FastPlan::KeylessInsert(_))));
     }
 }

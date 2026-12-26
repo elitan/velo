@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kvist_sql::Session;
+use kvist_sql::{Session, Value};
 use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
 use kvist_wire::PgWireServer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -1130,4 +1130,96 @@ async fn statements_do_not_decode_the_tables_they_do_not_use() {
             assert!(msgs.iter().any(|m| m.0 == b'D'), "{sql}");
         }
     }
+}
+
+/// The rows of `t`, as they are stored.
+fn stored_rows(store: &KvistStore) -> Vec<Vec<u8>> {
+    let view = store.read_branch("main").unwrap();
+    let rows = view.scan_prefix(&[kvist_sql::catalog::PREFIX_ROW]).unwrap();
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+/// The values in the body of a `DataRow` message.
+fn text_fields(body: &[u8]) -> Vec<Option<&str>> {
+    let mut rest = &body[2..];
+    let mut fields = Vec::new();
+    while let Some((len, tail)) = rest.split_first_chunk() {
+        let len = usize::try_from(i32::from_be_bytes(*len)).ok();
+        let (field, tail) = tail.split_at(len.unwrap_or(0));
+        fields.push(len.map(|_| std::str::from_utf8(field).unwrap()));
+        rest = tail;
+    }
+    fields
+}
+
+/// Prepared inserts into a table without a key write their rows without the executor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_inserts_store_the_same_bytes_as_other_inserts() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    let create = "CREATE TABLE t (local TIMESTAMP, zoned TIMESTAMPTZ, a INT2, b INT4, c INT8,
+                                  no_param INT, no_time TIMESTAMP, omitted TEXT, last INT)";
+    assert_eq!(c.query(create).await.0, None);
+    let insert = |b: &str, no_param: &str| {
+        format!(
+            "INSERT INTO t (local, zoned, a, b, c, no_param, no_time, last)
+             VALUES (now(), now(), 7, {b}, 9000000000, {no_param}, NULL, 9)"
+        )
+    };
+    let prepared = insert("$1", "$2");
+    c.send(b'P', format!("s\0{prepared}\0\0\0").as_bytes())
+        .await;
+    c.send(b'S', b"").await;
+    assert_eq!(c.ready().await.0, None);
+
+    // `now()` is the same in the whole transaction.
+    assert_eq!(c.query("BEGIN").await.0, None);
+    let params = b"\0\x02\0\0\0\x02-8\xff\xff\xff\xff";
+    c.send(b'B', &[b"\0s\0\0\0", &params[..], b"\0\0"].concat())
+        .await;
+    c.send(b'E', b"\0\0\0\0\0").await;
+    c.send(b'S', b"").await;
+    assert_eq!(c.ready().await, (None, b'T'));
+    assert_eq!(c.query(&insert("-8", "NULL")).await.0, None);
+    assert_eq!(c.query("COMMIT").await.0, None);
+
+    let rows = stored_rows(&srv.store);
+    let [fast, other] = &rows[..] else {
+        panic!("{rows:?}");
+    };
+    let us = &other[3..11];
+    let int = |n: i64| [&[2][..], &n.to_le_bytes()].concat();
+    let expected = [
+        &[9, 0][..],
+        &[16],
+        us,
+        &[7],
+        us,
+        &int(7),
+        &int(-8),
+        &int(9_000_000_000),
+        &[0, 0, 0],
+        &int(9),
+    ]
+    .concat();
+    assert_eq!(*other, expected);
+    assert_eq!(*fast, expected);
+
+    c.send(b'Q', b"SELECT * FROM t\0").await;
+    let msgs = c.until(b'Z').await;
+    let rows: Vec<_> = msgs.iter().filter(|m| m.0 == b'D').collect();
+    assert_eq!(rows.len(), 2);
+    let us = i64::from_le_bytes(us.try_into().unwrap());
+    let local = Value::LocalTimestamp(us).to_pg_text();
+    let zoned = format!("{local}+00");
+    let times = [Some(local.as_str()), Some(zoned.as_str())];
+    let rest = [Some("7"), Some("-8"), Some("9000000000")];
+    let expected = [&times[..], &rest, &[None; 3], &[Some("9")]].concat();
+    for row in rows {
+        assert_eq!(text_fields(&row.1), expected);
+    }
+    c.send(b'Q', b"SELECT 1 FROM t WHERE local = zoned::timestamp\0")
+        .await;
+    let msgs = c.until(b'Z').await;
+    assert_eq!(msgs.iter().filter(|m| m.0 == b'D').count(), 2);
 }

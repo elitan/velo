@@ -1095,7 +1095,9 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
     }
 }
 
-fn encode_value(v: &Value, out: &mut Vec<u8>) {
+/// Append a value of a row. See [`encode_row`].
+#[inline]
+pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
     match v {
         Value::Null => out.push(0),
         Value::Bool(b) => {
