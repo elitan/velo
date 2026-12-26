@@ -11,10 +11,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use crate::error::Result;
 use crate::io::StorageIo;
-use crate::wal::{Wal, WalOp};
-
-/// The WAL file grows in steps, so that most syncs need not update its size on disk.
-const PREALLOCATE: u64 = 8 * 1024 * 1024;
+use crate::wal::{WAL_GROW_BYTES, Wal, WalOp};
 
 #[derive(Default)]
 struct State {
@@ -23,7 +20,7 @@ struct State {
     /// Encoded records that the thread has not picked up yet, and their place in the file.
     pending: Vec<u8>,
     pending_at: u64,
-    /// Changes whenever a checkpoint empties the WAL.
+    /// Changes whenever a checkpoint starts the WAL over.
     generation: u64,
     has_work: bool,
     shutdown: bool,
@@ -51,7 +48,7 @@ struct Shared {
     state: Mutex<State>,
     work: Condvar,
     done: Condvar,
-    /// Held while the WAL file is written or truncated. Taken before `state`.
+    /// Held while the WAL file is written or started over. Taken before `state`.
     file: Mutex<()>,
 }
 
@@ -108,7 +105,7 @@ impl Shared {
             }
             let end = buf_at + buf.len() as u64;
             if end > allocated {
-                allocated = end.next_multiple_of(PREALLOCATE);
+                allocated = end.next_multiple_of(WAL_GROW_BYTES);
                 // Only an optimization. If the disk is full, the write below reports it.
                 let _ = io.preallocate(allocated);
             }
@@ -175,7 +172,7 @@ impl Flusher {
         self.shared.finish(st);
     }
 
-    /// Empty the WAL after a checkpoint that includes all of its records.
+    /// Start the WAL over after a checkpoint that includes all of its records.
     pub fn reset(&self, wal: &mut Wal) -> Result<()> {
         let _file = self.shared.file.lock();
         wal.reset_after_checkpoint(&*self.io)?;

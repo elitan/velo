@@ -884,17 +884,15 @@ pub async fn recover_from_backup(
             .await
             .map_err(|e| RpcError::internal(format!("backup restore task failed: {e}")))?
             .map_err(map_kvist_err)?;
-            let (port, _) = ctx
-                .state
+            ctx.state
                 .kvistdb
-                .ensure_branch_port(
+                .ensure_branch_running(
                     &project.id.to_string(),
                     &target.id.to_string(),
                     &target.slug,
                     target.password_version.max(1) as u64,
                     target.store_branch_id.and_then(|v| u64::try_from(v).ok()),
                 )
-                .await
                 .map_err(map_kvist_err)?;
             let handle = ctx
                 .state
@@ -903,7 +901,6 @@ pub async fn recover_from_backup(
                 .unwrap_or(kvist_core::ComputeHandle {
                     branch_id: target.id.to_string(),
                     pid: std::process::id(),
-                    port,
                     state: BranchLifecycleState::Running,
                     pgdata_dir: PathBuf::new(),
                     socket_dir: PathBuf::new(),
@@ -1077,17 +1074,15 @@ pub async fn recover_pitr(
                     target_ms,
                 )
                 .map_err(map_kvist_err)?;
-            let (port, _) = ctx
-                .state
+            ctx.state
                 .kvistdb
-                .ensure_branch_port(
+                .ensure_branch_running(
                     &project.id.to_string(),
                     &target.id.to_string(),
                     &target.slug,
                     target.password_version.max(1) as u64,
                     target.store_branch_id.and_then(|v| u64::try_from(v).ok()),
                 )
-                .await
                 .map_err(map_kvist_err)?;
             let handle = ctx
                 .state
@@ -1096,7 +1091,6 @@ pub async fn recover_pitr(
                 .unwrap_or(kvist_core::ComputeHandle {
                     branch_id: target.id.to_string(),
                     pid: std::process::id(),
-                    port,
                     state: BranchLifecycleState::Running,
                     pgdata_dir: PathBuf::new(),
                     socket_dir: PathBuf::new(),
@@ -1252,7 +1246,6 @@ async fn finalize_new_recovered_branch(
     let now = Utc::now();
     let status = BranchStatus::Running;
     let strategy = BranchCloneStrategy::CleanSnapshot;
-    let port_i64 = i64::from(created.handle.port);
     let create_ms = created.timings.total_ms;
     let store_branch_id = created.store_branch_id as i64;
 
@@ -1260,9 +1253,9 @@ async fn finalize_new_recovered_branch(
         Branch,
         r#"INSERT INTO branches
            (id, project_id, parent_branch_id, slug, name, is_root, slot_id, status, clone_strategy,
-            backend_port, last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,
+            last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,
             expires_at, last_active_at, created_at, updated_at, durable, store_branch_id)
-           VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, $10, NULL, 0, false, NULL, $11, $11, $11, true, $12)
+           VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, NULL, 0, false, NULL, $10, $10, $10, true, $11)
            RETURNING *"#,
         branch_id,
         project.id,
@@ -1272,7 +1265,6 @@ async fn finalize_new_recovered_branch(
         created.slot_id,
         status,
         strategy,
-        port_i64,
         create_ms,
         now,
         store_branch_id
@@ -1324,26 +1316,19 @@ async fn finalize_in_place_restore(
 ) -> RpcResult<RecoveryOutput> {
     let now = Utc::now();
     let status = BranchStatus::Running;
-    let port_i64 = i64::from(created.handle.port);
     sqlx::query!(
         r#"UPDATE branches
-           SET slot_id = $1, status = $2, backend_port = $3, last_active_at = $4, updated_at = $4
-           WHERE id = $5"#,
+           SET slot_id = $1, status = $2, last_active_at = $3, updated_at = $3
+           WHERE id = $4"#,
         created.slot_id,
         status,
-        port_i64,
         now,
         target.id
     )
     .execute(&state.db)
     .await?;
 
-    state.routes.update_backend(
-        &target.id.to_string(),
-        created.handle.port,
-        BranchLifecycleState::Running,
-        None,
-    );
+    state.routes.mark_running(&target.id.to_string(), None);
 
     log_branch_event(
         &state.db,

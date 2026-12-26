@@ -12,7 +12,7 @@ use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
@@ -153,14 +153,17 @@ impl Default for ProxyConfig {
 
 #[derive(Debug, Clone)]
 pub struct WakeOutcome {
-    pub backend_port: u16,
     pub wake_ms: f64,
     pub was_frozen: bool,
 }
 
-/// Callback interface implemented by the control plane / engine to wake, freeze, and stop branches.
+/// Callback interface implemented by the control plane / engine to connect to, wake, freeze, and
+/// stop branches.
 #[async_trait]
 pub trait BranchLifecycleController: Send + Sync {
+    /// Open a connection to the Postgres server of a branch, which runs in this process. Fails if
+    /// the branch is not running.
+    fn connect_branch(&self, branch_id: &str) -> Result<DuplexStream>;
     async fn wake_branch(&self, branch_id: &str) -> Result<WakeOutcome>;
     async fn freeze_branch(&self, branch_id: &str) -> Result<()>;
     async fn stop_branch(&self, branch_id: &str) -> Result<()>;
@@ -169,8 +172,8 @@ pub trait BranchLifecycleController: Send + Sync {
 struct SharedProxyRuntime {
     routes: Arc<BranchRouteTable>,
     controller: Arc<dyn BranchLifecycleController>,
-    /// Maps `(backend_pid, secret_key) -> backend_port` for `CancelRequest` forwarding.
-    cancel_keys: DashMap<(i32, i32), u16>,
+    /// Maps `(backend_pid, secret_key) -> branch_id` for `CancelRequest` forwarding.
+    cancel_keys: DashMap<(i32, i32), String>,
     tls_acceptor: Option<Arc<RwLock<TlsAcceptor>>>,
     require_tls: bool,
     sni_base_domain: Option<String>,
@@ -503,10 +506,10 @@ async fn forward_cancel_request(runtime: &SharedProxyRuntime, cancel: CancelRequ
         );
         return Ok(());
     };
-    let backend_port = *entry.value();
+    let branch_id = entry.value().clone();
     drop(entry);
 
-    let mut backend = connect_backend(backend_port).await?;
+    let mut backend = runtime.controller.connect_branch(&branch_id)?;
     backend
         .write_all(&cancel.raw_bytes)
         .await
@@ -514,7 +517,7 @@ async fn forward_cancel_request(runtime: &SharedProxyRuntime, cancel: CancelRequ
     let _ = backend.flush().await;
     tracing::debug!(
         pid = cancel.pid,
-        backend_port,
+        branch_id,
         "forwarded PostgreSQL CancelRequest to branch backend"
     );
     Ok(())
@@ -586,10 +589,8 @@ where
         branch_id: branch_id.clone(),
     };
 
-    let backend_port =
-        ensure_branch_awake(&branch_id, &runtime.routes, &runtime.controller, false).await;
-    let mut active_port = match backend_port {
-        Ok(port) => port,
+    let mut backend = match open_backend(&branch_id, &runtime).await {
+        Ok(stream) => stream,
         Err(err) => {
             tracing::warn!(branch = %route.branch_slug, error = %err, "proxy failed to wake branch");
             let msg = if runtime.require_branch_auth {
@@ -603,31 +604,6 @@ where
         }
     };
 
-    let mut backend = match connect_backend(active_port).await {
-        Ok(s) => s,
-        Err(_) => {
-            match ensure_branch_awake(&branch_id, &runtime.routes, &runtime.controller, true).await
-            {
-                Ok(new_port) => {
-                    active_port = new_port;
-                    connect_backend(new_port).await?
-                }
-                Err(err) => {
-                    tracing::warn!(branch = %route.branch_slug, error = %err, "proxy branch backend unavailable");
-                    let msg = if runtime.require_branch_auth {
-                        "Kvist database backend temporarily unavailable.".to_string()
-                    } else {
-                        format!("Kvist branch backend unavailable: {err}")
-                    };
-                    let err_pkt = encode_pg_error("57P03", &msg);
-                    let _ = client.write_all(&err_pkt).await;
-                    return Err(err);
-                }
-            }
-        }
-    };
-    let _ = backend.set_nodelay(true);
-
     // Forward the rewritten v3 StartupMessage cleanly to upstream PostgreSQL.
     let packet = match &peer {
         Some(addr) => startup_with_client_addr(&startup.rewritten_bytes, addr),
@@ -638,7 +614,7 @@ where
         .await
         .map_err(|e| KvistError::Proxy(format!("failed forwarding startup packet: {e}")))?;
 
-    // Passively sniff BackendKeyData ('K') so CancelRequest packets can be routed to `active_port`.
+    // Passively sniff BackendKeyData ('K') so CancelRequest packets can be routed to this branch.
     let cancel_guard = Arc::new(CancelKeyGuard {
         runtime: Arc::clone(&runtime),
         key: std::sync::Mutex::new(None),
@@ -648,7 +624,7 @@ where
     let mut wrapped_client = KeySniffingStream::new(client, move |pid, secret_key| {
         runtime_cb
             .cancel_keys
-            .insert((pid, secret_key), active_port);
+            .insert((pid, secret_key), branch_id.clone());
         if let Ok(mut g) = cancel_guard_cb.key.lock() {
             *g = Some((pid, secret_key));
         }
@@ -658,20 +634,31 @@ where
     Ok(())
 }
 
+/// Connect to a branch, waking it first if necessary.
+async fn open_backend(branch_id: &str, runtime: &SharedProxyRuntime) -> Result<DuplexStream> {
+    let (routes, controller) = (&runtime.routes, &runtime.controller);
+    ensure_branch_awake(branch_id, routes, controller, false).await?;
+    if let Ok(stream) = controller.connect_branch(branch_id) {
+        return Ok(stream);
+    }
+    // It was stopped without the route table knowing.
+    ensure_branch_awake(branch_id, routes, controller, true).await?;
+    controller.connect_branch(branch_id)
+}
+
 /// Coalesced wake-on-connect: if 50 connections hit a frozen/stopped branch at once,
-/// only one wakes Postgres while the rest await the branch's mutex and reuse the ready port.
+/// only one wakes Postgres while the rest await the branch's mutex.
 async fn ensure_branch_awake(
     branch_id: &str,
     routes: &Arc<BranchRouteTable>,
     controller: &Arc<dyn BranchLifecycleController>,
     force: bool,
-) -> Result<u16> {
+) -> Result<()> {
     if !force
         && let Some(current) = routes.get_by_id(branch_id)
         && current.state == BranchLifecycleState::Running
-        && current.backend_port > 0
     {
-        return Ok(current.backend_port);
+        return Ok(());
     }
 
     let lock = routes
@@ -682,40 +669,19 @@ async fn ensure_branch_awake(
     if !force
         && let Some(current) = routes.get_by_id(branch_id)
         && current.state == BranchLifecycleState::Running
-        && current.backend_port > 0
     {
-        return Ok(current.backend_port);
+        return Ok(());
     }
 
     let outcome = controller.wake_branch(branch_id).await?;
-    routes.update_backend(
-        branch_id,
-        outcome.backend_port,
-        BranchLifecycleState::Running,
-        Some(outcome.wake_ms),
-    );
+    routes.mark_running(branch_id, Some(outcome.wake_ms));
     tracing::info!(
         branch_id,
-        port = outcome.backend_port,
         wake_ms = outcome.wake_ms,
         was_frozen = outcome.was_frozen,
         "woke branch on incoming connection"
     );
-    Ok(outcome.backend_port)
-}
-
-async fn connect_backend(port: u16) -> Result<TcpStream> {
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
-        .await
-        .map_err(|_| {
-            KvistError::Proxy(format!("timed out connecting to backend 127.0.0.1:{port}"))
-        })?
-        .map_err(|e| {
-            KvistError::Proxy(format!(
-                "failed connecting to backend 127.0.0.1:{port}: {e}"
-            ))
-        })
+    Ok(())
 }
 
 async fn reload_tls_if_changed(

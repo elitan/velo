@@ -285,7 +285,6 @@ pub async fn create_branch_inner(
     let now = Utc::now();
     let status = BranchStatus::Running;
     let effective_strategy = from_clone_strategy(&created.timings.strategy);
-    let port_i64 = i64::from(created.handle.port);
     let create_ms = created.timings.total_ms;
     let parent_id = parent_branch.as_ref().map(|p| p.id);
     let store_branch_id = created.store_branch_id as i64;
@@ -294,9 +293,9 @@ pub async fn create_branch_inner(
         Branch,
         r#"INSERT INTO branches
            (id, project_id, parent_branch_id, slug, name, is_root, slot_id, status, clone_strategy,
-            backend_port, last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,
+            last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,
             expires_at, last_active_at, created_at, updated_at, durable, store_branch_id)
-           VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, $10, NULL, 0, $11, $12, $13, $13, $13, $14, $15)
+           VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, NULL, 0, $10, $11, $12, $12, $12, $13, $14)
            RETURNING *"#,
         branch_id,
         project.id,
@@ -306,7 +305,6 @@ pub async fn create_branch_inner(
         created.slot_id,
         status,
         effective_strategy,
-        port_i64,
         create_ms,
         auto_scale,
         expires_at,
@@ -428,13 +426,13 @@ pub async fn stop(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<BranchV
     ensure!(!branch.is_root, "cannot stop the root branch");
 
     let started = std::time::Instant::now();
-    ctx.state.kvistdb.stop_listener(&branch.id.to_string());
+    ctx.state.kvistdb.stop_branch(&branch.id.to_string());
     let stop_ms = (started.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
 
     let now = Utc::now();
     let status = BranchStatus::Stopped;
     sqlx::query!(
-        r#"UPDATE branches SET status = $1, backend_port = NULL, updated_at = $2 WHERE id = $3"#,
+        r#"UPDATE branches SET status = $1, updated_at = $2 WHERE id = $3"#,
         status,
         now,
         branch.id
@@ -452,7 +450,7 @@ pub async fn stop(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<BranchV
         Some(branch.id),
         &branch.slug,
         BranchEventType::Stopped,
-        Some("kvistdb_listener_stop"),
+        Some("kvistdb_stop"),
         Some(stop_ms),
         Some("Stopped branch wire listener (0 KB RAM)"),
     )
@@ -507,40 +505,32 @@ pub async fn reset_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<
         .reset_branch(&branch.project_id.to_string(), &branch.slug, &parent.slug)
         .await
         .map_err(map_kvist_err)?;
-    let (port, _) = state
+    state
         .kvistdb
-        .ensure_branch_port(
+        .ensure_branch_running(
             &branch.project_id.to_string(),
             &branch.id.to_string(),
             &branch.slug,
             branch.password_version.max(1) as u64,
             branch.store_branch_id.and_then(|v| u64::try_from(v).ok()),
         )
-        .await
         .map_err(map_kvist_err)?;
     let now = Utc::now();
     let status = BranchStatus::Running;
-    let port_i64 = i64::from(port);
     sqlx::query!(
         r#"UPDATE branches
-           SET slot_id = $1, status = $2, backend_port = $3, last_create_ms = $4,
-               last_active_at = $5, updated_at = $5
-           WHERE id = $6"#,
+           SET slot_id = $1, status = $2, last_create_ms = $3,
+               last_active_at = $4, updated_at = $4
+           WHERE id = $5"#,
         branch.slot_id,
         status,
-        port_i64,
         reset_ms,
         now,
         branch.id
     )
     .execute(&state.db)
     .await?;
-    state.routes.update_backend(
-        &branch.id.to_string(),
-        port,
-        BranchLifecycleState::Running,
-        None,
-    );
+    state.routes.mark_running(&branch.id.to_string(), None);
     log_branch_event(
         &state.db,
         branch.project_id,

@@ -20,8 +20,8 @@ pub trait StorageIo: Send + Sync {
         Ok(self.len()? == 0)
     }
     fn truncate(&self, len: u64) -> Result<()>;
-    /// Optional hint to pre-allocate zero-filled storage extents up to `len` bytes so subsequent
-    /// WAL `pwrite` + `fsync` calls don't dirty filesystem inode-size metadata on every commit.
+    /// Optional hint to grow the file to `len` bytes, so that not every WAL `fsync` has to update
+    /// its size on disk. Commits wait for this, so it must not write the new part. It reads as zeros.
     fn preallocate(&self, _len: u64) -> Result<()> {
         Ok(())
     }
@@ -199,19 +199,48 @@ impl StorageIo for OsFileIo {
         if cur_len >= target_len {
             return Ok(());
         }
-        // Write real zero blocks in 256 KB chunks so APFS/ext4 allocate physical extents upfront
-        // and subsequent WAL `fsync()` calls skip inode-size metadata journal commits.
-        let zeros = vec![0u8; 256 * 1024];
-        let mut off = cur_len;
-        while off < target_len {
-            let chunk = ((target_len - off) as usize).min(zeros.len());
-            self.write_at(off, &zeros[..chunk])?;
-            off += chunk as u64;
-        }
-        self.sync()?;
+        reserve_blocks(&self.file, cur_len, target_len)?;
+        // The next `sync` makes the size durable. Losing it in a crash does no harm.
+        self.file.set_len(target_len)?;
         Ok(())
     }
 }
+
+/// Have the file system set aside blocks for `from..to`, without writing them. Does nothing where
+/// that is not supported.
+#[cfg(unix)]
+fn reserve_blocks(file: &File, from: u64, to: u64) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let (fd, len) = (file.as_raw_fd(), (to - from) as libc::off_t);
+    #[cfg(target_os = "linux")]
+    let rc = unsafe { libc::fallocate(fd, 0, from as libc::off_t, len) };
+    #[cfg(target_vendor = "apple")]
+    let rc = {
+        let mut store = libc::fstore_t {
+            fst_flags: libc::F_ALLOCATEALL,
+            fst_posmode: libc::F_PEOFPOSMODE,
+            fst_offset: 0,
+            fst_length: len,
+            fst_bytesalloc: 0,
+        };
+        unsafe { libc::fcntl(fd, libc::F_PREALLOCATE, &mut store) }
+    };
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    let rc = {
+        let _ = (fd, len);
+        0
+    };
+    if rc == -1 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::StorageFull {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// The smallest unit that a disk writes at once.
+const SECTOR: usize = 512;
 
 #[derive(Clone, Debug)]
 struct PendingWrite {
@@ -264,10 +293,26 @@ impl SimIo {
                 // Dropped completely
                 continue;
             } else if roll < 75 {
-                // Torn write: partial prefix or corrupted tail inside the written range
                 if pw.data.is_empty() {
                     continue;
                 }
+                if rng.random_bool(0.5) {
+                    // The disk writes sectors in any order, so any subset may have landed
+                    let mut at = 0;
+                    while at < pw.data.len() {
+                        let pos = pw.offset as usize + at;
+                        let n = (SECTOR - pos % SECTOR).min(pw.data.len() - at);
+                        if rng.random_bool(0.5) {
+                            if crashed.len() < pos + n {
+                                crashed.resize(pos + n, 0);
+                            }
+                            crashed[pos..pos + n].copy_from_slice(&pw.data[at..at + n]);
+                        }
+                        at += n;
+                    }
+                    continue;
+                }
+                // Torn write: partial prefix or corrupted tail inside the written range
                 let cut = rng.random_range(1..=pw.data.len());
                 let end = pw.offset as usize + cut;
                 if crashed.len() < end {

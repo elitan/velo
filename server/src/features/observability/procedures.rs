@@ -226,7 +226,7 @@ pub async fn list_roles(
     let ep = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    let roles = kdb::list_roles(ep.port, ep.password.as_deref())
+    let roles = kdb::list_roles(&ep.backend, ep.password.as_deref())
         .await
         .map_err(map_kvist_err)?;
     Ok(ListRolesOutput { roles })
@@ -251,7 +251,7 @@ pub async fn create_role(
         .await
         .map_err(map_kvist_err)?;
     kdb::create_role(
-        ep.port,
+        &ep.backend,
         ep.password.as_deref(),
         name,
         &password,
@@ -297,7 +297,7 @@ pub async fn reset_role_password(
     let ep = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    kdb::reset_role_password(ep.port, ep.password.as_deref(), name, &password)
+    kdb::reset_role_password(&ep.backend, ep.password.as_deref(), name, &password)
         .await
         .map_err(map_kvist_err)?;
 
@@ -327,7 +327,7 @@ pub async fn delete_role(
     let ep = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    kdb::delete_role(ep.port, ep.password.as_deref(), &input.name)
+    kdb::delete_role(&ep.backend, ep.password.as_deref(), &input.name)
         .await
         .map_err(map_kvist_err)?;
     audit(
@@ -351,7 +351,7 @@ pub async fn list_databases(
     let ep = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    let databases = kdb::list_databases_detailed(ep.port, ep.password.as_deref())
+    let databases = kdb::list_databases_detailed(&ep.backend, ep.password.as_deref())
         .await
         .map_err(map_kvist_err)?;
     Ok(ListDatabasesOutput { databases })
@@ -368,7 +368,7 @@ pub async fn create_database(
         .await
         .map_err(map_kvist_err)?;
     kdb::create_database(
-        ep.port,
+        &ep.backend,
         ep.password.as_deref(),
         name,
         input.owner.as_deref(),
@@ -398,7 +398,7 @@ pub async fn delete_database(
     let ep = ensure_branch_running(&ctx.state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
-    kdb::delete_database(ep.port, ep.password.as_deref(), &input.name)
+    kdb::delete_database(&ep.backend, ep.password.as_deref(), &input.name)
         .await
         .map_err(map_kvist_err)?;
     audit(

@@ -290,16 +290,17 @@ async fn per_branch_password_isolation_rotation_and_recreate_invalidation() {
         .is_err()
     );
 
-    // Direct loopback connection to `agent-a`'s backend port trying to switch to `main` is rejected!
-    let a_backend_port = kvistdb
-        .get_handle(&agent_a.branch.branch.id.to_string())
-        .unwrap()
-        .port;
-    let direct_err = pg_connect(&format!(
-        "postgresql://postgres%40main:{pw_a}@127.0.0.1:{a_backend_port}/postgres"
-    ))
-    .await
-    .expect_err("pinned backend listener must reject cross-branch route");
+    // Direct connection to `agent-a`'s backend trying to switch to `main` is rejected!
+    let a_stream = kvistdb
+        .connect_branch(&agent_a.branch.branch.id.to_string())
+        .unwrap();
+    let direct_err = tokio_postgres::Config::new()
+        .user("postgres@main")
+        .password(&pw_a)
+        .connect_raw(a_stream, NoTls)
+        .await
+        .err()
+        .expect("pinned backend must reject cross-branch route");
     assert_eq!(direct_err.code().map(|c| c.code()), Some("28P01"));
 
     // 4. Branch reset keeps the same password and connection string
@@ -598,17 +599,16 @@ async fn per_branch_password_isolation_rotation_and_recreate_invalidation() {
         "alpha-main"
     );
 
-    // 9. Stale wake with the retired store_branch_id MUST NOT bind a listener to the recreated branch!
+    // 9. Stale wake with the retired store_branch_id MUST NOT start the recreated branch!
     assert!(
         kvistdb
-            .ensure_branch_port(
+            .ensure_branch_running(
                 &alpha.project.id.to_string(),
                 &agent_a.branch.branch.id.to_string(),
                 "agent-a",
                 1,
                 Some(old_store_id),
             )
-            .await
             .is_err()
     );
 

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use kvist_store::wal::Wal;
 use kvist_store::{
     CheckpointReader, CommitId, DirLock, KvistStore, OsFileIo, PAGE_SIZE, PageId, SimIo, StorageIo,
     StoreConfig, SystemClock,
@@ -262,6 +263,14 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Does a WAL have records that may not be in the data file yet? The file itself stays around.
+fn wal_has_records(path: &Path) -> TierResult<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    Ok(!Wal::is_blank(&OsFileIo::open_read_only(path)?)?)
+}
+
 fn create_private_file(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).write(true).truncate(true);
@@ -481,15 +490,14 @@ pub fn cold_recover_from_object_store(
     // If an existing database has uncheckpointed WAL records, checkpoint it first under our
     // held `DirLock` so parking/removing `kvist.wal` before replacing `kvist.data` can NEVER
     // lose committed records even if power is cut between the two renames!
-    let has_nonempty_wal = match fs::metadata(&wal_path) {
-        Ok(m) => m.len() > 0,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+    let has_wal_records = match wal_has_records(&wal_path) {
+        Ok(found) => found,
         Err(e) => {
             let _ = fs::remove_file(&staged_path);
-            return Err(e.into());
+            return Err(e);
         }
     };
-    if data_path.exists() && has_nonempty_wal {
+    if data_path.exists() && has_wal_records {
         let existing_data: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&data_path)?);
         let existing_wal: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&wal_path)?);
         match KvistStore::open_with_io(
@@ -651,9 +659,7 @@ impl TieredStorageIo {
             Err(e) => return Err(e.into()),
         };
 
-        let has_nonempty_wal = fs::metadata(&wal_path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false);
+        let has_wal_records = wal_has_records(&wal_path)?;
         let has_nonempty_data = fs::metadata(local_cache_file)
             .map(|m| m.len() > 0)
             .unwrap_or(false);
@@ -668,7 +674,7 @@ impl TieredStorageIo {
                 Some(meta)
             }
             Some(meta) => {
-                if meta.local_dirty || has_nonempty_wal {
+                if meta.local_dirty || has_wal_records {
                     return Err(TierError::Manifest(format!(
                         "tiered cache for '{}' gen {} has unpublished local writes; push or clear cache before opening '{}' gen {}",
                         meta.db_id, meta.generation, manifest.db_id, manifest.generation
@@ -677,7 +683,7 @@ impl TieredStorageIo {
                 None
             }
             None => {
-                if has_nonempty_data || has_nonempty_wal {
+                if has_nonempty_data || has_wal_records {
                     return Err(TierError::Manifest(
                         "target cache directory contains existing database files without tiered cache metadata"
                             .into(),

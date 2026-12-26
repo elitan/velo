@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE branches\n                           SET status = $1, backend_port = NULL, last_wake_ms = $2,\n                               store_branch_id = COALESCE(store_branch_id, $3), updated_at = $4\n                           WHERE id = $5",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "52b567e3b2e1eb2b075418b5ca632781396c99cd2300db4f1e9ba72315ca3cd2"
+}

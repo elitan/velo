@@ -248,6 +248,7 @@ pub async fn run_backup_maintenance(
                 project = %slug,
                 commits = r.commits_removed,
                 pages = r.pages_freed,
+                truncated = r.pages_truncated,
                 "vacuumed project history"
             ),
             Ok(None) => {}
