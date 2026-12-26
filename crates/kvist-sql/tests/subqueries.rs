@@ -383,13 +383,16 @@ fn subqueries_that_never_read_the_outer_row_run_once() {
     let mut s = sess(&store());
     run(
         &mut s,
-        "CREATE TABLE u (id INT PRIMARY KEY, n INT, kind INT);
-         CREATE TABLE p (id INT PRIMARY KEY, user_id INT, kind INT, deleted BOOL, team INT);
+        "CREATE TABLE u (id INT PRIMARY KEY, n INT, kind INT, team INT, big INT);
+         CREATE TABLE p (id INT PRIMARY KEY, user_id INT, kind INT, deleted BOOL, team INT, big INT);
          CREATE INDEX p_kind ON p (kind);
          CREATE INDEX p_team ON p (team);
+         CREATE INDEX p_big ON p (big);
          CREATE TABLE none (id INT PRIMARY KEY, user_id INT);
-         INSERT INTO u SELECT g, g, 7 FROM generate_series(1, 1000) g;
-         INSERT INTO p SELECT g, g, 7, false, g % 200 FROM generate_series(1, 5000) g;",
+         INSERT INTO u SELECT g, g, 7, CASE WHEN g > 1 THEN g % 200 ELSE 999 END,
+             CASE WHEN g > 1 THEN g % 2 ELSE 5 END FROM generate_series(1, 1000) g;
+         INSERT INTO p SELECT g, g, 7, false, g % 200, CASE WHEN g > 3 THEN g % 2 ELSE 5 END
+             FROM generate_series(1, 5000) g;",
     );
     for (sql, want) in [
         (
@@ -427,6 +430,19 @@ fn subqueries_that_never_read_the_outer_row_run_once() {
             "(SELECT p.id FROM p WHERE p.deleted AND p.kind = u.kind ORDER BY p.id DESC LIMIT 1) = 1",
             "0",
         ),
+        // For the first outer row the index gives no row, or only a few.
+        (
+            "EXISTS (SELECT 1 FROM p WHERE p.deleted AND p.team = u.team)",
+            "0",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM p WHERE p.deleted AND p.big = u.big)",
+            "0",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM p JOIN u c ON c.id = p.id WHERE p.deleted AND p.big = u.big)",
+            "0",
+        ),
         // An index gives few rows for each outer value, but there are many of those.
         (
             "EXISTS (SELECT 1 FROM p WHERE p.deleted AND p.team = u.id % 200)",
@@ -435,6 +451,27 @@ fn subqueries_that_never_read_the_outer_row_run_once() {
         // The empty table is first, so the other one is what is read for nothing.
         (
             "EXISTS (SELECT 1 FROM p JOIN none n ON n.id = p.id WHERE n.user_id = u.id)",
+            "0",
+        ),
+        // The outer value could leave out rows of the first table before a join.
+        (
+            "EXISTS (SELECT 1 FROM p JOIN u c ON c.id = p.user_id WHERE p.deleted AND p.user_id = u.id)",
+            "0",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM p LEFT JOIN u c ON c.id = p.id WHERE p.deleted AND p.team = u.id % 200)",
+            "0",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM u c JOIN p ON p.id = c.id WHERE c.kind = u.kind AND p.deleted)",
+            "0",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM u c, p WHERE p.id = c.id AND c.n > u.id % 2 AND p.deleted)",
+            "0",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM p, LATERAL (SELECT p.id + 1 AS x) l WHERE p.deleted AND p.user_id = u.id)",
             "0",
         ),
         // In a subquery that does depend on the outer row, and in one that does not.
@@ -607,6 +644,14 @@ fn vector_searches_depend_on_the_outer_row() {
 /// first outer rows find nothing, which is where a result may be kept by mistake.
 #[test]
 fn indexes_do_not_change_correlated_subqueries() {
+    std::thread::scope(|scope| {
+        for seed in 1..=4 {
+            scope.spawn(move || compare_with_and_without_indexes(seed));
+        }
+    });
+}
+
+fn compare_with_and_without_indexes(mut seed: u64) {
     let data = "CREATE TABLE u (id INT PRIMARY KEY, cat INT, n INT, ref INT, v VECTOR(2), tag JSONB, w TEXT);
          CREATE TABLE d (id INT PRIMARY KEY, cat INT, n INT, hot BOOL, v VECTOR(2), tags JSONB,
                          body TEXT, tsv TSVECTOR);
@@ -656,7 +701,7 @@ fn indexes_do_not_change_correlated_subqueries() {
         "u.cat = 1",
         "u.id > 3",
         "d.id < 15 AND EXISTS (SELECT 1 FROM d e WHERE e.id = d.id + 1 AND e.cat = u.cat)",
-        "d.n IN (SELECT e.n FROM d e WHERE e.cat = u.cat AND e.hot)",
+        "d.id % 5 = 0 AND d.n IN (SELECT e.n FROM d e WHERE e.cat = u.cat AND e.hot)",
     ];
     // With a last key, so that the answer does not depend on the order of the rows.
     let orders = [
@@ -670,7 +715,6 @@ fn indexes_do_not_change_correlated_subqueries() {
         "d.id, d.ctid",
     ];
     // Not `rand`, so that a failure can be repeated.
-    let mut seed = 7_u64;
     let mut pick = |n: usize| {
         seed = seed
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -678,8 +722,8 @@ fn indexes_do_not_change_correlated_subqueries() {
         (seed >> 33) as usize % n
     };
     let mut wrong = Vec::new();
-    for i in 0..400 {
-        if i == 150 {
+    for i in 0..130 {
+        if i == 60 {
             // From here on, some rows are only in the transaction.
             for s in [&mut plain, &mut indexed] {
                 run(
@@ -701,10 +745,32 @@ fn indexes_do_not_change_correlated_subqueries() {
         let order = orders[pick(orders.len())];
         let limit = [1, 1, 2, 10][pick(4)];
         let list = format!("SELECT d.id FROM d WHERE {filter} ORDER BY {order} LIMIT {limit}");
-        let sub = match pick(7) {
+        // Here the conditions leave out rows of the first table before the join.
+        let joined = [
+            "d JOIN d e ON e.id = d.id",
+            "d JOIN d e ON e.n = d.n AND e.id < 9",
+            "d LEFT JOIN d e ON e.id = d.id + 1 AND e.hot",
+            "d JOIN d e ON e.id = d.id AND e.n > u.n",
+            "d LEFT JOIN d e ON e.id = d.id AND e.cat = u.cat",
+            "d e JOIN d ON d.id = e.id",
+            "d, d e",
+            "d e, d",
+            "d CROSS JOIN LATERAL (SELECT e.id FROM d e WHERE e.id = d.id) e",
+            "d LEFT JOIN LATERAL (SELECT e.id FROM d e WHERE e.id = d.id AND e.hot) e ON true",
+        ][pick(10)];
+        let joined_filter = match joined {
+            "d, d e" | "d e, d" => format!("e.id < 4 AND {filter}"),
+            // These run once for each row of `d`.
+            _ if joined.contains("LATERAL") => format!("d.id % 25 = 0 AND {filter}"),
+            _ => filter.clone(),
+        };
+        let sub = match pick(12) {
             0 => format!("EXISTS (SELECT 1 FROM d WHERE {filter})"),
             1 => format!("(SELECT count(*) FROM d WHERE {filter})"),
-            2 => format!("(SELECT max(d.id) FROM d JOIN d e ON e.id = d.id WHERE {filter})"),
+            2 | 7 => format!("(SELECT max(d.id) FROM {joined} WHERE {joined_filter})"),
+            8 | 9 => format!("EXISTS (SELECT 1 FROM {joined} WHERE {joined_filter})"),
+            10 => format!("(SELECT count(*) FROM {joined} WHERE {joined_filter})"),
+            11 => format!("(SELECT sum(e.id) FROM {joined} WHERE {joined_filter})"),
             3 => format!("u.ref IN ({list})"),
             4 => format!("3 <> ALL ({list})"),
             _ => format!("ARRAY({list})"),
@@ -721,6 +787,105 @@ fn indexes_do_not_change_correlated_subqueries() {
     let n = wrong.len();
     wrong.truncate(10);
     assert!(wrong.is_empty(), "{n} differ:\n{}", wrong.join("\n"));
+}
+
+/// The outer row may be needed only to leave out rows of the first table, before a join. The first
+/// two outer rows leave out all of them, so nothing else tells that the result depends on it.
+#[test]
+fn early_filters_before_joins_depend_on_the_outer_row() {
+    let data = "CREATE TABLE u (id INT PRIMARY KEY, k INT, t TEXT, num TEXT);
+         CREATE TABLE a (id INT PRIMARY KEY, k INT, t TEXT);
+         CREATE TABLE b (id INT PRIMARY KEY, a_id INT);
+         INSERT INTO u VALUES (1, 99, '99', 'x'), (2, NULL, NULL, '5'), (3, 1, '1', '1'),
+           (4, 2, '2', '3'), (5, 99, '99', 'x');
+         INSERT INTO a VALUES (1, 1, '1'), (2, 1, '1'), (3, 2, '2'), (4, 3, '3');
+         INSERT INTO b VALUES (1, 1), (2, 2), (3, 3), (4, 4);";
+    let mut plain = sess(&store());
+    let mut indexed = sess(&store());
+    run(&mut plain, data);
+    run(&mut indexed, data);
+    run(
+        &mut indexed,
+        "CREATE INDEX ON a (k); CREATE INDEX ON b (a_id)",
+    );
+    // Only for one outer row, by a value from two levels out, and by one that is NULL for some.
+    for (sql, want) in [
+        (
+            "SELECT u.id, (SELECT count(*) FROM a JOIN b ON b.a_id = a.id WHERE u.id = 3) FROM u ORDER BY 1",
+            "1|0;2|0;3|4;4|0;5|0",
+        ),
+        (
+            "SELECT u.id, (SELECT count(*) FROM a, b WHERE b.a_id = a.id AND u.id = 3) FROM u ORDER BY 1",
+            "1|0;2|0;3|4;4|0;5|0",
+        ),
+        (
+            "SELECT u.id, (SELECT count(*) FROM b x WHERE EXISTS
+                 (SELECT 1 FROM a JOIN b ON b.a_id = a.id WHERE a.k = u.k)) FROM u ORDER BY 1",
+            "1|0;2|0;3|4;4|4;5|0",
+        ),
+        (
+            "SELECT u.id, (SELECT count(*) FROM b x WHERE x.id <= 2 AND EXISTS
+                 (SELECT 1 FROM a, b WHERE b.a_id = a.id AND a.k = u.k AND b.id = x.id)) FROM u ORDER BY 1",
+            "1|0;2|0;3|2;4|0;5|0",
+        ),
+        (
+            "SELECT u.id, (SELECT max(l.n) FROM b x, LATERAL
+                 (SELECT count(*) AS n FROM a LEFT JOIN b ON b.a_id = a.id WHERE a.k = u.k) l) FROM u ORDER BY 1",
+            "1|0;2|0;3|2;4|1;5|0",
+        ),
+        // The value leaves out rows of the joined table, not of the first one.
+        (
+            "SELECT u.id, (SELECT sum(b.id) FROM b JOIN a ON a.id = b.a_id AND a.k = u.k) FROM u ORDER BY 1",
+            "1|NULL;2|NULL;3|3;4|3;5|NULL",
+        ),
+        (
+            "SELECT u.id, (SELECT count(a.id) FROM b LEFT JOIN a ON a.id = b.a_id AND a.k = u.k) FROM u ORDER BY 1",
+            "1|0;2|0;3|2;4|1;5|0",
+        ),
+    ] {
+        for (mode, s) in [("plain", &mut plain), ("indexed", &mut indexed)] {
+            assert_eq!(answer(s, sql), want, "{mode}: {sql}");
+        }
+    }
+    for from in [
+        "a JOIN b ON b.a_id = a.id WHERE",
+        "a LEFT JOIN b ON b.a_id = a.id WHERE",
+        "b JOIN a ON a.id = b.a_id WHERE",
+        "b LEFT JOIN a ON a.id = b.a_id WHERE",
+        "a, b WHERE b.a_id = a.id AND",
+        "b, a WHERE b.a_id = a.id AND",
+        "a CROSS JOIN LATERAL (SELECT b.id FROM b WHERE b.a_id = a.id) b WHERE",
+        "a LEFT JOIN LATERAL (SELECT b.id FROM b WHERE b.a_id = a.id) b ON true WHERE",
+        "a JOIN b ON b.a_id = a.id JOIN b c ON c.id = b.id WHERE",
+        "(SELECT * FROM a) a JOIN b ON b.a_id = a.id WHERE",
+    ] {
+        for (condition, want) in [
+            ("a.k = u.k", ["0", "0", "2", "1", "0"]),
+            ("a.k + 0 = u.k", ["0", "0", "2", "1", "0"]),
+            ("a.k > u.k", ["0", "0", "2", "1", "0"]),
+            ("a.t = u.t", ["0", "0", "2", "1", "0"]),
+            ("a.id = u.k", ["0", "0", "1", "1", "0"]),
+            ("a.k IN (u.k, 77)", ["0", "0", "2", "1", "0"]),
+            // The key is invalid for the first row, but no row gets that far.
+            ("a.k = u.k AND a.id = u.num::int", ["0", "0", "1", "1", "0"]),
+        ] {
+            let list: Vec<_> = (want.iter().enumerate())
+                .map(|(i, n)| format!("{}|{n}", i + 1))
+                .collect();
+            let some: Vec<_> = (want.iter().enumerate())
+                .filter(|(_, n)| **n != "0")
+                .map(|(i, _)| (i + 1).to_string())
+                .collect();
+            for (mode, s) in [("plain", &mut plain), ("indexed", &mut indexed)] {
+                let sub = format!("SELECT count(*) FROM {from} {condition}");
+                let sql = format!("SELECT u.id, ({sub}) FROM u ORDER BY 1");
+                assert_eq!(answer(s, &sql), list.join(";"), "{mode}: {sql}");
+                let sub = format!("SELECT 1 FROM {from} {condition}");
+                let sql = format!("SELECT u.id FROM u WHERE EXISTS ({sub}) ORDER BY 1");
+                assert_eq!(answer(s, &sql), some.join(";"), "{mode}: {sql}");
+            }
+        }
+    }
 }
 
 /// A result may only be kept if no value from outside went into it, by any way.

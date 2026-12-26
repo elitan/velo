@@ -87,7 +87,7 @@ use enums::{EnumType, label_position};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
 use functions::{FunctionsCache, Notices};
 use joins::{
-    EarlyWhere, JoinKey, Joined, RowIndex, connected, equal_columns, is_constant_cast, keep_rows,
+    EarlyFilter, EarlyWhere, JoinKey, Joined, RowIndex, connected, equal_columns, is_constant_cast,
     may_go_first,
 };
 pub(crate) use levels::for_each_column;
@@ -103,7 +103,7 @@ pub(crate) use select::{
 };
 pub(crate) use sequences::for_each_sequence_name;
 use sequences::{UsedSequences, is_sequence_function, save_sequence, sequence_columns};
-use subquery::{IndexUse, Subquery};
+use subquery::{IndexUse, OuterReads, Subquery};
 
 /// Results of `WITH` queries by lower-case name.
 type CteMap = HashMap<String, CteResult>;
@@ -5883,6 +5883,7 @@ impl Session {
             }
         }
 
+        self.with_view(|view| self.count_read(view, schema.id, None))?;
         let decoder = RowDecoder::new(&schema);
         let columns = used.and_then(|u| u.columns_of(&qual, &schema));
         let decode = |raw: &[u8]| match &columns {
@@ -6798,9 +6799,9 @@ impl Session {
         // Bind outer-row column values (for correlated subqueries / LATERAL) into literals
         // so `plan_table_scan` can use PK/secondary indexes instead of O(N*M) SeqScans.
         let outer = self.outer();
-        let bound_rows = RefCell::new(Vec::new());
-        let bind = |e: &Expr| bind_outer_refs(e, tbl, alias, &outer, &bound_rows);
-        let binds = !outer.is_empty() && self.index_use.get().off_at != Some(outer.len());
+        let reads = OuterReads::default();
+        let bind = |e: &Expr| bind_outer_refs(e, tbl, alias, &outer, &reads);
+        let binds = self.may_use_outer(&outer);
         let bound_where = where_clause.filter(|_| binds).map(bind);
         let bound_order_by: Option<Vec<OrderByExpr>> = binds.then(|| {
             let bind = |o: &OrderByExpr| OrderByExpr {
@@ -6845,10 +6846,8 @@ impl Session {
             false => (effective_where, order_by),
         };
         let base = plan(wc, order_by)?;
-        let bound_rows = bound_rows.into_inner();
         // If the plan alone tells which rows it reads, it can be compared.
-        let bound_plan =
-            (!bound_rows.is_empty() && base.decides_rows()).then(|| format!("{base:?}"));
+        let bound_plan = (reads.are_news() && base.decides_rows()).then(|| format!("{base:?}"));
         let ordered = (!by_position)
             .then(|| plan_ordered_scan(tbl, alias, wc, order_by, limit, &base))
             .flatten();
@@ -6866,16 +6865,12 @@ impl Session {
                 was_full_scan = walked.full_scan;
                 // This has applied WHERE with the outer values in it. If a row passed, they were
                 // needed. If none did, that may have other reasons.
-                for row in &bound_rows {
-                    if walked.rows.is_empty() {
-                        row.chose_rows.set();
-                    } else {
-                        row.was_read.set();
-                    }
+                if walked.rows.is_empty() {
+                    reads.chose_rows();
+                } else {
+                    drop(reads);
                 }
-                if !bound_rows.is_empty() {
-                    self.count_index_rows(view, tbl.id, walked.seen)?;
-                }
+                self.count_read(view, tbl.id, Some(walked.seen))?;
                 walked.rows
             }
             None => {
@@ -6891,14 +6886,14 @@ impl Session {
                     &self.interrupt,
                     &mut was_full_scan,
                 )?;
-                if !was_full_scan && !bound_rows.is_empty() {
-                    // Outer values that only take part in WHERE are looked up when it runs. Here
-                    // those count that may decide what to read from the index.
-                    let own = || plan(where_clause, own_order_by).map(|own| format!("{own:?}"));
-                    if bound_plan.is_none() || bound_plan != Some(own()?) {
-                        bound_rows.iter().for_each(|row| row.chose_rows.set());
-                    }
-                    self.count_index_rows(view, tbl.id, rows.len())?;
+                self.count_read(view, tbl.id, (!was_full_scan).then_some(rows.len()))?;
+                // Outer values that only take part in WHERE are looked up when it runs. Here those
+                // count that may decide what to read from the index.
+                let own = || plan(where_clause, own_order_by).map(|own| format!("{own:?}"));
+                if was_full_scan || bound_plan.is_some_and(|b| own().is_ok_and(|own| own == b)) {
+                    reads.not_used();
+                } else {
+                    reads.chose_rows();
                 }
                 rows
             }
@@ -7063,27 +7058,28 @@ impl Session {
         }
     }
 
-    /// Drop the rows that `early` leaves out without other tables. They are the last `width` of
-    /// `names`. Conditions in `used` have been checked.
-    fn filter_early(
+    /// The conditions in `early` for the last `width` columns of `names`, except for those in
+    /// `used`, which have been checked.
+    fn early_filter<'a>(
         &self,
-        rows: &mut Vec<Vec<Value>>,
-        early: &EarlyWhere<'_>,
+        early: &'a EarlyWhere<'_>,
         (names, types): (&[(Option<String>, String)], &[DataType]),
         width: usize,
         used: &[bool],
         ctes: &CteMap,
-    ) -> SqlResult<()> {
+    ) -> EarlyFilter<'a> {
         let start = names.len() - width;
         let conditions = early.on_last(names, width, used);
         let (names, types) = (&names[start..], &types[start..]);
-        // An invalid condition is reported when `WHERE` runs. The types of outer columns are only
-        // known before their values are filled in.
-        let preds: Vec<CompiledExpr> = conditions
-            .filter_map(|c| self.resolve_condition(c, "WHERE", names, types, ctes).ok())
-            .filter_map(|c| early.compile(&c, names))
-            .collect();
-        keep_rows(rows, &preds, &self.interrupt)
+        let mut filter = EarlyFilter::default();
+        for c in conditions {
+            // An invalid condition is reported when `WHERE` runs. The types of outer columns are
+            // only known before their values are filled in.
+            if let Ok(c) = self.resolve_condition(c, "WHERE", names, types, ctes) {
+                filter.add(early, &c, names);
+            }
+        }
+        filter
     }
 
     /// How many of the first joins are commas (or `CROSS JOIN`s) that [`Self::join_commas`] can do.
@@ -7109,12 +7105,23 @@ impl Session {
     ) -> SqlResult<Relation> {
         let (mut names, mut types) = (Vec::new(), Vec::new());
         let mut starts = Vec::new();
+        let mut filters = Vec::new();
         for (table_names, table_types, rows) in &mut tables {
             starts.push(names.len());
             let width = table_names.len();
             names.append(table_names);
             types.append(table_types);
-            self.filter_early(rows, early, (&names, &types), width, used, ctes)?;
+            let filter = self.early_filter(early, (&names, &types), width, used, ctes);
+            filter.keep_own(rows, &self.interrupt)?;
+            filters.push(filter);
+        }
+        // If a table has no rows anyway, it does not matter what outer values leave out.
+        for (i, filter) in filters.into_iter().enumerate() {
+            if tables.iter().any(|t| t.2.is_empty()) {
+                filter.outer_reads.not_used();
+            } else {
+                filter.keep_by_outer(&mut tables[i].2, &self.interrupt)?;
+            }
         }
         if tables.iter().any(|t| t.2.is_empty()) {
             return Ok((names, types, Vec::new()));
@@ -9571,63 +9578,30 @@ pub(crate) fn coerce_column_value(val: Value, col: &ColumnDef) -> SqlResult<Valu
     Ok(casted)
 }
 
-/// The value of a column of an enclosing query, from the innermost one that has it.
-fn outer_value(outer: &[OuterRow], qual: Option<&str>, col: &str) -> Option<Value> {
-    let matches = |(q, c): &(Option<String>, String)| {
-        c.eq_ignore_ascii_case(col)
-            && qual.is_none_or(|qual| q.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(qual)))
-    };
-    for row in outer.iter().rev() {
-        let mut found = (row.names.iter().zip(&row.values)).filter(|(name, _)| matches(name));
-        if let Some((_, value)) = found.next() {
-            // An ambiguous name is not resolved here, and a column that was not read is not NULL.
-            let is_clear = found.next().is_none() && value.loaded().is_ok();
-            return is_clear.then(|| value.clone());
-        }
-    }
-    None
-}
-
 /// Substitute bound outer-scope column values into `expr` (leaving references to `schema`/`alias`
 /// untouched) so the physical planner can use indexes for correlated subqueries (`WHERE o.uid = u.id`).
-/// The rows they are from and that nothing read so far are added to `bound_rows`.
 fn bind_outer_refs<'a>(
     expr: &Expr,
     schema: &TableSchema,
     alias: Option<&str>,
     outer: &'a [OuterRow],
-    bound_rows: &RefCell<Vec<&'a OuterRow>>,
+    reads: &OuterReads<'a>,
 ) -> Expr {
     if extract_col_for_scan(expr, schema, alias).is_some() {
         return expr.clone();
     }
-    // Like `RowEnv::lookup`: the first match of the innermost query wins. NULL is bound too: it
-    // equals nothing, so the index finds that no row matches.
-    let lookup_outer = |qual: Option<&str>, col: &str| {
-        let is_table = |t: &str| qual.is_none_or(|q| t.eq_ignore_ascii_case(q));
-        if col.eq_ignore_ascii_case("ctid") && is_table(alias.unwrap_or(&schema.name)) {
-            // The table has this column too, but not in its schema.
-            return expr.clone();
-        }
-        let is_column = |(t, c): &(Option<String>, String)| {
-            c.eq_ignore_ascii_case(col) && (qual.is_none() || t.as_deref().is_some_and(is_table))
-        };
-        let found = (outer.iter().rev()).find_map(|row| {
-            let i = row.names.iter().position(is_column)?;
-            Some((row, row.values.get(i)?))
-        });
-        let Some((row, value)) = found.filter(|(_, v)| v.loaded().is_ok()) else {
-            return expr.clone();
-        };
-        if !row.was_read.get() && !row.chose_rows.get() {
-            bound_rows.borrow_mut().push(row);
-        }
-        Expr::Literal(value.clone())
+    // NULL is bound too: it equals nothing, so the index finds that no row matches.
+    let value = |qual: Option<&str>, col: &str| {
+        let is_table = |t: &str| t.eq_ignore_ascii_case(alias.unwrap_or(&schema.name));
+        // The table has the column `ctid` too, but not in its schema.
+        let is_own = col.eq_ignore_ascii_case("ctid") && qual.is_none_or(is_table);
+        let value = (!is_own).then(|| reads.value(outer, qual, col)).flatten();
+        value.map_or_else(|| expr.clone(), Expr::Literal)
     };
-    let bind = |e: &Expr| Box::new(bind_outer_refs(e, schema, alias, outer, bound_rows));
+    let bind = |e: &Expr| Box::new(bind_outer_refs(e, schema, alias, outer, reads));
     match expr {
-        Expr::Identifier(c) => lookup_outer(None, c),
-        Expr::CompoundIdent(parts) if parts.len() == 2 => lookup_outer(Some(&parts[0]), &parts[1]),
+        Expr::Identifier(c) => value(None, c),
+        Expr::CompoundIdent(parts) if parts.len() == 2 => value(Some(&parts[0]), &parts[1]),
         Expr::Binary { left, op, right } => Expr::Binary {
             left: bind(left),
             op: *op,

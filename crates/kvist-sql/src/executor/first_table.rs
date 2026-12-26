@@ -15,6 +15,18 @@ impl Session {
     ) -> SqlResult<Relation> {
         let (sel, params) = (early.sel, early.params);
         let first = &sel.from[0];
+        let use_outer = self.may_use_outer(&early.outer);
+        // Drop the rows that `early` leaves out without other tables.
+        let filter = |rows: &mut Vec<Vec<Value>>, names: &[_], types: &[_], used: &[bool]| {
+            let filter = self.early_filter(early, (names, types), names.len(), used, ctes);
+            filter.keep_own(rows, &self.interrupt)?;
+            if use_outer {
+                filter.keep_by_outer(rows, &self.interrupt)
+            } else {
+                filter.outer_reads.not_used();
+                Ok(())
+            }
+        };
         let all_inner = sel.joins.iter().all(|j| j.join_type == JoinType::Inner);
         let mut condition: Option<Expr> = None;
         if let Some((qual, table)) = self.plain_table(first, ctes)? {
@@ -22,7 +34,7 @@ impl Session {
             // Conditions that are the same for all rows go first: a key may only be valid if they
             // hold.
             let mut any_row = vec![Vec::new()];
-            self.filter_early(&mut any_row, early, (&[], &[]), 0, used, ctes)?;
+            filter(&mut any_row, &[], &[], used)?;
             if any_row.is_empty() {
                 let types = table.columns.iter().map(|c| c.data_type.clone());
                 return Ok((names, types.collect(), Vec::new()));
@@ -34,14 +46,18 @@ impl Session {
             // reading them is the smaller part.
             let has_lateral = sel.joins.iter().any(|j| is_lateral(&j.right));
             if !has_lateral && (all_inner || condition.is_some()) {
-                let bound_rows = RefCell::default();
-                let bound = (condition.as_ref())
-                    .map(|c| bind_outer_refs(c, &table, Some(qual), &early.outer, &bound_rows));
+                let reads = OuterReads::default();
+                let bound = (condition.as_ref().filter(|_| use_outer))
+                    .map(|c| bind_outer_refs(c, &table, Some(qual), &early.outer, &reads));
+                let bound = bound.as_ref().or(condition.as_ref());
                 let max_cost = self.max_lookup_cost(&table)?;
-                let plan = self.plan_early_scan(&table, qual, bound.as_ref(), params, max_cost);
-                let plan = match plan {
-                    Ok(plan) => Some(plan),
-                    // A key could not be computed.
+                let plan = match self.plan_early_scan(&table, qual, bound, params, max_cost) {
+                    Ok(plan) => {
+                        // Each way to read the table notes itself what it uses the values for.
+                        reads.not_used();
+                        Some(plan)
+                    }
+                    // A key could not be computed. That may be due to the outer values.
                     Err(e) => self.if_retry_may_help(e).map(|()| None)?,
                 };
                 if !matches!(plan, Some((_, true))) {
@@ -52,8 +68,7 @@ impl Session {
                     {
                         Ok(None) => {}
                         Ok(Some((names, types, mut rows))) => {
-                            let bindings = (&names[..], &types[..]);
-                            self.filter_early(&mut rows, early, bindings, names.len(), used, ctes)?;
+                            filter(&mut rows, &names, &types, used)?;
                             return Ok((names, types, rows));
                         }
                         // Maybe for a row without a match, which must not fail.
@@ -74,14 +89,15 @@ impl Session {
         }
         let scan = |c| self.scan_table_factor(first, columns, c, &[], None, params, ctes);
         let (names, types, mut rows) = match scan(condition.as_ref()) {
-            // Maybe only the key is invalid, and other conditions leave out all rows.
+            // Maybe only the key is invalid, and other conditions leave out all rows. An outer value
+            // in it still counts as read.
             Err(e) if condition.is_some() => {
                 self.if_retry_may_help(e)?;
                 scan(None)?
             }
             res => res?,
         };
-        self.filter_early(&mut rows, early, (&names, &types), names.len(), used, ctes)?;
+        filter(&mut rows, &names, &types, used)?;
         Ok((names, types, rows))
     }
 

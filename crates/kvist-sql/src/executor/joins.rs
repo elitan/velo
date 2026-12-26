@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::select::{column_of, for_each_child_mut};
-use super::{OuterRow, outer_value};
+use super::{OuterReads, OuterRow};
 use crate::ast::{BinaryOp, Expr, SelectStmt};
 use crate::compiled::{CompiledExpr, compile_expr};
 use crate::error::SqlResult;
@@ -187,30 +187,35 @@ pub(super) struct EarlyWhere<'a> {
 
 impl EarlyWhere<'_> {
     /// `expr` with the values of enclosing queries, if it needs no columns other than `names`.
-    pub fn compile(&self, expr: &Expr, names: &Bindings) -> Option<CompiledExpr> {
+    pub fn compile<'s>(
+        &'s self,
+        expr: &Expr,
+        names: &Bindings,
+        reads: &OuterReads<'s>,
+    ) -> Option<CompiledExpr> {
         if self.outer.is_empty() {
             return compile_expr(expr, names, self.params);
         }
         let mut expr = expr.clone();
-        self.bind_outer_columns(&mut expr);
+        self.bind_outer_columns(&mut expr, reads);
         compile_expr(&expr, names, self.params)
     }
 
     /// Replace columns of enclosing queries by their values. Only names like `posts.id`, where
     /// `posts` is no table of the query: any other name may be a column of one of those.
-    fn bind_outer_columns(&self, expr: &mut Expr) {
+    fn bind_outer_columns<'s>(&'s self, expr: &mut Expr, reads: &OuterReads<'s>) {
         if let Expr::CompoundIdent(parts) = expr {
             let sel = self.sel;
             let mut tables = sel.from.iter().chain(sel.joins.iter().map(|j| &j.right));
             if let [qual, col] = parts.as_slice()
                 && !tables.any(|t| may_be_named(t, qual))
-                && let Some(value) = outer_value(&self.outer, Some(qual), col)
+                && let Some(value) = reads.value(&self.outer, Some(qual), col)
             {
                 *expr = Expr::Literal(value);
             }
             return;
         }
-        for_each_child_mut(expr, &mut |e| self.bind_outer_columns(e));
+        for_each_child_mut(expr, &mut |e| self.bind_outer_columns(e, reads));
     }
 
     /// The conditions, other than those in `used`, that only need the last `width` columns of
@@ -222,7 +227,11 @@ impl EarlyWhere<'_> {
         used: &[bool],
     ) -> impl Iterator<Item = &Expr> {
         let is_on_last = move |c: &&Expr| {
-            self.compile(c, names).is_some_and(|c| {
+            let reads = OuterReads::default();
+            let compiled = self.compile(c, names, &reads);
+            // This only looks at the names.
+            reads.not_used();
+            compiled.is_some_and(|c| {
                 let mut used = vec![false; names.len()];
                 c.mark_cols(&mut used);
                 !used[..names.len() - width].contains(&true)
@@ -232,6 +241,50 @@ impl EarlyWhere<'_> {
             .filter(|(_, used)| !**used)
             .map(|(c, _)| &**c)
             .filter(is_on_last)
+    }
+}
+
+/// Conditions on one table.
+#[derive(Default)]
+pub(super) struct EarlyFilter<'a> {
+    own: Vec<CompiledExpr>,
+    /// Those with outer values in them.
+    by_outer: Vec<CompiledExpr>,
+    pub outer_reads: OuterReads<'a>,
+}
+
+impl<'a> EarlyFilter<'a> {
+    /// Returns whether it can be checked early.
+    pub fn add(&mut self, early: &'a EarlyWhere<'_>, condition: &Expr, names: &Bindings) -> bool {
+        let reads = OuterReads::default();
+        match early.compile(condition, names, &reads) {
+            None => {
+                reads.not_used();
+                return false;
+            }
+            Some(c) if reads.is_empty() => self.own.push(c),
+            Some(c) => {
+                self.by_outer.push(c);
+                self.outer_reads.add(reads);
+            }
+        }
+        true
+    }
+
+    /// Drop the rows that fail without any outer value.
+    pub fn keep_own(&self, rows: &mut Vec<Row>, interrupt: &Interrupt) -> SqlResult<()> {
+        keep_rows(rows, &self.own, interrupt)
+    }
+
+    /// Of the rows that are left, drop those that fail because of outer values.
+    pub fn keep_by_outer(self, rows: &mut Vec<Row>, interrupt: &Interrupt) -> SqlResult<()> {
+        if rows.is_empty() {
+            self.outer_reads.not_used();
+            return Ok(());
+        }
+        keep_rows(rows, &self.by_outer, interrupt)?;
+        self.outer_reads.chose_rows();
+        Ok(())
     }
 }
 

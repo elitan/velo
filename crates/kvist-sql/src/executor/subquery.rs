@@ -14,7 +14,7 @@ pub(super) struct Subquery {
     reads_row: bool,
     /// A value of that row chose what to read from an index.
     chooses_rows: bool,
-    /// Rows that came from indexes for nothing: no run needed an outer value to reject them all.
+    /// What the runs so far have read, if none of them needed an outer value to reject all rows.
     wasted: u64,
     /// This is so many that the next run should scan. If that needs no outer value, its result is
     /// the same for every row.
@@ -50,20 +50,93 @@ impl Subquery {
     }
 }
 
-/// Fewer rows from indexes do not matter.
-const MANY_INDEX_ROWS: u64 = 100;
+/// Scanning fewer rows than this for nothing does not matter.
+const FEW_ROWS: u64 = 1_000;
 /// Reading a row from an index costs about as much as scanning this many.
 const SCANNED_PER_INDEX_ROW: u64 = 10;
 
-/// How a subquery uses indexes to find rows by outer values.
+/// How a subquery finds rows by outer values, and what that costs.
 #[derive(Clone, Copy, Default)]
 pub(super) struct IndexUse {
     /// It does not, for tables inside of this many outer rows.
-    pub off_at: Option<usize>,
-    /// How many rows that gave in the runs that did not need them, and in this one.
-    rows: u64,
-    /// How many rows the tables have, once `rows` are many.
+    off_at: Option<usize>,
+    /// Is it of interest what is read?
+    counts: bool,
+    /// What was read in the runs that needed no outer value, and in this one. The unit is a row of
+    /// a scan.
+    work: u64,
+    /// How many rows the tables have that this run has read from.
     table_rows: u64,
+}
+
+/// Outer rows whose values were filled into conditions. Whoever checks these does not know that the
+/// values are from outside. So the result depends on the rows, unless one of the methods is called
+/// that take `self`. It also does if that is skipped because of an error.
+#[derive(Default)]
+pub(super) struct OuterReads<'a>(RefCell<Vec<&'a OuterRow>>);
+
+impl<'a> OuterReads<'a> {
+    /// The value of a column of an enclosing query, from the innermost one that has it.
+    pub(super) fn value(
+        &self,
+        outer: &'a [OuterRow],
+        qual: Option<&str>,
+        col: &str,
+    ) -> Option<Value> {
+        let matches = |(q, c): &(Option<String>, String)| {
+            c.eq_ignore_ascii_case(col)
+                && qual
+                    .is_none_or(|qual| q.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(qual)))
+        };
+        for row in outer.iter().rev() {
+            let mut found = (row.names.iter().zip(&row.values)).filter(|(name, _)| matches(name));
+            if let Some((_, value)) = found.next() {
+                // An ambiguous name is not resolved here, and a column that was not read is not
+                // NULL.
+                if found.next().is_some() || value.loaded().is_err() {
+                    return None;
+                }
+                self.0.borrow_mut().push(row);
+                return Some(value.clone());
+            }
+        }
+        None
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.borrow().is_empty()
+    }
+
+    /// Is there a row that the result is not yet known to depend on?
+    pub(super) fn are_news(&self) -> bool {
+        let is_new = |row: &&OuterRow| !row.was_read.get() && !row.chose_rows.get();
+        self.0.borrow().iter().any(is_new)
+    }
+
+    pub(super) fn add(&self, other: Self) {
+        self.0.borrow_mut().append(&mut other.0.take());
+    }
+
+    /// The values had no influence on the result, or it is noted elsewhere if they have.
+    pub(super) fn not_used(self) {
+        self.0.take();
+    }
+
+    /// The values decided which rows are left. A run that does not do this may still show that they
+    /// are not needed.
+    pub(super) fn chose_rows(self) {
+        for row in self.0.take() {
+            row.chose_rows.set();
+        }
+    }
+}
+
+impl Drop for OuterReads<'_> {
+    fn drop(&mut self) {
+        for row in self.0.take() {
+            row.was_read.set();
+        }
+    }
 }
 
 /// The hashed list of `x IN (SELECT ...)`.
@@ -98,20 +171,27 @@ impl InList {
 }
 
 impl Session {
-    /// Remember that an index gave `rows` rows of a table for an outer value.
-    pub(super) fn count_index_rows(
+    /// May outer values be used to leave out rows early?
+    pub(super) fn may_use_outer(&self, outer: &[OuterRow]) -> bool {
+        !outer.is_empty() && self.index_use.get().off_at != Some(outer.len())
+    }
+
+    /// Remember for the running subquery that it reads a table: all of it, or `index_rows`.
+    pub(super) fn count_read(
         &self,
         view: &dyn KvView,
         table: u32,
-        rows: usize,
+        index_rows: Option<usize>,
     ) -> SqlResult<()> {
         let mut index_use = self.index_use.get();
-        index_use.rows += rows as u64;
-        if rows > 0 && index_use.rows > MANY_INDEX_ROWS {
-            let start = row_prefix(table);
-            let end = next_prefix(&start);
-            index_use.table_rows += view.kv_rough_size(Some(&start), end.as_deref())?;
+        if !index_use.counts {
+            return Ok(());
         }
+        let start = row_prefix(table);
+        let size = view.kv_rough_size(Some(&start), next_prefix(&start).as_deref())?;
+        // The lookup itself costs something too.
+        index_use.work += index_rows.map_or(size, |n| (n as u64 + 1) * SCANNED_PER_INDEX_ROW);
+        index_use.table_rows += size;
         self.index_use.set(index_use);
         Ok(())
     }
@@ -208,7 +288,8 @@ impl Session {
         let calls = volatile_calls();
         let before = self.index_use.replace(IndexUse {
             off_at: state.scans.then_some(env.outer.len() + 1),
-            rows: state.wasted,
+            counts: !state.reads_row && !state.scans,
+            work: state.wasted,
             table_rows: 0,
         });
         let (res, rows) = self.with_outer_row(env.outer, row, || {
@@ -239,13 +320,12 @@ impl Session {
             entry.chooses_rows = innermost.is_some_and(|r| r.chose_rows.get());
             entry.result = (is_pure && !was_read && !chose_rows).then(|| Arc::clone(&qr));
             if is_pure && !was_read {
-                entry.wasted = index_use.rows;
+                entry.wasted = index_use.work;
             }
             entry.scan_next = !entry.reads_row
                 && is_pure
                 && !was_read
-                && index_use.table_rows > 0
-                && entry.wasted * SCANNED_PER_INDEX_ROW >= index_use.table_rows;
+                && entry.wasted >= index_use.table_rows.max(FEW_ROWS);
         }
         Ok(qr)
     }
