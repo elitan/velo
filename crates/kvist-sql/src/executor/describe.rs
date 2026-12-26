@@ -917,6 +917,7 @@ fn fits(v: &Value, t: &DataType) -> bool {
             (items.iter()).all(|v| fits(v, inner) || (matches!(v, Value::Array(_)) && fits(v, t)))
         }
         (Value::Vector(_), DataType::Vector(_)) => true,
+        (Value::Spatial(s), DataType::Spatial(t)) => s.kind() == t.kind,
         (Value::Array(_) | Value::Int64(_) | Value::Float64(_), _) => false,
         (v, t) => v.data_type() == *t,
     }

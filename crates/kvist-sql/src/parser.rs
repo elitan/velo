@@ -5,6 +5,7 @@ use crate::executor::{
     contains_aggregate, contains_window, for_each_child, for_each_child_mut, for_each_column,
     is_aggregate_call,
 };
+use crate::geo::{GeometryTypeConstraint, SpatialKind};
 use crate::lexer::{Token, tokenize};
 use crate::multimodal::VectorMetric;
 use crate::types::{DataType, Value};
@@ -1361,11 +1362,6 @@ impl Parser {
                         ),
                     });
                 }
-                if method_name == "gist" && class != "gist_trgm_ops" {
-                    return Err(SqlError::feature_not_supported(
-                        "gist indexes are only supported with gist_trgm_ops",
-                    ));
-                }
                 operator_classes.push(class);
                 if !self.eat(&Token::Comma) {
                     break;
@@ -1376,6 +1372,18 @@ impl Parser {
                 expressions.clear();
             } else {
                 columns.clear();
+            }
+            if access_method.as_deref() == Some("gist")
+                && !operator_classes.iter().all(|c| is_trigram_class(c))
+            {
+                if operator_classes.iter().any(|c| is_trigram_class(c)) {
+                    return Err(SqlError::feature_not_supported(
+                        "gist indexes with gist_trgm_ops for only some of their columns",
+                    ));
+                }
+                // Only spatial types have this one.
+                access_method = None;
+                method = IndexMethod::Gist;
             }
             if method != IndexMethod::Gin || operator_classes.iter().all(String::is_empty) {
                 operator_classes.clear();
@@ -1833,6 +1841,26 @@ impl Parser {
         }
     }
 
+    /// The rest of a type like `geometry(Point, 4326)`.
+    fn parse_spatial_modifiers(&mut self, kind: SpatialKind) -> SqlResult<GeometryTypeConstraint> {
+        let mut modifiers = Vec::new();
+        if self.eat(&Token::LParen) {
+            loop {
+                modifiers.push(match self.peek() {
+                    Token::IntLit(_) | Token::Minus => self.parse_type_modifier()?.to_string(),
+                    Token::StringLit(_) => self.parse_string_lit()?,
+                    _ => self.parse_ident()?,
+                });
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RParen)?;
+        }
+        let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
+        GeometryTypeConstraint::parse(kind, &modifiers)
+    }
+
     fn parse_data_type_detailed(&mut self) -> SqlResult<ParsedDataType> {
         let mut base_ident = self.parse_ident()?;
         let mut type_schema: Option<String> = None;
@@ -1947,6 +1975,8 @@ impl Parser {
             "json" | "jsonb" => DataType::Jsonb,
             "tsvector" => DataType::TsVector,
             "tsquery" => DataType::TsQuery,
+            "geometry" => DataType::Spatial(self.parse_spatial_modifiers(SpatialKind::Geometry)?),
+            "geography" => DataType::Spatial(self.parse_spatial_modifiers(SpatialKind::Geography)?),
             "vector" => {
                 let mut dim = 0usize;
                 if self.eat(&Token::LParen) {
@@ -4488,6 +4518,8 @@ impl Parser {
             "json",
             "jsonb",
             "bytea",
+            "geometry",
+            "geography",
         ];
         let is_type = matches!(self.peek(), Token::Ident(s)
             if TYPES.iter().any(|t| s.eq_ignore_ascii_case(t)));

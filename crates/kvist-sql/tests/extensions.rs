@@ -428,7 +428,7 @@ CREATE INDEX i5 ON public.t USING rum (doc)"
         ("CREATE INDEX ON t USING gin (name gist_trgm_ops)", "42704"),
         ("CREATE INDEX ON t USING gist (name gin_trgm_ops)", "42704"),
         ("CREATE INDEX ON t (name gin_trgm_ops)", "42704"),
-        ("CREATE INDEX ON t USING gist (name)", "0A000"),
+        ("CREATE INDEX ON t USING gist (name)", "42704"),
         ("CREATE INDEX ON t USING rum (n)", "42704"),
         (
             "CREATE INDEX ON t USING gin (name gin_trgm_ops) WHERE n > 1",

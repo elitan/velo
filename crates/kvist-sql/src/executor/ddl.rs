@@ -1441,8 +1441,17 @@ impl Session {
         Ok(())
     }
 
-    /// Trigram classes only take texts.
-    fn check_trigram_types(&self, schema: &TableSchema, idx: &IndexSchema) -> SqlResult<()> {
+    /// Trigram classes only take texts, and other GiST indexes only spatial types.
+    fn check_index_types(&self, schema: &TableSchema, idx: &IndexSchema) -> SqlResult<()> {
+        if idx.method == IndexMethod::Gist {
+            for e in &idx.expressions {
+                let ty = self.check_table_expr(e, TableExpr::Index, schema)?;
+                check_gist_type(&ty.unwrap_or(DataType::Text))?;
+            }
+            for &c in &idx.columns {
+                check_gist_type(&schema.columns[c].data_type)?;
+            }
+        }
         for (i, class) in idx.operator_classes.iter().enumerate() {
             if !is_trigram_class(class) {
                 continue;
@@ -1507,7 +1516,7 @@ impl Session {
             self.check_table_expr(check, TableExpr::Check, schema)?;
         }
         for idx in &schema.indexes {
-            self.check_trigram_types(schema, idx)?;
+            self.check_index_types(schema, idx)?;
         }
         self.order_enums_in(schema)?;
         let rules = self.row_rules(schema)?;
@@ -1576,6 +1585,11 @@ impl Session {
                 "bm25 indexes cover text columns; use a gin index for tsvector",
             ));
         }
+        if ci.unique && ci.method == IndexMethod::Gist {
+            return Err(SqlError::feature_not_supported(
+                "access method \"gist\" does not support unique indexes",
+            ));
+        }
         let mut wb = WriteBatch::new(&self.branch).with_message(format!("CREATE INDEX {name}"));
         let mut idx = IndexSchema {
             id: self.alloc_object_id(&mut wb, schema.next_index_id())?,
@@ -1601,7 +1615,7 @@ impl Session {
         for e in idx.expressions.iter_mut().chain(&mut idx.where_clause) {
             self.order_enums(&schema, e)?;
         }
-        self.check_trigram_types(&schema, &idx)?;
+        self.check_index_types(&schema, &idx)?;
         idx.trigram_keys = trigram_keys(&schema, &idx);
         if idx.method_name() == "rum" && !schema.is_text_index(&idx) {
             let column = idx
@@ -1993,6 +2007,13 @@ fn trigram_keys(schema: &TableSchema, idx: &IndexSchema) -> Vec<u8> {
         .filter(|(i, class)| is_trigram_class(class) && !is_unknown(*i))
         .filter_map(|(i, _)| u8::try_from(i).ok())
         .collect()
+}
+
+fn check_gist_type(ty: &DataType) -> SqlResult<()> {
+    match ty {
+        DataType::Spatial(_) => Ok(()),
+        ty => Err(no_operator_class(ty, "gist")),
+    }
 }
 
 fn no_operator_class(ty: &DataType, method: &str) -> SqlError {

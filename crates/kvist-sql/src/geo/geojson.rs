@@ -4,8 +4,8 @@ use serde_json::Value as Json;
 
 use super::wkt::write_number;
 use super::{
-    Coord, EwkbGeometry, GEOJSON_DIGITS, Geometry, GeometryType, Polygon, WGS84_SRID, check_line,
-    clamp_srid, finite, polygon_from_rings, unsupported_dimensions,
+    Coord, EwkbGeometry, GEOJSON_DIGITS, Geometry, GeometryType, JSON_CAST_DIGITS, Polygon,
+    WGS84_SRID, check_line, clamp_srid, finite, polygon_from_rings, unsupported_dimensions,
 };
 use crate::error::{SqlError, SqlResult};
 
@@ -28,7 +28,14 @@ impl EwkbGeometry {
     /// `ST_AsGeoJSON`: at most 9 decimals, and a `crs` unless the SRID is 0 or 4326.
     pub fn to_geojson(&self) -> String {
         let mut out = String::new();
-        write_geometry(&mut out, &self.geom, self.srid);
+        write_geometry(&mut out, &self.geom, self.srid, GEOJSON_DIGITS);
+        out
+    }
+
+    /// The cast to `json`: more decimals, but never a `crs`.
+    pub(super) fn to_json_cast(&self) -> String {
+        let mut out = String::new();
+        write_geometry(&mut out, &self.geom, 0, JSON_CAST_DIGITS);
         out
     }
 }
@@ -112,7 +119,9 @@ fn read_polygon(json: &Json) -> SqlResult<Polygon> {
     polygon_from_rings(read_list(json, |ring| read_list(ring, read_coord))?)
 }
 
-fn write_geometry(out: &mut String, geom: &Geometry, srid: i32) {
+fn write_geometry(out: &mut String, geom: &Geometry, srid: i32, digits: usize) {
+    let write_coord = |out: &mut String, c: &Coord| write_coord(out, c, digits);
+    let write_polygon = |out: &mut String, p: &Polygon| write_polygon(out, p, digits);
     out.push_str("{\"type\":\"");
     out.push_str(geom.geometry_type().name());
     out.push('"');
@@ -124,7 +133,7 @@ fn write_geometry(out: &mut String, geom: &Geometry, srid: i32) {
     if let Geometry::GeometryCollection(gs) = geom {
         out.push_str(",\"geometries\":");
         let gs = if geom.is_empty() { &[] } else { &gs[..] };
-        write_list(out, gs, |out, g| write_geometry(out, g, 0));
+        write_list(out, gs, |out, g| write_geometry(out, g, 0, digits));
         return out.push('}');
     }
     out.push_str(",\"coordinates\":");
@@ -157,15 +166,17 @@ fn write_list<T>(out: &mut String, items: &[T], write: impl Fn(&mut String, &T))
     out.push(']');
 }
 
-fn write_polygon(out: &mut String, p: &Polygon) {
+fn write_polygon(out: &mut String, p: &Polygon, digits: usize) {
     let rings: Vec<_> = p.rings().collect();
-    write_list(out, &rings, |out, r| write_list(out, r, write_coord));
+    write_list(out, &rings, |out, r| {
+        write_list(out, r, |out, c| write_coord(out, c, digits));
+    });
 }
 
-fn write_coord(out: &mut String, c: &Coord) {
+fn write_coord(out: &mut String, c: &Coord, digits: usize) {
     out.push('[');
-    write_number(out, c.x, GEOJSON_DIGITS);
+    write_number(out, c.x, digits);
     out.push(',');
-    write_number(out, c.y, GEOJSON_DIGITS);
+    write_number(out, c.y, digits);
     out.push(']');
 }

@@ -7333,6 +7333,15 @@ impl Session {
                         ("uuid", true) => 2951,
                         ("jsonb", false) => 3802,
                         ("jsonb", true) => 3807,
+                        ("geometry", false) => DataType::GEOMETRY.pg_oid().into(),
+                        ("geography", false) => DataType::GEOGRAPHY.pg_oid().into(),
+                        ("geometry" | "geography", true) => {
+                            let item = match base {
+                                "geometry" => DataType::GEOMETRY,
+                                _ => DataType::GEOGRAPHY,
+                            };
+                            DataType::Array(Box::new(item)).pg_oid().into()
+                        }
                         _ => {
                             if let Some(pos) =
                                 enums.iter().position(|e| e.name.eq_ignore_ascii_case(base))
@@ -9074,7 +9083,8 @@ pub(crate) fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
             let exact = us.rem_euclid(86_400_000_000) == 0;
             Ok((Value::Timestamp(us).cast_to(dt)?, exact))
         }
-        (v, dt) => Ok((v.into_type(dt)?, true)),
+        // A value that the modifiers of the column forbid just matches nothing.
+        (v, dt) => Ok((v.into_type(&dt.without_spatial_modifiers())?, true)),
     }
 }
 
@@ -9682,6 +9692,7 @@ pub(crate) fn insert_single_index_entry(
                 hnsw_insert(view, wb, (table_id, idx.id), idx.metric, row_key, vec)?;
             }
         }
+        IndexMethod::Gist => {}
     }
     Ok(())
 }
@@ -9754,6 +9765,7 @@ pub(crate) fn delete_all_indexes(
             IndexMethod::Hnsw => {
                 hnsw_delete(view, wb, schema.id, idx.id, row_key)?;
             }
+            IndexMethod::Gist => {}
         }
     }
     Ok(())
