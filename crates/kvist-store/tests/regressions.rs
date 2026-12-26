@@ -1222,3 +1222,48 @@ fn a_shortened_scan_reads_part_of_a_value_and_survives_vacuum() {
         assert_eq!(*v, value(0, len));
     }
 }
+
+/// Starting threads takes longer than reading the first bytes of a few large values.
+#[test]
+fn a_scan_of_few_rows_only_uses_threads_for_the_bytes_it_reads() {
+    let store = KvistStore::open_with_io(
+        Arc::new(SimIo::new()),
+        Arc::new(SimIo::new()),
+        Arc::new(SimClock::new(1_000)),
+        StoreConfig::default(),
+    )
+    .unwrap();
+    let mut wb = WriteBatch::new("main");
+    for i in 0..90 {
+        // Long keys, so that the rows are in several leaves.
+        wb.put(format!("{i:0300}"), vec![1; 100_000]);
+    }
+    store.commit(wb).unwrap();
+    let snap = store.read_branch("main").unwrap();
+    let threads = |shorten: Option<&kvist_store::Shorten<'_>>| {
+        let count = |rows: &mut u32, _: &[u8], _: &[u8]| {
+            *rows += 1;
+            Ok::<_, StoreError>(true)
+        };
+        let rows = snap
+            .parallel_for_each_prefix_shortened(b"", shorten, || 0, count)
+            .unwrap();
+        assert_eq!(rows.iter().sum::<u32>(), 90);
+        rows.len()
+    };
+    let read = |skip: usize| {
+        move |v: &mut kvist_store::ValueReader<'_>| {
+            let mut out = Vec::new();
+            let ok = v.skip(skip)? && v.read(10, &mut out)?;
+            Ok(ok.then_some(out))
+        }
+    };
+    assert_eq!(threads(Some(&read(0))), 1);
+    assert_eq!(threads(Some(&read(500))), 1);
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+        assert!(threads(Some(&read(90_000))) > 1);
+        // Too short, so the whole value is read.
+        assert!(threads(Some(&read(100_000))) > 1);
+        assert!(threads(None) > 1);
+    }
+}

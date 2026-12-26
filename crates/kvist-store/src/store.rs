@@ -1523,8 +1523,13 @@ impl ReadSnapshot {
         .map_err(Ok)?;
         let one_thread = subtrees.len() < 4
             || max_workers <= 1
-            || btree_is_short_scan(&*self.shared.data_io, &self.shared.cache, &subtrees)
-                .map_err(Ok)?;
+            || btree_is_short_scan(
+                &*self.shared.data_io,
+                &self.shared.cache,
+                &subtrees,
+                shorten,
+            )
+            .map_err(Ok)?;
         if one_thread {
             let mut acc = init();
             let _ = btree_for_each_range(

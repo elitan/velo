@@ -2,6 +2,7 @@
 //! that is named anywhere in the `SELECT` counts as used, also if the name means something else.
 //! Every `match` names all fields, so that new syntax cannot be forgotten here.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use kvist_store::next_prefix;
@@ -56,7 +57,11 @@ impl<'a> UsedNames<'a> {
     }
 
     /// The columns to read of a table in `FROM`, where it is called `qualifier`. `None` for all.
-    pub(crate) fn columns_of(&self, qualifier: &str, table: &TableSchema) -> Option<Columns> {
+    pub(crate) fn columns_of(
+        &self,
+        qualifier: &str,
+        table: &TableSchema,
+    ) -> Option<Columns<'static>> {
         let is_table = |name: &str| name.eq_ignore_ascii_case(qualifier);
         // `SELECT row_to_json(t) FROM t`
         let whole_row = |(q, name): &Name<'_>| q.is_none() && is_table(name);
@@ -71,7 +76,9 @@ impl<'a> UsedNames<'a> {
                 .any(|(q, name)| q.is_none_or(is_table) && name.eq_ignore_ascii_case(&column.name))
         };
         let wanted: Vec<bool> = table.columns.iter().map(is_used).collect();
-        wanted.contains(&false).then(|| Columns::new(wanted))
+        wanted
+            .contains(&false)
+            .then(|| Columns::new(table.id, wanted))
     }
 
     fn query(&mut self, q: &'a Query) {
@@ -343,11 +350,10 @@ impl<'a> UsedNames<'a> {
 
 /// A `WHERE` clause that is checked while a row is read, to leave out the large columns of rows that
 /// do not match. It is checked again later, so it may let any row pass.
-#[derive(Debug)]
 pub(crate) struct RowFilter {
     predicate: CompiledExpr,
     decoder: RowDecoder,
-    columns: Columns,
+    pub(crate) columns: Columns<'static>,
     /// Rows so far, how many of them were checked, and how many of those passed.
     seen: AtomicU32,
     checked: AtomicU32,
@@ -356,7 +362,7 @@ pub(crate) struct RowFilter {
 
 impl RowFilter {
     /// `names` are the columns of `table`. `None` if the clause needs more than those.
-    pub(crate) fn new(
+    fn new(
         where_clause: &Expr,
         table: &TableSchema,
         names: &[(Option<String>, String)],
@@ -368,15 +374,11 @@ impl RowFilter {
         Some(Self {
             predicate,
             decoder: RowDecoder::new(table),
-            columns: Columns::new(used),
+            columns: Columns::new(table.id, used),
             seen: AtomicU32::new(0),
             checked: AtomicU32::new(0),
             passed: AtomicU32::new(0),
         })
-    }
-
-    pub(crate) fn columns(&self) -> &Columns {
-        &self.columns
     }
 
     /// Rows that match are read twice up to the last column used here. Once most do, only look at
@@ -399,15 +401,37 @@ impl RowFilter {
     }
 }
 
+/// Makes its [`RowFilter`] for the first large row. Most scans have none, and a long list in the
+/// clause takes a while.
+pub(crate) struct LazyFilter<'a> {
+    pub(crate) where_clause: &'a Expr,
+    pub(crate) table: &'a TableSchema,
+    pub(crate) names: &'a [(Option<String>, String)],
+    pub(crate) params: &'a [Value],
+    pub(crate) made: OnceLock<Option<Box<RowFilter>>>,
+}
+
+impl LazyFilter<'_> {
+    /// `None` if checking the clause early would not save reading any of the `wanted` columns.
+    pub(crate) fn get(&self, wanted: &[bool]) -> Option<&RowFilter> {
+        let make = || {
+            RowFilter::new(self.where_clause, self.table, self.names, self.params)
+                .filter(|f| wanted.iter().zip(&f.columns.wanted).any(|(a, b)| a > b))
+                .map(Box::new)
+        };
+        self.made.get_or_init(make).as_deref()
+    }
+}
+
 /// Leaves columns out of the rows of one table. All other keys are read as they are.
 pub(crate) struct RowColumnsView<'a> {
     inner: &'a dyn KvView,
     rows: Vec<u8>,
-    columns: Columns,
+    columns: Columns<'a>,
 }
 
 impl<'a> RowColumnsView<'a> {
-    pub(crate) fn new(inner: &'a dyn KvView, table: &TableSchema, columns: Columns) -> Self {
+    pub(crate) fn new(inner: &'a dyn KvView, table: &TableSchema, columns: Columns<'a>) -> Self {
         Self {
             inner,
             rows: row_prefix(table.id),
@@ -474,6 +498,8 @@ mod tests {
 
     use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
 
+    use super::*;
+    use crate::catalog::encode_row_key;
     use crate::{Session, parse_one};
 
     fn session() -> Session {
@@ -560,13 +586,51 @@ mod tests {
                 let expected = rows(&mut s, sql);
                 s.forget_column = Some(column.into());
                 assert_eq!(rows(&mut s, sql), expected, "{setup} {sql}");
-                assert!(
-                    s.read_all_columns.get(),
-                    "nothing was missed: {setup} {sql}"
-                );
+                let missed = s.missed_column.take();
+                let (table, name) = missed.split_once('.').expect(sql);
+                assert!(["docs", "users"].contains(&table), "{sql}: {missed}");
+                if !["*", "docs"].contains(&column) {
+                    assert_eq!(name, column, "{sql}");
+                }
+                assert_ne!(name, "?", "{sql}");
                 s.forget_column = None;
             }
         }
+    }
+
+    #[test]
+    fn only_a_large_row_makes_the_filter() {
+        let s = session();
+        let table = s.load_table_cached("docs").unwrap().unwrap();
+        let names: Vec<_> = (table.columns.iter())
+            .map(|c| (None, c.name.clone()))
+            .collect();
+        let sql = "SELECT * FROM docs WHERE title IN ('two', 'four')";
+        let Statement::Query(query) = parse_one(sql).unwrap() else {
+            panic!("not a query");
+        };
+        let SetExpr::Select(select) = &query.body else {
+            panic!("not a SELECT");
+        };
+        let columns = Columns::new(table.id, vec![true; 4]).with_filter(LazyFilter {
+            where_clause: select.where_clause.as_ref().unwrap(),
+            table: &table,
+            names: &names,
+            params: &[],
+            made: OnceLock::new(),
+        });
+        let snap = s.store().read_branch("main").unwrap();
+        let read = |id| {
+            let key = encode_row_key(table.id, &[Value::Int64(id)]);
+            let raw = snap.kv_get_columns(&key, &columns).unwrap().unwrap();
+            RowDecoder::new(&table).decode(&raw).unwrap()
+        };
+        let is_made = || columns.filter.as_ref().unwrap().made.get().is_some();
+        assert_eq!(read(2)[1].to_pg_text(), "b");
+        assert!(!is_made());
+        // Row 1 does not match, so its `body` is left out.
+        assert!(read(1)[1].loaded().is_err());
+        assert!(is_made());
     }
 
     #[test]

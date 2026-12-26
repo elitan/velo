@@ -375,7 +375,7 @@ fn no_operator(op: &str, l: &Value, r: &Value) -> SqlError {
 /// may be an untyped literal or parameter.
 fn check_comparable(op: &str, l: &Value, r: &Value) -> SqlResult<()> {
     let class = |v: &Value| match v {
-        Value::Null | Value::NotLoaded | Value::Text(_) | Value::Vector(_) => 0,
+        Value::Null | Value::NotLoaded { .. } | Value::Text(_) | Value::Vector(_) => 0,
         Value::Int64(_) | Value::Float64(_) | Value::Numeric(_) => 1,
         Value::Timestamp(_) | Value::LocalTimestamp(_) | Value::Date(_) => 2,
         Value::Bool(_) => 3,

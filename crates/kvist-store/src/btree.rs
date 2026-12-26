@@ -758,11 +758,14 @@ pub fn btree_is_short_scan(
     io: &dyn StorageIo,
     cache: &PageCache,
     subtrees: &[PageId],
+    shorten: Option<&Shorten<'_>>,
 ) -> Result<bool> {
     // Tests have small tables, and should use threads too.
     const FEW_ROWS: usize = if cfg!(debug_assertions) { 100 } else { 2000 };
     // Copying this much of a value that has its own pages takes about as long as a row.
     const OVERFLOW_BYTES_PER_ROW: usize = 1024;
+    // How far `shorten` reads into a value. The first one with its own pages stands for the others.
+    let mut read_up_to = shorten.is_none().then_some(usize::MAX);
     let mut rows = 0;
     for &pid in subtrees {
         let page = cache.get(io, pid)?;
@@ -771,12 +774,21 @@ pub fn btree_is_short_scan(
             return Ok(false);
         }
         for i in 0..page.entry_count() {
-            rows += match page.leaf_entry(i).1 {
-                LeafValueRef::Inline(_) => 1,
-                LeafValueRef::Overflow { total_len, .. } => {
-                    1 + total_len as usize / OVERFLOW_BYTES_PER_ROW
-                }
-            };
+            let value = page.leaf_entry(i).1;
+            rows += 1;
+            if let LeafValueRef::Overflow { total_len, .. } = value {
+                let end = match (read_up_to, shorten) {
+                    (Some(end), _) => end,
+                    (None, Some(shorten)) => {
+                        let mut reader = ValueReader::new(io, cache, &value);
+                        let is_shortened = shorten(&mut reader)?.is_some();
+                        let end = total_len as usize - reader.left;
+                        *read_up_to.insert(if is_shortened { end } else { usize::MAX })
+                    }
+                    (None, None) => usize::MAX,
+                };
+                rows += end.min(total_len as usize) / OVERFLOW_BYTES_PER_ROW;
+            }
         }
         if rows >= FEW_ROWS {
             return Ok(false);

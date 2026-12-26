@@ -20,7 +20,11 @@ pub enum SqlError {
     /// A scan left out a column that the statement needs after all. That is a bug, and the statement
     /// runs again with all columns.
     #[error("a column was used but not read")]
-    ColumnNotRead,
+    ColumnNotRead {
+        table_id: u32,
+        /// Its position in the table.
+        column: u16,
+    },
 
     #[error("storage error: {0}")]
     Store(#[from] StoreError),
@@ -65,7 +69,7 @@ impl SqlError {
                 fields: ErrorFields::default(),
             }),
             Self::Detailed(e) => e,
-            Self::Store(_) | Self::ColumnNotRead => return self,
+            Self::Store(_) | Self::ColumnNotRead { .. } => return self,
         };
         set(&mut detailed.fields);
         Self::Detailed(detailed)
@@ -329,7 +333,7 @@ impl SqlError {
             Self::Store(StoreError::KeyTooLarge { .. }) => "54000",
             Self::Store(StoreError::Poisoned(_)) => "58030",
             Self::Store(StoreError::HistoryPruned { .. }) => "72000",
-            Self::Store(_) | Self::ColumnNotRead => "XX000",
+            Self::Store(_) | Self::ColumnNotRead { .. } => "XX000",
         }
     }
 }

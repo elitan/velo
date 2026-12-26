@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use kvist_store::btree::sample_positions;
@@ -17,7 +17,7 @@ use kvist_store::{
 use crate::ast::*;
 use crate::catalog::*;
 use crate::catalog_lookup::CatalogLookup;
-use crate::columns::{RowColumnsView, RowFilter, UsedNames};
+use crate::columns::{LazyFilter, RowColumnsView, UsedNames};
 use crate::commit::{Effects, LockSet, WriteSet, diff_key, merge_counters};
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
 use crate::ctid::{query_uses_ctid, statement_uses_ctid};
@@ -41,7 +41,7 @@ use crate::planner::{
 };
 use crate::tsearch;
 use crate::types::{
-    Columns, DataType, Value, encode_row, encode_sort_key, parse_as_of_timestamp_ms,
+    Columns, DataType, Value, encode_row, encode_sort_key, parse_as_of_timestamp_ms, row_not_loaded,
 };
 use crate::typing::{
     check_assignable, common_type, comparable, series_type, static_type, undefined_operator,
@@ -407,7 +407,7 @@ fn scan_with_overlay(
     start: Option<&[u8]>,
     end: Option<&[u8]>,
     limit: Option<usize>,
-    columns: Option<&Columns>,
+    columns: Option<&Columns<'_>>,
 ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
     let read_base = |limit| match columns {
         Some(columns) => base.kv_range_columns(start, end, limit, columns),
@@ -602,7 +602,7 @@ impl KvView for TxView<'_> {
         scan_with_overlay(&*self.tx.snapshot, self.overlay, start, end, limit, None)
     }
 
-    fn kv_get_columns(&self, key: &[u8], columns: &Columns) -> SqlResult<Option<Vec<u8>>> {
+    fn kv_get_columns(&self, key: &[u8], columns: &Columns<'_>) -> SqlResult<Option<Vec<u8>>> {
         self.tx.record_key(key);
         match self.overlay.get(key) {
             Some(written) => Ok(written.clone()),
@@ -615,7 +615,7 @@ impl KvView for TxView<'_> {
         start: Option<&[u8]>,
         end: Option<&[u8]>,
         limit: Option<usize>,
-        columns: &Columns,
+        columns: &Columns<'_>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         self.tx.record_range(start, end);
         scan_with_overlay(
@@ -698,7 +698,7 @@ impl KvView for TrackingSnapshotView<'_> {
         self.snap.kv_rough_size(start, end)
     }
 
-    fn kv_get_columns(&self, key: &[u8], columns: &Columns) -> SqlResult<Option<Vec<u8>>> {
+    fn kv_get_columns(&self, key: &[u8], columns: &Columns<'_>) -> SqlResult<Option<Vec<u8>>> {
         if let Some(rs) = self.read_set.borrow_mut().as_mut() {
             rs.record_key(key.to_vec());
         }
@@ -710,7 +710,7 @@ impl KvView for TrackingSnapshotView<'_> {
         start: Option<&[u8]>,
         end: Option<&[u8]>,
         limit: Option<usize>,
-        columns: &Columns,
+        columns: &Columns<'_>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         if let Some(rs) = self.read_set.borrow_mut().as_mut() {
             rs.record_range(start.map(Vec::from), end.map(Vec::from));
@@ -952,6 +952,9 @@ pub struct Session {
     /// A column that scans leave out even though it is used, or `*`.
     #[cfg(test)]
     pub(crate) forget_column: Option<String>,
+    /// The last column that was missed because of it.
+    #[cfg(test)]
+    pub(crate) missed_column: RefCell<String>,
     /// Owner of this session's row locks and advisory locks.
     lock_owner: u64,
     used_sequences: RefCell<UsedSequences>,
@@ -1136,6 +1139,8 @@ impl Session {
             changed_session_locks: Cell::new(false),
             #[cfg(test)]
             forget_column: None,
+            #[cfg(test)]
+            missed_column: RefCell::default(),
             lock_owner: KvistStore::new_lock_owner(),
             used_sequences: RefCell::default(),
             inserting: Cell::default(),
@@ -1572,8 +1577,10 @@ impl Session {
                 .and_then(|()| f(self));
             self.in_statement = false;
             self.keep_pending_locks(res.is_ok());
-            if matches!(res, Err(SqlError::ColumnNotRead)) && !self.read_all_columns.replace(true) {
-                self.report_missed_column();
+            if let Err(SqlError::ColumnNotRead { table_id, column }) = res
+                && !self.read_all_columns.replace(true)
+            {
+                self.report_missed_column(table_id, column);
                 if !self.changed_session_locks.get() {
                     continue;
                 }
@@ -1612,15 +1619,25 @@ impl Session {
     }
 
     /// Tests fail here, so that no such bug stays unnoticed because the statement works anyway.
-    fn report_missed_column(&self) {
+    fn report_missed_column(&self, table_id: u32, column: u16) {
+        let tables = self.list_tables_in_view().unwrap_or_default();
+        let table = tables.iter().find(|t| t.id == table_id);
+        let column = table.and_then(|t| t.columns.get(usize::from(column)));
+        let table = table.map_or("?", |t| &t.name);
+        let column = column.map_or("?", |c| &c.name);
         #[cfg(test)]
         if self.forget_column.is_some() {
+            self.missed_column.replace(format!("{table}.{column}"));
             return;
         }
         if cfg!(debug_assertions) {
-            panic!("a scan left out a column that the statement uses");
+            panic!("a scan left out {table}.{column}, which the statement uses");
         }
-        tracing::warn!("a scan left out a column that the statement uses, reading all columns now");
+        tracing::warn!(
+            table,
+            column,
+            "a scan left out a column that the statement uses, reading all columns now"
+        );
     }
 
     /// Take back what the running statement added to the open transaction, except for row locks.
@@ -2876,7 +2893,7 @@ impl Session {
     fn fold_table<Acc: Send>(
         &self,
         table: &TableSchema,
-        columns: Option<&Columns>,
+        columns: Option<&Columns<'_>>,
         init: impl Fn() -> Acc + Sync,
         fold: impl Fn(&mut Acc, &[u8]) -> SqlResult<()> + Sync,
     ) -> SqlResult<Vec<Acc>> {
@@ -5144,7 +5161,7 @@ impl Session {
         if let Some(i) = (self.forget_column.as_ref()).and_then(|c| schema.col_index(c)) {
             mask[i] = false;
         }
-        let columns = Columns::new(mask.clone());
+        let columns = Columns::new(schema.id, mask.clone());
 
         if group_c.is_empty() {
             // Parallel Multi-Core Global Aggregation (TPC-H Q6!): lock-free B+Tree subtrees -> register accumulators!
@@ -5158,7 +5175,7 @@ impl Session {
             let partials = self.fold_table(
                 &schema,
                 Some(&columns),
-                || (vec![Value::NotLoaded; num_cols], init_states.clone()),
+                || (row_not_loaded(schema.id, num_cols), init_states.clone()),
                 |(scratch, states), raw| {
                     decoder.decode_into_mask(raw, mask_ref, max_col, scratch)?;
                     if let Some(wc) = where_ref
@@ -5243,7 +5260,7 @@ impl Session {
             &schema,
             Some(&columns),
             || LocalGroupAcc {
-                scratch: vec![Value::NotLoaded; num_cols],
+                scratch: row_not_loaded(schema.id, num_cols),
                 gkey_vals: Vec::with_capacity(group_ref.len()),
                 small: Vec::new(),
                 big: None,
@@ -5492,7 +5509,7 @@ impl Session {
             let chunks = self.fold_table(
                 &schema,
                 columns.as_ref(),
-                || (vec![Value::NotLoaded; num_cols], Vec::new()),
+                || (row_not_loaded(schema.id, num_cols), Vec::new()),
                 |(scratch, buf), raw| {
                     decoder.decode_into_mask(raw, pred_mask_ref, max_col, scratch)?;
                     if matches_all(preds_ref, scratch)? {
@@ -6348,11 +6365,15 @@ impl Session {
                 });
                 let effective_where = bound_where.as_ref().or(where_clause);
                 let mut columns = used.and_then(|u| u.columns_of(&qual, &tbl));
-                if let Some(filter) = (effective_where.filter(|_| used.is_some()))
-                    .and_then(|w| RowFilter::new(w, &tbl, &names, params))
-                {
-                    let all = || Columns::new(vec![true; tbl.columns.len()]);
-                    columns = Some(columns.unwrap_or_else(all).with_filter(filter));
+                if let Some(where_clause) = effective_where.filter(|_| used.is_some()) {
+                    let all = || Columns::new(tbl.id, vec![true; tbl.columns.len()]);
+                    columns = Some(columns.unwrap_or_else(all).with_filter(LazyFilter {
+                        where_clause,
+                        table: &tbl,
+                        names: &names,
+                        params,
+                        made: OnceLock::new(),
+                    }));
                 }
                 let columns_view = columns.map(|c| RowColumnsView::new(&scoped_view, &tbl, c));
                 let row_view: &dyn KvView = match &columns_view {

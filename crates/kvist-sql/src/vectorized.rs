@@ -299,7 +299,7 @@ const ARRAY: u16 = 1 << 4;
 /// The type as a bit, with those of the items for an array. Types with the same keys share a bit.
 fn kinds(v: &Value) -> u16 {
     match v {
-        Value::Null | Value::NotLoaded => 0,
+        Value::Null | Value::NotLoaded { .. } => 0,
         Value::Int64(_) => INT,
         Value::Numeric(_) => NUMERIC,
         Value::Float64(_) => FLOAT,
