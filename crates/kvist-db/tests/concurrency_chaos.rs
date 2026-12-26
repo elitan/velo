@@ -557,11 +557,11 @@ fn deleting_a_branch_ends_lock_waits() {
             "BEGIN; UPDATE a SET v = 5 WHERE id = 1; SELECT pg_advisory_lock(1)",
         );
         let mut waiter = db.session_on("b").unwrap();
+        // Not in the thread: it may only start after the branch is gone.
+        ok(&mut waiter, TOO_LONG);
         std::thread::scope(|scope| {
             let waiter = scope.spawn(move || {
-                let s = &mut waiter;
-                ok(s, TOO_LONG);
-                let res = try_run(s, wait);
+                let res = try_run(&mut waiter, wait);
                 assert!(res.is_err());
                 assert_ne!(res, Err("57014".into()), "{wait}");
             });
