@@ -429,11 +429,9 @@ fn one_damaged_superblock_loses_nothing() {
             store.put("main", i.to_be_bytes(), [1; 10]).unwrap();
             store.checkpoint().unwrap();
         }
-        for in_wal in [0, 3] {
+        for in_wal in [0, 3u32] {
             for i in 0..in_wal {
-                store
-                    .put("main", (100 + i as u32).to_be_bytes(), [1; 10])
-                    .unwrap();
+                store.put("main", (100 + i).to_be_bytes(), [1; 10]).unwrap();
             }
             let image = Image::of(&data, &wal);
             for pid in [SUPERBLOCK_A_PAGE, SUPERBLOCK_B_PAGE] {
@@ -619,7 +617,7 @@ fn a_bad_free_list_does_not_hand_out_pages_twice() {
     store.delete_branch("tmp").unwrap();
     store.gc_pages(true).unwrap();
     assert!(store.stats().free_pages > 2, "{:?}", store.stats());
-    let sb_page = if store.stats().checkpoint_generation % 2 == 0 {
+    let sb_page = if store.stats().checkpoint_generation.is_multiple_of(2) {
         SUPERBLOCK_A_PAGE
     } else {
         SUPERBLOCK_B_PAGE

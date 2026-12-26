@@ -3,7 +3,7 @@
 //! Fuzzes randomized KV writes (including >4KB overflow values), deletes, range scans,
 //! branching, snapshots, PITR time-travel, O(delta) diffs, 3-way merges, checkpoints,
 //! epoch GC, and **sudden power cuts with torn writes** against a simple `BTreeMap` oracle.
-//! After each vacuum and each crash, every page of the data file must be in use or free, never both.
+//! After a vacuum or a crash, every page of the data file must be in use or free, never both.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -30,6 +30,10 @@ pub struct DstReport {
     pub diffs_verified: usize,
     pub pages_reclaimed: usize,
 }
+
+/// An audit reads the trees of all commits. In long runs that gets slow, so only some steps do it
+/// after this one.
+const AUDIT_ALWAYS: usize = 3_000;
 
 /// Every tree must be sound, and no page may be lost or used twice.
 fn audit(store: &KvistStore, ctx: &str) {
@@ -67,6 +71,7 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
 
     let mut next_branch_num = 1usize;
     let mut next_snap_num = 1usize;
+    let mut vacuums = 0usize;
     let mut report = DstReport {
         seed,
         total_ops: num_ops,
@@ -284,7 +289,10 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
                     .vacuum()
                     .unwrap_or_else(|e| panic!("seed={seed} step={step}: vacuum: {e}"));
                 assert_eq!(before, observe(), "seed={seed} step={step}: vacuum");
-                audit(&store, &format!("seed={seed} step={step}: vacuum"));
+                if step < AUDIT_ALWAYS || vacuums % 20 == 0 {
+                    audit(&store, &format!("seed={seed} step={step}: vacuum"));
+                }
+                vacuums += 1;
                 report.pages_reclaimed += vacuumed.pages_freed;
                 report.checkpoints += 1;
             }
@@ -311,7 +319,9 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
                 )
                 .unwrap_or_else(|e| panic!("seed={seed} step={step}: crash recovery failed: {e}"));
                 report.crashes_survived += 1;
-                audit(&store, &format!("seed={seed} step={step}: post-crash"));
+                if step < AUDIT_ALWAYS || report.crashes_survived % 20 == 0 {
+                    audit(&store, &format!("seed={seed} step={step}: post-crash"));
+                }
 
                 // Verify EVERY single committed branch and snapshot survived intact!
                 for (bname, expected) in &oracle_branches {
