@@ -300,6 +300,11 @@ async fn imports_a_real_dump() {
     let orphan = "INSERT INTO billing.orders (user_id) VALUES (99)";
     assert!(client.batch_execute(orphan).await.is_err());
 
+    // Without git it is not clear which branch is meant, so not `main`.
+    let mut command = kvistdb(&repo, data, &["import", DUMP]);
+    let e = failed(&command.env("PATH", "").output().unwrap());
+    assert!(e.contains("pass --branch"), "{e}");
+
     // From standard input, with a connection string.
     let other = project.server.branch(&["create", "other"]);
     let mut command = Command::new(BIN);
@@ -371,6 +376,31 @@ async fn errors_have_the_line_and_say_what_was_kept() {
             "CREATE FUNCTION: ",
         ),
         ("\n\\i other.sql\n", 2, "psql command"),
+        (
+            "",
+            1,
+            "there is no SQL in it; did pg_dump fail? Nothing was imported",
+        ),
+        (
+            "-- PostgreSQL database dump\n\nSELECT 1;\n",
+            3,
+            "did pg_dump fail? The statement",
+        ),
+        (
+            "\\connect a\n\\connect - b\nSELECT 1;\n\\connect c\n",
+            4,
+            "more than one database",
+        ),
+        (
+            "COPY t FROM stdin;\n1\ta\\\nb\\\nc\nx\t2\n\\.\n",
+            5,
+            "[22P02]",
+        ),
+        (
+            "COPY t FROM stdin CSV;\n1,a\n2,\"a\nb\"\nx,2\n\\.\n",
+            5,
+            "[22P02]",
+        ),
         ("SET client_encoding = 'LATIN1';", 1, "UTF-8"),
         (
             begin,
@@ -398,7 +428,16 @@ async fn errors_have_the_line_and_say_what_was_kept() {
     let e = e["error"].as_str().unwrap();
     assert!(e.starts_with("standard input:2: SELECT: "), "{e}");
     assert!(!e.contains("hunter2"), "{e}");
+    // A table that is copied in parts, and stops after the first.
+    let big = format!("COPY t FROM stdin;\n{}", part_of_a_table(65 << 20));
+    let e = failed(&import(big.as_bytes(), &[]));
     let main = project.server.branch(&["url", "main"]);
+    let copied = rows(&main, "SELECT count(*) FROM t").await;
+    let copied: u64 = copied[0].parse().unwrap();
+    let kept = format!("complete? Everything up to line {} is on main", copied + 1);
+    assert!(copied > 1000 && e.contains(&kept), "{copied}: {e}");
+    run_sql(&main, "DELETE FROM t").await;
+
     assert_eq!(rows(&main, "SELECT id FROM t").await, [""; 0]);
 
     let script =
@@ -411,6 +450,13 @@ async fn errors_have_the_line_and_say_what_was_kept() {
     );
     assert_eq!(rows(&main, "SELECT v FROM t ORDER BY id").await, ["a", "b"]);
     assert_eq!(done["skipped"], 0);
+}
+
+/// Rows for `t` with about this many bytes.
+fn part_of_a_table(bytes: usize) -> String {
+    let filler = "x".repeat(10_000);
+    let row = |id| format!("{id}\t{filler}\n");
+    (100..100 + bytes / filler.len()).map(row).collect()
 }
 
 #[test]
@@ -438,6 +484,8 @@ fn import_uses_tls_when_the_connection_string_asks_for_it() {
     let files = tempfile::tempdir().unwrap();
     let path = |name: &str| files.path().join(name).to_str().unwrap().to_string();
     let (key, cert) = (path("key.pem"), path("cert.pem"));
+    let script = path("one.sql");
+    std::fs::write(&script, "SELECT 1;").unwrap();
     let made = Command::new("openssl")
         .args([
             "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -451,7 +499,7 @@ fn import_uses_tls_when_the_connection_string_asks_for_it() {
     let import = |server: &Server, mode: &str| {
         let url = format!("{}?sslmode={mode}", server.branch(&["url", "main"]));
         let mut command = Command::new(BIN);
-        command.args(["import", "/dev/null", "--url", &url]);
+        command.args(["import", &script, "--url", &url]);
         command.output().unwrap()
     };
     for mode in ["disable", "prefer", "require"] {

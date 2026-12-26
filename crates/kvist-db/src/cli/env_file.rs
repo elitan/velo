@@ -39,9 +39,8 @@ fn assignments(text: &str) -> Vec<Assignment<'_>> {
     while at < text.len() {
         let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
         let line = text[at..end].trim_end_matches('\r');
-        let next = end + 1;
         let start = at;
-        at = next;
+        at = end + 1;
         let Some((left, right)) = line.split_once('=') else {
             continue;
         };
@@ -58,23 +57,20 @@ fn assignments(text: &str) -> Vec<Assignment<'_>> {
         let value = &line[value_at - start..];
         let quote = value.bytes().next().filter(|b| b"\"'`".contains(b));
         // A quoted value may go on for many lines. Without an end it is not a quoted value.
-        let quoted = quote.and_then(|q| closing_quote(&text[value_at..], q));
-        let value_end = match quoted {
-            Some(close) => {
-                let value_end = value_at + close + 1;
-                let rest = text[value_end..].find('\n');
-                at = rest.map_or(text.len(), |i| value_end + i + 1);
-                value_end
-            }
-            None => {
-                let comment = if value.starts_with('#') {
-                    Some(0)
-                } else {
-                    [" #", "\t#"].iter().filter_map(|c| value.find(c)).min()
-                };
-                value_at + value[..comment.unwrap_or(value.len())].trim_end().len()
-            }
+        let close = quote.and_then(|q| closing_quote(&text[value_at..], q));
+        // What follows the quotes up to a comment is a part of the value too: "a"$B"c".
+        let rest_at = close.map_or(value_at, |close| value_at + close + 1);
+        let rest_end = text[rest_at..]
+            .find('\n')
+            .map_or(text.len(), |i| rest_at + i);
+        at = rest_end + 1;
+        let rest = &text[rest_at..rest_end];
+        let comment = if close.is_none() && rest.starts_with('#') {
+            Some(0)
+        } else {
+            [" #", "\t#"].iter().filter_map(|c| rest.find(c)).min()
         };
+        let value_end = rest_at + rest[..comment.unwrap_or(rest.len())].trim_end().len();
         found.push(Assignment {
             name,
             value: value_at..value_end,
@@ -186,8 +182,17 @@ impl EnvFile {
         Some(inner.unwrap_or(value))
     }
 
+    /// Set variables in the file as it is now. Returns whether it changed.
+    pub fn update(path: &Path, variables: &[(&str, &str)]) -> Result<bool, String> {
+        // Two of these at the same time must not undo each other. Without support for locks, such as
+        // on some network drives, that is a small risk.
+        let directory = fs::File::open(directory(path));
+        let _locked = directory.and_then(|d| d.lock().map(|()| d));
+        Self::open(path)?.set(variables)
+    }
+
     /// Set variables. Other programs see either the old or the new file. Returns whether it changed.
-    pub fn set(&self, variables: &[(&str, &str)]) -> Result<bool, String> {
+    fn set(&self, variables: &[(&str, &str)]) -> Result<bool, String> {
         let text = with_variables(self.text.as_deref().unwrap_or_default(), variables)?;
         if self.text.as_ref() == Some(&text) {
             return Ok(false);
@@ -264,6 +269,11 @@ mod tests {
         assert_eq!(
             changed(&format!("{key}DATABASE_URL='a\nb'\nX=1\nKVIST_BRANCH=a\n")),
             format!("{key}DATABASE_URL=postgres://new\nX=1\nKVIST_BRANCH=b\n")
+        );
+        // Also one that is put together from parts.
+        assert_eq!(
+            changed("DATABASE_URL=\"a@\"$HOST\"/b\" # c\nKVIST_BRANCH='it\\'s old'\r\nX=1\n"),
+            "DATABASE_URL=postgres://new # c\nKVIST_BRANCH=b\r\nX=1\n"
         );
         // An apostrophe that never closes is only a character.
         assert_eq!(

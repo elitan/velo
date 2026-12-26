@@ -325,6 +325,8 @@ fn is_utf8(encoding: &str) -> bool {
         .any(|e| encoding.eq_ignore_ascii_case(e))
 }
 
+const CONNECT: &str = "\\connect";
+
 /// What to do with a `psql` command.
 fn meta_plan(command: &str, strict: bool) -> Plan {
     if strict {
@@ -333,7 +335,7 @@ fn meta_plan(command: &str, strict: bool) -> Plan {
     let mut words = command.split_whitespace();
     match words.next().unwrap_or_default() {
         "\\restrict" | "\\unrestrict" => Plan::SkipQuietly,
-        "\\connect" | "\\c" => Plan::Skip("\\connect"),
+        "\\connect" | "\\c" => Plan::Skip(CONNECT),
         "\\echo" | "\\qecho" | "\\warn" | "\\set" | "\\unset" | "\\pset" | "\\timing" => {
             Plan::Skip("psql output and variable commands")
         }
@@ -414,6 +416,10 @@ struct Import<'a> {
     summary: Summary,
     /// The line of a `BEGIN` without a `COMMIT` so far.
     transaction: Option<u64>,
+    /// While a `COPY` runs in parts: the last line of the parts that are done.
+    copied_to: Option<u64>,
+    /// The database of the first `\connect`.
+    database: Option<String>,
     progress: Option<Instant>,
 }
 
@@ -433,7 +439,16 @@ impl Import<'_> {
             };
             match plan {
                 Plan::SkipQuietly => self.summary.skipped += 1,
-                Plan::Skip(what) => self.summary.skip(what, line),
+                Plan::Skip(what) => {
+                    if what == CONNECT && !self.is_same_database(&sql) {
+                        return Err(fail(
+                            "a second \\connect: the file has more than one database. Import \
+                             each into its own branch"
+                                .into(),
+                        ));
+                    }
+                    self.summary.skip(what, line);
+                }
                 Plan::Refuse(why) => return Err(fail(why.into())),
                 Plan::CopyIn { in_parts } => self.copy_in(script, line, &sql, in_parts).await?,
                 Plan::Run | Plan::RunInstead(_) | Plan::Begin | Plan::End => {
@@ -453,13 +468,37 @@ impl Import<'_> {
             }
             self.show_progress();
         }
-        match self.transaction {
-            Some(line) => Err(ScriptError {
+        let fail = |line, message: &str| {
+            Err(ScriptError {
                 line,
-                message: "this transaction has no COMMIT".into(),
-            }),
-            None => Ok(()),
+                message: message.into(),
+            })
+        };
+        if let Some(line) = self.transaction {
+            return fail(line, "this transaction has no COMMIT");
         }
+        // Such as when `pg_dump` fails in `pg_dump | kvistdb import -`: the shell does not tell.
+        if script.is_cut_off() {
+            let message = "the dump stops before `PostgreSQL database dump complete`; did pg_dump \
+                           fail?";
+            return fail(script.line_number, message);
+        }
+        if self.summary.statements + self.summary.skipped == 0 {
+            return fail(1, "there is no SQL in it; did pg_dump fail?");
+        }
+        Ok(())
+    }
+
+    /// Whether a `\connect` stays in the database of the ones before it.
+    fn is_same_database(&mut self, command: &str) -> bool {
+        let arguments = command.split_once(char::is_whitespace);
+        let arguments = arguments.map_or("", |(_, rest)| rest.trim());
+        // `\connect - user` only changes the user.
+        if arguments.is_empty() || arguments.starts_with("- ") || arguments == "-" {
+            return true;
+        }
+        let first = self.database.get_or_insert_with(|| arguments.into());
+        first == arguments
     }
 
     async fn copy_in<R: BufRead>(
@@ -471,31 +510,40 @@ impl Import<'_> {
     ) -> Result<(), ScriptError> {
         script.begin_copy()?;
         let mut more = true;
-        let first = script.line_number;
         while more {
             let before = script.line_number;
-            let failed = |e: tokio_postgres::Error| {
+            // The rows that go on for another line, once for every such line.
+            let mut continued = Vec::new();
+            let sink = self.client.copy_in::<_, bytes::Bytes>(sql).await;
+            let failed = |e: tokio_postgres::Error, continued: &[u64]| {
                 let context = e.as_db_error().and_then(|db| db.where_());
                 let row = context.and_then(copy_error_line);
-                let mut message = format!("COPY: {}", describe_error(&e));
-                if before > first {
-                    message += &format!(". Its rows up to line {before} were already copied");
-                }
+                let in_file = |row| {
+                    let more = continued.iter().filter(|r| **r < row).count();
+                    before + row + more as u64
+                };
                 ScriptError {
-                    line: row.map_or(line, |row| before + row),
-                    message,
+                    line: row.map_or(line, in_file),
+                    message: format!("COPY: {}", describe_error(&e)),
                 }
             };
-            let sink = self.client.copy_in::<_, bytes::Bytes>(sql).await;
-            let mut sink = pin!(sink.map_err(failed)?);
-            let mut sent = 0;
+            let mut sink = pin!(sink.map_err(|e| failed(e, &[]))?);
+            let (mut sent, mut rows) = (0, 0);
+            // Whether the next line starts a row.
+            let mut cut = true;
             loop {
                 let mut data = Vec::with_capacity(COPY_MESSAGE + 1024);
-                let mut cut = true;
                 while more && data.len() < COPY_MESSAGE {
                     let start = data.len();
                     // Dropping `sink` on an error cancels this COPY.
                     more = script.copy_line(&mut data)?;
+                    if !more || !in_parts {
+                        continue;
+                    }
+                    match cut {
+                        true => rows += 1,
+                        false => continued.push(rows),
+                    }
                     // A backslash at the end of a line makes the next one a part of the same row.
                     let row = data[start..].strip_suffix(b"\n").unwrap_or(&data[start..]);
                     let row = row.strip_suffix(b"\r").unwrap_or(row);
@@ -507,17 +555,32 @@ impl Import<'_> {
                 while !data.is_empty() {
                     // A single row can be longer than a message may be.
                     let message = data.split_to(data.len().min(MAX_COPY_MESSAGE));
-                    sink.send(message).await.map_err(failed)?;
+                    let sending = sink.send(message).await;
+                    sending.map_err(|e| failed(e, &continued))?;
                 }
                 self.show_progress();
                 if !more || (in_parts && cut && sent >= COPY_PART) {
                     break;
                 }
             }
-            self.summary.copy_rows += sink.as_mut().finish().await.map_err(failed)?;
+            let done = sink.as_mut().finish().await;
+            self.summary.copy_rows += done.map_err(|e| failed(e, &continued))?;
+            self.copied_to = Some(script.line_number);
         }
+        self.copied_to = None;
         self.summary.statements += 1;
         Ok(())
+    }
+
+    /// What is on the branch after an error.
+    fn kept(&self, into: &str) -> String {
+        match (self.transaction, self.copied_to, self.summary.statements) {
+            (Some(line), ..) => format!("The transaction from line {line} was rolled back"),
+            (None, Some(line), _) => format!("Everything up to line {line} is on {into}"),
+            (None, None, 0) => "Nothing was imported".into(),
+            (None, None, 1) => format!("The statement before it ran on {into}"),
+            (None, None, n) => format!("The {n} statements before it ran on {into}"),
+        }
     }
 
     fn show_progress(&mut self) {
@@ -556,6 +619,7 @@ fn resolve(target: &ImportTarget) -> Result<(Option<String>, String), String> {
                 return Err("no git branch is checked out here; pass --branch".into());
             }
             Head::NoRepository => ("main".into(), ""),
+            Head::NoGit => return Err("git is not installed here; pass --branch".into()),
         },
     };
     let found = backend.find(&name)?;
@@ -599,23 +663,21 @@ pub(super) fn import(
             strict: options.strict,
             summary: Summary::default(),
             transaction: None,
+            copied_to: None,
+            database: None,
             progress: show_progress.then(Instant::now),
         };
         let result = import.run(&mut Splitter::new(input)).await;
-        Ok::<_, String>((import.summary, result.map_err(|e| (e, import.transaction))))
+        let result = result.map_err(|e| (e, import.kept(&into)));
+        Ok::<_, String>((import.summary, result))
     })?;
     if show_progress {
         // Remove the progress.
         eprint!("\r\x1b[K");
     }
-    if let Err((e, transaction)) = result {
-        let kept = match (transaction, summary.statements) {
-            (Some(line), _) => format!("The transaction from line {line} was rolled back"),
-            (None, 0) => "Nothing was imported".into(),
-            (None, 1) => format!("The statement before it ran on {into}"),
-            (None, n) => format!("The {n} statements before it ran on {into}"),
-        };
-        return Err(format!("{shown}:{}: {}. {kept}", e.line, e.message));
+    if let Err((e, kept)) = result {
+        let stop = if e.message.ends_with('?') { "" } else { "." };
+        return Err(format!("{shown}:{}: {}{stop} {kept}", e.line, e.message));
     }
     let summary = Summary {
         branch,

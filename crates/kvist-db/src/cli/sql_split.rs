@@ -56,6 +56,8 @@ pub(super) struct Splitter<R> {
     at: usize,
     /// Number of the current line, from 1.
     pub line_number: u64,
+    /// Between the comments that `pg_dump` writes at the start and the end.
+    in_dump: bool,
 }
 
 fn in_word(b: u8) -> bool {
@@ -103,6 +105,7 @@ impl<R: BufRead> Splitter<R> {
             line: Vec::new(),
             at: 0,
             line_number: 0,
+            in_dump: false,
         }
     }
 
@@ -126,7 +129,17 @@ impl<R: BufRead> Splitter<R> {
         if self.line_number == 1 && self.line.starts_with(b"\xEF\xBB\xBF") {
             self.at = 3;
         }
+        if self.line_number == 1 && self.line.starts_with(b"PGDMP") {
+            let message = "this dump is not plain SQL; make it without --format, or convert it \
+                           with `pg_restore --file=dump.sql`";
+            return Err(self.error(1, message));
+        }
         Ok(true)
+    }
+
+    /// Whether the script starts as the output of `pg_dump`, but does not end like it.
+    pub fn is_cut_off(&self) -> bool {
+        self.in_dump
     }
 
     /// The next statement or command, and the line it starts on.
@@ -163,7 +176,14 @@ impl<R: BufRead> Splitter<R> {
             match &mut inside {
                 Inside::Sql => match rest[0] {
                     b if b.is_ascii_whitespace() => is_code = false,
-                    b'-' if next == Some(b'-') => (len, is_code) = (rest.len(), false),
+                    b'-' if next == Some(b'-') => {
+                        (len, is_code) = (rest.len(), false);
+                        match rest.trim_ascii_end() {
+                            b"-- PostgreSQL database dump" => self.in_dump = true,
+                            b"-- PostgreSQL database dump complete" => self.in_dump = false,
+                            _ => {}
+                        }
+                    }
                     b'/' if next == Some(b'*') => {
                         (len, is_code) = (2, false);
                         (inside, opened) = (Inside::Comment(1), self.line_number);
@@ -263,6 +283,10 @@ impl<R: BufRead> Splitter<R> {
 
     fn statement(&self, start: u64, mut text: Vec<u8>) -> Result<(u64, Item), ScriptError> {
         text.truncate(text.trim_ascii_end().len());
+        if let Some(at) = text.iter().position(|b| *b == 0) {
+            let line = start + text[..at].iter().filter(|b| **b == b'\n').count() as u64;
+            return Err(self.error(line, "there is a zero byte here; is this an SQL file?"));
+        }
         match String::from_utf8(text) {
             Ok(sql) => Ok((start, Item::Statement(sql))),
             Err(e) => {
@@ -405,6 +429,8 @@ mod tests {
         let mut latin1 = Splitter::new(&b"SELECT 1;\nSELECT\n'\xe5';"[..]);
         latin1.next().unwrap();
         assert_eq!(latin1.next().unwrap_err().line, 3);
+        assert_eq!(error("SELECT 1;\nSELECT\n'\0'").line, 3);
+        assert!(error("PGDMP\u{1}\0").message.contains("pg_restore"));
         let long = format!("SELECT 1;\nSELECT '{}';", "x".repeat(MAX_STATEMENT));
         assert_eq!(error(&long).line, 2);
     }

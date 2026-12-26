@@ -53,7 +53,7 @@ Run it after each checkout or `git worktree add`, for example from a setup scrip
 - **Name:** `Feature/ABC-1` becomes `feature-abc-1`. Names over 63 characters are cut, and get a hash at the end. `feature/a` and `feature-a` give the same name, so they share a branch. Without a git branch, for example in CI, pass `--name`.
 - **`--env-file`** sets `DATABASE_URL` and `KVIST_BRANCH`, and leaves the other lines and comments as they are. Use `--env-var` for another name than `DATABASE_URL`. A new file can only be read by you. Keep it out of git, because it has a password in it. A symbolic link is refused, because worktrees that share the file would share the branch too.
 - **`--parent`** is only used to create or reset a branch. An existing branch keeps its data, and `--ttl` can only make it live longer.
-- **`--reset`** throws away the changes on the branch. The connection string stays the same. It refuses `main` and other protected branches.
+- **`--reset`** throws away the changes on the branch. The connection string stays the same. With `--ttl`, the new time limit counts from now, also if the branch had none. It refuses `main` and other protected branches.
 - **`--status`** shows if the branch exists and belongs to the current git branch, and with `--env-file` also if the file is up to date. The exit code is 0 either way, so use `--json` in scripts.
 
 ## Import a dump from PostgreSQL or Neon
@@ -72,6 +72,8 @@ pg_dump "$OLD_DATABASE_URL" | kvistdb import - --branch main
 Use the plain SQL format, which is the default of `pg_dump`. Without `--branch`, the import goes to the branch in `KVIST_BRANCH`, or else the one of the current git branch, which `kvistdb branch sync` creates. Outside of a git repository it goes to `main`. To import with a connection string instead, pass it with `--url`.
 
 The import skips what a dump has and Kvist does not need: settings of the restore, `\restrict` and `\connect`, owners, extensions, default privileges, publications and storage options. It tells you what it skipped. This is the default, and `--pg-dump` does the same. With `--strict` nothing is skipped, and everything Kvist does not support is an error.
+
+A dump that is empty or cut off is an error, so you notice when `pg_dump` fails in a pipe. So is a file with more than one database, such as one from `pg_dumpall`.
 
 It stops at the first error, with the line number. Functions, triggers and row level security are errors too, because your data may depend on them. See the [known gaps](compatibility.md#known-gaps). Statements before the error stay, unless the file has its own `BEGIN`, so import into a new branch and reset it before you try again. Tables over 64 MiB are copied in parts, and the parts before an error stay as well.
 

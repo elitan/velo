@@ -174,6 +174,8 @@ fn without_verify(url: &str) -> (String, bool) {
             verify = true;
             "sslmode=require"
         }
+        // Without TLS if the server takes that. `prefer` is at least as safe.
+        "sslmode=allow" => "sslmode=prefer",
         param => param,
     });
     let params = params.collect::<Vec<_>>().join("&");
@@ -182,6 +184,13 @@ fn without_verify(url: &str) -> (String, bool) {
 
 /// Connect with a connection string. Errors never have it in them.
 pub(super) async fn connect(url: &str) -> Result<Client, String> {
+    for option in ["sslrootcert", "sslcert", "sslkey", "sslcrl"] {
+        if url.contains(&format!("{option}=")) {
+            return Err(format!(
+                "Kvist does not know {option} in a connection string"
+            ));
+        }
+    }
     let (url, verify) = without_verify(url);
     let config: tokio_postgres::Config = url.parse().map_err(|_| {
         "invalid connection string; it looks like postgresql://user:password@host:port/database"

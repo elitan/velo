@@ -15,17 +15,21 @@ pub(super) enum Head {
     /// A commit without a branch, for example during a rebase or in CI.
     Detached,
     NoRepository,
+    /// There may be a repository, but no `git` to ask.
+    NoGit,
 }
 
 pub(super) fn head() -> Result<Head, String> {
     // Not `git branch` or `rev-parse`: those fail before the first commit.
     let out = Command::new("git")
         .args(["symbolic-ref", "--quiet", "HEAD"])
+        // The messages are compared below.
+        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .output();
     let out = match out {
         Ok(out) => out,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Head::NoRepository),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Head::NoGit),
         Err(e) => return Err(format!("cannot run git: {e}")),
     };
     match out.status.code() {

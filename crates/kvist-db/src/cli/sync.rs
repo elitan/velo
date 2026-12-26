@@ -71,13 +71,14 @@ fn names(options: &SyncOptions) -> Result<(String, Option<String>), String> {
             Ok(Head::Branch(branch)) => Some(branch),
             _ => None,
         };
-        return Ok((named_branch(name)?, git_branch));
+        return Ok((git_branch_slug(name)?, git_branch));
     }
     match head? {
         Head::Branch(branch) => Ok((git_branch_slug(&branch)?, Some(branch))),
         Head::Detached => {
             Err("no git branch is checked out here (detached HEAD); pass --name".into())
         }
+        Head::NoGit => Err("git is not installed here; pass --name".into()),
         Head::NoRepository => Err("this is not a git repository; pass --name".into()),
     }
 }
@@ -86,7 +87,9 @@ pub(super) fn sync(backend: &dyn Backend, options: &SyncOptions) -> Result<Synce
     let (name, git_branch) = names(options)?;
     let parent = named_branch(&options.parent)?;
     // Before anything changes, so a file that cannot be used leaves no branch behind.
-    let env_file = options.env_file.as_deref().map(EnvFile::open).transpose()?;
+    if let Some(path) = &options.env_file {
+        EnvFile::open(path)?;
+    }
 
     let reuse = |branch: Branch| extend_ttl(backend, branch, options.ttl);
     let (mut branch, created, reset) = match backend.find(&name)? {
@@ -122,8 +125,12 @@ pub(super) fn sync(backend: &dyn Backend, options: &SyncOptions) -> Result<Synce
         },
     };
     let url = backend.url(&branch.name)?;
-    if let Some(file) = &env_file {
-        file.set(&[(&options.env_var, &url), (BRANCH_VARIABLE, &branch.name)])?;
+    if let Some(path) = &options.env_file {
+        let variables = [
+            (options.env_var.as_str(), url.as_str()),
+            (BRANCH_VARIABLE, &branch.name),
+        ];
+        EnvFile::update(path, &variables)?;
     }
     branch.url = Some(url);
     Ok(Synced {
