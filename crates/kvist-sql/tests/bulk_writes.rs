@@ -151,6 +151,50 @@ fn values_seen_between_statements_do_not_hide_a_write() {
     assert_eq!(q(&mut a, "SELECT n FROM t WHERE id = 7"), "2");
 }
 
+/// The first attempt has nothing to write, because all rows have the new value already. It waits for
+/// another session, which changes one of them.
+#[test]
+fn a_retry_works_out_again_what_changes() {
+    for rows in [20, 1500] {
+        for sql in [
+            "UPDATE t SET n = 2",
+            "WITH x AS (UPDATE t SET n = 2 RETURNING id) SELECT count(*) FROM x",
+        ] {
+            let st = store();
+            let (mut a, mut b) = (sess(&st), sess(&st));
+            run(
+                &mut b,
+                &format!(
+                    "CREATE TABLE t (id INT PRIMARY KEY, n INT); CREATE INDEX t_n ON t (n);
+                     INSERT INTO t SELECT g, 2 FROM generate_series(1, {rows}) g;
+                     BEGIN; UPDATE t SET n = 1 WHERE id = 7"
+                ),
+            );
+            run(&mut a, "SET lock_timeout = '10s'");
+            let events = events(&st);
+            std::thread::scope(|sc| {
+                let waiting = sc.spawn(|| run(&mut a, sql));
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                assert!(!waiting.is_finished(), "{sql}, {rows} rows");
+                run(&mut b, "COMMIT");
+            });
+            let what = format!("{sql}, {rows} rows");
+            assert_eq!(
+                q(&mut b, "SELECT count(*) FROM t WHERE n = 2"),
+                rows.to_string(),
+                "{what}"
+            );
+            assert_eq!(q(&mut b, "SELECT n FROM t WHERE id = 7"), "2", "{what}");
+            // The row and its old and new index entry.
+            assert_eq!(
+                events.lock().unwrap().last().unwrap().written_keys.len(),
+                3,
+                "{what}"
+            );
+        }
+    }
+}
+
 #[test]
 fn unique_values_can_move_from_row_to_row() {
     let st = store();
