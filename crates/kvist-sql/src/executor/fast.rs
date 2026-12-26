@@ -99,19 +99,19 @@ impl Session {
         self.channel_actions.clear();
         self.run_statement(|s| {
             s.check_tables(&check)?;
-            s.run_atomic_stmt("sql write", |s| {
+            // What `set_config` in the statement has changed.
+            let (mut local, mut all) = (Vec::new(), Vec::new());
+            let res = s.run_atomic_stmt("sql write", |s| {
                 let res =
                     (s.execute_inner(stmt, params)).and_then(|qr| accept(s, &qr).map(|()| qr));
-                // `set_config` in the statement must not outlive this transaction.
                 if let Some(tx) = &mut s.tx {
-                    let undo = match res {
-                        Ok(_) => std::mem::take(&mut tx.local_settings),
-                        Err(_) => std::mem::take(&mut tx.rollback_settings),
-                    };
-                    s.restore_setting_entries(undo);
+                    local = std::mem::take(&mut tx.local_settings);
+                    all = std::mem::take(&mut tx.rollback_settings);
                 }
                 res
-            })
+            });
+            s.restore_setting_entries(if res.is_ok() { local } else { all });
+            res
         })
     }
 

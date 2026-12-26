@@ -683,3 +683,81 @@ fn concurrent_ddl_and_writes_on_several_branches() {
         );
     }
 }
+
+/// Writes of all 2,000 rows take no row locks, so they can lose a race.
+const BIG: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT);
+     INSERT INTO t SELECT g, 0 FROM generate_series(1, 2000) g;";
+
+fn parse(sql: &str) -> kvist_sql::ast::Statement {
+    kvist_sql::parse_sql(sql).unwrap().remove(0)
+}
+
+/// With a new timeout for each attempt, these would run out of attempts (40001) instead of time.
+#[test]
+fn all_attempts_of_a_statement_share_one_timeout() {
+    let st = store();
+    let (mut a, b) = (sess(&st), std::cell::RefCell::new(sess(&st)));
+    run(&mut a, BIG);
+    run(&mut a, "SET statement_timeout = '1s'");
+    let lose = |sql| {
+        run(&mut b.borrow_mut(), sql);
+        sleep(ms(30));
+        Ok(())
+    };
+    let bump = parse("UPDATE t SET n = n + 1 RETURNING id");
+    let e = a.execute_write_checked(
+        &bump,
+        &[],
+        vec![],
+        |_| Ok(()),
+        |_, _| lose("UPDATE t SET n = n + 1 WHERE id = 1"),
+    );
+    assert_eq!(e.unwrap_err().sqlstate(), "57014");
+    let e = a.execute_checked(&bump, &[], vec![], |_| {
+        lose("ALTER TABLE t ALTER COLUMN n SET DEFAULT 1")
+    });
+    assert_eq!(e.unwrap_err().sqlstate(), "57014");
+    assert_eq!(q(&mut a, "SELECT n FROM t WHERE id = 2"), "0");
+}
+
+#[test]
+fn a_write_that_does_not_commit_changes_no_settings() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(&mut a, BIG);
+    run(&mut a, "CREATE SCHEMA x; SET statement_timeout = '1s'");
+    let before = q(&mut a, "SHOW search_path");
+    let bump = parse("UPDATE t SET n = n + 1 RETURNING set_config('search_path', 'x', false)");
+    // It never wins.
+    let e = a.execute_write_checked(
+        &bump,
+        &[],
+        vec![],
+        |_| Ok(()),
+        |_, _| {
+            run(&mut b, "UPDATE t SET n = n + 1 WHERE id = 1");
+            sleep(ms(30));
+            Ok(())
+        },
+    );
+    assert_eq!(e.unwrap_err().sqlstate(), "57014");
+    assert_eq!(q(&mut a, "SHOW search_path"), before);
+    // It wins the second time, and must find the table then.
+    let mut attempts = 0;
+    let res = a.execute_write_checked(
+        &bump,
+        &[],
+        vec![],
+        |_| Ok(()),
+        |_, _| {
+            attempts += 1;
+            if attempts == 1 {
+                run(&mut b, "UPDATE t SET n = n + 1 WHERE id = 1");
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(res.unwrap().rows.len(), 2000);
+    assert_eq!(attempts, 2);
+    assert_eq!(q(&mut a, "SHOW search_path"), "x");
+}

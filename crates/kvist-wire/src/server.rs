@@ -2009,20 +2009,29 @@ impl Link {
 }
 
 /// Is Sync the next message in `buf`, apart from Close, which sqlx sends after every Execute?
-/// `None` if that message has not arrived yet.
+/// `None` if that message has not arrived yet. Messages that will fail do not count.
 fn sync_follows(buf: &[u8]) -> Option<bool> {
     const MAX_LOOKAHEAD: usize = 4096;
     let mut at = 0;
     loop {
-        match buf.get(at)? {
-            b'S' => return Some(true),
-            b'C' => {}
-            _ => return Some(false),
+        let kind = *buf.get(at)?;
+        if !matches!(kind, b'S' | b'C') {
+            return Some(false);
         }
         let len = buf.get(at + 1..at + 5)?;
         let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
+        if kind == b'S' {
+            return Some(len == 4);
+        }
+        let body = at + 5;
         at += 1 + len;
         if len < 4 || at > MAX_LOOKAHEAD {
+            return Some(false);
+        }
+        let mut close = Fields {
+            buf: buf.get(body..at)?,
+        };
+        if close.close_target().is_err() {
             return Some(false);
         }
     }
@@ -2076,6 +2085,20 @@ impl<'a> Fields<'a> {
         match self.buf {
             [] => Ok(()),
             _ => Err(protocol_violation("invalid message format")),
+        }
+    }
+
+    /// The whole Close message: whether it is for a statement, not a portal, and the name.
+    fn close_target(&mut self) -> SqlResult<(bool, &'a str)> {
+        let kind = self.bytes(1)?[0];
+        let name = self.text()?;
+        self.end()?;
+        match kind {
+            b'S' => Ok((true, name)),
+            b'P' => Ok((false, name)),
+            other => Err(protocol_violation(format!(
+                "invalid CLOSE message subtype {other}"
+            ))),
         }
     }
 }
@@ -2624,8 +2647,10 @@ impl Connection {
             let is_copy = is_copy(stmt);
             let is_upload = matches!(stmt, Statement::CopyFromStdin { .. });
             // Statements that came before it without a Sync still wait for theirs.
-            let commits = several || is_upload && self.session.tx_status_byte() == b'I';
-            if several && !ends_or_needs_no_transaction(stmt) {
+            let needs_transaction = self.session.needs_transaction(stmt);
+            let commits = several
+                || (is_upload || needs_transaction) && self.session.tx_status_byte() == b'I';
+            if needs_transaction || several && !ends_or_needs_no_transaction(stmt) {
                 self.session.begin_implicit()?;
             }
             let res = match is_copy {
@@ -2895,19 +2920,14 @@ impl Connection {
         let mut msg = Fields {
             buf: &self.link.read_buf[body],
         };
-        let kind = msg.bytes(1)?[0];
-        let name = msg.text()?.to_string();
-        msg.end()?;
-        match (kind, name.as_str()) {
-            (b'S', name) => self.forget_statement(name),
-            (b'P', "") => self.unnamed_portal = None,
-            (b'P', name) => {
-                self.portals.remove(name);
+        match msg.close_target()? {
+            (true, name) => {
+                let name = name.to_string();
+                self.forget_statement(&name);
             }
-            (other, _) => {
-                return Err(protocol_violation(format!(
-                    "invalid CLOSE message subtype {other}"
-                )));
+            (false, "") => self.unnamed_portal = None,
+            (false, name) => {
+                self.portals.remove(name);
             }
         }
         write_close_complete(&mut self.link.out);
@@ -2953,6 +2973,7 @@ impl Connection {
             // The client may wait for `CopyInResponse` before it sends anything else.
             Statement::CopyFromStdin { .. } => true,
             _ if self.session.tx_status_byte() != b'I' => true,
+            stmt if self.session.needs_transaction(stmt) => true,
             _ => !self.link.sync_follows().await?,
         };
         self.check_revoked()?;
@@ -3384,18 +3405,20 @@ mod tests {
         for closes in 0..3 {
             let buf = [close.repeat(closes).as_slice(), sync].concat();
             for end in 0..buf.len() {
-                let known = end > closes * close.len();
-                assert_eq!(sync_follows(&buf[..end]), known.then_some(true), "{end}");
+                assert_eq!(sync_follows(&buf[..end]), None, "{end}");
             }
+            assert_eq!(sync_follows(&buf), Some(true));
         }
         assert_eq!(sync_follows(b"H\0\0\0\x04"), Some(false));
         assert_eq!(
             sync_follows(&[close.as_slice(), b"B"].concat()),
             Some(false)
         );
-        // Broken lengths are left to the main loop, and endless Close messages are not buffered.
+        // Broken messages are left to the main loop, and endless Close messages are not buffered.
         assert_eq!(sync_follows(b"C\0\0\0\0S"), Some(false));
         assert_eq!(sync_follows(b"C\x7f\0\0\0"), Some(false));
+        assert_eq!(sync_follows(b"C\0\0\0\x06X\0S\0\0\0\x04"), Some(false));
+        assert_eq!(sync_follows(b"S\0\0\0\x05"), Some(false));
         assert_eq!(sync_follows(&close.repeat(1000)), Some(false));
     }
 }

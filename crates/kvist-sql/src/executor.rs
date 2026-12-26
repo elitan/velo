@@ -1667,6 +1667,17 @@ impl Session {
         Ok(())
     }
 
+    /// Must `stmt` run after `begin_implicit` even if it is alone? Only a transaction checks what it
+    /// has read when it commits, which `SERIALIZABLE` asks for.
+    pub fn needs_transaction(&self, stmt: &Statement) -> bool {
+        let writes = match stmt {
+            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => true,
+            Statement::Query(q) => q.with.iter().any(|c| !matches!(c.body, CteBody::Query(_))),
+            _ => false,
+        };
+        writes && self.default_isolation_level() == IsolationLevel::Serializable
+    }
+
     pub fn in_implicit_transaction(&self) -> bool {
         self.tx.as_ref().is_some_and(|tx| tx.implicit)
     }
