@@ -17,6 +17,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { Client } from "pg";
 import type { TransactionRunner } from "./adapters";
 import type { KvistBranches } from "./branches";
+import { LoadGate, loadLimit } from "./loads";
 import type {
   KvistBranchInfo,
   KvistCommitInfo,
@@ -49,6 +50,12 @@ export interface KvistLiveOptions<TTx, TAuth = unknown> {
   warnOnFullTableScan?: boolean;
   onFullTableScan?: (info: { queryName: string; tables: string[]; input: unknown }) => void;
   onError?: (err: Error) => void;
+  /**
+   * How many live queries may run at the same time on one branch so that a page loads faster.
+   * Default: just under half of the connection pool, at most 8. The adapter must know the size of
+   * the pool, otherwise each page loads one query after the other.
+   */
+  maxParallelLoads?: number;
   /** Optional default auth extractor if not passed per-session. */
   defaultAuth?: TAuth;
 }
@@ -56,6 +63,8 @@ export interface KvistLiveOptions<TTx, TAuth = unknown> {
 export interface LiveSubscriber {
   readonly id: string;
   readonly sendBatch: (batch: LiveCommitBatchMessage) => void;
+  /** True if nobody receives batches any more, so a query that has not started can be skipped. */
+  readonly isClosed?: () => boolean;
 }
 
 interface SubscriberBinding {
@@ -88,11 +97,20 @@ interface SharedSubscription<TTx, TAuth> {
   inFlight?: Promise<EvaluatedState>;
 }
 
+function isWanted(shared: { bindings: Map<string, SubscriberBinding> }): boolean {
+  for (const { subscriber } of shared.bindings.values()) {
+    if (!subscriber.isClosed?.()) return true;
+  }
+  return false;
+}
+
 /** One open branch: how to query it and the socket that reports its commits. */
 interface BranchState<TTx> {
   readonly name: string;
   connectionString: string;
   runner: TransactionRunner<TTx>;
+  /** Limits the live queries that run on `runner`. */
+  loads: LoadGate;
   listener: Client | null;
   connecting: Promise<void> | null;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
@@ -182,6 +200,8 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
   private readonly tagIndex = new Map<string, Set<string>>(); // tag -> Set<dedupKey>
   private readonly openBranches = new Map<string, Promise<BranchState<TTx>>>();
 
+  /** How many queries of one page `KvistLiveSession` hands over at a time. */
+  readonly parallelLoads: number;
   private started = false;
   private closed = false;
   private nextKvistSubSeq = 0;
@@ -203,6 +223,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     this.warnOnFullTableScan = opts.warnOnFullTableScan ?? false;
     this.onFullTableScan = opts.onFullTableScan;
     this.onError = opts.onError ?? ((err) => console.error("[@kvist/live]", err));
+    this.parallelLoads = loadLimit(opts.runner.maxConnections, opts.maxParallelLoads);
     this.instanceId = `kl_${randomBytes(6).toString("hex")}`;
   }
 
@@ -281,10 +302,12 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     const connectionString = isDefault
       ? this.opts.connectionString
       : await this.branchAdmin.url(name);
+    const runner = isDefault ? this.opts.runner : this.opts.connect!(connectionString);
     return {
       name,
       connectionString,
-      runner: isDefault ? this.opts.runner : this.opts.connect!(connectionString),
+      runner,
+      loads: this.newLoadGate(runner),
       listener: null,
       connecting: null,
       reconnectTimer: null,
@@ -332,9 +355,14 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     const old = state.runner;
     state.connectionString = url;
     state.runner = this.opts.connect!(url);
+    state.loads = this.newLoadGate(state.runner);
     void old.close?.().catch(() => {});
     this.forgetResults(state.name);
     return true;
+  }
+
+  private newLoadGate(runner: TransactionRunner<TTx>): LoadGate {
+    return new LoadGate(loadLimit(runner.maxConnections, this.opts.maxParallelLoads));
   }
 
   /** A later branch with the same name must not be served results from this one. */
@@ -548,6 +576,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
           pinnedCommit === null,
           0,
           allowStaleRetry,
+          params.subscriber.id,
         ).then((r) => {
           if (
             !allowStaleRetry &&
@@ -827,6 +856,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
             this.metrics.suppressedNoOps += 1;
           }
         } catch (err) {
+          if (!isWanted(shared)) return;
           this.onError(err instanceof Error ? err : new Error(String(err)));
         }
       }),
@@ -890,6 +920,8 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     registerReadSet: boolean,
     retryDepth: number,
     allowStaleRetry: boolean,
+    /** Who waits for this: the queries that one page loads share its turns in the `LoadGate`. */
+    page: unknown = shared,
   ): Promise<{ state: EvaluatedState; staleHead: number | null }> {
     const safePin = sanitizeCommitId(pinCommit);
     this.metrics.executions += 1;
@@ -903,8 +935,17 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     let fullTableScans: string[] = [];
     let staleSummary: { stale: boolean; headCommit: number } = { stale: false, headCommit: 0 };
 
-    const { runner } = await this.branch(shared.branch);
-    await runner.runInTransaction(async ({ trx, execRaw }) => {
+    const { runner, loads } = await this.branch(shared.branch);
+    const inTransaction: typeof runner.runInTransaction = (fn) =>
+      loads.run(page, () => {
+        if (!isWanted(shared)) {
+          // Somebody who subscribes from now on must not wait for this one.
+          shared.inFlight = undefined;
+          throw new Error("All subscribers are gone");
+        }
+        return runner.runInTransaction(fn);
+      });
+    await inTransaction(async ({ trx, execRaw }) => {
       if (safePin !== null) {
         await execRaw(`SET LOCAL kvist.as_of_commit = ${safePin}`);
       } else {
@@ -981,6 +1022,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
         true,
         retryDepth + 1,
         true,
+        page,
       );
     }
 
