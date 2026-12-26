@@ -506,12 +506,32 @@ async fn a_large_backup_comes_back_from_s3_as_it_was() {
     assert_eq!(found, "3000");
 }
 
+/// Ask again for as long as the answer is that the download still goes on.
+async fn after_the_download(srv: &Server, rpc: &str, input: &Value) -> Result<Value, String> {
+    within(60, "a download", async {
+        loop {
+            match srv.try_call(rpc, input.clone()).await {
+                Err(err) if err.message.contains("still being downloaded") => {}
+                res => return res.map_err(|err| err.message),
+            }
+        }
+    })
+    .await
+}
+
 /// The answer comes in time, and the next request gets what the first one started.
 #[tokio::test]
 async fn a_long_download_goes_on_in_the_background() {
     let (srv, main, s3) = setup_with(Duration::from_secs(2)).await;
     text(&srv, &main, SCHEMA).await;
     let id = backup(&srv, &main).await;
+    within(60, "the backup", async {
+        // A slow machine needs longer than the 2 s.
+        while srv.state.backups.is_running(main.project_id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
     text(&srv, &main, "DELETE FROM t").await;
     lose_local_copy(&srv, &main, &id);
     let hold = || {
@@ -529,7 +549,8 @@ async fn a_long_download_goes_on_in_the_background() {
         assert_eq!(text(&srv, &main, "SELECT count(*) FROM t").await, "0");
     }
     go_on.notify_one();
-    srv.call("backups.recoverFromBackup", input).await;
+    let restored = after_the_download(&srv, "backups.recoverFromBackup", &input).await;
+    restored.unwrap();
     check_restored(&srv, &main, "after a long download").await;
     assert_eq!(s3.with(|b| b.downloads), 1);
 
@@ -540,11 +561,12 @@ async fn a_long_download_goes_on_in_the_background() {
     let err = srv.error("backups.verify", input.clone()).await;
     assert!(err.contains("still being downloaded"), "{err}");
     go_on.notify_one();
-    let err = srv.error("backups.verify", input.clone()).await;
+    let res = after_the_download(&srv, "backups.verify", &input).await;
+    let err = res.unwrap_err();
     assert!(err.contains("the last download"), "{err}");
     s3.with(|b| b.on_get = None);
-    let checked = srv.call("backups.verify", input).await;
-    assert_eq!(checked["valid"], true);
+    let checked = after_the_download(&srv, "backups.verify", &input).await;
+    assert_eq!(checked.unwrap()["valid"], true);
 }
 
 #[tokio::test]

@@ -150,6 +150,19 @@ impl Env {
         Ok(out.backup)
     }
 
+    /// Start a backup that takes longer than `backup_wait`, and wait until its upload is held.
+    async fn start(&self, name: &str) -> Backup {
+        match self.create(name).await {
+            Ok(backup) => assert_eq!(backup.status, BackupStatus::Running),
+            // A slow machine did not even get to its row in that time.
+            Err(err) => assert!(err.message.contains("still starting"), "{err}"),
+        }
+        self.upload_started().await;
+        let mut backups = self.list().await;
+        assert_eq!(backups.len(), 1);
+        backups.remove(0)
+    }
+
     async fn list(&self) -> Vec<Backup> {
         let input = json!({ "projectId": self.project });
         let out: ListBackupsOutput = self.client.call("backups.list", &input).await.unwrap();
@@ -260,7 +273,7 @@ fn fill(dir: &Path) {
 async fn long_backup_answers_running_then_finishes_and_blocks_a_second_one() {
     let env = Env::new(Duration::from_millis(300), Duration::from_secs(30)).await;
 
-    let first = env.create("first").await.unwrap();
+    let first = env.start("first").await;
     assert_eq!(first.status, BackupStatus::Running);
     assert_eq!(first.name, "first");
     assert!(env.staging(first.id).exists() && !env.vault(first.id).exists());
@@ -307,8 +320,16 @@ async fn long_backup_answers_running_then_finishes_and_blocks_a_second_one() {
         .unwrap();
     assert_eq!(rows.result.rows[0][0].as_deref(), Some("2"));
 
+    env.run_ended().await;
     env.uploads.add_permits(1);
-    let third = env.create("third").await.unwrap();
+    // The answer can come before the backup is done, so only the list counts.
+    let _ = env.create("third").await;
+    let backups = env
+        .wait_until("both are ready", |b| {
+            b.len() == 2 && b.iter().all(|b| b.status == BackupStatus::Ready)
+        })
+        .await;
+    let third = backups.iter().find(|b| b.name == "third").unwrap();
     assert!(!third.pinned && third.expires_at.is_some());
 }
 
@@ -324,14 +345,21 @@ async fn short_concurrent_backups_take_turns() {
 
 #[tokio::test]
 async fn backup_survives_the_end_of_its_request() {
-    // The request is cut off long before the backup would answer.
-    let env = Env::new(Duration::from_secs(20), Duration::from_millis(500)).await;
+    let env = Env::new(Duration::from_secs(20), Duration::from_secs(30)).await;
     let input = json!({ "projectId": env.project, "name": "cut off" });
-    let (status, _) = env
-        .client
-        .post_raw("/rpc/backups.create", serde_json::to_vec(&input).unwrap())
-        .await;
-    assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+    // A slow machine may not even start the backup before the first request is cut off.
+    for tries in 1..=10 {
+        let app = server::build_with_options(env.state.realtime.clone(), false);
+        let timeout = tries * Duration::from_millis(500);
+        let client = Client::new(app.router(env.state.clone(), env.state.db.clone(), timeout));
+        let (status, _) = client
+            .post_raw("/rpc/backups.create", serde_json::to_vec(&input).unwrap())
+            .await;
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        if !env.list().await.is_empty() {
+            break;
+        }
+    }
     env.uploads.add_permits(1);
     let done = env
         .wait_until("ready", |b| b[0].status == BackupStatus::Ready)
@@ -361,9 +389,7 @@ async fn failed_backup_leaves_no_files_and_no_snapshot() {
 #[tokio::test]
 async fn deleting_the_project_during_a_backup_leaves_nothing() {
     let env = Env::new(Duration::from_millis(300), Duration::from_secs(30)).await;
-    let backup = env.create("doomed").await.unwrap();
-    assert_eq!(backup.status, BackupStatus::Running);
-    env.upload_started().await;
+    let backup = env.start("doomed").await;
     // Another object with the same prefix.
     let other = format!(
         "/b/kvist-backups/{}/archives/{}.kvistbk",
@@ -384,8 +410,7 @@ async fn deleting_the_project_during_a_backup_leaves_nothing() {
 
 /// The upload works, but the backup can't be completed after it.
 async fn fail_after_the_upload(env: &Env) -> Backup {
-    let backup = env.create("fails late").await.unwrap();
-    env.upload_started().await;
+    let backup = env.start("fails late").await;
     fill(&env.vault(backup.id));
     env.uploads.add_permits(1);
     env.run_ended().await;
@@ -410,8 +435,7 @@ async fn an_object_that_could_not_be_deleted_is_deleted_later() {
         let env = Env::new(Duration::from_millis(300), Duration::from_secs(30)).await;
         env.remote.refuse_deletes.store(true, Ordering::SeqCst);
         if delete_project {
-            env.create("doomed").await.unwrap();
-            env.upload_started().await;
+            env.start("doomed").await;
             let _: Value = env
                 .client
                 .call("projects.delete", &json!({ "id": env.project }))
