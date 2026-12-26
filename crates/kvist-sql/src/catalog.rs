@@ -8,10 +8,13 @@ use crate::ast::{
     ColumnDef, Expr, ForeignKeyAction, FunctionArg, FunctionOptions, FunctionReturns, FunctionType,
     IndexMethod, Query, TableConstraint, UnaryOp,
 };
+use crate::deparse::{format_call, format_query_expr, relation_name};
 use crate::error::{SqlError, SqlResult};
+use crate::eval::pg_quote_ident;
 use crate::executor::{enum_call_argument, for_each_child};
 use crate::geo::GeometryTypeConstraint;
 use crate::multimodal::VectorMetric;
+use crate::pg_catalog::{VECTOR_ARRAY_OID, VECTOR_OID, enum_array_type_oid, enum_type_oid};
 use crate::types::{
     Columns, DataType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_sort_key,
     row_not_loaded, sort_key_value_len, split_shortened,
@@ -97,6 +100,10 @@ pub struct IndexSchema {
     /// Positions of the columns or expressions of a GIN index whose trigrams it holds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trigram_keys: Vec<u8>,
+    /// The columns of `INCLUDE`. They are not part of the key. Every index entry leads to its whole
+    /// row, so nothing more is stored for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_columns: Vec<String>,
 }
 
 /// Is this an operator class of `pg_trgm`?
@@ -105,6 +112,29 @@ pub(crate) fn is_trigram_class(class: &str) -> bool {
 }
 
 impl IndexSchema {
+    /// The index that enforces a unique constraint.
+    pub(crate) fn of_constraint(id: u32, constraint: &NewUnique) -> Self {
+        Self {
+            id,
+            name: constraint.name.clone(),
+            columns: constraint.columns.clone(),
+            unique: true,
+            method: IndexMethod::BTree,
+            expressions: Vec::new(),
+            where_clause: None,
+            metric: VectorMetric::default(),
+            text_expression: false,
+            access_method: None,
+            operator_classes: Vec::new(),
+            trigram_keys: Vec::new(),
+            include_columns: constraint.include.clone(),
+        }
+    }
+
+    pub fn includes(&self, column: &str) -> bool {
+        is_included(&self.include_columns, column)
+    }
+
     /// The access method as PostgreSQL shows it.
     pub fn method_name(&self) -> &str {
         match (&self.access_method, self.method) {
@@ -158,6 +188,9 @@ pub struct TableSchema {
     pub primary_key: Vec<usize>,
     #[serde(default)]
     pub pk_name: Option<String>,
+    /// The columns that the primary key has in `INCLUDE`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pk_include: Vec<String>,
     pub unique_constraints: Vec<Vec<usize>>,
     #[serde(default)]
     pub unique_names: Vec<String>,
@@ -452,6 +485,7 @@ impl TableSchema {
 
         let mut primary_key = Vec::new();
         let mut pk_name: Option<String> = None;
+        let mut pk_include = Vec::new();
         let mut parts = NewConstraints::new(&schema, &name);
         for (idx, col) in columns.iter().enumerate() {
             if col.primary_key {
@@ -463,10 +497,13 @@ impl TableSchema {
             if let TableConstraint::PrimaryKey {
                 name: cname,
                 columns: cols,
+                include,
             } = &tc
             {
                 pk_name.clone_from(cname);
                 primary_key = column_positions(&columns, cols, undefined_key_column)?;
+                pk_include =
+                    included_columns(&columns, &primary_key, include, undefined_key_column)?;
                 for &idx in &primary_key {
                     columns[idx].nullable = false;
                     columns[idx].primary_key = true;
@@ -477,24 +514,11 @@ impl TableSchema {
 
         // Auto-create B-Tree indexes for every UNIQUE constraint
         let mut indexes: Vec<IndexSchema> = Vec::new();
-        for (id, (iname, ucols)) in (1u32..).zip(&parts.unique) {
-            if has_index(&indexes, iname) {
-                return Err(SqlError::duplicate_table(iname));
+        for (id, constraint) in (1u32..).zip(&parts.unique) {
+            if has_index(&indexes, &constraint.name) {
+                return Err(SqlError::duplicate_table(&constraint.name));
             }
-            indexes.push(IndexSchema {
-                id,
-                name: iname.clone(),
-                columns: ucols.clone(),
-                unique: true,
-                method: IndexMethod::BTree,
-                expressions: Vec::new(),
-                where_clause: None,
-                metric: VectorMetric::default(),
-                text_expression: false,
-                access_method: None,
-                operator_classes: Vec::new(),
-                trigram_keys: Vec::new(),
-            });
+            indexes.push(IndexSchema::of_constraint(id, constraint));
         }
 
         Ok(Self {
@@ -504,8 +528,9 @@ impl TableSchema {
             columns,
             primary_key,
             pk_name,
-            unique_names: parts.unique.iter().map(|(n, _)| n.clone()).collect(),
-            unique_constraints: parts.unique.into_iter().map(|(_, cols)| cols).collect(),
+            pk_include,
+            unique_names: parts.unique.iter().map(|u| u.name.clone()).collect(),
+            unique_constraints: parts.unique.into_iter().map(|u| u.columns).collect(),
             foreign_keys: parts.foreign_keys,
             check_names: parts.checks.iter().map(|(n, _)| n.clone()).collect(),
             check_constraints: parts.checks.into_iter().map(|(_, e)| e).collect(),
@@ -598,6 +623,32 @@ pub(crate) fn column_positions(
         .collect()
 }
 
+fn is_included(include: &[String], column: &str) -> bool {
+    include.iter().any(|c| c.eq_ignore_ascii_case(column))
+}
+
+/// The columns of an `INCLUDE`, by the names they have in the table. PostgreSQL also takes those that
+/// are in the `key` already, which is most likely a mistake.
+pub(crate) fn included_columns(
+    columns: &[ColumnDef],
+    key: &[usize],
+    names: &[String],
+    missing: impl Fn(&str) -> SqlError,
+) -> SqlResult<Vec<String>> {
+    (column_positions(columns, names, missing)?.into_iter())
+        .map(|c| match key.contains(&c) {
+            true => Err(SqlError::Pg {
+                code: "42701",
+                message: format!(
+                    "included column \"{}\" is already a key column of the index",
+                    columns[c].name
+                ),
+            }),
+            false => Ok(columns[c].name.clone()),
+        })
+        .collect()
+}
+
 /// For a key made of a column that does not exist.
 pub(crate) fn undefined_key_column(name: &str) -> SqlError {
     SqlError::Pg {
@@ -610,6 +661,13 @@ pub(crate) fn has_index(indexes: &[IndexSchema], name: &str) -> bool {
     indexes.iter().any(|i| i.name.eq_ignore_ascii_case(name))
 }
 
+/// A unique constraint to add to a table.
+pub(crate) struct NewUnique {
+    pub name: String,
+    pub columns: Vec<usize>,
+    pub include: Vec<String>,
+}
+
 /// Constraints to add to a table, with columns given by position. All of them get a name.
 #[derive(Default)]
 pub(crate) struct NewConstraints {
@@ -617,7 +675,7 @@ pub(crate) struct NewConstraints {
     table: String,
     /// Names already used by the table.
     taken: Vec<String>,
-    pub unique: Vec<(String, Vec<usize>)>,
+    pub unique: Vec<NewUnique>,
     pub foreign_keys: Vec<ForeignKeyConstraint>,
     pub checks: Vec<(String, Expr)>,
 }
@@ -670,7 +728,11 @@ impl NewConstraints {
     pub fn add_column(&mut self, idx: usize, col: &ColumnDef) -> SqlResult<()> {
         if col.unique {
             let name = self.name(None, &format!("{}_key", col.name))?;
-            self.unique.push((name, vec![idx]));
+            self.unique.push(NewUnique {
+                name,
+                columns: vec![idx],
+                include: Vec::new(),
+            });
         }
         if let Some(fk) = &col.references {
             let name = self.name(None, &format!("{}_fkey", col.name))?;
@@ -702,10 +764,18 @@ impl NewConstraints {
             TableConstraint::Unique {
                 name,
                 columns: cols,
+                include,
             } => {
-                let name = self.name(name, &format!("{}_key", cols.join("_")))?;
+                let all = [cols.as_slice(), &include].concat().join("_");
+                let name = self.name(name, &format!("{all}_key"))?;
                 let positions = column_positions(columns, &cols, undefined_key_column)?;
-                self.unique.push((name, positions));
+                let include =
+                    included_columns(columns, &positions, &include, undefined_key_column)?;
+                self.unique.push(NewUnique {
+                    name,
+                    columns: positions,
+                    include,
+                });
             }
             TableConstraint::ForeignKey {
                 name,
@@ -1897,8 +1967,11 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             other => format!("'{}'", other.to_pg_text().replace('\'', "''")),
         },
         Expr::Param(n) => format!("${n}"),
-        Expr::Identifier(id) => id.clone(),
-        Expr::CompoundIdent(parts) => parts.join("."),
+        Expr::Identifier(id) => pg_quote_ident(id),
+        Expr::CompoundIdent(parts) => {
+            let parts: Vec<String> = parts.iter().map(|p| pg_quote_ident(p)).collect();
+            parts.join(".")
+        }
         Expr::Unary { op, expr } => {
             let s = format_expr_sql(expr);
             match op {
@@ -1958,11 +2031,13 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             numeric_scale,
             type_name,
         } => {
+            let named = type_name.as_deref().map(|name| match name.split_once('.') {
+                Some((schema, name)) => relation_name(Some(schema), name),
+                None => relation_name(None, name),
+            });
             let dt = match (data_type, numeric_precision, numeric_scale) {
-                (DataType::Array(_), ..) if type_name.is_some() => {
-                    format!("{}[]", type_name.as_deref().unwrap_or_default())
-                }
-                _ if type_name.is_some() => type_name.clone().unwrap_or_default(),
+                (DataType::Array(_), ..) if let Some(name) = named => format!("{name}[]"),
+                _ if let Some(name) = named => name,
                 (DataType::Numeric, Some(p), Some(s)) => format!("numeric({p},{s})"),
                 (DataType::Numeric, Some(p), None) => format!("numeric({p})"),
                 (DataType::Text, Some(n), _) => format!("character varying({n})"),
@@ -1972,17 +2047,22 @@ pub fn format_expr_sql(expr: &Expr) -> String {
                 }
                 _ => data_type.pg_display_name(),
             };
-            format!("({})::{}", format_expr_sql(expr), dt)
+            match &**expr {
+                Expr::Literal(Value::Text(_) | Value::Null) => {
+                    format!("{}::{dt}", format_expr_sql(expr))
+                }
+                expr => format!("({})::{dt}", format_expr_sql(expr)),
+            }
         }
         e if let Some(value) = enum_call_argument(e) => format_expr_sql(value),
         Expr::Function {
             name,
             args,
             distinct,
-            ..
+            over,
+            filter,
+            order_by,
         } => {
-            let d = if *distinct { "DISTINCT " } else { "" };
-            let a: Vec<String> = args.iter().map(format_expr_sql).collect();
             // These are not functions to PostgreSQL.
             let is_keyword = ["coalesce", "greatest", "least", "nullif"]
                 .iter()
@@ -1991,14 +2071,26 @@ pub fn format_expr_sql(expr: &Expr) -> String {
                 true => name.to_ascii_uppercase(),
                 false => name.clone(),
             };
-            format!("{name}({d}{})", a.join(", "))
+            let filter = filter.as_deref();
+            format_call(&name, args, *distinct, order_by, filter, over.as_ref())
         }
         Expr::ArrayLiteral(items) => {
             let a: Vec<String> = items.iter().map(format_expr_sql).collect();
             format!("ARRAY[{}]", a.join(", "))
         }
         Expr::Subscript { expr, index } => {
-            format!("{}[{}]", format_expr_sql(expr), format_expr_sql(index))
+            let is_simple = matches!(
+                **expr,
+                Expr::Identifier(_)
+                    | Expr::CompoundIdent(_)
+                    | Expr::Param(_)
+                    | Expr::Subscript { .. }
+            );
+            let (array, index) = (format_expr_sql(expr), format_expr_sql(index));
+            match is_simple {
+                true => format!("{array}[{index}]"),
+                false => format!("({array})[{index}]"),
+            }
         }
         Expr::Case {
             operand,
@@ -2024,7 +2116,8 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             s
         }
         Expr::Wildcard => "*".into(),
-        _ => "...".into(),
+        // `DEFAULT` is only for `INSERT`.
+        e => format_query_expr(e).unwrap_or_else(|| "...".into()),
     }
 }
 
@@ -2041,16 +2134,24 @@ pub fn encode_numeric_typmod(precision: Option<u16>, scale: Option<u16>) -> i32 
 
 /// Decode PostgreSQL `format_type(type_oid, typmod)` string.
 pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> String {
-    // Check custom enum OIDs (500_000 + index)
-    if type_oid >= 500_000 {
-        let idx = (type_oid - 500_000) as usize;
-        if let Some(e) = enums.get(idx) {
-            return if e.schema == "public" {
-                e.name.clone()
-            } else {
-                format!("{}.{}", e.schema, e.name)
-            };
-        }
+    let enum_at = |first: i64| {
+        let e = enums.get(usize::try_from(i64::from(type_oid) - first).ok()?)?;
+        Some(relation_name(Some(&e.schema), &e.name))
+    };
+    if let Some(name) = enum_at(enum_type_oid(0)) {
+        return name;
+    }
+    if let Some(name) = enum_at(enum_array_type_oid(0)) {
+        return format!("{name}[]");
+    }
+    let vector = match typmod {
+        1.. => format!("vector({typmod})"),
+        _ => "vector".into(),
+    };
+    match i64::from(type_oid) {
+        VECTOR_OID => return vector,
+        VECTOR_ARRAY_OID => return format!("{vector}[]"),
+        _ => {}
     }
     match type_oid {
         16 => "boolean".into(),
@@ -2075,7 +2176,14 @@ pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> Strin
         1005 => "smallint[]".into(),
         1007 => "integer[]".into(),
         1009 => "text[]".into(),
-        1015 => "character varying[]".into(),
+        199 => "json[]".into(),
+        1002 => "\"char\"[]".into(),
+        1003 => "name[]".into(),
+        1014 => format!("{}[]", format_pg_type(1042, typmod, enums)),
+        1015 => format!("{}[]", format_pg_type(1043, typmod, enums)),
+        1028 => "oid[]".into(),
+        1183 => "time without time zone[]".into(),
+        1270 => "time with time zone[]".into(),
         1016 => "bigint[]".into(),
         1021 => "real[]".into(),
         1022 => "double precision[]".into(),
@@ -2102,7 +2210,7 @@ pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> Strin
         1185 => "timestamp with time zone[]".into(),
         1186 => "interval".into(),
         1187 => "interval[]".into(),
-        1231 => "numeric[]".into(),
+        1231 => format!("{}[]", format_pg_type(1700, typmod, enums)),
         1266 => "time with time zone".into(),
         1700 => {
             if typmod > 4 {
@@ -2119,6 +2227,8 @@ pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> Strin
             }
         }
         2205 => "regclass".into(),
+        2206 => "regtype".into(),
+        4089 => "regnamespace".into(),
         2950 => "uuid".into(),
         2951 => "uuid[]".into(),
         3802 => "jsonb".into(),

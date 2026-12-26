@@ -753,14 +753,14 @@ impl Session {
                 self.rename_column(wb, schema, c, new)
             }
             AlterTableAction::RenameTable(new) => self.rename_table(wb, schema, new),
-            AlterTableAction::AddPrimaryKey(columns)
-            | AlterTableAction::AddConstraint(TableConstraint::PrimaryKey {
-                name: None,
-                columns,
-            }) => self.add_primary_key(wb, schema, None, columns),
-            AlterTableAction::AddConstraint(TableConstraint::PrimaryKey { name, columns }) => {
-                self.add_primary_key(wb, schema, name.clone(), columns)
+            AlterTableAction::AddPrimaryKey(columns) => {
+                self.add_primary_key(wb, schema, None, columns, &[])
             }
+            AlterTableAction::AddConstraint(TableConstraint::PrimaryKey {
+                name,
+                columns,
+                include,
+            }) => self.add_primary_key(wb, schema, name.clone(), columns, include),
             AlterTableAction::AddConstraint(tc) => {
                 let mut new = NewConstraints::for_table(schema);
                 new.add_table_constraint(&schema.columns, tc.clone())?;
@@ -989,9 +989,15 @@ impl Session {
             }
         }
         for tc in constraints {
-            if let TableConstraint::PrimaryKey { name, columns } = tc {
+            if let TableConstraint::PrimaryKey {
+                name,
+                columns,
+                include,
+            } = tc
+            {
                 save_table_to_batch(wb, schema)?;
-                self.add_primary_key_to(wb, schema, name.clone(), columns, &mut rows)?;
+                let name = name.clone();
+                self.add_primary_key_to(wb, schema, name, columns, include, &mut rows)?;
             } else {
                 new.add_table_constraint(&schema.columns, tc.clone())?;
             }
@@ -1008,24 +1014,12 @@ impl Session {
         new: NewConstraints,
         rows: &[(Vec<u8>, Vec<Value>)],
     ) -> SqlResult<()> {
-        for (name, columns) in new.unique {
-            let idx = IndexSchema {
-                id: self.alloc_object_id(wb, schema.next_index_id())?,
-                name: name.clone(),
-                columns: columns.clone(),
-                unique: true,
-                method: IndexMethod::BTree,
-                expressions: Vec::new(),
-                where_clause: None,
-                metric: VectorMetric::default(),
-                text_expression: false,
-                access_method: None,
-                operator_classes: Vec::new(),
-                trigram_keys: Vec::new(),
-            };
+        for constraint in new.unique {
+            let id = self.alloc_object_id(wb, schema.next_index_id())?;
+            let idx = IndexSchema::of_constraint(id, &constraint);
             self.build_index(wb, schema, idx, rows)?;
-            schema.unique_constraints.push(columns);
-            schema.unique_names.push(name);
+            schema.unique_constraints.push(constraint.columns);
+            schema.unique_names.push(constraint.name);
         }
         let (names, mut checks): (Vec<_>, Vec<_>) = new.checks.into_iter().unzip();
         for check in &mut checks {
@@ -1161,9 +1155,10 @@ impl Session {
         schema: &mut TableSchema,
         name: Option<String>,
         columns: &[String],
+        include: &[String],
     ) -> SqlResult<()> {
         let mut rows = self.table_rows(schema)?;
-        self.add_primary_key_to(wb, schema, name, columns, &mut rows)
+        self.add_primary_key_to(wb, schema, name, columns, include, &mut rows)
     }
 
     /// `rows` get the new keys.
@@ -1173,12 +1168,19 @@ impl Session {
         schema: &mut TableSchema,
         name: Option<String>,
         columns: &[String],
+        include: &[String],
         rows: &mut Rows,
     ) -> SqlResult<()> {
         if !schema.primary_key.is_empty() {
             return Err(multiple_primary_keys(schema));
         }
         schema.primary_key = column_positions(&schema.columns, columns, undefined_key_column)?;
+        schema.pk_include = included_columns(
+            &schema.columns,
+            &schema.primary_key,
+            include,
+            undefined_key_column,
+        )?;
         for &c in &schema.primary_key {
             schema.columns[c].primary_key = true;
             schema.columns[c].nullable = false;
@@ -1192,6 +1194,7 @@ impl Session {
     fn remove_primary_key(schema: &mut TableSchema) {
         schema.primary_key.clear();
         schema.pk_name = None;
+        schema.pk_include.clear();
         for c in &mut schema.columns {
             c.primary_key = false;
         }
@@ -1230,7 +1233,11 @@ impl Session {
         let name = before.columns[c].name.as_str();
 
         // Constraints and indexes on the column go with it, as in PostgreSQL.
-        let in_primary_key = schema.primary_key.contains(&c);
+        let in_primary_key = schema.primary_key.contains(&c)
+            || schema
+                .pk_include
+                .iter()
+                .any(|i| i.eq_ignore_ascii_case(name));
         if in_primary_key {
             Self::remove_primary_key(schema);
         }
@@ -1238,12 +1245,19 @@ impl Session {
             .into_iter()
             .partition(|i| {
                 i.columns.contains(&c)
+                    || i.includes(name)
                     || (i.expressions.iter().chain(&i.where_clause)).any(|e| uses_column(e, name))
             });
         schema.indexes = kept;
-        for idx in gone {
+        for idx in &gone {
             self.with_view(|v| delete_index_entries(v, wb, schema.id, idx.id))?;
         }
+        // By name, as the column can also be in the `INCLUDE` of the index.
+        retain_named(
+            &mut schema.unique_names,
+            &mut schema.unique_constraints,
+            |name| !has_index(&gone, name),
+        );
         retain_named(
             &mut schema.unique_constraints,
             &mut schema.unique_names,
@@ -1377,6 +1391,12 @@ impl Session {
         new: &str,
     ) -> SqlResult<()> {
         let old = std::mem::replace(&mut schema.columns[c].name, new.to_string());
+        let included = schema.indexes.iter_mut().map(|i| &mut i.include_columns);
+        for column in included.chain([&mut schema.pk_include]).flatten() {
+            if column.eq_ignore_ascii_case(&old) {
+                *column = new.to_string();
+            }
+        }
         for mut seq in self.owned_sequences(schema.id, Some(&old))? {
             seq.owner = Some((schema.id, new.to_string()));
             save_sequence(wb, &seq)?;
@@ -1569,11 +1589,12 @@ impl Session {
     pub(super) fn exec_create_index(&mut self, ci: &CreateIndexStmt) -> SqlResult<QueryResult> {
         let mut schema = self.require_table(ci.schema.as_deref(), &ci.table)?;
         let name = if ci.name.is_empty() {
-            let columns = match ci.columns.as_slice() {
-                [] => "expr".to_string(),
-                cols => cols.join("_"),
+            let mut columns = match ci.columns.as_slice() {
+                [] => vec!["expr".to_string()],
+                cols => cols.to_vec(),
             };
-            let base = format!("{}_{columns}_idx", schema.name);
+            columns.extend_from_slice(&ci.include);
+            let base = format!("{}_{}_idx", schema.name, columns.join("_"));
             let mut name = base.clone();
             let mut n = 0;
             while self.relation_exists(&schema.schema, &name)? {
@@ -1600,6 +1621,18 @@ impl Session {
                 "access method \"gist\" does not support unique indexes",
             ));
         }
+        // Between expressions, a column is one, too.
+        let plain = ci.expressions.iter().filter_map(|e| match e {
+            Expr::Identifier(name) => schema.col_index(name),
+            _ => None,
+        });
+        let key: Vec<usize> = columns.iter().copied().chain(plain).collect();
+        let include_columns = included_columns(
+            &schema.columns,
+            &key,
+            &ci.include,
+            SqlError::undefined_column,
+        )?;
         let mut wb = WriteBatch::new(&self.branch).with_message(format!("CREATE INDEX {name}"));
         let mut idx = IndexSchema {
             id: self.alloc_object_id(&mut wb, schema.next_index_id())?,
@@ -1615,6 +1648,7 @@ impl Session {
             access_method: ci.access_method.clone(),
             operator_classes: ci.operator_classes.clone(),
             trigram_keys: Vec::new(),
+            include_columns,
         };
         for e in &idx.expressions {
             self.check_table_expr(e, TableExpr::Index, &schema)?;
@@ -2182,7 +2216,7 @@ fn multiple_primary_keys(schema: &TableSchema) -> SqlError {
 }
 
 /// `Vec::retain` that keeps the list of names in step.
-fn retain_named<T>(items: &mut Vec<T>, names: &mut Vec<String>, keep: impl Fn(&T) -> bool) {
+fn retain_named<T, N>(items: &mut Vec<T>, names: &mut Vec<N>, keep: impl Fn(&T) -> bool) {
     let kept: Vec<bool> = items.iter().map(keep).collect();
     let mut flags = kept.iter();
     items.retain(|_| flags.next() == Some(&true));

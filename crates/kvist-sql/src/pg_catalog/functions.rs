@@ -52,7 +52,7 @@ fn type_oid(ty: &FunctionType, enums: &[EnumSchema]) -> i64 {
             let is_this = |e: &EnumSchema| e.name == base && e.schema.eq_ignore_ascii_case(schema);
             match enums.iter().position(is_this) {
                 Some(i) => enum_type_oid(i),
-                // Rows of tables have no type of their own here.
+                // Functions show the rows of tables as records.
                 None if matches!(ty.data_type, DataType::Array(_)) => 2287,
                 None => 2249,
             }

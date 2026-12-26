@@ -445,7 +445,7 @@ fn the_catalog_shows_the_types() {
         "CREATE TABLE c (g geometry DEFAULT 'POINT(1 1)'::geometry(Point, 4326))",
     );
     let default = "SELECT column_default FROM information_schema.columns WHERE table_name = 'c'";
-    assert_eq!(q(&mut s, default), "('POINT(1 1)')::geometry(Point,4326)");
+    assert_eq!(q(&mut s, default), "'POINT(1 1)'::geometry(Point,4326)");
 }
 
 #[test]

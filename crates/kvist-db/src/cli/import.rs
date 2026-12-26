@@ -1,5 +1,6 @@
 //! `kvistdb import`: run an SQL script, such as the output of `pg_dump`, on a branch.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -7,6 +8,7 @@ use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use futures_util::SinkExt;
+use kvist_sql::extensions;
 use kvist_sql::lexer::{Token, tokenize};
 use serde::Serialize;
 use tokio_postgres::Client;
@@ -108,6 +110,8 @@ enum Plan {
     /// Kvist does not have this, and the data does not need it.
     Skip(&'static str),
     RunInstead(&'static str),
+    /// `CREATE EXTENSION ... SCHEMA name`. Dumps of hosted databases can leave out that schema.
+    CreateExtensionIn(String),
     Refuse(&'static str),
     /// Starts a transaction.
     Begin,
@@ -132,6 +136,30 @@ const DUMP_SETTINGS: [&str; 14] = [
     "transaction_timeout",
     "xmloption",
 ];
+
+/// `tokens` are those after `CREATE EXTENSION`.
+fn extension_plan(tokens: &[Token]) -> Plan {
+    let is = |at: usize, word: &str| matches!(tokens.get(at), Some(Token::Ident(w)) if w.eq_ignore_ascii_case(word));
+    let name = |at: usize| match tokens.get(at) {
+        Some(Token::Ident(name)) => Some(name.to_ascii_lowercase()),
+        Some(Token::QuotedIdent(name)) => Some(name.clone()),
+        _ => None,
+    };
+    // `IF NOT EXISTS`
+    let extension = name(if is(0, "IF") && is(1, "NOT") { 3 } else { 0 });
+    // A dump of a hosted database also has extensions for its operation, like
+    // `pg_stat_statements`. If the schema does need one, a later statement fails.
+    if extension.is_some_and(|e| extensions::find(&e).is_none()) {
+        return Plan::Skip("CREATE EXTENSION of extensions that Kvist does not have");
+    }
+    let schema = (0..tokens.len()).find(|&at| is(at, "SCHEMA"));
+    match schema.and_then(|at| name(at + 1)) {
+        Some(schema) if !matches!(&*schema, "public" | "pg_catalog") => {
+            Plan::CreateExtensionIn(schema)
+        }
+        _ => Plan::Run,
+    }
+}
 
 fn plan(sql: &str, strict: bool) -> Plan {
     // Only these can need more than running them. The rest can be long, so look no further.
@@ -200,9 +228,11 @@ fn plan(sql: &str, strict: bool) -> Plan {
             _ => Plan::Run,
         };
     }
+    if starts("CREATE EXTENSION") {
+        return extension_plan(&tokens[2..]);
+    }
     for (words, what) in [
         ("COMMENT ON EXTENSION", "COMMENT ON EXTENSION"),
-        ("CREATE EXTENSION", "CREATE EXTENSION"),
         ("ALTER EXTENSION", "ALTER EXTENSION"),
         ("DROP EXTENSION", "DROP EXTENSION"),
         ("ALTER DEFAULT PRIVILEGES", "ALTER DEFAULT PRIVILEGES"),
@@ -451,12 +481,20 @@ impl Import<'_> {
                 }
                 Plan::Refuse(why) => return Err(fail(why.into())),
                 Plan::CopyIn { in_parts } => self.copy_in(script, line, &sql, in_parts).await?,
-                Plan::Run | Plan::RunInstead(_) | Plan::Begin | Plan::End => {
-                    let run = match plan {
-                        Plan::RunInstead(other) => other,
-                        _ => &sql,
+                Plan::Run
+                | Plan::RunInstead(_)
+                | Plan::CreateExtensionIn(_)
+                | Plan::Begin
+                | Plan::End => {
+                    let run = match &plan {
+                        Plan::RunInstead(other) => Cow::Borrowed(*other),
+                        Plan::CreateExtensionIn(schema) => {
+                            let schema = schema.replace('"', "\"\"");
+                            format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\"; {sql}").into()
+                        }
+                        _ => Cow::Borrowed(&*sql),
                     };
-                    let done = self.client.batch_execute(run).await;
+                    let done = self.client.batch_execute(&run).await;
                     done.map_err(|e| fail(format!("{}: {}", title(&sql), describe_error(&e))))?;
                     self.summary.statements += 1;
                     match plan {
@@ -732,7 +770,8 @@ mod tests {
             "ALTER FUNCTION public.f(a integer, b text) OWNER TO app",
             "ALTER SCHEMA x\n  OWNER TO app",
             "COMMENT ON EXTENSION pgcrypto IS 'x'",
-            "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public",
+            "CREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public",
+            "CREATE EXTENSION \"hstore\"",
             "ALTER DEFAULT PRIVILEGES FOR ROLE a GRANT ALL ON TABLES TO b",
             "CREATE DATABASE app WITH TEMPLATE = template0",
             "ALTER TABLE ONLY public.t REPLICA IDENTITY FULL",
@@ -742,6 +781,10 @@ mod tests {
             assert_eq!(plan(sql, true), Plan::Run, "{sql}");
         }
         for sql in [
+            "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public",
+            "create extension PGCRYPTO",
+            "CREATE EXTENSION \"uuid-ossp\"",
+            "CREATE EXTENSION IF NOT EXISTS plpgsql WITH SCHEMA pg_catalog",
             "SET search_path = billing, pg_catalog",
             "SELECT pg_catalog.set_config('search_path', 'billing', false)",
             "SELECT pg_catalog.setval('public.a_id_seq', 3, true)",
@@ -761,6 +804,12 @@ mod tests {
         }
         let public = "CREATE SCHEMA public";
         assert!(matches!(plan(public, false), Plan::RunInstead(_)));
+        let hosted = "CREATE EXTENSION IF NOT EXISTS \"pgcrypto\" WITH SCHEMA \"extensions\"";
+        assert_eq!(
+            plan(hosted, false),
+            Plan::CreateExtensionIn("extensions".into())
+        );
+        assert_eq!(plan(hosted, true), Plan::Run);
         assert_eq!(plan(public, true), Plan::Run);
         for sql in [
             "SET client_encoding = 'LATIN1'",

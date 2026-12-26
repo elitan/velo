@@ -1390,6 +1390,11 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }
             Ok(Value::Text(pg_quote_ident(&v.to_pg_text())))
         }
+        "obj_description" => {
+            let oid = eval_arg(args, 0, env)?;
+            let catalog = args.get(1).map_or(Ok(Value::Null), |c| eval_expr(c, env))?;
+            object_comment(&oid, &catalog)
+        }
         "quote_literal" | "quote_nullable" => {
             let v = eval_arg(args, 0, env)?;
             Ok(match v.is_null() {
@@ -1436,7 +1441,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }
         }
         "timezone" => at_time_zone(&eval_arg(args, 0, env)?, eval_arg(args, 1, env)?),
-        "obj_description" | "col_description" | "shobj_description" => Ok(Value::Null),
+        "col_description" | "shobj_description" => Ok(Value::Null),
         "format_type" => {
             let type_oid = eval_arg(args, 0, env)?.as_i64()?.unwrap_or(25) as i32;
             let typmod = if args.len() >= 2 {
@@ -1471,7 +1476,12 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             let v = eval_arg(args, 0, env)?;
             Ok(v)
         }
-        "pg_get_triggerdef" | "pg_get_statisticsobjdef_columns" => Ok(Value::Null),
+        // Kvist has no triggers, rules, partitions and privileges.
+        "pg_get_triggerdef"
+        | "pg_get_statisticsobjdef_columns"
+        | "pg_get_ruledef"
+        | "pg_get_partkeydef"
+        | "acldefault" => Ok(Value::Null),
         "pg_relation_is_publishable" => Ok(Value::Bool(false)),
         "array_upper" | "array_lower" | "array_length" => {
             let v = eval_arg(args, 0, env)?;
@@ -2130,6 +2140,16 @@ fn like_escape(pattern: &str, escape: &str) -> SqlResult<String> {
 }
 
 /// Quote a PostgreSQL identifier when it contains uppercase/special characters or is a reserved keyword.
+/// Only extensions have comments: `COMMENT ON` stores nothing.
+#[inline(never)]
+fn object_comment(oid: &Value, catalog: &Value) -> SqlResult<Value> {
+    let oid = oid.as_i64()?;
+    let extension = (crate::extensions::AVAILABLE.iter())
+        .find(|e| Some(e.oid) == oid)
+        .filter(|_| matches!(catalog, Value::Text(c) if c == "pg_extension"));
+    Ok(extension.map_or(Value::Null, |e| Value::Text(e.comment.into())))
+}
+
 pub(crate) fn pg_quote_ident(s: &str) -> String {
     let simple = !s.is_empty()
         && s.bytes().enumerate().all(|(i, b)| {
@@ -2271,6 +2291,14 @@ pub(crate) fn is_pg_zero_based_vector_expr(expr: Option<&Expr>) -> bool {
 
 /// `a + b` for `(a + b)`, but `(a) + (b)` stays as it is.
 fn without_outer_parens(sql: String) -> String {
+    match has_outer_parens(&sql) {
+        true => sql[1..sql.len() - 1].to_string(),
+        false => sql,
+    }
+}
+
+/// Whether one pair of parentheses goes around all of it.
+pub(crate) fn has_outer_parens(sql: &str) -> bool {
     let mut depth = 0;
     let mut quote = None;
     for (i, c) in sql.char_indices() {
@@ -2283,13 +2311,10 @@ fn without_outer_parens(sql: String) -> String {
             _ => {}
         }
         if depth == 0 && i + 1 < sql.len() {
-            return sql;
+            return false;
         }
     }
-    match sql.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-        Some(inner) => inner.to_string(),
-        None => sql,
-    }
+    sql.starts_with('(') && sql.ends_with(')')
 }
 
 /// The position of a label, or the other way around. Arrays keep their form.

@@ -196,6 +196,7 @@ impl<'a> UsedNames<'a> {
             TableFactor::Unnest {
                 exprs,
                 is_call: _,
+                without_unnest: _,
                 with_ordinality: _,
                 alias: _,
                 col_aliases: _,

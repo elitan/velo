@@ -71,7 +71,7 @@ pg_dump "$OLD_DATABASE_URL" | kvistdb import - --branch main
 
 Use the plain SQL format, which is the default of `pg_dump`. Without `--branch`, the import goes to the branch in `KVIST_BRANCH`, or else the one of the current git branch, which `kvistdb branch sync` creates. Outside of a git repository it goes to `main`. To import with a connection string instead, pass it with `--url`.
 
-The import skips what a dump has and Kvist does not need: settings of the restore, `\restrict` and `\connect`, owners, extensions, default privileges, publications and storage options. It tells you what it skipped. This is the default, and `--pg-dump` does the same. With `--strict` nothing is skipped, and everything Kvist does not support is an error.
+The import skips what a dump has and Kvist does not need: settings of the restore, `\restrict` and `\connect`, owners, extensions that Kvist does not have, comments on extensions, default privileges, publications and storage options. It tells you what it skipped. This is the default, and `--pg-dump` does the same. With `--strict` nothing is skipped, and everything Kvist does not support is an error.
 
 A dump that is empty or cut off is an error, so you notice when `pg_dump` fails in a pipe. So is a file with more than one database, such as one from `pg_dumpall`.
 

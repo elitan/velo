@@ -7,7 +7,7 @@ use crate::executor::is_agg_name;
 use crate::{encoding, extensions, geo, tsearch};
 
 static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
-    "abs array_append array_cat array_length array_lower array_position array_prepend
+    "abs acldefault aclexplode array_append array_cat array_length array_lower array_position array_prepend
     array_to_string array_upper bm25_score btrim cardinality ceil ceiling char_length
     character_length clock_timestamp coalesce col_description concat concat_ws cume_dist
     current_branch current_database current_date current_schema current_schemas current_setting
@@ -24,9 +24,9 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     pg_backend_pid pg_collation_is_visible pg_current_wal_lsn pg_current_xact_id pg_database_size
     pg_encoding_to_char pg_function_is_visible pg_get_constraintdef pg_get_expr
     pg_get_function_arguments pg_get_function_identity_arguments pg_get_function_result
-    pg_get_functiondef pg_get_indexdef pg_get_serial_sequence pg_get_statisticsobjdef_columns
-    pg_get_triggerdef pg_get_userbyid pg_is_in_recovery pg_last_wal_replay_lsn
-    pg_partition_ancestors pg_postmaster_start_time pg_relation_is_publishable pg_relation_size
+    pg_get_functiondef pg_get_indexdef pg_get_partkeydef pg_get_ruledef pg_get_serial_sequence pg_get_statisticsobjdef_columns
+    pg_get_triggerdef pg_get_userbyid pg_get_viewdef pg_is_in_recovery pg_last_wal_replay_lsn
+    pg_partition_ancestors pg_partition_tree pg_postmaster_start_time pg_relation_is_publishable pg_relation_size
     pg_sequence_last_value pg_size_pretty pg_table_is_visible pg_table_size pg_total_relation_size
     pg_try_advisory_lock pg_try_advisory_xact_lock pg_type_is_visible pg_typeof position pow power
     quote_ident quote_literal quote_nullable random rank replace right round row row_number

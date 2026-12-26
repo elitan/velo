@@ -563,10 +563,15 @@ pub enum TableConstraint {
     PrimaryKey {
         name: Option<String>,
         columns: Vec<String>,
+        /// The columns of `INCLUDE`.
+        #[serde(default)]
+        include: Vec<String>,
     },
     Unique {
         name: Option<String>,
         columns: Vec<String>,
+        #[serde(default)]
+        include: Vec<String>,
     },
     ForeignKey {
         name: Option<String>,
@@ -674,6 +679,8 @@ pub struct CreateIndexStmt {
     pub table: String,
     pub columns: Vec<String>,
     pub expressions: Vec<Expr>,
+    /// The columns of `INCLUDE`.
+    pub include: Vec<String>,
     pub where_clause: Option<Expr>,
     pub unique: bool,
     pub if_not_exists: bool,
@@ -906,6 +913,9 @@ pub enum TableFactor {
         /// The only expression is a call that gives the rows, of a function that is not built in.
         #[serde(default)]
         is_call: bool,
+        /// Written as `f(x)`, not as `unnest(f(x))`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        without_unnest: bool,
         #[serde(default)]
         with_ordinality: bool,
         alias: Option<String>,
