@@ -10,7 +10,7 @@ use crate::error::{Result, StoreError};
 use crate::io::StorageIo;
 use crate::page::{
     HEADER_SIZE, Hash128, Hasher128, LeafValueOwned, LeafValueRef, MAX_INLINE_VAL_LEN, MAX_KEY_LEN,
-    PAGE_SIZE, Page, PageId, PageKind,
+    PAGE_SIZE, Page, PageId, PageKind, mix64,
 };
 
 /// Structural diff entry between two CoW B+Tree roots.
@@ -747,6 +747,100 @@ pub fn btree_range_limit(
         Err(Ok(e)) => Err(e),
         Err(Err(never)) => match never {},
     }
+}
+
+/// Pages `btree_estimate_range` reads per tree level at most.
+const ESTIMATE_PAGES_PER_LEVEL: usize = 256;
+/// Pages it reads of a larger level that holds only leaves. They differ far less in size than
+/// subtrees do, so a small sample is enough.
+const ESTIMATE_LEAF_SAMPLE: usize = 32;
+
+/// `count` positions in `0..len`, one in each of `count` equal slices. Where in the slice is
+/// scattered, so that a repeating pattern in the data does not line up with the sample.
+pub fn sample_positions(len: usize, count: usize) -> impl Iterator<Item = usize> {
+    (0..count).map(move |i| {
+        let (from, to) = (i * len / count, (i + 1) * len / count);
+        from + mix64(i as u64) as usize % (to - from).max(1)
+    })
+}
+
+/// Number of entries in `[start, end)`, without reading values. Exact while no tree level has more
+/// than `ESTIMATE_PAGES_PER_LEVEL` pages in the range. Above that, a sample of the pages stands in
+/// for the rest of their level, so the cost depends on the height of the tree and not on its size.
+pub fn btree_estimate_range(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+) -> Result<u64> {
+    if root == 0 {
+        return Ok(0);
+    }
+    let mut level = vec![root];
+    // How many pages each page in `level` stands for.
+    let mut scale = 1.0_f64;
+    let mut total = 0.0_f64;
+    // Following a damaged tree can lead in circles.
+    let mut seen = FxHashSet::default();
+    while !level.is_empty() {
+        let most = level.len().min(ESTIMATE_PAGES_PER_LEVEL);
+        let mut visit = most;
+        if level.len() > ESTIMATE_PAGES_PER_LEVEL {
+            visit = ESTIMATE_LEAF_SAMPLE;
+        }
+        let (mut entries, mut children) = read_level_sample(io, cache, &level, visit, start, end)?;
+        if visit < most && !children.is_empty() {
+            // Subtrees can differ a lot in size.
+            visit = most;
+            (entries, children) = read_level_sample(io, cache, &level, visit, start, end)?;
+        }
+        for pid in sample_positions(level.len(), visit).map(|i| level[i]) {
+            if !seen.insert(pid) {
+                return Err(corrupt(pid, "the tree uses this page twice"));
+            }
+        }
+        scale *= level.len() as f64 / visit as f64;
+        // Subtrees can differ in height, so one level can hold both leaves and internal pages.
+        total += entries as f64 * scale;
+        level = children;
+    }
+    Ok(total.round() as u64)
+}
+
+/// Entries and child pages in `[start, end)` of `visit` pages of `level`.
+fn read_level_sample(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    level: &[PageId],
+    visit: usize,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+) -> Result<(usize, Vec<PageId>)> {
+    let mut entries = 0usize;
+    let mut children = Vec::new();
+    for pid in sample_positions(level.len(), visit).map(|i| level[i]) {
+        cache.with_page(io, pid, |page| match page.kind() {
+            PageKind::Leaf => {
+                let bound = |key: Option<&[u8]>, open: usize| match key {
+                    Some(k) => page.leaf_search(k).unwrap_or_else(|i| i),
+                    None => open,
+                };
+                let first = bound(start, 0);
+                entries += bound(end, page.entry_count()).saturating_sub(first);
+                Ok(())
+            }
+            PageKind::Internal => {
+                let first = start.map_or(0, |s| page.internal_find_child(s).0);
+                // The child that `end` falls in may still hold smaller keys.
+                let last = end.map_or(page.entry_count(), |e| page.internal_find_child(e).0);
+                children.extend((first..=last).map(|c| page.internal_child_at(c)));
+                Ok(())
+            }
+            other => Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
+        })??;
+    }
+    Ok((entries, children))
 }
 
 pub fn btree_range(

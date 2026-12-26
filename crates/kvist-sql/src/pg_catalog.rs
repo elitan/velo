@@ -2,15 +2,41 @@
 //! `psql` (`\d`, `\d+`, `\dt`, `\di`, `\dn`, `\l`, `\dv`), `tokio-postgres`, `sqlx`,
 //! Prisma, Drizzle, and Kysely introspect KvistDB seamlessly.
 
+use std::collections::{HashMap, HashSet};
+
+use kvist_store::{SequenceState, next_prefix};
+
 use crate::ast::{ForeignKeyAction, Identity};
 use crate::catalog::{
     ColumnInfo, KvView, SequenceSchema, TableSchema, encode_numeric_typmod, format_expr_sql,
-    list_databases, list_enums, list_schemas, list_sequences, list_tables, list_views, schema_oid,
+    list_databases, list_enums, list_schemas, list_sequences, list_tables, list_views, row_prefix,
+    schema_oid,
 };
 use crate::error::SqlResult;
 use crate::executor::for_each_sequence_name;
 use crate::types::{DataType, Value};
-use kvist_store::SequenceState;
+
+/// Case-insensitive lookup key of a table.
+fn table_key(schema: &str, name: &str) -> (String, String) {
+    (schema.to_ascii_lowercase(), name.to_ascii_lowercase())
+}
+
+/// Tables by `table_key`; the first one wins.
+fn tables_by_name(tables: &[TableSchema]) -> HashMap<(String, String), &TableSchema> {
+    let mut map = HashMap::with_capacity(tables.len());
+    for t in tables {
+        map.entry(table_key(&t.schema, &t.name)).or_insert(t);
+    }
+    map
+}
+
+/// `reltuples`: exact for small tables, estimated from a bounded number of pages for large ones.
+fn estimate_rows<V: KvView + ?Sized>(view: &V, table_id: u32) -> f64 {
+    let start = row_prefix(table_id);
+    let end = next_prefix(&start);
+    view.kv_estimate_range(Some(&start), end.as_deref())
+        .unwrap_or(0) as f64
+}
 
 pub struct VirtualTable {
     pub columns: Vec<ColumnInfo>,
@@ -200,6 +226,7 @@ pub fn resolve_all_constraints<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<Re
     let tables = list_tables(view)?;
     let mut out = Vec::new();
     let mut oid = 50000i64;
+    let by_name = tables_by_name(&tables);
 
     for t in &tables {
         let toid = table_oid(t.id);
@@ -268,10 +295,7 @@ pub fn resolve_all_constraints<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<Re
                 .filter_map(|&ci| t.columns.get(ci).map(|c| c.name.as_str()))
                 .collect();
             let conkey: Vec<i64> = fk.columns.iter().map(|&ci| (ci + 1) as i64).collect();
-            let ref_tbl = tables.iter().find(|rt| {
-                rt.name.eq_ignore_ascii_case(&fk.ref_table)
-                    && rt.schema.eq_ignore_ascii_case(&fk.ref_schema)
-            });
+            let ref_tbl = by_name.get(&table_key(&fk.ref_schema, &fk.ref_table));
             let confrelid = ref_tbl.map(|rt| table_oid(rt.id)).unwrap_or(0);
             let (confkey, ref_col_names): (Vec<i64>, Vec<String>) = if let Some(rt) = ref_tbl {
                 if fk.ref_columns.is_empty() {
@@ -814,6 +838,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("constraint_schema", DataType::Text),
                     col("constraint_name", DataType::Text),
                 ];
+                let by_name = tables_by_name(&tables);
                 let mut rows = Vec::new();
                 for t in &tables {
                     for &ci in &t.primary_key {
@@ -856,12 +881,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             fk.ref_schema.clone()
                         };
                         let ref_cols: Vec<String> = if fk.ref_columns.is_empty() {
-                            tables
-                                .iter()
-                                .find(|rt| {
-                                    rt.schema.eq_ignore_ascii_case(&ref_schema)
-                                        && rt.name.eq_ignore_ascii_case(&fk.ref_table)
-                                })
+                            by_name
+                                .get(&table_key(&ref_schema, &fk.ref_table))
                                 .map(|rt| {
                                     rt.primary_key
                                         .iter()
@@ -1148,20 +1169,17 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("relpartbound", DataType::Text),
                 ];
                 let mut rows = Vec::new();
+                let fk_targets: HashSet<_> = tables
+                    .iter()
+                    .flat_map(|t| &t.foreign_keys)
+                    .map(|fk| table_key(&fk.ref_schema, &fk.ref_table))
+                    .collect();
                 for t in &tables {
                     let toid = table_oid(t.id);
                     let nsp = schema_oid(view, &t.schema);
-                    let row_est = view
-                        .kv_scan_prefix(&crate::catalog::row_prefix(t.id))
-                        .map(|r| r.len() as f64)
-                        .unwrap_or(0.0);
+                    let row_est = estimate_rows(view, t.id);
                     let has_fk_triggers = !t.foreign_keys.is_empty()
-                        || tables.iter().any(|other| {
-                            other.foreign_keys.iter().any(|fk| {
-                                fk.ref_table.eq_ignore_ascii_case(&t.name)
-                                    && fk.ref_schema.eq_ignore_ascii_case(&t.schema)
-                            })
-                        });
+                        || fk_targets.contains(&table_key(&t.schema, &t.name));
                     rows.push(vec![
                         Value::Int64(toid),
                         Value::Text(t.name.clone()),

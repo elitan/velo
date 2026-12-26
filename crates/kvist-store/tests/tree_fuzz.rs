@@ -151,6 +151,13 @@ fn check_reads(store: &KvistStore, expected: &Map, rng: &mut StdRng, probe: &[u8
         snap.range(from.as_deref(), to.as_deref()).unwrap() == want,
         "{ctx}: range {from:?}..{to:?}"
     );
+    let estimate = snap.estimate_range(from.as_deref(), to.as_deref()).unwrap();
+    // No level can have more than 256 pages for this few rows, so all of them are read.
+    if want.len() <= 250 {
+        assert_eq!(estimate, want.len() as u64, "{ctx}: {from:?}..{to:?}");
+    } else {
+        assert!(estimate > 0, "{ctx}: {from:?}..{to:?}");
+    }
     let limit = rng.random_range(0..20);
     let limited = snap.range_limit(from.as_deref(), to.as_deref(), Some(limit));
     assert!(

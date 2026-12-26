@@ -12,9 +12,10 @@ use parking_lot::{Mutex, ReentrantMutex, RwLock, RwLockReadGuard};
 
 use crate::btree::{
     BTreeCursor, DiffEntry, DiffStats, MergeConflict, PageAlloc, btree_bulk_put_sorted,
-    btree_collect_range_subtrees, btree_delete, btree_diff, btree_flatten_if_high,
-    btree_for_each_range, btree_get, btree_get_with, btree_put, btree_range_limit,
-    btree_three_way_merge, btree_verify, collect_reachable_pages, read_meta_blob,
+    btree_collect_range_subtrees, btree_delete, btree_diff, btree_estimate_range,
+    btree_flatten_if_high, btree_for_each_range, btree_get, btree_get_with, btree_put,
+    btree_range_limit, btree_three_way_merge, btree_verify, collect_reachable_pages,
+    read_meta_blob,
 };
 use crate::cache::{FxHashMap, PageCache};
 use crate::dag::{BranchInfo, CommitId, CommitNode, DagState, MergeStrategy, SnapshotInfo};
@@ -1379,6 +1380,18 @@ impl ReadSnapshot {
             &mut out,
         )?;
         Ok(out)
+    }
+
+    /// Estimated number of entries in `[start, end)`, exact for small ranges. See
+    /// `btree_estimate_range`.
+    pub fn estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<u64> {
+        btree_estimate_range(
+            &*self.shared.data_io,
+            &self.shared.cache,
+            self.root_page,
+            start,
+            end,
+        )
     }
 
     /// Zero-copy streaming prefix scan directly from 4KB leaf pages (zero `Vec` clones!).
