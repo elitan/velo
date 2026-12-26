@@ -8,6 +8,7 @@ use crate::db::ApiKey;
 #[serde(rename_all = "camelCase")]
 pub struct ListApiKeysOutput {
     pub keys: Vec<ApiKey>,
+    pub allow_open_api: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

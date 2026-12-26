@@ -504,3 +504,293 @@ async fn proxy_tls_sni_and_connection_limits() {
     tls_shutdown.cancel();
     kvistdb.shutdown_all().await;
 }
+
+fn generate_self_signed_cert(cert_path: &std::path::Path, key_path: &std::path::Path, cn: &str) {
+    let status = std::process::Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            key_path.to_str().unwrap(),
+            "-out",
+            cert_path.to_str().unwrap(),
+            "-days",
+            "1",
+            "-subj",
+            &format!("/CN={cn}"),
+            "-addext",
+            "basicConstraints=CA:FALSE",
+            "-addext",
+            &format!("subjectAltName=DNS:{cn}"),
+        ])
+        .status()
+        .expect("openssl required for TLS reload test");
+    assert!(status.success(), "openssl cert generation failed");
+}
+
+async fn fetch_proxy_peer_cert_der(
+    proxy_port: u16,
+    trust_cert_path: &std::path::Path,
+    sni: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    let mut tcp = TcpStream::connect(("127.0.0.1", proxy_port))
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut ssl_req = [0u8; 8];
+    ssl_req[0..4].copy_from_slice(&8u32.to_be_bytes());
+    ssl_req[4..8].copy_from_slice(&80877103u32.to_be_bytes());
+    tcp.write_all(&ssl_req).await.map_err(|e| e.to_string())?;
+    let mut reply = [0u8; 1];
+    tcp.read_exact(&mut reply)
+        .await
+        .map_err(|e| e.to_string())?;
+    if reply[0] != b'S' {
+        return Err(format!("expected 'S', got {:?}", reply[0]));
+    }
+
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pki_types::CertificateDer::pem_file_iter(trust_cert_path)
+        .map_err(|e| e.to_string())?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?
+    {
+        roots.add(cert).map_err(|e| e.to_string())?;
+    }
+    #[allow(deprecated)]
+    let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| e.to_string())?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+    let server_name =
+        rustls_pki_types::ServerName::try_from(sni.to_string()).map_err(|e| e.to_string())?;
+    let tls_stream = connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| e.to_string())?;
+    let peer = tls_stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .ok_or_else(|| "missing peer certificate".to_string())?;
+    Ok(peer.as_ref().to_vec())
+}
+
+#[tokio::test]
+async fn proxy_live_tls_cert_reload_and_mid_write_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kvistdb = Arc::new(KvistDbManager::new(tmp.path()).unwrap());
+    let routes = Arc::new(BranchRouteTable::new());
+    let controller = Arc::new(TestController {
+        kvistdb: Arc::clone(&kvistdb),
+        project_id: "proj-tls".into(),
+        slugs: DashMap::new(),
+        versions: DashMap::new(),
+    });
+
+    let cert_a = tmp.path().join("cert_a.pem");
+    let key_a = tmp.path().join("key_a.pem");
+    generate_self_signed_cert(&cert_a, &key_a, "db.reload.local");
+
+    let cert_b = tmp.path().join("cert_b.pem");
+    let key_b = tmp.path().join("key_b.pem");
+    generate_self_signed_cert(&cert_b, &key_b, "db.reload.local");
+
+    let der_a = rustls_pki_types::CertificateDer::pem_file_iter(&cert_a)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .as_ref()
+        .to_vec();
+    let der_b = rustls_pki_types::CertificateDer::pem_file_iter(&cert_b)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .as_ref()
+        .to_vec();
+    assert_ne!(der_a, der_b);
+
+    let active_cert = tmp.path().join("active.crt");
+    let active_key = tmp.path().join("active.key");
+    std::fs::copy(&cert_a, &active_cert).unwrap();
+    std::fs::copy(&key_a, &active_key).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let shutdown = CancellationToken::new();
+    let server = ProxyServer::new(
+        ProxyConfig {
+            bind_addr: listener.local_addr().unwrap(),
+            freeze_after: None,
+            stop_after: None,
+            idle_check_interval: Duration::from_secs(60),
+            tls: Some(ProxyTlsConfig {
+                cert_path: active_cert.clone(),
+                key_path: active_key.clone(),
+                require_tls: true,
+                sni_base_domain: None,
+            }),
+            tls_reload_interval: Duration::from_millis(50),
+            ..ProxyConfig::default()
+        },
+        Arc::clone(&routes),
+        Arc::clone(&controller) as Arc<dyn BranchLifecycleController>,
+    );
+    let ps = shutdown.clone();
+    tokio::spawn(async move {
+        let _ = server.serve_listener(listener, ps).await;
+    });
+
+    // 1. Initial connection presents cert A.
+    let presented_1 = fetch_proxy_peer_cert_der(proxy_port, &cert_a, "db.reload.local")
+        .await
+        .expect("initial TLS handshake with cert A should succeed");
+    assert_eq!(presented_1, der_a);
+
+    // 2. Mid-write / mismatched cert+key failure: overwrite ONLY cert with cert B while key is still key A!
+    std::fs::copy(&cert_b, &active_cert).unwrap();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+
+    // Must safely keep serving cert A without crashing or breaking connections!
+    let presented_mid = fetch_proxy_peer_cert_der(proxy_port, &cert_a, "db.reload.local")
+        .await
+        .expect("proxy must retain previous valid cert A on mid-write mismatch");
+    assert_eq!(presented_mid, der_a);
+
+    // 3. Complete the rotation by writing matching key B -> next reload tick swaps live to cert B!
+    std::fs::copy(&key_b, &active_key).unwrap();
+    let mut swapped = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(der) = fetch_proxy_peer_cert_der(proxy_port, &cert_b, "db.reload.local").await
+            && der == der_b
+        {
+            swapped = true;
+            break;
+        }
+    }
+    assert!(
+        swapped,
+        "proxy should live-reload to cert B without restarting"
+    );
+
+    shutdown.cancel();
+    kvistdb.shutdown_all().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn proxy_live_tls_cert_reload_on_sighup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kvistdb = Arc::new(KvistDbManager::new(tmp.path()).unwrap());
+    let routes = Arc::new(BranchRouteTable::new());
+    let controller = Arc::new(TestController {
+        kvistdb: Arc::clone(&kvistdb),
+        project_id: "proj-tls-hup".into(),
+        slugs: DashMap::new(),
+        versions: DashMap::new(),
+    });
+
+    // Ensure Tokio's SIGHUP handler is registered before any signal is sent.
+    let _sighup_guard =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).unwrap();
+
+    let cert_a = tmp.path().join("cert_a.pem");
+    let key_a = tmp.path().join("key_a.pem");
+    generate_self_signed_cert(&cert_a, &key_a, "db.sighup.local");
+
+    let cert_b = tmp.path().join("cert_b.pem");
+    let key_b = tmp.path().join("key_b.pem");
+    generate_self_signed_cert(&cert_b, &key_b, "db.sighup.local");
+
+    let der_a = rustls_pki_types::CertificateDer::pem_file_iter(&cert_a)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .as_ref()
+        .to_vec();
+    let der_b = rustls_pki_types::CertificateDer::pem_file_iter(&cert_b)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .as_ref()
+        .to_vec();
+
+    let active_cert = tmp.path().join("active.crt");
+    let active_key = tmp.path().join("active.key");
+    std::fs::copy(&cert_a, &active_cert).unwrap();
+    std::fs::copy(&key_a, &active_key).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let shutdown = CancellationToken::new();
+    let server = ProxyServer::new(
+        ProxyConfig {
+            bind_addr: listener.local_addr().unwrap(),
+            freeze_after: None,
+            stop_after: None,
+            idle_check_interval: Duration::from_secs(60),
+            tls: Some(ProxyTlsConfig {
+                cert_path: active_cert.clone(),
+                key_path: active_key.clone(),
+                require_tls: true,
+                sni_base_domain: None,
+            }),
+            // Disable periodic polling so reload can ONLY happen via SIGHUP.
+            tls_reload_interval: Duration::ZERO,
+            ..ProxyConfig::default()
+        },
+        Arc::clone(&routes),
+        Arc::clone(&controller) as Arc<dyn BranchLifecycleController>,
+    );
+    let ps = shutdown.clone();
+    tokio::spawn(async move {
+        let _ = server.serve_listener(listener, ps).await;
+    });
+
+    let presented_1 = fetch_proxy_peer_cert_der(proxy_port, &cert_a, "db.sighup.local")
+        .await
+        .expect("initial TLS handshake should present cert A");
+    assert_eq!(presented_1, der_a);
+
+    // `serve_listener` registers SIGHUP synchronously before entering the accept loop, so once
+    // the initial handshake completes the signal receiver is guaranteed to be active.
+    std::fs::copy(&cert_b, &active_cert).unwrap();
+    std::fs::copy(&key_b, &active_key).unwrap();
+
+    let pid = std::process::id().to_string();
+    let status = std::process::Command::new("kill")
+        .args(["-HUP", &pid])
+        .status()
+        .expect("failed to send SIGHUP");
+    assert!(status.success());
+
+    let mut swapped = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Ok(der) = fetch_proxy_peer_cert_der(proxy_port, &cert_b, "db.sighup.local").await
+            && der == der_b
+        {
+            swapped = true;
+            break;
+        }
+    }
+    assert!(
+        swapped,
+        "proxy should live-reload to cert B upon SIGHUP even when periodic polling is disabled"
+    );
+
+    shutdown.cancel();
+    kvistdb.shutdown_all().await;
+}

@@ -5,7 +5,6 @@ use super::types::*;
 use crate::AppState;
 use crate::db::{AuditLog, Branch, BranchEvent};
 use crate::errors::map_kvist_err;
-use crate::features::backups::s3::s3_credentials_configured;
 use crate::security::{has_any_users, record_audit, require_auth, setup_first_admin};
 
 /// Public query so the frontend knows whether to show first-run admin setup, `/login`, or the dashboard.
@@ -106,8 +105,10 @@ pub async fn overview(ctx: Ctx<AppState>, _input: ()) -> RpcResult<SystemOvervie
         pg_version: ctx.state.kvistdb.version_string().to_string(),
         storage_driver: ctx.state.kvistdb.driver_name().to_string(),
         is_cow: true,
-        proxy_host: ctx.state.config.proxy_host.clone(),
-        proxy_port: ctx.state.config.proxy_port,
+        proxy_host: ctx.state.config.effective_proxy_public_host().to_string(),
+        proxy_port: ctx.state.config.effective_proxy_public_port(),
+        proxy_bind_host: ctx.state.config.proxy_host.clone(),
+        proxy_bind_port: ctx.state.config.proxy_port,
         freeze_timeout_secs: 0,
         idle_timeout_secs: ctx.state.config.idle_timeout_secs,
         warm_pool_enabled: false,
@@ -127,7 +128,7 @@ pub async fn overview(ctx: Ctx<AppState>, _input: ()) -> RpcResult<SystemOvervie
         proxy_tls_enabled: ctx.state.config.proxy_tls_enabled(),
         postgres_password_required: ctx.state.kvistdb.auth_enabled(),
         alert_webhook_configured: ctx.state.config.alert_webhook_url.is_some(),
-        s3_credentials_configured: s3_credentials_configured(),
+        s3_credentials_configured: ctx.state.config.s3_credentials_configured(),
         disk_available_bytes: disk.as_ref().map(|d| d.available_bytes),
         disk_total_bytes: disk.as_ref().map(|d| d.total_bytes),
         disk_used_percent: disk.as_ref().map(|d| d.used_percent),

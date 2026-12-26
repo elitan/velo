@@ -66,8 +66,9 @@ pub fn build_connection_info(
     };
     let encoded_route = percent_encode_uri_component(&route_key);
     let encoded_db = percent_encode_uri_component(database);
-    let host = &config.proxy_host;
-    let port = config.proxy_port;
+    let public_host = config.effective_proxy_public_host().to_string();
+    let uri_host = config.formatted_proxy_public_host();
+    let port = config.effective_proxy_public_port();
     let sslmode = if config.proxy_tls_enabled() {
         "require"
     } else {
@@ -78,14 +79,14 @@ pub fn build_connection_info(
         None => String::new(),
     };
     let uri = format!(
-        "postgresql://postgres%40{encoded_route}{pw_part}@{host}:{port}/{encoded_db}?sslmode={sslmode}"
+        "postgresql://postgres%40{encoded_route}{pw_part}@{uri_host}:{port}/{encoded_db}?sslmode={sslmode}"
     );
     let neon_uri = format!(
-        "postgresql://postgres{pw_part}@{host}:{port}/{encoded_db}?sslmode={sslmode}&options=endpoint%3D{encoded_route}"
+        "postgresql://postgres{pw_part}@{uri_host}:{port}/{encoded_db}?sslmode={sslmode}&options=endpoint%3D{encoded_route}"
     );
     let psql_command = format!("psql '{}'", uri.replace('\'', "'\\''"));
     BranchConnectionInfo {
-        proxy_host: host.clone(),
+        proxy_host: public_host,
         proxy_port: port,
         route_key,
         password,

@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,6 +11,7 @@ use kvist_core::{BranchLifecycleState, KvistError, Result};
 use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -37,13 +38,34 @@ pub struct ProxyTlsConfig {
 
 impl ProxyTlsConfig {
     pub fn load_acceptor(&self) -> Result<TlsAcceptor> {
-        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&self.cert_path)
-            .map_err(|e| {
-                KvistError::Proxy(format!(
-                    "failed reading TLS cert {}: {e}",
-                    self.cert_path.display()
-                ))
-            })?
+        let (acceptor, _) = self.load_acceptor_with_fingerprint()?;
+        Ok(acceptor)
+    }
+
+    pub(crate) fn load_acceptor_with_fingerprint(&self) -> Result<(TlsAcceptor, [u8; 32])> {
+        let cert_bytes = std::fs::read(&self.cert_path).map_err(|e| {
+            KvistError::Proxy(format!(
+                "failed reading TLS cert {}: {e}",
+                self.cert_path.display()
+            ))
+        })?;
+        let key_bytes = std::fs::read(&self.key_path).map_err(|e| {
+            KvistError::Proxy(format!(
+                "failed reading TLS private key {}: {e}",
+                self.key_path.display()
+            ))
+        })?;
+        let fingerprint = fingerprint_pem_pair(&cert_bytes, &key_bytes);
+        let acceptor = self.build_acceptor_from_bytes(&cert_bytes, &key_bytes)?;
+        Ok((acceptor, fingerprint))
+    }
+
+    pub(crate) fn build_acceptor_from_bytes(
+        &self,
+        cert_bytes: &[u8],
+        key_bytes: &[u8],
+    ) -> Result<TlsAcceptor> {
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_bytes)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| {
                 KvistError::Proxy(format!(
@@ -59,7 +81,7 @@ impl ProxyTlsConfig {
             )));
         }
 
-        let key = PrivateKeyDer::from_pem_file(&self.key_path).map_err(|e| {
+        let key = PrivateKeyDer::from_pem_slice(key_bytes).map_err(|e| {
             KvistError::Proxy(format!(
                 "failed reading TLS private key {}: {e}",
                 self.key_path.display()
@@ -79,6 +101,15 @@ impl ProxyTlsConfig {
     }
 }
 
+fn fingerprint_pem_pair(cert_bytes: &[u8], key_bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((cert_bytes.len() as u64).to_le_bytes());
+    hasher.update(cert_bytes);
+    hasher.update((key_bytes.len() as u64).to_le_bytes());
+    hasher.update(key_bytes);
+    hasher.finalize().into()
+}
+
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
     pub bind_addr: SocketAddr,
@@ -89,6 +120,9 @@ pub struct ProxyConfig {
     pub idle_check_interval: Duration,
     /// Optional TLS termination on PostgreSQL `SSLRequest`.
     pub tls: Option<ProxyTlsConfig>,
+    /// Periodic interval to check TLS cert/key files for live certificate rotation.
+    /// Set to `Duration::ZERO` to disable periodic checks (`SIGHUP` still triggers reload on Unix).
+    pub tls_reload_interval: Duration,
     /// Maximum concurrent TCP connections accepted by the proxy globally.
     pub max_connections: usize,
     /// Maximum concurrent TCP connections allowed to a single branch.
@@ -108,6 +142,7 @@ impl Default for ProxyConfig {
             stop_after: Some(Duration::from_secs(300)),
             idle_check_interval: Duration::from_secs(5),
             tls: None,
+            tls_reload_interval: Duration::from_secs(30),
             max_connections: 1024,
             max_connections_per_branch: 256,
             drain_timeout: Duration::from_secs(5),
@@ -136,7 +171,7 @@ struct SharedProxyRuntime {
     controller: Arc<dyn BranchLifecycleController>,
     /// Maps `(backend_pid, secret_key) -> backend_port` for `CancelRequest` forwarding.
     cancel_keys: DashMap<(i32, i32), u16>,
-    tls_acceptor: Option<TlsAcceptor>,
+    tls_acceptor: Option<Arc<RwLock<TlsAcceptor>>>,
     require_tls: bool,
     sni_base_domain: Option<String>,
     global_semaphore: Arc<Semaphore>,
@@ -198,14 +233,44 @@ impl ProxyServer {
         listener: TcpListener,
         shutdown: CancellationToken,
     ) -> Result<()> {
-        let (tls_acceptor, require_tls, sni_base_domain) = match &self.config.tls {
-            Some(tls_cfg) => (
-                Some(tls_cfg.load_acceptor()?),
-                tls_cfg.require_tls,
-                tls_cfg.sni_base_domain.clone(),
-            ),
-            None => (None, false, None),
+        let (tls_acceptor, initial_tls_fp, require_tls, sni_base_domain) = match &self.config.tls {
+            Some(tls_cfg) => {
+                let (acceptor, fp) = tls_cfg.load_acceptor_with_fingerprint()?;
+                (
+                    Some(Arc::new(RwLock::new(acceptor))),
+                    Some(fp),
+                    tls_cfg.require_tls,
+                    tls_cfg.sni_base_domain.clone(),
+                )
+            }
+            None => (None, None, false, None),
         };
+
+        if let (Some(tls_cfg), Some(acceptor_lock), Some(fp)) = (
+            self.config.tls.clone(),
+            tls_acceptor.clone(),
+            initial_tls_fp,
+        ) {
+            // Register SIGHUP synchronously before entering the accept loop so signals arriving
+            // right after startup cannot race with task scheduling.
+            #[cfg(unix)]
+            let sighup =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+            let reload_interval = self.config.tls_reload_interval;
+            let reload_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                run_tls_reloader(
+                    tls_cfg,
+                    acceptor_lock,
+                    fp,
+                    reload_interval,
+                    #[cfg(unix)]
+                    sighup,
+                    reload_shutdown,
+                )
+                .await;
+            });
+        }
 
         let runtime = Arc::new(SharedProxyRuntime {
             routes: Arc::clone(&self.routes),
@@ -359,7 +424,11 @@ async fn handle_client(mut client: TcpStream, runtime: Arc<SharedProxyRuntime>) 
         HandshakeStep::Eof => Ok(()),
         HandshakeStep::Cancel(cancel) => forward_cancel_request(&runtime, cancel).await,
         HandshakeStep::SslRequested => {
-            if let Some(ref acceptor) = runtime.tls_acceptor {
+            let acceptor = runtime
+                .tls_acceptor
+                .as_ref()
+                .map(|lock| lock.read().unwrap_or_else(|e| e.into_inner()).clone());
+            if let Some(acceptor) = acceptor {
                 client
                     .write_all(b"S")
                     .await
@@ -641,6 +710,122 @@ async fn connect_backend(port: u16) -> Result<TcpStream> {
                 "failed connecting to backend 127.0.0.1:{port}: {e}"
             ))
         })
+}
+
+async fn reload_tls_if_changed(
+    tls_cfg: &ProxyTlsConfig,
+    acceptor_lock: &Arc<RwLock<TlsAcceptor>>,
+    last_fingerprint: &mut [u8; 32],
+    force: bool,
+) {
+    let cert_bytes = match tokio::fs::read(&tls_cfg.cert_path).await {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(
+                cert = %tls_cfg.cert_path.display(),
+                error = %err,
+                "TLS cert reload failed reading certificate file; keeping previous certificate"
+            );
+            return;
+        }
+    };
+    let key_bytes = match tokio::fs::read(&tls_cfg.key_path).await {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(
+                key = %tls_cfg.key_path.display(),
+                error = %err,
+                "TLS cert reload failed reading private key file; keeping previous certificate"
+            );
+            return;
+        }
+    };
+
+    let fp = fingerprint_pem_pair(&cert_bytes, &key_bytes);
+    if !force && fp == *last_fingerprint {
+        return;
+    }
+
+    match tls_cfg.build_acceptor_from_bytes(&cert_bytes, &key_bytes) {
+        Ok(next_acceptor) => {
+            {
+                let mut guard = acceptor_lock.write().unwrap_or_else(|e| e.into_inner());
+                *guard = next_acceptor;
+            }
+            *last_fingerprint = fp;
+            tracing::info!(
+                cert = %tls_cfg.cert_path.display(),
+                key = %tls_cfg.key_path.display(),
+                forced = force,
+                "reloaded proxy TLS certificate"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                cert = %tls_cfg.cert_path.display(),
+                key = %tls_cfg.key_path.display(),
+                error = %err,
+                "TLS cert reload failed validation (mid-write or mismatched pair); keeping previous valid certificate"
+            );
+        }
+    }
+}
+
+async fn run_tls_reloader(
+    tls_cfg: ProxyTlsConfig,
+    acceptor_lock: Arc<RwLock<TlsAcceptor>>,
+    mut last_fingerprint: [u8; 32],
+    reload_interval: Duration,
+    #[cfg(unix)] mut sighup: Option<tokio::signal::unix::Signal>,
+    shutdown: CancellationToken,
+) {
+    let mut ticker = if !reload_interval.is_zero() {
+        let mut interval = tokio::time::interval(reload_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await; // consume immediate first tick
+        Some(interval)
+    } else {
+        None
+    };
+
+    loop {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                Some(()) = async {
+                    match sighup.as_mut() {
+                        Some(sig) => sig.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    reload_tls_if_changed(&tls_cfg, &acceptor_lock, &mut last_fingerprint, true).await;
+                }
+                _ = async {
+                    match ticker.as_mut() {
+                        Some(t) => t.tick().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    reload_tls_if_changed(&tls_cfg, &acceptor_lock, &mut last_fingerprint, false).await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = async {
+                    match ticker.as_mut() {
+                        Some(t) => t.tick().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    reload_tls_if_changed(&tls_cfg, &acceptor_lock, &mut last_fingerprint, false).await;
+                }
+            }
+        }
+    }
 }
 
 async fn run_idle_reaper(

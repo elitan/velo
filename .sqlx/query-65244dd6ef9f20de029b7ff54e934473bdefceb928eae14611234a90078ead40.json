@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT archive_path, s3_key FROM backups WHERE project_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "name": "archive_path",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "archive_path"
+          }
+        }
+      },
+      {
+        "name": "s3_key",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "backups",
+            "name": "s3_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "65244dd6ef9f20de029b7ff54e934473bdefceb928eae14611234a90078ead40"
+}

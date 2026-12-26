@@ -52,6 +52,8 @@ pub struct SystemOverview {
     pub is_cow: bool,
     pub proxy_host: String,
     pub proxy_port: u16,
+    pub proxy_bind_host: String,
+    pub proxy_bind_port: u16,
     pub freeze_timeout_secs: u64,
     pub idle_timeout_secs: u64,
     pub warm_pool_enabled: bool,

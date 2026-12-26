@@ -111,7 +111,7 @@ function NewSecret({
 }
 
 function KeyTable({ onRevoked }: { onRevoked: (id: string) => void }) {
-  const { keys } = api.apiKeys.list.useQuery(null);
+  const { keys, allowOpenApi } = api.apiKeys.list.useQuery(null);
   const [revoking, setRevoking] = useState<ApiKey>();
   const [open, setOpen] = useState(false);
   const activeCount = keys.filter((key) => key.revokedAt === null).length;
@@ -126,10 +126,17 @@ function KeyTable({ onRevoked }: { onRevoked: (id: string) => void }) {
   return (
     <>
       {activeCount === 0 ? (
-        <p className="px-4 py-3 text-sm text-warn">
-          No active keys, so the REST API accepts requests from anyone who can reach this server.
-          Create a key to require one.
-        </p>
+        allowOpenApi ? (
+          <p className="px-4 py-3 text-sm text-warn">
+            No active keys, and{" "}
+            <code className="font-mono text-xs">KVIST_ALLOW_OPEN_API</code> is enabled, so the REST
+            API accepts unauthenticated requests. Create a key to require one.
+          </p>
+        ) : (
+          <p className="px-4 py-3 text-sm text-muted-foreground">
+            No active keys yet. The REST API rejects all requests until you create a key.
+          </p>
+        )
       ) : null}
       {keys.length > 0 ? (
         <Table>
@@ -196,7 +203,9 @@ function KeyTable({ onRevoked }: { onRevoked: (id: string) => void }) {
             <p>Anything using this key stops working right away. This can't be undone.</p>
             {activeCount === 1 ? (
               <p className="text-warn">
-                This is the last active key. Without one, the REST API stops asking for a key.
+                {allowOpenApi
+                  ? "This is the last active key. Because KVIST_ALLOW_OPEN_API is enabled, the REST API will accept unauthenticated requests without one."
+                  : "This is the last active key. Without one, the REST API will reject all requests until you create a new key."}
               </p>
             ) : null}
           </>
