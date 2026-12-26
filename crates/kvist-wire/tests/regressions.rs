@@ -244,17 +244,15 @@ async fn cancel_requests_stop_the_running_query() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timeouts_can_be_set_when_connecting() {
     let srv = start().await;
+    // On a connection without a timeout: a busy machine takes longer than that to do this.
+    let fill = "CREATE TABLE t (id INT PRIMARY KEY);
+                INSERT INTO t SELECT g FROM generate_series(1, 3000) g";
+    assert_eq!(Raw::connect(srv.port).await.query(fill).await.0, None);
     for params in [
         &b"statement_timeout\x00100\0"[..],
         b"options\0-c statement_timeout=100ms\0",
     ] {
         let (mut c, _) = Raw::connect_with(srv.port, params).await;
-        let fill = "CREATE TABLE IF NOT EXISTS t (id INT PRIMARY KEY); TRUNCATE t";
-        assert_eq!(c.query(fill).await.0, None);
-        for i in 0..3 {
-            let sql = format!("INSERT INTO t SELECT g + {i}000 FROM generate_series(1, 1000) g");
-            assert_eq!(c.query(&sql).await.0, None);
-        }
         assert_eq!(c.query(SLOW).await.0, Some("57014".into()));
     }
 }
