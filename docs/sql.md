@@ -24,7 +24,7 @@ SET kvist.as_of_commit = 'latest';
 
 ## Row locks and timeouts
 
-`SELECT ... FOR UPDATE` locks rows until the transaction ends, with `NOWAIT` and `SKIP LOCKED` for job queues. It waits as long as needed unless you set `lock_timeout`. `statement_timeout` and Ctrl-C in `psql` stop a running query.
+`SELECT ... FOR UPDATE` locks rows until the transaction ends, with `NOWAIT` and `SKIP LOCKED` for job queues. It waits as long as needed unless you set `lock_timeout`. `statement_timeout` and Ctrl-C in `psql` stop a running query. So does a client that disconnects: a running statement looks for it every `client_connection_check_interval` (1 second by default, `0` never looks and lets the statement finish).
 
 ## Sequences, enums and generated columns
 
