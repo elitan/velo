@@ -220,6 +220,8 @@ pub(super) fn find_mutable_call(expr: &Expr) -> Option<String> {
             name.as_str(),
             "random"
                 | "gen_random_uuid"
+                | "gen_random_bytes"
+                | "show_limit"
                 | "uuid_generate_v4"
                 | "uuidv7"
                 | "gen_uuid_v7"

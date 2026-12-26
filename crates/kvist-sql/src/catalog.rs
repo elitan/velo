@@ -86,9 +86,43 @@ pub struct IndexSchema {
     /// accepted any expression, but left the index empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub text_expression: bool,
+    /// The access method of the `CREATE INDEX`, if `method` stands in for it, like GIN for `rum`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_method: Option<String>,
+    /// Operator class of each column or expression of a GIN index, empty for those without one.
+    /// Nothing if there are none at all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_classes: Vec<String>,
+    /// Positions of the columns or expressions of a GIN index whose trigrams it holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigram_keys: Vec<u8>,
+}
+
+/// Is this an operator class of `pg_trgm`?
+pub(crate) fn is_trigram_class(class: &str) -> bool {
+    matches!(class, "gin_trgm_ops" | "gist_trgm_ops")
 }
 
 impl IndexSchema {
+    /// The access method as PostgreSQL shows it.
+    pub fn method_name(&self) -> &str {
+        match (&self.access_method, self.method) {
+            (Some(name), _) => name,
+            (None, IndexMethod::BTree) => "btree",
+            (None, IndexMethod::Gin) => "gin",
+            (None, IndexMethod::Bm25) => "bm25",
+            (None, IndexMethod::Hnsw) => "hnsw",
+        }
+    }
+
+    /// Is there a trigram class for the first column or expression? Then the index holds neither
+    /// lexemes nor JSON.
+    pub fn starts_with_trigrams(&self) -> bool {
+        self.operator_classes
+            .first()
+            .is_some_and(|c| is_trigram_class(c))
+    }
+
     pub fn is_expression_index(&self) -> bool {
         !self.expressions.is_empty()
     }
@@ -168,6 +202,9 @@ pub struct EnumSchema {
     pub schema: String,
     pub name: String,
     pub variants: Vec<String>,
+    /// How often a label got another name. Transactions that wrote rows with the old one notice.
+    #[serde(default)]
+    pub renames: u32,
 }
 
 /// A function that was made with `CREATE FUNCTION`.
@@ -370,6 +407,7 @@ impl TableSchema {
     pub fn is_text_index(&self, idx: &IndexSchema) -> bool {
         let first = idx.columns.first();
         idx.method == IndexMethod::Gin
+            && !idx.starts_with_trigrams()
             && (idx.text_expression
                 || first.is_some_and(|&c| self.columns[c].data_type == DataType::TsVector))
     }
@@ -451,6 +489,9 @@ impl TableSchema {
                 where_clause: None,
                 metric: VectorMetric::default(),
                 text_expression: false,
+                access_method: None,
+                operator_classes: Vec::new(),
+                trigram_keys: Vec::new(),
             });
         }
 

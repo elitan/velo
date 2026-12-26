@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use crate::executor::is_agg_name;
-use crate::tsearch;
+use crate::{extensions, tsearch};
 
 static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     "abs array_append array_cat array_length array_lower array_position array_prepend
@@ -30,7 +30,7 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     pg_sequence_last_value pg_size_pretty pg_table_is_visible pg_table_size pg_total_relation_size
     pg_try_advisory_lock pg_try_advisory_xact_lock pg_type_is_visible pg_typeof position pow power
     quote_ident quote_literal quote_nullable random rank replace right round row row_number
-    row_to_json rrf_score rtrim session_user set_config setval shobj_description split_part sqrt
+    row_to_json rrf_score rtrim session_user set_config set_limit setval shobj_description split_part sqrt
     statement_timestamp string_to_array strpos substr substring timezone to_json to_jsonb
     transaction_timestamp trim trunc txid_current unnest upper uuid_generate_v4 uuidv7 version"
         .split_whitespace()
@@ -44,6 +44,7 @@ pub(crate) fn is_builtin(name: &str) -> bool {
             || name.starts_with("__kvist_")
             || is_agg_name(name)
             || tsearch::functions::result_type(name).is_some()
+            || extensions::result_type(name).is_some()
     };
     match name.bytes().any(|b| b.is_ascii_uppercase()) {
         true => known(&name.to_ascii_lowercase()),

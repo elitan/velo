@@ -249,8 +249,8 @@ fn dates_beyond_timestamps_are_an_error() {
         let sql = format!("SELECT {far} {op} '1 day'::interval");
         assert_eq!(code(&mut s, &sql), "22008");
     }
-    let sql = "SELECT date_trunc('day', now(), 'America/New_York')";
-    assert_eq!(code(&mut s, sql), "0A000");
+    let sql = "SELECT date_trunc('day', now(), 'Mars/Olympus')";
+    assert_eq!(code(&mut s, sql), "22023");
     assert_eq!(code(&mut s, "SELECT 1::numeric(5, -2)"), "0A000");
 }
 

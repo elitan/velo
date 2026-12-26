@@ -1203,7 +1203,7 @@ impl Session {
         budget.get_or_insert_with(Budget::default).clone()
     }
 
-    fn check_stack(&self) -> SqlResult<()> {
+    pub(super) fn check_stack(&self) -> SqlResult<()> {
         let used = match self.stack_start.get() {
             0 => 0,
             start => start.abs_diff(stack_position()),
@@ -1592,12 +1592,14 @@ impl Session {
         let types = self.param_types.replace(params.types.clone());
         let subqueries = self.subquery_cache.take();
         let in_subqueries = self.in_subquery_cache.take();
-        let (needs_ctid, where_done) = (self.needs_ctid.take(), self.where_done.take());
+        let (needs_ctid, where_done) = (self.needs_ctid.get(), self.where_done.take());
+        let ctid_use = self.set_ctid_use(CtidUse::default());
         let result = f();
         self.outer_scope.replace(outer);
         self.param_types.replace(types);
         self.subquery_cache.replace(subqueries);
         self.in_subquery_cache.replace(in_subqueries);
+        self.set_ctid_use(ctid_use);
         self.needs_ctid.set(needs_ctid);
         self.where_done.set(where_done);
         result
@@ -1628,7 +1630,7 @@ impl Session {
     ) -> SqlResult<QueryResult> {
         self.apart(params, || {
             self.check_statement(stmt)?;
-            self.needs_ctid.set(query_uses_ctid(q));
+            self.set_ctid_use(query_uses_ctid(q));
             let is_plain = q.with.is_empty()
                 && q.locking.is_none()
                 && q.order_by.is_empty()
@@ -1663,7 +1665,12 @@ impl Session {
         self.outer_scope.take();
         self.subquery_cache.get_mut().clear();
         self.in_subquery_cache.get_mut().clear();
-        self.needs_ctid.set(false);
+        self.set_ctid_use(CtidUse::default());
+        // Earlier statements of the function could have changed them.
+        let _trgm_guard = trgm::use_session(
+            trgm::Limits::from_settings(|n| self.setting(n)),
+            self.interrupt.clone(),
+        );
         *self.statement.get_mut() = StatementState::default();
         let result = f(self);
         self.keep_pending_locks(result.is_ok());
@@ -1757,6 +1764,7 @@ impl Session {
             in_subquery_cache: RefCell::default(),
             pending_locks: RefCell::default(),
             needs_ctid: Cell::new(false),
+            ctid_use: RefCell::default(),
             where_done: Cell::new(false),
             read_all_columns: self.read_all_columns.clone(),
             changed_session_locks: Cell::new(false),

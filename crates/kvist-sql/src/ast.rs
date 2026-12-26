@@ -156,6 +156,17 @@ pub enum Statement {
     },
     Savepoint(String),
     ReleaseSavepoint(String),
+    CreateExtensions {
+        names: Vec<String>,
+        if_not_exists: bool,
+        schema: Option<String>,
+        version: Option<String>,
+    },
+    DropExtensions {
+        names: Vec<String>,
+        if_exists: bool,
+        cascade: bool,
+    },
     Set {
         name: String,
         value: String,
@@ -455,7 +466,7 @@ fn has_side_effect(node: &serde_json::Value) -> bool {
                     name.contains("advisory_")
                         || name.starts_with("kvist_register_")
                         || name.starts_with("kvist_unregister_")
-                        || matches!(name, "nextval" | "setval" | "set_config")
+                        || matches!(name, "nextval" | "setval" | "set_config" | "set_limit")
                         // Only the catalog could tell.
                         || !is_builtin(name)
                 }),
@@ -667,6 +678,10 @@ pub struct CreateIndexStmt {
     pub method: IndexMethod,
     /// Distance an HNSW index is built for.
     pub metric: VectorMetric,
+    /// See [`crate::catalog::IndexSchema::access_method`].
+    pub access_method: Option<String>,
+    /// See [`crate::catalog::IndexSchema::operator_classes`].
+    pub operator_classes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -989,6 +1004,12 @@ pub enum BinaryOp {
     VecCosine,      // <=>
     VecIp,          // <#>
     TsMatch,        // @@
+    /// `%` between texts. The parser can't tell it from `Mod`.
+    Similar,
+    WordSimilar,          // <%
+    HasSimilarWord,       // %>
+    StrictWordSimilar,    // <<%
+    HasStrictSimilarWord, // %>>
 }
 
 impl BinaryOp {
@@ -1030,6 +1051,11 @@ impl BinaryOp {
             Self::VecCosine => "<=>",
             Self::VecIp => "<#>",
             Self::TsMatch => "@@",
+            Self::Similar => "%",
+            Self::WordSimilar => "<%",
+            Self::HasSimilarWord => "%>",
+            Self::StrictWordSimilar => "<<%",
+            Self::HasStrictSimilarWord => "%>>",
         }
     }
 }

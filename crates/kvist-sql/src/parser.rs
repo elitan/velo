@@ -1,5 +1,6 @@
 use crate::ast::*;
 use crate::builtins::is_builtin;
+use crate::catalog::is_trigram_class;
 use crate::error::{SqlError, SqlResult};
 use crate::executor::{
     contains_aggregate, contains_window, for_each_child, for_each_child_mut, for_each_column,
@@ -315,7 +316,7 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
 /// A `regclass` is a number here, but its text is the name of the relation.
 fn show_regclass(expr: &mut Expr) {
     if let Expr::Function { name, .. } = expr
-        && name == "__kvist_regclass"
+        && name == REGCLASS
     {
         *name = "__kvist_regclass_text".into();
     }
@@ -324,7 +325,11 @@ fn show_regclass(expr: &mut Expr) {
 /// The same for what a query returns to the client. Queries inside it keep the numbers, to compare
 /// them with others.
 fn show_regclasses(query: &mut Query) {
-    fn visit(body: &mut SetExpr) {
+    for_each_output(query, show_regclass);
+}
+
+fn for_each_output(query: &mut Query, f: fn(&mut Expr)) {
+    fn visit(body: &mut SetExpr, f: fn(&mut Expr)) {
         match body {
             SetExpr::Select(select) => {
                 let items = select.projection.iter_mut().filter_map(|item| match item {
@@ -335,23 +340,105 @@ fn show_regclasses(query: &mut Query) {
                 items
                     .chain(&mut select.group_by)
                     .chain(&mut select.distinct_on)
-                    .for_each(show_regclass);
+                    .for_each(f);
             }
-            SetExpr::Query(query) => show_regclasses(query),
+            SetExpr::Query(query) => for_each_output(query, f),
             SetExpr::Union { left, right, .. }
             | SetExpr::Intersect { left, right, .. }
             | SetExpr::Except { left, right, .. } => {
-                visit(left);
-                visit(right);
+                visit(left, f);
+                visit(right, f);
             }
             SetExpr::Values(_) => {}
         }
     }
-    visit(&mut query.body);
-    query
-        .order_by
-        .iter_mut()
-        .for_each(|o| show_regclass(&mut o.expr));
+    visit(&mut query.body, f);
+    query.order_by.iter_mut().for_each(|o| f(&mut o.expr));
+}
+
+const REGCLASS: &str = "__kvist_regclass";
+/// Always a number, also if it is made from one.
+const REGCLASS_OID: &str = "__kvist_regclass_oid";
+
+/// Make a `regclass`, or the result of a subquery that is one, a number.
+fn regclass_to_oid(expr: &mut Expr) {
+    match expr {
+        Expr::Function { name, .. } if name == REGCLASS => *name = REGCLASS_OID.into(),
+        Expr::Subquery(query) => for_each_output(query, regclass_to_oid),
+        _ => {}
+    }
+}
+
+fn is_regclass(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function { name, .. } => name == REGCLASS || name == REGCLASS_OID,
+        Expr::Subquery(query) => output(&query.body, 0).is_some_and(is_regclass),
+        _ => false,
+    }
+}
+
+/// The expression of an output column.
+fn output(body: &SetExpr, column: usize) -> Option<&Expr> {
+    match body {
+        SetExpr::Select(select) => match select.projection.get(column)? {
+            SelectItem::Expr { expr, .. } => Some(expr),
+            _ => None,
+        },
+        SetExpr::Query(query) => output(&query.body, column),
+        SetExpr::Union { left, .. }
+        | SetExpr::Intersect { left, .. }
+        | SetExpr::Except { left, .. } => output(left, column),
+        SetExpr::Values(_) => None,
+    }
+}
+
+/// `compare_regclasses` for the value or row `left` and the columns of `query`.
+fn compare_regclasses_in(left: &mut Expr, query: &mut Query) {
+    let is_row = as_row(left).is_some();
+    let items = match left {
+        Expr::Function { args, .. } if is_row => &mut args[..],
+        _ => std::slice::from_mut(left),
+    };
+    for (i, item) in items.iter_mut().enumerate() {
+        let found = output(&query.body, i);
+        if is_regclass(item) {
+            regclass_to_oid(item);
+        } else if found.is_some_and(|e| is_regclass(e) && !is_constant_regclass(e)) {
+            // It may be the name that another query made of a number.
+            let operand = std::mem::replace(item, Expr::Default);
+            *item = call(REGCLASS_OID, vec![operand]);
+        }
+    }
+    for_each_output(query, regclass_to_oid);
+}
+
+/// Is it the same for all rows, like `'t'::regclass`?
+fn is_constant_regclass(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Param(_) => true,
+        Expr::Cast { expr, .. } => is_constant_regclass(expr),
+        Expr::Function { args, .. } => is_regclass(expr) && args.iter().all(is_constant_regclass),
+        _ => false,
+    }
+}
+
+/// `left` and `right` are being compared. If one is a `regclass`, compare numbers: a string is the
+/// name of a relation then.
+fn compare_regclasses(left: &mut Expr, right: &mut Expr) {
+    let varies = |e: &Expr| is_regclass(e) && !is_constant_regclass(e);
+    let any_varies = varies(left) || varies(right);
+    if !is_regclass(left) && !is_regclass(right) {
+        return;
+    }
+    for side in [left, right] {
+        if is_regclass(side) {
+            regclass_to_oid(side);
+        } else if any_varies || matches!(side, Expr::Literal(Value::Text(_))) {
+            // Not next to a constant: this would keep the other side from using an index.
+            let operand = std::mem::replace(side, Expr::Default);
+            *side = call(REGCLASS_OID, vec![operand]);
+        }
+    }
 }
 
 fn binary(left: Expr, op: BinaryOp, right: Expr) -> Expr {
@@ -391,6 +478,13 @@ fn as_row(expr: &Expr) -> Option<&[Expr]> {
 /// `left op right`, where both may be rows. `(a, b) < (c, d)` is `a < c OR a = c AND b < d`.
 fn compare(left: Expr, op: BinaryOp, right: Expr) -> SqlResult<Expr> {
     use BinaryOp::{And, Eq, Gt, Gte, Lt, Lte, Neq, Or};
+    let binary = |mut left: Expr, op, mut right: Expr| {
+        // `AND` and `OR` join the comparisons of rows.
+        if !matches!(op, And | Or) {
+            compare_regclasses(&mut left, &mut right);
+        }
+        binary(left, op, right)
+    };
     let (l, r) = match (as_row(&left), as_row(&right)) {
         (Some(l), Some(r)) => (l, r),
         (Some(_), _) | (_, Some(_)) => {
@@ -1250,11 +1344,17 @@ impl Parser {
             self.expect_kw("ON")?;
             let (schema, table) = self.parse_object_name()?;
             let mut method = IndexMethod::BTree;
+            let mut access_method = None;
             if self.eat_kw("USING") {
                 let m = self.parse_ident()?;
                 method = match m.as_str() {
                     "btree" => IndexMethod::BTree,
                     "gin" => IndexMethod::Gin,
+                    // The same inverted index. The keys decide below if it can stand in for these.
+                    "gist" | "rum" => {
+                        access_method = Some(m.clone());
+                        IndexMethod::Gin
+                    }
                     "bm25" | "fts" => IndexMethod::Bm25,
                     "hnsw" | "ivfflat" | "vector" => IndexMethod::Hnsw,
                     other => {
@@ -1269,6 +1369,7 @@ impl Parser {
             let mut expressions = Vec::new();
             let mut has_non_col_expr = false;
             let mut metric = VectorMetric::default();
+            let mut operator_classes = Vec::new();
             loop {
                 let expr = self.parse_expr()?;
                 match &expr {
@@ -1279,14 +1380,44 @@ impl Parser {
                 }
                 expressions.push(expr);
                 // Consume optional ASC/DESC/NULLS FIRST|LAST/COLLATE/opclass
+                let mut class = String::new();
                 while !matches!(self.peek(), Token::Comma | Token::RParen | Token::Eof) {
-                    if let Token::Ident(class) = self.next()
-                        && method == IndexMethod::Hnsw
-                        && class.to_ascii_lowercase().ends_with("_ops")
-                    {
-                        metric = VectorMetric::from_operator_class(&class)?;
+                    match self.next() {
+                        Token::Ident(word) if word.to_ascii_lowercase().ends_with("_ops") => {
+                            class = word.to_ascii_lowercase();
+                        }
+                        Token::QuotedIdent(word) if word.ends_with("_ops") => class = word,
+                        // Options of the class, like `gist_trgm_ops (siglen = 32)`.
+                        Token::LParen => {
+                            while !self.eat(&Token::RParen) && !self.at_eof() {
+                                self.next();
+                            }
+                        }
+                        _ => {}
                     }
                 }
+                if method == IndexMethod::Hnsw && !class.is_empty() {
+                    metric = VectorMetric::from_operator_class(&class)?;
+                }
+                let method_name = match (&access_method, method) {
+                    (Some(name), _) => name,
+                    (None, IndexMethod::Gin) => "gin",
+                    (None, _) => "btree",
+                };
+                if is_trigram_class(&class) && class != format!("{method_name}_trgm_ops") {
+                    return Err(SqlError::Pg {
+                        code: "42704",
+                        message: format!(
+                            "operator class \"{class}\" does not exist for access method \"{method_name}\""
+                        ),
+                    });
+                }
+                if method_name == "gist" && class != "gist_trgm_ops" {
+                    return Err(SqlError::feature_not_supported(
+                        "gist indexes are only supported with gist_trgm_ops",
+                    ));
+                }
+                operator_classes.push(class);
                 if !self.eat(&Token::Comma) {
                     break;
                 }
@@ -1296,6 +1427,9 @@ impl Parser {
                 expressions.clear();
             } else {
                 columns.clear();
+            }
+            if method != IndexMethod::Gin || operator_classes.iter().all(String::is_empty) {
+                operator_classes.clear();
             }
             // Consume optional INCLUDE (...) or WITH (...) parameters
             while self.eat_kw("INCLUDE") || self.eat_kw("WITH") {
@@ -1329,6 +1463,8 @@ impl Parser {
                 if_not_exists,
                 method,
                 metric,
+                access_method,
+                operator_classes,
             }));
         }
         if self.eat_kw("TEMP") || self.eat_kw("TEMPORARY") {
@@ -1347,6 +1483,9 @@ impl Parser {
                 name,
                 if_not_exists,
             });
+        }
+        if self.eat_kw("EXTENSION") {
+            return self.parse_create_extension();
         }
         if self.eat_kw("SEQUENCE") {
             let if_not_exists = self.parse_if_not_exists()?;
@@ -1722,6 +1861,45 @@ impl Parser {
             data_type,
             name,
             column: None,
+        })
+    }
+
+    /// The rest of `CREATE EXTENSION`. A list of names is a shorthand that PostgreSQL lacks.
+    fn parse_create_extension(&mut self) -> SqlResult<Statement> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let mut names = vec![self.parse_ident()?];
+        while self.eat(&Token::Comma) {
+            names.push(self.parse_ident()?);
+        }
+        let _ = self.eat_kw("WITH");
+        let (mut schema, mut version, mut cascade) = (None, None, None);
+        while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
+            if self.eat_kw("SCHEMA") {
+                set_once(&mut schema, self.parse_ident()?)?;
+            } else if self.eat_kw("VERSION") {
+                let value = match self.next() {
+                    Token::StringLit(s) | Token::Ident(s) | Token::QuotedIdent(s) => s,
+                    other => {
+                        return Err(SqlError::syntax(format!(
+                            "expected the version of an extension, found {other:?}"
+                        )));
+                    }
+                };
+                set_once(&mut version, value)?;
+            } else if self.eat_kw("CASCADE") {
+                set_once(&mut cascade, ())?;
+            } else {
+                return Err(SqlError::syntax(format!(
+                    "unexpected {:?} in CREATE EXTENSION",
+                    self.peek()
+                )));
+            }
+        }
+        Ok(Statement::CreateExtensions {
+            names,
+            if_not_exists,
+            schema,
+            version,
         })
     }
 
@@ -2223,6 +2401,20 @@ impl Parser {
             let _ = self.eat_kw("RESTRICT");
             return Ok(Statement::DropSchema {
                 name,
+                if_exists,
+                cascade,
+            });
+        }
+        if self.eat_kw("EXTENSION") {
+            let if_exists = self.parse_if_exists()?;
+            let mut names = vec![self.parse_ident()?];
+            while self.eat(&Token::Comma) {
+                names.push(self.parse_ident()?);
+            }
+            let cascade = self.eat_kw("CASCADE");
+            let _ = !cascade && self.eat_kw("RESTRICT");
+            return Ok(Statement::DropExtensions {
+                names,
                 if_exists,
                 cascade,
             });
@@ -4079,7 +4271,7 @@ impl Parser {
             tname = self.parse_ident().unwrap_or_default();
         }
         if tname.eq_ignore_ascii_case("regclass") {
-            lhs = call("__kvist_regclass", vec![lhs]);
+            lhs = call(REGCLASS, vec![lhs]);
         } else if tname.eq_ignore_ascii_case("regtype") {
             let is_array = if self.eat(&Token::LBracket) {
                 self.expect(&Token::RBracket)?;
@@ -4111,6 +4303,8 @@ impl Parser {
             } = &mut lhs
             {
                 show_regclass(expr);
+            } else if let Expr::Cast { expr, .. } = &mut lhs {
+                regclass_to_oid(expr);
             }
         }
         Ok(lhs)
@@ -4140,9 +4334,11 @@ impl Parser {
         } else if self.eat_kw("DISTINCT") {
             self.expect_kw("FROM")?;
             let rhs = self.parse_expr_bp(31)?;
+            let (mut lhs, mut rhs) = (lhs, rhs);
+            compare_regclasses(&mut lhs, &mut rhs);
             let distinct =
                 |a: &Expr, b: &Expr| call("__kvist_distinct_from", vec![a.clone(), b.clone()]);
-            lhs = match (as_row(&lhs), as_row(&rhs)) {
+            let lhs = match (as_row(&lhs), as_row(&rhs)) {
                 (Some(l), Some(r)) if l.len() == r.len() => {
                     let each = l.iter().zip(r).map(|(a, b)| distinct(a, b));
                     let any = join_all(each.collect(), BinaryOp::Or);
@@ -4174,8 +4370,9 @@ impl Parser {
         if self.eat_kw("IN") {
             self.expect(&Token::LParen)?;
             if self.is_query() {
-                let sq = self.parse_query()?;
+                let mut sq = self.parse_query()?;
                 self.expect(&Token::RParen)?;
+                compare_regclasses_in(&mut lhs, &mut sq);
                 lhs = Expr::InSubquery {
                     expr: Box::new(lhs),
                     subquery: Box::new(sq),
@@ -4202,6 +4399,9 @@ impl Parser {
                     let any = any.unwrap_or(Expr::Literal(Value::Bool(false)));
                     lhs = if negated { not(any) } else { any };
                     return Ok(lhs);
+                }
+                for item in &mut list {
+                    compare_regclasses(&mut lhs, item);
                 }
                 lhs = Expr::InList {
                     expr: Box::new(lhs),
@@ -4291,6 +4491,11 @@ impl Parser {
             Token::Star => BinaryOp::Mul,
             Token::Slash => BinaryOp::Div,
             Token::AtAt => BinaryOp::TsMatch,
+            Token::Percent => BinaryOp::Mod,
+            Token::Similar => BinaryOp::WordSimilar,
+            Token::SimilarBy => BinaryOp::HasSimilarWord,
+            Token::StrictSimilar => BinaryOp::StrictWordSimilar,
+            Token::StrictSimilarBy => BinaryOp::HasStrictSimilarWord,
             Token::VecL2 => BinaryOp::VecL2,
             Token::VecCosine => BinaryOp::VecCosine,
             Token::VecIp => BinaryOp::VecIp,
@@ -4315,12 +4520,22 @@ impl Parser {
             self.next();
         }
         self.expect(&Token::LParen)?;
-        let right = if self.is_query() {
+        let mut right = if self.is_query() {
             Expr::Subquery(Box::new(self.parse_query()?))
         } else {
             self.parse_expr()?
         };
         self.expect(&Token::RParen)?;
+        match &mut right {
+            Expr::Subquery(query) => compare_regclasses_in(&mut lhs, query),
+            Expr::ArrayLiteral(items) => {
+                for item in items {
+                    compare_regclasses(&mut lhs, item);
+                }
+            }
+            // The names in an array of texts are compared as they are.
+            _ => {}
+        }
         lhs = Expr::AnyAll {
             expr: Box::new(lhs),
             op,
@@ -4355,6 +4570,10 @@ impl Parser {
             Token::VecCosine => Some((BinaryOp::VecCosine, 40, 41)),
             Token::VecIp => Some((BinaryOp::VecIp, 40, 41)),
             Token::AtAt => Some((BinaryOp::TsMatch, 40, 41)),
+            Token::Similar => Some((BinaryOp::WordSimilar, 40, 41)),
+            Token::SimilarBy => Some((BinaryOp::HasSimilarWord, 40, 41)),
+            Token::StrictSimilar => Some((BinaryOp::StrictWordSimilar, 40, 41)),
+            Token::StrictSimilarBy => Some((BinaryOp::HasStrictSimilarWord, 40, 41)),
             Token::Plus => Some((BinaryOp::Add, 50, 51)),
             Token::Minus => Some((BinaryOp::Sub, 50, 51)),
             Token::Star => Some((BinaryOp::Mul, 60, 61)),
@@ -4557,7 +4776,7 @@ impl Parser {
             self.expect(&Token::LParen)?;
             let expr = self.parse_expr()?;
             self.expect_kw("AS")?;
-            let cast = self.parse_cast(expr)?;
+            let cast = self.parse_cast_suffix(expr)?;
             self.expect(&Token::RParen)?;
             return Ok(Some(cast));
         }

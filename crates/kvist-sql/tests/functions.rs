@@ -891,3 +891,23 @@ fn helpers() {
     assert_eq!(code(&mut s, "SELECT format('%s')"), "22023");
     assert_eq!(code(&mut s, "SELECT jsonb_set('1', '{a}', '2')"), "22023");
 }
+
+/// The examples of docs/sql.md.
+#[test]
+fn documented_functions() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE users (id INT PRIMARY KEY, first_name TEXT, last_name TEXT, score INT);
+         INSERT INTO users VALUES (1, 'Ada', 'L', 5), (2, 'Bo', NULL, 9), (3, 'Cy', 'M', 7)",
+    );
+    let docs = include_str!("../../../docs/sql.md");
+    let part = docs.split("\n## Functions\n").nth(1).unwrap();
+    let code = part.split("```sql\n").nth(1).unwrap();
+    let code = code.split("```").next().unwrap();
+    let (create, select) = code.rsplit_once("\n\n").unwrap();
+    run(&mut s, create);
+    let select = select.trim().trim_end_matches(';');
+    assert_eq!(q(&mut s, select), "2|Bo ;3|Cy M;1|Ada L");
+    assert_eq!(q(&mut s, "SELECT id FROM top_users(size => 1)"), "2");
+}

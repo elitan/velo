@@ -664,7 +664,8 @@ impl Value {
         }
     }
 
-    /// Can an equal value have another index key? The keys of JSON tell `1` from `1.0`.
+    /// Can an equal value have another index key? The keys of JSON and of arrays are texts, which
+    /// tell `1` from `1.0`.
     pub(crate) fn has_other_keys(&self) -> bool {
         fn has_whole_number(j: &serde_json::Value) -> bool {
             match j {
@@ -678,7 +679,12 @@ impl Value {
             Self::Jsonb(j) => has_whole_number(j),
             // Older versions kept -0.
             Self::Vector(v) => v.contains(&0.0),
-            Self::Array(items) => items.iter().any(Self::has_other_keys),
+            Self::Array(items) => items.iter().any(|item| match item {
+                // `1` and `1.0`, `1 day` and `24:00:00`, `0` and `-0`.
+                Self::Numeric(_) | Self::Interval(_) => true,
+                Self::Float64(f) => *f == 0.0,
+                _ => item.has_other_keys(),
+            }),
             _ => false,
         }
     }

@@ -73,9 +73,51 @@ Notifications stay on their own branch.
 
 For live queries in React, see the [TypeScript SDK](../packages/README.md).
 
+## Functions
+
+`CREATE FUNCTION` works with `LANGUAGE sql` and `LANGUAGE plpgsql`. Functions are part of a branch, like tables.
+
+```sql
+CREATE FUNCTION full_name(u users) RETURNS TEXT LANGUAGE sql STABLE
+AS $$ SELECT format('%s %s', u.first_name, u.last_name) $$;
+
+CREATE FUNCTION top_users(size INT DEFAULT 10) RETURNS TABLE (id INT, name TEXT)
+LANGUAGE plpgsql AS $$
+BEGIN
+  RETURN QUERY SELECT u.id, full_name(u) FROM users u ORDER BY u.score DESC LIMIT size;
+END $$;
+
+SELECT * FROM top_users(5);
+```
+
+Overloads, default and named arguments, `OUT`, `VARIADIC`, `STRICT` and `SETOF` work. `SECURITY DEFINER` changes nothing, as every connection to a branch can do everything on it. A function can return `TRIGGER`, but `CREATE TRIGGER` is missing.
+
+## Extensions
+
+`CREATE EXTENSION` and `DROP EXTENSION` work for the extensions below, and `pg_extension` lists them. All of it is built in, so it also works without `CREATE EXTENSION`. A `VERSION` is stored as you give it, but changes nothing.
+
+| Extension | What works |
+|---|---|
+| `vector` | [Vector search](#full-text-and-vector-search) |
+| `pg_trgm` | All functions and operators, except `<<->` and its variants. Indexes with `gin_trgm_ops` or `gist_trgm_ops` |
+| `pgcrypto` | `digest`, `gen_random_bytes` and `gen_random_uuid` |
+| `rum` | Indexes on `TSVECTOR` columns, for `@@`. They are the same as `gin` indexes |
+| `uuid-ossp` | `uuid_generate_v4` |
+| `postgis` | Only the `CREATE EXTENSION` statement, not its functions and types |
+
+An index with a trigram class speeds up `LIKE`, `ILIKE`, `%`, `<%` and `<<%`:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX docs_title ON docs USING gin (title gin_trgm_ops);
+
+SELECT id, title FROM docs WHERE title ILIKE '%branch%';
+SELECT id, title FROM docs WHERE title % 'instnt branchng' ORDER BY title <-> 'instnt branchng';
+```
+
 ## Full-text and vector search
 
-These indexes live on the same copy-on-write pages as your tables, so they branch with your data. The `VECTOR` type is built in: leave out `CREATE EXTENSION vector`, which is an error.
+These indexes live on the same copy-on-write pages as your tables, so they branch with your data. The `VECTOR` type is built in, with or without `CREATE EXTENSION vector`.
 
 ```sql
 CREATE INDEX docs_fts ON docs USING bm25(body);

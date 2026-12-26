@@ -36,6 +36,10 @@ pub enum Token {
     VecL2,           // <->
     VecCosine,       // <=>
     VecIp,           // <#>
+    Similar,         // <%
+    SimilarBy,       // %>
+    StrictSimilar,   // <<%
+    StrictSimilarBy, // %>>
     AtAt,            // @@
     BangBang,        // !!
     Concat,          // ||
@@ -280,7 +284,28 @@ pub fn tokenize(input: &str) -> SqlResult<Vec<Token>> {
             continue;
         }
 
+        if let Some((b'<', b'<', b'%')) = three {
+            tokens.push(Token::StrictSimilar);
+            i += 3;
+            continue;
+        }
+        if let Some((b'%', b'>', b'>')) = three {
+            tokens.push(Token::StrictSimilarBy);
+            i += 3;
+            continue;
+        }
+
         match two {
+            Some((b'<', b'%')) => {
+                tokens.push(Token::Similar);
+                i += 2;
+                continue;
+            }
+            Some((b'%', b'>')) => {
+                tokens.push(Token::SimilarBy);
+                i += 2;
+                continue;
+            }
             Some((b'~', b'*')) => {
                 tokens.push(Token::TildeStar);
                 i += 2;

@@ -18,6 +18,7 @@ use kvist_sql::catalog::{
     PREFIX_ROW, TableNameLookup, encode_row_key_i64_stack,
 };
 use kvist_sql::copy::write_record;
+use kvist_sql::extensions::PREFIX_CAT_EXTENSION;
 use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single, encode_value};
 use kvist_sql::{
     ChannelAction, ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate, QueryResult,
@@ -314,6 +315,7 @@ fn extract_changed_tables_and_ddl(
             || inner.starts_with(PREFIX_CAT_ENUM)
             || inner.starts_with(PREFIX_CAT_FUNCTION)
             || inner.starts_with(PREFIX_CAT_SEQUENCE)
+            || inner.starts_with(PREFIX_CAT_EXTENSION)
         {
             ddl = true;
         }

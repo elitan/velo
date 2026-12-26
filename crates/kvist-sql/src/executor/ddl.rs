@@ -8,6 +8,7 @@ use super::columns::enum_name;
 use super::describe::TableExpr;
 use super::enums::rename_text;
 use crate::eval::pg_quote_ident;
+use crate::extensions::list_extensions;
 use crate::foreign_keys::{has_unique_key, referenced_columns, resolve_new_key};
 
 type Rows = Vec<(Vec<u8>, Vec<Value>)>;
@@ -185,11 +186,14 @@ impl Session {
         sequences.retain(|s| s.schema.eq_ignore_ascii_case(&name));
         let mut functions = self.with_view(|v| list_functions(v))?;
         functions.retain(|f| f.schema.eq_ignore_ascii_case(&name));
+        let mut extensions = self.with_view(|v| list_extensions(v))?;
+        extensions.retain(|e| e.schema.eq_ignore_ascii_case(&name));
         let is_empty = tables.is_empty()
             && views.is_empty()
             && enums.is_empty()
             && sequences.is_empty()
-            && functions.is_empty();
+            && functions.is_empty()
+            && extensions.is_empty();
         if !cascade && !is_empty {
             return Err(SqlError::Pg {
                 code: "2BP01",
@@ -202,6 +206,9 @@ impl Session {
         self.run_atomic_stmt(&message, |sess| {
             for f in &functions {
                 sess.drop_function(f, true)?;
+            }
+            for e in extensions {
+                sess.drop_extension(e, true)?;
             }
             if !tables.is_empty() {
                 let names: Vec<ObjectName> = (tables.into_iter())
@@ -446,7 +453,8 @@ impl Session {
         let Some(expr) = &col.default_expr else {
             return Ok(());
         };
-        self.check_table_expr(expr, TableExpr::Default(col), schema)
+        self.check_table_expr(expr, TableExpr::Default(col), schema)?;
+        Ok(())
     }
 
     fn check_generated(&self, schema: &TableSchema, c: usize) -> SqlResult<()> {
@@ -1011,6 +1019,9 @@ impl Session {
                 where_clause: None,
                 metric: VectorMetric::default(),
                 text_expression: false,
+                access_method: None,
+                operator_classes: Vec::new(),
+                trigram_keys: Vec::new(),
             };
             self.build_index(wb, schema, idx, rows)?;
             schema.unique_constraints.push(columns);
@@ -1440,6 +1451,28 @@ impl Session {
         Ok(())
     }
 
+    /// Trigram classes only take texts.
+    fn check_trigram_types(&self, schema: &TableSchema, idx: &IndexSchema) -> SqlResult<()> {
+        for (i, class) in idx.operator_classes.iter().enumerate() {
+            if !is_trigram_class(class) {
+                continue;
+            }
+            let ty = match (idx.expressions.get(i), idx.columns.get(i)) {
+                (Some(e), _) => self.check_table_expr(e, TableExpr::Index, schema)?,
+                (None, Some(&c)) => Some(schema.columns[c].data_type.clone()),
+                (None, None) => None,
+            };
+            if let Some(ty) = ty.filter(|t| *t != DataType::Text) {
+                let ty = ty.pg_display_name();
+                return Err(SqlError::Pg {
+                    code: "42804",
+                    message: format!("operator class \"{class}\" does not accept data type {ty}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn change_column_type(
         &self,
@@ -1482,6 +1515,9 @@ impl Session {
         self.check_generated(schema, c)?;
         for check in &schema.check_constraints {
             self.check_table_expr(check, TableExpr::Check, schema)?;
+        }
+        for idx in &schema.indexes {
+            self.check_trigram_types(schema, idx)?;
         }
         self.order_enums_in(schema)?;
         let rules = self.row_rules(schema)?;
@@ -1562,6 +1598,9 @@ impl Session {
             metric: ci.metric,
             text_expression: ci.method == IndexMethod::Gin
                 && ci.expressions.first().is_some_and(gives_text_vector),
+            access_method: ci.access_method.clone(),
+            operator_classes: ci.operator_classes.clone(),
+            trigram_keys: Vec::new(),
         };
         for e in &idx.expressions {
             self.check_table_expr(e, TableExpr::Index, &schema)?;
@@ -1571,6 +1610,18 @@ impl Session {
         }
         for e in idx.expressions.iter_mut().chain(&mut idx.where_clause) {
             self.order_enums(&schema, e)?;
+        }
+        self.check_trigram_types(&schema, &idx)?;
+        idx.trigram_keys = trigram_keys(&schema, &idx);
+        if idx.method_name() == "rum" && !schema.is_text_index(&idx) {
+            let column = idx
+                .columns
+                .first()
+                .map(|&c| schema.columns[c].data_type.clone());
+            return Err(match column {
+                Some(ty) => no_operator_class(&ty, "rum"),
+                None => SqlError::feature_not_supported("rum indexes only cover tsvector values"),
+            });
         }
         let rows = self.table_rows(&schema)?;
         self.build_index(&mut wb, &mut schema, idx, &rows)?;
@@ -1776,6 +1827,7 @@ impl Session {
         for label in renamed.variants.iter_mut().filter(|l| *l == from) {
             *label = to.to_string();
         }
+        renamed.renames += 1;
         let mut wb = WriteBatch::new(&self.branch).with_message("ALTER TYPE");
         let key = enum_catalog_key_in_schema(&ty.schema, &ty.name);
         wb.put(key, to_json(&renamed)?);
@@ -1883,6 +1935,7 @@ impl Session {
             schema: schema.clone(),
             name: name.to_string(),
             variants: variants.to_vec(),
+            renames: 0,
         };
         wb.put(enum_catalog_key_in_schema(&schema, name), to_json(&ty)?);
         self.commit_or_stage(wb, effects)?;
@@ -1935,6 +1988,35 @@ impl Session {
         wb.delete(key);
         self.commit_or_stage(wb, Effects::default())
     }
+}
+
+/// The columns or expressions of a new index that it holds the trigrams of.
+fn trigram_keys(schema: &TableSchema, idx: &IndexSchema) -> Vec<u8> {
+    let empty = vec![Value::Null; schema.columns.len()];
+    // Such as `unaccent(name)`, which nothing can search for either.
+    let is_unknown = |i: usize| {
+        idx.expressions
+            .get(i)
+            .is_some_and(|e| eval_on_row(schema, e, &empty).is_err_and(|e| e.sqlstate() == "42883"))
+    };
+    (idx.operator_classes.iter().enumerate())
+        .filter(|(i, class)| is_trigram_class(class) && !is_unknown(*i))
+        .filter_map(|(i, _)| u8::try_from(i).ok())
+        .collect()
+}
+
+fn no_operator_class(ty: &DataType, method: &str) -> SqlError {
+    let ty = ty.pg_display_name();
+    SqlError::Pg {
+        code: "42704",
+        message: format!(
+            "data type {ty} has no default operator class for access method \"{method}\""
+        ),
+    }
+    .with_hint(
+        "You must specify an operator class for the index or define a default operator class for \
+         the data type.",
+    )
 }
 
 fn next_id(view: &dyn KvView, counter: &[u8]) -> SqlResult<u32> {
