@@ -683,3 +683,244 @@ fn concurrent_ddl_and_writes_on_several_branches() {
         );
     }
 }
+
+/// Writes of all 2,000 rows take no row locks, so they can lose a race.
+const BIG: &str = "CREATE TABLE t (id INT PRIMARY KEY, n INT);
+     INSERT INTO t SELECT g, 0 FROM generate_series(1, 2000) g;";
+
+fn parse(sql: &str) -> kvist_sql::ast::Statement {
+    kvist_sql::parse_sql(sql).unwrap().remove(0)
+}
+
+/// With a new timeout for each attempt, these would run out of attempts (40001) instead of time.
+#[test]
+fn all_attempts_of_a_statement_share_one_timeout() {
+    let st = store();
+    let (mut a, b) = (sess(&st), std::cell::RefCell::new(sess(&st)));
+    run(&mut a, BIG);
+    run(&mut a, "SET statement_timeout = '1s'");
+    let lose = |sql| {
+        run(&mut b.borrow_mut(), sql);
+        sleep(ms(30));
+        Ok(())
+    };
+    let bump = parse("UPDATE t SET n = n + 1 RETURNING id");
+    let e = a.execute_write_checked(
+        &bump,
+        &[],
+        vec![],
+        |_| Ok(()),
+        |_, _| lose("UPDATE t SET n = n + 1 WHERE id = 1"),
+    );
+    assert_eq!(e.unwrap_err().sqlstate(), "57014");
+    let e = a.execute_checked(&bump, &[], vec![], |_| {
+        lose("ALTER TABLE t ALTER COLUMN n SET DEFAULT 1")
+    });
+    assert_eq!(e.unwrap_err().sqlstate(), "57014");
+    assert_eq!(q(&mut a, "SELECT n FROM t WHERE id = 2"), "0");
+}
+
+#[test]
+fn a_write_that_does_not_commit_changes_no_settings() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(&mut a, BIG);
+    run(&mut a, "CREATE SCHEMA x; SET statement_timeout = '1s'");
+    let before = q(&mut a, "SHOW search_path");
+    let bump = parse("UPDATE t SET n = n + 1 RETURNING set_config('search_path', 'x', false)");
+    // It never wins.
+    let e = a.execute_write_checked(
+        &bump,
+        &[],
+        vec![],
+        |_| Ok(()),
+        |_, _| {
+            run(&mut b, "UPDATE t SET n = n + 1 WHERE id = 1");
+            sleep(ms(30));
+            Ok(())
+        },
+    );
+    assert_eq!(e.unwrap_err().sqlstate(), "57014");
+    assert_eq!(q(&mut a, "SHOW search_path"), before);
+    // It wins the second time, and must find the table then.
+    let mut attempts = 0;
+    let res = a.execute_write_checked(
+        &bump,
+        &[],
+        vec![],
+        |_| Ok(()),
+        |_, _| {
+            attempts += 1;
+            if attempts == 1 {
+                run(&mut b, "UPDATE t SET n = n + 1 WHERE id = 1");
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(res.unwrap().rows.len(), 2000);
+    assert_eq!(attempts, 2);
+    assert_eq!(q(&mut a, "SHOW search_path"), "x");
+}
+
+#[test]
+fn a_write_that_runs_again_keeps_its_place_in_the_queue() {
+    let st = store();
+    run(
+        &mut sess(&st),
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 0);",
+    );
+    let bump = parse("UPDATE t SET n = n + 1 WHERE id = 1 RETURNING n");
+    parallel(&st, 20, |_, s| {
+        for _ in 0..10 {
+            let attempts = std::cell::Cell::new(0);
+            let count = |_: &kvist_sql::Session| {
+                attempts.set(attempts.get() + 1);
+                Ok(())
+            };
+            s.execute_write_checked(&bump, &[], vec![], count, |_, _| Ok(()))
+                .unwrap();
+            // Once to wait for the row, and once to write it.
+            assert!(attempts.get() <= 2, "{}", attempts.get());
+        }
+    });
+    assert_eq!(q(&mut sess(&st), "SELECT n FROM t"), "200");
+}
+
+#[test]
+fn row_locks_kept_for_a_retry_are_released_in_the_end() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(
+        &mut a,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 0);",
+    );
+    let bump = parse("UPDATE t SET n = n + 1 WHERE id = 1 RETURNING n");
+    let take = "SELECT n FROM t WHERE id = 1 FOR UPDATE NOWAIT";
+    // Loses until it is out of attempts or time, or wins after a few.
+    for (timeout, pause, losses, end) in [
+        ("0", 0, 1_000, "40001"),
+        ("300ms", 10, 1_000, "57014"),
+        ("0", 0, 3, "ok"),
+    ] {
+        run(&mut a, &format!("SET statement_timeout = '{timeout}'"));
+        let mut attempts = 0;
+        let res = a.execute_write_checked(
+            &bump,
+            &[],
+            vec![],
+            |_| Ok(()),
+            |_, _| {
+                attempts += 1;
+                assert_eq!(code(&mut b, take), "55P03");
+                if attempts <= losses {
+                    run(&mut b, "ALTER TABLE t ALTER COLUMN n SET DEFAULT 1");
+                }
+                sleep(ms(pause));
+                Ok(())
+            },
+        );
+        assert_eq!(res.map_or_else(|e| e.sqlstate(), |_| "ok"), end);
+        assert_eq!(code(&mut b, take), "ok", "{end}");
+    }
+    assert_eq!(q(&mut a, "SELECT n FROM t"), "1");
+}
+
+/// The second attempt needs a row before the one it has locked already.
+#[test]
+fn row_locks_kept_for_a_retry_cause_no_deadlock() {
+    let st = store();
+    let (mut a, mut b, mut c) = (sess(&st), sess(&st), sess(&st));
+    run(
+        &mut c,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT, hit BOOL);
+         INSERT INTO t VALUES (3, 0, false), (5, 0, true);
+         BEGIN; UPDATE t SET hit = true, n = n + 100;",
+    );
+    std::thread::scope(|sc| {
+        let b = sc.spawn(move || {
+            run(&mut b, "BEGIN; UPDATE t SET n = n + 1 WHERE id = 3");
+            sleep(ms(200));
+            run(&mut b, "UPDATE t SET n = n + 1 WHERE id = 5; COMMIT");
+        });
+        sleep(ms(50));
+        let a = sc.spawn(move || {
+            let sql = "WITH u AS (UPDATE t SET n = n + 10 WHERE hit RETURNING id)
+                 SELECT count(*) FROM u";
+            assert_eq!(q(&mut a, sql), "2");
+        });
+        sleep(ms(50));
+        run(&mut c, "COMMIT");
+        b.join().unwrap();
+        a.join().unwrap();
+    });
+    assert_eq!(q(&mut c, "SELECT n FROM t ORDER BY id"), "111;111");
+}
+
+/// A write of so many rows only locks those that others have locked before it.
+#[test]
+fn a_bulk_write_that_runs_again_keeps_its_place_in_the_queue() {
+    let st = store();
+    let (mut a, mut c) = (sess(&st), sess(&st));
+    run(&mut c, BIG);
+    run(&mut c, "BEGIN; UPDATE t SET n = n + 1 WHERE id = 1");
+    let attempts = std::cell::Cell::new(0);
+    let count = |_: &kvist_sql::Session| {
+        attempts.set(attempts.get() + 1);
+        // The point updates queue behind this statement.
+        let queued = if attempts.get() == 1 { 5 } else { 0 };
+        for _ in 0..queued {
+            let st = st.clone();
+            std::thread::spawn(move || {
+                sleep(ms(200));
+                run(&mut sess(&st), "UPDATE t SET n = n + 1 WHERE id = 1");
+            });
+        }
+        Ok(())
+    };
+    let commit = std::thread::spawn(move || {
+        sleep(ms(500));
+        run(&mut c, "COMMIT");
+        c
+    });
+    let bump = parse("UPDATE t SET n = n + 1 RETURNING id");
+    a.execute_write_checked(&bump, &[], vec![], count, |_, _| Ok(()))
+        .unwrap();
+    // Once to wait for the row, and once to write all of them.
+    assert_eq!(attempts.get(), 2);
+    let mut c = commit.join().unwrap();
+    let done = Instant::now();
+    while q(&mut c, "SELECT n FROM t WHERE id = 1") != "7" {
+        assert!(done.elapsed() < ms(10_000));
+        sleep(ms(10));
+    }
+    assert_eq!(q(&mut c, "SELECT sum(n) FROM t"), "2006");
+}
+
+#[test]
+fn ddl_on_another_branch_does_not_restart_a_checked_statement() {
+    let st = store();
+    let mut a = sess(&st);
+    run(&mut a, BIG);
+    st.create_branch("b", "main").unwrap();
+    let bump = parse("UPDATE t SET n = n + 1 RETURNING id");
+    for (branch, expected) in [("b", 1), ("main", 2)] {
+        let ddl = std::cell::RefCell::new(Session::new(st.clone(), branch));
+        let attempts = std::cell::Cell::new(0);
+        // Another branch changes its tables during every attempt, this one only during the first.
+        let change = || {
+            attempts.set(attempts.get() + 1);
+            if branch == "b" || attempts.get() == 1 {
+                let sql = "ALTER TABLE t ALTER COLUMN n SET DEFAULT 1;
+                     CREATE TABLE x (id INT); DROP TABLE x";
+                run(&mut ddl.borrow_mut(), sql);
+            }
+            Ok(())
+        };
+        a.execute_write_checked(&bump, &[], vec![], |_| Ok(()), |_, _| change())
+            .unwrap();
+        assert_eq!(attempts.replace(0), expected, "write, DDL on {branch}");
+        a.execute_checked(&bump, &[], vec![], |_| change()).unwrap();
+        assert_eq!(attempts.get(), expected, "checked, DDL on {branch}");
+    }
+    assert_eq!(q(&mut a, "SELECT sum(n) FROM t"), "8000");
+}

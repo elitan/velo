@@ -1279,3 +1279,371 @@ async fn prepared_statements_follow_resets_restores_and_merges() {
         }
     }
 }
+
+// ---- A statement alone before Sync ----
+
+/// Like `Raw::execute`, with binary results if asked.
+async fn bind_and_execute(c: &mut Raw, sql: &str, binary: bool) {
+    c.send(b'P', format!("\0{sql}\0\0\0").as_bytes()).await;
+    c.send(b'B', &[0, 0, 0, 0, 0, 0, 0, 1, 0, u8::from(binary)])
+        .await;
+    c.send(b'E', b"\0\0\0\0\0").await;
+}
+
+/// A server with 2,000 rows: writes of that many take no row locks, so they can lose a race.
+async fn start_with_big_table() -> (Server, Raw, Raw) {
+    let srv = start().await;
+    let (mut a, b) = (Raw::connect(srv.port).await, Raw::connect(srv.port).await);
+    let sql = "CREATE TABLE t (id INT PRIMARY KEY, v INT);
+        INSERT INTO t SELECT g, 0 FROM generate_series(1, 2000) g;";
+    assert_eq!(a.query(sql).await.0, None);
+    (srv, a, b)
+}
+
+const BUMP_ALL: [&str; 3] = [
+    "UPDATE t SET v = v + 1",
+    "UPDATE t SET v = v + 1 RETURNING id",
+    "WITH u AS (UPDATE t SET v = v + 1 RETURNING id) SELECT count(*) FROM u",
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lone_statement_does_not_fail_if_sync_arrives_late() {
+    let (srv, mut a, mut b) = start_with_big_table().await;
+    for (sql, level) in BUMP_ALL
+        .into_iter()
+        .zip(["read committed", "repeatable read"].repeat(2))
+    {
+        let set = format!("SET default_transaction_isolation = '{level}'");
+        assert_eq!(a.query(&set).await.0, None);
+        for binary in [false, true] {
+            for close in [false, true] {
+                assert_eq!(b.query("UPDATE t SET v = 0").await.0, None);
+                bind_and_execute(&mut a, sql, binary).await;
+                if close {
+                    a.send(b'C', b"P\0").await;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(b.query("UPDATE t SET v = 10 WHERE id = 1").await.0, None);
+                a.send(b'S', b"").await;
+                assert_eq!(a.ready().await, (None, b'I'), "{sql} {binary} {close}");
+                let mut s = Session::new(srv.store.clone(), "main");
+                let res = s.execute_sql("SELECT v FROM t WHERE id = 1").unwrap();
+                assert_eq!(format!("{:?}", res[0].rows[0][0]), "Int64(11)");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lone_statements_retry_under_contention() {
+    let (srv, mut a, mut b) = start_with_big_table().await;
+    let mut bumps = 0;
+    for _ in 0..5 {
+        for sql in BUMP_ALL {
+            for binary in [false, true] {
+                bind_and_execute(&mut a, sql, binary).await;
+                a.send(b'C', b"P\0").await;
+                a.send(b'S', b"").await;
+                // Far fewer than the retries, so the statement has to win in the end.
+                for _ in 0..3 {
+                    assert_eq!(b.query("UPDATE t SET v = v + 1 WHERE id = 7").await.0, None);
+                }
+                assert_eq!(a.ready().await, (None, b'I'), "{sql} {binary}");
+                bumps += 1;
+            }
+        }
+    }
+    // Every statement was applied exactly once.
+    let mut s = Session::new(srv.store.clone(), "main");
+    let res = s.execute_sql("SELECT v FROM t WHERE id = 8").unwrap();
+    assert_eq!(
+        format!("{:?}", res[0].rows[0][0]),
+        format!("Int64({bumps})")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flush_runs_a_statement_before_sync() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    assert_eq!(c.query("CREATE TABLE t (id INT PRIMARY KEY)").await.0, None);
+    for close in [false, true] {
+        bind_and_execute(&mut c, "INSERT INTO t VALUES (1) RETURNING id", true).await;
+        if close {
+            c.send(b'C', b"P\0").await;
+        }
+        c.send(b'H', b"").await;
+        let msgs = c.until(b'C').await;
+        assert!(msgs.iter().any(|m| m.0 == b'D'));
+        assert_eq!(count(&srv.store), "Int64(0)");
+        c.send(b'S', b"").await;
+        assert_eq!(c.ready().await, (None, b'I'));
+        assert_eq!(count(&srv.store), "Int64(1)");
+        assert_eq!(c.query("DELETE FROM t").await.0, None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_leaves_before_sync_commits_nothing() {
+    let srv = start().await;
+    let mut other = Raw::connect(srv.port).await;
+    let sql = "CREATE TABLE t (id INT PRIMARY KEY)";
+    assert_eq!(other.query(sql).await.0, None);
+    for binary in [false, true] {
+        for terminate in [false, true] {
+            let mut c = Raw::connect(srv.port).await;
+            bind_and_execute(&mut c, "INSERT INTO t VALUES (1)", binary).await;
+            // A paused client holds no locks: others can still write the same key.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(count(&srv.store), "Int64(0)");
+            assert_eq!(other.query("INSERT INTO t VALUES (1)").await.0, None);
+            assert_eq!(other.query("DELETE FROM t").await.0, None);
+            if terminate {
+                c.send(b'X', b"").await;
+                // The server closes the connection.
+                let mut rest = Vec::new();
+                let read = c.0.read_to_end(&mut rest);
+                let res = tokio::time::timeout(Duration::from_secs(10), read).await;
+                res.expect("connection leaked").unwrap();
+            }
+            drop(c);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(count(&srv.store), "Int64(0)");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_the_server_wakes_a_client_that_has_not_sent_sync() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    assert_eq!(c.query("CREATE TABLE t (id INT PRIMARY KEY)").await.0, None);
+    bind_and_execute(&mut c, "INSERT INTO t VALUES (1)", false).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    srv._shutdown.send(true).unwrap();
+    let msgs = c.until(b'E').await;
+    assert!(String::from_utf8_lossy(&msgs.last().unwrap().1).contains("57P01"));
+    assert_eq!(count(&srv.store), "Int64(0)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn several_executes_before_one_sync_are_one_transaction() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    assert_eq!(c.query("CREATE TABLE t (id INT PRIMARY KEY)").await.0, None);
+    for binary in [false, true] {
+        for (ids, error, left) in [([1, 2, 3], None, 3), ([4, 4, 5], Some("23505"), 0)] {
+            for id in ids {
+                let sql = format!("INSERT INTO t VALUES ({id}) RETURNING id");
+                bind_and_execute(&mut c, &sql, binary).await;
+                c.send(b'C', b"P\0").await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert_eq!(count(&srv.store), "Int64(0)");
+            }
+            c.send(b'S', b"").await;
+            assert_eq!(c.ready().await, (error.map(String::from), b'I'));
+            assert_eq!(count(&srv.store), format!("Int64({left})"));
+            assert_eq!(c.query("DELETE FROM t").await.0, None);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_starts_before_the_client_sends_anything_else() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    assert_eq!(c.query("CREATE TABLE t (id INT PRIMARY KEY)").await.0, None);
+    bind_and_execute(&mut c, "COPY t FROM STDIN", false).await;
+    c.until(b'G').await;
+    c.send(b'd', b"1\n").await;
+    c.send(b'c', b"").await;
+    c.send(b'S', b"").await;
+    assert_eq!(c.ready().await, (None, b'I'));
+    assert_eq!(count(&srv.store), "Int64(1)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lone_write_is_undone_if_its_rows_cannot_be_encoded() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    assert_eq!(c.query("CREATE TABLE t (id INT PRIMARY KEY)").await.0, None);
+    let sql = "INSERT INTO t VALUES (1) RETURNING 'infinity'::timestamptz";
+    bind_and_execute(&mut c, sql, true).await;
+    c.send(b'S', b"").await;
+    let (code, status) = c.ready().await;
+    assert!(code.is_some());
+    assert_eq!(status, b'I');
+    assert_eq!(count(&srv.store), "Int64(0)");
+
+    // `set_config(.., true)` ends with the statement, whatever the result format.
+    let sql = "INSERT INTO t VALUES (2) RETURNING set_config('lock_timeout', '7s', true)";
+    bind_and_execute(&mut c, sql, true).await;
+    c.send(b'S', b"").await;
+    assert_eq!(c.ready().await, (None, b'I'));
+    c.send(b'Q', b"SHOW lock_timeout\0").await;
+    let row = c.until(b'Z').await.into_iter().find(|m| m.0 == b'D');
+    assert!(!String::from_utf8_lossy(&row.unwrap().1).contains("7s"));
+}
+
+/// Each writer only adds a row to an empty table, so there can never be two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lone_statements_are_serializable_if_that_is_the_default() {
+    let srv = start().await;
+    let (mut a, mut b, mut gate) = (
+        Raw::connect(srv.port).await,
+        Raw::connect(srv.port).await,
+        Raw::connect(srv.port).await,
+    );
+    assert_eq!(gate.query("CREATE TABLE t (id INT)").await.0, None);
+    for c in [&mut a, &mut b] {
+        let sql = "SET default_transaction_isolation = 'serializable'";
+        assert_eq!(c.query(sql).await.0, None);
+    }
+    // Both read the table before they wait for the lock.
+    let insert = "INSERT INTO t SELECT 1 FROM (SELECT count(*) AS n FROM t) c
+        WHERE n = 0 AND pg_advisory_xact_lock(1) IS DISTINCT FROM 'x'";
+    let returning = format!("{insert} RETURNING id");
+    let with = format!("WITH i AS ({returning}) SELECT count(*) FROM i");
+    let explain = format!("EXPLAIN ANALYZE {insert}");
+    let copy = format!("COPY ({with}) TO STDOUT");
+    for sql in [insert, &returning, &with, &explain, &copy] {
+        for form in ["simple", "sync", "binary", "close", "late sync"] {
+            let case = format!("{form}: {sql}");
+            assert_eq!(gate.query("SELECT pg_advisory_lock(1)").await.0, None);
+            for c in [&mut a, &mut b] {
+                if form == "simple" {
+                    c.send(b'Q', format!("{sql}\0").as_bytes()).await;
+                    continue;
+                }
+                bind_and_execute(c, sql, form == "binary").await;
+                if form != "sync" {
+                    c.send(b'C', b"P\0").await;
+                }
+                if form != "late sync" {
+                    c.send(b'S', b"").await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            for c in [&mut a, &mut b] {
+                if form == "late sync" {
+                    c.send(b'S', b"").await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(gate.query("SELECT pg_advisory_unlock(1)").await.0, None);
+            let mut done = [a.ready().await, b.ready().await];
+            done.sort();
+            assert_eq!(count(&srv.store), "Int64(1)", "{case}");
+            assert_eq!(done[0], (None, b'I'), "{case}");
+            assert!(
+                matches!(done[1].0.as_deref(), None | Some("40001")),
+                "{case}"
+            );
+            assert_eq!(done[1].1, b'I', "{case}");
+            assert_eq!(gate.query("DELETE FROM t").await.0, None);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_close_undoes_the_statement_before_it() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    assert_eq!(c.query("CREATE TABLE t (id INT PRIMARY KEY)").await.0, None);
+    for binary in [false, true] {
+        for close in [&b""[..], b"P", b"X\0", b"P\0\0", b"P\xff\0"] {
+            bind_and_execute(&mut c, "INSERT INTO t VALUES (1) RETURNING id", binary).await;
+            c.send(b'C', close).await;
+            c.send(b'S', b"").await;
+            let (code, status) = c.ready().await;
+            assert!(code.is_some(), "{close:?}");
+            assert_eq!(status, b'I');
+            assert_eq!(count(&srv.store), "Int64(0)", "{close:?}");
+        }
+    }
+}
+
+/// A statement that ran again used to queue behind everyone who waited for the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_client_gets_its_turn_at_a_hot_row() {
+    const FORMS: [(&str, bool); 3] = [
+        ("UPDATE t SET v = v + 1 WHERE id = 1 RETURNING v", true),
+        (
+            "WITH u AS (UPDATE t SET v = v + 1 WHERE id = 1 RETURNING v) SELECT v FROM u",
+            false,
+        ),
+        ("UPDATE t SET v = v + 1 WHERE id = 1", false),
+    ];
+    let srv = start().await;
+    let mut a = Raw::connect(srv.port).await;
+    let sql = "CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 0)";
+    assert_eq!(a.query(sql).await.0, None);
+    let gate = Arc::new(tokio::sync::Barrier::new(150));
+    let mut clients = Vec::new();
+    for i in 0..150 {
+        let (mut c, gate) = (Raw::connect(srv.port).await, Arc::clone(&gate));
+        clients.push(tokio::spawn(async move {
+            let (sql, binary) = FORMS[i % FORMS.len()];
+            gate.wait().await;
+            for _ in 0..3 {
+                bind_and_execute(&mut c, sql, binary).await;
+                c.send(b'C', b"P\0").await;
+                c.send(b'S', b"").await;
+                assert_eq!(c.ready().await, (None, b'I'), "{sql}");
+            }
+        }));
+    }
+    for c in clients {
+        c.await.unwrap();
+    }
+    let mut s = Session::new(srv.store.clone(), "main");
+    let res = s.execute_sql("SELECT v FROM t").unwrap();
+    assert_eq!(format!("{:?}", res[0].rows[0][0]), "Int64(450)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_fails_undoes_what_its_query_wrote() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    let sql = "CREATE TABLE t (id INT PRIMARY KEY); SET statement_timeout = '1s'";
+    assert_eq!(c.query(sql).await.0, None);
+    let insert = "WITH i AS (INSERT INTO t VALUES (1) RETURNING id)";
+    let bad_option =
+        format!("COPY ({insert} SELECT id FROM i) TO STDOUT (FORMAT csv, FORCE_QUOTE (x))");
+    // More than the buffers between server and client hold.
+    let long = format!(
+        "COPY ({insert} SELECT '{}' FROM i, generate_series(1, 3000)) TO STDOUT",
+        "x".repeat(10_000)
+    );
+    let good = format!("COPY ({insert} SELECT id FROM i) TO STDOUT");
+    for (sql, pause, code) in [
+        (&bad_option, 50, Some("42P10")),
+        (&long, 1500, Some("57014")),
+        (&good, 50, None),
+    ] {
+        for form in ["simple", "sync", "late sync"] {
+            if form == "simple" {
+                c.send(b'Q', format!("{sql}\0").as_bytes()).await;
+            } else {
+                bind_and_execute(&mut c, sql, false).await;
+                if form == "sync" {
+                    c.send(b'S', b"").await;
+                }
+            }
+            // The timeout is over before the client reads the rows.
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            if form == "late sync" {
+                c.send(b'S', b"").await;
+            }
+            let end = (code.map(String::from), b'I');
+            assert_eq!(c.ready().await, end, "{form}: {sql:.99}");
+            let rows = if code.is_some() {
+                "Int64(0)"
+            } else {
+                "Int64(1)"
+            };
+            assert_eq!(count(&srv.store), rows, "{form}: {sql:.99}");
+            assert_eq!(c.query("DELETE FROM t").await.0, None);
+        }
+    }
+}

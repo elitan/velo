@@ -962,6 +962,45 @@ async fn run_statement(
     }
 }
 
+/// Run a write that commits on its own, but only if all of its rows can be encoded as `formats`.
+fn run_encodable_write(
+    session: &mut Session,
+    ps: &PreparedStmt,
+    params: &[Value],
+    formats: &[i16],
+    told: &[ColumnInfo],
+) -> SqlResult<QueryResult> {
+    let mut row_buf = BytesMut::new();
+    let types = ps.param_types.clone();
+    let check = |s: &Session| ps.check_columns(s, told);
+    session.execute_write_checked(&ps.stmt, params, types, check, |session, qr| {
+        check_columns(&qr.columns)?;
+        formats.iter().try_for_each(|&f| check_format(f))?;
+        let cols = encoded_columns(session, ps, told, qr.columns.clone(), formats);
+        qr.rows.iter().try_for_each(|row| {
+            row_buf.clear();
+            write_data_row_checked(&mut row_buf, row, &cols, formats)
+        })
+    })
+}
+
+/// Binary values are encoded as the types that Describe promised.
+fn encoded_columns(
+    session: &Session,
+    ps: &PreparedStmt,
+    told: &[ColumnInfo],
+    columns: Vec<ColumnInfo>,
+    formats: &[i16],
+) -> Vec<ColumnInfo> {
+    (formats.contains(&1))
+        .then(|| match told {
+            [] => session.describe(&ps.stmt, &ps.param_types),
+            told => told.to_vec(),
+        })
+        .filter(|described| described.len() == columns.len())
+        .unwrap_or(columns)
+}
+
 fn complete(out: &mut BytesMut, tag: &str) -> Affected {
     write_command_complete(out, tag);
     Affected::from_tag(tag)
@@ -1908,6 +1947,24 @@ impl Link {
         }
     }
 
+    /// Does Sync follow, see `sync_follows`? Waits until that is known. The client cannot expect an
+    /// answer in the meantime, because it has not even sent Flush.
+    async fn sync_follows(&mut self) -> Result<bool, Stop> {
+        loop {
+            if let Some(found) = sync_follows(&self.read_buf[self.read_pos..]) {
+                return Ok(found);
+            }
+            let read = tokio::select! {
+                biased;
+                reason = ended(&mut self.revocation, &self.tracker) => return Err(revoked(reason)),
+                read = self.stream.read_buf(&mut self.read_buf) => read?,
+            };
+            if read == 0 {
+                return Err(Stop::Closed);
+            }
+        }
+    }
+
     async fn flush(&mut self) -> Result<(), Stop> {
         if self.out.is_empty() {
             return Ok(());
@@ -1947,6 +2004,35 @@ impl Link {
             write_empty_query(&mut self.out);
         } else {
             write_command_complete(&mut self.out, tag);
+        }
+    }
+}
+
+/// Is Sync the next message in `buf`, apart from Close, which sqlx sends after every Execute?
+/// `None` if that message has not arrived yet. Messages that will fail do not count.
+fn sync_follows(buf: &[u8]) -> Option<bool> {
+    const MAX_LOOKAHEAD: usize = 4096;
+    let mut at = 0;
+    loop {
+        let kind = *buf.get(at)?;
+        if !matches!(kind, b'S' | b'C') {
+            return Some(false);
+        }
+        let len = buf.get(at + 1..at + 5)?;
+        let len = u32::from_be_bytes([len[0], len[1], len[2], len[3]]) as usize;
+        if kind == b'S' {
+            return Some(len == 4);
+        }
+        let body = at + 5;
+        at += 1 + len;
+        if len < 4 || at > MAX_LOOKAHEAD {
+            return Some(false);
+        }
+        let mut close = Fields {
+            buf: buf.get(body..at)?,
+        };
+        if close.close_target().is_err() {
+            return Some(false);
         }
     }
 }
@@ -1999,6 +2085,20 @@ impl<'a> Fields<'a> {
         match self.buf {
             [] => Ok(()),
             _ => Err(protocol_violation("invalid message format")),
+        }
+    }
+
+    /// The whole Close message: whether it is for a statement, not a portal, and the name.
+    fn close_target(&mut self) -> SqlResult<(bool, &'a str)> {
+        let kind = self.bytes(1)?[0];
+        let name = self.text()?;
+        self.end()?;
+        match kind {
+            b'S' => Ok((true, name)),
+            b'P' => Ok((false, name)),
+            other => Err(protocol_violation(format!(
+                "invalid CLOSE message subtype {other}"
+            ))),
         }
     }
 }
@@ -2547,8 +2647,10 @@ impl Connection {
             let is_copy = is_copy(stmt);
             let is_upload = matches!(stmt, Statement::CopyFromStdin { .. });
             // Statements that came before it without a Sync still wait for theirs.
-            let commits = several || is_upload && self.session.tx_status_byte() == b'I';
-            if several && !ends_or_needs_no_transaction(stmt) {
+            let needs_transaction = self.session.needs_transaction(stmt);
+            let commits = several
+                || (is_upload || needs_transaction) && self.session.tx_status_byte() == b'I';
+            if needs_transaction || several && !ends_or_needs_no_transaction(stmt) {
                 self.session.begin_implicit()?;
             }
             let res = match is_copy {
@@ -2818,19 +2920,14 @@ impl Connection {
         let mut msg = Fields {
             buf: &self.link.read_buf[body],
         };
-        let kind = msg.bytes(1)?[0];
-        let name = msg.text()?.to_string();
-        msg.end()?;
-        match (kind, name.as_str()) {
-            (b'S', name) => self.forget_statement(name),
-            (b'P', "") => self.unnamed_portal = None,
-            (b'P', name) => {
-                self.portals.remove(name);
+        match msg.close_target()? {
+            (true, name) => {
+                let name = name.to_string();
+                self.forget_statement(&name);
             }
-            (other, _) => {
-                return Err(protocol_violation(format!(
-                    "invalid CLOSE message subtype {other}"
-                )));
+            (false, "") => self.unnamed_portal = None,
+            (false, name) => {
+                self.portals.remove(name);
             }
         }
         write_close_complete(&mut self.link.out);
@@ -2869,9 +2966,22 @@ impl Connection {
                 return Ok(());
             }
         }
+        // Everything up to the next Sync is one transaction. If that is only this statement, it
+        // commits on its own, and runs again by itself after a lost race (40001).
+        let shares_transaction = match &ps.stmt {
+            stmt if ends_or_needs_no_transaction(stmt) || runs_outside_transactions(stmt) => false,
+            // The client may wait for `CopyInResponse` before it sends anything else.
+            Statement::CopyFromStdin { .. } => true,
+            _ if self.session.tx_status_byte() != b'I' => true,
+            stmt if self.session.needs_transaction(stmt) => true,
+            _ => !self.link.sync_follows().await?,
+        };
+        self.check_revoked()?;
         // Fetching more rows of a portal, as above, is not another call of its query.
         let running = self.link.tracker.begin(ps.tracked.as_ref(), &self.session);
-        let res = self.run_portal(body, &ps, max_rows).await;
+        let res = self
+            .run_portal(body, &ps, max_rows, shares_transaction)
+            .await;
         self.finish(running, ps.tracked.as_ref(), &ps.stmt, res, |done| *done)
             .map(drop)
     }
@@ -2882,6 +2992,7 @@ impl Connection {
         body: Range<usize>,
         ps: &PreparedStmt,
         max_rows: usize,
+        shares_transaction: bool,
     ) -> Result<Affected, Stop> {
         let mut msg = Fields {
             buf: &self.link.read_buf[body],
@@ -2891,13 +3002,7 @@ impl Connection {
             name => self.portals.get_mut(name),
         };
         let portal = portal.ok_or_else(|| undefined_portal(""))?;
-        // Everything up to the next Sync is one transaction. If that is all there is, the
-        // statement can commit on its own, unless its rows could still fail to be encoded.
-        let is_last = self.link.read_buf.get(self.link.read_pos) == Some(&b'S')
-            && !(portal.result_formats.iter().any(|&f| f != 0) && returns_written_rows(&ps.stmt));
-        let needs_none =
-            ends_or_needs_no_transaction(&ps.stmt) || runs_outside_transactions(&ps.stmt);
-        if !is_last && !needs_none {
+        if shares_transaction {
             self.session.begin_implicit()?;
         }
         if let Some(plan) = &ps.fast_plan
@@ -2922,7 +3027,14 @@ impl Connection {
             return Ok(Affected::from_tag(&tag));
         }
         let told = portal.told.as_deref().unwrap_or(&ps.cols);
-        let qr = if told.is_empty() {
+        let formats = &portal.result_formats;
+        let qr = if !shares_transaction
+            && formats.iter().any(|&f| f != 0)
+            && returns_written_rows(&ps.stmt)
+        {
+            let params = portal.params();
+            run_sync(|| run_encodable_write(&mut self.session, ps, &params, formats, told))?
+        } else if told.is_empty() {
             let params = portal.params();
             run_statement(&mut self.session, &ps.stmt, &params, &ps.param_types).await?
         } else {
@@ -2942,15 +3054,9 @@ impl Connection {
         for &format in &portal.result_formats {
             check_format(format)?;
         }
-        // Binary values are encoded as the types that Describe promised.
-        let described = (portal.result_formats.contains(&1))
-            .then(|| match told {
-                [] => self.session.describe(&ps.stmt, &ps.param_types),
-                told => told.to_vec(),
-            })
-            .filter(|d| d.len() == qr.columns.len());
+        let cols = encoded_columns(&self.session, ps, told, qr.columns, formats);
         portal.run = Run::Rows {
-            cols: described.unwrap_or(qr.columns),
+            cols,
             rows: qr.rows.into_iter(),
             tag,
         };
@@ -3290,5 +3396,29 @@ mod tests {
                       VALUES (now(), now(), 7, $1, 9000000000, $2, NULL, 9)";
         let plan = FastPlan::compile(&session, &parse_one(insert).unwrap());
         assert!(matches!(plan, Some(FastPlan::KeylessInsert(_))));
+    }
+
+    #[test]
+    fn sync_is_found_behind_close_however_it_is_split() {
+        let close = b"C\0\0\0\x06P\0";
+        let sync = b"S\0\0\0\x04";
+        for closes in 0..3 {
+            let buf = [close.repeat(closes).as_slice(), sync].concat();
+            for end in 0..buf.len() {
+                assert_eq!(sync_follows(&buf[..end]), None, "{end}");
+            }
+            assert_eq!(sync_follows(&buf), Some(true));
+        }
+        assert_eq!(sync_follows(b"H\0\0\0\x04"), Some(false));
+        assert_eq!(
+            sync_follows(&[close.as_slice(), b"B"].concat()),
+            Some(false)
+        );
+        // Broken messages are left to the main loop, and endless Close messages are not buffered.
+        assert_eq!(sync_follows(b"C\0\0\0\0S"), Some(false));
+        assert_eq!(sync_follows(b"C\x7f\0\0\0"), Some(false));
+        assert_eq!(sync_follows(b"C\0\0\0\x06X\0S\0\0\0\x04"), Some(false));
+        assert_eq!(sync_follows(b"S\0\0\0\x05"), Some(false));
+        assert_eq!(sync_follows(&close.repeat(1000)), Some(false));
     }
 }

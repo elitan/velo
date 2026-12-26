@@ -1,12 +1,13 @@
 //! Statement cancellation: client cancel requests, `statement_timeout`, and `lock_timeout`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use kvist_store::{AdvisoryKey, KvistStore, RowLockGuard, StoreError};
 
+use crate::commit::LockSet;
 use crate::error::{SqlError, SqlResult};
 
 /// Rows processed between two looks at the clock.
@@ -192,14 +193,25 @@ pub(crate) struct Locker<'a> {
     pub branch_id: u64,
     pub owner: u64,
     pub interrupt: &'a Interrupt,
+    /// Locks from an earlier attempt of the running statement that this one has not asked for yet.
+    /// Released before waiting for any other, so a retry causes no deadlock.
+    pub earlier: &'a RefCell<LockSet>,
 }
 
 impl Locker<'_> {
     pub fn lock(&self, key: &[u8]) -> SqlResult<RowLockGuard> {
+        if let Some(guard) = self.try_lock(key) {
+            return Ok(guard);
+        }
+        self.earlier.borrow_mut().clear();
         (self.store).lock_row(self.branch_id, key, self.owner, self.while_waiting())
     }
 
     pub fn lock_advisory(&self, key: &AdvisoryKey, for_tx: bool) -> SqlResult<()> {
+        if self.store.try_advisory_lock(key, self.owner, for_tx) {
+            return Ok(());
+        }
+        self.earlier.borrow_mut().clear();
         (self.store).advisory_lock(key, self.owner, for_tx, self.while_waiting())
     }
 
@@ -212,7 +224,8 @@ impl Locker<'_> {
     }
 
     pub fn try_lock(&self, key: &[u8]) -> Option<RowLockGuard> {
-        self.store.try_lock_row(self.branch_id, key, self.owner)
+        (self.earlier.borrow_mut().remove(key))
+            .or_else(|| self.store.try_lock_row(self.branch_id, key, self.owner))
     }
 }
 

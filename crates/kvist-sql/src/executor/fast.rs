@@ -72,12 +72,46 @@ impl Session {
         *self.param_types.get_mut() = types;
         self.channel_actions.clear();
         self.run_statement(|s| {
-            if s.tx.is_none() && !s.is_as_of_pinned() {
-                // The attempt fails if it gets to see other tables than the check.
-                s.statement.get_mut().cat_ver = Some(s.catalog_version());
-            }
-            check(s)?;
+            s.check_tables(&check)?;
             s.execute_inner(stmt, params)
+        })
+    }
+
+    fn check_tables(&mut self, check: impl Fn(&Session) -> SqlResult<()>) -> SqlResult<()> {
+        if self.tx.is_none() && !self.is_as_of_pinned() {
+            // The attempt fails if it gets to see other tables than the check.
+            self.statement.get_mut().cat_ver = Some(self.catalog_version());
+        }
+        check(self)
+    }
+
+    /// `execute_checked` for a write outside of a transaction block. It only commits if `accept`
+    /// allows the result.
+    pub fn execute_write_checked(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        types: Vec<Option<DataType>>,
+        check: impl Fn(&Session) -> SqlResult<()>,
+        mut accept: impl FnMut(&Session, &QueryResult) -> SqlResult<()>,
+    ) -> SqlResult<QueryResult> {
+        *self.param_types.get_mut() = types;
+        self.channel_actions.clear();
+        self.run_statement(|s| {
+            s.check_tables(&check)?;
+            // What `set_config` in the statement has changed.
+            let (mut local, mut all) = (Vec::new(), Vec::new());
+            let res = s.run_atomic_stmt("sql write", |s| {
+                let res =
+                    (s.execute_inner(stmt, params)).and_then(|qr| accept(s, &qr).map(|()| qr));
+                if let Some(tx) = &mut s.tx {
+                    local = std::mem::take(&mut tx.local_settings);
+                    all = std::mem::take(&mut tx.rollback_settings);
+                }
+                res
+            });
+            s.restore_setting_entries(if res.is_ok() { local } else { all });
+            res
         })
     }
 
@@ -245,7 +279,7 @@ impl Session {
                 let rollback_settings = std::mem::take(&mut tx.rollback_settings);
                 let channel_actions = std::mem::take(&mut tx.channel_actions);
                 let r = started
-                    .and_then(|()| self.commit_state(tx, "sql tx commit", None))
+                    .and_then(|()| self.commit_state(&mut tx, "sql tx commit", None))
                     .map(|staged| ("COMMIT", staged));
                 if r.is_ok() {
                     self.restore_setting_entries(local_settings);
