@@ -6519,15 +6519,7 @@ impl Session {
                         .is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
                 let walked = match &ordered {
                     Some(scan) if !tracks_reads || scan.other.is_none() => self.try_plan(|| {
-                        ordered::run(
-                            scan,
-                            row_view,
-                            &tbl,
-                            alias,
-                            wc,
-                            (params, &self.branch),
-                            &self.interrupt,
-                        )
+                        ordered::run(self, scan, row_view, &tbl, alias, wc, params)
                     })?,
                     _ => None,
                 };
@@ -8859,8 +8851,7 @@ pub(crate) fn index_range(
 }
 
 /// Convert a comparison operand to the type of an indexed column. The flag is `false` if the
-/// column cannot hold the exact value (e.g. `int_col < 1.5`); the result is then rounded, and may
-/// lie on either side of it.
+/// column cannot hold the exact value (e.g. `int_col < 1.5`); the result is then rounded down.
 pub(crate) fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
     match (v, dt) {
         // NaN is greater than all numbers.
@@ -8880,12 +8871,9 @@ pub(crate) fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
                 Err(_) => (Value::Int64(i64::MAX), false),
             })
         }
-        // Like a cast to `REAL`, but values that are out of range become 0 or infinity.
-        (v @ (Value::Int64(_) | Value::Float64(_) | Value::Numeric(_)), DataType::Float4) => {
-            let f = v.as_f64()?.unwrap_or(f64::NAN);
-            let r = (f as f32).to_string().parse().unwrap_or(f);
-            Ok((Value::Float64(r), r == f || f.is_nan()))
-        }
+        // Keys have all digits, and so does what `cmp_sql` compares. The first release did not
+        // round what it stored.
+        (v, DataType::Float4) => Ok((v.as_f64()?.map_or(Value::Null, Value::Float64), true)),
         // Out-of-range integers simply match nothing.
         (v, DataType::Int2 | DataType::Int4) => Ok((v.cast_to(&DataType::Int8)?, true)),
         (Value::Timestamp(us) | Value::LocalTimestamp(us), DataType::Date) => {

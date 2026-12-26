@@ -6,6 +6,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::{code, q, run, sess, store};
+use kvist_sql::parser::parse_one;
 use kvist_sql::{Session, Value};
 use kvist_store::{CommitEvent, KvistStore, RegisterSummary, WriteBatch};
 
@@ -223,11 +224,15 @@ fn clauses(rng: &mut Rng) -> (String, String) {
     (filter, format!("ORDER BY {}", keys.join(", ")))
 }
 
-fn rows(s: &mut Session, sql: &str) -> Vec<String> {
-    let res = s.execute_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
-    (res.last().unwrap().rows.iter())
+fn lines(rows: &[Vec<Value>]) -> Vec<String> {
+    (rows.iter())
         .map(|r| r.iter().map(Value::to_string).collect::<Vec<_>>().join("|"))
         .collect()
+}
+
+fn rows(s: &mut Session, sql: &str) -> Vec<String> {
+    let res = s.execute_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    lines(&res.last().unwrap().rows)
 }
 
 fn page(all: &[String], limit: usize, offset: usize) -> &[String] {
@@ -263,6 +268,106 @@ fn compare(s: &mut Session, rng: &mut Rng, (queries, max_limit): (usize, usize),
             all.swap_remove(at.unwrap_or_else(|| panic!("{sql}: {row}")));
         }
         compare_with_parallel_scans(s, &filter, &order, (limit, offset));
+    }
+}
+
+/// Conditions that fail for some rows.
+const RISKY: &[&str] = &[
+    "10 / b <> 3",
+    "id % (b % 2) = 0",
+    "s::int > 5",
+    "sqrt(f) >= 0",
+];
+/// If one of these is not true for a row, the conditions after it must not look at the row.
+const GUARDS: &[&str] = &[
+    "a = 1",
+    "a > 1",
+    "b <> 0",
+    "b % 2 <> 0",
+    "f >= 0",
+    "n > 0",
+    "s IS NULL",
+    "s = 'none'",
+    "s ~ '^[0-9]+$'",
+    "tz > '2025-01-01 00:00:00+00'",
+    "ts < '2025-01-01 00:00:01'",
+    "d = '2025-01-01'",
+];
+/// Conditions that are not compiled.
+const SLOW: &[&str] = &[
+    "s LIKE 'a%'",
+    "id % 2 = 0",
+    "lower(s) <> 'b'",
+    "coalesce(s, 'a') = 'a'",
+];
+
+/// The rows, or the code of the error. An error does not end the transaction.
+fn try_rows(s: &mut Session, sql: &str) -> Result<Vec<String>, &'static str> {
+    let in_tx = code(s, "SAVEPOINT try") == "ok";
+    let res = match s.execute_sql(sql) {
+        Ok(res) => Ok(lines(&res.last().unwrap().rows)),
+        Err(e) => Err(e.sqlstate()),
+    };
+    if in_tx {
+        run(s, "ROLLBACK TO try; RELEASE try");
+    }
+    res
+}
+
+/// With conditions that can fail, a query with `LIMIT` must give the same rows as without. Only if
+/// that one fails, the limit may be reached before the row that is the reason.
+fn compare_errors(s: &mut Session, rng: &mut Rng, queries: usize, seen: &mut [usize; 3]) {
+    for _ in 0..queries {
+        let mut conds = vec![rng.pick(GUARDS), rng.pick(RISKY)];
+        for more in [GUARDS, SLOW, SLOW] {
+            if rng.one_in(2) {
+                conds.insert(rng.below(conds.len() + 1), rng.pick(more));
+            }
+        }
+        let filter = conds.join(" AND ");
+        let order = format!("{}, id", clauses(rng).1);
+        let max_limit = [3, 30][rng.below(2)];
+        let limit = 1 + rng.below(max_limit);
+        let sql = format!("SELECT * FROM t WHERE {filter} {order}");
+        let all = try_rows(s, &sql);
+        let limited = try_rows(s, &format!("{sql} LIMIT {limit}"));
+        let any = try_rows(s, &format!("SELECT * FROM t WHERE {filter} LIMIT {limit}"));
+        match &all {
+            Ok(all) => {
+                seen[0] += 1;
+                assert_eq!(limited.as_deref(), Ok(page(all, limit, 0)), "{sql} {limit}");
+                let any = any.unwrap_or_else(|e| panic!("{sql} {limit}: {e}"));
+                assert_eq!(any.len(), limit.min(all.len()), "{sql} {limit}");
+                assert!(any.iter().all(|r| all.contains(r)), "{sql} {limit}");
+            }
+            Err(_) => {
+                seen[1] += 1;
+                for e in [&limited, &any]
+                    .into_iter()
+                    .filter_map(|r| r.as_ref().err())
+                {
+                    assert!(
+                        ["22012", "22P02", "2201F"].contains(e),
+                        "{sql} {limit}: {e}"
+                    );
+                }
+                if limited.is_err() && any.is_err() {
+                    continue;
+                }
+                // Row by row, all that match.
+                let ids = rows(s, &format!("SELECT id FROM plain {order}"));
+                let of_row = |id| format!("SELECT * FROM plain WHERE id = {id} AND {filter}");
+                let matching = ids.iter().filter_map(|id| try_rows(s, &of_row(id)).ok());
+                let matching: Vec<String> = matching.flatten().collect();
+                if let Ok(rows) = &limited {
+                    seen[2] += 1;
+                    assert_eq!(rows, page(&matching, limit, 0), "{sql} {limit}");
+                }
+                if let Ok(rows) = &any {
+                    assert!(rows.iter().all(|r| matching.contains(r)), "{sql} {limit}");
+                }
+            }
+        }
     }
 }
 
@@ -347,6 +452,96 @@ fn limited_queries_match_a_full_sort() {
             }
         }
     });
+}
+
+#[test]
+fn limited_queries_fail_only_if_a_full_sort_does() {
+    std::thread::scope(|sc| {
+        for (i, key) in KEYS.iter().enumerate() {
+            sc.spawn(move || {
+                let mut rng = Rng(0xE44 + i as u64);
+                let st = store();
+                let mut s = sess(&st);
+                // Queries that work, that fail, and that only work with the limit.
+                let mut seen = [0; 3];
+                setup(&mut s, &mut rng, key, 200, false);
+                compare_errors(&mut s, &mut rng, 200, &mut seen);
+                for isolation in ["READ COMMITTED", "SERIALIZABLE"] {
+                    run(&mut s, &format!("BEGIN ISOLATION LEVEL {isolation}"));
+                    for n in 0..30 {
+                        for sql in change(&mut rng, n, false) {
+                            run(&mut s, &sql);
+                        }
+                        compare_errors(&mut s, &mut rng, 4, &mut seen);
+                    }
+                    run(&mut s, "ROLLBACK");
+                }
+                assert!(seen[0] > 50 && seen[1] > 50 && seen[2] > 0, "{seen:?}");
+            });
+        }
+    });
+}
+
+/// `NULL AND x` does not need `x`, also if one of the conditions is not compiled.
+#[test]
+fn a_condition_guards_those_after_it() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE settings (id INT8 PRIMARY KEY, kind TEXT, name TEXT, val TEXT, at INT8);
+         INSERT INTO settings SELECT i, CASE WHEN i % 3 = 0 THEN 'num' WHEN i % 3 = 1 THEN 'text' END,
+             'x' || i, CASE WHEN i % 3 = 0 THEN i::text ELSE 'abc' END, -i
+             FROM generate_series(1, 3000) i;
+         CREATE INDEX settings_at ON settings (at)",
+    );
+    let sql = "SELECT id FROM settings
+               WHERE kind = 'num' AND val::int > 5 AND name LIKE 'x%'";
+    for begin in ["SELECT 1", "BEGIN"] {
+        run(&mut s, begin);
+        for (order, step) in [
+            ("", 3),
+            ("ORDER BY id", 3),
+            ("ORDER BY id DESC", -3),
+            ("ORDER BY at DESC", 3),
+            ("ORDER BY at", -3),
+        ] {
+            let first = if step > 0 { 6 } else { 3000 };
+            let expected: Vec<String> = (0..20).map(|i| (first + i * step).to_string()).collect();
+            assert_eq!(
+                rows(&mut s, &format!("{sql} {order} LIMIT 20")),
+                expected,
+                "{begin} {order}"
+            );
+        }
+    }
+}
+
+/// JSON tells `1` from `1.0` in an index, but they are equal.
+#[test]
+fn text_parameters_find_all_values_that_are_equal() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE docs (id INT8 PRIMARY KEY, j JSONB, list JSONB[]);
+         INSERT INTO docs VALUES (1, '{\"a\":1}', '{1}'), (2, '{\"a\":1.0}', '{1.0}'), (3, '{\"a\":2}', '{2}');
+         CREATE INDEX docs_j ON docs (j); CREATE INDEX docs_list ON docs (list)",
+    );
+    for (filter, param) in [("j = $1", "{\"a\": 1}"), ("list = $1", "{1}")] {
+        for end in [
+            "",
+            "LIMIT 20",
+            "ORDER BY id LIMIT 20",
+            "ORDER BY id DESC LIMIT 20",
+        ] {
+            let stmt = parse_one(&format!("SELECT id FROM docs WHERE {filter} {end}")).unwrap();
+            let res = s.execute_stmt(&stmt, &[Value::Text(param.into())]).unwrap();
+            let mut ids: Vec<String> = res.rows.iter().map(|r| r[0].to_string()).collect();
+            ids.sort();
+            assert_eq!(ids, ["1", "2"], "{filter} {end}");
+        }
+    }
 }
 
 /// More rows than one page of entries, and than the scan accepts to filter out.

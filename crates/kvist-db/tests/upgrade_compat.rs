@@ -688,6 +688,55 @@ fn pages_of_tables_with_old_keys_have_the_right_rows() {
     check_pages(&db, "with new keys");
 }
 
+/// The first release did not round what it stored in `REAL` columns.
+#[test]
+fn bounds_find_real_values_with_too_many_digits() {
+    let (_dir, db) = old_database();
+    for sql in [
+        "CREATE TABLE plain (id INT PRIMARY KEY, a INT, f FLOAT8)",
+        "INSERT INTO plain VALUES (1, 1, 0.123456789), (2, 1, 0.12345679), (3, 1, 0.1), (4, 1, 7),
+         (5, 1, -0.123456789), (6, 1, 0.123456781), (7, 1, 0)",
+        "CREATE TABLE indexed (id INT PRIMARY KEY, a INT, f FLOAT8)",
+        "INSERT INTO indexed SELECT * FROM plain",
+        "CREATE INDEX indexed_f ON indexed (f)",
+        "CREATE INDEX indexed_af ON indexed (a, f)",
+    ] {
+        assert_eq!(on(&db, "main", sql), "");
+    }
+    let view = db.store().read_branch("main").unwrap();
+    let mut batch = WriteBatch::new("main");
+    for (key, raw) in view.scan_prefix(TABLES).unwrap() {
+        let mut table: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        if ["plain", "indexed"].contains(&table["name"].as_str().unwrap()) {
+            table["columns"][2]["data_type"] = "Float4".into();
+            batch.put(key, serde_json::to_vec(&table).unwrap());
+        }
+    }
+    db.store().commit(batch).unwrap();
+    for bound in ["0.123456789", "0.12345679", "0.123456781", "-0.123456789"] {
+        for op in ["=", "<", "<=", ">=", ">"] {
+            for value in [bound.to_string(), format!("{bound}::float8")] {
+                for end in [
+                    "ORDER BY f LIMIT 5",
+                    "ORDER BY f DESC LIMIT 5",
+                    "ORDER BY f",
+                ] {
+                    for guard in ["", "a = 1 AND"] {
+                        let [found, expected] = ["indexed", "plain"].map(|t| {
+                            let sql =
+                                format!("SELECT id FROM {t} WHERE {guard} f {op} {value} {end}");
+                            on(&db, "main", &sql)
+                        });
+                        assert_eq!(found, expected, "{guard} f {op} {value} {end}");
+                    }
+                }
+            }
+        }
+    }
+    let sql = "SELECT id FROM indexed WHERE a = 1 AND f >= 0.123456789::float8 ORDER BY f LIMIT 5";
+    assert_eq!(on(&db, "main", sql), "1 2 4");
+}
+
 /// `timestamp` columns used to have the same values as `timestamptz`.
 #[test]
 fn old_timestamps_have_no_time_zone() {

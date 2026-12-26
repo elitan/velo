@@ -196,8 +196,8 @@ fn operand(e: &Expr, dt: &DataType, env: &RowEnv<'_>) -> Option<(Value, bool)> {
     let v = eval_expr(e, env).ok()?;
     let comparable = match (&v, dt) {
         (Value::Null, _) => true,
-        (Value::Text(_), T::Bytea) => false,
-        (Value::Text(_), _) => true,
+        // Values that are equal can have several keys, like the JSON numbers `1` and `1.0`.
+        (Value::Text(_), dt) => is_sortable(dt) && *dt != T::Bytea,
         (
             Value::Int64(_) | Value::Numeric(_),
             T::Int2 | T::Int4 | T::Int8 | T::Numeric | T::Float8,
@@ -431,32 +431,38 @@ fn follow_order(
 
 /// Reads the row of an entry, or `None` if the WHERE clause rejects it.
 struct Filter<'a> {
+    session: &'a Session,
     rows: RowDecoder,
     env: RowEnv<'a>,
-    where_clause: Option<&'a Expr>,
-    /// The compiled condition, the columns it needs, and room for them.
-    compiled: Option<(Vec<CompiledExpr>, Vec<bool>, Vec<Value>)>,
+    conditions: Vec<Condition<'a>>,
+    /// The columns that the conditions need, if that is known.
+    mask: Option<Vec<bool>>,
+    row: Vec<Value>,
+    ctes: CteMap,
 }
 
 impl Filter<'_> {
     fn read(&mut self, raw: &[u8]) -> SqlResult<Option<Vec<Value>>> {
-        let Some(wc) = self.where_clause else {
+        if self.conditions.is_empty() {
             return self.rows.decode(raw).map(Some);
-        };
-        if let Some((preds, mask, row)) = &mut self.compiled {
-            let used = mask.iter().rposition(|&m| m).map_or(0, |i| i + 1);
-            self.rows.decode_into_mask(raw, mask, used, row)?;
-            return matches_all(preds, row)?
-                .then(|| self.rows.decode(raw))
-                .transpose();
         }
-        let row = self.rows.decode(raw)?;
+        if let Some(mask) = &self.mask {
+            let used = mask.iter().rposition(|&m| m).map_or(0, |i| i + 1);
+            (self.rows).decode_into_mask(raw, mask, used, &mut self.row)?;
+        } else {
+            self.row = self.rows.decode(raw)?;
+        }
         let env = RowEnv {
-            values: &row,
+            values: &self.row,
             ..self.env
         };
-        let keep = eval_expr(wc, &env)?.as_bool()? == Some(true);
-        Ok(keep.then_some(row))
+        if !(self.session).all_true(&self.conditions, &env, &self.ctes)? {
+            return Ok(None);
+        }
+        Ok(Some(match self.mask {
+            Some(_) => self.rows.decode(raw)?,
+            None => std::mem::take(&mut self.row),
+        }))
     }
 }
 
@@ -464,7 +470,6 @@ struct Walk<'a> {
     scan: &'a OrderedScan,
     view: &'a dyn KvView,
     filter: Filter<'a>,
-    interrupt: &'a Interrupt,
     rows: Rows,
     seen: usize,
     max_waste: usize,
@@ -495,7 +500,7 @@ impl Walk<'_> {
         let mut group = Vec::new();
         let mut group_at = self.rows.len();
         loop {
-            self.interrupt.check()?;
+            self.filter.session.interrupt.check()?;
             // Do not read what cannot be used before it gives up. Rows may be large.
             let wanted = limit.saturating_sub(self.rows.len()).saturating_add(1);
             let n = page.min((self.max_waste.saturating_sub(self.waste())).saturating_add(wanted));
@@ -634,11 +639,13 @@ fn max_waste(
             (0, vec![(rows, end)])
         }
     };
-    for (lo, hi) in ranges {
-        found += view.kv_rough_size(Some(&lo), hi.as_deref())? as usize;
-    }
     let limit = scan.limit;
     let waste = MIN_WASTE.saturating_add(limit.saturating_mul(WASTE_PER_ROW));
+    // More rows than this make no difference below.
+    let far = waste.saturating_mul(4);
+    for (lo, hi) in ranges {
+        found += rough_size(view, Some(&lo), hi.as_deref(), far)? as usize;
+    }
     Ok(match scan.other {
         Some(_) if found < MIN_FOUND || limit > found / 8 => None,
         Some(_) => Some(waste.min(found / 4)),
@@ -652,15 +659,15 @@ fn max_waste(
 /// wrong order. With `ORDER BY`, the rows are those that come first, but not sorted yet, and rows
 /// that tie with the last one may follow.
 pub(super) fn run(
+    session: &Session,
     scan: &OrderedScan,
     view: &dyn KvView,
     schema: &TableSchema,
     alias: Option<&str>,
     where_clause: Option<&Expr>,
-    (params, branch): (&[Value], &str),
-    interrupt: &Interrupt,
+    params: &[Value],
 ) -> SqlResult<Option<(Rows, bool)>> {
-    let env = RowEnv::empty(params, branch);
+    let env = RowEnv::empty(params, &session.branch);
     let Some(ranges) = scan.ranges(schema, &env) else {
         return Ok(None);
     };
@@ -680,30 +687,37 @@ pub(super) fn run(
     }
 
     let names = column_bindings(schema, alias.unwrap_or(&schema.name));
+    let types = column_types(schema);
     let mut conjuncts = Vec::new();
     if let Some(wc) = where_clause {
         split_and_conjuncts(wc, &mut conjuncts);
     }
-    let compiled: Option<Vec<CompiledExpr>> =
-        (conjuncts.iter().map(|c| compile_expr(c, &names, params))).collect();
-    let compiled = compiled.map(|preds| {
-        let mut mask = vec![false; names.len()];
-        preds.iter().for_each(|p| p.mark_cols(&mut mask));
-        (preds, mask, vec![Value::Null; names.len()])
-    });
+    let conditions: Vec<Condition> = (conjuncts.iter())
+        .map(|e| (compile_expr(e, &names, params), *e))
+        .collect();
+    let mut mask = Some(vec![false; names.len()]);
+    for (compiled, _) in &conditions {
+        mask = mask.zip(compiled.as_ref()).map(|(mut mask, c)| {
+            c.mark_cols(&mut mask);
+            mask
+        });
+    }
     let mut walk = Walk {
         scan,
         view,
         filter: Filter {
+            session,
             rows: RowDecoder::new(schema),
             env: RowEnv {
                 col_names: &names,
+                types: &types,
                 ..env
             },
-            where_clause,
-            compiled,
+            conditions,
+            mask,
+            row: vec![Value::Null; names.len()],
+            ctes: CteMap::new(),
         },
-        interrupt,
         rows: Vec::new(),
         seen: 0,
         max_waste,
@@ -785,9 +799,8 @@ mod tests {
             INSERT INTO t SELECT i, CASE WHEN i <= 1200 OR i > 29900 THEN 7 WHEN i % 2 = 0 THEN 8 ELSE 9 END,
                 i, 'live' FROM generate_series(1, 30000) i;
             CREATE INDEX ON t (author); CREATE INDEX ON t (at)";
-        Session::new(store.clone(), "main")
-            .execute_sql(sql)
-            .unwrap();
+        let mut session = Session::new(store.clone(), "main");
+        session.execute_sql(sql).unwrap();
         let snap = store.read_branch("main").unwrap();
         let table = load_table(&snap, "t").unwrap().unwrap();
         for (filter, limit, base, walks) in [
@@ -823,13 +836,38 @@ mod tests {
             let scan =
                 plan_ordered_scan(&table, None, wc, &q.order_by, Some(limit), &plan).unwrap();
             let view = Counting(&snap, Cell::new(0));
-            let res = run(&scan, &view, &table, None, wc, (&[], "main"), &interrupt).unwrap();
+            let res = run(&session, &scan, &view, &table, None, wc, &[]).unwrap();
             let (case, reads) = (format!("{filter} LIMIT {limit}"), view.1.get());
             assert_eq!(res.is_some(), walks, "{case}");
             assert!(
                 walks || reads <= base / 2,
                 "{case}: {reads} rows for nothing"
             );
+        }
+    }
+    /// What is only staged counts as well.
+    #[test]
+    fn a_table_is_walked_before_it_is_committed() {
+        let store = KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut s = Session::new(store, "main");
+        let sql = "BEGIN ISOLATION LEVEL SERIALIZABLE;
+            CREATE TABLE t (id INT8 PRIMARY KEY, at INT8); CREATE INDEX ON t (at);
+            INSERT INTO t SELECT i, i FROM generate_series(1, 20000) i";
+        s.execute_sql(sql).unwrap();
+        for (order, first) in [("at", 1), ("at DESC", 20_000)] {
+            let read = |s: &Session| s.tx.as_ref().unwrap().read_keys.take().len();
+            read(&s);
+            let sql = format!("SELECT id FROM t ORDER BY {order} LIMIT 20");
+            let rows = s.execute_sql(&sql).unwrap().remove(0).rows;
+            assert_eq!((rows.len(), &rows[0][0]), (20, &Value::Int64(first)));
+            // A scan of the whole table looks up no rows.
+            assert!((20..=21).contains(&read(&s)), "{order}");
         }
     }
 }
