@@ -56,9 +56,7 @@ impl Session {
     pub fn visible_catalog_version(&self) -> u64 {
         match &self.tx {
             Some(tx) => tx.cat_ver,
-            None => {
-                (self.statement.borrow().cat_ver).unwrap_or_else(|| self.store.catalog_version())
-            }
+            None => (self.statement.borrow().cat_ver).unwrap_or_else(|| self.catalog_version()),
         }
     }
 
@@ -73,21 +71,20 @@ impl Session {
     ) -> SqlResult<QueryResult> {
         *self.param_types.get_mut() = types;
         self.channel_actions.clear();
-        let result = self.run_statement(|s| {
+        self.run_statement(|s| {
             if s.tx.is_none() && !s.is_as_of_pinned() {
                 // The attempt fails if it gets to see other tables than the check.
-                s.statement.get_mut().cat_ver = Some(s.store.catalog_version());
+                s.statement.get_mut().cat_ver = Some(s.catalog_version());
             }
             check(s)?;
             s.execute_inner(stmt, params)
-        })?;
-        self.on_own_branch(result)
+        })
     }
 
     /// Let an open `READ COMMITTED` transaction see schema changes that its next statement will
     /// see, so that the columns described before that statement match its result.
     pub fn refresh_catalog(&mut self) {
-        if (self.tx.as_ref()).is_some_and(|tx| tx.cat_ver != self.store.catalog_version()) {
+        if (self.tx.as_ref()).is_some_and(|tx| tx.cat_ver != self.catalog_version()) {
             // If this fails, so will the statement, and it reports the error.
             let _ = self.refresh_read_committed();
         }
@@ -127,8 +124,8 @@ impl Session {
             },
         };
         // Checked last: a reader never sees a new schema's rows with the old version.
-        let row = (self.store.catalog_version() == catalog_ver).then_some(row);
-        self.on_own_branch(row)
+        let row = (self.catalog_version() == catalog_ver).then_some(row);
+        self.on_own_branch(Ok(row))
     }
 
     /// Lock a row for the next `fast_update`. Returns what to wait for if it is taken.
@@ -203,7 +200,7 @@ impl Session {
         table: &CompiledFor<'_>,
         make_row: impl Fn(&Self) -> SqlResult<Option<Option<(Vec<u8>, Vec<u8>, &'static str)>>>,
     ) -> SqlResult<Option<u64>> {
-        let n = self.run_statement(|s| {
+        self.run_statement(|s| {
             let cat_ver = match &mut s.tx {
                 Some(tx) => {
                     tx.used = true;
@@ -228,8 +225,7 @@ impl Session {
             };
             s.commit_or_stage(wb, effects)?;
             Ok(Some(1))
-        })?;
-        self.on_own_branch(n)
+        })
     }
 
     /// `COMMIT`, but without waiting for the disk: the client may only be told about the success
@@ -263,8 +259,7 @@ impl Session {
         };
         self.interrupt.finish();
         self.store.advisory_unlock_xact(self.lock_owner, &[]);
-        let done = res?;
-        self.on_own_branch(done)
+        self.on_own_branch(res)
     }
 
     /// May `stage_commit` keep its thread for longer than a few small writes take?

@@ -18,7 +18,9 @@ use crate::btree::{
     collect_reachable_pages, read_meta_blob,
 };
 use crate::cache::{FxHashMap, PageCache};
-use crate::dag::{BranchInfo, CommitId, CommitNode, DagState, MergeStrategy, SnapshotInfo};
+use crate::dag::{
+    BranchInfo, CatalogVersion, CommitId, CommitNode, DagState, MergeStrategy, SnapshotInfo,
+};
 use crate::error::{Result, StoreError};
 use crate::flush::Flusher;
 use crate::gc::{GcState, PageRefs, Pages, Prune, Pruned};
@@ -453,8 +455,6 @@ struct StoreShared {
     history_retention_ms: AtomicU64,
     /// Serialized write/checkpoint coordinator.
     write_state: Mutex<WriteState>,
-    /// Monotonic version bumped on any catalog/DDL write, branch reset/restore, or merge.
-    catalog_version: AtomicU64,
     /// Lock-free cached B+Tree root PageId for `"main"` (1ns Acquire read, zero RwLock contention!).
     main_root_page: AtomicU64,
     /// 64-shard per-row lock table for `READ COMMITTED` EvalPlanQual concurrency.
@@ -657,10 +657,6 @@ impl StoreShared {
             KvOp::Put { key, .. } | KvOp::Delete { key } => is_schema_key(key),
         });
         let mut dag = self.dag.write();
-        if touches_schema {
-            // Together with the new head: a reader must never see one without the other.
-            self.catalog_version.fetch_add(1, Ordering::Release);
-        }
         let cid = dag.add_commit(
             Some(head),
             second_parent,
@@ -670,6 +666,10 @@ impl StoreShared {
         );
         if let Some(b) = dag.branches.get_mut(branch) {
             b.head = cid;
+            if touches_schema {
+                // Before anyone can see the new head: they must never use it with the old version.
+                b.catalog.bump();
+            }
         }
         self.sync_main_root(&dag);
         ws.superblock.commit_seq = cid.0;
@@ -764,6 +764,7 @@ impl StoreShared {
                         head,
                         created_at_ms: *timestamp_ms,
                         id,
+                        catalog: CatalogVersion::default(),
                     },
                 );
                 Ok(Some(head))
@@ -790,8 +791,8 @@ impl StoreShared {
                     .get_mut(name)
                     .ok_or_else(|| StoreError::BranchNotFound(name.clone()))?;
                 b.head = *to_commit;
+                b.catalog.bump();
                 self.sequences.lock().remove(name);
-                self.catalog_version.fetch_add(1, Ordering::Release);
                 Ok(Some(*to_commit))
             }
             WalOp::CreateSnapshot {
@@ -833,8 +834,8 @@ impl StoreShared {
                     .get_mut(target_branch)
                     .ok_or_else(|| StoreError::BranchNotFound(target_branch.clone()))?;
                 b.head = snap_commit;
+                b.catalog.bump();
                 self.sequences.lock().remove(target_branch);
-                self.catalog_version.fetch_add(1, Ordering::Release);
                 Ok(Some(snap_commit))
             }
             WalOp::MergeBranch {
@@ -880,9 +881,10 @@ impl StoreShared {
                     *timestamp_ms,
                     format!("merge {source} into {target}"),
                 );
-                dag.branches.get_mut(target).unwrap().head = cid;
+                let b = dag.branches.get_mut(target).unwrap();
+                b.head = cid;
+                b.catalog.bump();
                 ws.superblock.commit_seq = cid.0;
-                self.catalog_version.fetch_add(1, Ordering::Release);
                 Ok(Some(cid))
             }
             WalOp::PublishBranchRoot {
@@ -909,6 +911,7 @@ impl StoreShared {
                             head: cid,
                             created_at_ms: *timestamp_ms,
                             id,
+                            catalog: CatalogVersion::default(),
                         },
                     );
                     cid
@@ -917,12 +920,13 @@ impl StoreShared {
                     let parent = if *keep_parent { Some(old_head) } else { None };
                     let cid =
                         dag.add_commit(parent, None, src_root, *timestamp_ms, message.clone());
-                    dag.branches.get_mut(target).unwrap().head = cid;
+                    let b = dag.branches.get_mut(target).unwrap();
+                    b.head = cid;
+                    b.catalog.bump();
                     cid
                 };
                 self.sequences.lock().remove(target);
                 ws.superblock.commit_seq = cid.0;
-                self.catalog_version.fetch_add(1, Ordering::Release);
                 Ok(Some(cid))
             }
             WalOp::RestoreCommit {
@@ -934,7 +938,6 @@ impl StoreShared {
                 let cid = dag.add_restore(branch, *commit, *timestamp_ms, message.clone())?;
                 self.sequences.lock().remove(branch);
                 ws.superblock.commit_seq = cid.0;
-                self.catalog_version.fetch_add(1, Ordering::Release);
                 Ok(Some(cid))
             }
         };
@@ -1805,7 +1808,6 @@ impl KvistStore {
             point_reads: PointReads(Default::default()),
             gc_lock: RwLock::default(),
             write_state: Mutex::new(ws),
-            catalog_version: AtomicU64::new(1),
             main_root_page: AtomicU64::new(init_main_root),
             locks: Arc::new(LockTable::new()),
             implicit_rowid_seq: AtomicU64::new(0),
@@ -2041,12 +2043,12 @@ impl KvistStore {
         self.shared.pin(&dag, head)
     }
 
-    /// Snapshot of the branch head plus the exact `catalog_version` it corresponds to.
+    /// Snapshot of the branch head plus the exact catalog version it corresponds to.
     pub fn read_branch_versioned(&self, branch: &str) -> Result<(ReadSnapshot, u64)> {
         // Writers bump the version while holding the DAG lock exclusively.
         let dag = self.shared.dag.read();
-        let head = dag.branch(branch)?.head;
-        Ok((self.shared.pin(&dag, head)?, self.catalog_version()))
+        let b = dag.branch(branch)?;
+        Ok((self.shared.pin(&dag, b.head)?, b.catalog.get()))
     }
 
     pub fn read_commit(&self, commit: CommitId) -> Result<ReadSnapshot> {
@@ -2861,9 +2863,8 @@ impl KvistStore {
 
     // ---- Introspection, Checkpointing & Epoch GC ----
 
-    #[inline]
-    pub fn catalog_version(&self) -> u64 {
-        self.shared.catalog_version.load(Ordering::Acquire)
+    pub fn branch_info(&self, branch: &str) -> Option<BranchInfo> {
+        self.shared.dag.read().branches.get(branch).cloned()
     }
 
     pub fn list_branches(&self) -> Vec<BranchInfo> {

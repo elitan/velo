@@ -985,7 +985,7 @@ impl Session {
         known: &[Option<DataType>],
     ) -> SqlResult<Vec<Option<DataType>>> {
         let params = RefCell::new(known.to_vec());
-        self.visit_statement(stmt, &params, false)?;
+        self.on_own_branch(self.visit_statement(stmt, &params, false))?;
         Ok(params.into_inner())
     }
 

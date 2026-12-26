@@ -7,6 +7,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use common::*;
+use kvist_sql::{Session, SqlResult, parse_one};
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -434,4 +435,251 @@ fn retried_statements_apply_their_writes_once() {
     });
     assert_eq!(q(&mut a, "SELECT a.n, b.n FROM a, b"), "11|2");
     assert_eq!(q(&mut a, "SELECT x FROM log ORDER BY x"), "0;1");
+}
+
+/// One schema version for all branches used to make agents that run migrations starve the long
+/// writes of everyone else.
+#[test]
+fn ddl_only_restarts_statements_on_its_own_branch() {
+    // Every attempt takes new numbers for `k`.
+    let writes = [
+        (
+            "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = 5",
+            1,
+        ),
+        (
+            "WITH x AS (UPDATE t SET n = 5 RETURNING id) INSERT INTO t (id) SELECT id + 10 FROM x",
+            3,
+        ),
+    ];
+    for (write, numbers) in writes {
+        for (ddl_branch, attempts) in [("b", 1), ("main", 2)] {
+            let st = store();
+            let (mut a, mut b) = (sess(&st), sess(&st));
+            run(
+                &mut a,
+                "CREATE TABLE t (id INT PRIMARY KEY, n INT, k SERIAL);
+                 INSERT INTO t (id) VALUES (1), (2), (3);
+                 BEGIN; SELECT * FROM t WHERE id = 1 FOR UPDATE;",
+            );
+            st.create_branch("b", "main").unwrap();
+            let mut ddl = Session::new(st.clone(), ddl_branch);
+            std::thread::scope(|sc| {
+                let other = sc.spawn(move || run(&mut b, write));
+                sleep(ms(100));
+                assert!(!other.is_finished());
+                for i in 0..3 {
+                    run(&mut ddl, &format!("CREATE TABLE m{i} (id INT)"));
+                }
+                run(&mut a, "COMMIT");
+                other.join().unwrap();
+            });
+            let next = (3 + attempts * numbers + 1).to_string();
+            let case = format!("{write}, DDL on {ddl_branch}");
+            assert_eq!(
+                q(&mut a, "INSERT INTO t (id) VALUES (99) RETURNING k"),
+                next,
+                "{case}"
+            );
+            assert_eq!(q(&mut a, "SELECT n FROM t WHERE id = 1"), "5", "{case}");
+        }
+    }
+}
+
+#[test]
+fn sessions_notice_a_new_branch_with_the_same_name() {
+    let st = store();
+    run(&mut sess(&st), "CREATE TABLE t (id INT PRIMARY KEY)");
+    // Made before its branch, so it cannot know which one it belongs to.
+    let mut early = Session::new(st.clone(), "b");
+    assert_ne!(code(&mut early, "SELECT * FROM t"), "ok");
+    st.create_branch("b", "main").unwrap();
+    let mut old = Session::new(st.clone(), "b");
+    for s in [&mut early, &mut old] {
+        assert_eq!(q(s, "SELECT * FROM t WHERE id = 1"), "");
+    }
+    st.delete_branch("b").unwrap();
+    run(
+        &mut sess(&st),
+        "ALTER TABLE t ADD COLUMN v INT DEFAULT 7; INSERT INTO t VALUES (1, 7)",
+    );
+    st.create_branch("b", "main").unwrap();
+    for sql in [
+        "SELECT * FROM t WHERE id = 1",
+        "SELECT * FROM t",
+        "SELECT * FROM t FOR UPDATE",
+        "INSERT INTO t VALUES (2)",
+        "UPDATE t SET id = 3 WHERE id = 1",
+        "DELETE FROM t",
+        "WITH x AS (DELETE FROM t RETURNING id) SELECT count(*) FROM x",
+        "ALTER TABLE t ADD COLUMN w INT",
+        "BEGIN; SELECT * FROM t",
+    ] {
+        // Not 40001: a client would try that again forever.
+        assert_eq!(code(&mut old, sql), "3D000", "{sql}");
+    }
+    assert_eq!(q(&mut early, "SELECT * FROM t WHERE id = 1"), "1|7");
+}
+
+/// Whether the session knows the schemas already or not, and also if they do not fit the new branch.
+#[test]
+fn everything_on_a_deleted_or_replaced_branch_gives_3d000() {
+    let copy_in = |s: &mut Session, sql: &str| -> SqlResult<()> {
+        let mut copy = s.begin_copy_in(&parse_one(sql)?)?;
+        copy.push(b"5\n");
+        copy.finish();
+        s.copy_rows(&mut copy).map(drop)
+    };
+    let copy_out = |s: &mut Session, sql: &str| s.begin_copy_out(&parse_one(sql)?).map(drop);
+    let parameters =
+        |s: &mut Session, sql: &str| s.parameter_types(&parse_one(sql)?, &[None]).map(drop);
+    let run_sql = |s: &mut Session, sql: &str| s.execute_sql(sql).map(drop);
+    type Op<'a> = &'a dyn Fn(&mut Session, &str) -> SqlResult<()>;
+    let ops: [(&str, Op, &str); 17] = [
+        ("", &run_sql, "SELECT * FROM t WHERE id = 1"),
+        ("", &run_sql, "SELECT * FROM t"),
+        ("", &run_sql, "SELECT count(*) FROM t WHERE id > 0"),
+        (
+            "",
+            &run_sql,
+            "SELECT * FROM t ORDER BY id LIMIT 1 FOR UPDATE",
+        ),
+        ("", &run_sql, "SELECT * FROM only_old"),
+        ("", &run_sql, "SELECT 1 / (id - 1) FROM t"),
+        ("", &run_sql, "INSERT INTO t VALUES (1)"),
+        ("", &run_sql, "UPDATE t SET id = id + 1"),
+        ("", &run_sql, "UPDATE t SET id = 3 WHERE id = 1"),
+        ("", &run_sql, "DELETE FROM t WHERE id = 1"),
+        ("", &run_sql, "ALTER TABLE t ADD COLUMN v INT"),
+        ("", &run_sql, "BEGIN"),
+        (
+            "BEGIN; INSERT INTO t VALUES (8)",
+            &run_sql,
+            "SELECT * FROM t WHERE id = 1",
+        ),
+        ("BEGIN; INSERT INTO t VALUES (9)", &run_sql, "COMMIT"),
+        ("", &copy_in, "COPY only_old FROM STDIN"),
+        ("", &copy_out, "COPY t TO STDOUT"),
+        ("", &parameters, "SELECT * FROM only_old WHERE id = $1"),
+    ];
+    for replaced in [false, true] {
+        for knows_schemas in [false, true] {
+            let st = store();
+            let mut main = sess(&st);
+            run(
+                &mut main,
+                "CREATE TABLE t (id INT PRIMARY KEY); CREATE TABLE only_old (id INT)",
+            );
+            st.create_branch("b", "main").unwrap();
+            let mut sessions = ops.map(|(before, ..)| {
+                let mut s = Session::new(st.clone(), "b");
+                run(&mut s, "SET lock_timeout = '5s'");
+                if knows_schemas {
+                    run(&mut s, "SELECT * FROM t; SELECT * FROM only_old");
+                }
+                run(&mut s, before);
+                s
+            });
+            // The rows of the new branch have more columns than the sessions know.
+            run(
+                &mut main,
+                "DROP TABLE only_old; ALTER TABLE t ADD COLUMN v INT; INSERT INTO t VALUES (1, 7)",
+            );
+            st.delete_branch("b").unwrap();
+            if replaced {
+                st.create_branch("b", "main").unwrap();
+            }
+            for (s, (_, op, sql)) in sessions.iter_mut().zip(&ops) {
+                let what = format!("{sql}, replaced: {replaced}, knows schemas: {knows_schemas}");
+                let e = op(s, sql).expect_err(&what);
+                assert_eq!(e.sqlstate(), "3D000", "{what}: {e}");
+            }
+            if replaced {
+                let mut new = Session::new(st.clone(), "b");
+                assert_eq!(q(&mut new, "SELECT * FROM t"), "1|7");
+            }
+        }
+    }
+}
+
+/// Migrations and writes on three branches at once, while a fourth one is replaced all the time.
+#[test]
+fn concurrent_ddl_and_writes_on_several_branches() {
+    let st = store();
+    run(
+        &mut sess(&st),
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT); CREATE INDEX t_n ON t (n);
+         INSERT INTO t SELECT g, 0 FROM generate_series(1, 50) g;",
+    );
+    let branches = ["main", "a", "b"];
+    for b in ["a", "b", "scratch"] {
+        st.create_branch(b, "main").unwrap();
+    }
+    std::thread::scope(|sc| {
+        for b in branches {
+            let session = || Session::new(st.clone(), b);
+            for sql in [
+                "UPDATE t SET n = n + 1",
+                "WITH x AS (UPDATE t SET n = n + 1 RETURNING id) SELECT count(*) FROM x",
+            ] {
+                let mut s = session();
+                sc.spawn(move || (0..30).for_each(|_| run(&mut s, sql)));
+            }
+            let (mut ddl, mut reader) = (session(), session());
+            sc.spawn(move || {
+                for i in 0..15 {
+                    run(
+                        &mut ddl,
+                        &format!("ALTER TABLE t ADD COLUMN c{i} INT DEFAULT {i}"),
+                    );
+                    // Another session of the same branch must see it at once.
+                    let col = format!("SELECT c{i} FROM t WHERE id = 3");
+                    assert_eq!(q(&mut reader, &col), i.to_string());
+                    if i % 2 == 0 {
+                        run(&mut ddl, &format!("ALTER TABLE t DROP COLUMN c{i}"));
+                        assert_eq!(code(&mut reader, &col), "42703");
+                    }
+                }
+            });
+        }
+        let st = &st;
+        sc.spawn(move || {
+            let mut s = Session::new(st.clone(), "scratch");
+            for i in 0..40 {
+                run(
+                    &mut s,
+                    &format!("ALTER TABLE t ADD COLUMN s{i} INT DEFAULT {i}"),
+                );
+                let own = format!("SELECT s{i} FROM t WHERE id = 3");
+                assert_eq!(q(&mut s, &own), i.to_string());
+                if i % 4 == 0 {
+                    st.delete_branch("scratch").unwrap();
+                    st.create_branch("scratch", "a").unwrap();
+                    assert_ne!(code(&mut s, &own), "ok");
+                    s = Session::new(st.clone(), "scratch");
+                } else {
+                    st.reset_branch_to_branch("scratch", "a").unwrap();
+                }
+                assert_eq!(code(&mut s, &own), "42703");
+            }
+        });
+    });
+    for b in branches {
+        let mut s = Session::new(st.clone(), b);
+        assert_eq!(
+            q(&mut s, "SELECT count(*), min(n), max(n) FROM t"),
+            "50|60|60",
+            "{b}"
+        );
+        assert_eq!(
+            q(&mut s, "SELECT count(*) FROM t WHERE n = 60"),
+            "50",
+            "{b}"
+        );
+        assert_eq!(
+            q(&mut s, "SELECT * FROM t WHERE id = 3"),
+            "3|60|1|3|5|7|9|11|13",
+            "{b}"
+        );
+    }
 }

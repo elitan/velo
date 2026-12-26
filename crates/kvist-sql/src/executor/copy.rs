@@ -201,7 +201,8 @@ impl Session {
             return Err(SqlError::internal("not a COPY FROM statement"));
         };
         self.check_not_aborted()?;
-        let found = self.copy_table(schema.as_deref(), table, "to")?;
+        let found = self.copy_table(schema.as_deref(), table, "to");
+        let found = self.on_own_branch(found)?;
         if self.is_as_of_pinned() || self.is_read_only_tx() {
             return Err(SqlError::Pg {
                 code: "25006",
@@ -239,7 +240,6 @@ impl Session {
         if !copy.reader.records().0.is_empty() {
             rows = self.run_statement(|s| s.insert_copied(copy))?;
             copy.reader.clear();
-            rows = self.on_own_branch(rows)?;
         }
         copy.failed.take().map_or(Ok(rows), Err)
     }
