@@ -1,10 +1,26 @@
 //! Whether a statement uses the `ctid` system column. Hardly any does, and scans are faster
 //! without it. Every `match` names all fields, so that new syntax cannot be forgotten here.
 
+use std::collections::BTreeSet;
+
 use crate::ast::*;
 
+/// Where a statement or a query uses `ctid`.
+#[derive(Clone, Default)]
+pub(crate) struct CtidUse {
+    pub(crate) anywhere: bool,
+    /// The tables it could be of, by the lower-case names they have in the query.
+    tables: BTreeSet<String>,
+}
+
+impl CtidUse {
+    pub(crate) fn may_be_of(&self, table: &str) -> bool {
+        !self.tables.is_empty() && self.tables.contains(&table.to_ascii_lowercase())
+    }
+}
+
 /// Views are not included: they need their own check.
-pub(crate) fn statement_uses_ctid(stmt: &Statement) -> bool {
+pub(crate) fn statement_uses_ctid(stmt: &Statement) -> CtidUse {
     let mut f = Finder::default();
     match stmt {
         Statement::Query(q) => f.query(q),
@@ -17,7 +33,7 @@ pub(crate) fn statement_uses_ctid(stmt: &Statement) -> bool {
     f.found
 }
 
-pub(crate) fn query_uses_ctid(query: &Query) -> bool {
+pub(crate) fn query_uses_ctid(query: &Query) -> CtidUse {
     let mut f = Finder::default();
     f.query(query);
     f.found
@@ -29,7 +45,9 @@ fn is_ctid(name: &str) -> bool {
 
 #[derive(Default)]
 struct Finder<'a> {
-    found: bool,
+    found: CtidUse,
+    /// The names of the tables of the `SELECT` and of those around it.
+    tables: Vec<&'a str>,
     /// The `WITH` queries in scope, and whether they have a column of their own called `ctid`.
     /// The last one with a name hides the others.
     named: Vec<(&'a str, bool)>,
@@ -58,9 +76,14 @@ impl<'a> Finder<'a> {
             _ => true,
         };
         let outer = std::mem::replace(&mut self.shadowed, shadowed);
+        let outer_tables = self.tables.len();
+        if let SetExpr::Select(s) = body {
+            self.add_tables(&s.from, &s.joins);
+        }
         self.order_by(order_by);
         self.exprs(limit);
         self.exprs(offset);
+        self.tables.truncate(outer_tables);
         self.shadowed = outer;
         self.named.truncate(in_scope);
     }
@@ -133,12 +156,15 @@ impl<'a> Finder<'a> {
         } = s;
         let shadowed = self.is_shadowed(from, joins);
         let outer = std::mem::replace(&mut self.shadowed, shadowed);
+        let outer_tables = self.tables.len();
+        self.add_tables(from, joins);
         self.exprs(distinct_on);
         self.items(projection);
         self.tables(from, joins);
         self.exprs(where_clause);
         self.exprs(group_by);
         self.exprs(having);
+        self.tables.truncate(outer_tables);
         self.shadowed = outer;
     }
 
@@ -190,8 +216,8 @@ impl<'a> Finder<'a> {
             with,
             recursive,
             schema: _,
-            table: _,
-            alias: _,
+            table,
+            alias,
             assignments,
             from,
             from_joins,
@@ -200,10 +226,14 @@ impl<'a> Finder<'a> {
         } = u;
         let in_scope = self.named.len();
         self.with(with, *recursive);
+        let outer_tables = self.tables.len();
+        self.tables.push(alias.as_ref().unwrap_or(table));
+        self.add_tables(from, from_joins);
         self.exprs(assignments.iter().map(|(_, e)| e));
         self.tables(from, from_joins);
         self.exprs(where_clause);
         self.items(returning);
+        self.tables.truncate(outer_tables);
         self.named.truncate(in_scope);
     }
 
@@ -212,8 +242,8 @@ impl<'a> Finder<'a> {
             with,
             recursive,
             schema: _,
-            table: _,
-            alias: _,
+            table,
+            alias,
             using,
             using_joins,
             where_clause,
@@ -221,10 +251,37 @@ impl<'a> Finder<'a> {
         } = d;
         let in_scope = self.named.len();
         self.with(with, *recursive);
+        let outer_tables = self.tables.len();
+        self.tables.push(alias.as_ref().unwrap_or(table));
+        self.add_tables(using, using_joins);
         self.tables(using, using_joins);
         self.exprs(where_clause);
         self.items(returning);
+        self.tables.truncate(outer_tables);
         self.named.truncate(in_scope);
+    }
+
+    /// Bring the names of these tables into scope.
+    fn add_tables(&mut self, from: &'a [TableFactor], joins: &'a [Join]) {
+        for t in from.iter().chain(joins.iter().map(|j| &j.right)) {
+            match t {
+                TableFactor::Table { name, alias, .. } => {
+                    self.tables.push(alias.as_ref().unwrap_or(name));
+                }
+                // `(a JOIN b ON ..)`
+                t => {
+                    if let Some((from, joins)) = t.as_joins() {
+                        self.add_tables(from, joins);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `ctid` without the name of a table.
+    fn found_plain(&mut self) {
+        self.found.anywhere = true;
+        (self.found.tables).extend(self.tables.iter().map(|t| t.to_ascii_lowercase()));
     }
 
     fn tables(&mut self, from: &'a [TableFactor], joins: &'a [Join]) {
@@ -238,7 +295,9 @@ impl<'a> Finder<'a> {
         {
             self.table(right);
             self.exprs(on);
-            self.found |= using.iter().any(|c| is_ctid(c));
+            if using.iter().any(|c| is_ctid(c)) {
+                self.found_plain();
+            }
         }
     }
 
@@ -324,8 +383,19 @@ impl<'a> Finder<'a> {
 
     fn expr(&mut self, e: &'a Expr) {
         match e {
-            Expr::Identifier(name) => self.found |= !self.shadowed && is_ctid(name),
-            Expr::CompoundIdent(parts) => self.found |= parts.last().is_some_and(|c| is_ctid(c)),
+            Expr::Identifier(name) => {
+                if !self.shadowed && is_ctid(name) {
+                    self.found_plain();
+                }
+            }
+            Expr::CompoundIdent(parts) => {
+                if let [.., table, name] = &parts[..]
+                    && is_ctid(name)
+                {
+                    self.found.anywhere = true;
+                    self.found.tables.insert(table.to_ascii_lowercase());
+                }
+            }
             Expr::Literal(_) | Expr::Param(_) | Expr::Wildcard | Expr::Default => {}
             Expr::Binary { left, op: _, right } => {
                 self.expr(left);
