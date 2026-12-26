@@ -55,6 +55,8 @@ export interface KvistLiveOptions<TTx, TAuth = unknown> {
    * How many live queries may run at the same time on one branch so that a page loads faster.
    * Default: just under half of the connection pool, at most 8. Never more than the pool size minus
    * two. The adapter must know that size, otherwise each page loads one query after the other.
+   * With `1`, pages use the pool as if there were no parallel loads. Handlers that need more
+   * connections than `trx`, or never finish, can fill the pool sooner with a higher number.
    */
   maxParallelLoads?: number;
   /** Optional default auth extractor if not passed per-session. */
@@ -96,6 +98,8 @@ interface SharedSubscription<TTx, TAuth> {
   bindings: Map<string, SubscriberBinding>; // `${subscriber.id}:${subKey}` -> binding
   lastState?: EvaluatedState;
   inFlight?: Promise<EvaluatedState>;
+  /** The pages that wait for `inFlight`. */
+  inFlightPages: Set<unknown>;
 }
 
 function isWanted(shared: { bindings: Map<string, SubscriberBinding> }): boolean {
@@ -527,6 +531,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
         branch,
         pinnedCommit,
         bindings: new Map(),
+        inFlightPages: new Set(),
       };
       this.sharedSubs.set(dedupKey, shared);
       this.byKvistSubId.set(kvistSubId, shared);
@@ -564,7 +569,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       if (shared.lastState && snapshotCommit === null) {
         state = shared.lastState;
       } else if (shared.inFlight && snapshotCommit === null) {
-        branchState.loads.join(params.subscriber.id, shared);
+        branchState.loads.join(params.subscriber.id, shared.inFlightPages);
         state = await shared.inFlight;
       } else {
         const evalCommit = pinnedCommit ?? snapshotCommit;
@@ -573,13 +578,15 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
         // If a concurrent commit invalidated the ReadSet before registration, schedule a branch-wide
         // follow-up batch at `staleHead` so the subscription never stays permanently stale.
         const allowStaleRetry = snapshotCommit === null;
+        const pages = new Set<unknown>([params.subscriber.id]);
+        shared.inFlightPages = pages;
         const p = this.evaluateSharedInner(
           shared,
           evalCommit,
           pinnedCommit === null,
           0,
           allowStaleRetry,
-          params.subscriber.id,
+          pages,
         ).then((r) => {
           if (
             !allowStaleRetry &&
@@ -925,8 +932,8 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     registerReadSet: boolean,
     retryDepth: number,
     allowStaleRetry: boolean,
-    /** Who waits for this: the queries that one page loads share its turns in the `LoadGate`. */
-    page: unknown = shared,
+    /** Who waits for this, for the `LoadGate`. Without pages it is a re-run after a commit. */
+    pages: Set<unknown> = new Set([shared]),
   ): Promise<{ state: EvaluatedState; staleHead: number | null }> {
     const safePin = sanitizeCommitId(pinCommit);
     this.metrics.executions += 1;
@@ -942,9 +949,9 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
 
     const { runner, loads } = await this.branch(shared.branch);
     const inTransaction: typeof runner.runInTransaction = (fn) =>
-      loads.run(page, shared, () => {
+      loads.run(pages, () => {
         // Only a first load may be skipped: a commit re-run has to replace the old result.
-        if (page !== shared && retryDepth === 0 && !isWanted(shared)) {
+        if (!pages.has(shared) && retryDepth === 0 && !isWanted(shared)) {
           // Somebody who subscribes from now on must not wait for this one.
           shared.inFlight = undefined;
           throw new Error("All subscribers are gone");
@@ -1028,7 +1035,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
         true,
         retryDepth + 1,
         true,
-        page,
+        pages,
       );
     }
 

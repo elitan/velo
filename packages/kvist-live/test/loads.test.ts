@@ -70,7 +70,7 @@ describe("LoadGate", () => {
       const jobs = Array.from({ length: 400 }, async (_, i) => {
         await Bun.sleep(random(40));
         const page = random(12);
-        await gate.run(page, i, async () => {
+        await gate.run(new Set([page]), async () => {
           total += 1;
           running.set(page, (running.get(page) ?? 0) + 1);
           // More than one per page only up to the limit.
@@ -95,8 +95,8 @@ describe("LoadGate", () => {
     const gate = new LoadGate(2, 3);
     const started: string[] = [];
     const finish: Array<() => void> = [];
-    const add = (page: string, i: number) =>
-      gate.run(page, i, () => {
+    const add = (page: string) =>
+      gate.run(new Set([page]), () => {
         started.push(page);
         return new Promise<void>((resolve) => finish.push(resolve));
       });
