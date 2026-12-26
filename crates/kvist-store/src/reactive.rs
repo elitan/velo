@@ -381,18 +381,26 @@ impl RangeIndex {
         self.blocks.iter().flat_map(|b| &b.ranges)
     }
 
-    /// The readers of all ranges that contain `key`.
-    fn containing(&self, key: &[u8]) -> impl Iterator<Item = &Readers> {
+    /// Adds the readers of all ranges that contain `key`. Returns how many ranges it looked at.
+    fn containing<'a>(&'a self, key: &[u8], readers: &mut Vec<&'a SubId>) -> usize {
         let started = (self.blocks).partition_point(|b| !b.ranges[0].0.starts_after(key));
-        let reaches = move |r: &KeyRange| r.end.as_deref().is_none_or(|end| key < end);
-        (self.blocks[..started].iter())
-            .filter(move |b| reaches(&b.longest))
-            .flat_map(move |b| {
-                (b.ranges.iter())
-                    .take_while(move |(r, _)| !r.starts_after(key))
-                    .filter(move |(r, _)| reaches(r))
-                    .map(|(_, readers)| readers)
-            })
+        let reaches = |r: &KeyRange| r.end.as_deref().is_none_or(|end| key < end);
+        let mut looked_at = 0;
+        for block in self.blocks[..started]
+            .iter()
+            .filter(|b| reaches(&b.longest))
+        {
+            for (range, who) in &block.ranges {
+                if range.starts_after(key) {
+                    break;
+                }
+                looked_at += 1;
+                if reaches(range) {
+                    readers.extend(who.iter());
+                }
+            }
+        }
+        looked_at
     }
 }
 
@@ -462,6 +470,20 @@ impl From<ReadSet> for Reads {
     }
 }
 
+impl Reads {
+    /// Is one of the sorted keys `written` among them? Stops at the first.
+    fn any_of(&self, written: &[Vec<u8>]) -> bool {
+        let key_hit = if written.len() <= self.keys.len() {
+            let read = |w: &Vec<u8>| self.keys.binary_search_by(|k| (**k).cmp(w)).is_ok();
+            written.iter().any(read)
+        } else {
+            let was_written = |k: &Arc<[u8]>| written.binary_search_by(|w| (**w).cmp(k)).is_ok();
+            self.keys.iter().any(was_written)
+        };
+        key_hit || self.ranges.iter().any(|r| r.intersects_sorted(written))
+    }
+}
+
 /// The subscriptions of one branch. The indexes find the ones that a commit affects without looking
 /// at the others.
 #[derive(Default)]
@@ -503,40 +525,68 @@ impl BranchSubs {
     /// Every subscription for which [`ReadSet::intersects`] is true, sorted.
     fn affected_by(&self, event: &CommitEvent) -> Vec<String> {
         let written = &event.written_keys;
-        let mut hit: Vec<&SubId> = Vec::new();
-        if event.full_branch_invalidation {
-            hit.extend(self.subs.keys());
+        let hit = if event.full_branch_invalidation {
+            self.subs.keys().collect()
         } else {
-            // Go through the shorter side and look things up in the longer one.
-            if written.len() <= self.keys.len() {
-                let readers = written.iter().filter_map(|k| self.keys.get(k.as_slice()));
-                hit.extend(readers.flat_map(Readers::iter));
-            } else {
-                for (key, readers) in &self.keys {
-                    if written.binary_search_by(|w| w.as_slice().cmp(key)).is_ok() {
-                        hit.extend(readers.iter());
-                    }
-                }
-            }
-            // A search reads up to a block or two, so many of them cost more than all ranges.
-            if written.len() <= self.ranges.len / 16 {
-                for key in written {
-                    hit.extend(self.ranges.containing(key).flat_map(Readers::iter));
-                }
-            } else {
-                for (range, readers) in self.ranges.iter() {
-                    if range.intersects_sorted(written) {
-                        hit.extend(readers.iter());
-                    }
-                }
-            }
-            // Most are found through several keys. An id has only one address.
-            hit.sort_unstable_by_key(|id| id.as_ptr());
-            hit.dedup_by_key(|id| id.as_ptr());
-        }
+            (self.look_up(written)).unwrap_or_else(|| self.check_each(written))
+        };
         let mut ids: Vec<String> = hit.into_iter().map(|id| id.to_string()).collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// The readers of `written`, without the indexes.
+    fn check_each(&self, written: &[Vec<u8>]) -> Vec<&SubId> {
+        let subs = self.subs.iter().filter(|(_, reads)| reads.any_of(written));
+        subs.map(|(id, _)| id).collect()
+    }
+
+    /// The readers of `written`, from the indexes. `None` if that is more work than a look at each
+    /// subscription: when many read the same, it finds each of them again for every written key.
+    fn look_up(&self, written: &[Vec<u8>]) -> Option<Vec<&SubId>> {
+        let max_work = 2 * (self.subs.len() + self.ranges.len);
+        let mut hit: Vec<&SubId> = Vec::new();
+        // Go through the shorter side and look things up in the longer one.
+        if written.len() <= self.keys.len() {
+            for readers in written.iter().filter_map(|k| self.keys.get(k.as_slice())) {
+                hit.extend(readers.iter());
+                if hit.len() > max_work {
+                    return None;
+                }
+            }
+        } else {
+            for (key, readers) in &self.keys {
+                if written.binary_search_by(|w| w.as_slice().cmp(key)).is_ok() {
+                    hit.extend(readers.iter());
+                    if hit.len() > max_work {
+                        return None;
+                    }
+                }
+            }
+        }
+        // A search reads up to a block or two, so many of them cost more than all ranges.
+        if written.len() <= self.ranges.len / 16 {
+            let mut looked_at = 0;
+            for key in written {
+                looked_at += self.ranges.containing(key, &mut hit);
+                if looked_at.max(hit.len()) > max_work {
+                    return None;
+                }
+            }
+        } else {
+            for (range, readers) in self.ranges.iter() {
+                if range.intersects_sorted(written) {
+                    hit.extend(readers.iter());
+                    if hit.len() > max_work {
+                        return None;
+                    }
+                }
+            }
+        }
+        // Most are found through several keys. An id has only one address.
+        hit.sort_unstable_by_key(|id| id.as_ptr());
+        hit.dedup_by_key(|id| id.as_ptr());
+        Some(hit)
     }
 }
 
@@ -882,6 +932,16 @@ mod tests {
                             .collect();
                         want.sort();
                         assert_eq!(reg.match_commit(&ev), want, "seed {seed} step {step}");
+                        // Random reads seldom overlap enough to be checked one by one.
+                        if let Some(subs) = reg.by_branch.read().unwrap().get(branch)
+                            && !ev.full_branch_invalidation
+                        {
+                            let mut each: Vec<_> = (subs.check_each(&ev.written_keys).into_iter())
+                                .map(|id| id.to_string())
+                                .collect();
+                            each.sort();
+                            assert_eq!(each, want, "seed {seed} step {step}");
+                        }
                     }
                 }
             }
@@ -903,6 +963,69 @@ mod tests {
         }
     }
 
+    /// Many subscriptions that read the same are checked one by one instead of once per key.
+    #[test]
+    fn overlapping_reads_are_not_collected_for_every_written_key() {
+        let key = |kind: u8, n: u32| [&[kind], n.to_be_bytes().as_slice()].concat();
+        type Read = fn(u32) -> ReadSet;
+        let reads: [(&str, Read); 3] = [
+            ("everything after a cursor", |i| {
+                let mut rs = ReadSet::new("main", CommitId(1));
+                rs.record_range(Some(vec![1, 0, 0, (i >> 8) as u8, i as u8]), Some(vec![2]));
+                rs
+            }),
+            ("the same rows", |i| {
+                let mut rs = ReadSet::new("main", CommitId(1));
+                let rows = if i % 3 == 0 {
+                    5_000..5_100
+                } else {
+                    1_000..1_100u32
+                };
+                rows.for_each(|n| rs.record_key([&[1], n.to_be_bytes().as_slice()].concat()));
+                rs
+            }),
+            // One range that reaches far makes a search go through all of its block.
+            ("a long range among many short ones", |i| {
+                let mut rs = ReadSet::new("main", CommitId(1));
+                let start = vec![1, 0, 0, (i >> 8) as u8, i as u8];
+                let end = [start.as_slice(), &[0]].concat();
+                rs.record_range(Some(start), Some(if i % 100 == 0 { vec![2] } else { end }));
+                rs
+            }),
+        ];
+        for (name, read) in reads {
+            let reg = ReactiveRegistry::new();
+            let plain: Vec<_> = (0..4_000).map(|i| (i.to_string(), read(i))).collect();
+            for (id, rs) in &plain {
+                reg.register(id.clone(), rs.clone());
+            }
+            for (written, one_by_one) in [
+                (vec![key(1, 1_050)], false),
+                ((1_000..1_100).map(|n| key(1, n)).collect(), true),
+                (
+                    (3_900..4_100).map(|n| key(1, n)).collect(),
+                    name != "the same rows",
+                ),
+                ((0..200).map(|n| key(3, n)).collect(), false),
+            ] {
+                let by_branch = reg.by_branch.read().unwrap();
+                let looked_up = by_branch["main"].look_up(&written);
+                assert_eq!(looked_up.is_none(), one_by_one, "{name} {}", written.len());
+                let ev = CommitEvent {
+                    branch: "main".into(),
+                    commit_id: CommitId(2),
+                    timestamp_ms: 0,
+                    written_keys: written,
+                    full_branch_invalidation: false,
+                };
+                let hit = plain.iter().filter(|(_, rs)| rs.intersects(&ev));
+                let mut want: Vec<_> = hit.map(|(id, _)| id.clone()).collect();
+                want.sort();
+                assert_eq!(by_branch["main"].affected_by(&ev), want, "{name}");
+            }
+        }
+    }
+
     /// With many subscriptions, a commit looks only at the few ranges near the written key.
     #[test]
     fn a_search_skips_most_ranges() {
@@ -921,9 +1044,10 @@ mod tests {
                 .filter(|b| b.longest.end.as_deref().is_none_or(|end| *key(n) < *end))
                 .count();
             assert_eq!(near, 1);
-            let found: Vec<_> = index.containing(&key(n)).flat_map(Readers::iter).collect();
+            let mut found = Vec::new();
+            assert!(index.containing(&key(n), &mut found) <= MAX_BLOCK);
+            index.containing(&key(n + 5), &mut found);
             assert_eq!(found, [&SubId::from(n.to_string())]);
-            assert_eq!(index.containing(&key(n + 5)).count(), 0);
         }
     }
 }
