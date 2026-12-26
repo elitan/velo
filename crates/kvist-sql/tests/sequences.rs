@@ -98,6 +98,32 @@ fn values_that_a_client_saw_are_not_reused_after_a_crash() {
 }
 
 #[test]
+fn a_rolled_back_sequence_leaves_nothing_behind() {
+    let disk = Disk(Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+    let create = "CREATE TABLE t (id SERIAL, n INT); CREATE SEQUENCE s MINVALUE 100";
+    let insert = "INSERT INTO t (n) VALUES (1), (2) RETURNING id, nextval('s')";
+    for _ in 0..3 {
+        let st = disk.open();
+        let mut s = sess(&st);
+        run(&mut s, "BEGIN");
+        run(&mut s, create);
+        assert_eq!(q(&mut s, insert), "1|100;2|101");
+        run(&mut s, "ROLLBACK");
+        // Neither with a commit of its own, nor with that of the next statement.
+        run(&mut s, "BEGIN");
+        run(&mut s, create);
+        assert_eq!(q(&mut s, insert), "1|100;2|101");
+        run(&mut s, "ROLLBACK");
+        run(&mut s, "CREATE SCHEMA IF NOT EXISTS other");
+        drop((s, st));
+        disk.crash();
+    }
+    let mut s = sess(&disk.open());
+    run(&mut s, create);
+    assert_eq!(q(&mut s, insert), "1|100;2|101");
+}
+
+#[test]
 fn changes_to_a_sequence_belong_to_their_transaction() {
     let st = store();
     let (mut a, mut b) = (sess(&st), sess(&st));
@@ -200,6 +226,66 @@ fn values_of_open_transactions_survive_a_merge() {
     assert_eq!(q(&mut sess(&st), "SELECT nextval('s')"), "4");
     run(&mut open, "COMMIT");
     assert_eq!(q(&mut sess(&st), "SELECT nextval('s')"), "5");
+}
+
+/// Neither the values that an open transaction took nor those of the merged branch come again,
+/// whichever of the two is ahead, and whenever the transaction ends.
+#[test]
+fn open_transactions_and_merges_do_not_share_values() {
+    for (ours, theirs, target_moves) in
+        [(8, 2, true), (2, 8, true), (4, 100, false), (100, 4, false)]
+    {
+        for commit_first in [false, true] {
+            let st = store();
+            let mut feat = script(
+                &st,
+                "CREATE TABLE t (id SERIAL PRIMARY KEY, v INT); INSERT INTO t (v) VALUES (0);
+                 CREATE SEQUENCE down INCREMENT -1; SELECT nextval('down'); CREATE BRANCH feat;
+                 USE BRANCH feat",
+            );
+            if target_moves {
+                run(
+                    &mut sess(&st),
+                    "SELECT nextval('t_id_seq'), nextval('down')",
+                );
+            }
+            let mut open = sess(&st);
+            run(&mut open, "BEGIN");
+            for _ in 0..ours {
+                run(&mut open, "SELECT nextval('t_id_seq'), nextval('down')");
+            }
+            let last: i64 = q(&mut open, "SELECT currval('t_id_seq')").parse().unwrap();
+            run(
+                &mut feat,
+                &format!("SELECT setval('t_id_seq', {theirs}), setval('down', -{theirs})"),
+            );
+            assert!(merge(&st).is_empty());
+            if commit_first {
+                run(&mut open, "COMMIT");
+            }
+            let next = last.max(theirs) + 1;
+            let mut s = sess(&st);
+            assert_eq!(
+                q(&mut s, "SELECT nextval('t_id_seq'), nextval('down')"),
+                format!("{next}|-{next}"),
+                "{ours} {theirs} {target_moves}"
+            );
+            if !commit_first {
+                run(&mut open, "ROLLBACK");
+            }
+            assert_eq!(
+                q(&mut s, "SELECT nextval('t_id_seq')"),
+                (next + 1).to_string()
+            );
+        }
+    }
+
+    // Moving back is a change like any other, unless something here goes against it.
+    let st = store();
+    let text = "CREATE SEQUENCE s; SELECT setval('s', 50); CREATE BRANCH feat; USE BRANCH feat;
+         SELECT setval('s', 5); MERGE BRANCH feat; USE BRANCH main";
+    let mut s = script(&st, text);
+    assert_eq!(q(&mut s, "SELECT nextval('s')"), "6");
 }
 
 #[test]
@@ -376,4 +462,32 @@ fn serial_columns_of_older_databases_work_like_sequences() {
     );
     run(&mut s, "ALTER TABLE t ALTER COLUMN id DROP DEFAULT");
     assert_eq!(code(&mut s, "INSERT INTO t DEFAULT VALUES"), "23502");
+}
+
+#[test]
+fn branches_of_older_databases_merge() {
+    let rows = "INSERT INTO t (v) VALUES (3), (4)";
+    for (on_main, on_feat, next) in [
+        ("ALTER TABLE t ADD COLUMN a INT", rows, "6"),
+        (rows, "ALTER TABLE t ADD COLUMN a INT", "6"),
+        (
+            "ALTER TABLE t ADD COLUMN a INT",
+            "ALTER TABLE t ADD COLUMN b INT",
+            "4",
+        ),
+        ("ALTER SEQUENCE t_id_seq INCREMENT 2", rows, "7"),
+    ] {
+        let st = store();
+        run(
+            &mut sess(&st),
+            "CREATE TABLE t (id SERIAL PRIMARY KEY, v INT)",
+        );
+        make_old(&st, "t", 4);
+        st.create_branch("feat", "main").unwrap();
+        let mut s = sess(&st);
+        run(&mut s, on_main);
+        run(&mut Session::new(st.clone(), "feat"), on_feat);
+        assert!(merge(&st).is_empty(), "{on_main}, {on_feat}");
+        assert_eq!(q(&mut s, "INSERT INTO t (v) VALUES (9) RETURNING id"), next);
+    }
 }

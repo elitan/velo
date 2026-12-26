@@ -391,7 +391,10 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "lastval"
         | "setval"
         | "pg_sequence_last_value" => T::Int8,
-        "__kvist_enum_rank" => T::Int4,
+        "__kvist_enum_rank" => match first {
+            Some(T::Array(_)) => T::Array(Box::new(T::Int4)),
+            _ => T::Int4,
+        },
         "__kvist_enum_label" | "__kvist_regclass_text" | "pg_get_serial_sequence" => T::Text,
         "pg_partition_ancestors" => first?,
         "date_trunc" => match args.get(1).cloned().flatten()? {
@@ -826,6 +829,7 @@ fn wrap(expr: &mut Expr, data_type: &T) {
         data_type: data_type.clone(),
         numeric_precision: None,
         numeric_scale: None,
+        type_name: None,
     };
 }
 

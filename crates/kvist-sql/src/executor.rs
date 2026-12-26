@@ -55,7 +55,8 @@ pub(crate) use columns::compute_generated;
 use columns::find_mutable_call;
 pub use copy::{CopyIn, CopyOut};
 use describe::{series_name, settle_types, unnest_names, values_types};
-use enums::label_position;
+pub(crate) use enums::enum_call_argument;
+use enums::{EnumType, label_position};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
 use select::{
     Grouping, OutputPlan, SortKey, check_unambiguous, collect_aggregates, collect_srfs,
@@ -75,7 +76,7 @@ struct CteResult {
     columns: Vec<ColumnInfo>,
     rows: Vec<Vec<Value>>,
     /// The enums of the columns. Empty if there are none.
-    enums: Vec<Option<Arc<EnumSchema>>>,
+    enums: Vec<Option<EnumType>>,
 }
 
 impl CteResult {
@@ -2655,10 +2656,26 @@ impl Session {
                 let mut names = column_bindings(schema, table);
                 names.extend(column_bindings(schema, "excluded"));
                 let types = [column_types(schema), column_types(schema)].concat();
-                let set = self.resolve_assignments(assignments, schema, &names, &types, ctes)?;
-                let cond = (where_clause.as_ref())
-                    .map(|wc| self.resolve_condition(wc, "WHERE", &names, &types, ctes))
-                    .transpose()?;
+                let tables = [table, "excluded"];
+                let set = self.dml_with_enum_order(
+                    &assignments[..],
+                    schema,
+                    &tables,
+                    (&[], &[]),
+                    params,
+                    ctes,
+                )?;
+                let set = self.resolve_assignments(&set, schema, &names, &types, ctes)?;
+                let cond = match where_clause {
+                    Some(wc) => {
+                        let none = (&[][..], &[][..]);
+                        let wc =
+                            self.dml_with_enum_order(wc, schema, &tables, none, params, ctes)?;
+                        let wc = self.resolve_condition(&wc, "WHERE", &names, &types, ctes)?;
+                        Some(wc.into_owned())
+                    }
+                    None => None,
+                };
                 Some((names, types, set, cond))
             }
             _ => None,
@@ -2828,9 +2845,17 @@ impl Session {
 
         drop(ov);
         drop(base);
+        let returning = self.dml_with_enum_order(
+            &ins.returning[..],
+            schema,
+            &[table],
+            (&[], &[]),
+            params,
+            ctes,
+        )?;
         let qr = self.returning(
             (&column_bindings(schema, table), &column_types(schema)),
-            &ins.returning,
+            &returning,
             &returned_rows,
             params,
             ctes,
@@ -3145,8 +3170,17 @@ impl Session {
         let mut changes: Vec<ParentChange> = Vec::new();
 
         let (names, types) = (&targets.names, &targets.types);
-        let assignments =
-            self.resolve_assignments(&upd.assignments, &schema, names, types, ctes)?;
+        let table = upd.alias.as_deref().unwrap_or(&schema.name);
+        let sources = (&upd.from[..], &upd.from_joins[..]);
+        let assignments = self.dml_with_enum_order(
+            &upd.assignments[..],
+            &schema,
+            &[table],
+            sources,
+            params,
+            ctes,
+        )?;
+        let assignments = self.resolve_assignments(&assignments, &schema, names, types, ctes)?;
         let rules = self.row_rules(&schema)?;
         for (old_rk, mut values) in targets.rows {
             self.interrupt.tick()?;
@@ -3201,9 +3235,11 @@ impl Session {
 
         drop(ov);
         drop(base);
+        let returning =
+            self.dml_with_enum_order(&upd.returning[..], &schema, &[table], sources, params, ctes)?;
         let qr = self.returning(
             (&targets.names, &targets.types),
-            &upd.returning,
+            &returning,
             &returned_rows,
             params,
             ctes,
@@ -3280,9 +3316,17 @@ impl Session {
 
         drop(ov);
         drop(base);
+        let returning = self.dml_with_enum_order(
+            &del.returning[..],
+            &schema,
+            &[del.alias.as_deref().unwrap_or(&schema.name)],
+            (&del.using, &del.using_joins),
+            params,
+            ctes,
+        )?;
         let qr = self.returning(
             (&targets.names, &targets.types),
-            &del.returning,
+            &returning,
             &returned_rows,
             params,
             ctes,
@@ -3307,7 +3351,7 @@ impl Session {
         let where_clause = match where_clause {
             Some(wc) => {
                 let sources = (from, joins);
-                Some(self.condition_with_enum_order(wc, schema, table, sources, params, ctes)?)
+                Some(self.dml_with_enum_order(wc, schema, &[table], sources, params, ctes)?)
             }
             None => None,
         };
@@ -4072,10 +4116,7 @@ impl Session {
             col.name.clone_from(name);
         }
         let mut res = CteResult::new(qr.columns, qr.rows);
-        if let CteBody::Query(q) = &cte.body {
-            let outputs = self.query_enums(q, ctes)?;
-            res.enums = outputs.into_iter().map(|(_, ty)| ty).collect();
-        }
+        res.enums = self.enums_of_cte(cte, ctes)?;
         ctes.insert(cte.name.to_ascii_lowercase(), res);
         Ok(())
     }
@@ -6451,6 +6492,7 @@ impl Session {
                 data_type,
                 numeric_precision,
                 numeric_scale,
+                ..
             } if contains_subquery(expr) => {
                 let v = self.eval_expr_full(expr, env, ctes)?;
                 crate::eval::eval_cast(v, data_type, *numeric_precision, *numeric_scale)
@@ -8058,11 +8100,13 @@ fn bind_outer_refs(
             data_type,
             numeric_precision,
             numeric_scale,
+            type_name,
         } => Expr::Cast {
             expr: Box::new(bind_outer_refs(inner, schema, alias, outer)),
             data_type: data_type.clone(),
             numeric_precision: *numeric_precision,
             numeric_scale: *numeric_scale,
+            type_name: type_name.clone(),
         },
         Expr::Between {
             expr: e,

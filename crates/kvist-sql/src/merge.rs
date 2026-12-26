@@ -731,8 +731,6 @@ fn plan_database(
         })
         .map(|(id, _)| *id)
         .collect();
-    // Sequences of all versions by the key of their state.
-    let mut sequences: BTreeMap<Vec<u8>, SequenceSchema> = BTreeMap::new();
     let mut contested_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
     for snap in [snap_base, snap_tgt, snap_src] {
         for seq in list_sequences(snap)? {
@@ -742,7 +740,6 @@ fn plan_database(
                     contested_keys.insert(seq.catalog_key());
                 }
             }
-            sequences.insert(seq.state_key(), seq);
         }
     }
     let is_contested = |key: &[u8]| {
@@ -989,28 +986,19 @@ fn plan_database(
         )?;
     }
 
-    // 4. Sequences used on both sides: neither may hand out what the other one has. The state gets
-    // a version above all others, as those that open transactions are about to save.
+    // 4. Sequences used on both sides: neither may hand out what the other one has.
     let left: BTreeSet<Vec<u8>> = (list_sequences(&ov)?.iter())
         .map(SequenceSchema::state_key)
         .collect();
     let mut step = WriteBatch::new("");
     for c in moved_sequences {
-        let states = [&c.target, &c.source].map(|raw| {
-            let raw = raw.as_deref()?;
-            SequenceState::decode(raw)
-        });
-        let version = states.iter().flatten().map(|s| s.version).max();
-        let descends = sequences.get(&c.key).is_some_and(|s| s.increment < 0);
-        let furthest = states.into_iter().flatten().max_by_key(|s| {
-            let last = i128::from(s.last);
-            (if descends { -last } else { last }, s.is_called)
-        });
-        match (furthest, version) {
-            (Some(state), Some(version)) if left.contains(&c.key) => {
-                let version = version.saturating_add(1 << 32);
-                step.put(c.key, SequenceState { version, ..state }.encode())
-            }
+        let state = |raw: &Option<Vec<u8>>| SequenceState::decode(raw.as_deref()?);
+        let merged = match (state(&c.target), state(&c.source)) {
+            (Some(target), Some(source)) => Some(SequenceState::merge(target, source)),
+            (target, source) => target.or(source),
+        };
+        match merged {
+            Some(state) if left.contains(&c.key) => step.put(c.key, state.encode()),
             _ => step.delete(c.key),
         };
     }

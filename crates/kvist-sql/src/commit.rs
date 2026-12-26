@@ -286,18 +286,20 @@ fn exists(snap: &ReadSnapshot, prefix: &[u8]) -> SqlResult<bool> {
 }
 
 /// Combine totals that several writers change with the latest ones: never move a counter
-/// backwards or a sequence to an older state, and count the documents of all writers in full-text indexes.
+/// backwards or a sequence to an older state, and count the documents of all writers in full-text
+/// indexes.
 pub(crate) fn merge_counters(head: &ReadSnapshot, ops: &mut Vec<KvOp>) -> SqlResult<()> {
     for op in ops.iter_mut() {
         if let KvOp::Put { key, value } = op
             && is_counter_key(strip_db_namespace(key))
             && let Some(cur) = head.get(key)?
         {
-            let version = |raw: &[u8]| SequenceState::decode(raw).map(|s| s.version);
             if !strip_db_namespace(key).starts_with(PREFIX_CAT_SEQ) {
                 *value = encode_u64(decode_u64(&cur).max(decode_u64(value)));
-            } else if version(&cur) > version(value) {
-                *value = cur;
+            } else if let (Some(own), Some(cur)) =
+                (SequenceState::decode(value), SequenceState::decode(&cur))
+            {
+                *value = SequenceState::combine(own, cur).encode();
             }
         }
     }

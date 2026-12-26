@@ -107,6 +107,7 @@ pub fn compile_expr(
             data_type,
             numeric_precision: None,
             numeric_scale: None,
+            ..
         } => Some(CompiledExpr::Cast(
             Box::new(compile_expr(expr, col_bindings, params)?),
             data_type.clone(),

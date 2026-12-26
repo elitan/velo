@@ -270,6 +270,7 @@ pub enum AlterEnumAction {
         from: String,
         to: String,
     },
+    Rename(String),
     /// Nothing that has a meaning here, like a new owner.
     Nothing,
 }
@@ -945,6 +946,9 @@ pub enum Expr {
         numeric_precision: Option<u16>,
         #[serde(default)]
         numeric_scale: Option<u16>,
+        /// The name of a type that is not built in, so most likely an enum. Its values are text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        type_name: Option<String>,
     },
     Case {
         operand: Option<Box<Expr>>,

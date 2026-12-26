@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ast::{ColumnDef, Expr, ForeignKeyAction, IndexMethod, Query, TableConstraint, UnaryOp};
 use crate::error::{SqlError, SqlResult};
-use crate::executor::for_each_child;
+use crate::executor::{enum_call_argument, for_each_child};
 use crate::multimodal::VectorMetric;
 use crate::types::{DataType, Value, encode_sort_key, sort_key_value_len};
 
@@ -181,6 +181,10 @@ pub struct SequenceSchema {
     pub owner: Option<(u32, String)>,
     /// Tells the key of its state. `RESTART` takes a new one, so that it can be rolled back.
     pub state_id: u32,
+    /// The second part of that key. Those that replace an implicit one keep its state, so that
+    /// branches which have not replaced it yet can be merged.
+    #[serde(default)]
+    pub state_column: u32,
     /// The first value of that state.
     pub first: i64,
     /// Whether `first` was handed out before.
@@ -198,18 +202,11 @@ impl SequenceSchema {
     }
 
     pub fn state_key(&self) -> Vec<u8> {
-        match self.implicit {
-            Some(column) => seq_key(self.state_id, column as u32),
-            None => seq_key(self.state_id, 0),
-        }
+        seq_key(self.state_id, self.state_column)
     }
 
     pub fn initial_state(&self) -> SequenceState {
-        SequenceState {
-            version: 0,
-            last: self.first,
-            is_called: self.first_is_called,
-        }
+        SequenceState::new(self.first, self.first_is_called, self.increment < 0)
     }
 
     /// The name with its schema, quoted where necessary.
@@ -244,6 +241,7 @@ impl SequenceSchema {
             cache: 1,
             owner: Some((table.id, col.name.clone())),
             state_id: table.id,
+            state_column: column as u32,
             first: 1,
             first_is_called: false,
             implicit: Some(column),
@@ -730,6 +728,12 @@ pub fn seq_key(table_id: u32, col_tag: u32) -> Vec<u8> {
     k.extend_from_slice(&table_id.to_be_bytes());
     k.extend_from_slice(&col_tag.to_be_bytes());
     k
+}
+
+/// The first part of a key from [`seq_key`].
+pub fn sequence_state_id(key: &[u8]) -> Option<u32> {
+    let rest = key.strip_prefix(PREFIX_CAT_SEQ)?;
+    rest.first_chunk().map(|id| u32::from_be_bytes(*id))
 }
 
 pub fn row_prefix(table_id: u32) -> Vec<u8> {
@@ -1256,8 +1260,13 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             data_type,
             numeric_precision,
             numeric_scale,
+            type_name,
         } => {
             let dt = match (data_type, numeric_precision, numeric_scale) {
+                (DataType::Array(_), ..) if type_name.is_some() => {
+                    format!("{}[]", type_name.as_deref().unwrap_or_default())
+                }
+                _ if type_name.is_some() => type_name.clone().unwrap_or_default(),
                 (DataType::Numeric, Some(p), Some(s)) => format!("numeric({p},{s})"),
                 (DataType::Numeric, Some(p), None) => format!("numeric({p})"),
                 (DataType::Text, Some(n), _) => format!("character varying({n})"),
@@ -1265,6 +1274,7 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             };
             format!("({})::{}", format_expr_sql(expr), dt)
         }
+        e if let Some(value) = enum_call_argument(e) => format_expr_sql(value),
         Expr::Function {
             name,
             args,

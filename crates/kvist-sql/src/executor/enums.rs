@@ -2,120 +2,308 @@
 
 use std::borrow::Cow;
 
-use super::columns::{check_label, shown_name};
+use super::columns::{check_label, enum_name, shown_name};
 use super::*;
+
+/// The type of an expression: an enum, or an array of one.
+#[derive(Clone)]
+pub(super) struct EnumType {
+    ty: Arc<EnumSchema>,
+    is_array: bool,
+}
 
 /// A column of a table in `FROM`.
 struct SourceColumn {
     table: Option<String>,
     name: String,
-    ty: Option<Arc<EnumSchema>>,
+    ty: Option<EnumType>,
 }
 
 /// Names and enums of the columns of a query.
-type Outputs = Vec<(String, Option<Arc<EnumSchema>>)>;
+type Outputs = Vec<(String, Option<EnumType>)>;
 
-/// The columns that a query can refer to, or none if no enum is among them.
-struct EnumScope(Vec<SourceColumn>);
+/// The columns that a query can refer to: its own, and those of the queries around it.
+struct EnumScope<'a> {
+    columns: Vec<SourceColumn>,
+    outer: Option<&'a EnumScope<'a>>,
+}
+
+/// The `WITH` queries that a query can refer to.
+#[derive(Clone, Copy)]
+struct Ctes<'a> {
+    /// Those that ran already.
+    done: &'a CteMap,
+    /// Those between them and the query.
+    nested: &'a [(String, Outputs)],
+}
+
+impl<'a> From<&'a CteMap> for Ctes<'a> {
+    fn from(done: &'a CteMap) -> Self {
+        Self { done, nested: &[] }
+    }
+}
+
+/// Goes through expressions and does something wherever an enum meets a constant or its order.
+struct Walk<'a> {
+    session: &'a Session,
+    task: Task<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Task<'a> {
+    /// Check labels, and make comparisons, `min`, `max` and so on follow the order of the enum.
+    Order { params: &'a [Value] },
+    RenameLabel {
+        ty: &'a EnumSchema,
+        from: &'a str,
+        to: &'a str,
+    },
+}
 
 const RANK: &str = "__kvist_enum_rank";
 const LABEL: &str = "__kvist_enum_label";
 
-impl EnumScope {
+fn is_any(name: &str, of: &[&str]) -> bool {
+    of.iter().any(|f| name.eq_ignore_ascii_case(f))
+}
+
+fn same_enum(a: &EnumSchema, b: &EnumSchema) -> bool {
+    a.schema.eq_ignore_ascii_case(&b.schema) && a.name.eq_ignore_ascii_case(&b.name)
+}
+
+impl EnumScope<'_> {
+    /// Whether no enum is among the columns.
     fn is_empty(&self) -> bool {
-        self.0.iter().all(|c| c.ty.is_none())
+        self.columns.iter().all(|c| c.ty.is_none()) && self.outer.is_none_or(Self::is_empty)
     }
 
+    fn column(&self, table: Option<&str>, name: &str) -> Option<EnumType> {
+        let is_table = |c: &SourceColumn| match table {
+            Some(t) => c.table.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(t)),
+            None => true,
+        };
+        match (self.columns.iter()).find(|c| c.name.eq_ignore_ascii_case(name) && is_table(c)) {
+            Some(found) => found.ty.clone(),
+            None => self.outer?.column(table, name),
+        }
+    }
+}
+
+impl Walk<'_> {
     /// The enum that `expr` has as its type.
-    fn enum_of(&self, expr: &Expr) -> Option<&Arc<EnumSchema>> {
-        let find = |table: Option<&str>, name: &str| {
-            let is_table = |c: &SourceColumn| match table {
-                Some(t) => c.table.as_ref().is_some_and(|q| q.eq_ignore_ascii_case(t)),
-                None => true,
-            };
-            (self.0.iter())
-                .find(|c| c.name.eq_ignore_ascii_case(name) && is_table(c))?
-                .ty
-                .as_ref()
+    fn enum_of(&self, expr: &Expr, scope: &EnumScope<'_>, ctes: Ctes<'_>) -> Option<EnumType> {
+        let of = |e: &Expr| self.enum_of(e, scope, ctes);
+        let element = |e: &Expr| {
+            let array = of(e).filter(|t| t.is_array)?;
+            Some(EnumType {
+                is_array: false,
+                ..array
+            })
         };
         match expr {
-            Expr::Identifier(name) => find(None, name),
+            Expr::Identifier(name) => scope.column(None, name),
             Expr::CompoundIdent(parts) => match &parts[..] {
-                [.., table, name] => find(Some(table), name),
+                [.., table, name] => scope.column(Some(table), name),
                 _ => None,
             },
-            Expr::Function { name, args, .. }
-                if ["min", "max", "coalesce", "nullif"]
-                    .iter()
-                    .any(|f| name.eq_ignore_ascii_case(f)) =>
-            {
-                self.enum_of(args.first()?)
+            Expr::Cast {
+                type_name: Some(name),
+                data_type,
+                ..
+            } => Some(EnumType {
+                ty: Arc::new(self.session.find_enum(name).ok()??),
+                is_array: matches!(data_type, DataType::Array(_)),
+            }),
+            Expr::Case {
+                when_then,
+                else_expr,
+                ..
+            } => (when_then.iter().map(|(_, then)| then))
+                .chain(else_expr.as_deref())
+                .find_map(of),
+            Expr::Subscript { expr, .. } => element(expr),
+            Expr::ArrayLiteral(items) => Some(EnumType {
+                is_array: true,
+                ..items.iter().find_map(of)?
+            }),
+            Expr::Subquery(query) => {
+                let outputs = self.session.query_enums(query, ctes).ok()?;
+                outputs.into_iter().next()?.1
+            }
+            Expr::Function { name, args, .. } => {
+                if is_any(name, &["coalesce", "nullif", "greatest", "least"]) {
+                    args.iter().find_map(of)
+                } else if is_any(name, SAME_TYPE) {
+                    of(args.first()?)
+                } else if is_any(name, &["unnest"]) {
+                    element(args.first()?)
+                } else if is_any(name, &["array_agg"]) {
+                    let ty = of(args.first()?)?.ty;
+                    Some(EnumType { ty, is_array: true })
+                } else {
+                    None
+                }
             }
             _ => None,
         }
     }
 
-    /// Fails if a constant in `exprs` is not a label of `ty`.
-    fn check<'a>(
-        ty: &EnumSchema,
-        exprs: impl IntoIterator<Item = &'a Expr>,
-        params: &[Value],
-    ) -> SqlResult<()> {
-        for e in exprs {
-            match e {
-                Expr::Literal(v @ Value::Text(_)) => check_label(ty, v)?,
-                Expr::Param(n) => {
-                    if let Some(v @ (Value::Text(_) | Value::Array(_))) =
-                        n.checked_sub(1).and_then(|i| params.get(i))
-                    {
-                        check_label(ty, v)?;
-                    }
+    /// Check or rename the constants that become a value of the enum `t`.
+    fn constants(&self, expr: &mut Expr, t: &EnumType) -> SqlResult<()> {
+        match expr {
+            Expr::Literal(v @ (Value::Text(_) | Value::Array(_))) => {
+                if t.is_array {
+                    *v = std::mem::replace(v, Value::Null)
+                        .cast_to(&DataType::Array(Box::new(DataType::Text)))?;
                 }
-                Expr::ArrayLiteral(items) => Self::check(ty, items, params)?,
-                _ => {}
+                match self.task {
+                    Task::Order { .. } => check_label(&t.ty, v)?,
+                    Task::RenameLabel { ty, from, to } if same_enum(ty, &t.ty) => {
+                        rename_text(v, from, to);
+                    }
+                    Task::RenameLabel { .. } => {}
+                }
             }
+            Expr::Param(n) => {
+                if let Task::Order { params } = self.task
+                    && let Some(v @ (Value::Text(_) | Value::Array(_))) =
+                        n.checked_sub(1).and_then(|i| params.get(i))
+                {
+                    if t.is_array {
+                        *expr = Expr::Literal(v.clone());
+                        return self.constants(expr, t);
+                    }
+                    check_label(&t.ty, v)?;
+                }
+            }
+            Expr::ArrayLiteral(items) => {
+                let element = EnumType {
+                    is_array: false,
+                    ..t.clone()
+                };
+                for item in items {
+                    self.constants(item, &element)?;
+                }
+            }
+            Expr::Case {
+                when_then,
+                else_expr,
+                ..
+            } => {
+                for e in
+                    (when_then.iter_mut().map(|(_, then)| then)).chain(else_expr.as_deref_mut())
+                {
+                    self.constants(e, t)?;
+                }
+            }
+            Expr::Function { name, args, .. }
+                if is_any(name, &["coalesce", "nullif", "greatest", "least"]) =>
+            {
+                for arg in args {
+                    self.constants(arg, t)?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
 
-    /// Make comparisons, `min`, `max` and the `ORDER BY` of functions follow the order of enums.
-    fn rewrite(&self, expr: &mut Expr, params: &[Value]) -> SqlResult<()> {
-        let mut res = Ok(());
+    fn rank(&self, expr: &mut Expr, ty: &EnumSchema) {
+        let is_ranked = matches!(expr, Expr::Function { name, .. } if name == RANK);
+        if matches!(self.task, Task::Order { .. }) && !is_ranked {
+            let inner = std::mem::replace(expr, Expr::Default);
+            *expr = call(RANK, inner, ty);
+        }
+    }
+
+    fn expr(&self, expr: &mut Expr, scope: &EnumScope<'_>, ctes: Ctes<'_>) -> SqlResult<()> {
+        let of = |e: &Expr| self.enum_of(e, scope, ctes);
         // From the outside in, as the operands no longer look like an enum afterwards.
-        match expr {
+        match &mut *expr {
             Expr::Binary { left, op, right } => {
                 use BinaryOp::{Eq, Gt, Gte, Lt, Lte, Neq};
                 if matches!(op, Eq | Neq | Lt | Lte | Gt | Gte)
-                    && let Some(ty) = self.enum_of(left).or_else(|| self.enum_of(right)).cloned()
+                    && let Some(t) = of(left).or_else(|| of(right))
                 {
-                    Self::check(&ty, [&**left, &**right], params)?;
-                    if !matches!(op, Eq | Neq) {
-                        rank(left, &ty);
-                        rank(right, &ty);
+                    for e in [left, right] {
+                        self.constants(e, &t)?;
+                        if !matches!(op, Eq | Neq) {
+                            self.rank(e, &t.ty);
+                        }
                     }
                 }
             }
             Expr::Between {
                 expr, low, high, ..
             } => {
-                if let Some(ty) = self.enum_of(expr).cloned() {
+                if let Some(t) = of(expr) {
                     for e in [expr, low, high] {
-                        rank(e, &ty);
+                        self.constants(e, &t)?;
+                        self.rank(e, &t.ty);
                     }
                 }
             }
             Expr::InList { expr, list, .. } => {
-                if let Some(ty) = self.enum_of(expr) {
-                    Self::check(ty, &*list, params)?;
+                if let Some(t) = of(expr) {
+                    for e in list {
+                        self.constants(e, &t)?;
+                    }
                 }
             }
             Expr::AnyAll {
                 expr, right, op, ..
             } => {
-                if let Some(ty) = self.enum_of(expr)
-                    && matches!(op, BinaryOp::Eq | BinaryOp::Neq)
+                let t = of(expr).or_else(|| match &**right {
+                    // Returns the elements.
+                    Expr::Subquery(_) => of(right),
+                    right => of(right).filter(|t| t.is_array),
+                });
+                if let Some(EnumType { ty, .. }) = t {
+                    let element = EnumType {
+                        ty: ty.clone(),
+                        is_array: false,
+                    };
+                    self.constants(expr, &element)?;
+                    self.constants(right, &EnumType { ty, is_array: true })?;
+                    if !matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
+                        self.rank(expr, &element.ty);
+                        match &mut **right {
+                            Expr::Subquery(query) => {
+                                self.rank_output(&mut query.body, &element.ty, ctes)?;
+                            }
+                            right => self.rank(right, &element.ty),
+                        }
+                    }
+                }
+            }
+            Expr::Case {
+                operand: Some(operand),
+                when_then,
+                ..
+            } => {
+                if let Some(t) = of(operand) {
+                    for (when, _) in when_then {
+                        self.constants(when, &t)?;
+                    }
+                }
+            }
+            Expr::Cast {
+                type_name: Some(_),
+                expr: inner,
+                ..
+            } if matches!(
+                **inner,
+                Expr::Literal(Value::Text(_)) | Expr::ArrayLiteral(_)
+            ) =>
+            {
+                let is_text = matches!(**inner, Expr::Literal(_));
+                if let Some(t) = of(expr)
+                    && let Expr::Cast { expr: inner, .. } = &mut *expr
                 {
-                    Self::check(ty, [&**right], params)?;
+                    self.constants(inner, &t)?;
+                    if is_text && let Expr::Literal(v @ Value::Array(_)) = &mut **inner {
+                        *v = Value::Text(v.to_pg_text());
+                    }
                 }
             }
             Expr::Function {
@@ -127,30 +315,213 @@ impl EnumScope {
             } => {
                 let keys = over.iter_mut().flat_map(|w| &mut w.order_by);
                 for key in order_by.iter_mut().chain(keys) {
-                    if let Some(ty) = self.enum_of(&key.expr).cloned() {
-                        rank(&mut key.expr, &ty);
+                    if let Some(t) = of(&key.expr) {
+                        self.rank(&mut key.expr, &t.ty);
                     }
                 }
-                let is_extreme =
-                    name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max");
-                if is_extreme && let Some(ty) = args.first().and_then(|a| self.enum_of(a)).cloned()
+                let compares = is_any(name, &["min", "max", "greatest", "least"]);
+                if let Some(t) = args.iter().find_map(of).filter(|_| compares) {
+                    for arg in args {
+                        self.constants(arg, &t)?;
+                        self.rank(arg, &t.ty);
+                    }
+                    if matches!(self.task, Task::Order { .. }) {
+                        let inner = std::mem::replace(expr, Expr::Default);
+                        *expr = call(LABEL, inner, &t.ty);
+                    }
+                } else if is_any(name, &["coalesce", "nullif"])
+                    && let Some(t) = args.iter().find_map(of)
                 {
-                    rank(&mut args[0], &ty);
-                    let inner = std::mem::replace(expr, Expr::Default);
-                    *expr = call(LABEL, inner, &ty);
+                    for arg in args {
+                        self.constants(arg, &t)?;
+                    }
                 }
             }
             _ => {}
         }
+        let mut res = Ok(());
         for_each_child_mut(expr, &mut |e| {
             if res.is_ok() {
-                res = self.rewrite(e, params);
+                res = self.expr(e, scope, ctes);
             }
         });
-        res
+        res?;
+        match expr {
+            Expr::Subquery(query)
+            | Expr::Exists {
+                subquery: query, ..
+            }
+            | Expr::InSubquery {
+                subquery: query, ..
+            } => self.query(query, Some(scope), ctes),
+            _ => Ok(()),
+        }
+    }
+
+    /// Make a query with one column return positions instead of the values of an enum.
+    fn rank_output(&self, body: &mut SetExpr, ty: &EnumSchema, ctes: Ctes<'_>) -> SqlResult<()> {
+        match body {
+            SetExpr::Select(sel) => {
+                let is_wildcard = matches!(
+                    sel.projection[..],
+                    [SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)]
+                );
+                if is_wildcard && let [(name, _)] = &self.session.select_enums(sel, ctes)?[..] {
+                    sel.projection = vec![SelectItem::Expr {
+                        expr: Expr::Identifier(name.clone()),
+                        alias: None,
+                    }];
+                }
+                if let [SelectItem::Expr { expr, alias }] = &mut sel.projection[..] {
+                    if alias.is_none() {
+                        *alias = Some(default_expr_name(expr));
+                    }
+                    self.rank(expr, ty);
+                }
+            }
+            SetExpr::Query(query) => self.rank_output(&mut query.body, ty, ctes)?,
+            SetExpr::Union { left, right, .. }
+            | SetExpr::Intersect { left, right, .. }
+            | SetExpr::Except { left, right, .. } => {
+                self.rank_output(left, ty, ctes)?;
+                self.rank_output(right, ty, ctes)?;
+            }
+            SetExpr::Values(rows) => {
+                for value in rows.iter_mut().flat_map(|r| r.first_mut()) {
+                    self.rank(value, ty);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A query inside of another one. While it only is about the order, everything that does not
+    /// depend on `outer` can wait until the query runs.
+    fn query(
+        &self,
+        query: &mut Query,
+        outer: Option<&EnumScope<'_>>,
+        ctes: Ctes<'_>,
+    ) -> SqlResult<()> {
+        if matches!(self.task, Task::Order { .. }) && outer.is_none_or(EnumScope::is_empty) {
+            return Ok(());
+        }
+        let mut nested = ctes.nested.to_vec();
+        for cte in &mut query.with {
+            let ctes = Ctes {
+                nested: &nested,
+                ..ctes
+            };
+            if let CteBody::Query(q) = &mut cte.body {
+                self.query(q, outer, ctes)?;
+            }
+            let outputs = self.session.cte_enums(cte, ctes)?;
+            nested.push((cte.name.clone(), outputs));
+        }
+        let ctes = Ctes {
+            nested: &nested,
+            ..ctes
+        };
+        self.body(&mut query.body, outer, ctes)?;
+        if matches!(self.task, Task::RenameLabel { .. }) {
+            let columns = match &query.body {
+                SetExpr::Select(sel) => self.session.source_columns(&sel.from, &sel.joins, ctes)?,
+                _ => Vec::new(),
+            };
+            let scope = EnumScope { columns, outer };
+            for key in &mut query.order_by {
+                self.expr(&mut key.expr, &scope, ctes)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn body(
+        &self,
+        body: &mut SetExpr,
+        outer: Option<&EnumScope<'_>>,
+        ctes: Ctes<'_>,
+    ) -> SqlResult<()> {
+        match body {
+            SetExpr::Select(sel) => {
+                let columns = self.session.source_columns(&sel.from, &sel.joins, ctes)?;
+                self.select(sel, &EnumScope { columns, outer }, ctes)
+            }
+            SetExpr::Query(query) => self.query(query, outer, ctes),
+            SetExpr::Union { left, right, .. }
+            | SetExpr::Intersect { left, right, .. }
+            | SetExpr::Except { left, right, .. } => {
+                self.body(left, outer, ctes)?;
+                self.body(right, outer, ctes)
+            }
+            SetExpr::Values(rows) => {
+                let columns = Vec::new();
+                let scope = EnumScope { columns, outer };
+                (rows.iter_mut().flatten()).try_for_each(|e| self.expr(e, &scope, ctes))
+            }
+        }
+    }
+
+    fn select(&self, sel: &mut SelectStmt, scope: &EnumScope<'_>, ctes: Ctes<'_>) -> SqlResult<()> {
+        let sources = sel
+            .from
+            .iter_mut()
+            .chain(sel.joins.iter_mut().map(|j| &mut j.right));
+        for factor in sources {
+            match factor {
+                TableFactor::Subquery { query, lateral, .. } => {
+                    let outer = if *lateral { Some(scope) } else { scope.outer };
+                    self.query(query, outer, ctes)?;
+                }
+                TableFactor::Unnest { exprs, .. } => {
+                    for e in exprs {
+                        self.expr(e, scope, ctes)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.items(&mut sel.projection, scope, ctes)?;
+        let on = sel.joins.iter_mut().filter_map(|j| j.on.as_mut());
+        (sel.where_clause.iter_mut())
+            .chain(&mut sel.having)
+            .chain(&mut sel.group_by)
+            .chain(&mut sel.distinct_on)
+            .chain(on)
+            .try_for_each(|e| self.expr(e, scope, ctes))
+    }
+
+    fn items(
+        &self,
+        items: &mut [SelectItem],
+        scope: &EnumScope<'_>,
+        ctes: Ctes<'_>,
+    ) -> SqlResult<()> {
+        for item in items {
+            if let SelectItem::Expr { expr, alias } = item {
+                if alias.is_none() && matches!(self.task, Task::Order { .. }) {
+                    *alias = Some(default_expr_name(expr));
+                }
+                self.expr(expr, scope, ctes)?;
+            }
+        }
+        Ok(())
     }
 }
 
+/// Functions that return one of the values of their first argument.
+const SAME_TYPE: &[&str] = &[
+    "min",
+    "max",
+    "lag",
+    "lead",
+    "first_value",
+    "last_value",
+    "nth_value",
+    "any_value",
+];
+
+/// Replace an enum value by its position, or the other way around.
 fn call(function: &str, arg: Expr, ty: &EnumSchema) -> Expr {
     let labels = ty.variants.iter().cloned().map(Value::Text).collect();
     let labels = Expr::Literal(Value::Array(labels));
@@ -164,75 +535,109 @@ fn call(function: &str, arg: Expr, ty: &EnumSchema) -> Expr {
     }
 }
 
-/// Replace an enum value by its position.
-fn rank(expr: &mut Expr, ty: &EnumSchema) {
-    if !matches!(expr, Expr::Function { name, .. } if name == RANK) {
-        let inner = std::mem::replace(expr, Expr::Default);
-        *expr = call(RANK, inner, ty);
+/// The argument of a call that [`Walk`] added.
+pub(crate) fn enum_call_argument(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Function { name, args, .. } if name == RANK || name == LABEL => args.first(),
+        _ => None,
     }
+}
+
+/// Take out what [`Walk`] added.
+fn remove_enum_calls(expr: &mut Expr) {
+    while let Expr::Function { name, args, .. } = expr
+        && (name == RANK || name == LABEL)
+        && !args.is_empty()
+    {
+        *expr = args.swap_remove(0);
+    }
+    for_each_child_mut(expr, &mut remove_enum_calls);
+}
+
+pub(super) fn rename_text(value: &mut Value, from: &str, to: &str) {
+    match value {
+        Value::Text(s) if s == from => *s = to.to_string(),
+        Value::Array(items) => items.iter_mut().for_each(|v| rename_text(v, from, to)),
+        _ => {}
+    }
+}
+
+/// The expressions of a table that are about its rows.
+fn row_exprs(schema: &mut TableSchema) -> impl Iterator<Item = &mut Expr> {
+    let generated = (schema.columns.iter_mut()).filter_map(|c| c.generated_expr.as_mut());
+    let indexes = (schema.indexes.iter_mut())
+        .flat_map(|i| i.expressions.iter_mut().chain(&mut i.where_clause));
+    (schema.check_constraints.iter_mut())
+        .chain(generated)
+        .chain(indexes)
 }
 
 /// Position of `value` among the labels of its type, to sort by.
-pub(super) fn label_position(ty: &EnumSchema, value: &Value) -> Value {
-    let position = match value {
-        Value::Text(s) => ty.variants.iter().position(|v| v == s),
-        _ => None,
-    };
-    position.map_or_else(|| value.clone(), |i| Value::Int64(i as i64))
+pub(super) fn label_position(t: &EnumType, value: &Value) -> Value {
+    match value {
+        Value::Text(s) => {
+            let position = t.ty.variants.iter().position(|v| v == s);
+            position.map_or_else(|| value.clone(), |i| Value::Int64(i as i64))
+        }
+        Value::Array(items) => Value::Array(items.iter().map(|v| label_position(t, v)).collect()),
+        _ => value.clone(),
+    }
 }
 
 impl Session {
-    fn enum_scope(
+    fn source_columns(
         &self,
         from: &[TableFactor],
         joins: &[Join],
-        ctes: &CteMap,
-    ) -> SqlResult<EnumScope> {
-        let mut scope = EnumScope(Vec::new());
+        ctes: Ctes<'_>,
+    ) -> SqlResult<Vec<SourceColumn>> {
+        let mut out = Vec::new();
         for factor in from.iter().chain(joins.iter().map(|j| &j.right)) {
-            self.add_enum_columns(factor, ctes, &mut scope.0)?;
+            self.add_source(factor, ctes, &mut out)?;
         }
-        Ok(scope)
+        Ok(out)
     }
 
-    fn add_table(
-        &self,
-        schema: &TableSchema,
-        table: &str,
-        out: &mut Vec<SourceColumn>,
-    ) -> SqlResult<()> {
+    fn table_columns(&self, schema: &TableSchema, table: &str) -> SqlResult<Vec<SourceColumn>> {
+        let mut out = Vec::with_capacity(schema.columns.len());
         for col in &schema.columns {
+            let is_array = matches!(&col.data_type, DataType::Array(_));
             let ty = match &col.type_display {
-                Some(name) if col.data_type == DataType::Text => self.find_enum(name)?,
+                Some(name) if is_array || col.data_type == DataType::Text => {
+                    self.find_enum(name)?
+                }
                 _ => None,
             };
             out.push(SourceColumn {
                 table: Some(table.into()),
                 name: col.name.clone(),
-                ty: ty.map(Arc::new),
+                ty: ty.map(|ty| EnumType {
+                    ty: Arc::new(ty),
+                    is_array,
+                }),
             });
         }
-        Ok(())
+        Ok(out)
     }
 
-    fn add_enum_columns(
+    fn add_source(
         &self,
         factor: &TableFactor,
-        ctes: &CteMap,
+        ctes: Ctes<'_>,
         out: &mut Vec<SourceColumn>,
     ) -> SqlResult<()> {
         if let Some((from, joins)) = factor.as_joins() {
-            out.extend(self.enum_scope(from, joins, ctes)?.0);
+            out.extend(self.source_columns(from, joins, ctes)?);
             return Ok(());
         }
-        let mut add_query = |query: &Query, table: Option<&String>, names: &[String], ctes| {
-            let columns = self.query_enums(query, ctes)?.into_iter();
-            out.extend(columns.enumerate().map(|(i, (name, ty))| SourceColumn {
-                table: table.cloned(),
-                name: names.get(i).cloned().unwrap_or(name),
-                ty,
-            }));
-            Ok(())
+        let mut add = |columns: Outputs, table: Option<&String>, names: &[String]| {
+            out.extend(
+                (columns.into_iter().enumerate()).map(|(i, (name, ty))| SourceColumn {
+                    table: table.cloned(),
+                    name: names.get(i).cloned().unwrap_or(name),
+                    ty,
+                }),
+            );
         };
         match factor {
             TableFactor::Subquery {
@@ -240,7 +645,7 @@ impl Session {
                 alias,
                 col_aliases,
                 ..
-            } => add_query(query, alias.as_ref(), col_aliases, ctes),
+            } => add(self.query_enums(query, ctes)?, alias.as_ref(), col_aliases),
             TableFactor::Table {
                 schema,
                 name,
@@ -248,25 +653,23 @@ impl Session {
                 ..
             } => {
                 let qualifier = alias.as_ref().unwrap_or(name);
-                if schema.is_none()
-                    && let Some(cte) = ctes.get(&name.to_ascii_lowercase())
-                {
-                    out.extend(cte.columns.iter().enumerate().map(|(i, c)| SourceColumn {
-                        table: Some(qualifier.clone()),
-                        name: c.name.clone(),
-                        ty: cte.enums.get(i).cloned().flatten(),
-                    }));
-                    return Ok(());
+                if schema.is_none() {
+                    let nested =
+                        (ctes.nested.iter().rev()).find(|c| c.0.eq_ignore_ascii_case(name));
+                    if let Some((_, outputs)) = nested {
+                        add(outputs.clone(), Some(qualifier), &[]);
+                        return Ok(());
+                    }
+                    if let Some(cte) = ctes.done.get(&name.to_ascii_lowercase()) {
+                        let columns = cte.columns.iter().enumerate();
+                        let columns = columns
+                            .map(|(i, c)| (c.name.clone(), cte.enums.get(i).cloned().flatten()));
+                        add(columns.collect(), Some(qualifier), &[]);
+                        return Ok(());
+                    }
                 }
                 if let Some(t) = self.resolve_table_cached(schema.as_deref(), name)? {
-                    if t.columns.iter().any(|c| c.type_display.is_some()) {
-                        return self.add_table(&t, qualifier, out);
-                    }
-                    out.extend(t.columns.iter().map(|c| SourceColumn {
-                        table: Some(qualifier.clone()),
-                        name: c.name.clone(),
-                        ty: None,
-                    }));
+                    out.extend(self.table_columns(&t, qualifier)?);
                     return Ok(());
                 }
                 let view = self.with_view(|v| {
@@ -278,62 +681,124 @@ impl Session {
                     Ok(None)
                 })?;
                 let depth = self.view_depth.get();
-                let Some(view) = view.filter(|_| depth < MAX_VIEW_DEPTH) else {
-                    return Ok(());
-                };
-                self.view_depth.set(depth + 1);
-                let res = add_query(&view.query, Some(qualifier), &[], &CteMap::new());
-                self.view_depth.set(depth);
-                res
+                if let Some(view) = view.filter(|_| depth < MAX_VIEW_DEPTH) {
+                    self.view_depth.set(depth + 1);
+                    let res = self.query_enums(&view.query, (&CteMap::new()).into());
+                    self.view_depth.set(depth);
+                    add(res?, Some(qualifier), &[]);
+                }
             }
-            _ => Ok(()),
+            _ => {}
         }
+        Ok(())
     }
 
     /// Names and enums of the columns of a query, or nothing if no enum is among them.
-    pub(super) fn query_enums(&self, query: &Query, ctes: &CteMap) -> SqlResult<Outputs> {
-        // Its own `WITH` queries could hide tables.
-        if !query.with.is_empty() {
-            return Ok(Vec::new());
+    fn query_enums(&self, query: &Query, ctes: Ctes<'_>) -> SqlResult<Outputs> {
+        if query.with.is_empty() {
+            return self.body_enums(&query.body, ctes);
         }
-        self.enum_outputs(&query.body, ctes)
+        let mut nested = ctes.nested.to_vec();
+        for cte in &query.with {
+            let ctes = Ctes {
+                nested: &nested,
+                ..ctes
+            };
+            let outputs = self.cte_enums(cte, ctes)?;
+            nested.push((cte.name.clone(), outputs));
+        }
+        let ctes = Ctes {
+            nested: &nested,
+            ..ctes
+        };
+        self.body_enums(&query.body, ctes)
     }
 
-    fn enum_outputs(&self, body: &SetExpr, ctes: &CteMap) -> SqlResult<Outputs> {
-        let sel = match body {
-            SetExpr::Select(sel) => sel,
-            SetExpr::Query(q) => return self.query_enums(q, ctes),
+    fn cte_enums(&self, cte: &Cte, ctes: Ctes<'_>) -> SqlResult<Outputs> {
+        let CteBody::Query(query) = &cte.body else {
+            return Ok(Vec::new());
+        };
+        // It hides others of the same name, also from its own recursive part.
+        let mut nested = ctes.nested.to_vec();
+        nested.push((cte.name.clone(), Vec::new()));
+        let ctes = Ctes {
+            nested: &nested,
+            ..ctes
+        };
+        let mut outputs = self.query_enums(query, ctes)?;
+        for ((column, _), name) in outputs.iter_mut().zip(&cte.columns) {
+            column.clone_from(name);
+        }
+        Ok(outputs)
+    }
+
+    /// The enums of the columns of a `WITH` query that ran.
+    pub(super) fn enums_of_cte(
+        &self,
+        cte: &Cte,
+        ctes: &CteMap,
+    ) -> SqlResult<Vec<Option<EnumType>>> {
+        let outputs = self.cte_enums(cte, ctes.into())?;
+        Ok(outputs.into_iter().map(|(_, ty)| ty).collect())
+    }
+
+    fn body_enums(&self, body: &SetExpr, ctes: Ctes<'_>) -> SqlResult<Outputs> {
+        match body {
+            SetExpr::Select(sel) => self.select_enums(sel, ctes),
+            SetExpr::Query(q) => self.query_enums(q, ctes),
             SetExpr::Union { left, right, .. }
             | SetExpr::Intersect { left, right, .. }
             | SetExpr::Except { left, right, .. } => {
-                let (mut l, r) = (
-                    self.enum_outputs(left, ctes)?,
-                    self.enum_outputs(right, ctes)?,
-                );
+                let mut l = self.body_enums(left, ctes)?;
+                let r = self.body_enums(right, ctes)?;
                 for (i, (_, ty)) in l.iter_mut().enumerate() {
                     let other = r.get(i).and_then(|(_, ty)| ty.as_ref());
                     let is_constant = matches!(&**right, SetExpr::Select(sel) if matches!(
                         sel.projection.get(i),
                         Some(SelectItem::Expr { expr: Expr::Literal(_), .. })
                     ));
+                    // The recursive part of a `WITH` query takes its type from the first one.
                     if !is_constant
-                        && !matches!((&ty, other), (Some(a), Some(b)) if a.name == b.name)
+                        && !r.is_empty()
+                        && !matches!((&ty, other), (Some(a), Some(b)) if same_enum(&a.ty, &b.ty))
                     {
                         *ty = None;
                     }
                 }
-                return Ok(l);
+                Ok(l)
             }
-            _ => return Ok(Vec::new()),
+            SetExpr::Values(_) => Ok(Vec::new()),
+        }
+    }
+
+    fn select_enums(&self, sel: &SelectStmt, ctes: Ctes<'_>) -> SqlResult<Outputs> {
+        let scope = EnumScope {
+            columns: self.source_columns(&sel.from, &sel.joins, ctes)?,
+            outer: None,
         };
-        let scope = self.enum_scope(&sel.from, &sel.joins, ctes)?;
-        if scope.is_empty() {
+        let casts = |item: &SelectItem| {
+            matches!(
+                item,
+                SelectItem::Expr {
+                    expr: Expr::Cast {
+                        type_name: Some(_),
+                        ..
+                    },
+                    ..
+                }
+            )
+        };
+        if scope.is_empty() && !sel.projection.iter().any(casts) {
             return Ok(Vec::new());
         }
+        let walk = Walk {
+            session: self,
+            task: Task::Order { params: &[] },
+        };
         let mut out = Vec::new();
         for item in &sel.projection {
             let mut add = |only: Option<&str>| {
-                let columns = scope.0.iter().filter(|c| match (only, &c.table) {
+                let columns = scope.columns.iter().filter(|c| match (only, &c.table) {
                     (Some(want), Some(t)) => t.eq_ignore_ascii_case(want),
                     (Some(_), None) => false,
                     (None, _) => true,
@@ -349,7 +814,7 @@ impl Session {
                 SelectItem::QualifiedWildcard(table) => add(Some(table)),
                 SelectItem::Expr { expr, alias } => out.push((
                     alias.clone().unwrap_or_else(|| default_expr_name(expr)),
-                    scope.enum_of(expr).cloned(),
+                    walk.enum_of(expr, &scope, ctes),
                 )),
             }
         }
@@ -362,30 +827,40 @@ impl Session {
         query: &Query,
         plan: &OutputPlan,
         ctes: &CteMap,
-    ) -> SqlResult<Vec<Option<Arc<EnumSchema>>>> {
+    ) -> SqlResult<Vec<Option<EnumType>>> {
+        let ctes = Ctes::from(ctes);
         if plan.sort.is_empty() {
             return Ok(Vec::new());
         }
-        let scope = match &query.body {
-            SetExpr::Select(sel) => self.enum_scope(&sel.from, &sel.joins, ctes)?,
-            _ => EnumScope(Vec::new()),
+        let columns = match &query.body {
+            SetExpr::Select(sel) => self.source_columns(&sel.from, &sel.joins, ctes)?,
+            _ => Vec::new(),
         };
-        if matches!(query.body, SetExpr::Select(_)) && scope.is_empty() {
-            return Ok(Vec::new());
-        }
-        let outputs = self.enum_outputs(&query.body, ctes)?;
+        let scope = EnumScope {
+            columns,
+            outer: None,
+        };
+        let outputs = self.body_enums(&query.body, ctes)?;
+        let walk = Walk {
+            session: self,
+            task: Task::Order { params: &[] },
+        };
         let keys = plan.sort.iter().zip(&query.order_by).map(|(key, ob)| {
+            let output = |found: Option<&(String, Option<EnumType>)>| found?.1.clone();
             match (key, &ob.expr) {
-                (SortKey::Column(i), _) => outputs.get(*i).and_then(|(_, ty)| ty.as_ref()),
-                (SortKey::Hidden(i), _) => plan.hidden.get(*i).and_then(|e| scope.enum_of(e)),
-                (SortKey::Expr, Expr::Identifier(name)) => (outputs.iter())
-                    .find(|(n, _)| n.eq_ignore_ascii_case(name))
-                    .and_then(|(_, ty)| ty.as_ref()),
+                (SortKey::Column(i), _) => output(outputs.get(*i)),
+                (SortKey::Hidden(i), _) => walk.enum_of(plan.hidden.get(*i)?, &scope, ctes),
+                (SortKey::Expr, Expr::Identifier(name)) => {
+                    output((outputs.iter()).find(|(n, _)| n.eq_ignore_ascii_case(name)))
+                }
                 _ => None,
             }
-            .cloned()
         });
-        Ok(keys.collect())
+        let keys: Vec<_> = keys.collect();
+        Ok(match keys.iter().any(Option::is_some) {
+            true => keys,
+            false => Vec::new(),
+        })
     }
 
     /// `sel` with the order of enums spelled out, if it uses any.
@@ -395,49 +870,214 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Cow<'s, SelectStmt>> {
-        let scope = self.enum_scope(&sel.from, &sel.joins, ctes)?;
+        let ctes = Ctes::from(ctes);
+        let scope = EnumScope {
+            columns: self.source_columns(&sel.from, &sel.joins, ctes)?,
+            outer: None,
+        };
         if scope.is_empty() {
             return Ok(Cow::Borrowed(sel));
         }
         let mut sel = sel.clone();
-        for item in &mut sel.projection {
+        let walk = Walk {
+            session: self,
+            task: Task::Order { params },
+        };
+        walk.select(&mut sel, &scope, ctes)?;
+        Ok(Cow::Owned(sel))
+    }
+
+    /// The same for the parts of an `INSERT`, `UPDATE` or `DELETE`. `tables` are the names that
+    /// `schema` goes by.
+    pub(super) fn dml_with_enum_order<'e, T: DmlPart + ?Sized>(
+        &self,
+        part: &'e T,
+        schema: &TableSchema,
+        tables: &[&str],
+        (from, joins): (&[TableFactor], &[Join]),
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Cow<'e, T>> {
+        let ctes = Ctes::from(ctes);
+        let mut columns = Vec::new();
+        for table in tables {
+            columns.extend(self.table_columns(schema, table)?);
+        }
+        columns.extend(self.source_columns(from, joins, ctes)?);
+        let scope = EnumScope {
+            columns,
+            outer: None,
+        };
+        if scope.is_empty() {
+            return Ok(Cow::Borrowed(part));
+        }
+        let mut part = part.to_owned();
+        let walk = Walk {
+            session: self,
+            task: Task::Order { params },
+        };
+        T::walk(&mut part, &mut |e| walk.expr(e, &scope, ctes))?;
+        Ok(Cow::Owned(part))
+    }
+
+    // ---- Expressions in the catalog ----
+
+    /// Spell out the order of enums in the constraints, indexes and generated columns of a table,
+    /// as those are evaluated without a session.
+    pub(super) fn order_enums_in(&self, schema: &mut TableSchema) -> SqlResult<()> {
+        let of_table = schema.clone();
+        row_exprs(schema).try_for_each(|e| self.order_enums(&of_table, e))
+    }
+
+    /// The same for an expression that is not part of `schema` yet.
+    pub(super) fn order_enums(&self, schema: &TableSchema, expr: &mut Expr) -> SqlResult<()> {
+        remove_enum_calls(expr);
+        self.qualify_enums(expr)?;
+        self.walk_row_expr(schema, expr, Task::Order { params: &[] })
+    }
+
+    fn walk_row_expr(
+        &self,
+        schema: &TableSchema,
+        expr: &mut Expr,
+        task: Task<'_>,
+    ) -> SqlResult<()> {
+        let scope = EnumScope {
+            columns: self.table_columns(schema, &schema.name)?,
+            outer: None,
+        };
+        let walk = Walk {
+            session: self,
+            task,
+        };
+        walk.expr(expr, &scope, (&CteMap::new()).into())
+    }
+
+    /// Check the constants in what gives a column of an enum type its value.
+    pub(super) fn check_enum_value(&self, col: &mut ColumnDef) -> SqlResult<()> {
+        self.walk_values(col, Task::Order { params: &[] })
+    }
+
+    fn walk_values(&self, col: &mut ColumnDef, task: Task<'_>) -> SqlResult<()> {
+        let walk = Walk {
+            session: self,
+            task,
+        };
+        let scope = EnumScope {
+            columns: Vec::new(),
+            outer: None,
+        };
+        let found = col.type_display.as_ref().map(|name| self.find_enum(name));
+        let ty = found.transpose()?.flatten().map(|ty| EnumType {
+            ty: Arc::new(ty),
+            is_array: matches!(col.data_type, DataType::Array(_)),
+        });
+        for e in col.default_expr.iter_mut().chain(&mut col.generated_expr) {
+            // `'{a}'` stays the text that it is.
+            let is_text = matches!(e, Expr::Literal(Value::Text(_)));
+            if let Some(ty) = &ty {
+                walk.constants(e, ty)?;
+            }
+            if is_text && let Expr::Literal(v @ Value::Array(_)) = e {
+                *v = Value::Text(v.to_pg_text());
+            }
+        }
+        if let Some(default) = &mut col.default_expr {
+            walk.expr(default, &scope, (&CteMap::new()).into())?;
+            if matches!(task, Task::Order { .. }) {
+                remove_enum_calls(default);
+            }
+        }
+        Ok(())
+    }
+
+    /// Rename a label wherever the definition of a table uses it.
+    pub(super) fn rename_label_in_table(
+        &self,
+        schema: &mut TableSchema,
+        ty: &EnumSchema,
+        from: &str,
+        to: &str,
+    ) -> SqlResult<()> {
+        let task = Task::RenameLabel { ty, from, to };
+        let of_table = schema.clone();
+        for e in row_exprs(schema) {
+            remove_enum_calls(e);
+            self.walk_row_expr(&of_table, e, task)?;
+        }
+        (schema.columns.iter_mut()).try_for_each(|c| self.walk_values(c, task))
+    }
+
+    pub(super) fn rename_label_in_query(
+        &self,
+        query: &mut Query,
+        ty: &EnumSchema,
+        from: &str,
+        to: &str,
+    ) -> SqlResult<()> {
+        let walk = Walk {
+            session: self,
+            task: Task::RenameLabel { ty, from, to },
+        };
+        walk.query(query, None, (&CteMap::new()).into())
+    }
+
+    /// Write out the full names of the enums that an expression casts to.
+    pub(super) fn qualify_enums(&self, expr: &mut Expr) -> SqlResult<()> {
+        if let Expr::Cast {
+            type_name: Some(name),
+            ..
+        } = expr
+            && let Some(ty) = self.find_enum(name)?
+        {
+            *name = enum_name(&ty);
+        }
+        let mut res = Ok(());
+        for_each_child_mut(expr, &mut |e| {
+            if res.is_ok() {
+                res = self.qualify_enums(e);
+            }
+        });
+        res
+    }
+}
+
+/// A part of a data-modifying statement that has expressions in it.
+pub(super) trait DmlPart: ToOwned {
+    fn walk(part: &mut Self::Owned, f: &mut dyn FnMut(&mut Expr) -> SqlResult<()>)
+    -> SqlResult<()>;
+}
+
+impl DmlPart for Expr {
+    fn walk(part: &mut Self, f: &mut dyn FnMut(&mut Expr) -> SqlResult<()>) -> SqlResult<()> {
+        f(part)
+    }
+}
+
+/// The assignments of `SET`.
+impl DmlPart for [(String, Expr)] {
+    fn walk(
+        part: &mut Vec<(String, Expr)>,
+        f: &mut dyn FnMut(&mut Expr) -> SqlResult<()>,
+    ) -> SqlResult<()> {
+        part.iter_mut().try_for_each(|(_, e)| f(e))
+    }
+}
+
+/// `RETURNING`.
+impl DmlPart for [SelectItem] {
+    fn walk(
+        part: &mut Vec<SelectItem>,
+        f: &mut dyn FnMut(&mut Expr) -> SqlResult<()>,
+    ) -> SqlResult<()> {
+        for item in part {
             if let SelectItem::Expr { expr, alias } = item {
                 if alias.is_none() {
                     *alias = Some(default_expr_name(expr));
                 }
-                scope.rewrite(expr, params)?;
+                f(expr)?;
             }
         }
-        let on = sel.joins.iter_mut().filter_map(|j| j.on.as_mut());
-        for e in (sel.where_clause.iter_mut())
-            .chain(&mut sel.having)
-            .chain(&mut sel.group_by)
-            .chain(&mut sel.distinct_on)
-            .chain(on)
-        {
-            scope.rewrite(e, params)?;
-        }
-        Ok(Cow::Owned(sel))
-    }
-
-    /// The same for the condition of an `UPDATE` or `DELETE`.
-    pub(super) fn condition_with_enum_order<'e>(
-        &self,
-        condition: &'e Expr,
-        schema: &TableSchema,
-        table: &str,
-        (from, joins): (&[TableFactor], &[Join]),
-        params: &[Value],
-        ctes: &CteMap,
-    ) -> SqlResult<Cow<'e, Expr>> {
-        let mut scope = EnumScope(Vec::new());
-        self.add_table(schema, table, &mut scope.0)?;
-        scope.0.extend(self.enum_scope(from, joins, ctes)?.0);
-        if scope.is_empty() {
-            return Ok(Cow::Borrowed(condition));
-        }
-        let mut condition = condition.clone();
-        scope.rewrite(&mut condition, params)?;
-        Ok(Cow::Owned(condition))
+        Ok(())
     }
 }

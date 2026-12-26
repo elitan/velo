@@ -226,6 +226,7 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
             data_type,
             numeric_precision,
             numeric_scale,
+            ..
         } => {
             let v = eval_expr(expr, env)?;
             eval_cast(v, data_type, *numeric_precision, *numeric_scale)
@@ -1439,24 +1440,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 Some(Expr::Literal(Value::Array(labels))) => labels,
                 _ => return Err(SqlError::invalid_value("expected the labels of an enum")),
             };
-            match &value {
-                Value::Null => Ok(Value::Null),
-                Value::Int64(i) => {
-                    let label = usize::try_from(*i).ok().and_then(|i| labels.get(i));
-                    Ok(label.cloned().unwrap_or(Value::Null))
-                }
-                value => match labels.iter().position(|l| l == value) {
-                    Some(i) => Ok(Value::Int64(i as i64)),
-                    None => Err(SqlError::Pg {
-                        code: "22P02",
-                        message: format!(
-                            "invalid input value for enum {}: \"{}\"",
-                            eval_arg(args, 2, env)?,
-                            value.to_pg_text()
-                        ),
-                    }),
-                },
-            }
+            swap_enum_value(value, labels, &|| eval_arg(args, 2, env))
         }
         "__kvist_distinct_from" => {
             let a = eval_arg(args, 0, env)?;
@@ -2123,5 +2107,35 @@ fn without_outer_parens(sql: String) -> String {
     match sql.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
         Some(inner) => inner.to_string(),
         None => sql,
+    }
+}
+
+/// The position of a label, or the other way around. Arrays keep their form.
+fn swap_enum_value(
+    value: Value,
+    labels: &[Value],
+    name: &dyn Fn() -> SqlResult<Value>,
+) -> SqlResult<Value> {
+    match value {
+        Value::Null => Ok(Value::Null),
+        Value::Int64(i) => {
+            let label = usize::try_from(i).ok().and_then(|i| labels.get(i));
+            Ok(label.cloned().unwrap_or(Value::Null))
+        }
+        Value::Array(items) => {
+            let items = items.into_iter().map(|v| swap_enum_value(v, labels, name));
+            items.collect::<SqlResult<_>>().map(Value::Array)
+        }
+        value => match labels.iter().position(|l| *l == value) {
+            Some(i) => Ok(Value::Int64(i as i64)),
+            None => Err(SqlError::Pg {
+                code: "22P02",
+                message: format!(
+                    "invalid input value for enum {}: \"{}\"",
+                    name()?,
+                    value.to_pg_text()
+                ),
+            }),
+        },
     }
 }

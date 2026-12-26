@@ -224,48 +224,136 @@ pub fn strip_database_prefix(key: &[u8]) -> &[u8] {
 /// Key prefix of persisted sequence counters.
 pub const SEQUENCE_KEY_PREFIX: &[u8] = b"\x01cat/seq/";
 
-/// Where a SQL sequence is. Later states have a larger `version`, so that commits which land out
-/// of order never move the persisted state back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where a SQL sequence is. Every change of one gets a larger version, so that commits which land
+/// out of order never move the persisted state back. Versions of different branches do not
+/// compare: a merge can bring in a state that knows nothing of what open transactions did here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SequenceState {
-    pub version: u64,
     pub last: i64,
     /// If not, `last` is the next value to hand out.
     pub is_called: bool,
+    pub descends: bool,
+    /// The branch that made this change, and the number of the change.
+    origin: (u64, u64),
+    /// The last state of another branch that this one follows.
+    seen: (u64, u64),
 }
 
 impl SequenceState {
+    /// One that no branch has changed so far.
+    pub fn new(last: i64, is_called: bool, descends: bool) -> Self {
+        Self {
+            last,
+            is_called,
+            descends,
+            ..Self::default()
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(17);
-        out.extend(self.version.to_le_bytes());
+        let mut out = Vec::with_capacity(41);
         out.extend(self.last.to_le_bytes());
-        out.push(u8::from(self.is_called));
+        out.push(u8::from(self.is_called) | u8::from(self.descends) << 1);
+        for n in [self.origin.0, self.origin.1, self.seen.0, self.seen.1] {
+            out.extend(n.to_le_bytes());
+        }
         out
     }
 
     /// Older versions only stored the next value, as a `u64`.
     pub fn decode(raw: &[u8]) -> Option<Self> {
         if let Ok(next) = raw.try_into().map(u64::from_le_bytes) {
-            return Some(Self {
-                version: 0,
-                last: i64::try_from(next).unwrap_or(i64::MAX),
-                is_called: false,
-            });
+            return Some(Self::new(
+                i64::try_from(next).unwrap_or(i64::MAX),
+                false,
+                false,
+            ));
         }
+        let number = |at: usize| Some(u64::from_le_bytes(*raw.get(at..)?.first_chunk()?));
+        let flags = *raw.get(8)?;
         Some(Self {
-            version: u64::from_le_bytes(*raw.first_chunk()?),
-            last: i64::from_le_bytes(*raw.get(8..)?.first_chunk()?),
-            is_called: *raw.get(16)? != 0,
+            last: number(0)?.cast_signed(),
+            is_called: flags & 1 != 0,
+            descends: flags & 2 != 0,
+            origin: (number(9)?, number(17)?),
+            seen: (number(25)?, number(33)?),
         })
+    }
+
+    /// Stands for a merge in place of a branch. The number tells merges apart.
+    const MERGE: u64 = u64::MAX;
+
+    /// Whether this one was made with knowledge of `other`.
+    fn follows(&self, other: &Self) -> bool {
+        let (branch, version) = other.origin;
+        [self.origin, self.seen]
+            .iter()
+            .any(|&(b, v)| b == branch && (v == version || (v > version && branch != Self::MERGE)))
+    }
+
+    /// What holds after `own`, a change on this branch, and `stored`, the state of its last
+    /// commit. If neither knows the other, no value that one of them handed out may come again.
+    pub fn combine(own: Self, stored: Self) -> Self {
+        if stored.follows(&own) {
+            stored
+        } else if own.follows(&stored) {
+            own
+        } else {
+            Self {
+                origin: stored.origin,
+                seen: own.origin,
+                ..Self::furthest(own, stored)
+            }
+        }
+    }
+
+    /// The state for `target` when `source` is merged into it, and both used the sequence.
+    pub fn merge(target: Self, source: Self) -> Self {
+        let both = [target.encode(), source.encode()].concat();
+        let number = both.iter().fold(0xcbf2_9ce4_8422_2325, |hash: u64, b| {
+            (hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        Self {
+            origin: (Self::MERGE, number),
+            seen: target.origin,
+            ..Self::furthest(target, source)
+        }
+    }
+
+    fn furthest(a: Self, b: Self) -> Self {
+        let position = |s: &Self| {
+            let last = i128::from(s.last);
+            (if b.descends { -last } else { last }, s.is_called)
+        };
+        if position(&a) > position(&b) { a } else { b }
+    }
+
+    /// Record a change that `branch` made.
+    fn changed_by(&mut self, branch: u64) {
+        if self.origin.0 != branch {
+            let last = if self.seen.0 == branch {
+                self.seen.1
+            } else {
+                0
+            };
+            self.seen = self.origin;
+            self.origin = (branch, last);
+        }
+        self.origin.1 += 1;
     }
 }
 
-fn newest(a: Option<SequenceState>, b: Option<SequenceState>) -> Option<SequenceState> {
-    [a, b].into_iter().flatten().max_by_key(|s| s.version)
-}
+/// The state of a sequence with the changes of transactions that are still open, and the commit
+/// it was last combined with.
+type LiveSequence = (SequenceState, CommitId);
+type SequenceMap = HashMap<String, HashMap<Vec<u8>, LiveSequence>>;
 
-/// States of sequences per branch, with the changes of transactions that are still open.
-type SequenceMap = HashMap<String, HashMap<Vec<u8>, SequenceState>>;
+fn combined(own: Option<SequenceState>, stored: Option<SequenceState>) -> Option<SequenceState> {
+    match (own, stored) {
+        (Some(own), Some(stored)) => Some(SequenceState::combine(own, stored)),
+        (own, stored) => own.or(stored),
+    }
+}
 /// Rich callback invoked after the WAL `fsync` barrier completes with full `CommitEvent` metadata.
 pub type CommitEventListener = Arc<dyn Fn(&CommitEvent) + Send + Sync>;
 
@@ -323,7 +411,7 @@ struct StoreShared {
     implicit_rowid_seq: AtomicU64,
     /// Reactive commit listeners (powers live CDC, SSE invalidation, and PG `LISTEN`/`NOTIFY`).
     commit_listeners: RwLock<Vec<CommitListener>>,
-    /// Next value handed out per `(branch, sequence key)`; the persisted value is only a floor.
+    /// States of sequences per branch and key.
     sequences: Mutex<SequenceMap>,
     /// Next values by branch and key.
     counters: Mutex<HashMap<(String, Vec<u8>), u64>>,
@@ -1873,26 +1961,37 @@ impl KvistStore {
         initial: SequenceState,
         f: impl FnOnce(&mut SequenceState) -> std::result::Result<R, E>,
     ) -> std::result::Result<R, E> {
-        let stored = self.get(branch, key)?;
+        let (branch_id, head) = {
+            let dag = self.shared.dag.read();
+            let b = dag.branch(branch)?;
+            (b.id, b.head)
+        };
+        // Only a commit can have changed what is stored.
+        let live = |map: &SequenceMap| map.get(branch).and_then(|m| m.get(key).copied());
+        let known = live(&self.shared.sequences.lock()).is_some_and(|(_, at)| at == head);
+        let stored = match known {
+            true => None,
+            false => self.get(branch, key)?,
+        };
         let stored = stored.and_then(|raw| SequenceState::decode(&raw));
         let mut map = self.shared.sequences.lock();
-        let states = map.entry(branch.to_string()).or_default();
-        let mut state = newest(states.get(key).copied(), stored).unwrap_or(initial);
+        let current = combined(live(&map).map(|l| l.0), stored);
+        let mut state = current.unwrap_or(initial);
         let result = f(&mut state)?;
-        state.version += 1;
-        states.insert(key.to_vec(), state);
+        state.descends = initial.descends;
+        state.changed_by(branch_id);
+        let states = map.entry(branch.to_string()).or_default();
+        states.insert(key.to_vec(), (state, head));
         Ok(result)
     }
 
     /// The state of a SQL sequence, unless it still has its initial one.
     pub fn sequence_state(&self, branch: &str, key: &[u8]) -> Result<Option<SequenceState>> {
         let stored = self.get(branch, key)?;
+        let stored = stored.and_then(|raw| SequenceState::decode(&raw));
         let map = self.shared.sequences.lock();
-        let current = map.get(branch).and_then(|states| states.get(key).copied());
-        Ok(newest(
-            current,
-            stored.and_then(|raw| SequenceState::decode(&raw)),
-        ))
+        let live = map.get(branch).and_then(|states| states.get(key));
+        Ok(combined(live.map(|l| l.0), stored))
     }
 
     /// Identifies a session to `lock_row` and `advisory_lock`.

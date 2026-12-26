@@ -4,8 +4,9 @@ use super::*;
 
 use serde_json::Value as Json;
 
-use super::columns::{check_label, enum_name};
+use super::columns::enum_name;
 use super::describe::TableExpr;
+use super::enums::rename_text;
 use crate::eval::pg_quote_ident;
 use crate::foreign_keys::{has_unique_key, referenced_columns, resolve_new_key};
 
@@ -391,6 +392,7 @@ impl Session {
         for check in &schema.check_constraints {
             self.check_table_expr(check, TableExpr::Check, &schema)?;
         }
+        self.order_enums_in(&mut schema)?;
         let fks = std::mem::take(&mut schema.foreign_keys);
         schema.foreign_keys = self.resolve_new_keys(&schema, fks, &mut effects)?;
         save_table_to_batch(&mut wb, &schema)?;
@@ -424,16 +426,14 @@ impl Session {
         if let Some(expr) = &mut schema.columns[c].default_expr {
             self.qualify_sequences(expr)?;
         }
+        if let Some(expr) = &mut schema.columns[c].default_expr {
+            self.qualify_enums(expr)?;
+        }
+        self.check_enum_value(&mut schema.columns[c])?;
         let col = &schema.columns[c];
         let Some(expr) = &col.default_expr else {
             return Ok(());
         };
-        if let (Some(ty), Expr::Literal(label)) = (&col.type_display, expr)
-            && let Some(ty) = self.find_enum(ty)?
-            && !matches!(col.data_type, DataType::Array(_))
-        {
-            check_label(&ty, label)?;
-        }
         self.check_table_expr(expr, TableExpr::Default(col), schema)
     }
 
@@ -891,6 +891,7 @@ impl Session {
         self.resolve_column_type(&mut col)?;
         schema.columns.push(col);
         self.check_new_column(schema, c)?;
+        self.order_enums_in(schema)?;
         new.add_column(c, &schema.columns[c])?;
 
         let sequence = match schema.columns[c].auto_increment {
@@ -957,9 +958,10 @@ impl Session {
             schema.unique_constraints.push(columns);
             schema.unique_names.push(name);
         }
-        let (names, checks): (Vec<_>, Vec<_>) = new.checks.into_iter().unzip();
-        for check in &checks {
+        let (names, mut checks): (Vec<_>, Vec<_>) = new.checks.into_iter().unzip();
+        for check in &mut checks {
             self.check_table_expr(check, TableExpr::Check, schema)?;
+            self.order_enums(schema, check)?;
         }
         for (_, row) in rows {
             if let Some(i) = failed_check(schema, &checks, row, &[], &self.branch)? {
@@ -1388,6 +1390,8 @@ impl Session {
     ) -> SqlResult<()> {
         let names = column_bindings(schema, &schema.name);
         let mut rows = self.table_rows(schema)?;
+        // Its values may have another order.
+        let is_other_enum = col.type_display != schema.columns[c].type_display;
         let mut changed = false;
         for (_, row) in &mut rows {
             let new = match using {
@@ -1405,7 +1409,7 @@ impl Session {
                 None => row[c].clone(),
             };
             let new = [coerce_column_value(new, &col)?];
-            changed |= encode_row(&new) != encode_row(&row[c..=c]);
+            changed |= is_other_enum || encode_row(&new) != encode_row(&row[c..=c]);
             let [new] = new;
             row[c] = new;
         }
@@ -1416,6 +1420,7 @@ impl Session {
         for check in &schema.check_constraints {
             self.check_table_expr(check, TableExpr::Check, schema)?;
         }
+        self.order_enums_in(schema)?;
         let rules = self.row_rules(schema)?;
         if !changed && rules.is_empty() {
             return Ok(());
@@ -1483,7 +1488,7 @@ impl Session {
             ));
         }
         let mut wb = WriteBatch::new(&self.branch).with_message(format!("CREATE INDEX {name}"));
-        let idx = IndexSchema {
+        let mut idx = IndexSchema {
             id: self.alloc_object_id(&mut wb, schema.next_index_id())?,
             name,
             columns,
@@ -1500,6 +1505,9 @@ impl Session {
         }
         if let Some(e) = &idx.where_clause {
             self.check_table_expr(e, TableExpr::IndexPredicate, &schema)?;
+        }
+        for e in idx.expressions.iter_mut().chain(&mut idx.where_clause) {
+            self.order_enums(&schema, e)?;
         }
         let rows = self.table_rows(&schema)?;
         self.build_index(&mut wb, &mut schema, idx, &rows)?;
@@ -1599,15 +1607,22 @@ impl Session {
 
     /// The columns that have an enum as their type, as `(table, column)`.
     fn columns_with_type(&self, ty: &EnumSchema) -> SqlResult<Vec<(TableSchema, usize)>> {
-        let key = |e: &EnumSchema| enum_catalog_key_in_schema(&e.schema, &e.name);
         let mut found = Vec::new();
         for t in self.with_view(|v| list_tables(v))? {
-            for (c, col) in t.columns.iter().enumerate() {
-                if let Some(name) = &col.type_display
-                    && self.find_enum(name)?.is_some_and(|e| key(&e) == key(ty))
-                {
-                    found.push((t.clone(), c));
-                }
+            let columns = self.columns_of_type(&t, ty)?;
+            found.extend(columns.into_iter().map(|c| (t.clone(), c)));
+        }
+        Ok(found)
+    }
+
+    fn columns_of_type(&self, table: &TableSchema, ty: &EnumSchema) -> SqlResult<Vec<usize>> {
+        let key = |e: &EnumSchema| enum_catalog_key_in_schema(&e.schema, &e.name);
+        let mut found = Vec::new();
+        for (c, col) in table.columns.iter().enumerate() {
+            if let Some(name) = &col.type_display
+                && self.find_enum(name)?.is_some_and(|e| key(&e) == key(ty))
+            {
+                found.push(c);
             }
         }
         Ok(found)
@@ -1653,55 +1668,130 @@ impl Session {
                         Some(EnumPosition::After(label)) => position(&ty, label)? + 1,
                     };
                     ty.variants.insert(at, value.clone());
-                    let mut wb = WriteBatch::new(&self.branch).with_message(message);
-                    wb.put(key.clone(), to_json(&ty)?);
-                    self.commit_or_stage(wb, Effects::default())?;
+                    self.run_atomic_stmt(&message, |sess| {
+                        let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
+                        wb.put(key.clone(), to_json(&ty)?);
+                        sess.commit_or_stage(wb, Effects::default())?;
+                        sess.refresh_enum_order(&ty)
+                    })?;
                 }
             }
             AlterEnumAction::RenameValue { from, to } => {
                 check_new_label(to)?;
-                let at = position(&ty, from)?;
+                position(&ty, from)?;
                 if ty.variants.contains(to) {
                     return Err(duplicate(to));
                 }
-                let users = self.columns_with_type(&ty)?;
-                ty.variants[at].clone_from(to);
-                self.run_atomic_stmt(&message, |sess| {
-                    let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
-                    wb.put(key.clone(), to_json(&ty)?);
-                    sess.commit_or_stage(wb, Effects::default())?;
-                    for (t, c) in users {
-                        sess.rename_label(&t, c, from, to)?;
-                    }
-                    Ok(())
-                })?;
+                self.run_atomic_stmt(&message, |sess| sess.rename_enum_label(&ty, from, to))?;
+            }
+            AlterEnumAction::Rename(name) => {
+                self.run_atomic_stmt(&message, |sess| sess.rename_enum(&ty, name))?;
             }
         }
         Ok(QueryResult::empty("ALTER TYPE"))
     }
 
-    /// Rows hold the labels of enums as text.
-    fn rename_label(
-        &mut self,
-        table: &TableSchema,
-        c: usize,
-        from: &str,
-        to: &str,
-    ) -> SqlResult<()> {
-        // An earlier column of the same table may have changed it.
-        let mut table = self.require_table(Some(&table.schema), &table.name)?;
-        let rename = |v: &mut Value| rename_text(v, from, to);
-        let mut rows = self.table_rows(&table)?;
-        for (_, row) in &mut rows {
-            rename(&mut row[c]);
+    /// Bring the order of a changed enum to the expressions that tables have about it.
+    fn refresh_enum_order(&mut self, ty: &EnumSchema) -> SqlResult<()> {
+        for mut table in self.with_view(|v| list_tables(v))? {
+            if self.columns_of_type(&table, ty)?.is_empty() {
+                continue;
+            }
+            let before = to_json(&table)?;
+            self.order_enums_in(&mut table)?;
+            if to_json(&table)? != before {
+                let mut wb = WriteBatch::new(&self.branch).with_message("ALTER TYPE");
+                save_table_to_batch(&mut wb, &table)?;
+                self.commit_or_stage(wb, Effects::redefining(&table))?;
+            }
         }
-        if let Some(Expr::Literal(v)) = &mut table.columns[c].default_expr {
-            rename(v);
+        Ok(())
+    }
+
+    fn rename_enum_label(&mut self, ty: &EnumSchema, from: &str, to: &str) -> SqlResult<()> {
+        let mut renamed = ty.clone();
+        for label in renamed.variants.iter_mut().filter(|l| *l == from) {
+            *label = to.to_string();
         }
         let mut wb = WriteBatch::new(&self.branch).with_message("ALTER TYPE");
-        self.rewrite_rows(&mut wb, &table, rows, false)?;
-        save_table_to_batch(&mut wb, &table)?;
-        self.commit_or_stage(wb, Effects::redefining(&table))
+        let key = enum_catalog_key_in_schema(&ty.schema, &ty.name);
+        wb.put(key, to_json(&renamed)?);
+        for mut view in self.with_view(|v| list_views(v))? {
+            let before = to_json(&view)?;
+            self.rename_label_in_query(&mut view.query, ty, from, to)?;
+            let after = to_json(&view)?;
+            if after != before {
+                wb.put(view_catalog_key_in_schema(&view.schema, &view.name), after);
+            }
+        }
+        self.commit_or_stage(wb, Effects::default())?;
+
+        for table in self.with_view(|v| list_tables(v))? {
+            let mut changed = table.clone();
+            self.rename_label_in_table(&mut changed, ty, from, to)?;
+            self.order_enums_in(&mut changed)?;
+            let mut wb = WriteBatch::new(&self.branch).with_message("ALTER TYPE");
+            let columns = self.columns_of_type(&table, ty)?;
+            if !columns.is_empty() {
+                // Rows hold the labels as text.
+                let mut rows = self.table_rows(&table)?;
+                for value in rows.iter_mut().flat_map(|(_, row)| {
+                    (row.iter_mut().enumerate())
+                        .filter_map(|(c, v)| columns.contains(&c).then_some(v))
+                }) {
+                    rename_text(value, from, to);
+                }
+                self.rewrite_rows(&mut wb, &changed, rows, false)?;
+            } else if to_json(&table)? == to_json(&changed)? {
+                continue;
+            }
+            save_table_to_batch(&mut wb, &changed)?;
+            self.commit_or_stage(wb, Effects::redefining(&changed))?;
+        }
+        Ok(())
+    }
+
+    fn rename_enum(&mut self, ty: &EnumSchema, name: &str) -> SqlResult<()> {
+        let renamed = EnumSchema {
+            name: name.to_string(),
+            ..ty.clone()
+        };
+        let key = enum_catalog_key_in_schema(&ty.schema, name);
+        if self.with_view(|v| Ok(v.kv_get(&key)?.is_some()))? {
+            return Err(SqlError::Pg {
+                code: "42710",
+                message: format!("type \"{name}\" already exists"),
+            });
+        }
+        let (old, new) = (enum_name(ty), enum_name(&renamed));
+        let mut wb = WriteBatch::new(&self.branch).with_message("ALTER TYPE");
+        wb.delete(enum_catalog_key_in_schema(&ty.schema, &ty.name));
+        wb.put(key, to_json(&renamed)?);
+        let mut effects = Effects::default();
+        for mut table in self.with_view(|v| list_tables(v))? {
+            let columns = self.columns_of_type(&table, ty)?;
+            let mut json = serde_json::to_value(&table).map_err(json_error)?;
+            let casts = rename_casts(&mut json, &old, &new);
+            if casts {
+                table = serde_json::from_value(json).map_err(json_error)?;
+            }
+            for c in &columns {
+                table.columns[*c].type_display = Some(new.clone());
+            }
+            if casts || !columns.is_empty() {
+                save_table_to_batch(&mut wb, &table)?;
+                effects.scanned.push(table.id);
+            }
+        }
+        for view in self.with_view(|v| list_views(v))? {
+            let mut json = serde_json::to_value(&view).map_err(json_error)?;
+            if rename_casts(&mut json, &old, &new) {
+                let key = view_catalog_key_in_schema(&view.schema, &view.name);
+                wb.put(key, serde_json::to_vec(&json).map_err(json_error)?);
+            }
+        }
+        self.commit_or_stage(wb, effects)?;
+        self.refresh_enum_order(&renamed)
     }
 
     pub(super) fn exec_create_enum(
@@ -1825,11 +1915,30 @@ fn check_new_label(label: &str) -> SqlResult<()> {
     .with_detail("Labels must be 63 bytes or less."))
 }
 
-fn rename_text(value: &mut Value, from: &str, to: &str) {
-    match value {
-        Value::Text(s) if s == from => *s = to.to_string(),
-        Value::Array(items) => items.iter_mut().for_each(|v| rename_text(v, from, to)),
-        _ => {}
+/// Use the new name of an enum in casts to it. Returns whether there were any.
+fn rename_casts(json: &mut Json, old: &str, new: &str) -> bool {
+    match json {
+        Json::Object(fields) => {
+            let mut found = false;
+            for (name, value) in fields {
+                found |= match value {
+                    Json::String(ty) if name == "type_name" && ty.eq_ignore_ascii_case(old) => {
+                        *ty = new.to_string();
+                        true
+                    }
+                    value => rename_casts(value, old, new),
+                };
+            }
+            found
+        }
+        Json::Array(items) => {
+            let mut found = false;
+            for item in items {
+                found |= rename_casts(item, old, new);
+            }
+            found
+        }
+        _ => false,
     }
 }
 

@@ -311,9 +311,19 @@ impl Session {
     /// Add the positions of the sequences this session used to a commit, so that no value in it
     /// can be handed out again.
     pub(super) fn save_sequences(&self, wb: &mut WriteBatch, is_written: impl Fn(&[u8]) -> bool) {
+        // A sequence whose creation was rolled back is no concern. Its id may be taken again after
+        // a restart, unless this or an earlier commit counts it.
+        let counter = self.scope_physical_key(&next_table_id_key());
+        let next_id = match is_written(&counter) {
+            true => u64::MAX,
+            false => (self.store.get(&self.branch, &counter).ok().flatten())
+                .map_or(0, |raw| decode_u64(&raw)),
+        };
         for key in &self.used_sequences.borrow().unsaved {
+            let id = sequence_state_id(strip_db_namespace(key));
             // Unless the sequence is dropped.
             if !is_written(key)
+                && id.is_some_and(|id| u64::from(id) < next_id)
                 && let Ok(Some(state)) = self.store.sequence_state(&self.branch, key)
             {
                 wb.put(key.clone(), state.encode());
@@ -476,6 +486,7 @@ impl Session {
             cache: 1,
             owner: None,
             state_id: id,
+            state_column: 0,
             first: 1,
             first_is_called: false,
             implicit: None,
@@ -574,13 +585,8 @@ impl Session {
             let Some(old) = old.filter(|s| s.implicit == Some(c)) else {
                 return Err(SqlError::duplicate_table(&name));
             };
-            let state = self.sequence_state(&old)?;
-            let id = self.alloc_object_id(wb, 1)?;
+            // The same on every branch.
             let seq = SequenceSchema {
-                id,
-                state_id: id,
-                first: state.last,
-                first_is_called: state.is_called,
                 implicit: None,
                 ..old
             };
@@ -625,6 +631,7 @@ impl Session {
                     sess.apply_sequence_options(&mut seq, options, false)?;
                     if let Some(to) = options.restart {
                         seq.state_id = sess.alloc_object_id(&mut wb, 1)?;
+                        seq.state_column = 0;
                         seq.first = to.unwrap_or(seq.start);
                         seq.first_is_called = false;
                     }
@@ -774,6 +781,7 @@ impl Session {
         for mut seq in owned {
             if seq.owner.as_ref().is_some_and(|o| o.0 == table.id) {
                 seq.state_id = self.alloc_object_id(wb, 1)?;
+                seq.state_column = 0;
                 seq.first = seq.start;
                 seq.first_is_called = false;
                 save_sequence(wb, &seq)?;

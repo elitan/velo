@@ -1692,9 +1692,17 @@ impl Parser {
         ))
     }
 
-    fn parse_data_type(&mut self) -> SqlResult<(DataType, Option<u16>, Option<u16>)> {
-        let (dt, _, p, s, _, _) = self.parse_data_type_detailed()?;
-        Ok((dt, p, s))
+    /// `expr` with a cast to the type that follows.
+    fn parse_cast(&mut self, expr: Expr) -> SqlResult<Expr> {
+        let (data_type, _, numeric_precision, numeric_scale, type_name, _) =
+            self.parse_data_type_detailed()?;
+        Ok(Expr::Cast {
+            expr: Box::new(expr),
+            data_type,
+            numeric_precision,
+            numeric_scale,
+            type_name,
+        })
     }
 
     fn skip_type_modifiers(&mut self) {
@@ -2021,7 +2029,7 @@ impl Parser {
         let mut o = SequenceOptions::default();
         loop {
             if self.eat_kw("AS") {
-                let data_type = self.parse_data_type()?.0;
+                let data_type = self.parse_data_type_detailed()?.0;
                 if !matches!(data_type, DataType::Int2 | DataType::Int4 | DataType::Int8) {
                     return Err(SqlError::Pg {
                         code: "22023",
@@ -2156,16 +2164,16 @@ impl Parser {
                 position,
             }
         } else if self.eat_kw("RENAME") {
-            if !self.eat_kw("VALUE") {
-                return Err(SqlError::feature_not_supported(
-                    "ALTER TYPE ... RENAME TO is not supported",
-                ));
-            }
-            let from = self.parse_string()?;
-            self.expect_kw("TO")?;
-            AlterEnumAction::RenameValue {
-                from,
-                to: self.parse_string()?,
+            if self.eat_kw("TO") {
+                AlterEnumAction::Rename(self.parse_ident()?)
+            } else {
+                self.expect_kw("VALUE")?;
+                let from = self.parse_string()?;
+                self.expect_kw("TO")?;
+                AlterEnumAction::RenameValue {
+                    from,
+                    to: self.parse_string()?,
+                }
             }
         } else if self.eat_kw("OWNER") {
             self.expect_kw("TO")?;
@@ -3510,16 +3518,15 @@ impl Parser {
             lhs = call("__kvist_regnamespace", vec![lhs]);
         } else {
             self.pos = save;
-            let (dt, p, s) = self.parse_data_type()?;
-            if dt == DataType::Text {
-                show_regclass(&mut lhs);
+            lhs = self.parse_cast(lhs)?;
+            if let Expr::Cast {
+                expr,
+                data_type: DataType::Text,
+                ..
+            } = &mut lhs
+            {
+                show_regclass(expr);
             }
-            lhs = Expr::Cast {
-                expr: Box::new(lhs),
-                data_type: dt,
-                numeric_precision: p,
-                numeric_scale: s,
-            };
         }
         Ok(lhs)
     }
@@ -3965,14 +3972,9 @@ impl Parser {
             self.expect(&Token::LParen)?;
             let expr = self.parse_expr()?;
             self.expect_kw("AS")?;
-            let (data_type, numeric_precision, numeric_scale) = self.parse_data_type()?;
+            let cast = self.parse_cast(expr)?;
             self.expect(&Token::RParen)?;
-            return Ok(Some(Expr::Cast {
-                expr: Box::new(expr),
-                data_type,
-                numeric_precision,
-                numeric_scale,
-            }));
+            return Ok(Some(cast));
         }
         if self.eat_kw("CASE") {
             let operand = if !self.is_kw("WHEN") {
@@ -4072,16 +4074,13 @@ impl Parser {
             return Ok(None);
         }
         let start = self.pos;
-        if let Ok((data_type, numeric_precision, numeric_scale)) = self.parse_data_type()
+        if let Ok(mut cast) = self.parse_cast(Expr::Default)
             && let Token::StringLit(s) = self.peek().clone()
+            && let Expr::Cast { expr, .. } = &mut cast
         {
+            **expr = Expr::Literal(Value::Text(s));
             self.next();
-            return Ok(Some(Expr::Cast {
-                expr: Box::new(Expr::Literal(Value::Text(s))),
-                data_type,
-                numeric_precision,
-                numeric_scale,
-            }));
+            return Ok(Some(cast));
         }
         self.pos = start;
         Ok(None)
