@@ -82,10 +82,15 @@ async fn a_restore_does_not_erase_what_it_undid() {
             store.vacuum().unwrap();
         }
 
-        // Undone rows do not come back with a branch that still has them, but its own do.
+        // A branch still has what it was made from, so merging it brings that back. Only an
+        // archive does not say which commit it is from, so its restore counts as a change.
         mgr.sql_merge(P, "dev", "main", MergeStrategy::AbortOnConflict)
             .unwrap();
-        assert_eq!(ids(&store, "main"), "1 2 4 100", "{way}");
+        let merged = match way {
+            "backup archive" => "1 2 4 100",
+            _ => "1 2 3 4 100",
+        };
+        assert_eq!(ids(&store, "main"), merged, "{way}");
 
         // The mistake was to restore: go back to before that.
         mgr.restore_branch_pitr_in_place(P, "main", "main", third)
@@ -166,6 +171,36 @@ fn points_in_time_are_exact() {
         assert!(refused, "at {ms}: {early:?}");
     }
     assert_eq!(store.list_branches().len(), 1);
+}
+
+/// A merge that was undone must not count as merged.
+#[test]
+fn an_undone_merge_can_be_merged_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || KvistStore::open(dir.path(), StoreConfig::default()).unwrap();
+    let store = open();
+    run(&store, "main", "CREATE TABLE t (id INT PRIMARY KEY)");
+    run(&store, "main", "INSERT INTO t VALUES (1)");
+    store.create_branch("dev", "main").unwrap();
+    run(&store, "dev", "INSERT INTO t VALUES (2), (3)");
+    run(&store, "main", "INSERT INTO t VALUES (10)");
+    store.create_snapshot("before", "main").unwrap();
+    let merge = |store: &KvistStore| {
+        kvist_sql::sql_three_way_merge(store, "dev", "main", MergeStrategy::AbortOnConflict)
+            .unwrap()
+    };
+    merge(&store);
+    assert_eq!(ids(&store, "main"), "1 2 3 10");
+
+    store.restore_snapshot("before", "main").unwrap();
+    assert_eq!(ids(&store, "main"), "1 10");
+    run(&store, "dev", "UPDATE t SET id = 4 WHERE id = 3");
+    store.vacuum().unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    let store = open();
+    merge(&store);
+    assert_eq!(ids(&store, "main"), "1 2 4 10");
 }
 
 #[test]

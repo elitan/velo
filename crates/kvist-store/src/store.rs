@@ -112,6 +112,7 @@ fn check_dag(dag: &DagState, next_page_id: PageId) -> Result<()> {
         "a commit without its page"
     } else if (dag.commits.values())
         .any(|c| c.parent.max(c.second_parent).is_some_and(|p| p >= c.id))
+        || dag.undone.iter().any(|(restore, head)| head >= restore)
     {
         "a commit older than its parent"
     } else if dag.commits.keys().any(|&id| id >= dag.next_commit_id)
@@ -929,20 +930,7 @@ impl StoreShared {
                 timestamp_ms,
                 message,
             } => {
-                let head = dag.branch(branch)?.head;
-                let root = dag.commit(*commit)?.root_page;
-                // Content from elsewhere is merged in, or a later merge with where it came from
-                // would start too far back.
-                let foreign = dag.find_lca(head, *commit).ok() != Some(*commit);
-                let second_parent = foreign.then_some(*commit);
-                let cid = dag.add_commit(
-                    Some(head),
-                    second_parent,
-                    root,
-                    *timestamp_ms,
-                    message.clone(),
-                );
-                dag.branches.get_mut(branch).unwrap().head = cid;
+                let cid = dag.add_restore(branch, *commit, *timestamp_ms, message.clone())?;
                 self.sequences.lock().remove(branch);
                 ws.superblock.commit_seq = cid.0;
                 self.catalog_version.fetch_add(1, Ordering::Release);
@@ -2890,7 +2878,7 @@ impl KvistStore {
         self.shared.branch_deletes.load(Ordering::Acquire)
     }
 
-    /// True if `commit` is the head of `branch` or one of its ancestors.
+    /// True if `commit` is the head of `branch`, was that before a restore, or is an ancestor.
     pub fn branch_contains_commit(&self, branch: &str, commit: CommitId) -> Result<bool> {
         let dag = self.shared.dag.read();
         let mut stack = vec![dag.branch(branch)?.head];
@@ -2906,6 +2894,7 @@ impl KvistStore {
             let node = dag.commit(cid)?;
             stack.extend(node.parent);
             stack.extend(node.second_parent);
+            stack.extend(dag.undone.get(&cid));
         }
         Ok(false)
     }
