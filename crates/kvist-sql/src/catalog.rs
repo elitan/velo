@@ -1635,6 +1635,9 @@ pub fn load_view<V: KvView + ?Sized>(view: &V, name: &str) -> SqlResult<Option<V
     load_view_in_schema(view, "public", name)
 }
 
+#[cfg(test)]
+thread_local!(pub(crate) static VIEW_LOADS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+
 pub fn load_view_in_schema<V: KvView + ?Sized>(
     view: &V,
     schema: &str,
@@ -1644,6 +1647,8 @@ pub fn load_view_in_schema<V: KvView + ?Sized>(
     let Some(bytes) = view.kv_get(&key)? else {
         return Ok(None);
     };
+    #[cfg(test)]
+    VIEW_LOADS.set(VIEW_LOADS.get() + 1);
     let vs: ViewSchema = from_json(&bytes)?;
     Ok(Some(vs))
 }

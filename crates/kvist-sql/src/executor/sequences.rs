@@ -84,6 +84,7 @@ impl Session {
     }
 
     pub(super) fn call_sequence_function(&self, name: &str, args: &[Value]) -> SqlResult<Value> {
+        count_volatile_call();
         let arguments = match name {
             "lastval" => 0..=0,
             "setval" => 2..=3,

@@ -72,7 +72,8 @@ impl Session {
             return Ok(None);
         };
         let params = early.params;
-        let bound = bind_outer_refs(&condition, &table, Some(qual), &early.outer);
+        let bound_rows = RefCell::default();
+        let bound = bind_outer_refs(&condition, &table, Some(qual), &early.outer, &bound_rows);
         let plan = self.plan_early_scan(&table, qual, Some(&bound), params, max_lookup_cost);
         let scan = match plan {
             Ok((plan, true)) if !self.finds_all_rows(&table, &plan, params)? => return Ok(None),

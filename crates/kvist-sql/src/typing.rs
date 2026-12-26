@@ -83,6 +83,7 @@ impl TypeEnv<'_> {
         if let Some(t) = row.types.get(i) {
             return Some(t.clone());
         }
+        row.was_read.set();
         match &row.values[i] {
             // Either could be a smaller type.
             Value::Null | Value::Int64(_) | Value::Float64(_) => None,

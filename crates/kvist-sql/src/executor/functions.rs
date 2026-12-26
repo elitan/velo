@@ -1871,15 +1871,13 @@ impl Session {
     fn apart<T>(&self, params: &Params, f: impl FnOnce() -> SqlResult<T>) -> SqlResult<T> {
         let outer = self.outer_scope.take();
         let types = self.param_types.replace(params.types.clone());
-        let subqueries = self.subquery_cache.take();
-        let in_subqueries = self.in_subquery_cache.take();
+        let subqueries = self.subqueries.take();
         let (needs_ctid, where_done) = (self.needs_ctid.get(), self.where_done.take());
         let ctid_use = self.set_ctid_use(CtidUse::default());
         let result = f();
         self.outer_scope.replace(outer);
         self.param_types.replace(types);
-        self.subquery_cache.replace(subqueries);
-        self.in_subquery_cache.replace(in_subqueries);
+        self.subqueries.replace(subqueries);
         self.set_ctid_use(ctid_use);
         self.needs_ctid.set(needs_ctid);
         self.where_done.set(where_done);
@@ -1944,8 +1942,7 @@ impl Session {
     /// running it again: only the statement that called the function can do that.
     fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
         self.outer_scope.take();
-        self.subquery_cache.get_mut().clear();
-        self.in_subquery_cache.get_mut().clear();
+        self.subqueries.get_mut().clear();
         self.set_ctid_use(CtidUse::default());
         // Earlier statements of the function could have changed them.
         let _trgm_guard = trgm::use_session(
@@ -2040,8 +2037,8 @@ impl Session {
             earlier_locks: RefCell::default(),
             retry: Cell::new(false),
             view_depth: self.view_depth.clone(),
-            subquery_cache: RefCell::default(),
-            in_subquery_cache: RefCell::default(),
+            enums_of_views: RefCell::default(),
+            subqueries: RefCell::default(),
             pending_locks: RefCell::default(),
             needs_ctid: Cell::new(false),
             ctid_use: RefCell::default(),

@@ -34,8 +34,9 @@ impl Session {
             // reading them is the smaller part.
             let has_lateral = sel.joins.iter().any(|j| is_lateral(&j.right));
             if !has_lateral && (all_inner || condition.is_some()) {
+                let bound_rows = RefCell::default();
                 let bound = (condition.as_ref())
-                    .map(|c| bind_outer_refs(c, &table, Some(qual), &early.outer));
+                    .map(|c| bind_outer_refs(c, &table, Some(qual), &early.outer, &bound_rows));
                 let max_cost = self.max_lookup_cost(&table)?;
                 let plan = self.plan_early_scan(&table, qual, bound.as_ref(), params, max_cost);
                 let plan = match plan {
