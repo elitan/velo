@@ -924,6 +924,7 @@ impl Gen {
             return (format!("({a}) {op} ({b}){tail}"), tys);
         }
         match self.below(10) {
+            0 if self.chance(50) => (self.grouped_by_key(&tys), tys),
             0..=2 => (self.grouped(depth, &tys), tys),
             3 if wanted.is_none() => self.windowed(),
             _ => {
@@ -1040,6 +1041,35 @@ impl Gen {
             let (ty, op) = (self.pick(&[&Int, &Big, &Num]), self.pick(&["<", ">=", "="]));
             let a = self.aggregate(*ty, &cols);
             q += &format!(" HAVING {a} {op} {}", self.below(5));
+        }
+        q + &self.tail(tys.len())
+    }
+
+    /// Groups by the primary key of a table, so that its other columns can be used, too.
+    fn grouped_by_key(&mut self, tys: &[Ty]) -> String {
+        let (mut from, mut cols) = self.table_ref();
+        // `WITH` queries have no keys.
+        while cols[0].name != "id" {
+            (from, cols) = self.table_ref();
+        }
+        let alias = cols[0].sql.trim_end_matches(".id").to_string();
+        let mut items = Vec::new();
+        for &ty in tys {
+            items.push(match self.below(5) {
+                0 => self.aggregate(ty, &cols),
+                1 => self.expr(ty, &cols, 1),
+                2 if matches!(ty, Json) => format!("to_jsonb({alias}) -> 'id'"),
+                2 if matches!(ty, Text) => format!("to_jsonb({alias}) ->> 'id'"),
+                _ => self.scalar_subquery(ty, &cols, 1),
+            });
+        }
+        let mut q = format!("SELECT {} FROM {from}", items.join(", "));
+        if self.chance(35) {
+            q += &format!(" WHERE {}", self.expr(Bool, &cols, 1));
+        }
+        q += &format!(" GROUP BY {alias}.id");
+        if self.chance(25) {
+            q += &format!(" HAVING {}", self.expr(Bool, &cols, 1));
         }
         q + &self.tail(tys.len())
     }

@@ -18,6 +18,7 @@ use crate::catalog::*;
 use crate::catalog_lookup::CatalogLookup;
 use crate::commit::{Effects, LockSet, WriteSet, diff_key, merge_counters};
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
+use crate::ctid::{query_uses_ctid, statement_uses_ctid};
 use crate::error::{SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, apply_parent_changes, check_references};
@@ -369,7 +370,7 @@ fn overlay_range<'a>(
     map: &'a OverlayMap,
     start: Option<&[u8]>,
     end: Option<&[u8]>,
-) -> impl Iterator<Item = (&'a Vec<u8>, &'a Option<Vec<u8>>)> {
+) -> impl Iterator<Item = (&'a Vec<u8>, &'a Option<Vec<u8>>)> + use<'a> {
     let lo = start.map_or(Bound::Unbounded, Bound::Included);
     // `BTreeMap::range` panics on inverted bounds.
     let empty = matches!((start, end), (Some(s), Some(e)) if s > e);
@@ -452,6 +453,75 @@ fn estimate_existing(base: &dyn KvView, keys: &[&[u8]]) -> SqlResult<f64> {
         found += usize::from(base.kv_estimate_range(Some(keys[i]), Some(&key_end))? > 0);
     }
     Ok(found as f64 * (keys.len() as f64 / looked_up as f64))
+}
+
+/// Fold over every row under `prefix` in `base` with the pending writes in `overlay` applied on
+/// top, on several cores. Returns the accumulators in key order.
+fn fold_rows<Acc: Send>(
+    base: &ReadSnapshot,
+    overlay: &OverlayMap,
+    prefix: &[u8],
+    init: impl Fn() -> Acc + Sync,
+    fold: impl Fn(&mut Acc, &[u8]) -> SqlResult<()> + Sync,
+) -> SqlResult<Vec<Acc>> {
+    let scan_error = |e| match e {
+        Ok(e) => SqlError::from(e),
+        Err(e) => e,
+    };
+    let end = next_prefix(prefix);
+    let end = end.as_deref();
+    let mut writes = overlay_range(overlay, Some(prefix), end).peekable();
+    if writes.peek().is_none() {
+        return base
+            .parallel_for_each_prefix(prefix, init, |acc, _k, raw| fold(acc, raw).map(|()| true))
+            .map_err(scan_error);
+    }
+
+    // Every worker applies the pending writes from its first to its last key.
+    let workers = base
+        .parallel_for_each_prefix(
+            prefix,
+            || (init(), None),
+            |(acc, state), k, raw| {
+                let (_, writes) = state.get_or_insert_with(|| {
+                    let writes = overlay_range(overlay, Some(k), end).peekable();
+                    (k.to_vec(), writes)
+                });
+                while let Some((_, v)) = writes.next_if(|(pk, _)| pk.as_slice() < k) {
+                    if let Some(v) = v {
+                        fold(acc, v)?;
+                    }
+                }
+                match writes.next_if(|(pk, _)| pk.as_slice() == k) {
+                    Some((_, Some(v))) => fold(acc, v)?,
+                    Some((_, None)) => {}
+                    None => fold(acc, raw)?,
+                }
+                Ok(true)
+            },
+        )
+        .map_err(scan_error)?;
+
+    // What is left are the gaps: before the first worker, and after each one up to the next.
+    let mut out = vec![init()];
+    for (acc, state) in workers {
+        let Some((first_key, rest)) = state else {
+            continue;
+        };
+        while let Some((_, v)) = writes.next_if(|(pk, _)| **pk < first_key) {
+            if let (Some(v), Some(acc)) = (v, out.last_mut()) {
+                fold(acc, v)?;
+            }
+        }
+        out.push(acc);
+        writes = rest;
+    }
+    for v in writes.filter_map(|(_, v)| v.as_ref()) {
+        if let Some(acc) = out.last_mut() {
+            fold(acc, v)?;
+        }
+    }
+    Ok(out)
 }
 
 impl TxState {
@@ -806,7 +876,7 @@ pub struct Session {
     in_subquery_cache: RefCell<HashMap<QueryId, Arc<InSubqueryEntry>>>,
     /// Rows locked by `SELECT ... FOR UPDATE` in the running statement.
     pending_locks: RefCell<PendingLocks>,
-    /// The running query needs the `ctid` of every row to lock it.
+    /// The running query needs the `ctid` of every row, to lock it or because it uses the column.
     needs_ctid: Cell<bool>,
     /// Owner of this session's row locks and advisory locks.
     lock_owner: u64,
@@ -2053,6 +2123,7 @@ impl Session {
                 Statement::Set { .. } | Statement::Show { .. } | Statement::ResetAll
             );
         }
+        self.needs_ctid.set(statement_uses_ctid(stmt));
 
         self.check_statement(stmt)?;
 
@@ -2662,6 +2733,34 @@ impl Session {
         let before = &mut self.statement.get_mut().before;
         if let (Some(tx), None) = (&self.tx, &before) {
             *before = Some(Arc::new(tx.overlay.clone()));
+        }
+    }
+
+    /// Fold over all rows of a table the running statement sees, on several cores. Returns the
+    /// accumulators in key order. Reads the same as `scan_table_factor`.
+    fn fold_table<Acc: Send>(
+        &self,
+        table: &TableSchema,
+        init: impl Fn() -> Acc + Sync,
+        fold: impl Fn(&mut Acc, &[u8]) -> SqlResult<()> + Sync,
+    ) -> SqlResult<Vec<Acc>> {
+        let interrupt = &*self.interrupt;
+        let fold = |acc: &mut Acc, raw: &[u8]| {
+            interrupt.tick()?;
+            fold(acc, raw)
+        };
+        let prefix = self.scope_physical_key(&row_prefix(table.id));
+        match &self.tx {
+            Some(tx) => {
+                tx.record_range(Some(&prefix), next_prefix(&prefix).as_deref());
+                let before = self.overlay_before();
+                let overlay = before.as_deref().unwrap_or(&tx.overlay);
+                fold_rows(&tx.snapshot, overlay, &prefix, init, fold)
+            }
+            None => {
+                let snap = self.statement_snapshot()?.0;
+                fold_rows(&snap, &OverlayMap::new(), &prefix, init, fold)
+            }
         }
     }
 
@@ -4290,8 +4389,10 @@ impl Session {
                 }
             }
         }
-        let needs_ctid = tables.iter().any(|(_, t, _)| t.primary_key.is_empty());
-        let outer_needs_ctid = self.needs_ctid.replace(needs_ctid);
+        let outer_needs_ctid = self.needs_ctid.get();
+        let needs_ctid =
+            outer_needs_ctid || tables.iter().any(|(_, t, _)| t.primary_key.is_empty());
+        self.needs_ctid.set(needs_ctid);
         let res = self.exec_query_body(&inner, params, ctes);
         self.needs_ctid.set(outer_needs_ctid);
         let mut res = res?;
@@ -4732,9 +4833,8 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
         let outer = self.outer();
-        if self.tx.is_some()
-            || self.is_as_of_pinned()
-            || self.is_tracking_reads()
+        if self.is_tracking_reads()
+            || self.needs_ctid.get()
             || sel.distinct
             || sel.having.is_some()
             || sel.from.len() != 1
@@ -4821,21 +4921,31 @@ impl Session {
             }
             None => None,
         };
-        // A few rows are better looked up, which the general path does.
+        // A few rows are better looked up, which the general path does. In a transaction or at a
+        // pinned commit it also reads from indexes. That records only what was read, so that fewer
+        // serializable transactions conflict.
         if where_clause.is_some() {
+            let only_scan = self.tx.is_some() || self.is_as_of_pinned();
             let view = self.base_view()?;
-            let start = row_prefix(schema.id);
-            let end = next_prefix(&start);
-            let rows = rough_size(&view, Some(&start), end.as_deref(), FEW_PENDING_WRITES)?;
+            let max_lookup_cost = if only_scan {
+                u64::MAX
+            } else {
+                let start = row_prefix(schema.id);
+                let end = next_prefix(&start);
+                let rows = rough_size(&view, Some(&start), end.as_deref(), FEW_PENDING_WRITES)?;
+                (rows / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS)
+            };
             let planning = Planning {
                 view: &view,
                 env: &RowEnv::empty(params, &self.branch),
                 interrupt: &self.interrupt,
-                max_lookup_cost: (rows / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS),
+                max_lookup_cost,
             };
             let (alias, filter) = (alias.as_deref(), where_clause.as_deref());
             let plan = plan_table_scan(&planning, &schema, alias, filter, &[], None)?;
-            if matches!(plan, ScanPlan::KeyLookup(_)) {
+            if matches!(plan, ScanPlan::KeyLookup(_))
+                || (only_scan && !matches!(plan, ScanPlan::SeqScan { .. }))
+            {
                 return Ok(None);
             }
         }
@@ -4887,11 +4997,9 @@ impl Session {
             mask.fill(true);
         }
 
-        let interrupt = &*self.interrupt;
         let empty_env = RowEnv::empty(params, &self.branch);
         let num_cols = schema.columns.len();
         let max_col = mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
-        let pref = self.scope_physical_key(&row_prefix(schema.id));
         let decoder = RowDecoder::new(&schema);
 
         if group_c.is_empty() {
@@ -4903,16 +5011,15 @@ impl Session {
             let where_ref = where_c.as_ref();
             let agg_args_ref = &agg_args_c;
             let mask_ref = &mask;
-            let scan_res = self.statement_snapshot()?.0.parallel_for_each_prefix(
-                &pref,
+            let partials = self.fold_table(
+                &schema,
                 || (vec![Value::Null; num_cols], init_states.clone()),
-                |(scratch, states), _k, raw| {
-                    interrupt.tick()?;
+                |(scratch, states), raw| {
                     decoder.decode_into_mask(raw, mask_ref, max_col, scratch)?;
                     if let Some(wc) = where_ref
                         && !wc.eval_bool(scratch)?
                     {
-                        return Ok(true);
+                        return Ok(());
                     }
                     for (st, ac) in states.iter_mut().zip(agg_args_ref.iter()) {
                         match ac {
@@ -4927,14 +5034,9 @@ impl Session {
                             }
                         }
                     }
-                    Ok::<bool, SqlError>(true)
+                    Ok(())
                 },
-            );
-            let partials = match scan_res {
-                Ok(p) => p,
-                Err(Ok(se)) => return Err(SqlError::from(se)),
-                Err(Err(e)) => return Err(e),
-            };
+            )?;
             let mut states = init_states;
             for (_, p_states) in partials {
                 for (dst, src) in states.iter_mut().zip(p_states) {
@@ -4992,21 +5094,20 @@ impl Session {
         let agg_args_ref = &agg_args_c;
         let mask_ref = &mask;
 
-        let scan_res = self.statement_snapshot()?.0.parallel_for_each_prefix(
-            &pref,
+        let partial_accs = self.fold_table(
+            &schema,
             || LocalGroupAcc {
                 scratch: vec![Value::Null; num_cols],
                 gkey_vals: Vec::with_capacity(group_ref.len()),
                 small: Vec::new(),
                 big: None,
             },
-            |acc, _k, raw| {
-                interrupt.tick()?;
+            |acc, raw| {
                 decoder.decode_into_mask(raw, mask_ref, max_col, &mut acc.scratch)?;
                 if let Some(wc) = where_ref
                     && !wc.eval_bool(&acc.scratch)?
                 {
-                    return Ok(true);
+                    return Ok(());
                 }
 
                 let states_mut: &mut Vec<AggState> = if let Some((ref mut map, ref mut order)) =
@@ -5089,14 +5190,9 @@ impl Session {
                         }
                     }
                 }
-                Ok::<bool, SqlError>(true)
+                Ok(())
             },
-        );
-        let partial_accs = match scan_res {
-            Ok(p) => p,
-            Err(Ok(se)) => return Err(SqlError::from(se)),
-            Err(Err(e)) => return Err(e),
-        };
+        )?;
 
         // Merge thread-local group accumulators preserving deterministic discovery order
         let mut merged_map: HashMap<GroupKey, (Vec<Value>, Vec<AggState>)> = HashMap::new();
@@ -5133,17 +5229,18 @@ impl Session {
             .map(|gk| merged_map.remove(&gk).unwrap())
             .collect();
 
+        let items: Vec<Expr> = (sel.projection.iter())
+            .filter_map(|item| match item {
+                SelectItem::Expr { expr, .. } => Some(rewrite_aggregates(expr, &agg_exprs)),
+                _ => None,
+            })
+            .collect();
+        let mut ext_names = col_bindings.clone();
+        ext_names.extend((0..agg_exprs.len()).map(|i| (None, placeholder("agg", i))));
         let mut out_rows = Vec::with_capacity(finalized_groups.len());
-        for (sample_row, states) in finalized_groups {
-            let agg_results: Vec<Value> = states
-                .into_iter()
-                .map(AggState::finalize)
-                .collect::<SqlResult<_>>()?;
-            let mut ext_names = col_bindings.clone();
-            let mut ext_vals = sample_row;
-            for (i, val) in agg_results.into_iter().enumerate() {
-                ext_names.push((None, placeholder("agg", i)));
-                ext_vals.push(val);
+        for (mut ext_vals, states) in finalized_groups {
+            for state in states {
+                ext_vals.push(state.finalize()?);
             }
             let env = RowEnv {
                 col_names: &ext_names,
@@ -5153,13 +5250,9 @@ impl Session {
                 active_branch: &self.branch,
                 outer: &outer,
             };
-            let mut proj_row = Vec::with_capacity(sel.projection.len());
-            for item in &sel.projection {
-                if let SelectItem::Expr { expr, .. } = item {
-                    let rewritten = rewrite_aggregates(expr, &agg_exprs);
-                    proj_row.push(self.eval_expr_full(&rewritten, &env, ctes)?);
-                }
-            }
+            let proj_row = (items.iter())
+                .map(|item| self.eval_expr_full(item, &env, ctes))
+                .collect::<SqlResult<_>>()?;
             out_rows.push(proj_row);
         }
         let cols = self.select_columns(&sel.projection, &col_bindings, &col_types, ctes);
@@ -5183,11 +5276,7 @@ impl Session {
             Vec<Vec<Value>>,
         )>,
     > {
-        if self.tx.is_some()
-            || self.is_as_of_pinned()
-            || self.is_tracking_reads()
-            || self.needs_ctid.get()
-        {
+        if self.is_tracking_reads() || self.needs_ctid.get() {
             return Ok(None);
         }
         let TableFactor::Table {
@@ -5227,25 +5316,13 @@ impl Session {
             }
         }
 
-        let interrupt = &*self.interrupt;
         let decoder = RowDecoder::new(&schema);
-        let pref = self.scope_physical_key(&row_prefix(schema.id));
         let mut out_rows: Vec<Vec<Value>> = Vec::new();
         if local_preds.is_empty() {
-            let res = self.statement_snapshot()?.0.parallel_for_each_prefix(
-                &pref,
-                Vec::new,
-                |buf, _k, raw| {
-                    interrupt.tick()?;
-                    buf.push(decoder.decode(raw)?);
-                    Ok::<bool, SqlError>(true)
-                },
-            );
-            let chunks = match res {
-                Ok(c) => c,
-                Err(Ok(se)) => return Err(SqlError::from(se)),
-                Err(Err(e)) => return Err(e),
-            };
+            let chunks = self.fold_table(&schema, Vec::new, |buf, raw| {
+                buf.push(decoder.decode(raw)?);
+                Ok(())
+            })?;
             let total: usize = chunks.iter().map(Vec::len).sum();
             out_rows.reserve(total);
             for c in chunks {
@@ -5260,23 +5337,17 @@ impl Session {
             let max_col = pred_mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
             let pred_mask_ref = &pred_mask;
             let preds_ref = &local_preds;
-            let res = self.statement_snapshot()?.0.parallel_for_each_prefix(
-                &pref,
+            let chunks = self.fold_table(
+                &schema,
                 || (vec![Value::Null; num_cols], Vec::new()),
-                |(scratch, buf), _k, raw| {
-                    interrupt.tick()?;
+                |(scratch, buf), raw| {
                     decoder.decode_into_mask(raw, pred_mask_ref, max_col, scratch)?;
                     if matches_all(preds_ref, scratch)? {
                         buf.push(decoder.decode(raw)?);
                     }
-                    Ok::<bool, SqlError>(true)
+                    Ok(())
                 },
-            );
-            let chunks = match res {
-                Ok(c) => c,
-                Err(Ok(se)) => return Err(SqlError::from(se)),
-                Err(Err(e)) => return Err(e),
-            };
+            )?;
             let total: usize = chunks.iter().map(|(_, b)| b.len()).sum();
             out_rows.reserve(total);
             for (_, c) in chunks {
@@ -6066,8 +6137,10 @@ impl Session {
                         });
                     }
                     self.view_depth.set(depth + 1);
+                    let outer_needs_ctid = self.needs_ctid.replace(query_uses_ctid(&vs.query));
                     // The view cannot see the `WITH` queries around it.
                     let res = self.exec_query_with_ctes(&vs.query, params, &CteMap::new());
+                    self.needs_ctid.set(outer_needs_ctid);
                     self.view_depth.set(depth);
                     let qr = res?;
                     let names = qr

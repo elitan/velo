@@ -8,6 +8,7 @@ mod catalog_lookup;
 mod commit;
 pub mod compiled;
 pub mod copy;
+mod ctid;
 mod datetime;
 pub mod error;
 pub mod eval;
