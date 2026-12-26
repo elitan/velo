@@ -367,6 +367,30 @@ pub async fn execute_sql_at_commit(
     }
 
     let client = connect_local(port, database, password).await?;
+    execute_sql_on(&client, sql_trimmed, as_of_commit, timeout).await
+}
+
+/// Execute arbitrary SQL on a branch given its connection string.
+pub async fn execute_sql_url(
+    url: &str,
+    sql_text: &str,
+    timeout: Duration,
+) -> Result<WireQueryResult> {
+    let connect = tokio_postgres::connect(url, NoTls);
+    let (client, connection) = tokio::time::timeout(Duration::from_secs(5), connect)
+        .await
+        .map_err(|_| KvistError::Postgres("connect timed out".into()))?
+        .map_err(|e| KvistError::Postgres(format!("connect failed: {}", format_pg_error(&e))))?;
+    tokio::spawn(connection);
+    execute_sql_on(&client, sql_text.trim(), None, timeout).await
+}
+
+async fn execute_sql_on(
+    client: &tokio_postgres::Client,
+    sql_trimmed: &str,
+    as_of_commit: Option<i64>,
+    timeout: Duration,
+) -> Result<WireQueryResult> {
     let timeout_ms = timeout.as_millis().min(300_000);
     let _ = client
         .batch_execute(&format!("SET statement_timeout = {timeout_ms};"))
@@ -402,9 +426,6 @@ pub async fn execute_sql_at_commit(
     for msg in messages {
         match msg {
             SimpleQueryMessage::Row(row) => {
-                if columns.is_empty() {
-                    columns = row.columns().iter().map(|c| c.name().to_string()).collect();
-                }
                 if rows.len() >= MAX_SQL_ROWS || total_bytes >= MAX_SQL_BYTES {
                     truncated = true;
                     continue;
@@ -427,8 +448,12 @@ pub async fn execute_sql_at_commit(
                     command = format!("SELECT {count}");
                 }
             }
-            SimpleQueryMessage::RowDescription(desc) if columns.is_empty() => {
+            // Each statement that returns rows starts with this. Only the last one's are kept.
+            SimpleQueryMessage::RowDescription(desc) => {
                 columns = desc.iter().map(|c| c.name().to_string()).collect();
+                rows.clear();
+                total_bytes = 0;
+                truncated = false;
             }
             _ => {}
         }
@@ -450,90 +475,23 @@ pub async fn execute_sql_at_commit(
     })
 }
 
-/// Conservative classifier returning `true` when SQL may mutate schema or data
-/// (anything other than plain read-only `SELECT`, `SHOW`, `VALUES`, `TABLE`, or non-ANALYZE `EXPLAIN`).
+/// Returns `true` unless every statement is a plain read (`SELECT`, `SHOW`, `EXPLAIN` of a read, ...).
+///
+/// Uses the same parser as the server, so a quoting trick cannot hide a write from this check. SQL
+/// that does not parse counts as mutating; the server rejects it before running any of it.
 pub fn is_mutating_sql(sql: &str) -> bool {
-    let cleaned = strip_sql_comments_and_strings(sql);
-    let mut saw_statement = false;
-    for stmt in cleaned.split(';') {
-        let trimmed = stmt.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        saw_statement = true;
-        let upper = trimmed.to_ascii_uppercase();
-        let first_word = upper.split_whitespace().next().unwrap_or("");
-        let is_read_only_head = matches!(first_word, "SELECT" | "SHOW" | "VALUES" | "TABLE")
-            || (first_word == "EXPLAIN" && !upper.contains("ANALYZE"));
-
-        if !is_read_only_head {
-            return true;
-        }
-
-        if contains_sql_keyword(&upper, "INSERT")
-            || contains_sql_keyword(&upper, "UPDATE")
-            || contains_sql_keyword(&upper, "DELETE")
-            || contains_sql_keyword(&upper, "DROP")
-            || contains_sql_keyword(&upper, "ALTER")
-            || contains_sql_keyword(&upper, "TRUNCATE")
-            || contains_sql_keyword(&upper, "CREATE")
-            || contains_sql_keyword(&upper, "GRANT")
-            || contains_sql_keyword(&upper, "REVOKE")
-        {
-            return true;
-        }
+    match kvist_sql::parse_sql(sql) {
+        Ok(stmts) => stmts.is_empty() || !stmts.iter().all(|s| s.is_read_only()),
+        Err(_) => true,
     }
-    !saw_statement
 }
 
-fn contains_sql_keyword(upper_sql: &str, keyword: &str) -> bool {
-    upper_sql
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|tok| tok == keyword)
-}
-
-fn strip_sql_comments_and_strings(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push(' ');
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            out.push(' ');
-            continue;
-        }
-        if bytes[i] == b'\'' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push(' ');
-            continue;
-        }
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    out
+/// Fails if the SQL does not parse. Call this before refusing SQL because of `is_mutating_sql`, which
+/// also holds for a typo.
+pub fn check_syntax(sql: &str) -> Result<()> {
+    kvist_sql::parse_sql(sql)
+        .map(|_| ())
+        .map_err(|e| KvistError::InvalidInput(e.to_string()))
 }
 
 pub async fn list_databases(port: u16, password: Option<&str>) -> Result<Vec<String>> {
@@ -877,5 +835,29 @@ mod tests {
         assert!(is_mutating_sql(
             "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d"
         ));
+        assert!(!is_mutating_sql("WITH d AS (SELECT 1) SELECT * FROM d"));
+        assert!(is_mutating_sql(""));
+        assert!(is_mutating_sql("SET kvist.as_of_commit = 1; SELECT 1"));
+        // Reads that change locks or live queries for others.
+        for sql in [
+            "SELECT kvist_unregister_read_sets_by_prefix('kl_0')",
+            "SELECT 1 WHERE (SELECT KVIST_unregister_read_set('x'))",
+            "SELECT 1 UNION SELECT count(*) FROM (SELECT kvist_register_read_set('x')) t",
+            "WITH a AS (SELECT pg_advisory_lock(1)) SELECT * FROM a",
+            "SELECT CASE WHEN true THEN pg_try_advisory_xact_lock(1) END",
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM (SELECT * FROM t FOR SHARE) s",
+        ] {
+            assert!(kvist_sql::parse_sql(sql).is_ok(), "{sql}");
+            assert!(is_mutating_sql(sql), "{sql}");
+        }
+        assert!(!is_mutating_sql(
+            "SELECT 'pg_advisory_lock', kvist_current_commit()"
+        ));
+
+        assert!(check_syntax("DELETE FROM t").is_ok());
+        assert!(check_syntax("SELEC 1").is_err());
+        // An escaped quote must not hide the second statement.
+        assert!(is_mutating_sql(r"SELECT E'\''; DROP TABLE users --'"));
     }
 }

@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use kvist_core::PhaseTimings;
+use kvist_db::SqlMergeConflict;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
@@ -65,6 +66,14 @@ pub struct CreateBranchInput {
     #[serde(default)]
     #[ts(optional)]
     pub durable: Option<bool>,
+    /// Copy the parent as it was at this time.
+    #[serde(default)]
+    #[ts(optional)]
+    pub at_timestamp: Option<DateTime<Utc>>,
+    /// Copy the parent as it was at this commit in its history.
+    #[serde(default)]
+    #[ts(optional)]
+    pub at_commit: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -195,6 +204,19 @@ pub struct MergeConflictView {
     pub source_value: Option<String>,
 }
 
+impl From<SqlMergeConflict> for MergeConflictView {
+    fn from(c: SqlMergeConflict) -> Self {
+        Self {
+            kind: c.kind,
+            table_name: c.table_name,
+            key_desc: c.key_desc,
+            base_value: c.base_value,
+            target_value: c.target_value,
+            source_value: c.source_value,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct DataDiffOutput {
@@ -203,6 +225,8 @@ pub struct DataDiffOutput {
     pub target_slug: String,
     pub duration_ms: f64,
     pub rows: Vec<DataDiffRowView>,
+    /// There are more changes than `rows` lists.
+    pub truncated: bool,
     pub schema_merges: i64,
     pub column_merges: i64,
     pub conflicts: Vec<MergeConflictView>,

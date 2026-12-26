@@ -5,8 +5,9 @@ mod procedures;
 pub mod types;
 
 pub use procedures::{
-    create_branch_inner, delete_branch_inner, list_branches_inner, reset_branch_inner,
-    rotate_branch_password_inner,
+    BranchPatch, branch_slug, create_branch_inner, data_diff_inner, delete_branch_if,
+    delete_branch_inner, expiry_from_ttl_hours, get_branch_inner, list_branches_inner,
+    merge_branch_inner, reset_branch_inner, rotate_branch_password_inner, update_branch_inner,
 };
 
 use northstack::{Cron, Jobs, Rpc};

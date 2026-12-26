@@ -1,186 +1,41 @@
 //! Standalone single-binary KvistDB PostgreSQL-compatible server, plus its branch commands.
 
-use std::ffi::OsString;
+use std::ffi::OsStr;
+use std::io::BufReader;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use kvist_db::KvistDb;
-use kvist_db::admin::{AdminServer, BranchCommand, BranchPasswords, lock_data_dir, send_command};
+use kvist_db::admin::{AdminServer, BranchPasswords, lock_data_dir};
+use kvist_db::cli::mcp::McpServer;
+use kvist_db::cli::{Command, ServeOptions, USAGE, parse_args, run_branch};
 use kvist_store::StoreConfig;
 use kvist_wire::{AuthMode, PgWireServer, load_tls_acceptor};
 use tokio::net::TcpSocket;
 use tokio::sync::watch;
 
-const USAGE: &str = "\
-Kvist: a Postgres-compatible database that branches instantly
-
-Start the server:
-  kvistdb [--data-dir <DIR>] [--listen <HOST:PORT>] [--no-password]
-          [--tls-cert <PEM> --tls-key <PEM>] [--retention-hours <N|forever>]
-
-Manage branches of the running server:
-  kvistdb branch create <NAME> [--from <BRANCH>] [--at <TIME>]
-                                    Create a branch and print its connection string
-  kvistdb branch list               List branches
-  kvistdb branch url <NAME>         Print a branch's connection string
-  kvistdb branch reset <NAME> [--from <BRANCH>]
-                                    Replace a branch with a fresh copy
-  kvistdb branch delete <NAME>      Delete a branch
-
-Options:
-  --data-dir <DIR>   Where the data is stored. Default: ./kvistdb-data if it
-                     exists, otherwise ~/.kvist/data
-  --listen <ADDR>    Address to listen on. Default: 127.0.0.1:5432
-  --no-password      Let anyone who can connect open every branch
-  --tls-cert <PEM>   Offer TLS to clients. Needs --tls-key as well
-  --tls-key <PEM>
-  --retention-hours <N|forever>
-                     How far back --at and time travel reach. Default: 168 (7 days).
-                     Older history is dropped hourly; branches are always kept
-  --from <BRANCH>    Branch to copy. Default: main
-  --at <TIME>        Copy the branch as it was, e.g. -5m, -2h or a timestamp";
-
 const VACUUM_INTERVAL: Duration = Duration::from_secs(3600);
 
-struct ServeOptions {
-    listen: SocketAddr,
-    no_password: bool,
-    /// Certificate and key files.
-    tls: Option<(PathBuf, PathBuf)>,
-    /// `None` keeps all history.
-    retention: Option<Duration>,
-}
-
-enum Command {
-    Help,
-    Serve(ServeOptions),
-    Branch(BranchCommand),
-}
-
-fn default_data_dir() -> PathBuf {
-    let local = PathBuf::from("kvistdb-data");
-    match std::env::var_os("HOME") {
-        Some(home) if !local.exists() => PathBuf::from(home).join(".kvist/data"),
-        _ => local,
-    }
-}
-
-fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<(PathBuf, Command), String> {
-    let mut words = Vec::new();
-    let mut data_dir = None;
-    let mut listen = None;
-    let mut no_password = false;
-    let mut cert = None;
-    let mut key = None;
-    let mut retention = None;
-    let mut from = None;
-    let mut at = None;
-
-    let mut args = args.into_iter();
-    while let Some(raw_arg) = args.next() {
-        let arg = raw_arg
-            .to_str()
-            .ok_or_else(|| format!("invalid UTF-8 argument: {}", raw_arg.to_string_lossy()))?;
-        let mut value_os = || args.next().ok_or_else(|| format!("{arg} needs a value"));
-        let mut value_str = || -> Result<String, String> {
-            let v = value_os()?;
-            v.into_string()
-                .map_err(|bad| format!("{arg} needs UTF-8 text: {}", bad.to_string_lossy()))
-        };
-        match arg {
-            "-h" | "--help" => return Ok((PathBuf::new(), Command::Help)),
-            "--data-dir" => data_dir = Some(PathBuf::from(value_os()?)),
-            "--listen" => {
-                let v = value_str()?;
-                listen = Some(v.parse().map_err(|_| format!("invalid address: {v}"))?);
-            }
-            "--no-password" => no_password = true,
-            "--tls-cert" => cert = Some(PathBuf::from(value_os()?)),
-            "--tls-key" => key = Some(PathBuf::from(value_os()?)),
-            "--retention-hours" => retention = Some(parse_retention(&value_str()?)?),
-            "--from" => from = Some(value_str()?),
-            "--at" => at = Some(value_str()?),
-            a if a.starts_with('-') => return Err(format!("unknown option: {a}")),
-            _ => words.push(arg.to_string()),
-        }
-    }
-
-    let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let takes_from = matches!(words[..], ["branch", "create" | "reset", _]);
-    let takes_at = matches!(words[..], ["branch", "create", _]);
-    if from.is_some() && !takes_from {
-        return Err("--from only works with branch create and branch reset".into());
-    }
-    if at.is_some() && !takes_at {
-        return Err("--at only works with branch create".into());
-    }
-    let serves = [
-        (listen.is_some(), "--listen"),
-        (no_password, "--no-password"),
-        (cert.is_some(), "--tls-cert"),
-        (key.is_some(), "--tls-key"),
-        (retention.is_some(), "--retention-hours"),
-    ];
-    if let Some((_, flag)) = serves.iter().find(|(given, _)| *given && !words.is_empty()) {
-        return Err(format!("{flag} only works when starting the server"));
-    }
-    let tls = match (cert, key) {
-        (Some(c), Some(k)) => Some((c, k)),
-        (None, None) => None,
-        _ => return Err("--tls-cert and --tls-key must be given together".into()),
-    };
-    let from = from.unwrap_or_else(|| "main".to_string());
-    let command = match words[..] {
-        [] => Command::Serve(ServeOptions {
-            listen: listen.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 5432))),
-            no_password,
-            tls,
-            retention: retention.unwrap_or(Some(Duration::from_secs(168 * 3600))),
-        }),
-        ["branch", "create", name] => Command::Branch(BranchCommand::Create {
-            name: name.into(),
-            from,
-            at,
-            at_commit: None,
-        }),
-        ["branch", "list"] => Command::Branch(BranchCommand::List),
-        ["branch", "url", name] => Command::Branch(BranchCommand::Url { name: name.into() }),
-        ["branch", "reset", name] => Command::Branch(BranchCommand::Reset {
-            name: name.into(),
-            from,
-        }),
-        ["branch", "delete", name] => Command::Branch(BranchCommand::Delete { name: name.into() }),
-        _ => return Err(format!("unknown command: {}", words.join(" "))),
-    };
-    Ok((data_dir.unwrap_or_else(default_data_dir), command))
-}
-
-fn parse_retention(value: &str) -> Result<Option<Duration>, String> {
-    if value == "forever" {
-        return Ok(None);
-    }
-    let hours: u32 =
-        (value.parse()).map_err(|_| "--retention-hours needs a whole number or `forever`")?;
-    Ok(Some(Duration::from_secs(u64::from(hours) * 3600)))
-}
-
-fn print_reply(reply: &serde_json::Value) {
-    match reply {
-        serde_json::Value::String(s) => println!("{s}"),
-        // `list` is the only command that answers with more than a string.
-        other => {
-            for branch in other.as_array().into_iter().flatten() {
-                println!("{}", branch["name"].as_str().unwrap_or_default());
-            }
-        }
-    }
-}
-
 fn main() -> ExitCode {
-    let (data_dir, command) = match parse_args(std::env::args_os().skip(1)) {
-        Ok(parsed) => parsed,
+    // Scripts that asked for JSON get errors in it as well.
+    let json = std::env::args_os()
+        .take_while(|a| a != OsStr::new("--"))
+        .any(|a| a == OsStr::new("--json"));
+    let fail = |message: String| {
+        if json {
+            eprintln!("{}", serde_json::json!({ "error": message }));
+        } else {
+            eprintln!("Error: {message}");
+        }
+        ExitCode::FAILURE
+    };
+    let command = match parse_args(std::env::args_os().skip(1), |name| std::env::var_os(name)) {
+        Ok(command) => command,
+        Err(e) if json => {
+            let _ = fail(e);
+            return ExitCode::from(2);
+        }
         Err(e) => {
             eprintln!("{e}\n\n{USAGE}");
             return ExitCode::from(2);
@@ -189,22 +44,30 @@ fn main() -> ExitCode {
     let result = match command {
         Command::Help => {
             println!("{USAGE}");
-            Ok(())
+            Ok(0)
         }
-        Command::Branch(cmd) => send_command(&data_dir, &cmd).map(|out| print_reply(&out)),
-        Command::Serve(opts) => serve(data_dir, opts).map_err(|e| e.to_string()),
+        Command::Branch {
+            target,
+            json,
+            action,
+        } => run_branch(&target, json, &action, &mut std::io::stdout()),
+        Command::Mcp(target) => target.open().and_then(|backend| {
+            McpServer::new(backend)
+                .serve(BufReader::new(std::io::stdin()), std::io::stdout())
+                .map(|()| 0)
+                .map_err(|e| e.to_string())
+        }),
+        Command::Serve(opts) => serve(opts).map(|()| 0).map_err(|e| e.to_string()),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            ExitCode::FAILURE
-        }
+        Ok(code) => ExitCode::from(code),
+        Err(e) => fail(e),
     }
 }
 
 #[tokio::main]
-async fn serve(data_dir: PathBuf, opts: ServeOptions) -> Result<(), Box<dyn std::error::Error>> {
+async fn serve(opts: ServeOptions) -> Result<(), Box<dyn std::error::Error>> {
+    let data_dir = opts.data_dir;
     let listen = opts.listen;
     let _lock = lock_data_dir(&data_dir)?;
     // Clients can connect only after `listen` below, when branches can be managed as well.
@@ -304,45 +167,6 @@ async fn shutdown_signal() {
         }
         Err(_) => {
             let _ = ctrl_c.await;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parse(s: &str) -> Result<Command, String> {
-        parse_args(s.split_whitespace().map(OsString::from)).map(|(_, c)| c)
-    }
-
-    #[test]
-    fn parses_branch_commands_and_rejects_mistakes() {
-        assert!(matches!(
-            parse("branch create a --from b --at -5m"),
-            Ok(Command::Branch(BranchCommand::Create { name, from, at, .. }))
-                if name == "a" && from == "b" && at.as_deref() == Some("-5m")
-        ));
-        assert!(matches!(
-            parse("--listen 127.0.0.1:5433 --retention-hours 2 --tls-cert c --tls-key k"),
-            Ok(Command::Serve(o)) if o.listen.port() == 5433
-                && !o.no_password
-                && o.tls.is_some()
-                && o.retention == Some(Duration::from_secs(7200))
-        ));
-        for bad in [
-            "branch",
-            "branch create",
-            "brnach list",
-            "--password x",
-            "--listen",
-            "branch delete a --from b",
-            "branch list --no-password",
-            "branch list --retention-hours 5",
-            "--retention-hours -1",
-            "--tls-cert c",
-        ] {
-            assert!(parse(bad).is_err(), "{bad} should be rejected");
         }
     }
 }

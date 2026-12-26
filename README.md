@@ -124,6 +124,16 @@ kvistdb branch reset agent_1     # a fresh copy of main
 kvistdb branch delete agent_1    # or throw it away
 ```
 
+Add `--ttl 2h` when you create a branch and it deletes itself.
+
+### Run a command on its own branch
+
+This creates a branch, runs the tests with `DATABASE_URL` set to it, and deletes it again, also when the tests fail:
+
+```sh
+kvistdb branch exec test_1 --ephemeral --ttl 1h -- npm test
+```
+
 ### Or let agents create their own
 
 Load your development data into `main`, then add this to your project's `AGENTS.md` or `CLAUDE.md`:
@@ -140,6 +150,14 @@ Never connect to the `main` database branch. For each task:
    kvistdb branch delete my_task
 ```
 
+### Give agents tools instead
+
+`kvistdb mcp` is an [MCP](https://modelcontextprotocol.io) server with tools to create, query, compare, reset and delete branches. Agents can read and copy `main` with it, but not change it. For Claude Code:
+
+```sh
+claude mcp add kvist -- kvistdb mcp
+```
+
 ### Create branches from your own platform
 
 The [full Kvist server](docs/self-hosting.md) adds a REST API and a web dashboard. Give a branch a time limit and it deletes itself:
@@ -151,7 +169,9 @@ curl -X POST http://localhost:3000/api/v1/branches \
   -d '{"name": "agent-42", "ttlHours": 24}'
 ```
 
-The response includes the connection string and per-branch password to give your agent, so each agent can only access its own branch.
+The response includes the connection string and per-branch password to give your agent, so each agent can only access its own branch. An agent that creates its own branches can get an [API key](docs/self-hosting.md#api-keys) that only works for those.
+
+The `kvistdb branch` and `kvistdb mcp` commands work with the full server too: set `KVIST_URL` and `KVIST_API_KEY`.
 
 ### Works with your tools
 

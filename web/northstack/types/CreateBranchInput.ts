@@ -5,4 +5,12 @@ export type CreateBranchInput = { projectId: string, name: string, parentBranchI
 /**
  * Opt in to crash-safe `fsync=on` durability on a child branch.
  */
-durable?: boolean, };
+durable?: boolean, 
+/**
+ * Copy the parent as it was at this time.
+ */
+atTimestamp?: string, 
+/**
+ * Copy the parent as it was at this commit in its history.
+ */
+atCommit?: number, };

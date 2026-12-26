@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
-use chrono::{Duration as ChronoDuration, Utc};
-use kvist_core::{BranchLifecycleState, normalize_slug};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
+use kvist_core::BranchLifecycleState;
+use kvist_db::admin::OnConflict;
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use uuid::Uuid;
 
@@ -9,6 +10,7 @@ use super::types::*;
 use crate::AppState;
 use crate::db::{Branch, BranchEvent, BranchEventType, BranchStatus, Project, Snapshot};
 use crate::errors::map_kvist_err;
+use crate::features::backups::check_pitr_window;
 use crate::ops::{
     build_branch_route, build_connection_info, ensure_branch_running, from_clone_strategy,
     is_default_project, log_branch_event,
@@ -116,7 +118,7 @@ pub async fn list_branches_inner(
 
 pub async fn get(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<BranchView> {
     require_auth(&ctx).await?;
-    build_branch_view(&ctx.state, input.id).await
+    get_branch_inner(&ctx.state, input.id).await
 }
 
 pub async fn create(ctx: Ctx<AppState>, input: CreateBranchInput) -> RpcResult<CreateBranchOutput> {
@@ -136,19 +138,44 @@ pub async fn create(ctx: Ctx<AppState>, input: CreateBranchInput) -> RpcResult<C
     Ok(out)
 }
 
+/// The slug a branch called `name` gets.
+pub fn branch_slug(name: &str) -> RpcResult<String> {
+    kvist_core::naming::branch_slug(name).map_err(map_kvist_err)
+}
+
+/// When a branch created or changed now with this time limit expires.
+pub fn expiry_from_ttl_hours(hours: f64) -> RpcResult<DateTime<Utc>> {
+    ensure!(
+        hours.is_finite() && hours > 0.0,
+        "ttlHours must be positive"
+    );
+    // At least a second, so a tiny limit does not round to "already expired".
+    let secs = ((hours * 3600.0).round() as i64).max(1);
+    ChronoDuration::try_seconds(secs)
+        .and_then(|ttl| Utc::now().checked_add_signed(ttl))
+        // Later years do not sort correctly as text in SQLite.
+        .filter(|at| at.year() <= 9999)
+        .ok_or_else(|| RpcError::bad_request("ttlHours is too large"))
+}
+
 pub async fn create_branch_inner(
     state: &AppState,
     input: CreateBranchInput,
 ) -> RpcResult<CreateBranchOutput> {
     let name = input.name.trim();
-    ensure!(!name.is_empty(), "branch name is required");
-    ensure!(name.chars().count() <= 63, "branch name is too long");
-
-    let slug = normalize_slug(&name.to_ascii_lowercase().replace(
-        |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
-        "-",
-    ))
-    .map_err(map_kvist_err)?;
+    let slug = branch_slug(name)?;
+    ensure!(
+        [
+            input.from_snapshot_id.is_some(),
+            input.at_timestamp.is_some(),
+            input.at_commit.is_some(),
+        ]
+        .iter()
+        .filter(|given| **given)
+        .count()
+            <= 1,
+        "use only one of a snapshot, a time and a commit"
+    );
 
     let project = sqlx::query_as!(
         Project,
@@ -166,23 +193,14 @@ pub async fn create_branch_inner(
     )
     .fetch_optional(&state.db)
     .await?;
-    ensure!(
-        existing.is_none(),
-        "branch '{slug}' already exists in project '{}'",
-        project.slug
-    );
+    if existing.is_some() {
+        return Err(RpcError::conflict(format!(
+            "branch '{slug}' already exists in project '{}'",
+            project.slug
+        )));
+    }
 
-    let expires_at = match input.ttl_hours {
-        Some(hours) => {
-            ensure!(
-                hours.is_finite() && hours > 0.0,
-                "ttlHours must be positive"
-            );
-            let secs = (hours * 3600.0).round() as i64;
-            Some(Utc::now() + ChronoDuration::seconds(secs))
-        }
-        None => None,
-    };
+    let expires_at = input.ttl_hours.map(expiry_from_ttl_hours).transpose()?;
 
     let branch_id = Uuid::now_v7();
     let auto_scale = input
@@ -242,16 +260,24 @@ pub async fn create_branch_inner(
             .ok_or_else(|| RpcError::not_found("project has no root branch"))?,
         };
 
-        let created = state
-            .kvistdb
-            .create_branch(
-                &project.id.to_string(),
-                &branch_id.to_string(),
-                &slug,
-                &parent.slug,
-            )
-            .await
-            .map_err(map_kvist_err)?;
+        let (pid, bid) = (project.id.to_string(), branch_id.to_string());
+        let kvistdb = &state.kvistdb;
+        let created = if let Some(at) = input.at_timestamp {
+            check_pitr_window(&state.db, project.id, at).await?;
+            let at_ms = at.timestamp_millis().max(0) as u64;
+            kvistdb
+                .create_branch_pitr(&pid, &bid, &slug, &parent.slug, at_ms)
+                .await
+        } else if let Some(commit) = input.at_commit {
+            let commit = u64::try_from(commit)
+                .map_err(|_| RpcError::bad_request("atCommit must be a commit id"))?;
+            kvistdb
+                .create_branch_at_commit(&pid, &bid, &slug, &parent.slug, commit)
+                .await
+        } else {
+            kvistdb.create_branch(&pid, &bid, &slug, &parent.slug).await
+        }
+        .map_err(map_kvist_err)?;
         (Some(parent), created)
     };
 
@@ -330,7 +356,7 @@ pub async fn create_branch_inner(
         .await;
     });
 
-    let view = build_branch_view(state, branch.id).await?;
+    let view = get_branch_inner(state, branch.id).await?;
     Ok(CreateBranchOutput {
         branch: view,
         timings: created.timings,
@@ -375,7 +401,7 @@ pub async fn freeze(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<Branc
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["branches", "system"]);
     }
-    build_branch_view(&ctx.state, branch.id).await
+    get_branch_inner(&ctx.state, branch.id).await
 }
 
 pub async fn wake(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<WakeBranchOutput> {
@@ -385,7 +411,7 @@ pub async fn wake(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<WakeBra
         .await
         .map_err(map_kvist_err)?;
     let wake_ms = (started.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
-    let view = build_branch_view(&ctx.state, input.id).await?;
+    let view = get_branch_inner(&ctx.state, input.id).await?;
     Ok(WakeBranchOutput {
         branch: view,
         wake_ms,
@@ -434,7 +460,7 @@ pub async fn stop(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<BranchV
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["branches", "system"]);
     }
-    build_branch_view(&ctx.state, branch.id).await
+    get_branch_inner(&ctx.state, branch.id).await
 }
 
 pub async fn reset(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<ResetBranchOutput> {
@@ -527,7 +553,7 @@ pub async fn reset_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<
         )),
     )
     .await;
-    let view = build_branch_view(state, branch.id).await?;
+    let view = get_branch_inner(state, branch.id).await?;
     Ok(ResetBranchOutput {
         branch: view,
         timings: kvist_core::PhaseTimings {
@@ -544,27 +570,12 @@ pub async fn update_expiry(
     ctx: Ctx<AppState>,
     input: UpdateBranchExpiryInput,
 ) -> RpcResult<BranchView> {
-    require_auth(&ctx).await?;
-    let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, input.id)
-        .fetch_optional(&ctx.state.db)
-        .await?
-        .ok_or_else(|| RpcError::not_found("branch not found"))?;
-    ensure!(!branch.is_root, "cannot set expiry on root branch");
-
-    let now = Utc::now();
-    sqlx::query!(
-        r#"UPDATE branches SET expires_at = $1, updated_at = $2 WHERE id = $3"#,
-        input.expires_at,
-        now,
-        branch.id
-    )
-    .execute(&ctx.state.db)
-    .await?;
-
-    if let Some(rt) = ctx.realtime() {
-        rt.invalidate("branches");
-    }
-    build_branch_view(&ctx.state, branch.id).await
+    let actor = require_auth(&ctx).await?;
+    let patch = BranchPatch {
+        expires_at: Some(input.expires_at),
+        protected: None,
+    };
+    update_branch_inner(&ctx.state, input.id, patch, &actor).await
 }
 
 pub async fn set_protected(
@@ -572,34 +583,82 @@ pub async fn set_protected(
     input: SetBranchProtectedInput,
 ) -> RpcResult<BranchView> {
     let actor = require_auth(&ctx).await?;
-    let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, input.id)
-        .fetch_optional(&ctx.state.db)
+    let patch = BranchPatch {
+        expires_at: None,
+        protected: Some(input.protected),
+    };
+    update_branch_inner(&ctx.state, input.id, patch, &actor).await
+}
+
+/// Fields to change on a branch. `None` leaves a field as it is.
+#[derive(Debug, Clone, Default)]
+pub struct BranchPatch {
+    /// `Some(None)` removes the expiry.
+    pub expires_at: Option<Option<DateTime<Utc>>>,
+    pub protected: Option<bool>,
+}
+
+pub async fn update_branch_inner(
+    state: &AppState,
+    branch_id: Uuid,
+    patch: BranchPatch,
+    actor: &str,
+) -> RpcResult<BranchView> {
+    let now = Utc::now();
+    let mut tx = northstack::db::begin(&state.db).await?;
+    let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, branch_id)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| RpcError::not_found("branch not found"))?;
-
-    let now = Utc::now();
+    if let Some(expires_at) = patch.expires_at {
+        ensure!(
+            !branch.is_root || expires_at.is_none(),
+            "cannot set expiry on root branch"
+        );
+        ensure!(
+            expires_at.is_none_or(|at| at > now),
+            "the expiry time must be in the future"
+        );
+    }
+    let expires_at = patch.expires_at.unwrap_or(branch.expires_at);
+    let protected = patch.protected.unwrap_or(branch.protected);
     sqlx::query!(
-        r#"UPDATE branches SET protected = $1, updated_at = $2 WHERE id = $3"#,
-        input.protected,
+        r#"UPDATE branches SET expires_at = $1, protected = $2, updated_at = $3 WHERE id = $4"#,
+        expires_at,
+        protected,
         now,
         branch.id
     )
-    .execute(&ctx.state.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
-    record_audit(
-        &ctx.state.db,
-        &actor,
-        "branches.set_protected",
-        &branch.slug,
-        Some(&format!("protected={}", input.protected)),
-    )
-    .await;
-
-    if let Some(rt) = ctx.realtime() {
-        rt.invalidate("branches");
+    if patch.expires_at.is_some() {
+        let detail = match expires_at {
+            Some(at) => format!("expires_at={}", at.to_rfc3339()),
+            None => "expires_at=never".into(),
+        };
+        record_audit(
+            &state.db,
+            actor,
+            "branches.update_expiry",
+            &branch.slug,
+            Some(&detail),
+        )
+        .await;
     }
-    build_branch_view(&ctx.state, branch.id).await
+    if patch.protected.is_some() {
+        record_audit(
+            &state.db,
+            actor,
+            "branches.set_protected",
+            &branch.slug,
+            Some(&format!("protected={protected}")),
+        )
+        .await;
+    }
+    state.realtime.invalidate("branches");
+    get_branch_inner(state, branch.id).await
 }
 
 pub async fn set_durable(
@@ -638,7 +697,7 @@ pub async fn set_durable(
     if let Some(rt) = ctx.realtime() {
         rt.invalidate("branches");
     }
-    build_branch_view(&ctx.state, branch.id).await
+    get_branch_inner(&ctx.state, branch.id).await
 }
 
 pub async fn rotate_password(
@@ -720,7 +779,7 @@ pub async fn rotate_branch_password_inner(
     .await
     .map_err(RpcError::internal)??;
 
-    let view = build_branch_view(state, updated.id).await?;
+    let view = get_branch_inner(state, updated.id).await?;
     Ok(RotateBranchPasswordOutput { branch: view })
 }
 
@@ -741,8 +800,19 @@ pub async fn delete(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<Delet
 }
 
 pub async fn delete_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<bool> {
+    delete_branch_if(state, branch_id, |_| true).await
+}
+
+/// Delete a branch unless `still_wanted` says no. The checks and the delete are one transaction, so
+/// a branch that is protected or given more time meanwhile is kept.
+pub async fn delete_branch_if(
+    state: &AppState,
+    branch_id: Uuid,
+    still_wanted: impl FnOnce(&Branch) -> bool,
+) -> RpcResult<bool> {
+    let mut tx = northstack::db::begin(&state.db).await?;
     let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, branch_id)
-        .fetch_optional(&state.db)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| RpcError::not_found("branch not found"))?;
     ensure!(!branch.is_root, "cannot delete the root branch");
@@ -751,12 +821,15 @@ pub async fn delete_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult
         "branch '{}' is protected — disable branch protection before deleting",
         branch.slug
     );
+    if !still_wanted(&branch) {
+        return Ok(false);
+    }
 
     let child = sqlx::query_scalar!(
         r#"SELECT slug FROM branches WHERE parent_branch_id = $1 LIMIT 1"#,
         branch.id
     )
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await?;
     if let Some(child_slug) = child {
         return Err(RpcError::conflict(format!(
@@ -768,19 +841,18 @@ pub async fn delete_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult
         r#"SELECT slot_id FROM snapshots WHERE branch_id = $1"#,
         branch.id
     )
-    .fetch_all(&state.db)
+    .fetch_all(&mut *tx)
     .await?;
 
-    // Remove the route and delete the SQLite row FIRST so no concurrent wake can read the
-    // retiring branch UUID after KvistStore removes and potentially recreates the slug.
-    state.routes.remove(&branch.id.to_string());
-    let mut tx = northstack::db::begin(&state.db).await?;
+    // Delete the SQLite row FIRST so no concurrent wake can read the retiring branch UUID after
+    // KvistStore removes and potentially recreates the slug.
     let deleted = sqlx::query!(r#"DELETE FROM branches WHERE id = $1"#, branch.id)
         .execute(&mut *tx)
         .await?
         .rows_affected()
         > 0;
     tx.commit().await?;
+    state.routes.remove(&branch.id.to_string());
 
     state
         .kvistdb
@@ -851,7 +923,7 @@ pub async fn events(ctx: Ctx<AppState>, input: ListEventsInput) -> RpcResult<Lis
     Ok(ListEventsOutput { events })
 }
 
-async fn build_branch_view(state: &AppState, branch_id: Uuid) -> RpcResult<BranchView> {
+pub async fn get_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<BranchView> {
     let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, branch_id)
         .fetch_optional(&state.db)
         .await?
@@ -952,24 +1024,23 @@ pub async fn commit_dag(ctx: Ctx<AppState>, input: CommitDagInput) -> RpcResult<
     })
 }
 
+async fn load_branch(state: &AppState, id: Uuid, what: &str) -> RpcResult<Branch> {
+    sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| RpcError::not_found(format!("{what} branch not found")))
+}
+
 pub async fn data_diff(ctx: Ctx<AppState>, input: DataDiffInput) -> RpcResult<DataDiffOutput> {
     require_auth(&ctx).await?;
-    let src = sqlx::query_as!(
-        Branch,
-        r#"SELECT * FROM branches WHERE id = $1"#,
-        input.source_branch_id
-    )
-    .fetch_optional(&ctx.state.db)
-    .await?
-    .ok_or_else(|| RpcError::not_found("source branch not found"))?;
-    let tgt = sqlx::query_as!(
-        Branch,
-        r#"SELECT * FROM branches WHERE id = $1"#,
-        input.target_branch_id
-    )
-    .fetch_optional(&ctx.state.db)
-    .await?
-    .ok_or_else(|| RpcError::not_found("target branch not found"))?;
+    let src = load_branch(&ctx.state, input.source_branch_id, "source").await?;
+    let tgt = load_branch(&ctx.state, input.target_branch_id, "target").await?;
+    data_diff_inner(&ctx.state, &src, &tgt)
+}
+
+/// What `src` changed compared to `tgt`, and what merging it into `tgt` would conflict on.
+pub fn data_diff_inner(state: &AppState, src: &Branch, tgt: &Branch) -> RpcResult<DataDiffOutput> {
+    const MAX_ROWS: usize = 500;
     ensure!(
         src.project_id == tgt.project_id,
         "branches must belong to the same project"
@@ -977,13 +1048,11 @@ pub async fn data_diff(ctx: Ctx<AppState>, input: DataDiffInput) -> RpcResult<Da
 
     let t0 = std::time::Instant::now();
     let pid = src.project_id.to_string();
-    let rows = ctx
-        .state
+    let rows = state
         .kvistdb
         .sql_data_diff(&pid, &tgt.slug, &src.slug)
         .map_err(map_kvist_err)?;
-    let (schema_merges, column_merges, conflicts) = ctx
-        .state
+    let (schema_merges, column_merges, conflicts) = state
         .kvistdb
         .preview_sql_merge(&pid, &src.slug, &tgt.slug)
         .map_err(map_kvist_err)?;
@@ -991,12 +1060,13 @@ pub async fn data_diff(ctx: Ctx<AppState>, input: DataDiffInput) -> RpcResult<Da
 
     Ok(DataDiffOutput {
         available: true,
-        source_slug: src.slug,
-        target_slug: tgt.slug,
+        source_slug: src.slug.clone(),
+        target_slug: tgt.slug.clone(),
         duration_ms,
+        truncated: rows.len() > MAX_ROWS,
         rows: rows
             .into_iter()
-            .take(500)
+            .take(MAX_ROWS)
             .map(|r| DataDiffRowView {
                 kind: r.kind,
                 table_name: r.table_name,
@@ -1007,55 +1077,44 @@ pub async fn data_diff(ctx: Ctx<AppState>, input: DataDiffInput) -> RpcResult<Da
             .collect(),
         schema_merges: schema_merges as i64,
         column_merges: column_merges as i64,
-        conflicts: conflicts
-            .into_iter()
-            .map(|c| MergeConflictView {
-                kind: c.kind,
-                table_name: c.table_name,
-                key_desc: c.key_desc,
-                base_value: c.base_value,
-                target_value: c.target_value,
-                source_value: c.source_value,
-            })
-            .collect(),
+        conflicts: conflicts.into_iter().map(Into::into).collect(),
     })
 }
 
 pub async fn merge(ctx: Ctx<AppState>, input: MergeBranchInput) -> RpcResult<MergeBranchOutput> {
     let actor = require_auth(&ctx).await?;
-    let src = sqlx::query_as!(
-        Branch,
-        r#"SELECT * FROM branches WHERE id = $1"#,
-        input.source_branch_id
-    )
-    .fetch_optional(&ctx.state.db)
-    .await?
-    .ok_or_else(|| RpcError::not_found("source branch not found"))?;
-    let tgt = sqlx::query_as!(
-        Branch,
-        r#"SELECT * FROM branches WHERE id = $1"#,
-        input.target_branch_id
-    )
-    .fetch_optional(&ctx.state.db)
-    .await?
-    .ok_or_else(|| RpcError::not_found("target branch not found"))?;
+    let src = load_branch(&ctx.state, input.source_branch_id, "source").await?;
+    let tgt = load_branch(&ctx.state, input.target_branch_id, "target").await?;
+    let strategy = match input.strategy.as_deref().unwrap_or("abort") {
+        "source" => OnConflict::Source,
+        "target" => OnConflict::Target,
+        _ => OnConflict::Abort,
+    };
+    merge_branch_inner(&ctx.state, &src, &tgt, strategy, &actor).await
+}
+
+pub async fn merge_branch_inner(
+    state: &AppState,
+    src: &Branch,
+    tgt: &Branch,
+    on_conflict: OnConflict,
+    actor: &str,
+) -> RpcResult<MergeBranchOutput> {
     ensure!(
         src.project_id == tgt.project_id,
         "branches must belong to the same project"
     );
     ensure!(src.id != tgt.id, "cannot merge a branch into itself");
 
-    let strategy = match input.strategy.as_deref().unwrap_or("abort") {
-        "source" => kvist_db::MergeStrategy::SourceWins,
-        "target" => kvist_db::MergeStrategy::TargetWins,
-        _ => kvist_db::MergeStrategy::AbortOnConflict,
-    };
-
     let t0 = std::time::Instant::now();
-    let rep = ctx
-        .state
+    let rep = state
         .kvistdb
-        .sql_merge(&src.project_id.to_string(), &src.slug, &tgt.slug, strategy)
+        .sql_merge(
+            &src.project_id.to_string(),
+            &src.slug,
+            &tgt.slug,
+            on_conflict.into(),
+        )
         .map_err(map_kvist_err)?;
     let duration_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
 
@@ -1064,7 +1123,7 @@ pub async fn merge(ctx: Ctx<AppState>, input: MergeBranchInput) -> RpcResult<Mer
         src.slug, tgt.slug, rep.applied, rep.schema_merges, rep.column_merges
     );
     log_branch_event(
-        &ctx.state.db,
+        &state.db,
         tgt.project_id,
         Some(tgt.id),
         &tgt.slug,
@@ -1076,35 +1135,24 @@ pub async fn merge(ctx: Ctx<AppState>, input: MergeBranchInput) -> RpcResult<Mer
     .await;
 
     record_audit(
-        &ctx.state.db,
-        &actor,
+        &state.db,
+        actor,
         "branches.merge",
         &tgt.slug,
         Some(&format!("from={}", src.slug)),
     )
     .await;
 
-    if let Some(rt) = ctx.realtime() {
-        rt.invalidate_many(["branches", "projects", "system"]);
-    }
+    state
+        .realtime
+        .invalidate_many(["branches", "projects", "system"]);
 
     Ok(MergeBranchOutput {
         new_commit: rep.new_commit as i64,
         applied: rep.applied as i64,
         schema_merges: rep.schema_merges as i64,
         column_merges: rep.column_merges as i64,
-        conflicts: rep
-            .conflicts
-            .into_iter()
-            .map(|c| MergeConflictView {
-                kind: c.kind,
-                table_name: c.table_name,
-                key_desc: c.key_desc,
-                base_value: c.base_value,
-                target_value: c.target_value,
-                source_value: c.source_value,
-            })
-            .collect(),
+        conflicts: rep.conflicts.into_iter().map(Into::into).collect(),
         duration_ms,
     })
 }

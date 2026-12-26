@@ -6,7 +6,7 @@ mod procedures;
 pub mod s3;
 pub mod types;
 
-pub use procedures::ensure_backup_policy;
+pub use procedures::{check_pitr_window, ensure_backup_policy};
 
 use northstack::{Cron, Jobs, Rpc};
 

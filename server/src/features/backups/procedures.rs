@@ -915,28 +915,37 @@ pub async fn recover_from_backup(
     Ok(out)
 }
 
-/// Zero-replay Continuous PITR to any exact UTC timestamp in KvistDB's Commit DAG!
-pub async fn recover_pitr(
-    ctx: Ctx<AppState>,
-    input: RecoverPitrInput,
-) -> RpcResult<RecoveryOutput> {
-    let actor = require_auth(&ctx).await?;
-    let policy = ensure_backup_policy(&ctx.state.db, input.project_id).await?;
+/// Fails unless the project's backup policy lets it go back to `target_time`.
+pub async fn check_pitr_window(
+    db: &SqlitePool,
+    project_id: Uuid,
+    target_time: DateTime<Utc>,
+) -> RpcResult<()> {
+    let policy = ensure_backup_policy(db, project_id).await?;
     ensure!(
         policy.pitr_retention_hours > 0,
         "Continuous PITR is disabled (0h) for this project. Enable a PITR window in Backup Policy first."
     );
     let now = Utc::now();
     ensure!(
-        input.target_time <= now + ChronoDuration::seconds(2),
+        target_time <= now + ChronoDuration::seconds(2),
         "PITR target time cannot be in the future"
     );
-    let policy_floor = now - ChronoDuration::hours(policy.pitr_retention_hours);
     ensure!(
-        input.target_time >= policy_floor,
+        target_time >= now - ChronoDuration::hours(policy.pitr_retention_hours),
         "target time is older than the configured {}h PITR retention window",
         policy.pitr_retention_hours
     );
+    Ok(())
+}
+
+/// Zero-replay Continuous PITR to any exact UTC timestamp in KvistDB's Commit DAG!
+pub async fn recover_pitr(
+    ctx: Ctx<AppState>,
+    input: RecoverPitrInput,
+) -> RpcResult<RecoveryOutput> {
+    let actor = require_auth(&ctx).await?;
+    check_pitr_window(&ctx.state.db, input.project_id, input.target_time).await?;
 
     let project = sqlx::query_as!(
         Project,

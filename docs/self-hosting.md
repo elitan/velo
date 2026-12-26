@@ -108,18 +108,44 @@ curl -X POST http://localhost:3000/api/v1/branches \
 |---|---|---|
 | `GET` | `/api/v1/health` | Deep readiness check (SQLite, root branches, disk headroom) |
 | `GET` | `/metrics` | Prometheus metrics exposition (token or session protected) |
-| `GET` | `/api/v1/projects` | List projects |
-| `GET` `POST` | `/api/v1/branches` | List or create branches |
-| `GET` `DELETE` | `/api/v1/branches/{slug}` | Inspect or delete a branch |
+| `GET` | `/api/v1/openapi.json` | OpenAPI 3.1 document with all parameters and responses |
+| `GET` `POST` | `/api/v1/projects` | List or create projects |
+| `GET` `DELETE` | `/api/v1/projects/{slug}` | Inspect or delete a project |
+| `GET` `POST` | `/api/v1/branches` | List or create branches. Create from a branch, a `snapshotId`, or the past with `atTimestamp` or `atCommit` |
+| `GET` `PATCH` `DELETE` | `/api/v1/branches/{slug}` | Inspect a branch, change its expiry and protection, or delete it |
 | `GET` | `/api/v1/branches/{slug}/connection` | Fetch copyable per-branch connection strings and password |
 | `POST` | `/api/v1/branches/{slug}/rotate-password` | Rotate a branch's database password and disconnect open sessions |
 | `POST` | `/api/v1/branches/{slug}/reset` | Atomically reset branch to its parent |
-| `POST` | `/api/v1/branches/{slug}/snapshots` | Capture an instant CoW snapshot |
-| `GET` | `/api/v1/branches/{slug}/schema-diff` | O(Δ) schema diff against parent |
+| `GET` `POST` | `/api/v1/branches/{slug}/snapshots` | List or capture instant CoW snapshots |
+| `GET` | `/api/v1/branches/{slug}/schema-diff` | O(Δ) schema diff against the parent, or `?base=` |
+| `GET` | `/api/v1/branches/{slug}/data-diff` | Changed rows and merge conflicts against the parent, or `?base=` |
+| `POST` | `/api/v1/branches/{slug}/merge` | Merge into the parent, or a `target` |
+| `POST` | `/api/v1/branches/{slug}/query` | Run SQL |
 | `GET` | `/api/v1/branches/{slug}/metrics` | Live KvistDB CoW store metrics |
 | `GET` | `/api/v1/branches/{slug}/roles` | List roles |
 | `GET` | `/api/v1/branches/{slug}/databases` | List databases |
-| `GET` | `/api/v1/openapi.json` | OpenAPI 3 specification |
+
+Every branch path also exists as `/api/v1/projects/{slug}/branches/{branch}`. The short form uses the first project unless you add `?project=`. Errors are `{"error": "..."}` with a matching status code.
+
+You can also [use the `kvistdb` command](branching.md#manage-a-full-server) instead of calling the API yourself.
+
+### API keys
+
+Create keys in **API & Settings**. Each key has a role:
+
+| Role | Allows |
+|---|---|
+| `read` | See branches, without passwords, and run SQL that only reads |
+| `write` | Also create, change, merge, reset and delete branches, and get their connection strings |
+| `admin` | Also change branch protection, and create and delete projects |
+
+You can limit a key further:
+
+- **Project:** the key only works for that project, and stops working when the project is deleted.
+- **Branch prefix:** the key only works for branches whose slug starts with the prefix, such as `agent-`. It can still copy the root branch and compare with it, but not write to it.
+- **Expiry:** the key stops working at that time.
+
+Only an `admin` key without a project or prefix can create projects or call the dashboard's own RPC endpoints. Keys made before roles existed are `admin` keys.
 
 ## Production & Security
 

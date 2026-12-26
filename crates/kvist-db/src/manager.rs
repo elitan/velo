@@ -18,7 +18,8 @@ use dashmap::{DashMap, Entry};
 use kvist_core::{
     BranchLifecycleState, ComputeHandle, KvistError, PhaseTimings, Result, StorageUsage,
 };
-use kvist_store::{KvistStore, MergeStrategy, StoreConfig, VacuumReport};
+use kvist_sql::SqlError;
+use kvist_store::{CommitId, KvistStore, MergeStrategy, StoreConfig, StoreError, VacuumReport};
 use kvist_wire::{AuthMode, NotifyHub, PgWireServer, PinnedBranchResolver};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -188,88 +189,15 @@ impl KvistDbManager {
         target_branch: &str,
         database: &str,
     ) -> Result<crate::client::SchemaDiffResult> {
-        let t0 = Instant::now();
-        let all_diffs = self.sql_data_diff(project_id, base_branch, target_branch)?;
-        let schema_diffs: Vec<_> = all_diffs
-            .into_iter()
-            .filter(|d| d.kind == "schema")
-            .collect();
-        let mut added = 0usize;
-        let mut removed = 0usize;
-        let mut diff_lines = Vec::new();
-        let mut unified = vec![format!("--- {base_branch}\n+++ {target_branch}")];
-        let mut base_ln = 1usize;
-        let mut target_ln = 1usize;
-        for d in &schema_diffs {
-            match d.change.as_str() {
-                "ADDED" => {
-                    added += 1;
-                    let ddl = format!(
-                        "CREATE TABLE {};",
-                        d.new_value.as_deref().unwrap_or(&d.table_name)
-                    );
-                    unified.push(format!("+ {ddl}"));
-                    diff_lines.push(crate::client::DiffLine {
-                        kind: "added".into(),
-                        content: ddl,
-                        base_line: None,
-                        target_line: Some(target_ln),
-                    });
-                    target_ln += 1;
-                }
-                "REMOVED" => {
-                    removed += 1;
-                    let ddl = format!(
-                        "DROP TABLE {}; -- was {}",
-                        d.table_name,
-                        d.old_value.as_deref().unwrap_or("")
-                    );
-                    unified.push(format!("- {ddl}"));
-                    diff_lines.push(crate::client::DiffLine {
-                        kind: "removed".into(),
-                        content: ddl,
-                        base_line: Some(base_ln),
-                        target_line: None,
-                    });
-                    base_ln += 1;
-                }
-                _ => {
-                    if let Some(before) = &d.old_value {
-                        removed += 1;
-                        unified.push(format!("- {before}"));
-                        diff_lines.push(crate::client::DiffLine {
-                            kind: "removed".into(),
-                            content: before.clone(),
-                            base_line: Some(base_ln),
-                            target_line: None,
-                        });
-                        base_ln += 1;
-                    }
-                    if let Some(after) = &d.new_value {
-                        added += 1;
-                        unified.push(format!("+ {after}"));
-                        diff_lines.push(crate::client::DiffLine {
-                            kind: "added".into(),
-                            content: after.clone(),
-                            base_line: None,
-                            target_line: Some(target_ln),
-                        });
-                        target_ln += 1;
-                    }
-                }
-            }
-        }
-        Ok(crate::client::SchemaDiffResult {
-            base_label: base_branch.to_string(),
-            target_label: target_branch.to_string(),
-            database: database.to_string(),
-            identical: schema_diffs.is_empty(),
-            added_lines: added,
-            removed_lines: removed,
-            duration_ms: round4(t0.elapsed().as_secs_f64() * 1000.0),
-            lines: diff_lines,
-            unified_diff: unified.join("\n"),
-        })
+        let started = Instant::now();
+        let rows = self.sql_data_diff(project_id, base_branch, target_branch)?;
+        Ok(schema_diff_result(
+            rows,
+            base_branch,
+            target_branch,
+            database,
+            started,
+        ))
     }
 
     pub fn project_dir(&self, project_id: &str) -> PathBuf {
@@ -550,7 +478,7 @@ impl KvistDbManager {
         let t_clone = Instant::now();
         store
             .create_branch(branch_slug, parent_slug)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
+            .map_err(store_err)?;
         let clone_ms = round4(t_clone.elapsed().as_secs_f64() * 1000.0);
 
         let t_bind = Instant::now();
@@ -596,7 +524,7 @@ impl KvistDbManager {
         let now_ms = chrono::Utc::now().timestamp_millis() as u64;
         store
             .create_branch_at_commit(branch_slug, snap.commit, now_ms)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
+            .map_err(store_err)?;
         let clone_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
         let (handle, store_branch_id) = self
             .bind_branch_listener(branch_id, project_id, branch_slug, store, 1, None)
@@ -677,7 +605,7 @@ impl KvistDbManager {
         let store = self.get_or_open_store(project_id)?;
         store
             .reset_branch_to_branch(branch_slug, parent_slug)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
+            .map_err(store_err)?;
         Ok(round4(t0.elapsed().as_secs_f64() * 1000.0))
     }
 
@@ -734,7 +662,7 @@ impl KvistDbManager {
         let store = self.get_or_open_store(project_id)?;
         store
             .create_snapshot(snapshot_name, branch_slug)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
+            .map_err(store_err)?;
         Ok(round4(t0.elapsed().as_secs_f64() * 1000.0))
     }
 
@@ -748,7 +676,7 @@ impl KvistDbManager {
         let store = self.get_or_open_store(project_id)?;
         store
             .restore_snapshot(snapshot_name, branch_slug)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
+            .map_err(store_err)?;
         Ok(round4(t0.elapsed().as_secs_f64() * 1000.0))
     }
 
@@ -771,7 +699,7 @@ impl KvistDbManager {
         let store = self.get_or_open_store(project_id)?;
         store
             .create_branch_at_time(branch_slug, source_branch_slug, target_timestamp_ms)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
+            .map_err(store_err)?;
         let clone_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
         let (handle, store_branch_id) = self
             .bind_branch_listener(branch_id, project_id, branch_slug, store, 1, None)
@@ -784,6 +712,54 @@ impl KvistDbManager {
             timings: PhaseTimings {
                 storage_driver: self.driver_name().into(),
                 strategy: "kvistdb_zero_replay_pitr".into(),
+                quiesce_ms: 0.0,
+                clone_ms,
+                prepare_ms: 0.0,
+                spawn_ms: 0.0,
+                ready_ms: round4(total_ms - clone_ms),
+                total_ms,
+            },
+            password,
+            store_branch_id,
+        })
+    }
+
+    /// Create a branch at an exact commit in `source_branch_slug`'s history.
+    pub async fn create_branch_at_commit(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        branch_slug: &str,
+        source_branch_slug: &str,
+        commit: u64,
+    ) -> Result<KvistDbBranchCreated> {
+        let t0 = Instant::now();
+        let store = self.get_or_open_store(project_id)?;
+        // A commit of another branch must look like one that does not exist.
+        if !store
+            .branch_contains_commit(source_branch_slug, CommitId(commit))
+            .map_err(store_err)?
+        {
+            return Err(KvistError::NotFound(format!(
+                "commit {commit} is not in the history of '{source_branch_slug}'"
+            )));
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+        store
+            .create_branch_at_commit(branch_slug, CommitId(commit), now_ms)
+            .map_err(store_err)?;
+        let clone_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
+        let (handle, store_branch_id) = self
+            .bind_branch_listener(branch_id, project_id, branch_slug, store, 1, None)
+            .await?;
+        let password = self.branch_password(project_id, branch_slug, 1)?;
+        let total_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
+        Ok(KvistDbBranchCreated {
+            slot_id: format!("kvistdb:{project_id}:{branch_slug}"),
+            handle,
+            timings: PhaseTimings {
+                storage_driver: self.driver_name().into(),
+                strategy: "kvistdb_commit".into(),
                 quiesce_ms: 0.0,
                 clone_ms,
                 prepare_ms: 0.0,
@@ -810,10 +786,10 @@ impl KvistDbManager {
         let tmp = format!("_pitr_tmp_{}", chrono::Utc::now().timestamp_micros());
         store
             .create_branch_at_time(&tmp, source_branch_slug, target_timestamp_ms)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
+            .map_err(store_err)?;
         let res = store
             .reset_branch_to_branch(target_branch_slug, &tmp)
-            .map_err(|e| KvistError::Storage(e.to_string()));
+            .map_err(store_err);
         let _ = store.delete_branch(&tmp);
         res?;
         Ok(round4(t0.elapsed().as_secs_f64() * 1000.0))
@@ -982,8 +958,7 @@ impl KvistDbManager {
         head_branch: &str,
     ) -> Result<Vec<kvist_sql::SqlDiffRow>> {
         let store = self.get_or_open_store(project_id)?;
-        kvist_sql::compute_sql_diff(&store, base_branch, head_branch, None)
-            .map_err(|e| KvistError::Storage(e.to_string()))
+        kvist_sql::compute_sql_diff(&store, base_branch, head_branch, None).map_err(sql_err)
     }
 
     /// Non-destructive preview of a SQL 3-way merge (`schema_merges`, `column_merges`, `conflicts`).
@@ -994,8 +969,7 @@ impl KvistDbManager {
         target_branch: &str,
     ) -> Result<(usize, usize, Vec<kvist_sql::SqlMergeConflict>)> {
         let store = self.get_or_open_store(project_id)?;
-        kvist_sql::preview_sql_merge(&store, source_branch, target_branch)
-            .map_err(|e| KvistError::Storage(e.to_string()))
+        kvist_sql::preview_sql_merge(&store, source_branch, target_branch).map_err(sql_err)
     }
 
     /// Execute a table-aware SQL 3-way merge (schema + column-level auto-merge + conflict resolution).
@@ -1008,7 +982,7 @@ impl KvistDbManager {
     ) -> Result<kvist_sql::SqlMergeReport> {
         let store = self.get_or_open_store(project_id)?;
         kvist_sql::sql_three_way_merge(&store, source_branch, target_branch, strategy)
-            .map_err(|e| KvistError::Storage(e.to_string()))
+            .map_err(sql_err)
     }
 
     pub fn backup_vault_dir(&self, project_id: &str, backup_id: &str) -> PathBuf {
@@ -1304,6 +1278,121 @@ fn restore_branch_from_vault_dir(
         .reset_branch(target_branch_slug, head)
         .map_err(|e| KvistError::Storage(e.to_string()))?;
     Ok(())
+}
+
+/// Turn the schema part of a branch diff into a Git-style line diff.
+pub(crate) fn schema_diff_result(
+    rows: Vec<kvist_sql::SqlDiffRow>,
+    base_branch: &str,
+    target_branch: &str,
+    database: &str,
+    started: Instant,
+) -> crate::client::SchemaDiffResult {
+    let schema_diffs: Vec<_> = rows.into_iter().filter(|d| d.kind == "schema").collect();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut diff_lines = Vec::new();
+    let mut unified = vec![format!("--- {base_branch}\n+++ {target_branch}")];
+    let mut base_ln = 1usize;
+    let mut target_ln = 1usize;
+    for d in &schema_diffs {
+        match d.change.as_str() {
+            "ADDED" => {
+                added += 1;
+                let ddl = format!(
+                    "CREATE TABLE {};",
+                    d.new_value.as_deref().unwrap_or(&d.table_name)
+                );
+                unified.push(format!("+ {ddl}"));
+                diff_lines.push(crate::client::DiffLine {
+                    kind: "added".into(),
+                    content: ddl,
+                    base_line: None,
+                    target_line: Some(target_ln),
+                });
+                target_ln += 1;
+            }
+            "REMOVED" => {
+                removed += 1;
+                let ddl = format!(
+                    "DROP TABLE {}; -- was {}",
+                    d.table_name,
+                    d.old_value.as_deref().unwrap_or("")
+                );
+                unified.push(format!("- {ddl}"));
+                diff_lines.push(crate::client::DiffLine {
+                    kind: "removed".into(),
+                    content: ddl,
+                    base_line: Some(base_ln),
+                    target_line: None,
+                });
+                base_ln += 1;
+            }
+            _ => {
+                if let Some(before) = &d.old_value {
+                    removed += 1;
+                    unified.push(format!("- {before}"));
+                    diff_lines.push(crate::client::DiffLine {
+                        kind: "removed".into(),
+                        content: before.clone(),
+                        base_line: Some(base_ln),
+                        target_line: None,
+                    });
+                    base_ln += 1;
+                }
+                if let Some(after) = &d.new_value {
+                    added += 1;
+                    unified.push(format!("+ {after}"));
+                    diff_lines.push(crate::client::DiffLine {
+                        kind: "added".into(),
+                        content: after.clone(),
+                        base_line: None,
+                        target_line: Some(target_ln),
+                    });
+                    target_ln += 1;
+                }
+            }
+        }
+    }
+    crate::client::SchemaDiffResult {
+        base_label: base_branch.to_string(),
+        target_label: target_branch.to_string(),
+        database: database.to_string(),
+        identical: schema_diffs.is_empty(),
+        added_lines: added,
+        removed_lines: removed,
+        duration_ms: round4(started.elapsed().as_secs_f64() * 1000.0),
+        lines: diff_lines,
+        unified_diff: unified.join("\n"),
+    }
+}
+
+/// Keep errors the caller can act on apart from storage failures.
+fn store_err(e: StoreError) -> KvistError {
+    match e {
+        StoreError::BranchNotFound(_)
+        | StoreError::SnapshotNotFound(_)
+        | StoreError::CommitNotFound(_) => KvistError::NotFound(e.to_string()),
+        StoreError::BranchAlreadyExists(_) | StoreError::SnapshotAlreadyExists(_) => {
+            KvistError::AlreadyExists(e.to_string())
+        }
+        StoreError::BeforeHistory { .. }
+        | StoreError::HistoryPruned { .. }
+        | StoreError::CannotDeleteDefaultBranch(_) => KvistError::InvalidInput(e.to_string()),
+        StoreError::MergeConflict { .. } | StoreError::NoCommonAncestor(..) => {
+            KvistError::Conflict(e.to_string())
+        }
+        other => KvistError::Storage(other.to_string()),
+    }
+}
+
+/// A diff or merge that fails with a SQL error does so because of the data on the branches.
+fn sql_err(e: SqlError) -> KvistError {
+    match e {
+        SqlError::Store(e) => store_err(e),
+        SqlError::Pg { code: "XX000", .. } => KvistError::Storage(e.to_string()),
+        SqlError::Pg { message, .. } => KvistError::Conflict(message),
+    }
 }
 
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
