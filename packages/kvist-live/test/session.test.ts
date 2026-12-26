@@ -20,15 +20,21 @@ function fakeDb(delayMs = 2) {
     unregisterDelayMs: 0,
     /** How many evaluations find out that a newer commit changed their data. */
     stale: 0,
+    /** The commits that queries ran at. */
+    pins: [] as number[],
     runner: null as unknown as TransactionRunner<null>,
   };
+  let pinned = 0;
   const execRaw = async (sql: string, params: unknown[] = []) => {
     await Bun.sleep(delayMs);
+    const pin = /as_of_commit = (\d+)/.exec(sql);
+    if (pin) db.pins.push((pinned = Number(pin[1])));
     if (sql.includes("kvist_current_commit")) return [{ cid: db.commit }];
     if (sql.includes("kvist_register_read_set")) {
       db.readSets.add(String(params[0]));
       const stale = db.stale > 0 && db.stale-- > 0;
-      return [{ summary: JSON.stringify({ commitId: db.commit, stale, headCommit: db.commit + 1 }) }];
+      const headCommit = Math.max(db.commit, pinned) + 1;
+      return [{ summary: JSON.stringify({ commitId: db.commit, stale, headCommit }) }];
     }
     if (sql.includes("kvist_unregister_read_set(")) {
       await Bun.sleep(db.unregisterDelayMs);
@@ -382,6 +388,75 @@ describe("KvistLiveSession message order", () => {
     for (let i = 0; i < 100 && shown(second) !== 2; i++) await Bun.sleep(5);
     expect([early, shown(first), shown(second)]).toEqual([1, 2, 2]);
   });
+
+  it("updates another page when a follow-up changes a query that both share", async () => {
+    const { main, engine, open } = setup();
+    let version = 1;
+    engine.defineQuery("own", async ({ dependsOn }) => dependsOn("own"));
+    engine.defineQuery("shared", async () => version, { shared: true });
+    const [first, second] = [open(), open()];
+    const sub = (page: typeof first, queryName: string) =>
+      page.say({ type: "subscribe", subKey: queryName, queryName, input: null });
+    await Promise.all([sub(first, "own"), sub(first, "shared"), sub(second, "shared")]);
+    const shown = (page: typeof first) =>
+      page.batches().flatMap((b) => b.patches).filter((p) => p.queryName === "shared").at(-1)?.data;
+    expect([first, second].map(shown)).toEqual([1, 1]);
+    // No commit names the shared query: it had already registered what it reads by now.
+    version = 2;
+    main.stale = 1;
+    await engine.invalidateTag("own");
+    for (let i = 0; i < 100 && shown(second) !== 2; i++) await Bun.sleep(5);
+    expect([first, second].map(shown)).toEqual([2, 2]);
+  });
+
+  for (const [when, overtaken, pins] of [
+    ["waits in the queue", 2, [3]],
+    ["is about to start", 1, [3]],
+    // The run itself and its first follow-up still come before the reload.
+    ["comes from a run that starts before the reload", 2, [8, 9, 3]],
+  ] as const) {
+    it(`drops a follow-up at a reset of the branch if it ${when}`, async () => {
+      const { main, engine, open } = setup();
+      const gate = Promise.withResolvers<void>();
+      let hold: Promise<void> | undefined;
+      engine.defineQuery("tagged", async ({ dependsOn }) => {
+        dependsOn("tag");
+        await hold;
+      });
+      const page = open();
+      await page.say({ type: "subscribe", subKey: "a", queryName: "tagged", input: null });
+      const internals = engine as unknown as {
+        branch(name: string): Promise<{ queue: Promise<void> }>;
+        enqueue(state: object, job: () => Promise<unknown>): Promise<void>;
+        enqueueResync(state: object): Promise<void>;
+        handleReactiveNotification(state: object, event: object): Promise<void>;
+      };
+      const state = await internals.branch("main");
+      const commit = () =>
+        internals.handleReactiveNotification(state, { commit: 8, invalidated: [...main.readSets] });
+      main.stale = overtaken;
+      if (when === "waits in the queue") {
+        void internals.enqueue(state, () => gate.promise);
+        await commit();
+      } else if (when === "is about to start") {
+        hold = gate.promise;
+        void internals.enqueue(state, commit);
+        while (main.pins.at(-1) !== 8) await Bun.sleep(1);
+      } else {
+        void internals.enqueue(state, () => gate.promise);
+        void internals.enqueue(state, commit);
+      }
+      main.commit = 3;
+      main.pins = [];
+      const reload = internals.enqueueResync(state);
+      gate.resolve();
+      await reload;
+      await state.queue;
+      expect(main.stale).toBe(0);
+      expect(main.pins).toEqual([...pins]);
+      expect(page.batches().at(-1)).toMatchObject({ commitId: 3, rewound: true });
+    });
+  }
 
   it("closes cleanly in the middle of a branch switch", async () => {
     const { main, side, engine, open } = setup();
