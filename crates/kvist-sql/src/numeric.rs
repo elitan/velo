@@ -14,15 +14,25 @@ use std::hash::{Hash, Hasher};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{SqlError, SqlResult};
+use crate::types::strip_digit_groups;
 
 const NBASE: u32 = 10_000;
 const DEC_DIGITS: usize = 4;
+
+/// Most digits after the decimal point.
+pub const MAX_DSCALE: u16 = 16_383;
+/// Highest exponent of the first digit, as a power of 10,000.
+const MAX_WEIGHT: i16 = i16::MAX;
 
 const NUMERIC_POS: u16 = 0x0000;
 const NUMERIC_NEG: u16 = 0x4000;
 const NUMERIC_NAN: u16 = 0xC000;
 const NUMERIC_PINF: u16 = 0xD000;
 const NUMERIC_NINF: u16 = 0xF000;
+
+fn overflow() -> SqlError {
+    SqlError::numeric_overflow("value overflows numeric format".to_string())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum NumericSpecial {
@@ -171,42 +181,47 @@ impl PgNumeric {
             return Ok(Self::neg_inf());
         }
 
+        let bad =
+            || SqlError::invalid_value(format!("invalid input syntax for type numeric: \"{raw}\""));
         let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
             (true, r)
-        } else if let Some(r) = s.strip_prefix('+') {
-            (false, r)
         } else {
-            (false, s)
+            (false, s.strip_prefix('+').unwrap_or(s))
         };
-
-        // Split optional exponent
-        let (mantissa, exp): (&str, i32) = if let Some(pos) = rest.find(['e', 'E']) {
-            let e_str = &rest[pos + 1..];
-            let e: i32 = e_str.parse().map_err(|_| {
-                SqlError::invalid_value(format!("invalid input syntax for type numeric: \"{raw}\""))
-            })?;
-            (&rest[..pos], e)
-        } else {
-            (rest, 0)
+        let radix = match rest.get(..2) {
+            Some("0x" | "0X") => 16,
+            Some("0o" | "0O") => 8,
+            Some("0b" | "0B") => 2,
+            _ => 10,
         };
-
-        let (int_part, frac_part) = if let Some(dot) = mantissa.find('.') {
-            (&mantissa[..dot], &mantissa[dot + 1..])
-        } else {
-            (mantissa, "")
-        };
-
-        if int_part.is_empty() && frac_part.is_empty() {
-            return Err(SqlError::invalid_value(format!(
-                "invalid input syntax for type numeric: \"{raw}\""
-            )));
+        if radix != 10 {
+            let digits = strip_digit_groups(&rest[2..], true).ok_or_else(bad)?;
+            let mut out = Self::parse_radix(&digits, radix).ok_or_else(bad)??;
+            out.neg = neg && !out.is_zero();
+            return Ok(out);
         }
-        if !int_part.bytes().all(|b| b.is_ascii_digit())
-            || !frac_part.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(SqlError::invalid_value(format!(
-                "invalid input syntax for type numeric: \"{raw}\""
-            )));
+
+        // Digits may be grouped with underscores.
+        let digits = |part: &str| {
+            strip_digit_groups(part, false).filter(|d| d.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let (mantissa, exp) = match rest.split_once(['e', 'E']) {
+            Some((mantissa, exp)) => {
+                let (exp_neg, exp) = match exp.strip_prefix('-') {
+                    Some(exp) => (true, exp),
+                    None => (false, exp.strip_prefix('+').unwrap_or(exp)),
+                };
+                let exp = digits(exp).filter(|e| !e.is_empty()).ok_or_else(bad)?;
+                let exp = exp.parse::<i32>().map_err(|_| overflow())?;
+                (mantissa, if exp_neg { -exp } else { exp })
+            }
+            None => (rest, 0),
+        };
+        let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let int_part = digits(int_part).ok_or_else(bad)?;
+        let frac_part = digits(frac_part).ok_or_else(bad)?;
+        if int_part.is_empty() && frac_part.is_empty() {
+            return Err(bad());
         }
 
         // Collect all decimal digits and compute decimal exponent of the last digit.
@@ -215,9 +230,11 @@ impl PgNumeric {
             dec_digits.push(b - b'0');
         }
         // Display scale = max(0, frac_part.len() - exp)
-        let exp_i64 = exp as i64;
-        let dscale_i64 = (frac_part.len() as i64) - exp_i64;
-        let dscale = dscale_i64.clamp(0, 16_383) as u16;
+        let exp_i64 = i64::from(exp);
+        let dscale = u16::try_from((frac_part.len() as i64 - exp_i64).max(0))
+            .ok()
+            .filter(|s| *s <= MAX_DSCALE)
+            .ok_or_else(overflow)?;
 
         // Position of decimal point relative to dec_digits:
         let int_len_eff = (int_part.len() as i64) + exp_i64;
@@ -237,10 +254,9 @@ impl PgNumeric {
         let ls_pow10 = ms_pow10 - (trimmed.len() as i64 - 1);
         let ms_group = ms_pow10.div_euclid(4);
         let ls_group = ls_pow10.div_euclid(4);
-        if !(-16_383..=16_383).contains(&ms_group) || !(-16_383..=16_383).contains(&ls_group) {
-            return Err(SqlError::invalid_value(format!(
-                "numeric field overflow: \"{raw}\""
-            )));
+        // The scale limits the digits after the point.
+        if ms_group > i64::from(i16::MAX) {
+            return Err(overflow());
         }
         let ms_pow10 = ms_pow10 as i32;
         let ms_group = ms_group as i32;
@@ -264,6 +280,62 @@ impl PgNumeric {
             neg,
             digits,
             weight: ms_group as i16,
+            dscale,
+            special: NumericSpecial::Normal,
+        };
+        out.normalize();
+        Ok(out)
+    }
+
+    /// An integer in another base. `None` if a digit is not valid.
+    fn parse_radix(digits: &str, radix: u32) -> Option<SqlResult<Self>> {
+        if digits.is_empty() {
+            return None;
+        }
+        let digits: Vec<u32> = digits
+            .chars()
+            .map(|c| c.to_digit(radix))
+            .collect::<Option<_>>()?;
+        // As many digits at once as fit into 32 bits.
+        let at_once = if radix == 2 { 31 } else { 7 };
+        let mut groups: Vec<u32> = Vec::new();
+        for chunk in digits.chunks(at_once) {
+            let mut carry = chunk
+                .iter()
+                .fold(0, |n, d| n * u64::from(radix) + u64::from(*d));
+            let factor = u64::from(radix).pow(chunk.len() as u32);
+            for group in &mut groups {
+                let n = u64::from(*group) * factor + carry;
+                *group = (n % u64::from(NBASE)) as u32;
+                carry = n / u64::from(NBASE);
+            }
+            while carry > 0 {
+                groups.push((carry % u64::from(NBASE)) as u32);
+                carry /= u64::from(NBASE);
+            }
+            if groups.len() > MAX_WEIGHT as usize + 1 {
+                return Some(Err(overflow()));
+            }
+        }
+        let digits = groups.iter().rev().map(|g| *g as u16).collect::<Vec<_>>();
+        Some(Self::from_digits(false, digits, groups.len() as i32 - 1, 0))
+    }
+
+    /// A finite number, unless it has too many digits before the point.
+    fn from_digits(neg: bool, digits: Vec<u16>, weight: i32, dscale: u16) -> SqlResult<Self> {
+        let lead = digits.iter().take_while(|d| **d == 0).count();
+        if lead == digits.len() {
+            return Ok(Self::zero_with_scale(dscale));
+        }
+        let weight = weight - lead as i32;
+        // Too small to show with any scale.
+        if weight < i32::from(i16::MIN) {
+            return Ok(Self::zero_with_scale(dscale));
+        }
+        let mut out = Self {
+            neg,
+            digits: digits[lead..].to_vec(),
+            weight: i16::try_from(weight).map_err(|_| overflow())?,
             dscale,
             special: NumericSpecial::Normal,
         };
@@ -362,18 +434,18 @@ impl PgNumeric {
         Ordering::Equal
     }
 
-    fn add_abs(a: &Self, b: &Self, neg: bool, dscale: u16) -> Self {
+    fn add_abs(a: &Self, b: &Self, neg: bool, dscale: u16) -> SqlResult<Self> {
         if a.digits.is_empty() {
             let mut r = b.clone();
             r.neg = !r.digits.is_empty() && neg;
             r.dscale = dscale;
-            return r;
+            return Ok(r);
         }
         if b.digits.is_empty() {
             let mut r = a.clone();
             r.neg = !r.digits.is_empty() && neg;
             r.dscale = dscale;
-            return r;
+            return Ok(r);
         }
         let a_ls = (a.weight as i32) - (a.digits.len() as i32) + 1;
         let b_ls = (b.weight as i32) - (b.digits.len() as i32) + 1;
@@ -389,19 +461,11 @@ impl PgNumeric {
             carry = sum / NBASE;
         }
         out[0] = carry as u16;
-        let mut r = Self {
-            neg,
-            digits: out,
-            weight: (hi + 1) as i16,
-            dscale,
-            special: NumericSpecial::Normal,
-        };
-        r.normalize();
-        r
+        Self::from_digits(neg, out, hi + 1, dscale)
     }
 
     /// Compute `|a| - |b|` assuming `|a| >= |b|`.
-    fn sub_abs(a: &Self, b: &Self, neg: bool, dscale: u16) -> Self {
+    fn sub_abs(a: &Self, b: &Self, neg: bool, dscale: u16) -> SqlResult<Self> {
         let a_ls = (a.weight as i32) - (a.digits.len() as i32) + 1;
         let b_ls = if b.digits.is_empty() {
             a_ls
@@ -424,24 +488,16 @@ impl PgNumeric {
             let idx = (hi - g) as usize;
             out[idx] = diff as u16;
         }
-        let mut r = Self {
-            neg,
-            digits: out,
-            weight: hi as i16,
-            dscale,
-            special: NumericSpecial::Normal,
-        };
-        r.normalize();
-        r
+        Self::from_digits(neg, out, hi, dscale)
     }
 
-    pub fn add(&self, other: &Self) -> Self {
+    pub fn add(&self, other: &Self) -> SqlResult<Self> {
         match (self.special, other.special) {
-            (NumericSpecial::NaN, _) | (_, NumericSpecial::NaN) => return Self::nan(),
+            (NumericSpecial::NaN, _) | (_, NumericSpecial::NaN) => return Ok(Self::nan()),
             (NumericSpecial::PosInf, NumericSpecial::NegInf)
-            | (NumericSpecial::NegInf, NumericSpecial::PosInf) => return Self::nan(),
-            (NumericSpecial::PosInf, _) | (_, NumericSpecial::PosInf) => return Self::pos_inf(),
-            (NumericSpecial::NegInf, _) | (_, NumericSpecial::NegInf) => return Self::neg_inf(),
+            | (NumericSpecial::NegInf, NumericSpecial::PosInf) => return Ok(Self::nan()),
+            (NumericSpecial::PosInf, _) | (_, NumericSpecial::PosInf) => return Ok(Self::pos_inf()),
+            (NumericSpecial::NegInf, _) | (_, NumericSpecial::NegInf) => return Ok(Self::neg_inf()),
             (NumericSpecial::Normal, NumericSpecial::Normal) => {}
         }
         let dscale = self.dscale.max(other.dscale);
@@ -449,43 +505,43 @@ impl PgNumeric {
             Self::add_abs(self, other, self.neg, dscale)
         } else {
             match self.cmp_abs(other) {
-                Ordering::Equal => Self::zero_with_scale(dscale),
+                Ordering::Equal => Ok(Self::zero_with_scale(dscale)),
                 Ordering::Greater => Self::sub_abs(self, other, self.neg, dscale),
                 Ordering::Less => Self::sub_abs(other, self, other.neg, dscale),
             }
         }
     }
 
-    pub fn sub(&self, other: &Self) -> Self {
+    pub fn sub(&self, other: &Self) -> SqlResult<Self> {
         self.add(&other.neg())
     }
 
-    pub fn mul(&self, other: &Self) -> Self {
+    pub fn mul(&self, other: &Self) -> SqlResult<Self> {
         match (self.special, other.special) {
-            (NumericSpecial::NaN, _) | (_, NumericSpecial::NaN) => return Self::nan(),
+            (NumericSpecial::NaN, _) | (_, NumericSpecial::NaN) => return Ok(Self::nan()),
             (NumericSpecial::Normal, NumericSpecial::PosInf | NumericSpecial::NegInf)
                 if self.is_zero() =>
             {
-                return Self::nan();
+                return Ok(Self::nan());
             }
             (NumericSpecial::PosInf | NumericSpecial::NegInf, NumericSpecial::Normal)
                 if other.is_zero() =>
             {
-                return Self::nan();
+                return Ok(Self::nan());
             }
             (NumericSpecial::Normal, NumericSpecial::Normal) => {}
             _ => {
                 let neg = self.neg ^ other.neg;
-                return if neg {
+                return Ok(if neg {
                     Self::neg_inf()
                 } else {
                     Self::pos_inf()
-                };
+                });
             }
         }
-        let dscale = self.dscale.saturating_add(other.dscale).min(16_383);
+        let dscale = self.dscale.saturating_add(other.dscale).min(MAX_DSCALE);
         if self.is_zero() || other.is_zero() {
-            return Self::zero_with_scale(dscale);
+            return Ok(Self::zero_with_scale(dscale));
         }
         let n = self.digits.len();
         let m = other.digits.len();
@@ -503,15 +559,12 @@ impl PgNumeric {
             digits[i] = (v % NBASE as u64) as u16;
             carry = v / NBASE as u64;
         }
-        let mut r = Self {
-            neg: self.neg ^ other.neg,
-            digits,
-            weight: self.weight.saturating_add(other.weight).saturating_add(1),
-            dscale,
-            special: NumericSpecial::Normal,
-        };
-        r.normalize();
-        r
+        let weight = i32::from(self.weight) + i32::from(other.weight) + 1;
+        let product = Self::from_digits(self.neg ^ other.neg, digits, weight, dscale)?;
+        if u32::from(self.dscale) + u32::from(other.dscale) > u32::from(MAX_DSCALE) {
+            return product.round(i32::from(MAX_DSCALE));
+        }
+        Ok(product)
     }
 
     /// Exact PostgreSQL-compatible division (`select_div_scale`).
@@ -668,18 +721,11 @@ impl PgNumeric {
             }
         }
 
-        let mut raw = Self {
-            neg,
-            digits: q_digits,
-            weight: rweight as i16,
-            dscale: rscale,
-            special: NumericSpecial::Normal,
-        };
-        raw.normalize();
+        let raw = Self::from_digits(neg, q_digits, rweight, rscale)?;
         if round_result {
-            Ok(raw.round(rscale as i32))
+            raw.round(rscale as i32)
         } else {
-            Ok(raw.trunc(rscale as i32))
+            raw.trunc(rscale as i32)
         }
     }
 
@@ -701,18 +747,25 @@ impl PgNumeric {
         if !other.is_finite() {
             return Ok(self.clone());
         }
+        // The quotient would be too large. The remainder of a multiple of `other` is closer to it.
+        let gap = i32::from(self.weight) - i32::from(other.weight);
+        if gap >= i32::from(MAX_WEIGHT) {
+            let mut multiple = other.clone();
+            multiple.weight = self.weight - MAX_WEIGHT / 2;
+            return self.rem(&multiple)?.rem(other);
+        }
         // Truncating integer quotient (NO rounding — prevents `99999 % 100000 == -1`!).
         let q = self.div_internal(other, 0, false)?;
-        let prod = q.mul(other);
-        let mut r = self.sub(&prod);
+        let prod = q.mul(other)?;
+        let mut r = self.sub(&prod)?;
         // Guard against any 1-ULP underestimate from long division
         let abs_other = other.abs();
         while !r.is_zero() && r.abs().cmp(&abs_other) != Ordering::Less {
             if r.neg == self.neg {
                 r = if self.neg {
-                    r.add(&abs_other)
+                    r.add(&abs_other)?
                 } else {
-                    r.sub(&abs_other)
+                    r.sub(&abs_other)?
                 };
             } else {
                 break;
@@ -723,66 +776,68 @@ impl PgNumeric {
     }
 
     /// Round half-away-from-zero to `scale` decimal digits (negative scale rounds left of decimal).
-    pub fn round(&self, scale: i32) -> Self {
+    pub fn round(&self, scale: i32) -> SqlResult<Self> {
         if !self.is_finite() {
-            return self.clone();
+            return Ok(self.clone());
         }
-        let new_dscale = scale.clamp(0, 16_383) as u16;
+        let new_dscale = scale.clamp(0, i32::from(MAX_DSCALE)) as u16;
         if self.is_zero() {
-            return Self::zero_with_scale(new_dscale);
+            return Ok(Self::zero_with_scale(new_dscale));
         }
 
         // Convert to decimal digits aligned around 10^0, round, rebuild.
-        let mut r = self.round_or_trunc_internal(scale, true);
+        let mut r = self.round_or_trunc_internal(scale, true)?;
         r.dscale = new_dscale;
-        r
+        Ok(r)
     }
 
     /// Truncate toward zero to `scale` decimal digits.
-    pub fn trunc(&self, scale: i32) -> Self {
+    pub fn trunc(&self, scale: i32) -> SqlResult<Self> {
         if !self.is_finite() {
-            return self.clone();
+            return Ok(self.clone());
         }
-        let new_dscale = scale.clamp(0, 16_383) as u16;
+        let new_dscale = scale.clamp(0, i32::from(MAX_DSCALE)) as u16;
         if self.is_zero() {
-            return Self::zero_with_scale(new_dscale);
+            return Ok(Self::zero_with_scale(new_dscale));
         }
-        let mut r = self.round_or_trunc_internal(scale, false);
+        let mut r = self.round_or_trunc_internal(scale, false)?;
         r.dscale = new_dscale;
-        r
+        Ok(r)
     }
 
-    pub fn ceil(&self) -> Self {
+    pub fn ceil(&self) -> SqlResult<Self> {
         if !self.is_finite() || self.is_zero() {
             return self.trunc(0);
         }
-        let t = self.trunc(0);
+        let t = self.trunc(0)?;
         if !self.neg && self > &t {
             t.add(&Self::from_i64(1))
         } else {
-            t
+            Ok(t)
         }
     }
 
-    pub fn floor(&self) -> Self {
+    pub fn floor(&self) -> SqlResult<Self> {
         if !self.is_finite() || self.is_zero() {
             return self.trunc(0);
         }
-        let t = self.trunc(0);
+        let t = self.trunc(0)?;
         if self.neg && self < &t {
             t.sub(&Self::from_i64(1))
         } else {
-            t
+            Ok(t)
         }
     }
 
-    fn round_or_trunc_internal(&self, scale: i32, round_half_up: bool) -> Self {
-        // Cutoff power of 10: keep powers >= cutoff = -scale.
-        let cutoff_pow10 = -scale;
+    fn round_or_trunc_internal(&self, scale: i32, round_half_up: bool) -> SqlResult<Self> {
+        // Cutoff power of 10: keep powers >= cutoff = -scale. One above all digits has the same
+        // result as any higher one.
+        let digits_before_point = (i32::from(MAX_WEIGHT) + 1) * DEC_DIGITS as i32;
+        let cutoff_pow10 = -scale.max(-digits_before_point - 1);
         let ls_group = (self.weight as i32) - (self.digits.len() as i32) + 1;
         let ls_pow10 = ls_group * 4;
         if ls_pow10 >= cutoff_pow10 {
-            return self.clone();
+            return Ok(self.clone());
         }
 
         // Group containing cutoff_pow10
@@ -792,7 +847,7 @@ impl PgNumeric {
         if cutoff_group > self.weight as i32 {
             // Even the most significant digit is below cutoff; check if we round up to 10^cutoff
             if !round_half_up {
-                return Self::zero();
+                return Ok(Self::zero());
             }
             // Check digit at cutoff_pow10 - 1
             let half_pow10 = cutoff_pow10 - 1;
@@ -800,17 +855,10 @@ impl PgNumeric {
             let half_rem = half_pow10.rem_euclid(4) as u32;
             let d = (self.digit_at(half_group) as u32 / 10u32.pow(half_rem)) % 10;
             if d >= 5 {
-                let mut res = Self {
-                    neg: self.neg,
-                    digits: vec![10u16.pow(cutoff_rem)],
-                    weight: cutoff_group as i16,
-                    dscale: 0,
-                    special: NumericSpecial::Normal,
-                };
-                res.normalize();
-                return res;
+                let digits = vec![10u16.pow(cutoff_rem)];
+                return Self::from_digits(self.neg, digits, cutoff_group, 0);
             }
-            return Self::zero();
+            return Ok(Self::zero());
         }
 
         let keep_len = ((self.weight as i32) - cutoff_group + 1) as usize;
@@ -855,27 +903,12 @@ impl PgNumeric {
             }
             if carry > 0 {
                 new_digits.insert(0, carry as u16);
-                let mut res = Self {
-                    neg: self.neg,
-                    digits: new_digits,
-                    weight: self.weight.saturating_add(1),
-                    dscale: 0,
-                    special: NumericSpecial::Normal,
-                };
-                res.normalize();
-                return res;
+                let weight = i32::from(self.weight) + 1;
+                return Self::from_digits(self.neg, new_digits, weight, 0);
             }
         }
 
-        let mut res = Self {
-            neg: self.neg,
-            digits: new_digits,
-            weight: self.weight,
-            dscale: 0,
-            special: NumericSpecial::Normal,
-        };
-        res.normalize();
-        res
+        Self::from_digits(self.neg, new_digits, self.weight.into(), 0)
     }
 
     /// Apply PostgreSQL `NUMERIC(precision, scale)` typmod coercion.
@@ -884,56 +917,42 @@ impl PgNumeric {
         precision: Option<u16>,
         scale: Option<u16>,
     ) -> SqlResult<Self> {
-        if !self.is_finite() {
+        let (Some(p), s) = (precision, scale.unwrap_or(0)) else {
+            return Ok(match scale {
+                Some(s) => self.round(i32::from(s))?,
+                None => self.clone(),
+            });
+        };
+        let field_overflow = |problem: String| {
+            SqlError::numeric_overflow("numeric field overflow".to_string())
+                .with_detail(format!("A field with precision {p}, scale {s} {problem}."))
+        };
+        if self.is_nan() {
             return Ok(self.clone());
         }
-        let eff_scale = if precision.is_some() {
-            Some(scale.unwrap_or(0))
-        } else {
-            scale
-        };
-        let rounded = if let Some(s) = eff_scale {
-            self.round(s as i32)
-        } else {
-            self.clone()
-        };
-        if let Some(p) = precision {
-            let s = scale.unwrap_or(0);
-            let max_int_digits = p.saturating_sub(s) as i32;
-            if !rounded.is_zero() {
-                let int_digits = rounded.integer_digit_count();
-                if int_digits > max_int_digits {
-                    let limit = match max_int_digits {
-                        0 => "1".into(),
-                        n => format!("10^{n}"),
-                    };
-                    let detail = format!(
-                        "A field with precision {p}, scale {s} must round to an absolute value \
-                         less than {limit}."
-                    );
-                    let e = SqlError::numeric_overflow("numeric field overflow".to_string());
-                    return Err(e.with_detail(detail));
-                }
-            }
+        if !self.is_finite() {
+            return Err(field_overflow("cannot hold an infinite value".into()));
+        }
+        let rounded = self.round(i32::from(s))?;
+        // Negative if the first digits after the point must be zero.
+        let max_int_digits = i32::from(p) - i32::from(s);
+        if !rounded.is_zero() && rounded.integer_digit_count() > max_int_digits {
+            let limit = match max_int_digits {
+                0 => "1".into(),
+                n => format!("10^{n}"),
+            };
+            return Err(field_overflow(format!(
+                "must round to an absolute value less than {limit}"
+            )));
         }
         Ok(rounded)
     }
 
+    /// The `n` for which a number that is not zero is below `10^n`, but not below `10^(n - 1)`.
     fn integer_digit_count(&self) -> i32 {
-        if self.digits.is_empty() || self.weight < 0 {
-            return 0;
-        }
-        let first = self.digits[0];
-        let first_len = if first >= 1000 {
-            4
-        } else if first >= 100 {
-            3
-        } else if first >= 10 {
-            2
-        } else {
-            1
-        };
-        (self.weight as i32) * 4 + first_len
+        let first = self.digits.first().copied().unwrap_or(0);
+        let first_len = first.checked_ilog10().map_or(0, |n| n as i32 + 1);
+        i32::from(self.weight) * 4 + first_len
     }
 
     pub fn to_f64(&self) -> f64 {
@@ -952,7 +971,7 @@ impl PgNumeric {
                 message: "cannot convert NaN or infinity to integer".into(),
             });
         }
-        let rounded = self.round(0);
+        let rounded = self.round(0)?;
         rounded
             .to_pg_text()
             .parse::<i64>()
@@ -1194,21 +1213,25 @@ mod tests {
         let a = PgNumeric::parse("0.1").unwrap();
         let b = PgNumeric::parse("0.2").unwrap();
         let c = PgNumeric::parse("0.3").unwrap();
-        assert_eq!(a.add(&b), c);
-        assert_eq!(a.add(&b).to_pg_text(), "0.3");
+        let sum = a.add(&b).unwrap();
+        assert_eq!(sum, c);
+        assert_eq!(sum.to_pg_text(), "0.3");
 
         // 40-digit exact multiplication (far beyond f64 / i128)
         let big1 = PgNumeric::parse("123456789012345678901234567890.1234567890").unwrap();
         let big2 = PgNumeric::parse("2").unwrap();
         assert_eq!(
-            big1.mul(&big2).to_pg_text(),
+            big1.mul(&big2).unwrap().to_pg_text(),
             "246913578024691357802469135780.2469135780"
         );
 
         // Exact division & remainder
         let ten = PgNumeric::parse("10.00").unwrap();
         let four = PgNumeric::parse("4").unwrap();
-        assert_eq!(ten.div(&four).unwrap().round(2).to_pg_text(), "2.50");
+        assert_eq!(
+            ten.div(&four).unwrap().round(2).unwrap().to_pg_text(),
+            "2.50"
+        );
         assert_eq!(
             PgNumeric::parse("10.50")
                 .unwrap()

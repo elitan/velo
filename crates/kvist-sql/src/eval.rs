@@ -39,6 +39,7 @@ use crate::interval::PgInterval;
 use crate::multimodal::{
     VectorMetric, inline_bm25_score, jsonb_contains, jsonb_get, vector_distance,
 };
+use crate::numeric::PgNumeric;
 use crate::tsearch;
 use crate::types::{DataType, Value};
 
@@ -122,7 +123,7 @@ impl<'a> RowEnv<'a> {
             }
         }
         if !obj.is_empty() {
-            return Ok(Value::Jsonb(serde_json::Value::Object(obj)));
+            return Value::jsonb(serde_json::Value::Object(obj));
         }
         Err(SqlError::undefined_column(name))
     }
@@ -425,7 +426,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                 Ok(Value::LocalTimestamp(iv.add_to_timestamp_us(us)?))
             }
             (Value::Date(d), Value::Interval(iv)) | (Value::Interval(iv), Value::Date(d)) => {
-                let ts = (d as i64) * crate::interval::MICROS_PER_DAY;
+                let ts = date_as_timestamp(d)?;
                 Ok(Value::LocalTimestamp(iv.add_to_timestamp_us(ts)?))
             }
             (Value::Date(d), Value::Int64(delta)) | (Value::Int64(delta), Value::Date(d)) => {
@@ -450,7 +451,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                 Ok(Value::LocalTimestamp(iv.sub_from_timestamp_us(us)?))
             }
             (Value::Date(d), Value::Interval(iv)) => {
-                let ts = (d as i64) * crate::interval::MICROS_PER_DAY;
+                let ts = date_as_timestamp(d)?;
                 Ok(Value::LocalTimestamp(iv.sub_from_timestamp_us(ts)?))
             }
             (Value::Date(d), Value::Int64(delta)) => shift_date(d, delta.checked_neg()),
@@ -541,7 +542,11 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                     rv => jsonb_get(&j, &rv),
                 }
             } else {
-                jsonb_path(j, &text_items(rv)?)
+                match text_array(rv)? {
+                    // No step is `NULL`.
+                    Value::Array(path) if path.iter().any(Value::is_null) => None,
+                    path => jsonb_path(j, &text_items(path)?),
+                }
             };
             let as_text = matches!(op, BinaryOp::JsonGetText | BinaryOp::JsonPathText);
             Ok(match found {
@@ -626,6 +631,12 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
     }
 }
 
+/// Dates go further than timestamps.
+fn date_as_timestamp(days: i32) -> SqlResult<i64> {
+    (i64::from(days).checked_mul(crate::interval::MICROS_PER_DAY))
+        .ok_or_else(|| SqlError::datetime_range("date out of range for timestamp"))
+}
+
 fn jsonb_has_key(j: &serde_json::Value, key: &str) -> bool {
     match j {
         serde_json::Value::Object(m) => m.contains_key(key),
@@ -635,16 +646,19 @@ fn jsonb_has_key(j: &serde_json::Value, key: &str) -> bool {
     }
 }
 
-/// Items of a `TEXT[]` operand, which may also be an untyped literal such as `'{a,b}'`. `NULL`
-/// items are skipped.
-fn text_items(v: Value) -> SqlResult<Vec<String>> {
-    let v = match v {
+/// A `TEXT[]` operand may also be an untyped literal such as `'{a,b}'`.
+fn text_array(v: Value) -> SqlResult<Value> {
+    match v {
         Value::Text(s) if s.trim_start().starts_with('{') => {
-            Value::Text(s).cast_to(&DataType::Array(Box::new(DataType::Text)))?
+            Value::Text(s).cast_to(&DataType::Array(Box::new(DataType::Text)))
         }
-        v => v,
-    };
-    Ok(match v {
+        v => Ok(v),
+    }
+}
+
+/// Items of a `TEXT[]` operand. `NULL` items are skipped.
+fn text_items(v: Value) -> SqlResult<Vec<String>> {
+    Ok(match text_array(v)? {
         Value::Array(items) => (items.iter().filter(|v| !v.is_null()))
             .map(Value::to_pg_text)
             .collect(),
@@ -757,10 +771,10 @@ fn concat(l: Value, r: Value) -> SqlResult<Value> {
             out.extend(b);
             Value::array(out)
         }
-        (Value::Jsonb(a), Value::Jsonb(b)) => Ok(Value::Jsonb(jsonb_concat(a, b))),
+        (Value::Jsonb(a), Value::Jsonb(b)) => Value::jsonb(jsonb_concat(a, b)),
         (l @ Value::Jsonb(_), r @ Value::Text(_)) | (l @ Value::Text(_), r @ Value::Jsonb(_)) => {
             match (l.cast_to(&DataType::Jsonb), r.cast_to(&DataType::Jsonb)) {
-                (Ok(Value::Jsonb(a)), Ok(Value::Jsonb(b))) => Ok(Value::Jsonb(jsonb_concat(a, b))),
+                (Ok(Value::Jsonb(a)), Ok(Value::Jsonb(b))) => Value::jsonb(jsonb_concat(a, b)),
                 _ => Ok(Value::Text(l.to_pg_text() + &r.to_pg_text())),
             }
         }
@@ -891,9 +905,9 @@ pub(crate) fn arithmetic(op: BinaryOp, l: Value, r: Value) -> SqlResult<Value> {
                 return Ok(Value::Null);
             };
             Ok(Value::Numeric(match op {
-                BinaryOp::Add => a.add(&b),
-                BinaryOp::Sub => a.sub(&b),
-                BinaryOp::Mul => a.mul(&b),
+                BinaryOp::Add => a.add(&b)?,
+                BinaryOp::Sub => a.sub(&b)?,
+                BinaryOp::Mul => a.mul(&b)?,
                 BinaryOp::Div => a.div(&b)?,
                 _ => a.rem(&b)?,
             }))
@@ -1201,62 +1215,50 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             Value::Float64(f) => Ok(Value::Float64(f.abs())),
             other => Ok(Value::Float64(other.as_f64()?.unwrap_or(0.0).abs())),
         },
-        "round" => {
+        "round" | "trunc" => {
             let v = eval_arg(args, 0, env)?;
             if v.is_null() {
                 return Ok(Value::Null);
             }
-            let digits = if args.len() >= 2 {
-                eval_arg(args, 1, env)?.as_i64()?.unwrap_or(0) as i32
-            } else {
-                0
+            let digits = match args.get(1) {
+                None => None,
+                Some(digits) => match eval_expr(digits, env)?.as_i64()? {
+                    Some(n) => {
+                        Some(i32::try_from(n).map_err(|_| SqlError::out_of_range("integer"))?)
+                    }
+                    None => return Ok(Value::Null),
+                },
             };
-            match v {
-                Value::Numeric(n) => Ok(Value::Numeric(n.round(digits))),
-                Value::Int64(i) if args.len() >= 2 => Ok(Value::Numeric(
-                    crate::numeric::PgNumeric::from_i64(i).round(digits),
-                )),
-                // Without digits, ties go to the even neighbour.
-                other if args.len() < 2 => {
-                    Ok(Value::Float64(other.as_f64()?.unwrap().round_ties_even()))
+            match (v, digits) {
+                (v, None) if !matches!(v, Value::Numeric(_)) => {
+                    let f = v.as_f64()?.unwrap_or_default();
+                    // Ties go to the even neighbour.
+                    let whole = if fname == "round" {
+                        f.round_ties_even()
+                    } else {
+                        f.trunc()
+                    };
+                    Ok(Value::Float64(whole))
                 }
-                other => {
-                    let f = other.as_f64()?.unwrap();
-                    let factor = 10f64.powi(digits);
-                    Ok(Value::Float64((f * factor).round() / factor))
-                }
-            }
-        }
-        "trunc" => {
-            let v = eval_arg(args, 0, env)?;
-            if v.is_null() {
-                return Ok(Value::Null);
-            }
-            let digits = if args.len() >= 2 {
-                eval_arg(args, 1, env)?.as_i64()?.unwrap_or(0) as i32
-            } else {
-                0
-            };
-            match v {
-                Value::Numeric(n) => Ok(Value::Numeric(n.trunc(digits))),
-                Value::Int64(i) if args.len() >= 2 => Ok(Value::Numeric(
-                    crate::numeric::PgNumeric::from_i64(i).trunc(digits),
-                )),
-                other => {
-                    let f = other.as_f64()?.unwrap();
-                    let factor = 10f64.powi(digits);
-                    Ok(Value::Float64((f * factor).trunc() / factor))
+                (v, digits) => {
+                    let n = v.as_numeric()?.unwrap_or_else(PgNumeric::zero);
+                    let digits = digits.unwrap_or(0);
+                    Ok(match v {
+                        _ if fname == "round" => Value::Numeric(n.round(digits)?),
+                        Value::Float64(_) => Value::Float64(n.trunc(digits)?.to_f64()),
+                        _ => Value::Numeric(n.trunc(digits)?),
+                    })
                 }
             }
         }
         "ceil" | "ceiling" => match eval_arg(args, 0, env)? {
             Value::Null => Ok(Value::Null),
-            Value::Numeric(n) => Ok(Value::Numeric(n.ceil())),
+            Value::Numeric(n) => n.ceil().map(Value::Numeric),
             v => Ok(Value::Float64(v.as_f64()?.unwrap().ceil())),
         },
         "floor" => match eval_arg(args, 0, env)? {
             Value::Null => Ok(Value::Null),
-            Value::Numeric(n) => Ok(Value::Numeric(n.floor())),
+            Value::Numeric(n) => n.floor().map(Value::Numeric),
             v => Ok(Value::Float64(v.as_f64()?.unwrap().floor())),
         },
         "sqrt" => match eval_arg(args, 0, env)? {
@@ -1528,7 +1530,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 other => vec![other],
             };
             arr.push(eval_arg(args, 1, env)?);
-            Ok(Value::Array(arr))
+            Value::array(arr)
         }
         "array_prepend" => {
             let elem = eval_arg(args, 0, env)?;
@@ -1538,7 +1540,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 other => vec![other],
             };
             arr.insert(0, elem);
-            Ok(Value::Array(arr))
+            Value::array(arr)
         }
         "array_cat" => {
             let (a, b) = (eval_arg(args, 0, env)?, eval_arg(args, 1, env)?);
@@ -1576,7 +1578,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             for a in args {
                 arr.push(value_to_json(eval_expr(a, env)?));
             }
-            Ok(Value::Jsonb(serde_json::Value::Array(arr)))
+            Value::jsonb(serde_json::Value::Array(arr))
         }
         "to_json" | "to_jsonb" | "row_to_json" => {
             let a0 = args
@@ -1597,14 +1599,14 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                     }
                 }
                 if !obj.is_empty() {
-                    return Ok(Value::Jsonb(serde_json::Value::Object(obj)));
+                    return Value::jsonb(serde_json::Value::Object(obj));
                 }
             }
             let v = eval_expr(a0, env)?;
             if v.is_null() {
                 Ok(Value::Null)
             } else {
-                Ok(Value::Jsonb(value_to_json(v)))
+                Value::jsonb(value_to_json(v))
             }
         }
         "jsonb_typeof" | "json_typeof" => {
@@ -1649,7 +1651,14 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             let Value::Jsonb(j) = v.cast_to(&DataType::Jsonb)? else {
                 return Ok(Value::Null);
             };
-            Ok(Value::Jsonb(strip_json_nulls(j)))
+            let in_arrays = match args.get(1) {
+                Some(a) => match eval_expr(a, env)?.as_bool()? {
+                    Some(b) => b,
+                    None => return Ok(Value::Null),
+                },
+                None => false,
+            };
+            Ok(Value::Jsonb(strip_json_nulls(j, in_arrays)))
         }
         "jsonb_extract_path"
         | "json_extract_path"
@@ -1679,6 +1688,17 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             if field.is_null() || v.is_null() {
                 return Ok(Value::Null);
             }
+            if let Some(zone) = args.get(2) {
+                let zone = match eval_expr(zone, env)? {
+                    Value::Null => return Ok(Value::Null),
+                    zone => zone.to_pg_text().to_ascii_uppercase(),
+                };
+                if !matches!(zone.as_str(), "UTC" | "GMT" | "Z" | "ETC/UTC" | "ETC/GMT") {
+                    return Err(SqlError::feature_not_supported(
+                        "date_trunc() in a time zone other than UTC",
+                    ));
+                }
+            }
             crate::datetime::date_trunc(&field.to_pg_text(), &v)
         }
         "array_to_string" => {
@@ -1707,23 +1727,34 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         }
         "jsonb_build_object" | "json_build_object" => {
             if !args.len().is_multiple_of(2) {
-                return Err(SqlError::syntax(
-                    "jsonb_build_object requires an even number of arguments",
-                ));
+                return Err(SqlError::Pg {
+                    code: "22023",
+                    message: "argument list must have even number of elements".into(),
+                });
             }
             let mut map = serde_json::Map::new();
-            for pair in args.as_chunks::<2>().0 {
-                let k = eval_expr(&pair[0], env)?;
-                if k.is_null() {
-                    return Err(SqlError::Pg {
+            for (i, pair) in args.as_chunks::<2>().0.iter().enumerate() {
+                let bad_key = |message: String| {
+                    Err(SqlError::Pg {
                         code: "22023",
-                        message: "argument 1: key must not be null".into(),
-                    });
-                }
-                let v = value_to_json(eval_expr(&pair[1], env)?);
-                map.insert(k.to_pg_text(), v);
+                        message,
+                    })
+                };
+                let k = match eval_expr(&pair[0], env)? {
+                    Value::Null => {
+                        return bad_key(format!("argument {}: key must not be null", i * 2 + 1));
+                    }
+                    Value::Array(_) | Value::Jsonb(_) => {
+                        let problem = "key value must be scalar, not array, composite, or json";
+                        return bad_key(problem.into());
+                    }
+                    // `true`, not `t`.
+                    Value::Bool(b) => b.to_string(),
+                    k => k.to_pg_text(),
+                };
+                map.insert(k, value_to_json(eval_expr(&pair[1], env)?));
             }
-            Ok(Value::Jsonb(serde_json::Value::Object(map)))
+            Value::jsonb(serde_json::Value::Object(map))
         }
         "rrf_score" => {
             // Reciprocal Rank Fusion: `rrf_score(rank_a, rank_b [, k=60])`
@@ -1808,19 +1839,20 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
     }
 }
 
-fn strip_json_nulls(v: serde_json::Value) -> serde_json::Value {
+fn strip_json_nulls(v: serde_json::Value, in_arrays: bool) -> serde_json::Value {
     match v {
         serde_json::Value::Object(m) => {
             let mut out = serde_json::Map::new();
             for (k, val) in m {
                 if !val.is_null() {
-                    out.insert(k, strip_json_nulls(val));
+                    out.insert(k, strip_json_nulls(val, in_arrays));
                 }
             }
             serde_json::Value::Object(out)
         }
         serde_json::Value::Array(a) => {
-            serde_json::Value::Array(a.into_iter().map(strip_json_nulls).collect())
+            let kept = a.into_iter().filter(|v| !(in_arrays && v.is_null()));
+            serde_json::Value::Array(kept.map(|v| strip_json_nulls(v, in_arrays)).collect())
         }
         other => other,
     }
@@ -1857,11 +1889,12 @@ pub fn value_to_json(v: Value) -> serde_json::Value {
         // Whole numbers have no decimals, and JSON cannot represent NaN or infinity.
         Value::Float64(f) if f.fract() == 0.0 && f.abs() < 1e15 => serde_json::json!(f as i64),
         Value::Float64(f) if f.is_finite() => serde_json::json!(f),
-        Value::Timestamp(_) | Value::LocalTimestamp(_) => {
-            let text = match v {
-                Value::Timestamp(_) => v.to_pg_text() + ":00",
-                _ => v.to_pg_text(),
+        Value::Timestamp(us) | Value::LocalTimestamp(us) => {
+            let zone = match v {
+                Value::Timestamp(_) => "+00:00",
+                _ => "",
             };
+            let text = crate::format::timestamp_text(us, zone);
             serde_json::Value::String(text.replacen(' ', "T", 1))
         }
         Value::Numeric(n) => {

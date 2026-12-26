@@ -1645,6 +1645,15 @@ impl Parser {
         Ok((col, constraints))
     }
 
+    /// A number in the parentheses after a type.
+    fn parse_type_modifier(&mut self) -> SqlResult<i64> {
+        let negative = self.eat(&Token::Minus);
+        match self.next() {
+            Token::IntLit(n) => Ok(if negative { -n } else { n }),
+            _ => Err(SqlError::syntax("the modifiers of a type must be numbers")),
+        }
+    }
+
     fn parse_data_type_detailed(&mut self) -> SqlResult<ParsedDataType> {
         let mut base_ident = self.parse_ident()?;
         let mut type_schema: Option<String> = None;
@@ -1685,17 +1694,25 @@ impl Parser {
             }
             "numeric" | "decimal" => {
                 if self.eat(&Token::LParen) {
-                    if let Token::IntLit(p) = self.next() {
-                        numeric_precision = Some(p.clamp(0, 1000) as u16);
+                    let precision = self.parse_type_modifier()?;
+                    let out_of_range = |what: &str, n: i64, min: i64| SqlError::Pg {
+                        code: "22023",
+                        message: format!("NUMERIC {what} {n} must be between {min} and 1000"),
+                    };
+                    if !(1..=1000).contains(&precision) {
+                        return Err(out_of_range("precision", precision, 1));
                     }
-                    if self.eat(&Token::Comma)
-                        && let Token::IntLit(s) = self.next()
-                    {
-                        numeric_scale = Some(s.clamp(0, 1000) as u16);
+                    numeric_precision = Some(precision as u16);
+                    if self.eat(&Token::Comma) {
+                        let scale = self.parse_type_modifier()?;
+                        if !(-1000..=1000).contains(&scale) {
+                            return Err(out_of_range("scale", scale, -1000));
+                        }
+                        numeric_scale = Some(u16::try_from(scale).map_err(|_| {
+                            SqlError::feature_not_supported("a negative NUMERIC scale")
+                        })?);
                     }
-                    while !self.eat(&Token::RParen) && !self.at_eof() {
-                        self.next();
-                    }
+                    self.expect(&Token::RParen)?;
                 }
                 DataType::Numeric
             }
@@ -1754,9 +1771,18 @@ impl Parser {
             "vector" => {
                 let mut dim = 0usize;
                 if self.eat(&Token::LParen) {
-                    if let Token::IntLit(n) = self.next() {
-                        dim = n.max(0) as usize;
-                    }
+                    let n = self.parse_type_modifier()?;
+                    let max = crate::types::MAX_VECTOR_DIM;
+                    dim = usize::try_from(n)
+                        .ok()
+                        // Older versions wrote a vector of any size like this.
+                        .filter(|n| (0..=max).contains(n))
+                        .ok_or_else(|| SqlError::Pg {
+                            code: "22023",
+                            message: format!(
+                                "dimensions for type vector must be between 1 and {max}"
+                            ),
+                        })?;
                     self.expect(&Token::RParen)?;
                 }
                 DataType::Vector(dim)

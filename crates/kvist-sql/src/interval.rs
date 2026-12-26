@@ -2,7 +2,7 @@
 //!
 //! Supports:
 //! - Full PostgreSQL standard & verbose text syntax (`'1 year 2 mons 3 days 04:05:06.789'`, `'-2 hours'`)
-//! - ISO 8601 duration syntax (`'P1Y2M3DT4H5M6.5S'`, `'PT30M'`, `'P2W'`)
+//! - ISO 8601 duration syntax (`'P1Y2M3DT4H5M6.5S'`, `'PT30M'`, `'P2W'`) and SQL standard syntax (`'1-2 3 4:05:06'`)
 //! - Calendar-aware `Timestamp +/- Interval` and `Date +/- Interval` arithmetic
 //! - Exact 16-byte PostgreSQL Wire Protocol v3 binary codec (`micros: i64, days: i32, months: i32`).
 
@@ -14,6 +14,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{SqlError, SqlResult};
+use crate::format::MIN_TIMESTAMP;
 
 pub const MICROS_PER_SEC: i64 = 1_000_000;
 pub const MICROS_PER_MIN: i64 = 60 * MICROS_PER_SEC;
@@ -39,203 +40,30 @@ impl PgInterval {
 
     pub fn parse(raw: &str) -> SqlResult<Self> {
         let s = raw.trim();
-        if s.is_empty() {
-            return Err(SqlError::invalid_value(
-                "invalid input syntax for type interval: \"\"",
-            ));
-        }
-        // ISO 8601 format: P... or -P... or +P...
-        if s.starts_with('P')
-            || s.starts_with('p')
-            || s.starts_with("-P")
-            || s.starts_with("-p")
-            || s.starts_with("+P")
-            || s.starts_with("+p")
-        {
-            return Self::parse_iso8601(s);
-        }
-        Self::parse_postgres(s)
-    }
-
-    fn parse_iso8601(s: &str) -> SqlResult<Self> {
-        let (overall_neg, rest) = if let Some(r) = s.strip_prefix('-') {
-            (true, r)
-        } else if let Some(r) = s.strip_prefix('+') {
-            (false, r)
-        } else {
-            (false, s)
+        let parsed = match parse_verbose(s) {
+            Err(Problem::Syntax) => parse_iso8601(s),
+            other => other,
         };
-        let body = rest
-            .strip_prefix('P')
-            .or_else(|| rest.strip_prefix('p'))
-            .ok_or_else(|| {
-                SqlError::invalid_value(format!("invalid input syntax for type interval: \"{s}\""))
-            })?;
-
-        let mut months = 0i64;
-        let mut days = 0i64;
-        let mut micros = 0i64;
-        let mut in_time = false;
-        let bytes = body.as_bytes();
-        let mut i = 0usize;
-        let mut parsed_any = false;
-
-        while i < bytes.len() {
-            if bytes[i] == b'T' || bytes[i] == b't' {
-                in_time = true;
-                i += 1;
-                continue;
-            }
-            let num_start = i;
-            if bytes[i] == b'-' || bytes[i] == b'+' {
-                i += 1;
-            }
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-                i += 1;
-            }
-            if i == num_start || i >= bytes.len() {
-                return Err(SqlError::invalid_value(format!(
-                    "invalid input syntax for type interval: \"{s}\""
-                )));
-            }
-            let val: f64 = body[num_start..i].parse().map_err(|_| {
-                SqlError::invalid_value(format!("invalid input syntax for type interval: \"{s}\""))
-            })?;
-            let unit = (bytes[i] as char).to_ascii_uppercase();
-            i += 1;
-            parsed_any = true;
-
-            match (in_time, unit) {
-                (false, 'Y') => {
-                    let m = val * 12.0;
-                    months += m.trunc() as i64;
-                    days += ((m.fract()) * 30.0).round() as i64;
-                }
-                (false, 'M') => {
-                    months += val.trunc() as i64;
-                    days += (val.fract() * 30.0).round() as i64;
-                }
-                (false, 'W') => {
-                    let d = val * 7.0;
-                    days += d.trunc() as i64;
-                    micros += (d.fract() * MICROS_PER_DAY as f64).round() as i64;
-                }
-                (false, 'D') => {
-                    days += val.trunc() as i64;
-                    micros += (val.fract() * MICROS_PER_DAY as f64).round() as i64;
-                }
-                (true, 'H') => {
-                    micros += (val * MICROS_PER_HOUR as f64).round() as i64;
-                }
-                (true, 'M') => {
-                    micros += (val * MICROS_PER_MIN as f64).round() as i64;
-                }
-                (true, 'S') => {
-                    micros += (val * MICROS_PER_SEC as f64).round() as i64;
-                }
-                _ => {
-                    return Err(SqlError::invalid_value(format!(
-                        "invalid input syntax for type interval: \"{s}\""
-                    )));
-                }
-            }
-        }
-
-        if !parsed_any {
-            return Err(SqlError::invalid_value(format!(
-                "invalid input syntax for type interval: \"{s}\""
-            )));
-        }
-
-        let mut iv = Self::from_checked_parts(months, days, micros)?;
-        if overall_neg {
-            iv = iv.neg()?;
-        }
-        Ok(iv)
-    }
-
-    fn parse_postgres(s: &str) -> SqlResult<Self> {
-        let mut months = 0i64;
-        let mut days = 0i64;
-        let mut micros = 0i64;
-        let mut ago = false;
-
-        let tokens: Vec<&str> = s
-            .split(|c: char| c.is_ascii_whitespace() || c == ',')
-            .filter(|t| !t.is_empty())
-            .collect();
-        if tokens.is_empty() {
-            return Err(SqlError::invalid_value(format!(
-                "invalid input syntax for type interval: \"{s}\""
-            )));
-        }
-
-        let mut i = 0usize;
-        while i < tokens.len() {
-            let tok = tokens[i];
-            if tok.eq_ignore_ascii_case("ago") {
-                ago = true;
-                i += 1;
-                continue;
-            }
-            if tok.eq_ignore_ascii_case("@") {
-                i += 1;
-                continue;
-            }
-            // HH:MM:SS[.fff] or HH:MM
-            if tok.contains(':') {
-                micros += parse_hms_micros(tok)?;
-                i += 1;
-                continue;
-            }
-            // Split fused number+unit like `1d`, `5m`, `-2h` or space-separated `1 day`
-            let (num_str, unit_opt) = split_num_unit(tok);
-            let val: f64 = num_str.parse().map_err(|_| {
-                SqlError::invalid_value(format!("invalid input syntax for type interval: \"{s}\""))
-            })?;
-            let unit = if let Some(u) = unit_opt {
-                i += 1;
-                u
-            } else if i + 1 < tokens.len()
-                && !tokens[i + 1].eq_ignore_ascii_case("ago")
-                && !tokens[i + 1].contains(':')
-                && !tokens[i + 1]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '+')
-            {
-                let u = tokens[i + 1];
-                i += 2;
-                u
-            } else if i + 1 < tokens.len() && tokens[i + 1].contains(':') {
-                // PostgreSQL SQL-standard `D HH:MM:SS` syntax: bare number before `:` is days
-                i += 1;
-                "day"
-            } else {
-                i += 1;
-                "second"
+        parsed.and_then(Fields::finish).map_err(|problem| {
+            let (code, message) = match problem {
+                Problem::Syntax => ("22007", "invalid input syntax for type interval"),
+                Problem::FieldRange => ("22015", "interval field value out of range"),
+                Problem::Range => return out_of_range(),
             };
-
-            apply_unit(val, unit, &mut months, &mut days, &mut micros, s)?;
-        }
-
-        let mut iv = Self::from_checked_parts(months, days, micros)?;
-        if ago {
-            iv = iv.neg()?;
-        }
-        Ok(iv)
+            SqlError::Pg {
+                code,
+                message: format!("{message}: \"{raw}\""),
+            }
+        })
     }
 
+    /// Parse the text of `INTERVAL '5' DAY`: a number without a unit has the one that follows.
     pub fn parse_with_unit(raw: &str, unit: &str) -> SqlResult<Self> {
         let s = raw.trim();
-        if let Ok(val) = s.parse::<f64>() {
-            let mut months = 0i64;
-            let mut days = 0i64;
-            let mut micros = 0i64;
-            apply_unit(val, unit, &mut months, &mut days, &mut micros, raw)?;
-            return Self::from_checked_parts(months, days, micros);
+        match s.parse::<f64>() {
+            Ok(_) => Self::parse(&format!("{s} {unit}")),
+            Err(_) => Self::parse(s),
         }
-        Self::parse(s)
     }
 
     fn from_checked_parts(months: i64, days: i64, micros: i64) -> SqlResult<Self> {
@@ -324,9 +152,12 @@ impl PgInterval {
             .and_hms_micro_opt(dt.hour(), dt.minute(), dt.second(), sub_us)
             .ok_or_else(ts_out_of_range)?;
         let shifted_us = naive_dt.and_utc().timestamp_micros();
-        shifted_us
-            .checked_add((self.days as i64).saturating_mul(MICROS_PER_DAY))
-            .and_then(|v| v.checked_add(self.micros))
+        (i64::from(self.days).checked_mul(MICROS_PER_DAY))
+            .and_then(|days| shifted_us.checked_add(days))
+            // The last timestamp is far beyond what fits into 64 bits here.
+            .filter(|us| *us >= MIN_TIMESTAMP)
+            .and_then(|us| us.checked_add(self.micros))
+            .filter(|us| *us >= MIN_TIMESTAMP)
             .ok_or_else(ts_out_of_range)
     }
 
@@ -465,120 +296,457 @@ fn ts_out_of_range() -> SqlError {
     SqlError::datetime_range("timestamp out of range")
 }
 
-fn split_num_unit(tok: &str) -> (&str, Option<&str>) {
-    let bytes = tok.as_bytes();
-    let mut i = 0usize;
-    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
-        i += 1;
+/// Why some text is not an interval.
+enum Problem {
+    Syntax,
+    FieldRange,
+    Range,
+}
+
+/// The sum of the fields that were read so far.
+#[derive(Default)]
+struct Fields {
+    years: i32,
+    months: i32,
+    days: i32,
+    micros: i64,
+}
+
+/// `n * unit` as a field.
+fn whole(n: i64, unit: i64) -> Result<i32, Problem> {
+    (n.checked_mul(unit).and_then(|n| i32::try_from(n).ok())).ok_or(Problem::FieldRange)
+}
+
+impl Fields {
+    fn add_years(&mut self, n: Decimal, unit: i32) -> Result<(), Problem> {
+        let years = self.years.checked_add(whole(n.whole, unit.into())?);
+        self.years = years.ok_or(Problem::FieldRange)?;
+        // A fraction becomes whole months.
+        let months = (n.fraction * f64::from(unit) * 12.0).round_ties_even() as i32;
+        self.months = (self.months.checked_add(months)).ok_or(Problem::FieldRange)?;
+        Ok(())
     }
-    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-        i += 1;
+
+    fn add_months(&mut self, n: Decimal) -> Result<(), Problem> {
+        let months = self.months.checked_add(whole(n.whole, 1)?);
+        self.months = months.ok_or(Problem::FieldRange)?;
+        self.add_days(Decimal::fraction(n.fraction), 30)
     }
-    if i < bytes.len() {
-        (&tok[..i], Some(&tok[i..]))
-    } else {
-        (tok, None)
+
+    fn add_days(&mut self, n: Decimal, unit: i32) -> Result<(), Problem> {
+        let part = n.fraction * f64::from(unit);
+        let days = (whole(n.whole, unit.into())?.checked_add(part as i32))
+            .and_then(|days| self.days.checked_add(days));
+        self.days = days.ok_or(Problem::FieldRange)?;
+        self.add_micros(Decimal::fraction(part.fract()), MICROS_PER_DAY)
+    }
+
+    fn add_micros(&mut self, n: Decimal, unit: i64) -> Result<(), Problem> {
+        let part = n.fraction * unit as f64;
+        // Halves are rounded towards zero.
+        let up = match part.fract() {
+            f if f > 0.5 => 1,
+            f if f < -0.5 => -1,
+            _ => 0,
+        };
+        let micros = (n.whole.checked_mul(unit))
+            .and_then(|us| us.checked_add(self.micros))
+            .and_then(|us| us.checked_add(part as i64 + up));
+        self.micros = micros.ok_or(Problem::FieldRange)?;
+        Ok(())
+    }
+
+    fn negate(&mut self) -> Result<(), Problem> {
+        let negated = || {
+            Some(Self {
+                years: self.years.checked_neg()?,
+                months: self.months.checked_neg()?,
+                days: self.days.checked_neg()?,
+                micros: self.micros.checked_neg()?,
+            })
+        };
+        *self = negated().ok_or(Problem::FieldRange)?;
+        Ok(())
+    }
+
+    fn finish(self) -> Result<PgInterval, Problem> {
+        let months = i64::from(self.years) * 12 + i64::from(self.months);
+        let months = i32::try_from(months).map_err(|_| Problem::Range)?;
+        Ok(PgInterval::new(months, self.days, self.micros))
     }
 }
 
-fn parse_hms_micros(tok: &str) -> SqlResult<i64> {
-    let (neg, body) = if let Some(r) = tok.strip_prefix('-') {
-        (true, r)
-    } else if let Some(r) = tok.strip_prefix('+') {
-        (false, r)
-    } else {
-        (false, tok)
-    };
-    let parts: Vec<&str> = body.split(':').collect();
-    if !(2..=3).contains(&parts.len()) {
-        return Err(SqlError::invalid_value(format!(
-            "invalid interval time component: \"{tok}\""
-        )));
+/// A number, split so that large ones keep their digits. Both parts have the same sign.
+#[derive(Clone, Copy)]
+struct Decimal {
+    whole: i64,
+    fraction: f64,
+}
+
+impl Decimal {
+    fn whole(whole: i64) -> Self {
+        Self {
+            whole,
+            fraction: 0.0,
+        }
     }
-    let h: i64 = parts[0]
-        .parse()
-        .map_err(|_| SqlError::invalid_value(format!("invalid interval hours: \"{tok}\"")))?;
-    let m: i64 = parts[1]
-        .parse()
-        .map_err(|_| SqlError::invalid_value(format!("invalid interval minutes: \"{tok}\"")))?;
-    let s_us: i64 = if parts.len() == 3 {
-        let s: f64 = parts[2]
-            .parse()
-            .map_err(|_| SqlError::invalid_value(format!("invalid interval seconds: \"{tok}\"")))?;
-        (s * (MICROS_PER_SEC as f64)).round() as i64
-    } else {
-        0
+
+    fn fraction(fraction: f64) -> Self {
+        Self { whole: 0, fraction }
+    }
+}
+
+/// Splits off leading digits. No digits are 0.
+fn digits(s: &str) -> Result<(i64, &str), Problem> {
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, rest) = s.split_at(n);
+    match digits {
+        "" => Ok((0, rest)),
+        _ => Ok((digits.parse().map_err(|_| Problem::FieldRange)?, rest)),
+    }
+}
+
+/// The fraction `.25`, where the digits may be missing.
+fn fraction(s: &str) -> Result<f64, Problem> {
+    let digits = s.strip_prefix('.').ok_or(Problem::Syntax)?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Problem::Syntax);
+    }
+    format!("0.{digits}0").parse().map_err(|_| Problem::Syntax)
+}
+
+/// `HH:MM`, `HH:MM:SS`, `HH:MM:SS.fff` or `MM:SS.fff`, in microseconds.
+fn clock(s: &str) -> Result<i64, Problem> {
+    let (mut hours, rest) = digits(s)?;
+    let (mut minutes, rest) = digits(rest.strip_prefix(':').ok_or(Problem::Syntax)?)?;
+    let (mut seconds, mut rest) = match rest.strip_prefix(':') {
+        Some(rest) => digits(rest)?,
+        None => (0, rest),
     };
-    let total = h
-        .checked_mul(MICROS_PER_HOUR)
-        .and_then(|v| {
-            m.checked_mul(MICROS_PER_MIN)
-                .and_then(|mv| v.checked_add(mv))
+    let mut micros = 0;
+    if rest.starts_with('.') {
+        micros = (fraction(rest)? * 1e6).round_ties_even() as i64;
+        if s.matches(':').count() == 1 {
+            (hours, minutes, seconds) = (0, hours, minutes);
+        }
+        rest = "";
+    }
+    if !rest.is_empty() {
+        return Err(Problem::Syntax);
+    }
+    if minutes > 59 || seconds > 60 {
+        return Err(Problem::FieldRange);
+    }
+    let below_hours = minutes * MICROS_PER_MIN + seconds * MICROS_PER_SEC + micros;
+    (hours.checked_mul(MICROS_PER_HOUR))
+        .and_then(|us| us.checked_add(below_hours))
+        .ok_or(Problem::FieldRange)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    Micros,
+    Millis,
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Month,
+    Year,
+    Decade,
+    Century,
+    Millennium,
+}
+
+impl Unit {
+    fn parse(name: &str) -> Option<Self> {
+        // PostgreSQL only looks at the first 10 letters.
+        let name = name.get(..10).unwrap_or(name).to_ascii_lowercase();
+        Some(match name.as_str() {
+            "us" | "usec" | "usecs" | "usecond" | "useconds" | "microsecon" => Self::Micros,
+            "ms" | "msec" | "msecs" | "msecond" | "mseconds" | "millisecon" => Self::Millis,
+            "s" | "sec" | "secs" | "second" | "seconds" => Self::Second,
+            "m" | "min" | "mins" | "minute" | "minutes" => Self::Minute,
+            "h" | "hr" | "hrs" | "hour" | "hours" => Self::Hour,
+            "d" | "day" | "days" => Self::Day,
+            "w" | "week" | "weeks" => Self::Week,
+            "mon" | "mons" | "month" | "months" => Self::Month,
+            "y" | "yr" | "yrs" | "year" | "years" => Self::Year,
+            "dec" | "decs" | "decade" | "decades" => Self::Decade,
+            "c" | "cent" | "century" | "centuries" => Self::Century,
+            "mil" | "mils" | "millennia" | "millennium" => Self::Millennium,
+            _ => return None,
         })
-        .and_then(|v| v.checked_add(s_us))
-        .ok_or_else(|| SqlError::invalid_value(format!("interval out of range: \"{tok}\"")))?;
-    let signed = if neg {
-        total
-            .checked_neg()
-            .ok_or_else(|| SqlError::invalid_value(format!("interval out of range: \"{tok}\"")))?
-    } else {
-        total
-    };
-    Ok(signed)
+    }
 }
 
-fn apply_unit(
-    val: f64,
-    unit: &str,
-    months: &mut i64,
-    days: &mut i64,
-    micros: &mut i64,
-    raw: &str,
-) -> SqlResult<()> {
-    match unit.to_ascii_lowercase().as_str() {
-        "millennium" | "millennia" | "mils" | "mil" => *months += (val * 12_000.0).round() as i64,
-        "century" | "centuries" | "cent" | "c" => *months += (val * 1_200.0).round() as i64,
-        "decade" | "decades" | "dec" => *months += (val * 120.0).round() as i64,
-        "year" | "years" | "yr" | "yrs" | "y" => {
-            let m = val * 12.0;
-            *months += m.trunc() as i64;
-            *days += (m.fract() * 30.0).round() as i64;
+/// Splits text into words, times such as `1:30`, and numbers with an optional sign. Everything
+/// else only separates them.
+fn tokens(s: &str) -> Result<Vec<String>, Problem> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(first) = rest.chars().next() {
+        let mut token = String::new();
+        if matches!(first, '+' | '-') {
+            // Spaces may follow a sign.
+            token.push(first);
+            rest = rest[1..].trim_start();
+            if !rest.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+                return Err(Problem::Syntax);
+            }
         }
-        "month" | "months" | "mon" | "mons" => {
-            *months += val.trunc() as i64;
-            *days += (val.fract() * 30.0).round() as i64;
-        }
-        "week" | "weeks" | "w" => {
-            let d = val * 7.0;
-            *days += d.trunc() as i64;
-            *micros += (d.fract() * MICROS_PER_DAY as f64).round() as i64;
-        }
-        "day" | "days" | "d" => {
-            *days += val.trunc() as i64;
-            *micros += (val.fract() * MICROS_PER_DAY as f64).round() as i64;
-        }
-        "hour" | "hours" | "hr" | "hrs" | "h" => {
-            *micros += (val * MICROS_PER_HOUR as f64).round() as i64;
-        }
-        "minute" | "minutes" | "min" | "mins" | "m" => {
-            *micros += (val * MICROS_PER_MIN as f64).round() as i64;
-        }
-        "second" | "seconds" | "sec" | "secs" | "s" => {
-            *micros += (val * MICROS_PER_SEC as f64).round() as i64;
-        }
-        "millisecond" | "milliseconds" | "msec" | "msecs" | "ms" => {
-            *micros += (val * 1_000.0).round() as i64;
-        }
-        "microsecond" | "microseconds" | "usec" | "usecs" | "us" => {
-            *micros += val.round() as i64;
-        }
-        _ => {
-            return Err(SqlError::invalid_value(format!(
-                "invalid input syntax for type interval: \"{raw}\""
-            )));
-        }
+        let len = match rest.chars().next() {
+            Some(c) if c.is_ascii_alphabetic() => {
+                rest.bytes().take_while(u8::is_ascii_alphabetic).count()
+            }
+            Some(c) if c.is_ascii_digit() || c == '.' => rest
+                .bytes()
+                .take_while(|b| b.is_ascii_digit() || matches!(b, b':' | b'.' | b'-'))
+                .count(),
+            Some(c) if c.is_ascii_punctuation() || c.is_ascii_whitespace() => {
+                rest = &rest[1..];
+                continue;
+            }
+            _ => return Err(Problem::Syntax),
+        };
+        token.push_str(&rest[..len]);
+        out.push(token);
+        rest = &rest[len..];
     }
-    Ok(())
+    Ok(out)
+}
+
+/// PostgreSQL's own format and the one of the SQL standard: `1 year 2 mons -3 days 04:05:06.7 ago`
+/// or `1-2 3 4:05:06`.
+fn parse_verbose(s: &str) -> Result<Fields, Problem> {
+    let tokens = tokens(s)?;
+    let mut fields = Fields::default();
+    let mut seen: Vec<Unit> = Vec::new();
+    // Units follow their number, so this starts at the end.
+    let mut unit = Some(Unit::Second);
+    let mut unit_needs_number = false;
+    let mut ago = false;
+    for (i, token) in tokens.iter().enumerate().rev() {
+        if token.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            if unit_needs_number {
+                return Err(Problem::Syntax);
+            }
+            if token.eq_ignore_ascii_case("ago") && i + 1 == tokens.len() {
+                ago = true;
+                unit = None;
+            } else {
+                unit = Some(Unit::parse(token).ok_or(Problem::Syntax)?);
+                unit_needs_number = true;
+            }
+            continue;
+        }
+        unit_needs_number = false;
+        let (negative, number) = match token.strip_prefix('-') {
+            Some(number) => (true, number),
+            None => (false, token.strip_prefix('+').unwrap_or(token)),
+        };
+        let sign = if negative { -1 } else { 1 };
+        let mut found = Vec::new();
+        if number.contains(':') {
+            fields.micros = clock(number)? * sign;
+            found.extend([Unit::Hour, Unit::Minute, Unit::Second]);
+            found.extend([Unit::Millis, Unit::Micros]);
+            // A number before a time is a number of days.
+            unit = Some(Unit::Day);
+        } else {
+            let n = number.bytes().take_while(u8::is_ascii_digit).count();
+            let (int, rest) = number.split_at(n);
+            let whole = match int {
+                "" => 0,
+                _ => format!("{}{int}", if negative { "-" } else { "" })
+                    .parse()
+                    .map_err(|_| Problem::FieldRange)?,
+            };
+            let mut n = Decimal::whole(whole);
+            if let Some(months) = rest.strip_prefix('-') {
+                // `years-months`
+                let (months, rest) = digits(months)?;
+                if months > 11 {
+                    return Err(Problem::FieldRange);
+                }
+                if !rest.is_empty() {
+                    return Err(Problem::Syntax);
+                }
+                n.whole = (whole.checked_mul(12))
+                    .and_then(|n| n.checked_add(months * sign))
+                    .ok_or(Problem::FieldRange)?;
+                unit = Some(Unit::Month);
+            } else if !rest.is_empty() {
+                n.fraction = fraction(rest)? * sign as f64;
+            }
+            let this = unit.ok_or(Problem::Syntax)?;
+            found.push(this);
+            match this {
+                Unit::Micros => fields.add_micros(n, 1)?,
+                Unit::Millis => fields.add_micros(n, 1_000)?,
+                Unit::Second => {
+                    fields.add_micros(n, MICROS_PER_SEC)?;
+                    if n.fraction != 0.0 {
+                        found.extend([Unit::Millis, Unit::Micros]);
+                    }
+                }
+                Unit::Minute => fields.add_micros(n, MICROS_PER_MIN)?,
+                Unit::Hour => {
+                    fields.add_micros(n, MICROS_PER_HOUR)?;
+                    unit = Some(Unit::Day);
+                }
+                Unit::Day => fields.add_days(n, 1)?,
+                Unit::Week => fields.add_days(n, 7)?,
+                Unit::Month => fields.add_months(n)?,
+                Unit::Year => fields.add_years(n, 1)?,
+                Unit::Decade => fields.add_years(n, 10)?,
+                Unit::Century => fields.add_years(n, 100)?,
+                Unit::Millennium => fields.add_years(n, 1_000)?,
+            }
+        }
+        // Each unit only once.
+        if found.iter().any(|u| seen.contains(u)) {
+            return Err(Problem::Syntax);
+        }
+        seen.extend(found);
+    }
+    if seen.is_empty() || unit_needs_number {
+        return Err(Problem::Syntax);
+    }
+    if ago {
+        fields.negate()?;
+    }
+    Ok(fields)
+}
+
+/// Splits off a number of an ISO 8601 interval.
+fn iso_number(s: &str) -> Result<(Decimal, &str), Problem> {
+    let is_digit = |b: &u8| b.is_ascii_digit();
+    let bytes = s.as_bytes();
+    let mut len = usize::from(s.starts_with('-'));
+    let whole_len = bytes[len..].iter().copied().take_while(is_digit).count();
+    len += whole_len;
+    let mut fraction_len = 0;
+    if bytes.get(len) == Some(&b'.') {
+        fraction_len = bytes[len + 1..]
+            .iter()
+            .copied()
+            .take_while(is_digit)
+            .count();
+        len += 1 + fraction_len;
+    }
+    if whole_len + fraction_len == 0 {
+        return Err(Problem::Syntax);
+    }
+    let n: f64 = s[..len].parse().map_err(|_| Problem::Syntax)?;
+    if n.abs() > 1e15 {
+        return Err(Problem::FieldRange);
+    }
+    let n = Decimal {
+        whole: n.trunc() as i64,
+        fraction: n.fract(),
+    };
+    Ok((n, &s[len..]))
+}
+
+/// ISO 8601: `P1Y2M3DT4H5M6.7S`, `P0001-02-03T04:05:06` or `P00010203T040506`.
+fn parse_iso8601(s: &str) -> Result<Fields, Problem> {
+    let mut fields = Fields::default();
+    let mut rest = s.strip_prefix('P').ok_or(Problem::Syntax)?;
+    if rest.is_empty() {
+        return Err(Problem::Syntax);
+    }
+    let mut in_time = false;
+    // Whether this part, the date or the time, has a field with a unit.
+    let mut has_field = false;
+    while !rest.is_empty() {
+        if let Some(time) = rest.strip_prefix('T') {
+            (in_time, has_field) = (true, false);
+            rest = time;
+            continue;
+        }
+        let digits = rest.trim_start_matches('-');
+        let width = digits.bytes().take_while(u8::is_ascii_digit).count();
+        let (n, after) = iso_number(rest)?;
+        let unit = after.chars().next();
+        rest = after;
+        match (in_time, unit) {
+            (false, Some('Y')) => fields.add_years(n, 1)?,
+            (false, Some('M')) => fields.add_months(n)?,
+            (false, Some('W')) => fields.add_days(n, 7)?,
+            (false, Some('D')) => fields.add_days(n, 1)?,
+            (true, Some('H')) => fields.add_micros(n, MICROS_PER_HOUR)?,
+            (true, Some('M')) => fields.add_micros(n, MICROS_PER_MIN)?,
+            (true, Some('S')) => fields.add_micros(n, MICROS_PER_SEC)?,
+            _ if has_field => return Err(Problem::Syntax),
+            // `YYYYMMDD`
+            (false, None | Some('T')) if width == 8 => {
+                fields.add_years(Decimal::whole(n.whole / 10_000), 1)?;
+                fields.add_months(Decimal::whole(n.whole / 100 % 100))?;
+                fields.add_days(
+                    Decimal {
+                        whole: n.whole % 100,
+                        ..n
+                    },
+                    1,
+                )?;
+                continue;
+            }
+            // `YYYY[-MM[-DD]]`
+            (false, None | Some('T' | '-')) => {
+                fields.add_years(n, 1)?;
+                for part in 0..2 {
+                    let Some(next) = rest.strip_prefix('-') else {
+                        break;
+                    };
+                    let (n, after) = iso_number(next)?;
+                    match part {
+                        0 => fields.add_months(n)?,
+                        _ => fields.add_days(n, 1)?,
+                    }
+                    rest = after;
+                }
+                if !(rest.is_empty() || rest.starts_with('T')) {
+                    return Err(Problem::Syntax);
+                }
+                continue;
+            }
+            // `HHMMSS`
+            (true, None) if width == 6 => {
+                fields.add_micros(Decimal::whole(n.whole / 10_000), MICROS_PER_HOUR)?;
+                fields.add_micros(Decimal::whole(n.whole / 100 % 100), MICROS_PER_MIN)?;
+                fields.add_micros(
+                    Decimal {
+                        whole: n.whole % 100,
+                        ..n
+                    },
+                    MICROS_PER_SEC,
+                )?;
+                continue;
+            }
+            // `HH[:MM[:SS]]`
+            (true, None | Some(':')) => {
+                fields.add_micros(n, MICROS_PER_HOUR)?;
+                for unit in [MICROS_PER_MIN, MICROS_PER_SEC] {
+                    let Some(next) = rest.strip_prefix(':') else {
+                        break;
+                    };
+                    let (n, after) = iso_number(next)?;
+                    fields.add_micros(n, unit)?;
+                    rest = after;
+                }
+                if !rest.is_empty() {
+                    return Err(Problem::Syntax);
+                }
+                continue;
+            }
+            _ => return Err(Problem::Syntax),
+        }
+        has_field = true;
+        rest = &rest[1..];
+    }
+    Ok(fields)
 }
 
 fn add_months_clamped(d: NaiveDate, delta_months: i32) -> SqlResult<NaiveDate> {

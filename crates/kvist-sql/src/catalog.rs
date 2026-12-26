@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use kvist_store::{ReadSnapshot, SequenceState, WriteBatch, next_prefix};
 use serde::{Deserialize, Serialize};
@@ -1215,6 +1215,66 @@ impl References {
     }
 }
 
+/// Finds table names by id without decoding the schema of every table.
+///
+/// Remembers only the catalog key each table was last seen at. The name itself is always read from
+/// the given view, and only counts if the schema stored there has the wanted id. So an outdated
+/// key costs a scan but never gives a wrong name, and no change to tables or branches has to be
+/// tracked here.
+#[derive(Debug, Default)]
+pub struct TableNameLookup {
+    /// Per database prefix, by table id.
+    keys: HashMap<Vec<u8>, HashMap<u32, Vec<u8>>>,
+}
+
+/// The part of a stored [`TableSchema`] that [`TableNameLookup`] needs.
+#[derive(Deserialize)]
+struct TableIdent {
+    id: u32,
+    name: String,
+}
+
+impl TableNameLookup {
+    /// The names of those tables in `ids` that exist in `view`, in no particular order.
+    pub fn names<V: KvView + ?Sized>(
+        &mut self,
+        view: &V,
+        db_prefix: &[u8],
+        ids: &HashSet<u32>,
+    ) -> SqlResult<Vec<String>> {
+        let ident = |bytes: &[u8]| -> SqlResult<TableIdent> {
+            serde_json::from_slice(bytes).map_err(|e| SqlError::internal(e.to_string()))
+        };
+        let view = DbScopedView {
+            inner: view,
+            prefix: db_prefix,
+        };
+        let keys = self.keys.entry(db_prefix.to_vec()).or_default();
+        let mut names = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(key) = keys.get(id) else { break };
+            match view.kv_get(key)?.as_deref().map(ident).transpose()? {
+                Some(t) if t.id == *id => names.push(t.name),
+                _ => break,
+            }
+        }
+        if names.len() == ids.len() {
+            return Ok(names);
+        }
+        // New, renamed or dropped tables: look at all of them once.
+        names.clear();
+        keys.clear();
+        for (key, bytes) in view.kv_scan_prefix(PREFIX_CAT_TABLE)? {
+            let t = ident(&bytes)?;
+            if ids.contains(&t.id) {
+                names.push(t.name);
+            }
+            keys.insert(t.id, key);
+        }
+        Ok(names)
+    }
+}
+
 pub fn save_table_to_batch(batch: &mut WriteBatch, schema: &TableSchema) -> SqlResult<()> {
     let bytes = serde_json::to_vec(schema).map_err(|e| SqlError::internal(e.to_string()))?;
     batch.put(
@@ -1484,4 +1544,104 @@ pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> Strin
 pub struct ColumnInfo {
     pub name: String,
     pub data_type: DataType,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    /// Counts lookups and scans.
+    #[derive(Default)]
+    struct Counting {
+        data: BTreeMap<Vec<u8>, Vec<u8>>,
+        calls: RefCell<(usize, usize)>,
+    }
+
+    impl KvView for Counting {
+        fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
+            self.calls.borrow_mut().0 += 1;
+            Ok(self.data.get(key).cloned())
+        }
+
+        fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+            self.calls.borrow_mut().1 += 1;
+            let all = self.data.iter().filter(|(k, _)| k.starts_with(prefix));
+            Ok(all.map(|(k, v)| (k.clone(), v.clone())).collect())
+        }
+
+        fn kv_range(
+            &self,
+            _: Option<&[u8]>,
+            _: Option<&[u8]>,
+        ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+            unreachable!()
+        }
+    }
+
+    impl Counting {
+        fn put(&mut self, db_prefix: &[u8], id: u32, name: &str) {
+            let schema = TableSchema::from_create(id, name.to_string(), Vec::new(), Vec::new());
+            let schema = schema.unwrap();
+            let key = [db_prefix, &schema.catalog_key()].concat();
+            self.data.insert(key, serde_json::to_vec(&schema).unwrap());
+        }
+
+        /// The names, and how many lookups and scans finding them took.
+        fn names(
+            &self,
+            lookup: &mut TableNameLookup,
+            db_prefix: &[u8],
+            ids: &[u32],
+        ) -> (Vec<String>, (usize, usize)) {
+            let ids = ids.iter().copied().collect();
+            let mut names = lookup.names(self, db_prefix, &ids).unwrap();
+            names.sort();
+            (names, self.calls.take())
+        }
+    }
+
+    #[test]
+    fn table_names_are_found_without_reading_the_whole_catalog() {
+        let mut view = Counting::default();
+        for id in 1..=1000 {
+            view.put(b"", id, &format!("t{id}"));
+        }
+        let mut lookup = TableNameLookup::default();
+        let mut names = |view: &Counting, ids: &[u32]| view.names(&mut lookup, b"", ids);
+        assert_eq!(names(&view, &[7]), (vec!["t7".into()], (0, 1)));
+        assert_eq!(names(&view, &[7]), (vec!["t7".into()], (1, 0)));
+        let two = vec!["t1000".into(), "t8".into()];
+        assert_eq!(names(&view, &[8, 1000]), (two, (2, 0)));
+    }
+
+    #[test]
+    fn table_names_are_never_outdated() {
+        let shop = db_namespace_prefix("shop");
+        let mut old = Counting::default();
+        old.put(b"", 1, "a");
+        old.put(b"", 2, "b");
+        old.put(&shop, 1, "shop_a");
+        // The names are swapped, and `c` replaced a table of the same name.
+        old.put(b"", 3, "c");
+        let mut new = Counting::default();
+        new.put(b"", 2, "a");
+        new.put(b"", 1, "b");
+        new.put(b"", 4, "c");
+
+        let mut lookup = TableNameLookup::default();
+        // Any order of views is fine, like when branches are reset or deleted.
+        for _ in 0..3 {
+            let names = |view: &Counting, lookup: &mut _, ids: &[u32]| view.names(lookup, b"", ids);
+            assert_eq!(names(&old, &mut lookup, &[1]).0, ["a"]);
+            assert_eq!(old.names(&mut lookup, &shop, &[1]).0, ["shop_a"]);
+            assert_eq!(names(&old, &mut lookup, &[1, 3]).0, ["a", "c"]);
+            assert_eq!(names(&new, &mut lookup, &[1]).0, ["b"]);
+            assert_eq!(names(&new, &mut lookup, &[3]).0, [""; 0]);
+            assert_eq!(names(&new, &mut lookup, &[1, 2, 3, 4]).0, ["a", "b", "c"]);
+            assert_eq!(new.names(&mut lookup, &shop, &[1]).0, [""; 0]);
+        }
+    }
 }

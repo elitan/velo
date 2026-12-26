@@ -15,13 +15,13 @@ use kvist_sql::ast::{
 };
 use kvist_sql::catalog::{
     PREFIX_CAT_ENUM, PREFIX_CAT_SEQUENCE, PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW,
-    encode_row_key_i64_stack,
+    TableNameLookup, encode_row_key_i64_stack,
 };
 use kvist_sql::copy::write_record;
 use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single};
 use kvist_sql::{
     ChannelAction, ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate, QueryResult,
-    SESSION_TERMINATED, Session, SqlError, SqlResult, TableSchema, Value, list_tables, parse_one,
+    SESSION_TERMINATED, Session, SqlError, SqlResult, TableSchema, Value, parse_one,
 };
 use kvist_store::{CommitEvent, KvistStore, LOCK_POLL};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -204,7 +204,43 @@ const NOTIFY_QUEUE_LEN: usize = 4096;
 /// make clients of another one lose events. Queues exist only while someone listens.
 #[derive(Clone, Default)]
 pub struct NotifyHub {
-    queues: Arc<Mutex<HashMap<String, broadcast::Sender<NotifyMsg>>>>,
+    queues: Arc<Mutex<HashMap<String, Arc<BranchQueue>>>>,
+}
+
+struct BranchQueue {
+    tx: broadcast::Sender<NotifyMsg>,
+    commit_channels: Arc<CommitChannels>,
+    table_names: Mutex<TableNameLookup>,
+}
+
+/// The channels that announce commits. Each connection that listens on one of them holds a clone
+/// of its token, so that commits do no work for channels nobody listens on.
+#[derive(Default)]
+struct CommitChannels {
+    branch: Arc<()>,
+    reactive: Arc<()>,
+}
+
+/// A connection's place in the queue of its branch.
+struct Subscription {
+    rx: broadcast::Receiver<NotifyMsg>,
+    commit_channels: Arc<CommitChannels>,
+    /// Tokens of the commit channels it listens on.
+    tokens: Vec<Arc<()>>,
+}
+
+impl Subscription {
+    fn set_channels(&mut self, branch: &str, channels: &HashSet<String>) {
+        let commits = &self.commit_channels;
+        let mut tokens = Vec::new();
+        if channels.contains(&branch_channel(branch)) {
+            tokens.push(commits.branch.clone());
+        }
+        if channels.contains(REACTIVE_CHANNEL) {
+            tokens.push(commits.reactive.clone());
+        }
+        self.tokens = tokens;
+    }
 }
 
 impl NotifyHub {
@@ -214,31 +250,45 @@ impl NotifyHub {
         hub
     }
 
-    fn subscribe(&self, branch: &str) -> broadcast::Receiver<NotifyMsg> {
+    fn subscribe(&self, branch: &str, channels: &HashSet<String>) -> Subscription {
         let mut queues = self.queues.lock().unwrap();
-        queues.retain(|_, tx| tx.receiver_count() > 0);
-        queues
-            .entry(branch.to_string())
-            .or_insert_with(|| broadcast::channel(NOTIFY_QUEUE_LEN).0)
-            .subscribe()
+        queues.retain(|_, q| q.tx.receiver_count() > 0);
+        let queue = queues.entry(branch.to_string()).or_insert_with(|| {
+            Arc::new(BranchQueue {
+                tx: broadcast::channel(NOTIFY_QUEUE_LEN).0,
+                commit_channels: Arc::default(),
+                table_names: Mutex::default(),
+            })
+        });
+        let mut sub = Subscription {
+            rx: queue.tx.subscribe(),
+            commit_channels: queue.commit_channels.clone(),
+            tokens: Vec::new(),
+        };
+        sub.set_channels(branch, channels);
+        sub
     }
 
-    fn queue(&self, branch: &str) -> Option<broadcast::Sender<NotifyMsg>> {
+    fn queue(&self, branch: &str) -> Option<Arc<BranchQueue>> {
         let queues = self.queues.lock().unwrap();
         queues
             .get(branch)
-            .filter(|tx| tx.receiver_count() > 0)
+            .filter(|q| q.tx.receiver_count() > 0)
             .cloned()
     }
 
     fn send(&self, branch: &str, msg: NotifyMsg) {
-        if let Some(tx) = self.queue(branch) {
-            let _ = tx.send(msg);
+        if let Some(queue) = self.queue(branch) {
+            let _ = queue.tx.send(msg);
         }
     }
 }
 
-fn extract_changed_tables_and_ddl(store: &KvistStore, ev: &CommitEvent) -> (Vec<String>, bool) {
+fn extract_changed_tables_and_ddl(
+    store: &KvistStore,
+    ev: &CommitEvent,
+    lookup: &Mutex<TableNameLookup>,
+) -> (Vec<String>, bool) {
     if ev.full_branch_invalidation || ev.written_keys.is_empty() {
         return (Vec::new(), false);
     }
@@ -270,18 +320,9 @@ fn extract_changed_tables_and_ddl(store: &KvistStore, ev: &CommitEvent) -> (Vec<
     if !table_ids_by_prefix.is_empty()
         && let Ok(snap) = store.read_commit(ev.commit_id)
     {
+        let mut lookup = lookup.lock().unwrap();
         for (pref, tids) in table_ids_by_prefix {
-            let scoped = kvist_sql::catalog::DbScopedView {
-                inner: &snap,
-                prefix: &pref,
-            };
-            if let Ok(tables) = list_tables(&scoped) {
-                for t in tables {
-                    if tids.contains(&t.id) {
-                        table_names.insert(t.name);
-                    }
-                }
-            }
+            table_names.extend(lookup.names(&snap, &pref, &tids).unwrap_or_default());
         }
     }
     let mut out: Vec<String> = table_names.into_iter().collect();
@@ -306,33 +347,45 @@ fn attach_store_notifications(store: &KvistStore, hub: &NotifyHub) {
     let hub = hub.clone();
     // Uses `on_commit_event_with_store` so the closure never captures `KvistStore` (zero `Arc` cycle!).
     store.on_commit_event_with_store(move |store_ref, ev| {
-        // Skip the catalog and read-set work if nobody listens on this branch.
+        // Skip the catalog and read-set work unless someone gets to see the result.
         let Some(queue) = hub.queue(&ev.branch) else {
             return;
         };
+        let listened = |token| Arc::strong_count(token) > 1;
+        let to_branch = listened(&queue.commit_channels.branch);
+        let mut to_reactive = listened(&queue.commit_channels.reactive);
+        let mut invalidated = Vec::new();
+        if to_reactive {
+            invalidated = store_ref.reactive().match_commit(ev);
+            to_reactive = !invalidated.is_empty() || ev.full_branch_invalidation;
+        }
+        if !to_branch && !to_reactive {
+            return;
+        }
 
-        let (tables, ddl) = extract_changed_tables_and_ddl(store_ref, ev);
+        let (tables, ddl) = extract_changed_tables_and_ddl(store_ref, ev, &queue.table_names);
 
         // 1. Branch-level enriched commit notification (`kvist_branch_<branch>`).
-        let branch_payload = serde_json::json!({
-            "branch": ev.branch,
-            "commit": ev.commit_id.0,
-            "commitId": ev.commit_id.0,
-            "timestampMs": ev.timestamp_ms,
-            "tables": tables,
-            "ddl": ddl,
-            "resync": ev.full_branch_invalidation,
-        })
-        .to_string();
-        let _ = queue.send(NotifyMsg {
-            channel: branch_channel(&ev.branch),
-            payload: branch_payload,
-            pid: 0,
-        });
+        if to_branch {
+            let branch_payload = serde_json::json!({
+                "branch": ev.branch,
+                "commit": ev.commit_id.0,
+                "commitId": ev.commit_id.0,
+                "timestampMs": ev.timestamp_ms,
+                "tables": tables,
+                "ddl": ddl,
+                "resync": ev.full_branch_invalidation,
+            })
+            .to_string();
+            let _ = queue.tx.send(NotifyMsg {
+                channel: branch_channel(&ev.branch),
+                payload: branch_payload,
+                pid: 0,
+            });
+        }
 
         // 2. Convex-grade ReadSet reactive invalidation (`kvist_reactive`).
-        let invalidated = store_ref.reactive().match_commit(ev);
-        if !invalidated.is_empty() || ev.full_branch_invalidation {
+        if to_reactive {
             let reactive_payload = serde_json::json!({
                 "branch": ev.branch,
                 "commit": ev.commit_id.0,
@@ -344,7 +397,7 @@ fn attach_store_notifications(store: &KvistStore, hub: &NotifyHub) {
                 "resync": ev.full_branch_invalidation,
             })
             .to_string();
-            let _ = queue.send(NotifyMsg {
+            let _ = queue.tx.send(NotifyMsg {
                 channel: REACTIVE_CHANNEL.into(),
                 payload: reactive_payload,
                 pid: 0,
@@ -920,7 +973,7 @@ struct Listener {
     pid: i32,
     channels: HashSet<String>,
     /// Set while there is at least one channel.
-    rx: Option<broadcast::Receiver<NotifyMsg>>,
+    subscription: Option<Subscription>,
 }
 
 impl Listener {
@@ -932,7 +985,9 @@ impl Listener {
             match action {
                 ChannelAction::Listen(channel) => {
                     self.channels.insert(channel.to_ascii_lowercase());
-                    (self.rx).get_or_insert_with(|| self.hub.subscribe(session.branch()));
+                    (self.subscription).get_or_insert_with(|| {
+                        self.hub.subscribe(session.branch(), &self.channels)
+                    });
                 }
                 ChannelAction::Unlisten(Some(channel)) => {
                     self.channels.remove(&channel.to_ascii_lowercase());
@@ -948,7 +1003,9 @@ impl Listener {
                 ),
             }
             if self.channels.is_empty() {
-                self.rx = None;
+                self.subscription = None;
+            } else if let Some(sub) = &mut self.subscription {
+                sub.set_channels(session.branch(), &self.channels);
             }
         }
     }
@@ -971,9 +1028,9 @@ impl Listener {
             }
             // The queue went away with a branch of the same name. There may be a new one.
             Err(broadcast::error::RecvError::Closed) => {
-                self.rx = None;
+                self.subscription = None;
                 if session.is_branch_current() {
-                    self.rx = Some(self.hub.subscribe(session.branch()));
+                    self.subscription = Some(self.hub.subscribe(session.branch(), &self.channels));
                     self.write_resync(0, session, out);
                 }
             }
@@ -2221,7 +2278,7 @@ async fn handle_connection(
             hub,
             pid,
             channels: HashSet::new(),
-            rx: None,
+            subscription: None,
         },
         prepared: HashMap::new(),
         last_stmt: None,
@@ -2322,8 +2379,9 @@ impl Connection {
     async fn next_message(&mut self) -> Result<(u8, Range<usize>), Stop> {
         loop {
             // A transaction does not hear of anything until it ends.
-            let rx = (self.listener.rx.as_mut()).filter(|_| self.session.tx_status_byte() == b'I');
-            let Some(rx) = rx else {
+            let sub = (self.listener.subscription.as_mut())
+                .filter(|_| self.session.tx_status_byte() == b'I');
+            let Some(sub) = sub else {
                 let Some(deadline) = self.idle_deadline.take() else {
                     return self.link.read_frame().await;
                 };
@@ -2336,7 +2394,7 @@ impl Connection {
             let notification = tokio::select! {
                 biased;
                 frame = self.link.read_frame() => return frame,
-                notification = rx.recv() => notification,
+                notification = sub.rx.recv() => notification,
             };
             self.check_revoked()?;
             (self.listener).write(notification, &self.session, &mut self.link.out);
@@ -2384,8 +2442,8 @@ impl Connection {
         let status = self.session.tx_status_byte();
         if status == b'I' {
             self.drop_portals();
-            while let Some(rx) = &mut self.listener.rx {
-                let notification = match rx.try_recv() {
+            while let Some(sub) = &mut self.listener.subscription {
+                let notification = match sub.rx.try_recv() {
                     Ok(msg) => Ok(msg),
                     Err(broadcast::error::TryRecvError::Lagged(n)) => {
                         Err(broadcast::error::RecvError::Lagged(n))

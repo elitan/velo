@@ -11,6 +11,7 @@ mod hnsw;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use kvist_store::page::MAX_KEY_LEN;
 use kvist_store::wal::KvOp;
 use kvist_store::{WriteBatch, next_prefix};
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,7 @@ pub use hnsw::*;
 use crate::ast::BinaryOp;
 use crate::catalog::{KvView, PREFIX_FTS, split_db_namespace};
 use crate::error::{SqlError, SqlResult};
-use crate::format::cmp_jsonb;
+use crate::format::{cmp_jsonb, whole_number};
 use crate::tsearch::{self, TsQuery, TsVector};
 use crate::types::Value;
 
@@ -68,21 +69,23 @@ fn contains_nested(haystack: &serde_json::Value, needle: &serde_json::Value) -> 
     }
 }
 
-fn whole_float(n: &serde_json::Number) -> Option<i64> {
-    let f = n.as_f64().filter(|_| n.is_f64())?;
-    (f.fract() == 0.0 && f.abs() < 1e15).then_some(f as i64)
-}
-
 /// The tokens that older versions used for the same value: they told `1.0` from `1`.
 fn old_gin_tokens(token: &str) -> Vec<String> {
-    let whole = |(_, value): (&str, &str)| value.parse::<i64>().ok();
-    match token.rsplit_once('=').and_then(whole) {
-        None => Vec::new(),
-        Some(0) => vec![
-            format!("{token}.0"),
-            format!("{}-0.0", &token[..token.len() - 1]),
-        ],
-        Some(_) => vec![format!("{token}.0")],
+    let Some((path, value)) = token.rsplit_once('=') else {
+        return Vec::new();
+    };
+    let Ok(whole) = value.parse::<i128>() else {
+        return Vec::new();
+    };
+    if whole == 0 {
+        return vec![format!("{path}=0.0"), format!("{path}=-0.0")];
+    }
+    // Several integers can have the same float, but only one of them equals it.
+    let float = serde_json::Value::from(whole as f64);
+    let same = |n: &serde_json::Number| whole_number(n).is_some_and(|n| n.to_string() == value);
+    match &float {
+        serde_json::Value::Number(n) if same(n) => vec![format!("{path}={float}")],
+        _ => Vec::new(),
     }
 }
 
@@ -110,8 +113,9 @@ pub fn extract_gin_tokens(val: &serde_json::Value, prefix: &str, out: &mut Vec<S
             }
         }
         // `1.0` equals `1`, so both need the same token.
-        serde_json::Value::Number(n) if whole_float(n).is_some() => {
-            out.push(format!("{prefix}={}", whole_float(n).unwrap_or_default()));
+        serde_json::Value::Number(n) => {
+            let n = whole_number(n).unwrap_or_else(|| n.clone());
+            out.push(format!("{prefix}={n}"));
         }
         primitive => {
             out.push(format!("{prefix}={primitive}"));
@@ -152,11 +156,10 @@ pub fn gin_insert_doc(
 ) {
     let mut tokens = Vec::new();
     extract_gin_tokens(doc, "", &mut tokens);
-    tokens.sort();
-    tokens.dedup();
-    for tok in tokens {
+    let indexed: BTreeSet<&str> = tokens.iter().map(|t| indexed_part(t)).collect();
+    for tok in indexed {
         batch.put(
-            gin_posting_key(table_id, index_id, &tok, row_key),
+            gin_posting_key(table_id, index_id, tok, row_key),
             Vec::new(),
         );
     }
@@ -171,13 +174,22 @@ pub fn gin_delete_doc(
 ) {
     let mut tokens = Vec::new();
     extract_gin_tokens(old_doc, "", &mut tokens);
-    let old: Vec<_> = tokens.iter().flat_map(|t| old_gin_tokens(t)).collect();
-    tokens.extend(old);
-    tokens.sort();
-    tokens.dedup();
-    for tok in tokens {
-        batch.delete(gin_posting_key(table_id, index_id, &tok, row_key));
+    let indexed: BTreeSet<String> = tokens.iter().flat_map(|t| stored_gin_tokens(t)).collect();
+    for tok in indexed {
+        let key = gin_posting_key(table_id, index_id, &tok, row_key);
+        // Longer keys were never stored.
+        if key.len() <= MAX_KEY_LEN {
+            batch.delete(key);
+        }
     }
+}
+
+/// Every form that a token can have in an index: this version cuts long ones off.
+fn stored_gin_tokens(token: &str) -> Vec<String> {
+    let mut out = vec![indexed_part(token).to_string()];
+    let old = std::iter::once(token.to_string()).chain(old_gin_tokens(token));
+    out.extend(old.filter(|t| *t != out[0]).collect::<Vec<_>>());
+    out
 }
 
 /// Accelerated GIN index lookup for `meta @> needle`: intersects posting lists for all leaf paths!
@@ -199,8 +211,11 @@ pub fn gin_search_contains<V: KvView + ?Sized>(
     let mut intersection: Option<HashSet<Vec<u8>>> = None;
     for tok in tokens {
         let mut set = HashSet::new();
-        for tok in old_gin_tokens(&tok).into_iter().chain([tok]) {
+        for tok in stored_gin_tokens(&tok) {
             let pref = gin_token_prefix(table_id, index_id, &tok);
+            if pref.len() > MAX_KEY_LEN {
+                continue;
+            }
             let keys = view.kv_scan_prefix(&pref)?.into_iter().map(|(k, _)| k);
             set.extend(
                 keys.filter_map(|k| Some(k[pref.len()..].to_vec()).filter(|k| !k.is_empty())),
@@ -219,7 +234,8 @@ pub fn gin_search_contains<V: KvView + ?Sized>(
     Ok(Some(out))
 }
 
-/// Longest part of a word that index keys hold. Words that only differ after it share postings.
+/// Longest part of a word or JSON token that index keys hold. Those that only differ after it share
+/// postings.
 const MAX_INDEXED_WORD: usize = 512;
 
 fn indexed_part(word: &str) -> &str {
@@ -726,10 +742,56 @@ pub fn vector_distance(a: &[f32], b: &[f32], metric: VectorMetric) -> SqlResult<
             b.len()
         )));
     }
-    match metric {
-        VectorMetric::L2 => Ok(simd_l2_sq(a, b).sqrt()),
-        VectorMetric::Cosine => Ok(simd_cosine_dist(a, b)),
-        VectorMetric::InnerProduct => Ok(0.0 - simd_dot(a, b)),
+    Ok(match metric {
+        VectorMetric::L2 => {
+            let sum = simd_l2_sq(a, b);
+            let sum = if is_exact(sum) { sum } else { l2_sq(a, b) };
+            sum.sqrt()
+        }
+        VectorMetric::Cosine => {
+            let (dot, na, nb) = simd_cosine_parts(a, b);
+            if dot.is_finite() && is_exact(na) && is_exact(nb) {
+                cosine_dist(dot, na, nb)
+            } else {
+                cosine_dist(dot_product(a, b), dot_product(a, a), dot_product(b, b))
+            }
+        }
+        VectorMetric::InnerProduct => {
+            let sum = simd_dot(a, b);
+            0.0 - if is_exact(sum) {
+                sum
+            } else {
+                dot_product(a, b)
+            }
+        }
+    })
+}
+
+/// The fast sums use 32-bit floats, which overflow or lose small numbers long before the result
+/// does.
+fn is_exact(sum: f64) -> bool {
+    (1e-30..f64::INFINITY).contains(&sum.abs())
+}
+
+fn dot_product(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+        .sum()
+}
+
+fn l2_sq(a: &[f32], b: &[f32]) -> f64 {
+    let square = |(&x, &y): (&f32, &f32)| (f64::from(x) - f64::from(y)).powi(2);
+    a.iter().zip(b).map(square).sum()
+}
+
+/// Rounding must not make the distance of two vectors negative, or that of equal ones more than 0.
+fn cosine_dist(dot: f64, na: f64, nb: f64) -> f64 {
+    let denom = (na * nb).sqrt();
+    if denom == 0.0 {
+        1.0
+    } else {
+        1.0 - (dot / denom).clamp(-1.0, 1.0)
     }
 }
 
@@ -757,10 +819,7 @@ fn simd_dot(a: &[f32], b: &[f32]) -> f64 {
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
 fn simd_dot(a: &[f32], b: &[f32]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(&x, &y)| f64::from(x) * f64::from(y))
-        .sum()
+    dot_product(a, b)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -819,7 +878,7 @@ fn simd_l2_sq(a: &[f32], b: &[f32]) -> f64 {
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn simd_cosine_dist(a: &[f32], b: &[f32]) -> f64 {
+fn simd_cosine_parts(a: &[f32], b: &[f32]) -> (f64, f64, f64) {
     use std::arch::aarch64::*;
     let len = a.len();
     let chunks = len / 4;
@@ -848,17 +907,12 @@ fn simd_cosine_dist(a: &[f32], b: &[f32]) -> f64 {
         na += xf * xf;
         nb += yf * yf;
     }
-    let denom = na.sqrt() * nb.sqrt();
-    if denom == 0.0 {
-        1.0
-    } else {
-        1.0 - (dot / denom)
-    }
+    (dot, na, nb)
 }
 
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
-fn simd_cosine_dist(a: &[f32], b: &[f32]) -> f64 {
+fn simd_cosine_parts(a: &[f32], b: &[f32]) -> (f64, f64, f64) {
     let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
     for (&x, &y) in a.iter().zip(b.iter()) {
         let xf = x as f64;
@@ -867,12 +921,7 @@ fn simd_cosine_dist(a: &[f32], b: &[f32]) -> f64 {
         na += xf * xf;
         nb += yf * yf;
     }
-    let denom = na.sqrt() * nb.sqrt();
-    if denom == 0.0 {
-        1.0
-    } else {
-        1.0 - (dot / denom)
-    }
+    (dot, na, nb)
 }
 
 /// A view with the operations of an unfinished batch on top.
@@ -1025,5 +1074,35 @@ mod tests {
         store.commit(batch).unwrap();
         assert_eq!(find(serde_json::json!({"n": 10.0})), [b"new"]);
         assert_eq!(find(serde_json::json!({"n": 0})), [b"nil"]);
+
+        // Large whole numbers kept their form, and long tokens their full length.
+        let long = "x".repeat(900);
+        let docs = [
+            (
+                "n=1000000000000000.0".into(),
+                serde_json::json!({"n": 1e15}),
+            ),
+            (
+                format!("n={}", serde_json::json!(1e16)),
+                serde_json::json!({"n": 1e16}),
+            ),
+            (format!("n=\"{long}\""), serde_json::json!({"n": long})),
+        ];
+        for (token, doc) in docs {
+            let mut batch = WriteBatch::new("main");
+            batch.put(gin_posting_key(1, 2, &token, b"old"), Vec::new());
+            gin_insert_doc(&mut batch, 1, 2, b"new", &doc);
+            store.commit(batch).unwrap();
+            assert_eq!(find(doc.clone()), [b"new", b"old"], "{token}");
+            for row in [b"old", b"new"] {
+                let mut batch = WriteBatch::new("main");
+                gin_delete_doc(&mut batch, 1, 2, row, &doc);
+                store.commit(batch).unwrap();
+            }
+            assert!(find(doc).is_empty(), "{token}");
+        }
+        let left = store.read_branch("main").unwrap();
+        let left = left.kv_scan_prefix(&gin_index_prefix(1, 2)).unwrap();
+        assert_eq!(left.len(), 2, "the rows nil and new from before");
     }
 }

@@ -49,7 +49,6 @@ const FIRST_OTHER_OID: i32 = 10_000;
 /// Limits of PostgreSQL.
 const MAX_ARRAY_DIMENSIONS: i32 = 6;
 const MAX_ARRAY_ITEMS: usize = 134_217_727;
-const MAX_NUMERIC_SCALE: u16 = 16_383;
 
 /// Are binary values of this type just their text?
 fn is_text_in_binary(oid: i32) -> bool {
@@ -179,9 +178,8 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
                     return Err(bad_binary(message));
                 }
             }
-            let v: serde_json::Value = serde_json::from_str(utf8(parts.0)?)
-                .map_err(|e| SqlError::invalid_value(format!("invalid binary jsonb: {e}")))?;
-            Ok(Value::Jsonb(v))
+            // The same checks as for text.
+            Value::Text(utf8(parts.0)?.to_string()).cast_to(&DataType::Jsonb)
         }
         DataType::Array(inner) => decode_pg_binary_array(bytes, &inner),
         DataType::TsVector | DataType::TsQuery => Err(SqlError::feature_not_supported(format!(
@@ -403,7 +401,7 @@ fn decode_numeric(bytes: &[u8]) -> SqlResult<PgNumeric> {
     if !matches!(sign, 0 | 0x4000 | 0xC000 | 0xD000 | 0xF000) {
         return Err(bad_binary("invalid sign in external \"numeric\" value"));
     }
-    if scale > MAX_NUMERIC_SCALE {
+    if scale > kvist_sql::numeric::MAX_DSCALE {
         return Err(bad_binary("invalid scale in external \"numeric\" value"));
     }
     for _ in 0..digits {
@@ -415,7 +413,7 @@ fn decode_numeric(bytes: &[u8]) -> SqlResult<PgNumeric> {
     let n = PgNumeric::from_pg_binary(bytes)?;
     // Digits after the scale would not be shown, but still count.
     Ok(match n.is_finite() {
-        true => n.trunc(scale.into()),
+        true => n.trunc(scale.into())?,
         false => n,
     })
 }
@@ -435,6 +433,13 @@ fn decode_pg_binary_array(bytes: &[u8], inner: &DataType) -> SqlResult<Value> {
     }
     if !matches!(flags, 0 | 1) {
         return Err(bad_binary("invalid array flags"));
+    }
+    // Dimensions are in the header, so no item is an array.
+    if matches!(DataType::from_pg_oid(item_oid), DataType::Array(_)) {
+        return Err(pg_error(
+            "42804",
+            "binary data has array element type that is an array",
+        ));
     }
     let fits = DataType::from_pg_oid(item_oid) == *inner
         && (*inner != DataType::Text || is_text_in_binary(item_oid));
@@ -905,6 +910,40 @@ fn write_severity_error_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Items that are arrays themselves used to overflow the stack.
+    #[test]
+    fn items_of_binary_arrays_are_not_arrays() {
+        let mut raw = Vec::new();
+        for level in (0..100_000).rev() {
+            for n in [1, 0, 1007, 1, 1, 12 + 24 * level] {
+                raw.extend(i32::to_be_bytes(n));
+            }
+        }
+        raw.extend([0; 12]);
+        let err = decode_param(Some(&raw), 1, 1007).unwrap_err();
+        assert_eq!(err.sqlstate(), "42804");
+    }
+
+    #[test]
+    fn binary_numbers_have_a_limited_scale() {
+        let decode = |scale: u16| {
+            let header = [1u16, 0, 0, scale, 5];
+            let raw: Vec<u8> = header.iter().flat_map(|n| n.to_be_bytes()).collect();
+            decode_param(Some(&raw), 1, 1700)
+        };
+        assert!(decode(16_383).is_ok());
+        assert_eq!(decode(16_384).unwrap_err().sqlstate(), "22P03");
+    }
+
+    #[test]
+    fn binary_json_is_checked_like_text() {
+        let decode = |json: &str| decode_param(Some(&[b"\x01", json.as_bytes()].concat()), 1, 3802);
+        assert_eq!(decode("[1.5]").unwrap().to_pg_text(), "[1.5]");
+        assert_eq!(decode("[1").unwrap_err().sqlstate(), "22P02");
+        assert_eq!(decode(r#"["\u0000"]"#).unwrap_err().sqlstate(), "22P05");
+        assert_eq!(decode(&"[".repeat(200)).unwrap_err().sqlstate(), "54001");
+    }
 
     #[test]
     fn arrays_with_uneven_or_empty_rows_are_never_malformed() {

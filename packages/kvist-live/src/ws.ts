@@ -39,6 +39,17 @@ export interface KvistLiveSessionOptions<TAuth> {
   allowDevTools?: boolean;
 }
 
+function parseMessage(raw: string | Uint8Array): ClientToServerMessage | null {
+  const text = typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
+  try {
+    const msg: unknown = JSON.parse(text);
+    const isObject = msg !== null && typeof msg === "object" && !Array.isArray(msg);
+    return isObject ? (msg as ClientToServerMessage) : null;
+  } catch {
+    return null;
+  }
+}
+
 export class KvistLiveSession<TTx, TAuth = unknown> {
   public readonly id: string;
   private readonly engine: KvistLiveEngine<TTx, TAuth>;
@@ -50,7 +61,12 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
   private readonly subs = new Map<string, ActiveClientSub>();
   private readonly subscriber: LiveSubscriber;
   private closed = false;
-  private opQueue: Promise<void> = Promise.resolve();
+  private runningLoads = 0;
+  private readonly waitingLoads: Array<() => Promise<void>> = [];
+  /** The newest message that waits for all before it, and that all after it wait for. */
+  private barrier: Promise<void> = Promise.resolve();
+  /** The newest message per `subKey` since `barrier`. */
+  private readonly lanes = new Map<string, Promise<void>>();
 
   constructor(
     engine: KvistLiveEngine<TTx, TAuth>,
@@ -66,6 +82,7 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
     this.subscriber = {
       id: this.id,
       sendBatch: (batch) => this.send(batch),
+      isClosed: () => this.closed,
     };
   }
 
@@ -73,29 +90,60 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
     this.outbox.send(msg);
   }
 
+  /**
+   * Live queries load in parallel, but messages for the same `subKey` run in the order they came.
+   * Everything else (branch switch, time travel, DevTools) runs alone.
+   */
   handleRawMessage(raw: string | Uint8Array): Promise<void> {
-    this.opQueue = this.opQueue
+    const msg = parseMessage(raw);
+    if (msg?.type !== "subscribe" && msg?.type !== "unsubscribe") {
+      return this.runAlone(() => this.processMessage(msg));
+    }
+    const { subKey } = msg;
+    const job = () => this.processMessage(msg);
+    const lane = (this.lanes.get(subKey) ?? this.barrier)
+      .then(() => (msg.type === "subscribe" ? this.withLoadSlot(job) : job()))
       .catch(() => {})
-      .then(() => this.processRawMessage(raw))
-      .catch(() => {});
-    return this.opQueue;
+      .then(() => {
+        if (this.lanes.get(subKey) === lane) this.lanes.delete(subKey);
+      });
+    this.lanes.set(subKey, lane);
+    return lane;
   }
 
-  private async processRawMessage(raw: string | Uint8Array): Promise<void> {
+  private runAlone(job: () => Promise<void>): Promise<void> {
+    const before = [this.barrier, ...this.lanes.values()];
+    this.lanes.clear();
+    this.barrier = Promise.all(before)
+      .then(job)
+      .catch(() => {});
+    return this.barrier;
+  }
+
+  /** The engine sets the pace. This only keeps a closed page from leaving much work behind. */
+  private withLoadSlot(job: () => Promise<void>): Promise<void> {
+    return new Promise((resolve) => {
+      this.waitingLoads.push(() => job().then(resolve, () => resolve()));
+      this.startLoads();
+    });
+  }
+
+  private startLoads(): void {
+    while (this.waitingLoads.length > 0 && this.runningLoads < this.engine.parallelLoads) {
+      this.runningLoads += 1;
+      void this.waitingLoads.shift()!().finally(() => {
+        this.runningLoads -= 1;
+        this.startLoads();
+      });
+    }
+  }
+
+  private async processMessage(msg: ClientToServerMessage | null): Promise<void> {
     if (this.closed) return;
-    const text = typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
+    if (!msg) {
       this.send({ type: "error", message: "Invalid JSON message" });
       return;
     }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      this.send({ type: "error", message: "Invalid JSON message" });
-      return;
-    }
-    const msg = parsed as ClientToServerMessage;
 
     try {
       switch (msg.type) {
@@ -226,27 +274,33 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
     const targetCommit =
       this.pinnedCommit ?? (await this.engine.currentCommit(this.branch));
 
-    const patches: LiveQueryPatch[] = [];
-    for (const entry of entries) {
-      if (this.closed) return;
-      await entry.unsubscribe();
-      const { patch, unsubscribe } = await this.engine.subscribe({
-        subscriber: this.subscriber,
-        subKey: entry.subKey,
-        queryName: entry.queryName,
-        input: entry.input,
-        auth: this.auth,
-        branch: this.branch,
-        pinnedCommit: this.pinnedCommit,
-        snapshotCommit: targetCommit,
-      });
-      if (this.closed) {
-        await unsubscribe();
-        return;
-      }
-      entry.unsubscribe = unsubscribe;
-      patches.push(patch);
-    }
+    const patches = new Array<LiveQueryPatch>(entries.length);
+    let failure: { err: unknown } | undefined;
+    await Promise.all(
+      entries.map((entry, i) =>
+        this.withLoadSlot(async () => {
+          if (this.closed || failure) return;
+          try {
+            await entry.unsubscribe();
+            const { patch, unsubscribe } = await this.engine.subscribe({
+              subscriber: this.subscriber,
+              subKey: entry.subKey,
+              queryName: entry.queryName,
+              input: entry.input,
+              auth: this.auth,
+              branch: this.branch,
+              pinnedCommit: this.pinnedCommit,
+              snapshotCommit: targetCommit,
+            });
+            entry.unsubscribe = unsubscribe;
+            patches[i] = patch;
+          } catch (err) {
+            failure ??= { err };
+          }
+        }),
+      ),
+    );
+    if (failure) throw failure.err;
 
     if (!this.closed) {
       this.send({
@@ -279,13 +333,10 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
   close(): Promise<void> {
     this.closed = true;
     this.outbox.close();
-    this.opQueue = this.opQueue
-      .catch(() => {})
-      .then(async () => {
-        const all = [...this.subs.values()];
-        this.subs.clear();
-        await Promise.all(all.map((s) => s.unsubscribe()));
-      });
-    return this.opQueue;
+    return this.runAlone(async () => {
+      const all = [...this.subs.values()];
+      this.subs.clear();
+      await Promise.all(all.map((s) => s.unsubscribe()));
+    });
   }
 }
