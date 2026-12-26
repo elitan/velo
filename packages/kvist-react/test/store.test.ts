@@ -234,7 +234,7 @@ describe("@kvist/react store unit tests", () => {
       expect(client.getQuerySnapshot("q", null)).toMatchObject({ data: "pinned", pinnedCommit: 3 });
       expect(client.getDevState().connectionState).toBe("open");
       client.setTimeTravel(null);
-      expect(second.sent.at(-1)).toEqual({ type: "set_time_travel", commitId: null });
+      expect(second.sent.at(-1)).toMatchObject({ type: "set_time_travel", commitId: null });
       client.close();
     });
 
@@ -255,7 +255,17 @@ describe("@kvist/react store unit tests", () => {
       client.close();
     });
 
-    it("asks again for a view that the server had not shown yet", async () => {
+    const devState = (answered: Record<string, unknown>, branch: string, pinnedCommit: number | null) => ({
+      type: "dev_state",
+      requestId: answered.requestId,
+      branch,
+      pinnedCommit,
+      headCommit: 5,
+      commits: [],
+      branches: [],
+    });
+
+    it("asks again for the views that the server has not answered", async () => {
       const { client, first, drop, views } = setup();
       first.receive(batch("pinned", { commitId: 3, pinnedCommit: 3 }));
       client.setTimeTravel(null);
@@ -263,26 +273,67 @@ describe("@kvist/react store unit tests", () => {
       client.setBranch("side");
       client.setTimeTravel(4);
       second.openNow();
-      expect(views(second)).toEqual([
+      expect(views(second)).toMatchObject([
+        { type: "set_time_travel", commitId: 3 },
         { type: "set_branch", branch: "side" },
         { type: "set_time_travel", commitId: 4 },
       ]);
-      client.setTimeTravel(null);
-      client.setBranch("main");
+      // The queries load after that, so only in the last view.
+      expect(second.sent.at(-1)!.type).toBe("subscribe");
+
+      second.receive(devState(views(second)[1]!, "side", null));
       const third = await drop();
       third.openNow();
-      expect(views(third)).toEqual([]);
+      expect(views(third)).toMatchObject([
+        { type: "set_branch", branch: "side" },
+        { type: "set_time_travel", commitId: 4 },
+      ]);
+      third.receive(devState(views(third)[1]!, "side", 4));
+      const fourth = await drop();
+      fourth.openNow();
+      const restored = [
+        { type: "set_branch", branch: "side" },
+        { type: "set_time_travel", commitId: 4 },
+      ];
+      expect(views(fourth)).toMatchObject(restored);
+
+      // The connection drops again when only the branch is back. Queries see branch and pin change
+      // together.
+      const seen: unknown[] = [];
+      client.subscribeQuery("q", null, () => {
+        const { branch, pinnedCommit } = client.getQuerySnapshot("q", null);
+        seen.push([branch, pinnedCommit]);
+      });
+      fourth.receive(devState({}, "main", null));
+      fourth.receive(devState({}, "side", null));
+      expect(seen).toEqual([["main", null], ["side", null]]);
+      const fifth = await drop();
+      fifth.openNow();
+      expect(views(fifth)).toMatchObject(restored);
       client.close();
     });
 
-    it("keeps the view it shows if the server refused another one", async () => {
+    it("does not ask again for a view that the server refused", async () => {
       const { client, first, drop, views } = setup();
       first.receive(batch("pinned", { commitId: 3, pinnedCommit: 3 }));
-      client.setTimeTravel(999);
-      first.receive({ type: "error", message: "commit not found" });
+      client.setTimeTravel(4);
+      first.receive({ type: "error", message: "Unknown live query" });
       const second = await drop();
       second.openNow();
-      expect(views(second)).toEqual([{ type: "set_time_travel", commitId: 3 }]);
+      expect(views(second).at(-1)).toMatchObject({ type: "set_time_travel", commitId: 4 });
+      second.receive({ type: "error", requestId: views(second).at(-1)!.requestId, message: "no commit" });
+      const third = await drop();
+      third.openNow();
+      expect(views(third)).toMatchObject([{ type: "set_time_travel", commitId: 3 }]);
+      client.close();
+    });
+
+    it("opens one socket if `open()` comes before the reconnect", async () => {
+      const { client, first } = setup();
+      first.close();
+      client.open();
+      await Bun.sleep(350);
+      expect(MockWebSocket.instances).toHaveLength(2);
       client.close();
     });
   });

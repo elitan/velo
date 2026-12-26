@@ -73,6 +73,8 @@ export interface LiveSubscriber {
 interface SubscriberBinding {
   subscriber: LiveSubscriber;
   subKey: string;
+  /** The newest result this page got, or nothing if it still loads. */
+  sent?: { state: EvaluatedState; commitId: number };
 }
 
 interface EvaluatedState extends SharedResult {
@@ -374,7 +376,9 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
   /** A later branch with the same name must not be served results from this one. */
   private forgetResults(branch: string): void {
     for (const sub of this.sharedSubs.values()) {
-      if (sub.branch === branch) sub.lastState = undefined;
+      if (sub.branch !== branch) continue;
+      sub.lastState = undefined;
+      for (const binding of sub.bindings.values()) binding.sent = undefined;
     }
   }
 
@@ -538,10 +542,8 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       this.metrics.activeSharedSubscriptions = this.sharedSubs.size;
     }
 
-    shared.bindings.set(bindingKey, {
-      subscriber: params.subscriber,
-      subKey: params.subKey,
-    });
+    const binding: SubscriberBinding = { subscriber: params.subscriber, subKey: params.subKey };
+    shared.bindings.set(bindingKey, binding);
 
     const cleanupBinding = async () => {
       const cur = this.sharedSubs.get(dedupKey);
@@ -633,6 +635,12 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       throw err;
     }
 
+    // An update can overtake the first load. At the same commit, the update has the newer data:
+    // it ran because of `invalidateTag`.
+    if (binding.sent?.commitId === state.commitId) state = binding.sent.state;
+    else if (!binding.sent || binding.sent.commitId < state.commitId) {
+      binding.sent = { state, commitId: state.commitId };
+    }
     const patch = this.makePatch(shared, params.subKey, state);
 
     return { commitId: state.commitId, patch, unsubscribe: cleanupBinding };
@@ -777,7 +785,9 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       const s = this.byKvistSubId.get(id);
       if (s && s.pinnedCommit === null) {
         // Monotonic commit watermark: never rewind a live subscription to an older CommitId!
-        if (s.lastState && commitId <= s.lastState.commitId) continue;
+        // `lastState` can be newer than what a page has: another page may have loaded it.
+        const upToDate = [...s.bindings.values()].every((b) => b.sent && commitId <= b.sent.commitId);
+        if (upToDate) continue;
         affected.push(s);
       }
     }
@@ -793,7 +803,8 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     const head = await this.currentCommit(state.name);
     const subs = this.liveSubs(state.name);
     // Resetting a branch can move it back to an older commit.
-    const seen = Math.max(state.highWater, ...subs.map((s) => s.lastState?.commitId ?? 0));
+    const sent = subs.flatMap((s) => [...s.bindings.values()].map((b) => b.sent?.commitId ?? 0));
+    const seen = Math.max(state.highWater, ...subs.map((s) => s.lastState?.commitId ?? 0), ...sent);
     state.highWater = head;
     if (subs.length === 0) return;
     this.metrics.resyncs += 1;
@@ -821,7 +832,6 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
 
     await Promise.allSettled(
       affected.map(async (shared) => {
-        const prevHash = shared.lastState?.hash;
         try {
           const { state: nextState, staleHead } = await this.evaluateSharedInner(
             shared,
@@ -836,20 +846,22 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
           }
           // Ensure every subscriber whose ReadSet was invalidated receives at least a commit
           // watermark frame (`patches: []`) so optimistic overlays for no-op mutations clear.
+          let changed = false;
           for (const binding of shared.bindings.values()) {
             let entry = perSubscriber.get(binding.subscriber.id);
             if (!entry) {
               entry = { subscriber: binding.subscriber, patches: [] };
               perSubscriber.set(binding.subscriber.id, entry);
             }
-            if (!rewound && prevHash !== undefined && nextState.hash === prevHash) {
-              continue;
-            }
+            const { sent } = binding;
+            // `invalidateTag` can be slower than a newer commit.
+            if (!rewound && sent && commitId < sent.commitId) continue;
+            binding.sent = { state: nextState, commitId };
+            if (!rewound && sent?.state.hash === nextState.hash) continue;
+            changed = true;
             entry.patches.push(this.makePatch(shared, binding.subKey, nextState));
           }
-          if (!rewound && prevHash !== undefined && nextState.hash === prevHash) {
-            this.metrics.suppressedNoOps += 1;
-          }
+          if (!changed) this.metrics.suppressedNoOps += 1;
         } catch (err) {
           this.onError(err instanceof Error ? err : new Error(String(err)));
         }

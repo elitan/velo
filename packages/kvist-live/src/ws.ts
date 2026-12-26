@@ -39,6 +39,10 @@ interface View {
   branch: string;
   pinnedCommit: number | null;
   subscriber: LiveSubscriber;
+  /** Newest live commit sent to the page. */
+  sentCommit: number;
+  /** Updates that came while the queries of this view still load. */
+  heldUpdate?: LiveCommitBatchMessage;
 }
 
 export type { SocketLike };
@@ -67,13 +71,9 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
   private readonly outbox: Outbox;
   private readonly auth: TAuth;
   private readonly allowDevTools: boolean;
-  /** The view that queries load in. */
   private view: View;
-  /** The view of the last results sent. Not `view` while that one loads, or if it could not load. */
-  private shown: View;
-  private viewLoads = false;
-  /** Updates for `view` from before all its queries had loaded. */
-  private heldUpdate: LiveCommitBatchMessage | undefined;
+  /** The view that replaces `view` as soon as all its queries have loaded. */
+  private nextView: View | undefined;
   private nextViewId = 1;
   private readonly subs = new Map<string, ActiveClientSub>();
   private closed = false;
@@ -95,7 +95,6 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
     this.auth = opts.auth;
     this.allowDevTools = opts.allowDevTools ?? false;
     this.view = this.newView(sanitizeIdent(opts.branch ?? engine.defaultBranch, "branch"), null);
-    this.shown = this.view;
   }
 
   private newView(branch: string, pinnedCommit: number | null): View {
@@ -107,34 +106,38 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
         sendBatch: (batch) => this.sendUpdate(view, batch),
         isClosed: () => this.closed,
       },
+      sentCommit: 0,
     };
     return view;
   }
 
   /** A commit changed results of `view`. */
   private sendUpdate(view: View, batch: LiveCommitBatchMessage): void {
-    if (view === this.view && this.viewLoads) {
+    if (view === this.nextView) {
       // The page would show this query in the new view, and the others still in the old one.
-      this.heldUpdate = this.heldUpdate ? mergeBatches(this.heldUpdate, batch) : batch;
-      return;
+      view.heldUpdate = view.heldUpdate ? mergeBatches(view.heldUpdate, batch) : batch;
+    } else if (view === this.view) {
+      this.sendBatch(batch);
     }
-    if (view === this.view) this.shown = view;
-    // The page left this view, so an update would bring it back.
-    if (view !== this.shown) return;
-    this.send(batch);
+    // Otherwise the page left this view, and an update would bring it back.
   }
 
-  /** Sends loaded results of `view`, which the page shows from now on. */
-  private sendLoaded(commitId: number, patches: LiveQueryPatch[]): void {
-    this.shown = this.view;
-    this.send({
+  private sendResults(commitId: number, patches: LiveQueryPatch[], rewound?: true): void {
+    this.sendBatch({
       type: "batch",
       branch: this.view.branch,
       commitId,
       timestampMs: Date.now(),
       pinnedCommit: this.view.pinnedCommit,
+      rewound,
       patches,
     });
+  }
+
+  private sendBatch(batch: LiveCommitBatchMessage): void {
+    const { view } = this;
+    view.sentCommit = batch.rewound ? batch.commitId : Math.max(view.sentCommit, batch.commitId);
+    this.send(batch);
   }
 
   private send(msg: ServerToClientMessage): void {
@@ -224,7 +227,7 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
             input: msg.input,
             unsubscribe,
           });
-          this.sendLoaded(commitId, [patch]);
+          this.sendResults(commitId, [patch]);
           break;
         }
 
@@ -240,7 +243,11 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
 
         case "set_time_travel": {
           if (!this.allowDevTools) {
-            this.send({ type: "error", message: "DevTools time-travel is disabled" });
+            this.send({
+              type: "error",
+              requestId: msg.requestId,
+              message: "DevTools time-travel is disabled",
+            });
             return;
           }
           const validatedCommit = sanitizeCommitId(msg.commitId);
@@ -248,20 +255,24 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
             await this.engine.assertCommit(this.view.branch, validatedCommit);
           }
           await this.switchView(this.view.branch, validatedCommit);
-          await this.pushDevState();
+          await this.pushDevState(undefined, msg.requestId);
           break;
         }
 
         case "set_branch": {
           if (!this.allowDevTools) {
-            this.send({ type: "error", message: "DevTools branch switching is disabled" });
+            this.send({
+              type: "error",
+              requestId: msg.requestId,
+              message: "DevTools branch switching is disabled",
+            });
             return;
           }
           const validatedBranch = sanitizeIdent(msg.branch, "branch");
           // Verify branch exists BEFORE mutating session branch state!
           await this.engine.openBranch(validatedBranch);
           await this.switchView(validatedBranch, null); // snap to head of the new branch
-          await this.pushDevState();
+          await this.pushDevState(undefined, msg.requestId);
           break;
         }
 
@@ -307,62 +318,75 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
     }
   }
 
+  /**
+   * Loads all queries of the page at the same `(branch, commit)` and sends them in one batch.
+   * The page keeps its old view, with updates, until then. It also keeps it if a query cannot load.
+   */
   private async switchView(branch: string, pinnedCommit: number | null): Promise<void> {
-    this.view = this.newView(branch, pinnedCommit);
-    this.viewLoads = true;
-    try {
-      await this.rebindAllSubscriptions();
-    } finally {
-      this.viewLoads = false;
-      const held = this.heldUpdate;
-      this.heldUpdate = undefined;
-      if (held) this.sendUpdate(this.view, held);
-    }
-  }
-
-  /** Re-evaluates all active hooks on this tab at the EXACT same `(branch, targetCommit)` in ONE atomic batch! */
-  private async rebindAllSubscriptions(): Promise<void> {
-    const { branch, pinnedCommit, subscriber } = this.view;
+    const old = this.view;
+    const next = this.newView(branch, pinnedCommit);
+    this.nextView = next;
     const entries = [...this.subs.values()];
-    if (entries.length === 0) {
-      this.shown = this.view;
+    const loaded = new Array<{ patch: LiveQueryPatch; unsubscribe: () => Promise<void> }>();
+    let commitId = pinnedCommit ?? 0;
+    let failure: { err: unknown } | undefined;
+    // The branch was reset if its head is older than what the page has. A commit that is sent from
+    // now on says nothing about that.
+    const { sentCommit } = old;
+    try {
+      if (pinnedCommit === null && entries.length > 0) {
+        commitId = await this.engine.currentCommit(branch);
+      }
+      await this.forEachSlot(entries, async (entry, i) => {
+        if (this.closed || failure) return;
+        try {
+          loaded[i] = await this.engine.subscribe({
+            subscriber: next.subscriber,
+            subKey: entry.subKey,
+            queryName: entry.queryName,
+            input: entry.input,
+            auth: this.auth,
+            branch,
+            pinnedCommit,
+            snapshotCommit: commitId,
+          });
+        } catch (err) {
+          failure ??= { err };
+        }
+      });
+    } catch (err) {
+      failure = { err };
+    }
+    this.nextView = undefined;
+
+    if (failure || this.closed) {
+      await this.forEachSlot(Object.values(loaded), (query) => query.unsubscribe());
+      if (failure) throw failure.err;
       return;
     }
 
-    const targetCommit = pinnedCommit ?? (await this.engine.currentCommit(branch));
-
-    const patches = new Array<LiveQueryPatch>(entries.length);
-    let failure: { err: unknown } | undefined;
-    await Promise.all(
-      entries.map((entry, i) =>
-        this.withLoadSlot(async () => {
-          if (this.closed || failure) return;
-          try {
-            await entry.unsubscribe();
-            const { patch, unsubscribe } = await this.engine.subscribe({
-              subscriber,
-              subKey: entry.subKey,
-              queryName: entry.queryName,
-              input: entry.input,
-              auth: this.auth,
-              branch,
-              pinnedCommit,
-              snapshotCommit: targetCommit,
-            });
-            entry.unsubscribe = unsubscribe;
-            patches[i] = patch;
-          } catch (err) {
-            failure ??= { err };
-          }
-        }),
-      ),
-    );
-    if (failure) throw failure.err;
-
-    if (!this.closed) this.sendLoaded(targetCommit, patches);
+    this.view = next;
+    const leave = entries.map((entry) => entry.unsubscribe);
+    entries.forEach((entry, i) => (entry.unsubscribe = loaded[i]!.unsubscribe));
+    if (entries.length > 0) {
+      const sameHistory =
+        old.branch === branch && old.pinnedCommit === null && pinnedCommit === null;
+      const rewound = (sameHistory && commitId < sentCommit) || undefined;
+      this.sendResults(commitId, loaded.map((query) => query.patch), rewound);
+    }
+    if (next.heldUpdate) this.sendBatch(next.heldUpdate);
+    next.heldUpdate = undefined;
+    await this.forEachSlot(leave, (unsubscribe) => unsubscribe());
   }
 
-  private async pushDevState(limit = 50): Promise<void> {
+  private async forEachSlot<T>(
+    items: T[],
+    job: (item: T, i: number) => Promise<void>,
+  ): Promise<void> {
+    await Promise.all(items.map((item, i) => this.withLoadSlot(() => job(item, i))));
+  }
+
+  private async pushDevState(limit = 50, requestId?: string): Promise<void> {
     const { branch, pinnedCommit } = this.view;
     const [headCommit, commits, branches] = await Promise.all([
       this.engine.currentCommit(branch),
@@ -371,6 +395,7 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
     ]);
     this.send({
       type: "dev_state",
+      requestId,
       branch,
       pinnedCommit,
       headCommit,

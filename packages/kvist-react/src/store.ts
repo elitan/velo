@@ -64,10 +64,7 @@ interface ActiveSubEntry {
   cachedSnapshot?: QuerySnapshot<unknown>;
 }
 
-interface RequestedView {
-  branch: string;
-  pinnedCommit: number | null;
-}
+type ViewRequest = Extract<ClientToServerMessage, { type: "set_branch" | "set_time_travel" }>;
 
 export interface WebSocketConstructorLike {
   new (url: string): {
@@ -128,8 +125,8 @@ export class KvistLiveClient {
   private connectionState: "connecting" | "open" | "closed" = "connecting";
   private branch = "main";
   private pinnedCommit: number | null = null;
-  /** The view the page asked for last. The server may not show it yet, or not have received it. */
-  private requestedView: RequestedView | null = null;
+  /** What the server has not answered yet: at most a branch switch and a time travel after it. */
+  private viewRequests: ViewRequest[] = [];
   private headCommit = 0;
   private serverCommitId = 0;
   private commits: KvistCommitInfo[] = [];
@@ -162,6 +159,9 @@ export class KvistLiveClient {
 
   private connect(): void {
     if (this.closed) return;
+    // `open()` can come before the timer. A second socket would never be closed.
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     this.connectionState = "connecting";
     this.notifyDev();
 
@@ -182,13 +182,13 @@ export class KvistLiveClient {
       this.dropConfirmedOverlays(Number.POSITIVE_INFINITY);
       for (const entry of this.subs.values()) entry.commitId = null;
       // Restore non-default branch & time-travel pin BEFORE re-subscribing!
-      const { branch, pinnedCommit } = this.nextView();
-      if (branch !== "main") {
-        this.sendRaw({ type: "set_branch", branch });
+      if (this.branch !== "main") {
+        this.sendRaw({ type: "set_branch", branch: this.branch });
       }
-      if (pinnedCommit !== null) {
-        this.sendRaw({ type: "set_time_travel", commitId: pinnedCommit });
-      }
+      const requests = this.viewRequests;
+      if (this.pinnedCommit !== null) this.setTimeTravel(this.pinnedCommit);
+      if (requests.length > 0) this.viewRequests = requests;
+      for (const request of requests) this.sendRaw(request);
       // Re-subscribe all active queries on reconnect
       for (const entry of this.subs.values()) {
         this.sendRaw({
@@ -227,9 +227,19 @@ export class KvistLiveClient {
     };
   }
 
-  /** The view the page has once the server has answered everything. */
-  private nextView(): RequestedView {
-    return this.requestedView ?? { branch: this.branch, pinnedCommit: this.pinnedCommit };
+  /** Keeps the request until it is answered, so that a lost connection does not lose it. */
+  private requestView(request: ViewRequest): void {
+    const withId = { ...request, requestId: `view_${this.nextReqId++}` };
+    // A new branch starts live, and only the last commit on it matters.
+    const before = this.viewRequests.filter((r) => r.type === "set_branch");
+    this.viewRequests = request.type === "set_branch" ? [withId] : [...before, withId];
+    this.sendRaw(withId);
+  }
+
+  /** The server answers in order, so everything before `requestId` is done too. */
+  private viewAnswered(requestId: string): void {
+    const at = this.viewRequests.findIndex((r) => r.requestId === requestId);
+    if (at !== -1) this.viewRequests.splice(0, at + 1);
   }
 
   private scheduleReconnect(): void {
@@ -271,9 +281,7 @@ export class KvistLiveClient {
             this.pendingForks.delete(msg.requestId);
             p.reject(new Error(msg.message));
           }
-        } else {
-          // Maybe the server refused the view, so do not ask for it again after a reconnect.
-          this.requestedView = null;
+          this.viewAnswered(msg.requestId);
         }
         break;
       }
@@ -366,11 +374,14 @@ export class KvistLiveClient {
   }
 
   private applyDevState(msg: LiveDevStateMessage): void {
-    if (msg.branch !== this.branch) this.enterBranch(msg.branch);
+    if (msg.requestId) this.viewAnswered(msg.requestId);
+    const branchChanged = msg.branch !== this.branch;
+    if (branchChanged) this.enterBranch(msg.branch);
     this.pinnedCommit = msg.pinnedCommit;
     this.headCommit = msg.headCommit;
     this.commits = msg.commits;
     this.branches = msg.branches;
+    if (branchChanged) for (const key of this.subs.keys()) this.notifySub(key);
     this.notifyDev();
   }
 
@@ -538,14 +549,12 @@ export class KvistLiveClient {
 
   /** Scrub all live queries on this tab to `commitId` (or `null` to return to live head). */
   setTimeTravel(commitId: number | null): void {
-    this.requestedView = { branch: this.nextView().branch, pinnedCommit: commitId };
-    this.sendRaw({ type: "set_time_travel", commitId });
+    this.requestView({ type: "set_time_travel", commitId });
   }
 
   /** Switch all live queries on this tab to another KvistDB CoW branch! */
   setBranch(branch: string): void {
-    this.requestedView = { branch, pinnedCommit: null };
-    this.sendRaw({ type: "set_branch", branch });
+    this.requestView({ type: "set_branch", branch });
   }
 
   /** Fork a brand-new CoW branch at `commitId` (e.g. from the time-travel scrubber). */

@@ -67,6 +67,8 @@ export interface LiveCommitBatchMessage {
 
 export interface LiveDevStateMessage {
   type: "dev_state";
+  /** Set if this answers a `set_time_travel` or `set_branch`. */
+  requestId?: string;
   branch: string;
   pinnedCommit: number | null;
   headCommit: number;
@@ -106,10 +108,12 @@ export type ClientToServerMessage =
     }
   | {
       type: "set_time_travel";
+      requestId?: string;
       commitId: number | null;
     }
   | {
       type: "set_branch";
+      requestId?: string;
       branch: string;
     }
   | {

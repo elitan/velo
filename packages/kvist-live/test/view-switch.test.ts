@@ -22,15 +22,15 @@ interface Result {
  * back one run of a query with `hold()`, and so decides what finishes first.
  */
 async function openPage() {
-  const db = { fail: false };
+  const db = { fail: false, head: 7 };
   const runner: TransactionRunner<{ at: number }> = {
     maxConnections: 20,
     execRaw: async (sql) => {
       if (db.fail) throw new Error("database is gone");
-      return sql.includes("kvist_current_commit") ? [{ cid: 7 }] : [];
+      return sql.includes("kvist_current_commit") ? [{ cid: db.head }] : [];
     },
     runInTransaction: (fn) => {
-      const trx = { at: 7 };
+      const trx = { at: db.head };
       const execRaw = async (sql: string) => {
         const pin = /as_of_commit = (\d+)/.exec(sql);
         if (pin) trx.at = Number(pin[1]);
@@ -66,7 +66,7 @@ async function openPage() {
     engine.defineQuery(name, async ({ trx, branch, dependsOn }): Promise<Result> => {
       dependsOn(name);
       dependsOn("both");
-      const result = { branch, at: trx.at === 7 ? null : trx.at, version: state.version };
+      const result = { branch, at: trx.at === db.head ? null : trx.at, version: state.version };
       const i = holds.findIndex((h) => h.name === name);
       if (i !== -1) {
         const [held] = holds.splice(i, 1);
@@ -218,8 +218,7 @@ describe("an update while the page loads another view", () => {
       const page = await openPage();
       start(page.client);
       await page.settled();
-      const before = page.batches().length;
-      const old = page.shown();
+      const { pinnedCommit } = page.shown();
 
       const { reached, release } = page.hold("b");
       go(page.client);
@@ -228,8 +227,13 @@ describe("an update while the page loads another view", () => {
       page.state.version = 2;
       await page.engine.invalidateTag("a");
       // "a" would already be in the new view, and "b" still in the old one.
-      expect(page.shown()).toEqual(old);
+      const old = page.shown();
+      expect(old).toMatchObject({ branch: "main", pinnedCommit });
+      for (const result of [old.a, old.b]) {
+        expect(result).toMatchObject({ branch: "main", at: pinnedCommit });
+      }
 
+      const before = page.batches().length;
       release();
       await page.settled();
       const [first, second] = page.batches().slice(before);
@@ -243,22 +247,191 @@ describe("an update while the page loads another view", () => {
     });
   }
 
-  it("still reaches the page if the other view cannot load", async () => {
-    const page = await openPage();
-    page.client.setTimeTravel(null);
-    await page.settled();
-    page.db.fail = true;
-    page.client.setTimeTravel(null);
-    await page.settled();
-    page.db.fail = false;
-    page.state.version = 2;
-    await page.engine.invalidateTag("both");
-    expect(page.shown()).toEqual(view("main", null, 2));
+  it("still reaches every query if one of them cannot load in the other view", async () => {
+    for (const go of [
+      (c: KvistLiveClient) => c.setBranch("side"),
+      (c: KvistLiveClient) => c.setTimeTravel(null),
+    ]) {
+      const page = await openPage();
+      const { reached, release } = page.hold("b");
+      go(page.client);
+      await reached;
+      await flush();
+      await page.engine.invalidateTag("a");
+      page.db.fail = true;
+      release();
+      await page.settled();
+      page.db.fail = false;
+      expect(page.engine.metrics.activeSharedSubscriptions).toBe(2);
 
-    page.client.setTimeTravel(3);
-    await page.settled();
-    expect(page.shown()).toEqual(view("main", 3, 2));
-    page.client.close();
+      // Not even a query that loads later moves the page to the other view.
+      page.client.subscribeQuery("a", "new", () => {});
+      page.client.refreshDevState();
+      await page.settled();
+      page.state.version = 2;
+      await page.engine.invalidateTag("both");
+      expect(page.shown()).toEqual(view("main", null, 2));
+
+      page.client.setTimeTravel(3);
+      await page.settled();
+      expect(page.shown()).toEqual(view("main", 3, 2));
+      page.client.close();
+    }
+  });
+});
+
+it("shows the older data of a branch that was reset when the page loads it again", async () => {
+  const page = await openPage();
+  page.db.head = 3;
+  page.state.version = 2;
+  page.client.setTimeTravel(null);
+  await page.settled();
+  expect(page.shown()).toEqual(view("main", null, 2));
+  expect(page.client.getDevState().serverCommitId).toBe(3);
+  page.client.close();
+});
+
+it("sends a commit to everybody who shares a query, also if one page has loaded it already", async () => {
+  let head = 7;
+  let readSet = "";
+  const runner: TransactionRunner<null> = {
+    execRaw: async (sql, params) => {
+      if (sql.includes("kvist_register_read_set")) readSet = String(params![0]);
+      return sql.includes("kvist_current_commit") ? [{ cid: head }] : [];
+    },
+    runInTransaction: (fn) => fn({ trx: null, execRaw: runner.execRaw }),
+  };
+  const engine = createKvistLive<null, null>({ runner, connectionString: URL });
+  engine.defineQuery("head", async () => head, { shared: true });
+  const open = async (id: string, snapshotCommit?: number) => {
+    const got: LiveCommitBatchMessage[] = [];
+    const subscriber = { id, sendBatch: (batch: LiveCommitBatchMessage) => void got.push(batch) };
+    await engine.subscribe({ subscriber, subKey: id, queryName: "head", input: null, auth: null, snapshotCommit });
+    return got;
+  };
+  const first = await open("first");
+  head = 8;
+  // This page comes back to live data before the engine hears of commit 8.
+  const second = await open("second", 8);
+  const internals = engine as unknown as {
+    branch(name: string): Promise<unknown>;
+    handleReactiveNotification(state: unknown, event: object): Promise<void>;
+  };
+  const commit = async () =>
+    internals.handleReactiveNotification(await internals.branch("main"), {
+      branch: "main",
+      commit: head,
+      invalidated: [readSet],
+    });
+  await commit();
+  expect(first.map((b) => b.patches.map((p) => p.data))).toEqual([[8]]);
+  expect(second.map((b) => b.patches)).toEqual([[]]);
+  await commit();
+  expect(first).toHaveLength(1);
+});
+
+describe("what a subscriber without a page has got", () => {
+  /** Shared query "q" on an engine where the test decides the commit, the data and the order. */
+  const setup = async () => {
+    const db = { head: 7, value: "v1", readSet: "" };
+    const holds: Array<{ reached: () => void; release: Promise<void> }> = [];
+    const runner: TransactionRunner<null> = {
+      maxConnections: 20,
+      execRaw: async (sql, params) => {
+        if (sql.includes("kvist_register_read_set")) db.readSet = String(params![0]);
+        return sql.includes("kvist_current_commit") ? [{ cid: db.head }] : [];
+      },
+      runInTransaction: (fn) => fn({ trx: null, execRaw: runner.execRaw }),
+    };
+    const engine = createKvistLive<null, null>({ runner, connectionString: URL });
+    const query = async ({ dependsOn }: { dependsOn: (tag: string) => void }) => {
+      dependsOn("tag");
+      const { value } = db;
+      const held = holds.shift();
+      held?.reached();
+      await held?.release;
+      return value;
+    };
+    engine.defineQuery("q", query, { shared: true });
+    const internals = engine as unknown as {
+      branch(name: string): Promise<unknown>;
+      resync(state: unknown): Promise<void>;
+      handleReactiveNotification(state: unknown, event: object): Promise<void>;
+    };
+    const main = await internals.branch("main");
+    return {
+      db,
+      engine,
+      hold: () => {
+        const reached = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        holds.push({ reached: reached.resolve, release: release.promise });
+        return { reached: reached.promise, release: release.resolve };
+      },
+      subscribe: async (id: string, snapshotCommit?: number) => {
+        const updates: unknown[] = [];
+        const { patch, unsubscribe } = await engine.subscribe({
+          subscriber: {
+            id,
+            sendBatch: (batch) => void updates.push(...batch.patches.map((p) => p.data)),
+          },
+          subKey: id,
+          queryName: "q",
+          input: null,
+          auth: null,
+          snapshotCommit,
+        });
+        return { first: patch.data, updates, unsubscribe };
+      },
+      resync: () => internals.resync(main),
+      commit: (head: number, value: string) => {
+        Object.assign(db, { head, value });
+        const event = { branch: "main", commit: head, invalidated: [db.readSet] };
+        return internals.handleReactiveNotification(main, event);
+      },
+    };
+  };
+
+  it("follows a branch that was reset, also if another page loaded it first", async () => {
+    const { db, subscribe, resync, commit } = await setup();
+    db.head = 100;
+    const sub = await subscribe("sub");
+    Object.assign(db, { head: 3, value: "old" });
+    const page = await subscribe("page", 3);
+    await resync();
+    await page.unsubscribe();
+    await commit(4, "v4");
+    expect(sub.updates).toEqual(["old", "v4"]);
+  });
+
+  it("does not get the result of a tag update after that of a newer commit", async () => {
+    const { db, engine, hold, subscribe, commit } = await setup();
+    const sub = await subscribe("sub");
+    db.value = "v2";
+    const { reached, release } = hold();
+    const tagUpdate = engine.invalidateTag("tag");
+    await reached;
+    await commit(8, "v3");
+    release();
+    await tagUpdate;
+    await commit(9, "v3");
+    expect(sub.updates).toEqual(["v3"]);
+  });
+
+  it("gets the newest data if a tag update overtakes the first load", async () => {
+    const { db, engine, hold, subscribe } = await setup();
+    await subscribe("other");
+    const { reached, release } = hold();
+    const loads = subscribe("sub", 7);
+    await reached;
+    db.value = "v2";
+    await engine.invalidateTag("tag");
+    release();
+    const sub = await loads;
+    expect(sub.first).toBe("v2");
+    db.value = "v1";
+    await engine.invalidateTag("tag");
+    expect(sub.updates).toEqual(["v2", "v1"]);
   });
 });
 
