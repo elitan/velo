@@ -191,7 +191,7 @@ impl KvistDbManager {
         Ok(())
     }
 
-    /// Compute a Git-style schema diff between two KvistDB branches in O(delta).
+    /// Compute a Git-style schema diff between two KvistDB branches. Reads no table rows.
     pub fn compute_schema_diff(
         &self,
         project_id: &str,
@@ -200,7 +200,9 @@ impl KvistDbManager {
         database: &str,
     ) -> Result<crate::client::SchemaDiffResult> {
         let started = Instant::now();
-        let rows = self.sql_data_diff(project_id, base_branch, target_branch)?;
+        let store = self.get_or_open_store(project_id)?;
+        let rows = kvist_sql::compute_sql_schema_diff(&store, base_branch, target_branch)
+            .map_err(sql_err)?;
         Ok(schema_diff_result(
             rows,
             base_branch,
@@ -1223,15 +1225,14 @@ fn benchmark_steps(store: &KvistStore, tag: i64) -> Result<Vec<KvistDbBenchStep>
     Ok(steps)
 }
 
-/// Turn the schema part of a branch diff into a Git-style line diff.
+/// Turn the schema rows of a branch diff into a Git-style line diff.
 pub(crate) fn schema_diff_result(
-    rows: Vec<kvist_sql::SqlDiffRow>,
+    schema_diffs: Vec<kvist_sql::SqlDiffRow>,
     base_branch: &str,
     target_branch: &str,
     database: &str,
     started: Instant,
 ) -> crate::client::SchemaDiffResult {
-    let schema_diffs: Vec<_> = rows.into_iter().filter(|d| d.kind == "schema").collect();
     let mut added = 0usize;
     let mut removed = 0usize;
     let mut diff_lines = Vec::new();

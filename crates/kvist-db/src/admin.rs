@@ -859,7 +859,7 @@ impl AdminServer {
             BranchCommand::SchemaDiff { name, base } => {
                 let started = Instant::now();
                 let (name, base) = (self.find(name), self.find(base));
-                let rows = kvist_sql::compute_sql_diff(&self.store, &base, &name, None)
+                let rows = kvist_sql::compute_sql_schema_diff(&self.store, &base, &name)
                     .map_err(|e| e.to_string())?;
                 to_value(&schema_diff_result(rows, &base, &name, "postgres", started))
             }

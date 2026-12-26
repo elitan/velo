@@ -37,8 +37,8 @@ pub use executor::{
 pub use interrupt::{ClientWait, Interrupt, SESSION_TERMINATED};
 pub use interval::PgInterval;
 pub use merge::{
-    SqlDiffRow, SqlMergeConflict, SqlMergeReport, compute_sql_diff, preview_sql_merge,
-    sql_three_way_merge,
+    SqlDiffRow, SqlMergeConflict, SqlMergeReport, compute_sql_diff, compute_sql_schema_diff,
+    preview_sql_merge, sql_three_way_merge,
 };
 pub use numeric::PgNumeric;
 pub use parser::{parse_one, parse_sql};

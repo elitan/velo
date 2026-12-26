@@ -1775,17 +1775,59 @@ pub fn btree_verify(
     Ok(pages)
 }
 
-/// O(delta) structural diff between two CoW B+Tree roots.
-/// Skips any subtree where `PageId` or 128-bit `subtree_hash` matches!
+/// Keys from `start` (inclusive) to `end` (exclusive). `None` leaves that side open.
+#[derive(Clone, Copy, Default)]
+pub struct DiffRange<'a> {
+    pub start: Option<&'a [u8]>,
+    pub end: Option<&'a [u8]>,
+}
+
+impl DiffRange<'_> {
+    fn contains(&self, key: &[u8]) -> bool {
+        self.start.is_none_or(|s| key >= s) && self.end.is_none_or(|e| key < e)
+    }
+
+    /// Can a subtree with keys from `lo` (inclusive) to `hi` (exclusive) hold keys of this range?
+    fn overlaps(&self, lo: Option<&[u8]>, hi: Option<&[u8]>) -> bool {
+        (self.start.zip(hi)).is_none_or(|(s, hi)| s < hi)
+            && (self.end.zip(lo)).is_none_or(|(e, lo)| lo < e)
+    }
+
+    /// The children of `page` that can hold keys of this range, with the keys before and after
+    /// them. Bounds outside of this range are `None`.
+    fn children<'p>(&self, page: &'p Page) -> Vec<ChildRange<'p>> {
+        let n = page.entry_count();
+        (0..=n)
+            .map(|i| {
+                let lo = i.checked_sub(1).map(|i| page.internal_key(i));
+                let hi = (i < n).then(|| page.internal_key(i));
+                (lo, hi, page.internal_child_at(i))
+            })
+            .filter(|(lo, hi, _)| self.overlaps(*lo, *hi))
+            .map(|(lo, hi, child)| {
+                let lo = lo.filter(|lo| self.start.is_none_or(|s| *lo > s));
+                let hi = hi.filter(|hi| self.end.is_none_or(|e| *hi < e));
+                (lo, hi, child)
+            })
+            .collect()
+    }
+}
+
+type ChildRange<'p> = (Option<&'p [u8]>, Option<&'p [u8]>, PageId);
+
+/// O(delta) structural diff between two CoW B+Tree roots, limited to the keys in `range`.
+/// Skips any subtree outside `range`, or where `PageId` or 128-bit `subtree_hash` matches!
 pub fn btree_diff(
     io: &dyn StorageIo,
     cache: &PageCache,
     root_a: PageId,
     root_b: PageId,
+    range: DiffRange<'_>,
 ) -> Result<(Vec<DiffEntry>, DiffStats)> {
     let mut diff = Diff {
         io,
         cache,
+        range,
         a: DiffSide::default(),
         b: DiffSide::default(),
         stats: DiffStats {
@@ -1854,13 +1896,14 @@ struct DiffSide {
 struct Diff<'a> {
     io: &'a dyn StorageIo,
     cache: &'a PageCache,
+    range: DiffRange<'a>,
     a: DiffSide,
     b: DiffSide,
     stats: DiffStats,
 }
 
 impl Diff<'_> {
-    /// Add all rows of the tree at `pid` to one side.
+    /// Add all rows of the tree at `pid` that are in the range to one side.
     fn collect(&mut self, pid: PageId, side: impl Fn(&mut Self) -> &mut DiffSide) -> Result<()> {
         let mut todo = vec![pid];
         while let Some(pid) = todo.pop() {
@@ -1875,12 +1918,19 @@ impl Diff<'_> {
             match page.kind() {
                 PageKind::Leaf => {
                     for (k, v) in page.leaf_entries_owned() {
-                        let val = resolve_leaf_value_owned(self.io, self.cache, v)?;
-                        side(self).rows.insert(k, val);
+                        if self.range.contains(&k) {
+                            let val = resolve_leaf_value_owned(self.io, self.cache, v)?;
+                            side(self).rows.insert(k, val);
+                        }
                     }
                 }
                 PageKind::Internal => {
-                    todo.extend((0..=page.entry_count()).map(|i| page.internal_child_at(i)));
+                    todo.extend(
+                        self.range
+                            .children(&page)
+                            .into_iter()
+                            .map(|(.., child)| child),
+                    );
                 }
                 other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
             }
@@ -1924,19 +1974,7 @@ impl Diff<'_> {
             return Err(corrupt(pid_a, "a tree uses the same page twice"));
         }
 
-        /// The keys before and after a child, and the child.
-        type ChildRange<'p> = (Option<&'p [u8]>, Option<&'p [u8]>, PageId);
-        fn children(page: &Page) -> Vec<ChildRange<'_>> {
-            let n = page.entry_count();
-            (0..=n)
-                .map(|i| {
-                    let lo = i.checked_sub(1).map(|i| page.internal_key(i));
-                    let hi = (i < n).then(|| page.internal_key(i));
-                    (lo, hi, page.internal_child_at(i))
-                })
-                .collect()
-        }
-        let (ca, cb) = (children(&pa), children(&pb));
+        let (ca, cb) = (self.range.children(&pa), self.range.children(&pb));
         let (mut ia, mut ib) = (0, 0);
         while ia < ca.len() && ib < cb.len() {
             let ((lo_a, hi_a, child_a), (lo_b, hi_b, child_b)) = (ca[ia], cb[ib]);
@@ -1974,8 +2012,20 @@ pub fn btree_three_way_merge(
     source_root: PageId,
     strategy: MergeStrategy,
 ) -> Result<MergeOutcome> {
-    let (diff_target, _) = btree_diff(alloc.io, alloc.cache, base_root, target_root)?;
-    let (diff_source, _) = btree_diff(alloc.io, alloc.cache, base_root, source_root)?;
+    let (diff_target, _) = btree_diff(
+        alloc.io,
+        alloc.cache,
+        base_root,
+        target_root,
+        DiffRange::default(),
+    )?;
+    let (diff_source, _) = btree_diff(
+        alloc.io,
+        alloc.cache,
+        base_root,
+        source_root,
+        DiffRange::default(),
+    )?;
 
     type ChangePair = (Option<Vec<u8>>, Option<Vec<u8>>);
     let mut target_changes: BTreeMap<Vec<u8>, ChangePair> = BTreeMap::new();

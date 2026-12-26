@@ -11,7 +11,7 @@ use std::time::Duration;
 use parking_lot::{Mutex, ReentrantMutex, RwLock, RwLockReadGuard};
 
 use crate::btree::{
-    BTreeCursor, DiffEntry, DiffStats, MergeConflict, PageAlloc, btree_bulk_put_sorted,
+    BTreeCursor, DiffEntry, DiffRange, DiffStats, MergeConflict, PageAlloc, btree_bulk_put_sorted,
     btree_collect_range_subtrees, btree_delete, btree_diff, btree_estimate_range,
     btree_flatten_if_high, btree_for_each_range, btree_get, btree_get_with, btree_put,
     btree_range_limit, btree_three_way_merge, btree_verify, collect_reachable_pages,
@@ -2691,23 +2691,34 @@ impl KvistStore {
         branch_a: &str,
         branch_b: &str,
     ) -> Result<(Vec<DiffEntry>, DiffStats)> {
-        self.diff_snapshots(&self.read_branch(branch_a)?, &self.read_branch(branch_b)?)
+        self.diff_snapshots(
+            &self.read_branch(branch_a)?,
+            &self.read_branch(branch_b)?,
+            DiffRange::default(),
+        )
     }
 
     pub fn diff_commits(&self, a: CommitId, b: CommitId) -> Result<(Vec<DiffEntry>, DiffStats)> {
-        self.diff_snapshots(&self.read_commit(a)?, &self.read_commit(b)?)
+        self.diff_snapshots(
+            &self.read_commit(a)?,
+            &self.read_commit(b)?,
+            DiffRange::default(),
+        )
     }
 
-    fn diff_snapshots(
+    /// The keys in `range` that differ. Reads only the parts of both trees that can hold them.
+    pub fn diff_snapshots(
         &self,
         a: &ReadSnapshot,
         b: &ReadSnapshot,
+        range: DiffRange<'_>,
     ) -> Result<(Vec<DiffEntry>, DiffStats)> {
         btree_diff(
             &*self.shared.data_io,
             &self.shared.cache,
             a.root_page,
             b.root_page,
+            range,
         )
     }
 
@@ -2735,8 +2746,8 @@ impl KvistStore {
             )
         };
 
-        let (diff_tgt, _) = self.diff_snapshots(&base, &tgt)?;
-        let (diff_src, _) = self.diff_snapshots(&base, &src)?;
+        let (diff_tgt, _) = self.diff_snapshots(&base, &tgt, DiffRange::default())?;
+        let (diff_src, _) = self.diff_snapshots(&base, &src, DiffRange::default())?;
 
         let mut tgt_map = HashMap::new();
         for d in diff_tgt {
