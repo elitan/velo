@@ -50,7 +50,8 @@ cargo run --release -p kvist-db --example official_pgbench_and_tpch
 # which makes it slow: allow more than 20 minutes and 5 GB of memory
 cargo test --release -p kvist-store dst_one_million_ops -- --ignored --nocapture
 
-# Isolation tests and the PostgreSQL comparison
+# Isolation tests and the PostgreSQL comparison, which is skipped without
+# initdb and pg_ctl on your PATH
 cargo test -p kvist-db
 
 # sqllogictest (put the test files in .refs/sqllogictest/test first)
