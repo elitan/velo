@@ -19,7 +19,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { formatAge, formatDateTime, previewSlug } from "@/lib/format";
-import { offsetLabel, toUtcIso, toWallInput, zoneName } from "@/lib/timezone";
+import { offsetLabel, toWallInput, zoneName } from "@/lib/timezone";
 import { ConfirmDialog, FormError } from "./confirm-dialog";
 import { useOpenDialog } from "./dialogs";
 import { StatusDot } from "./status";
@@ -125,6 +125,7 @@ export function RestoreInPlaceDialog({ source, open, onOpenChange }: Props) {
 
   const target = branches.find((b) => b.branch.id === targetId);
   const targetSlug = target?.branch.slug ?? "the branch";
+  const isProtected = target?.branch.protected ?? false;
   const isForeign = target !== undefined && target.branch.id !== origin?.branch.id;
   const { zone } = useTimeZone();
   const when = formatDateTime(sourceTime(source), zone);
@@ -143,6 +144,7 @@ export function RestoreInPlaceDialog({ source, open, onOpenChange }: Props) {
       confirmLabel={`Restore ${targetSlug}`}
       pendingLabel="Restoring…"
       destructive
+      blocked={isProtected}
       pending={isPending}
       error={error}
       onConfirm={() => run({ mode: "restore_in_place", targetBranchId: targetId })}
@@ -163,6 +165,11 @@ export function RestoreInPlaceDialog({ source, open, onOpenChange }: Props) {
             ))}
           </SelectContent>
         </Select>
+        {isProtected ? (
+          <p role="status" className="text-xs text-warn">
+            {targetSlug} is protected. Unprotect it in its menu first, or recover to a new branch.
+          </p>
+        ) : null}
         {isForeign ? (
           <p role="status" className="text-xs text-warn">
             This data comes from {originSlug}. It replaces everything on {targetSlug}.
@@ -207,6 +214,12 @@ function SourceSummary({ source }: { source: RecoverySource }) {
           <dd className="truncate font-mono">{source.backup.name}</dd>
         </>
       ) : null}
+      {source.kind === "pitr" && source.commitId !== undefined ? (
+        <>
+          <dt className="text-muted-foreground">Commit</dt>
+          <dd className="font-mono">#{source.commitId}</dd>
+        </>
+      ) : null}
       <dt className="text-muted-foreground">Data from</dt>
       <dd>
         {formatDateTime(iso, zone)}{" "}
@@ -220,7 +233,7 @@ function SourceSummary({ source }: { source: RecoverySource }) {
         )}
       </dd>
       <dt className="text-muted-foreground">Exact UTC</dt>
-      <dd className="font-mono">{toUtcIso(secs)}</dd>
+      <dd className="font-mono">{new Date(iso).toISOString().replace(".000Z", "Z")}</dd>
     </dl>
   );
 }

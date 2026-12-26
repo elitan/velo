@@ -1,15 +1,23 @@
 import { useMemo, useState } from "react";
-import { SquareTerminalIcon } from "lucide-react";
+import { GitBranchPlusIcon, HistoryIcon, SquareTerminalIcon } from "lucide-react";
 import { api, navigate, type BranchView, type DagCommitView } from "northstack";
 import { Button } from "@/components/ui/button";
-import { historyOf, layoutCommits, type GraphEdge } from "@/lib/commit-graph";
+import {
+  branchesWith,
+  historyOf,
+  isRestorePoint,
+  layoutCommits,
+  type GraphEdge,
+} from "@/lib/commit-graph";
 import { formatDateTime } from "@/lib/format";
 import { quoteIdent } from "@/lib/sql";
 import { cn } from "@/lib/utils";
 import { CopyButton } from "./copy-button";
+import { useOpenDialog } from "./dialogs";
 import { draftSql } from "./sql-session";
 import { TimeAgo } from "./time";
-import { useAllBranches } from "./use-active-project";
+import { useProjectBranches } from "./use-active-project";
+import { useTimeZone } from "./use-time-zone";
 
 const ROW_H = 40;
 const LANE_W = 16;
@@ -23,9 +31,7 @@ const y = (row: number) => row * ROW_H + ROW_H / 2;
 export function CommitGraph({ view }: { view: BranchView }) {
   const { branch } = view;
   const { commits } = api.branches.commitDag.useQuery({ projectId: branch.projectId });
-  const rootSlug = useAllBranches().find(
-    (b) => b.branch.projectId === branch.projectId && b.branch.isRoot,
-  )?.branch.slug;
+  const rootSlug = useProjectBranches(branch.projectId).find((b) => b.branch.isRoot)?.branch.slug;
   const [showAll, setShowAll] = useState(false);
   const [selectedId, setSelectedId] = useState<number | null>(null);
 
@@ -76,7 +82,7 @@ export function CommitGraph({ view }: { view: BranchView }) {
                 cy={y(row)}
                 r={commit.id === selected?.id ? 5 : 4}
                 strokeWidth={2}
-                // Merges are hollow.
+                // Kvist no longer merges. Old commits that did are hollow.
                 className={cn(
                   "stroke-current",
                   commit.secondParent === null ? "fill-current" : "fill-card",
@@ -137,7 +143,8 @@ export function CommitGraph({ view }: { view: BranchView }) {
         <CommitDetail
           commit={selected}
           view={view}
-          isInHistory={history.has(selected.id)}
+          commits={commits}
+          history={history}
           onSelect={select}
         />
       ) : null}
@@ -145,7 +152,7 @@ export function CommitGraph({ view }: { view: BranchView }) {
   );
 }
 
-/** Straight down its own lane, with one bend: at the end for a fork, at the start for a merge. */
+/** Straight down its own lane, with one bend: at the end for a fork, at the start for an old merge. */
 function edgePath({ from, to, isMerge }: GraphEdge, rowCount: number): string {
   const x0 = x(from.lane);
   const y0 = y(from.row);
@@ -173,14 +180,29 @@ function tableIn(message: string): string | undefined {
 function CommitDetail({
   commit,
   view: { branch },
-  isInHistory,
+  commits,
+  history,
   onSelect,
 }: {
   commit: DagCommitView;
   view: BranchView;
-  isInHistory: boolean;
+  commits: DagCommitView[];
+  history: Set<number>;
   onSelect: (id: number) => void;
 }) {
+  const openDialog = useOpenDialog();
+  const isInHistory = history.has(commit.id);
+  const { zone } = useTimeZone();
+  const { pitrEnabled, pitrEarliestAt } = api.backups.status.useQuery({
+    projectId: branch.projectId,
+  });
+  // Point-in-time recovery follows the root branch, as far back as the server allows.
+  const canRestore =
+    branch.isRoot &&
+    pitrEnabled &&
+    pitrEarliestAt !== null &&
+    commit.timestampMs >= Date.parse(pitrEarliestAt) &&
+    isRestorePoint(commits, branch.slug, commit);
   const parents = [commit.parent, commit.secondParent].filter((id) => id !== null);
   const iso = toIso(commit);
   const table = tableIn(commit.message);
@@ -199,8 +221,8 @@ function CommitDetail({
         </div>
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-muted-foreground [&_dd]:text-foreground">
           <dt>Written</dt>
-          <dd className="tabular-nums">{formatDateTime(iso)}</dd>
-          <dt>{parents.length > 1 ? "Merges" : "After"}</dt>
+          <dd className="tabular-nums">{formatDateTime(iso, zone)}</dd>
+          <dt>After</dt>
           <dd className="flex gap-2">
             {parents.length === 0
               ? "Nothing, this is the first"
@@ -216,6 +238,44 @@ function CommitDetail({
                 ))}
           </dd>
         </dl>
+        {isInHistory ? (
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              onClick={() =>
+                openDialog({
+                  kind: "create-branch",
+                  projectId: branch.projectId,
+                  parentId: branch.id,
+                  commit,
+                })
+              }
+            >
+              <GitBranchPlusIcon />
+              Branch from here
+            </Button>
+            {canRestore ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  openDialog({
+                    kind: "restore-in-place",
+                    source: {
+                      kind: "pitr",
+                      projectId: branch.projectId,
+                      targetTime: iso,
+                      commitId: commit.id,
+                    },
+                  })
+                }
+              >
+                <HistoryIcon />
+                Restore {branch.slug}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
         {isInHistory ? (
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between">
@@ -239,11 +299,38 @@ function CommitDetail({
             </Button>
           </div>
         ) : (
-          <p className="text-muted-foreground">
-            Not part of {branch.slug}. Open the branch it belongs to if you want to query it.
-          </p>
+          <OtherBranch commits={commits} commit={commit} branch={branch} />
         )}
       </div>
     </aside>
+  );
+}
+
+/** Leads to a branch that has the commit, since only that one can use it. */
+function OtherBranch({
+  commits,
+  commit,
+  branch,
+}: {
+  commits: DagCommitView[];
+  commit: DagCommitView;
+  branch: BranchView["branch"];
+}) {
+  const branches = useProjectBranches(branch.projectId);
+  const slugs = branchesWith(commits, commit.id);
+  const owner = branches.find((b) => slugs.includes(b.branch.slug))?.branch;
+  return (
+    <div className="flex flex-col items-start gap-2">
+      <p className="text-muted-foreground">
+        {owner
+          ? `Not part of ${branch.slug}. Open ${owner.slug} to branch from it or query it.`
+          : "No branch builds on this commit now. Its branch was deleted, or went back to before it. If a restore did that, the pre-restore snapshot still has this data."}
+      </p>
+      {owner ? (
+        <Button variant="outline" size="sm" asChild>
+          <a href={`/branches/${owner.id}?tab=history`}>Open {owner.slug}</a>
+        </Button>
+      ) : null}
+    </div>
   );
 }

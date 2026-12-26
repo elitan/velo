@@ -2,6 +2,7 @@ import { CameraIcon, ClockIcon, GitBranchPlusIcon, PlayIcon } from "lucide-react
 import type { BranchView } from "northstack";
 import { Button } from "@/components/ui/button";
 import { formatDateTime, formatDuration } from "@/lib/format";
+import { cn } from "@/lib/utils";
 import { BranchMenu, ProtectedBadge, StandbyBolt } from "./branch-tree";
 import { CopyButton } from "./copy-button";
 import { useOpenDialog } from "./dialogs";
@@ -61,10 +62,18 @@ function Lineage({ view }: { view: BranchView }) {
         <p>Parent branch deleted</p>
       )}
       <Button
-        variant="ghost"
+        variant={secsLeft === null ? "ghost" : "outline"}
         size="xs"
-        className="font-normal text-muted-foreground tabular-nums"
-        title={branch.expiresAt ? formatDateTime(branch.expiresAt) : undefined}
+        className={cn(
+          "font-normal text-muted-foreground tabular-nums",
+          secsLeft !== null && "rounded-full",
+          secsLeft !== null && secsLeft < 3600 && "border-warn/30 text-warn",
+        )}
+        title={
+          branch.expiresAt
+            ? `Deletes itself ${formatDateTime(branch.expiresAt)}. Click to change.`
+            : undefined
+        }
         onClick={() => openDialog({ kind: "expiry", view })}
       >
         <ClockIcon />

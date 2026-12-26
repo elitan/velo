@@ -79,6 +79,7 @@ const EVENTS: Record<EventKind, { label: string; icon: LucideIcon; tone: Tone }>
   rolled_back: { label: "Rolled back", icon: HistoryIcon, tone: WARN },
   reset: { label: "Reset", icon: RotateCcwIcon, tone: WARN },
   deleted: { label: "Deleted", icon: Trash2Icon, tone: DANGER },
+  // Kvist no longer merges. This is for events from when it did.
   merged: { label: "Merged", icon: GitMergeIcon, tone: MUTED },
   password_rotated: { label: "Password rotated", icon: KeyRoundIcon, tone: WARN },
   backed_up: { label: "Backup", icon: ArchiveIcon, tone: MUTED },

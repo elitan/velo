@@ -4,8 +4,10 @@ import { groupByTable } from "@/lib/data-diff";
 import { formatBytes, formatCount, plural, strategyLabel } from "@/lib/format";
 import { ConnectCard } from "./connect-card";
 import { ChangeCounts } from "./data-diff";
+import { CliCard } from "./cli-card";
 import { MicroBar, Ms } from "./latency";
 import { PanelBoundary } from "./panel-boundary";
+import { ResetButton } from "./reset-button";
 import { Section, Stat } from "./section";
 import { TimeAgo } from "./time";
 import { useDiffSync } from "./use-native-engine";
@@ -15,6 +17,7 @@ export function OverviewTab({ view }: { view: BranchView }) {
   return (
     <div className="flex flex-col gap-6">
       <ConnectCard key={`${branch.id}:${view.connection.passwordVersion}`} view={view} />
+      <CliCard view={view} />
       {branch.parentBranchId && view.parentSlug ? (
         <PanelBoundary fallback={null} className="rounded-lg border">
           <ChangesSummary view={view} parentId={branch.parentBranchId} parentSlug={view.parentSlug} />
@@ -52,7 +55,7 @@ export function OverviewTab({ view }: { view: BranchView }) {
 }
 
 function ChangesSummary({
-  view: { branch },
+  view,
   parentId,
   parentSlug,
 }: {
@@ -60,6 +63,7 @@ function ChangesSummary({
   parentId: string;
   parentSlug: string;
 }) {
+  const { branch } = view;
   const diff = api.branches.dataDiff.useQuery({
     sourceBranchId: branch.id,
     targetBranchId: parentId,
@@ -75,9 +79,12 @@ function ChangesSummary({
           : `${plural(tables.length, "table")} differ${tables.length === 1 ? "s" : ""}.`
       }
       actions={
-        <Button variant="outline" size="sm" asChild>
-          <a href="?tab=git-studio">{tables.length === 0 ? "Open Git for Data" : "Review changes"}</a>
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          {tables.length > 0 ? <ResetButton view={view} /> : null}
+          <Button variant="outline" size="sm" asChild>
+            <a href="?tab=diff">{tables.length === 0 ? "Open diff" : "Review changes"}</a>
+          </Button>
+        </div>
       }
     >
       {tables.length > 0 ? (

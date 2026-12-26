@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { BranchView, DagCommitView, DiffLine } from "northstack";
-import { historyOf, layoutCommits } from "./commit-graph";
-import { toHunks } from "./schema-diff";
+import { branchesWith, historyOf, isRestorePoint, layoutCommits } from "./commit-graph";
+import { toHunks, toSplitRows } from "./schema-diff";
 import { flattenTree, withAncestors } from "./tree";
 
 const branch = (id: string, parentBranchId: string | null) =>
@@ -57,4 +57,63 @@ test("a schema diff shows only what changed", () => {
   expect([diff.added, diff.removed]).toEqual([0, 1]);
   expect(diff.hunks[0]!.lines).toHaveLength(7);
   expect(diff.hunks[0]!.header).toBe("@@ -12,7 +12,7 @@");
+});
+
+test("a commit knows its branches", () => {
+  const commits = [commit(4, 2, ["a"]), commit(3, 2, ["main"]), commit(2, 1), commit(1, null)];
+  expect(branchesWith(commits, 2)).toEqual(["a", "main"]);
+  expect(branchesWith(commits, 4)).toEqual(["a"]);
+  // Not in any history, like one that a restore undid.
+  expect(branchesWith([...commits, commit(0, null)], 0)).toEqual([]);
+});
+
+test("a branch is only restored to commits that its time leads to", () => {
+  const at = (
+    timestampMs: number,
+    id: number,
+    parent: number | null,
+    heads: string[] = [],
+    secondParent: number | null = null,
+  ) => ({ ...commit(id, parent, heads, secondParent), timestampMs });
+  const points = (commits: DagCommitView[]) =>
+    commits.filter((c) => isRestorePoint(commits, "main", c)).map((c) => c.id);
+
+  // 4 merged 3, which was written on another branch.
+  expect(points([at(40, 4, 2, ["main"], 3), at(30, 3, 1), at(20, 2, 1), at(10, 1, null)])).toEqual([
+    2, 1,
+  ]);
+  // 5 restored 2. What it undid shares a millisecond with 2.
+  expect(points([at(50, 5, 2, ["main"]), at(20, 3, 2), at(20, 2, 1), at(10, 1, null)])).toEqual([1]);
+  expect(points([at(10, 1, null, ["a"])])).toEqual([]);
+});
+
+test("a side-by-side diff lines up what replaced what", () => {
+  const line = (kind: string, content: string) => ({ kind, content }) as DiffLine;
+  const lines = [
+    line("context", "a"),
+    line("removed", "b"),
+    line("removed", "c"),
+    line("added", "B"),
+    line("context", "d"),
+    line("added", "e"),
+  ];
+  const rows = toSplitRows(lines).map((r) => [r.base?.content ?? null, r.target?.content ?? null]);
+  expect(rows).toEqual([
+    ["a", "a"],
+    ["b", "B"],
+    ["c", null],
+    ["d", "d"],
+    [null, "e"],
+  ]);
+  // A new table above a changed one must not take its place.
+  const moved = toSplitRows([
+    line("removed", "users(id:int4)"),
+    line("added", "CREATE TABLE orders(id:int4);"),
+    line("added", "users(id:int8)"),
+  ]);
+  expect(moved.map((r) => [r.base?.content ?? null, r.target?.content ?? null])).toEqual([
+    [null, "CREATE TABLE orders(id:int4);"],
+    ["users(id:int4)", "users(id:int8)"],
+  ]);
+  expect(toSplitRows([])).toEqual([]);
 });

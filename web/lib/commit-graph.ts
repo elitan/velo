@@ -65,3 +65,30 @@ export function historyOf(commits: DagCommitView[], slug: string): Set<number> {
   }
   return seen;
 }
+
+/** The branches with this commit in their history, as far as the list goes. */
+export function branchesWith(commits: DagCommitView[], id: number): string[] {
+  const slugs = commits.flatMap((c) => c.branchHeads);
+  return slugs.filter((slug) => historyOf(commits, slug).has(id)).sort();
+}
+
+/**
+ * Whether restoring a branch to the time of a commit gives exactly that commit. A restore
+ * only follows first parents, so not for what an old merge brought in. And not when a later
+ * commit has the same millisecond: it may be one that an earlier restore undid.
+ */
+export function isRestorePoint(
+  commits: DagCommitView[],
+  slug: string,
+  commit: DagCommitView,
+): boolean {
+  const byId = new Map(commits.map((c) => [c.id, c]));
+  let at = commits.find((c) => c.branchHeads.includes(slug));
+  // The newest commit is where the branch is already.
+  if (at?.id === commit.id) return false;
+  while (at && at.id !== commit.id) at = at.parent === null ? undefined : byId.get(at.parent);
+  return (
+    at !== undefined &&
+    !commits.some((c) => c.id > commit.id && c.timestampMs <= commit.timestampMs)
+  );
+}

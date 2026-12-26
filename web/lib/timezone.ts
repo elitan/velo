@@ -105,6 +105,17 @@ export function fromWallInput(text: string, zone: string): number {
   return Number.isNaN(wall) ? NaN : fromWall(wall, zone);
 }
 
+/**
+ * The moments up to `now` that a `datetime-local` value in `zone` can mean, oldest first.
+ * Two when clocks went back over it, none when it is in the future or isn't complete.
+ */
+export function pastMoments(text: string, zone: string, now: number): number[] {
+  const first = fromWallInput(text, zone);
+  if (Number.isNaN(first)) return [];
+  const all = momentsAt(toWall(first, zone), zone);
+  return all.filter((secs) => secs <= now);
+}
+
 /** `UTC`, `UTC+1`, `UTC-3:30`. */
 export function offsetLabel(secs: number, zone: string): string {
   const mins = Math.round(zoneOffset(secs, zone) / 60);

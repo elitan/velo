@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { fromWallInput, isTimeZone, momentsAt, offsetLabel, toUtcIso, toWall, toWallInput } from "./timezone";
+import { fromWallInput, isTimeZone, momentsAt, offsetLabel, pastMoments, toUtcIso, toWall, toWallInput } from "./timezone";
 
 const at = (iso: string) => Date.parse(iso) / 1000;
 
@@ -27,4 +27,17 @@ test("unfinished input is not a time", () => {
   }
   expect(isTimeZone("Mars/Olympus")).toBe(false);
   expect(offsetLabel(at("2026-01-01T00:00:00Z"), "America/St_Johns")).toBe("UTC-3:30");
+});
+
+test("typed input gives every past moment it can mean", () => {
+  const zone = "Europe/Stockholm";
+  const meant = (text: string, now: string) => pastMoments(text, zone, at(now)).map(toUtcIso);
+  const both = ["2026-10-25T00:25:00Z", "2026-10-25T01:25:00Z"];
+  expect(meant("2026-10-25T02:25:00", "2026-10-25T01:30:00Z")).toEqual(both);
+  // The second one has not happened yet.
+  expect(meant("2026-10-25T02:25:00", "2026-10-25T00:30:00Z")).toEqual(both.slice(0, 1));
+  // Skipped when clocks went forward.
+  expect(meant("2026-03-29T02:30", "2026-04-01T00:00:00Z")).toEqual(["2026-03-29T01:30:00Z"]);
+  expect(meant("2030-01-01T00:00", "2026-04-01T00:00:00Z")).toEqual([]);
+  expect(meant("", "2026-04-01T00:00:00Z")).toEqual([]);
 });

@@ -12,7 +12,7 @@ export function ResetBranchDialog({ view, open, onOpenChange }: Props) {
   const reset = api.branches.reset.useMutation({
     onSuccess: ({ timings }) => {
       onOpenChange(false);
-      toast.success(`Reset ${slug} in ${formatMs(timings.total_ms)} via ${timings.strategy}`, {
+      toast.success(`Reset ${slug} in ${formatMs(timings.total_ms)}`, {
         description: describePhases(timings),
       });
     },

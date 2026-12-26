@@ -8,7 +8,7 @@ import { currentTimeZone } from "./use-time-zone";
 
 /** What to recover: a moment in the PITR window, or one stored backup. */
 export type RecoverySource =
-  | { kind: "pitr"; projectId: string; targetTime: string }
+  | { kind: "pitr"; projectId: string; targetTime: string; commitId?: number }
   | { kind: "backup"; backup: Backup };
 
 /** The moment the recovered data comes from. */
@@ -32,6 +32,7 @@ export function useRecoveryBranches(source: RecoverySource) {
 const ANCHORS: Record<string, string> = {
   cow_snapshot: "COW snapshot",
   backup_archive: "compressed backup",
+  kvistdb_commit_dag: "the commit history",
 };
 
 /** `cow_snapshot:pitr-anchor-1` becomes `COW snapshot pitr-anchor-1`. */
