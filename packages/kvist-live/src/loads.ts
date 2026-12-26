@@ -15,9 +15,8 @@ export function loadLimit(poolSize: number | undefined, wanted: number | undefin
 }
 
 interface Turn {
-  query: unknown;
   /** Everybody who waits for this query. */
-  pages: unknown[];
+  pages: Set<unknown>;
   start: (page: unknown) => void;
 }
 
@@ -34,19 +33,21 @@ export class LoadGate {
   private readonly waiting = new Map<unknown, Turn[]>();
   /** Pages that wait and run nothing. */
   private readonly idle = new Set<unknown>();
-  private readonly turns = new Map<unknown, Turn>();
+  /** The turns that wait, by their `pages`. */
+  private readonly turns = new Map<Set<unknown>, Turn>();
 
   constructor(
     private readonly limit: number,
     private readonly poolSize = Number.POSITIVE_INFINITY,
   ) {}
 
-  /** `query` is what `join` can find this job by while it waits. */
-  async run<T>(page: unknown, query: unknown, job: () => Promise<T>): Promise<T> {
+  /** Runs `job` as soon as it is the turn of one of `pages`. More of them can `join` later. */
+  async run<T>(pages: Set<unknown>, job: () => Promise<T>): Promise<T> {
     const startedFor = await new Promise<unknown>((start) => {
-      const turn: Turn = { query, pages: [], start };
-      this.turns.set(query, turn);
-      this.add(page, turn);
+      const turn: Turn = { pages, start };
+      this.turns.set(pages, turn);
+      for (const page of pages) this.addToLine(page, turn);
+      this.startNext();
     });
     try {
       return await job();
@@ -55,19 +56,21 @@ export class LoadGate {
     }
   }
 
-  /** `page` waits for `query` too, so it must not depend on the turns of the first page. */
-  join(page: unknown, query: unknown): void {
-    const turn = this.turns.get(query);
-    if (turn && !turn.pages.includes(page)) this.add(page, turn);
+  /** `page` waits for the same job, so it must not depend on the turns of the other pages. */
+  join(page: unknown, pages: Set<unknown>): void {
+    if (pages.has(page)) return;
+    pages.add(page);
+    const turn = this.turns.get(pages);
+    if (!turn) return;
+    this.addToLine(page, turn);
+    this.startNext();
   }
 
-  private add(page: unknown, turn: Turn): void {
-    turn.pages.push(page);
+  private addToLine(page: unknown, turn: Turn): void {
     const line = this.waiting.get(page);
     if (line) line.push(turn);
     else this.waiting.set(page, [turn]);
     if (!this.running.has(page)) this.idle.add(page);
-    this.startNext();
   }
 
   private finish(page: unknown): void {
@@ -112,7 +115,7 @@ export class LoadGate {
         this.idle.delete(waiting);
       }
     }
-    if (this.turns.get(turn.query) === turn) this.turns.delete(turn.query);
+    this.turns.delete(turn.pages);
     this.idle.delete(page);
     this.running.set(page, (this.running.get(page) ?? 0) + 1);
     this.total += 1;

@@ -111,6 +111,7 @@ The live queries on a page load in parallel if the engine knows the size of your
 - Kysely hides its pool, so pass the size: `kyselyAdapter(db, { maxConnections: pool.options.max })`. Without it, a page loads one query after the other.
 - In `connect`, do the same for the pools of other branches. Each branch has its own limit.
 - `maxParallelLoads` in `createKvistLive` sets another limit, up to the pool size minus two. `1` turns parallel loads off.
+- With parallel loads the pool fills up sooner, so with a pool of 10 any one of these can block it earlier than with `1`: handlers and other code on the same pool that both take a second connection (six loading pages and one such transaction), handlers that hold three connections (two pages), or queries that never end (six pages). Handlers that use only `trx` and finish cannot cause this.
 
 **Use only `trx` in a live query handler.** A query through `db` or the pool needs a second connection while the first one is held, so enough of them at once wait for each other forever. It also reads outside the snapshot, and changes to that data do not update the live query.
 

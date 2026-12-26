@@ -18,6 +18,8 @@ function fakeDb(delayMs = 2) {
     peak: 0,
     fail: false,
     unregisterDelayMs: 0,
+    /** How many evaluations find out that a newer commit changed their data. */
+    stale: 0,
     runner: null as unknown as TransactionRunner<null>,
   };
   const execRaw = async (sql: string, params: unknown[] = []) => {
@@ -25,7 +27,8 @@ function fakeDb(delayMs = 2) {
     if (sql.includes("kvist_current_commit")) return [{ cid: db.commit }];
     if (sql.includes("kvist_register_read_set")) {
       db.readSets.add(String(params[0]));
-      return [{ summary: JSON.stringify({ commitId: db.commit }) }];
+      const stale = db.stale > 0 && db.stale-- > 0;
+      return [{ summary: JSON.stringify({ commitId: db.commit, stale, headCommit: db.commit + 1 }) }];
     }
     if (sql.includes("kvist_unregister_read_set(")) {
       await Bun.sleep(db.unregisterDelayMs);
@@ -295,6 +298,34 @@ describe("KvistLiveSession message order", () => {
     expect(other.batches()).toHaveLength(2);
     expect(stuck.batches()).toHaveLength(1);
   });
+
+  for (const when of ["runs again because of a newer commit", "waits for the branch to open"]) {
+    it(`does not wait for another page's queries when a shared query ${when}`, async () => {
+      const { side, engine } = setup();
+      const again = when.startsWith("runs again");
+      engine.defineQuery("shared", () => Bun.sleep(again ? 30 : 0), { shared: true });
+      engine.defineQuery("hangs", () => new Promise(() => {}));
+      const got = [0, 0];
+      const [stuck, other] = [0, 1].map((i) => {
+        const send = () => void (got[i]! += 1);
+        const sess = new KvistLiveSession(engine, { send }, { auth: null, branch: "side" });
+        return (queryName: string, input: unknown = null) =>
+          sess.handleRawMessage(
+            JSON.stringify({ type: "subscribe", subKey: `${queryName}${input}`, queryName, input }),
+          );
+      });
+      if (again) await engine.openBranch("side");
+      side.stale = again ? 1 : 0;
+      // This branch runs two at a time.
+      if (again) void stuck!("shared");
+      for (const i of [1, 2]) void stuck!("hangs", i);
+      if (!again) void stuck!("shared");
+      if (again) while (side.running < 2) await Bun.sleep(1);
+      await other!("shared");
+      expect(side.stale).toBe(0);
+      expect(got).toEqual([1, 1]);
+    });
+  }
 
   it("closes cleanly in the middle of a branch switch", async () => {
     const { main, side, engine, open } = setup();
