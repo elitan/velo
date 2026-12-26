@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT * FROM branch_events\n           WHERE ($1 IS NULL OR project_id = $1) AND ($2 IS NULL OR branch_id = $2)\n             AND ($3 IS NULL OR event_type IN (SELECT value FROM json_each($3)))\n             AND NOT EXISTS (SELECT 1 FROM json_each($4) AS word\n                             WHERE instr(lower(concat_ws(' ', branch_slug, replace(event_type, '_', ' '),\n                                                         replace(strategy, '_', ' '), detail)), word.value) = 0)\n           ORDER BY created_at DESC, id DESC LIMIT $5 OFFSET $6",
+  "query": "SELECT * FROM branch_events\n           WHERE project_id IN (SELECT id FROM projects WHERE $1 IS NULL OR id = $1)\n             AND ($2 IS NULL OR branch_id = $2)\n             AND ($3 IS NULL OR event_type IN (SELECT value FROM json_each($3)))\n             AND NOT EXISTS (SELECT 1 FROM json_each($4) AS word\n                             WHERE instr(lower(concat_ws(' ', branch_slug, replace(event_type, '_', ' '),\n                                                         replace(strategy, '_', ' '), detail,\n                                                         json_extract($5, '$.' || event_type),\n                                                         json_extract($5, '$.' || strategy))), word.value) = 0)\n           ORDER BY created_at DESC, id DESC LIMIT $6 OFFSET $7",
   "describe": {
     "columns": [
       {
@@ -104,7 +104,7 @@
       }
     ],
     "parameters": {
-      "Right": 6
+      "Right": 7
     },
     "nullable": [
       false,
@@ -118,5 +118,5 @@
       false
     ]
   },
-  "hash": "5e110e4e0c83c460a461aa22c9f4cadc70d173a4d2c7a784d1f197489cefbbc6"
+  "hash": "77917370885cfaf2bbe1dc9e6a10cfbdca037e3d1a6447bb006d7e16594d08aa"
 }

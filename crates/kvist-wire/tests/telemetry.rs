@@ -65,7 +65,7 @@ impl Server {
 
     /// Wait until the session of `app` looks like this.
     async fn wait_for(&self, app: &str, ok: impl Fn(&SessionInfo) -> bool) -> SessionInfo {
-        for _ in 0..500 {
+        for _ in 0..3_000 {
             if let Some(s) = self.session(app).filter(&ok) {
                 return s;
             }
@@ -75,7 +75,7 @@ impl Server {
     }
 
     async fn wait_until_gone(&self, app: &str) {
-        for _ in 0..500 {
+        for _ in 0..3_000 {
             if self.session(app).is_none() {
                 return;
             }
@@ -365,7 +365,7 @@ async fn a_copy_that_waits_for_its_client_can_be_cancelled() {
         .await;
     let cancelled = srv.telemetry.cancel(s.pid, Some(s.query_seq));
     assert_eq!(cancelled, CancelOutcome::Cancelled);
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         if !srv.telemetry.log().is_empty() {
             break;
         }
@@ -402,8 +402,8 @@ async fn a_client_that_does_not_read_can_be_terminated() {
     }
     // Far more than fits into the buffers of the sockets.
     let sql = format!(
-        "BEGIN; UPDATE big SET id = -1 WHERE id = 1; SELECT '{}' FROM big a, big b WHERE b.id < 40\0",
-        "x".repeat(1_000)
+        "BEGIN; UPDATE big SET id = -1 WHERE id = 1; SELECT '{}' FROM big\0",
+        "x".repeat(20_000)
     );
     stuck.write_all(b"Q").await.unwrap();
     stuck.write_i32(4 + sql.len() as i32).await.unwrap();

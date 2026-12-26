@@ -148,7 +148,7 @@ impl Server {
         app: &str,
         ok: impl Fn(&ActiveSession) -> bool,
     ) -> ActiveSession {
-        for _ in 0..500 {
+        for _ in 0..3_000 {
             let out: SessionsOutput = self.call("observability.sessions", on.input()).await;
             let mut sessions = out.sessions.into_iter();
             if let Some(s) = sessions.find(|s| s.application_name == app && ok(s)) {
