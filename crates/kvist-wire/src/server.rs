@@ -35,6 +35,7 @@ use crate::auth::{
     AuthMode, ScramServerState, random_password, write_auth_sasl, write_auth_sasl_continue,
     write_auth_sasl_final,
 };
+use crate::client_stream::ClientStream;
 use crate::codec::*;
 use crate::fingerprint::COPY_FAILED;
 use crate::telemetry::{Affected, BranchTelemetry, Running, TrackedQuery, Tracker};
@@ -1591,7 +1592,7 @@ fn run_sync<R>(f: impl FnOnce() -> R) -> R {
 /// directly into `read_buf` without incrementing/decrementing `BytesMut` atomic refcounts!
 #[inline]
 async fn next_pg_frame(
-    stream: &mut WireStream,
+    stream: &mut (impl AsyncRead + Unpin),
     read_buf: &mut BytesMut,
     read_pos: &mut usize,
     max_len: usize,
@@ -1907,7 +1908,7 @@ const MAX_BUFFERED_ANSWERS: usize = 1024 * 1024;
 
 /// The bytes to and from a client.
 struct Link {
-    stream: WireStream,
+    stream: ClientStream<WireStream>,
     read_buf: BytesMut,
     /// Everything in `read_buf` before this was handled.
     read_pos: usize,
@@ -2366,6 +2367,8 @@ async fn handle_connection(
             interrupt.cancel();
         }))
     };
+    let stream = ClientStream::new(stream);
+    session.interrupt().watch_client(stream.watch());
     let mut conn = Connection {
         link: Link {
             stream,
@@ -3205,10 +3208,11 @@ struct Startup {
 }
 
 /// Settings a client can choose when it connects.
-const STARTUP_SETTINGS: [&str; 4] = [
+const STARTUP_SETTINGS: [&str; 5] = [
     "statement_timeout",
     "lock_timeout",
     "idle_in_transaction_session_timeout",
+    "client_connection_check_interval",
     "application_name",
 ];
 

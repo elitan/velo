@@ -7,7 +7,7 @@ use std::time::Duration;
 use kvist_sql::{Session, Value};
 use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
 use kvist_wire::PgWireServer;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
@@ -35,7 +35,7 @@ async fn start_with(configure: impl FnOnce(PgWireServer) -> PgWireServer) -> Ser
     }
 }
 
-struct Raw(TcpStream);
+struct Raw<S = TcpStream>(S);
 
 /// Send a message that has no type byte.
 async fn send_untyped(port: u16, code: i32, body: &[u8]) -> TcpStream {
@@ -60,7 +60,9 @@ impl Raw {
         let key = msgs.into_iter().find(|m| m.0 == b'K').unwrap().1;
         (c, key)
     }
+}
 
+impl<S: AsyncRead + AsyncWrite + Unpin> Raw<S> {
     async fn send(&mut self, kind: u8, body: &[u8]) {
         let mut msg = vec![kind];
         msg.extend((body.len() as i32 + 4).to_be_bytes());
@@ -557,9 +559,7 @@ impl rustls::client::danger::ServerCertVerifier for Trusting {
     }
 }
 
-/// The end of a large answer stayed in the TLS buffers if the client was slow to read it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_slow_tls_client_gets_the_whole_answer() {
+async fn start_with_tls() -> Server {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
     let made = std::process::Command::new("openssl")
@@ -584,8 +584,11 @@ async fn a_slow_tls_client_gets_the_whole_answer() {
         .expect("openssl");
     assert!(made.status.success());
     let tls = kvist_wire::load_tls_acceptor(&cert, &key).unwrap();
-    let srv = start_with(|s| s.with_tls(tls)).await;
+    start_with(|s| s.with_tls(tls)).await
+}
 
+/// Not logged in yet.
+async fn connect_tls(port: u16) -> tokio_rustls::client::TlsStream<TcpStream> {
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider.clone()))
@@ -594,13 +597,20 @@ async fn a_slow_tls_client_gets_the_whole_answer() {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Trusting(provider)))
         .with_no_client_auth();
-    let mut tcp = send_untyped(srv.port, 80_877_103, b"").await;
+    let mut tcp = send_untyped(port, 80_877_103, b"").await;
     assert_eq!(tcp.read_u8().await.unwrap(), b'S');
     let name = "kvist".try_into().unwrap();
-    let mut c = tokio_rustls::TlsConnector::from(Arc::new(config))
+    tokio_rustls::TlsConnector::from(Arc::new(config))
         .connect(name, tcp)
         .await
-        .unwrap();
+        .unwrap()
+}
+
+/// The end of a large answer stayed in the TLS buffers if the client was slow to read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_tls_client_gets_the_whole_answer() {
+    let srv = start_with_tls().await;
+    let mut c = connect_tls(srv.port).await;
     let hello = [&b"\0\0\0\x17\0\x03\0\0user\0postgres\0\0"[..], b"Q"].concat();
     c.write_all(&hello).await.unwrap();
     let sql = format!(
@@ -1638,5 +1648,201 @@ async fn a_copy_that_fails_undoes_what_its_query_wrote() {
             assert_eq!(count(&srv.store), rows, "{form}: {sql:.99}");
             assert_eq!(c.query("DELETE FROM t").await.0, None);
         }
+    }
+}
+
+/// Lock row 2, run `sql`, and hang up while it runs. The lock has to be free soon after that.
+async fn hang_up_during<S: AsyncRead + AsyncWrite + Unpin>(
+    srv: &Server,
+    mut c: Raw<S>,
+    sql: &str,
+    hang_up: impl FnOnce(S),
+) {
+    assert_eq!(c.query(&format!("BEGIN; {BUMP} 2")).await, (None, b'T'));
+    c.send(b'Q', format!("{sql}\0").as_bytes()).await;
+    c.0.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    hang_up(c.0);
+    let mut other = Raw::connect(srv.port).await;
+    other.query("SET lock_timeout = '10s'").await;
+    let res = other.query(&format!("{BUMP} 2")).await;
+    assert_eq!(res, (None, b'I'), "{sql}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn statements_stop_once_their_client_is_gone() {
+    let srv = start_with_tls().await;
+    let (mut a, _, _) = two_writers(&srv).await;
+    let fill = "CREATE TABLE big (id INT); INSERT INTO big SELECT generate_series(1, 3000)";
+    assert_eq!(Raw::connect(srv.port).await.query(fill).await.0, None);
+    let endless = SLOW.replace("t ", "big ");
+    let (short, general) = (format!("{BUMP} 1"), format!("{BUMP} 1 AND v >= 0"));
+
+    for sql in [&short, &general, &endless] {
+        hang_up_during(&srv, Raw::connect(srv.port).await, sql, drop).await;
+        // Not an orderly end.
+        let reset = |s: TcpStream| s.set_zero_linger().unwrap();
+        hang_up_during(&srv, Raw::connect(srv.port).await, sql, reset).await;
+    }
+
+    let mut c = Raw(connect_tls(srv.port).await);
+    let hello = b"\0\0\0\x17\0\x03\0\0user\0postgres\0\0";
+    c.0.write_all(hello).await.unwrap();
+    c.until(b'Z').await;
+    hang_up_during(&srv, c, &general, drop).await;
+
+    let local = PgWireServer::new(srv.store.clone());
+    let (stop, _) = watch::channel(false);
+    let mut c = Raw(connect_local(&local, &stop).await);
+    c.until(b'Z').await;
+    hang_up_during(&srv, c, &general, drop).await;
+
+    assert_eq!(a.query("COMMIT").await, (None, b'I'));
+    // Nothing of the clients that are gone.
+    assert_eq!(values(&srv.store), "[[Int64(1)], [Int64(8)]]");
+}
+
+/// The server cannot tell it from one that is gone until it sends something.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_only_stops_sending_gets_its_answers() {
+    let srv = start_with_tls().await;
+    let (mut a, mut b, _) = two_writers(&srv).await;
+    let mut tls = Raw(connect_tls(srv.port).await);
+    let hello = b"\0\0\0\x17\0\x03\0\0user\0postgres\0\0";
+    tls.0.write_all(hello).await.unwrap();
+    tls.until(b'Z').await;
+
+    async fn ask<S: AsyncRead + AsyncWrite + Unpin>(c: &mut Raw<S>) {
+        c.query("SET client_connection_check_interval = 50").await;
+        c.send(b'Q', format!("{BUMP} 1 AND v >= 0\0").as_bytes())
+            .await;
+        // The server reads this while the first statement runs.
+        c.send(b'Q', b"SELECT 'second'\0").await;
+        c.0.shutdown().await.unwrap();
+    }
+    async fn listen<S: AsyncRead + AsyncWrite + Unpin>(c: &mut Raw<S>) {
+        let first = c.until(b'Z').await;
+        let count = |kind: u8| first.iter().filter(|m| m.0 == kind).count();
+        assert_eq!((count(b'C'), count(b'E')), (1, 0));
+        assert!((2..10).contains(&count(b'S')), "{}", count(b'S'));
+        let second = c.until(b'Z').await;
+        assert!(second.iter().any(|m| m.1.ends_with(b"second")));
+    }
+    ask(&mut b).await;
+    ask(&mut tls).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(a.query("COMMIT").await, (None, b'I'));
+    listen(&mut b).await;
+    listen(&mut tls).await;
+    assert_eq!(values(&srv.store), "[[Int64(3)], [Int64(0)]]");
+}
+
+/// The kinds of the messages up to ReadyForQuery, without the probes, of which there must be some.
+fn kinds_without_probes(msgs: &[(u8, Vec<u8>)]) -> String {
+    let probe = (b'S', b"server_encoding\0UTF8\0".to_vec());
+    assert!(msgs.contains(&probe), "never looked for the client");
+    let rest = msgs.iter().filter(|m| **m != probe);
+    rest.map(|m| char::from(m.0)).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_stops_sending_gets_the_answer_to_an_execute() {
+    let srv = start().await;
+    let (mut a, _, _) = two_writers(&srv).await;
+    let every = b"client_connection_check_interval\x0020\0";
+    let (mut b, _) = Raw::connect_with(srv.port, every).await;
+    let sql = format!("\0{BUMP} 1 AND v >= 0 RETURNING v\0\0\0");
+    b.send(b'P', sql.as_bytes()).await;
+    b.send(b'B', b"\0\0\0\0\0\0\0\0").await;
+    b.send(b'E', b"\0\0\0\0\0").await;
+    b.send(b'S', b"").await;
+    b.0.shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.query("COMMIT").await, (None, b'I'));
+    let msgs = b.until(b'Z').await;
+    assert_eq!(kinds_without_probes(&msgs), "12DCZ");
+    assert!(msgs.contains(&(b'D', b"\0\x01\0\0\0\x012".to_vec())));
+    assert_eq!(values(&srv.store), "[[Int64(2)], [Int64(0)]]");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_stops_sending_after_copy_done_keeps_its_rows() {
+    let srv = start().await;
+    let (mut a, _, _) = two_writers(&srv).await;
+    // The upload has to wait for this key.
+    let insert = "INSERT INTO t VALUES (3, 0)";
+    assert_eq!(a.query(insert).await, (None, b'T'));
+    let every = b"client_connection_check_interval\x0020\0";
+    let (mut b, _) = Raw::connect_with(srv.port, every).await;
+    b.start_copy().await;
+    b.send(b'd', b"3\t30\n4\t40\n").await;
+    b.send(b'c', b"").await;
+    b.0.shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.query("ROLLBACK").await, (None, b'I'));
+    let msgs = b.until(b'Z').await;
+    assert_eq!(kinds_without_probes(&msgs), "CZ");
+    assert!(msgs.contains(&(b'C', b"COPY 2\0".to_vec())));
+    let all = "[[Int64(0)], [Int64(0)], [Int64(30)], [Int64(40)]]";
+    assert_eq!(values(&srv.store), all);
+}
+
+/// More than fits in the buffers, for a client that takes its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_client_that_stops_sending_gets_a_whole_copy() {
+    let srv = start().await;
+    let every = b"client_connection_check_interval\x001\0";
+    let (mut c, _) = Raw::connect_with(srv.port, every).await;
+    let x = "x".repeat(1000);
+    let sql = format!("COPY (SELECT g, '{x}' FROM generate_series(1, 10000) g) TO STDOUT\0");
+    c.send(b'Q', sql.as_bytes()).await;
+    c.0.shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let msgs = c.until(b'Z').await;
+    let want = format!("H{}cCZ", "d".repeat(10_000));
+    // Without the thousands of kinds in the message if it fails.
+    assert!(kinds_without_probes(&msgs) == want, "{:?}", msgs.last());
+    let rows = msgs.iter().filter(|m| m.0 == b'd');
+    assert!((rows.zip(1..)).all(|(m, g)| m.1 == format!("{g}\t{x}\n").as_bytes()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_goes_on_without_its_client() {
+    let srv = start().await;
+    let (mut a, mut b, _) = two_writers(&srv).await;
+    let update = format!(
+        "SET client_connection_check_interval = 50;
+         BEGIN ISOLATION LEVEL REPEATABLE READ; {BUMP} 1"
+    );
+    assert_eq!(b.query(&update).await, (None, b'T'));
+    // It waits for the lock of the other client.
+    b.send(b'Q', b"COMMIT\0").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(b);
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(a.query("ROLLBACK").await, (None, b'I'));
+    wait_for_values(&srv.store, "[[Int64(1)], [Int64(0)]]").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn looking_for_the_client_can_be_turned_off() {
+    let srv = start().await;
+    let (mut a, _, _) = two_writers(&srv).await;
+    let off = b"client_connection_check_interval\x000\0";
+    let (mut b, _) = Raw::connect_with(srv.port, off).await;
+    b.send(b'Q', format!("{BUMP} 1 AND v >= 0\0").as_bytes())
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(b);
+    tokio::time::sleep(Duration::from_millis(1_800)).await;
+    assert_eq!(a.query("COMMIT").await, (None, b'I'));
+    wait_for_values(&srv.store, "[[Int64(2)], [Int64(0)]]").await;
+}
+
+async fn wait_for_values(store: &KvistStore, want: &str) {
+    let start = std::time::Instant::now();
+    while values(store) != want {
+        assert!(start.elapsed() < Duration::from_secs(10), "{want}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
