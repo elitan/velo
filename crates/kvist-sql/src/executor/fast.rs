@@ -279,7 +279,7 @@ impl Session {
                 let rollback_settings = std::mem::take(&mut tx.rollback_settings);
                 let channel_actions = std::mem::take(&mut tx.channel_actions);
                 let r = started
-                    .and_then(|()| self.commit_state(tx, "sql tx commit", None))
+                    .and_then(|()| self.commit_state(&mut tx, "sql tx commit", None))
                     .map(|staged| ("COMMIT", staged));
                 if r.is_ok() {
                     self.restore_setting_entries(local_settings);

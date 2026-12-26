@@ -55,6 +55,10 @@ impl LockSet {
         }
     }
 
+    pub fn remove(&mut self, key: &[u8]) -> Option<RowLockGuard> {
+        self.guards.remove(key)
+    }
+
     pub fn clear(&mut self) {
         *self = Self::default();
     }

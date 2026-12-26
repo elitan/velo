@@ -1504,7 +1504,8 @@ async fn lone_statements_are_serializable_if_that_is_the_default() {
         WHERE n = 0 AND pg_advisory_xact_lock(1) IS DISTINCT FROM 'x'";
     let returning = format!("{insert} RETURNING id");
     let with = format!("WITH i AS ({returning}) SELECT count(*) FROM i");
-    for sql in [insert, &returning, &with] {
+    let explain = format!("EXPLAIN ANALYZE {insert}");
+    for sql in [insert, &returning, &with, &explain] {
         for form in ["simple", "sync", "binary", "close", "late sync"] {
             let case = format!("{form}: {sql}");
             assert_eq!(gate.query("SELECT pg_advisory_lock(1)").await.0, None);
@@ -1559,4 +1560,42 @@ async fn a_malformed_close_undoes_the_statement_before_it() {
             assert_eq!(count(&srv.store), "Int64(0)", "{close:?}");
         }
     }
+}
+
+/// A statement that ran again used to queue behind everyone who waited for the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_client_gets_its_turn_at_a_hot_row() {
+    const FORMS: [(&str, bool); 3] = [
+        ("UPDATE t SET v = v + 1 WHERE id = 1 RETURNING v", true),
+        (
+            "WITH u AS (UPDATE t SET v = v + 1 WHERE id = 1 RETURNING v) SELECT v FROM u",
+            false,
+        ),
+        ("UPDATE t SET v = v + 1 WHERE id = 1", false),
+    ];
+    let srv = start().await;
+    let mut a = Raw::connect(srv.port).await;
+    let sql = "CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 0)";
+    assert_eq!(a.query(sql).await.0, None);
+    let gate = Arc::new(tokio::sync::Barrier::new(150));
+    let mut clients = Vec::new();
+    for i in 0..150 {
+        let (mut c, gate) = (Raw::connect(srv.port).await, Arc::clone(&gate));
+        clients.push(tokio::spawn(async move {
+            let (sql, binary) = FORMS[i % FORMS.len()];
+            gate.wait().await;
+            for _ in 0..3 {
+                bind_and_execute(&mut c, sql, binary).await;
+                c.send(b'C', b"P\0").await;
+                c.send(b'S', b"").await;
+                assert_eq!(c.ready().await, (None, b'I'), "{sql}");
+            }
+        }));
+    }
+    for c in clients {
+        c.await.unwrap();
+    }
+    let mut s = Session::new(srv.store.clone(), "main");
+    let res = s.execute_sql("SELECT v FROM t").unwrap();
+    assert_eq!(format!("{:?}", res[0].rows[0][0]), "Int64(450)");
 }
