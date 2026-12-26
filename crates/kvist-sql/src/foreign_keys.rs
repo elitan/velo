@@ -1,7 +1,9 @@
 //! Foreign key checks. All of them run at the end of a statement, so rows may reference each other
 //! in any order.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use kvist_store::{WriteBatch, next_prefix};
 
@@ -299,30 +301,37 @@ fn still_referenced(
 }
 
 /// Apply `ON DELETE` / `ON UPDATE` actions after the rows of `parent` in `changes` were changed.
+/// `referencing` finds the tables with a foreign key to a table, by id.
 pub(crate) fn apply_parent_changes(
     ov: &mut OverlayView<'_>,
     batch: &mut WriteBatch,
     effects: &mut Effects,
     parent: &TableSchema,
     changes: Vec<ParentChange>,
+    referencing: &dyn Fn(&TableSchema) -> SqlResult<Vec<Arc<TableSchema>>>,
     (branch, interrupt): (&str, &Interrupt),
 ) -> SqlResult<()> {
     if changes.is_empty() {
         return Ok(());
     }
-    let tables = list_tables(ov)?;
+    // Tables referencing a table, by its id.
+    let mut children = HashMap::new();
     // `NO ACTION` is checked last: cascades may remove the reference or restore the key.
     let mut no_action = Vec::new();
     // Keys of the updated rows of each table.
-    let mut updated: BTreeMap<u32, (&TableSchema, BTreeSet<Vec<u8>>)> = BTreeMap::new();
+    let mut updated: BTreeMap<u32, (Arc<TableSchema>, BTreeSet<Vec<u8>>)> = BTreeMap::new();
     // A work list instead of recursion: cascades can be as long as the table.
-    let stored = tables.iter().find(|t| t.id == parent.id);
-    let mut pending = vec![(stored.unwrap_or(parent), changes)];
+    let mut pending = vec![(Arc::new(parent.clone()), changes)];
     while let Some((parent, changes)) = pending.pop() {
+        let parent = &parent;
         if !changes.is_empty() && !effects.rekeyed.contains(&parent.id) {
             effects.rekeyed.push(parent.id);
         }
-        for child in &tables {
+        let children = match children.entry(parent.id) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(referencing(parent)?),
+        };
+        for child in children.iter() {
             for fk in &child.foreign_keys {
                 if !fk.references(parent) {
                     continue;
@@ -365,7 +374,13 @@ pub(crate) fn apply_parent_changes(
                 let deleted = keys.values().any(|(_, new)| new.is_none());
                 let action = if deleted { fk.on_delete } else { fk.on_update };
                 if action == ForeignKeyAction::NoAction {
-                    no_action.push((parent, ref_cols, child, fk, keys));
+                    no_action.push((
+                        Arc::clone(parent),
+                        ref_cols,
+                        Arc::clone(child),
+                        fk.clone(),
+                        keys,
+                    ));
                     continue;
                 }
                 let mut child_changes = Vec::new();
@@ -378,7 +393,7 @@ pub(crate) fn apply_parent_changes(
                         ForeignKeyAction::SetNull => Some(vec![Value::Null; fk.columns.len()]),
                         ForeignKeyAction::Restrict | ForeignKeyAction::NoAction => {
                             let (vals, _) = &keys[&enc];
-                            let parent = (parent, ref_cols.as_slice());
+                            let parent = (&**parent, ref_cols.as_slice());
                             return Err(still_referenced(parent, vals, child, fk, action));
                         }
                     };
@@ -402,7 +417,9 @@ pub(crate) fn apply_parent_changes(
                     validate_row(child, &new_row, &[], branch)?;
                     let new_rk =
                         replace_row(ov, batch, effects, child, (&rk, &row), &new_row, branch)?;
-                    let (_, rows) = updated.entry(child.id).or_insert((child, BTreeSet::new()));
+                    let (_, rows) = updated
+                        .entry(child.id)
+                        .or_insert_with(|| (Arc::clone(child), BTreeSet::new()));
                     rows.remove(&rk);
                     rows.insert(new_rk);
                     child_changes.push(ParentChange {
@@ -411,7 +428,7 @@ pub(crate) fn apply_parent_changes(
                     });
                 }
                 if !child_changes.is_empty() {
-                    pending.push((child, child_changes));
+                    pending.push((Arc::clone(child), child_changes));
                 }
             }
         }
@@ -422,17 +439,17 @@ pub(crate) fn apply_parent_changes(
             let vals = (old.iter().zip(&ref_cols))
                 .map(|(v, &c)| v.cast_to(&parent.columns[c].data_type))
                 .collect::<SqlResult<Row>>()?;
-            if !key_exists(ov, parent, &ref_cols, &vals)? {
+            if !key_exists(ov, &parent, &ref_cols, &vals)? {
                 gone.insert(enc, (old, new));
             }
         }
         if gone.is_empty() {
             continue;
         }
-        if let Some((_, _, enc)) = referencing_rows(ov, child, &fk.columns, &gone)?.first() {
-            let parent = (parent, ref_cols.as_slice());
+        if let Some((_, _, enc)) = referencing_rows(ov, &child, &fk.columns, &gone)?.first() {
+            let parent = (&*parent, ref_cols.as_slice());
             let action = ForeignKeyAction::NoAction;
-            return Err(still_referenced(parent, &gone[enc].0, child, fk, action));
+            return Err(still_referenced(parent, &gone[enc].0, &child, &fk, action));
         }
     }
     // Cascaded columns may be part of other foreign keys, or not fit the new value exactly.
@@ -441,7 +458,7 @@ pub(crate) fn apply_parent_changes(
         for rk in keys {
             rows.extend(ov.kv_get(&rk)?.map(|raw| decode_row(&raw)).transpose()?);
         }
-        check_references(ov, effects, child, &rows)?;
+        check_references(ov, effects, &child, &rows)?;
     }
     Ok(())
 }

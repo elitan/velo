@@ -3,8 +3,8 @@
 mod common;
 
 use common::*;
-use kvist_sql::sql_three_way_merge;
-use kvist_store::MergeStrategy;
+use kvist_sql::{Session, sql_three_way_merge};
+use kvist_store::{KvistStore, MergeStrategy};
 
 #[test]
 fn where_reports_errors_instead_of_dropping_rows() {
@@ -532,5 +532,247 @@ fn a_new_foreign_key_stops_an_open_delete_of_its_parents() {
         );
         assert_eq!(code(&mut a, "COMMIT"), "40001", "{delete} {isolation}");
         assert_eq!(q(&mut b, "SELECT * FROM p"), "1");
+    }
+}
+
+#[test]
+fn deletes_decode_only_tables_they_can_reach() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE SCHEMA o;
+         CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE, up INT REFERENCES p ON DELETE CASCADE);
+         CREATE TABLE o.p (id INT PRIMARY KEY);
+         CREATE TABLE \"Kid\" (id INT PRIMARY KEY, p INT REFERENCES P ON DELETE CASCADE);
+         CREATE TABLE grandkid (id INT PRIMARY KEY, k INT REFERENCES \"Kid\" ON DELETE SET NULL);
+         CREATE TABLE by_u (u INT REFERENCES p (u) ON UPDATE CASCADE);
+         CREATE TABLE other (id INT REFERENCES o.p);
+         INSERT INTO p VALUES (1, 10, NULL), (2, 20, 1), (3, 30, NULL);
+         INSERT INTO o.p VALUES (1); INSERT INTO other VALUES (1);
+         INSERT INTO \"Kid\" VALUES (1, 2); INSERT INTO grandkid VALUES (1, 1);
+         INSERT INTO by_u VALUES (30);",
+    );
+    // Its foreign keys can be read, but the rest is missing.
+    let key = kvist_sql::catalog::table_catalog_key_in_schema("public", "broken");
+    let broken = r#"{"id":99,"name":"broken","foreign_keys":[{"ref_schema":"o","ref_table":"p"}]}"#;
+    st.put("main", key.clone(), broken.as_bytes().to_vec())
+        .unwrap();
+    assert_eq!(code(&mut s, "SELECT * FROM pg_tables"), "XX000");
+
+    run(&mut s, "DELETE FROM p WHERE id = 1");
+    run(&mut s, "UPDATE p SET u = 31 WHERE id = 3");
+    assert_eq!(code(&mut s, "DELETE FROM p WHERE id = 3"), "23503");
+    // `broken` references this table, so it is needed here.
+    assert_eq!(code(&mut s, "DELETE FROM o.p WHERE id = 1"), "XX000");
+
+    st.delete("main", key).unwrap();
+    assert_eq!(q(&mut s, "SELECT id FROM p"), "3");
+    assert_eq!(q(&mut s, "SELECT count(*) FROM \"Kid\""), "0");
+    assert_eq!(q(&mut s, "SELECT id, k IS NULL FROM grandkid"), "1|t");
+    assert_eq!(q(&mut s, "SELECT u FROM by_u"), "31");
+}
+
+/// `p` with the rows 1 to 9 and `c` with a row for each, but no foreign key. `s` has deleted a row
+/// from `p`, so it knows that nothing references `p`.
+fn unreferenced(st: &KvistStore) -> Session {
+    let mut s = sess(st);
+    run(
+        &mut s,
+        "CREATE TABLE p (id INT PRIMARY KEY); CREATE TABLE c (p INT);
+         INSERT INTO p SELECT generate_series(0, 9); INSERT INTO c SELECT generate_series(1, 9);
+         DELETE FROM p WHERE id = 0;",
+    );
+    s
+}
+
+const ADD: &str = "ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY (p) REFERENCES p ON DELETE CASCADE";
+const DROP: &str = "ALTER TABLE c DROP CONSTRAINT fk";
+
+/// Delete row `id` of `p`. Does that delete the row of `c` too?
+fn cascades(s: &mut Session, id: i32) -> bool {
+    run(s, &format!("DELETE FROM p WHERE id = {id}"));
+    q(s, &format!("SELECT count(*) FROM c WHERE p = {id}")) == "0"
+}
+
+#[test]
+fn deletes_follow_foreign_keys_that_other_sessions_change() {
+    let st = store();
+    let (mut s, mut other) = (unreferenced(&st), sess(&st));
+    run(&mut other, ADD);
+    assert!(cascades(&mut s, 1));
+    run(&mut other, DROP);
+    assert!(!cascades(&mut s, 2));
+    run(&mut other, "DELETE FROM c WHERE p = 2");
+    run(&mut other, ADD);
+    // Read Committed sees it in an open transaction as well.
+    run(&mut s, "BEGIN; SELECT 1");
+    assert!(cascades(&mut s, 3));
+    run(&mut s, "COMMIT; BEGIN; SELECT 1");
+    run(&mut other, "ALTER TABLE c RENAME TO d");
+    run(&mut s, "DELETE FROM p WHERE id = 4; COMMIT");
+    assert_eq!(q(&mut s, "SELECT count(*) FROM d WHERE p = 4"), "0");
+    run(&mut other, "ALTER TABLE p RENAME TO q");
+    run(&mut s, "DELETE FROM q WHERE id = 5");
+    assert_eq!(q(&mut s, "SELECT p FROM d ORDER BY p"), "6;7;8;9");
+    run(&mut other, "DROP TABLE d");
+    run(&mut s, "DELETE FROM q");
+}
+
+#[test]
+fn deletes_follow_foreign_keys_of_their_own_transaction() {
+    let st = store();
+    let mut s = unreferenced(&st);
+    run(&mut s, "BEGIN");
+    assert!(!cascades(&mut s, 1));
+    run(&mut s, "DELETE FROM c WHERE p = 1; SAVEPOINT a");
+    run(&mut s, ADD);
+    assert!(cascades(&mut s, 2));
+    run(&mut s, "ROLLBACK TO a");
+    assert!(!cascades(&mut s, 2));
+    run(&mut s, "ROLLBACK; BEGIN");
+    run(&mut s, ADD);
+    assert!(cascades(&mut s, 3));
+    run(&mut s, "ROLLBACK");
+    assert!(!cascades(&mut s, 3));
+    run(&mut s, "DELETE FROM c WHERE p = 3; BEGIN");
+    run(&mut s, ADD);
+    run(&mut s, "COMMIT");
+    assert!(cascades(&mut s, 4));
+    run(&mut s, "BEGIN");
+    run(&mut s, DROP);
+    assert!(!cascades(&mut s, 5));
+    run(&mut s, "ROLLBACK");
+    assert!(cascades(&mut s, 5));
+}
+
+#[test]
+fn a_foreign_key_that_a_snapshot_lacks_still_stops_the_delete() {
+    let st = store();
+    let (mut s, mut other) = (unreferenced(&st), sess(&st));
+    run(&mut s, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1");
+    run(&mut other, ADD);
+    // The old snapshot has no foreign key, so the commit has to notice the new one.
+    let res = s.execute_sql("DELETE FROM p WHERE id = 1; COMMIT");
+    assert_eq!(res.unwrap_err().sqlstate(), "40001");
+    run(&mut s, "ROLLBACK");
+    assert!(cascades(&mut s, 1));
+}
+
+#[test]
+fn deletes_follow_the_foreign_keys_of_their_branch() {
+    let st = store();
+    let mut main = unreferenced(&st);
+    st.create_snapshot("before", "main").unwrap();
+    st.create_branch("b", "main").unwrap();
+    let mut b = Session::new(st.clone(), "b");
+    assert!(!cascades(&mut b, 1));
+    run(&mut b, "DELETE FROM c WHERE p = 1");
+    run(&mut b, ADD);
+    assert!(cascades(&mut b, 2));
+    assert!(!cascades(&mut main, 2));
+    run(&mut main, "DELETE FROM c WHERE p = 2");
+    assert!(cascades(&mut b, 3));
+
+    sql_three_way_merge(&st, "b", "main", MergeStrategy::AbortOnConflict).unwrap();
+    assert!(cascades(&mut main, 4));
+    st.restore_snapshot("before", "main").unwrap();
+    assert!(!cascades(&mut main, 5));
+    assert!(cascades(&mut b, 5));
+    st.reset_branch_to_branch("main", "b").unwrap();
+    assert!(cascades(&mut main, 6));
+    st.restore_snapshot("before", "b").unwrap();
+    assert!(!cascades(&mut b, 6));
+
+    // A new branch of the same name is not the branch of this session.
+    st.delete_branch("b").unwrap();
+    st.create_branch("b", "main").unwrap();
+    assert_ne!(code(&mut b, "DELETE FROM p WHERE id = 7"), "ok");
+    assert!(cascades(&mut Session::new(st.clone(), "b"), 7));
+}
+
+/// Every way to end `SET LOCAL kvist.as_of_commit` inside a transaction.
+const UNPIN: [&str; 6] = [
+    "SELECT set_config('kvist.as_of_commit', NULL, true)",
+    "SELECT set_config('kvist.as_of_commit', NULL, false)",
+    "SELECT set_config('kvist.as_of_commit', 'latest', true)",
+    "SET LOCAL kvist.as_of_commit TO DEFAULT",
+    "RESET kvist.as_of_commit",
+    "ROLLBACK TO before_pin",
+];
+
+/// Start a transaction, pin it to `commit` and unpin it again.
+fn begin_and_unpin(s: &mut Session, commit: &str, unpin: &str) {
+    run(
+        s,
+        "BEGIN ISOLATION LEVEL REPEATABLE READ; SAVEPOINT before_pin",
+    );
+    run(s, &format!("SET LOCAL kvist.as_of_commit = {commit}"));
+    run(s, unpin);
+    assert!(!s.is_as_of_pinned(), "{unpin}");
+}
+
+#[test]
+fn deletes_after_a_pinned_commit_follow_the_newest_foreign_keys() {
+    for unpin in UNPIN {
+        let st = store();
+        let mut s = unreferenced(&st);
+        let without = q(&mut s, "SELECT kvist_current_commit()");
+        run(&mut s, ADD);
+        let with = q(&mut s, "SELECT kvist_current_commit()");
+        begin_and_unpin(&mut s, &without, unpin);
+        run(&mut s, "DELETE FROM p WHERE id = 1; ROLLBACK");
+        begin_and_unpin(&mut s, &with, unpin);
+        run(&mut s, "DELETE FROM p WHERE id = 1; COMMIT");
+        assert_eq!(
+            q(&mut s, "SELECT count(*) FROM c WHERE p = 1"),
+            "0",
+            "{unpin}"
+        );
+    }
+}
+
+#[test]
+fn queries_after_a_pinned_commit_see_the_newest_schema() {
+    for unpin in UNPIN {
+        let st = store();
+        let mut s = sess(&st);
+        run(&mut s, "CREATE TABLE t (a INT); INSERT INTO t VALUES (1)");
+        let old = q(&mut s, "SELECT kvist_current_commit()");
+        run(&mut s, "ALTER TABLE t ADD COLUMN b INT DEFAULT 2");
+        let new = q(&mut s, "SELECT kvist_current_commit()");
+        for commit in [&old, &new] {
+            begin_and_unpin(&mut s, commit, unpin);
+            assert_eq!(q(&mut s, "SELECT * FROM t"), "1|2", "{unpin}");
+            run(&mut s, "COMMIT");
+        }
+    }
+}
+
+#[test]
+fn reset_all_and_discard_all_keep_a_pinned_commit() {
+    let st = store();
+    let mut s = unreferenced(&st);
+    let commit = q(&mut s, "SELECT kvist_current_commit()");
+    run(&mut s, ADD);
+    run(
+        &mut s,
+        &format!("BEGIN; SET LOCAL kvist.as_of_commit = {commit}"),
+    );
+    run(&mut s, "RESET ALL; DISCARD ALL");
+    assert!(s.is_as_of_pinned());
+    assert_eq!(code(&mut s, "DELETE FROM p WHERE id = 1"), "25006");
+}
+
+#[test]
+fn a_serializable_read_cannot_move_its_transaction_to_another_commit() {
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, "CREATE TABLE t (a INT); INSERT INTO t VALUES (1)");
+    for value in ["NULL", "'latest'"] {
+        run(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+        let sql = format!("SELECT set_config('kvist.as_of_commit', {value}, true) FROM t");
+        assert_eq!(code(&mut s, &sql), "25001");
+        run(&mut s, "ROLLBACK");
     }
 }

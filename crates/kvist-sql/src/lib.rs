@@ -61,6 +61,20 @@ mod tests {
     }
 
     #[test]
+    fn references_are_loaded_once_per_schema_change() {
+        let (mut s, _) = test_session();
+        s.execute_sql("CREATE TABLE p (id INT PRIMARY KEY); INSERT INTO p VALUES (1), (2)")
+            .unwrap();
+        let first = s.references().unwrap();
+        s.execute_sql("DELETE FROM p WHERE id = 1; BEGIN; DELETE FROM p; COMMIT")
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &s.references().unwrap()));
+        s.execute_sql("CREATE TABLE c (id INT REFERENCES p)")
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &s.references().unwrap()));
+    }
+
+    #[test]
     fn sql_cannot_manage_or_leave_its_branch() {
         let (mut sess, _) = test_session();
         sess.execute_sql("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);")
@@ -702,6 +716,36 @@ mod tests {
             .unwrap();
         assert_eq!(cleaned[0].rows[0][0], Value::Int64(2));
         assert_eq!(store.reactive().active_count(), 0);
+    }
+
+    #[test]
+    fn read_sets_track_the_names_that_search_path_tries() {
+        let (mut sess, _) = test_session();
+        let store = sess.store().clone();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&events);
+        store.on_commit_event(move |ev| seen.lock().unwrap().push(ev.clone()));
+        sess.execute_sql(
+            "CREATE SCHEMA app; CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);
+             SET search_path = app, public;
+             BEGIN READ ONLY;
+             SET LOCAL kvist.track_reads = on;
+             SELECT id FROM t WHERE id = 1;
+             SELECT kvist_register_read_set('sub');
+             COMMIT;",
+        )
+        .unwrap();
+        let mut invalidated_by = |sql: &str| {
+            events.lock().unwrap().clear();
+            sess.execute_sql(sql).unwrap();
+            let events = events.lock().unwrap();
+            assert!(!events.is_empty());
+            (events.iter()).any(|ev| store.reactive().match_commit(ev) == ["sub"])
+        };
+        assert!(!invalidated_by("CREATE TABLE public.other (id INT)"));
+        assert!(!invalidated_by("CREATE TABLE app.other (id INT)"));
+        // From now on, `t` is this table.
+        assert!(invalidated_by("CREATE TABLE app.t (id INT PRIMARY KEY)"));
     }
 
     #[test]

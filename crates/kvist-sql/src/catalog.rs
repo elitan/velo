@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use kvist_store::{ReadSnapshot, SequenceState, WriteBatch, next_prefix};
 use serde::{Deserialize, Serialize};
@@ -1158,6 +1158,61 @@ pub fn list_tables<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<TableSchema>> 
     }
     out.sort_by_key(|t| t.id);
     Ok(out)
+}
+
+/// Lowercase schema and name of a table.
+type TableName = (String, String);
+
+/// Which tables of a database have foreign keys to which.
+#[derive(Default)]
+pub(crate) struct References {
+    /// Id, schema and name of the tables referencing a table.
+    children: HashMap<TableName, Vec<(u32, String, String)>>,
+}
+
+impl References {
+    /// This decodes only the foreign keys of the tables.
+    pub fn load(view: &dyn KvView) -> SqlResult<Self> {
+        #[derive(Deserialize)]
+        struct Table {
+            id: u32,
+            #[serde(default = "default_public_schema")]
+            schema: String,
+            name: String,
+            foreign_keys: Vec<Reference>,
+        }
+        #[derive(Deserialize)]
+        struct Reference {
+            #[serde(default = "default_public_schema")]
+            ref_schema: String,
+            ref_table: String,
+        }
+        let mut refs = Self::default();
+        for (_, bytes) in view.kv_scan_prefix(PREFIX_CAT_TABLE)? {
+            let t: Table =
+                serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+            for fk in &t.foreign_keys {
+                let parent = Self::key(&fk.ref_schema, &fk.ref_table);
+                let children = refs.children.entry(parent).or_default();
+                children.push((t.id, t.schema.clone(), t.name.clone()));
+            }
+        }
+        for children in refs.children.values_mut() {
+            children.sort();
+            children.dedup();
+        }
+        Ok(refs)
+    }
+
+    fn key(schema: &str, name: &str) -> TableName {
+        (schema.to_ascii_lowercase(), name.to_ascii_lowercase())
+    }
+
+    /// Id, schema and name of the tables with a foreign key to `parent`, by id.
+    pub fn children(&self, parent: &TableSchema) -> &[(u32, String, String)] {
+        let key = Self::key(&parent.schema, &parent.name);
+        self.children.get(&key).map_or(&[], Vec::as_slice)
+    }
 }
 
 pub fn save_table_to_batch(batch: &mut WriteBatch, schema: &TableSchema) -> SqlResult<()> {
