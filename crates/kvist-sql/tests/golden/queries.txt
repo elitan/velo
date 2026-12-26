@@ -1,0 +1,294 @@
+CREATE TABLE t (id INT PRIMARY KEY, a INT, b BIGINT, n NUMERIC(10,2), f FLOAT8, ok BOOL, s TEXT, ts TIMESTAMP, iv INTERVAL, j JSONB, arr INT[])
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO t VALUES (1, 1, 10, 1.50, 1.5, true, 'abc', '2024-01-31 10:00:00', '1 day', '{"a":1,"b":[1,2]}', '{1,2,3}'), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), (3, 3, -5, -2.25, -0.5, false, 'ABC', '1999-12-31 23:59:59.123456', '1 mon 2 days 03:04:05', '{"a":null,"b":{"c":"x"}}', '{}'), (4, 1, 9223372036854775807, 99999999.99, 1e300, true, '', '2024-02-29', '-1 day', '[1,"two",null]', '{NULL,4}'), (5, 2147483647, 0, 0, 0, false, 'åäö🎉', '2024-01-31 10:00:00', '00:00:00', '"str"', '{4,3}'), (6, 3, 7, 1.5, 'NaN', NULL, 'a%b_c', '0001-01-01', '1 year', '5', '{1,2}')
+=> {"affected":6,"names":[],"rows":[],"types":[]}
+CREATE TABLE u (id INT PRIMARY KEY, tid INT, v INT, s TEXT)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO u VALUES (1,1,10,'abc'),(2,1,20,NULL),(3,2,NULL,'x'),(4,NULL,5,'ABC'),(5,99,7,'zzz'),(6,3,3,'abc')
+=> {"affected":6,"names":[],"rows":[],"types":[]}
+CREATE TABLE e (id INT, x INT, s TEXT)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT * FROM t ORDER BY id
+=> {"affected":6,"names":["id","a","b","n","f","ok","s","ts","iv","j","arr"],"rows":[["1","1","10","1.50","1.5","t","abc","2024-01-31 10:00:00","1 day","{\"a\": 1, \"b\": [1, 2]}","{1,2,3}"],["2",null,null,null,null,null,null,null,null,null,null],["3","3","-5","-2.25","-0.5","f","ABC","1999-12-31 23:59:59.123456","1 mon 2 days 03:04:05","{\"a\": null, \"b\": {\"c\": \"x\"}}","{}"],["4","1","9223372036854775807","99999999.99","1e+300","t","","2024-02-29 00:00:00","-1 days","[1, \"two\", null]","{NULL,4}"],["5","2147483647","0","0.00","0","f","åäö🎉","2024-01-31 10:00:00","00:00:00","\"str\"","{4,3}"],["6","3","7","1.50","NaN",null,"a%b_c","0001-01-01 00:00:00","1 year","5","{1,2}"]],"types":[23,23,20,1700,701,16,25,1114,1186,3802,1007]}
+SELECT id FROM t WHERE a NOT IN (SELECT tid FROM u) ORDER BY id
+=> {"affected":0,"names":["id"],"rows":[],"types":[23]}
+SELECT id FROM t WHERE a NOT IN (SELECT tid FROM u WHERE tid IS NOT NULL) ORDER BY id
+=> {"affected":1,"names":["id"],"rows":[["5"]],"types":[23]}
+SELECT id FROM t WHERE a NOT IN (SELECT x FROM e) ORDER BY id
+=> {"affected":6,"names":["id"],"rows":[["1"],["2"],["3"],["4"],["5"],["6"]],"types":[23]}
+SELECT id, a IN (SELECT tid FROM u) FROM t ORDER BY id
+=> {"affected":6,"names":["id","?column?"],"rows":[["1","t"],["2",null],["3","t"],["4","t"],["5",null],["6","t"]],"types":[23,16]}
+SELECT id, a NOT IN (1, NULL) FROM t ORDER BY id
+=> {"affected":6,"names":["id","?column?"],"rows":[["1","f"],["2",null],["3",null],["4","f"],["5",null],["6",null]],"types":[23,16]}
+SELECT id, a IN (1, NULL) FROM t ORDER BY id
+=> {"affected":6,"names":["id","?column?"],"rows":[["1","t"],["2",null],["3",null],["4","t"],["5",null],["6",null]],"types":[23,16]}
+SELECT id, a = ANY (SELECT tid FROM u), a <> ALL (SELECT tid FROM u), a > ALL (SELECT x FROM e), a > ANY (SELECT x FROM e) FROM t ORDER BY id
+=> {"affected":6,"names":["id","?column?","?column?","?column?","?column?"],"rows":[["1","t","f","t","f"],["2",null,null,"t","f"],["3","t","f","t","f"],["4","t","f","t","f"],["5",null,null,"t","f"],["6","t","f","t","f"]],"types":[23,16,16,16,16]}
+SELECT id, a > ALL (SELECT v FROM u) FROM t ORDER BY id
+=> {"affected":6,"names":["id","?column?"],"rows":[["1","f"],["2",null],["3","f"],["4","f"],["5",null],["6","f"]],"types":[23,16]}
+SELECT id, a < ANY (SELECT v FROM u) FROM t ORDER BY id
+=> {"affected":6,"names":["id","?column?"],"rows":[["1","t"],["2",null],["3","t"],["4","t"],["5",null],["6","t"]],"types":[23,16]}
+SELECT id, a = ANY(arr), a = ALL(arr), 1 = ANY(arr), 4 <> ALL(arr) FROM t ORDER BY id
+=> {"affected":6,"names":["id","?column?","?column?","?column?","?column?"],"rows":[["1","t","f","t","t"],["2",null,null,null,null],["3","f","t","f","t"],["4",null,"f",null,"f"],["5","f","f","f","f"],["6","f","f","t","t"]],"types":[23,16,16,16,16]}
+SELECT (SELECT v FROM u WHERE tid = 99), (SELECT v FROM u WHERE tid = 1000)
+=> {"affected":1,"names":["v","v"],"rows":[["7",null]],"types":[23,23]}
+SELECT (SELECT v FROM u)
+=> {"error":"21000"}
+SELECT id, (SELECT v FROM u WHERE u.tid = t.a) FROM t
+=> {"error":"21000"}
+SELECT id, (SELECT max(v) FROM u WHERE u.tid = t.a) FROM t ORDER BY id
+=> {"affected":6,"names":["id","max"],"rows":[["1","20"],["2",null],["3","3"],["4","20"],["5",null],["6","3"]],"types":[23,23]}
+SELECT id, (SELECT count(*) FROM u WHERE u.tid = t.id AND u.v > t.a) FROM t ORDER BY id
+=> {"affected":6,"names":["id","count"],"rows":[["1","2"],["2","0"],["3","0"],["4","0"],["5","0"],["6","0"]],"types":[23,20]}
+SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.tid = t.id) ORDER BY id
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["3"]],"types":[23]}
+SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.tid = t.id AND v IS NOT NULL) ORDER BY id
+=> {"affected":4,"names":["id"],"rows":[["2"],["4"],["5"],["6"]],"types":[23]}
+SELECT id FROM t WHERE EXISTS (SELECT NULL FROM e) ORDER BY id
+=> {"affected":0,"names":["id"],"rows":[],"types":[23]}
+SELECT t.id, u.id FROM t LEFT JOIN u ON t.id = u.tid ORDER BY t.id, u.id
+=> {"affected":7,"names":["id","id"],"rows":[["1","1"],["1","2"],["2","3"],["3","6"],["4",null],["5",null],["6",null]],"types":[23,23]}
+SELECT t.id, u.id FROM t RIGHT JOIN u ON t.id = u.tid ORDER BY t.id, u.id
+=> {"affected":6,"names":["id","id"],"rows":[["1","1"],["1","2"],["2","3"],["3","6"],[null,"4"],[null,"5"]],"types":[23,23]}
+SELECT t.id, u.id FROM t FULL JOIN u ON t.id = u.tid ORDER BY t.id, u.id
+=> {"affected":9,"names":["id","id"],"rows":[["1","1"],["1","2"],["2","3"],["3","6"],["4",null],["5",null],["6",null],[null,"4"],[null,"5"]],"types":[23,23]}
+SELECT t.id, u.id FROM t FULL JOIN u ON t.id = u.tid AND u.v > 10 ORDER BY t.id, u.id
+=> {"affected":11,"names":["id","id"],"rows":[["1","2"],["2",null],["3",null],["4",null],["5",null],["6",null],[null,"1"],[null,"3"],[null,"4"],[null,"5"],[null,"6"]],"types":[23,23]}
+SELECT t.id, u.id FROM t LEFT JOIN u ON t.id = u.tid AND t.id = 1 ORDER BY t.id, u.id
+=> {"affected":7,"names":["id","id"],"rows":[["1","1"],["1","2"],["2",null],["3",null],["4",null],["5",null],["6",null]],"types":[23,23]}
+SELECT t.id, u.id FROM t LEFT JOIN u ON t.id = u.tid WHERE u.id IS NULL ORDER BY t.id, u.id
+=> {"affected":3,"names":["id","id"],"rows":[["4",null],["5",null],["6",null]],"types":[23,23]}
+SELECT t.id, u.id FROM t LEFT JOIN u ON false ORDER BY t.id, u.id
+=> {"affected":6,"names":["id","id"],"rows":[["1",null],["2",null],["3",null],["4",null],["5",null],["6",null]],"types":[23,23]}
+SELECT t.id, u.id FROM t FULL JOIN u ON false ORDER BY t.id, u.id
+=> {"affected":12,"names":["id","id"],"rows":[["1",null],["2",null],["3",null],["4",null],["5",null],["6",null],[null,"1"],[null,"2"],[null,"3"],[null,"4"],[null,"5"],[null,"6"]],"types":[23,23]}
+SELECT t.id, u.id FROM t JOIN u ON t.s = u.s ORDER BY t.id, u.id
+=> {"affected":3,"names":["id","id"],"rows":[["1","1"],["1","6"],["3","4"]],"types":[23,23]}
+SELECT t.id, u.id FROM t JOIN u ON t.s IS NOT DISTINCT FROM u.s ORDER BY t.id, u.id
+=> {"affected":4,"names":["id","id"],"rows":[["1","1"],["1","6"],["2","2"],["3","4"]],"types":[23,23]}
+SELECT t.id, e.id FROM t LEFT JOIN e ON true ORDER BY t.id
+=> {"affected":6,"names":["id","id"],"rows":[["1",null],["2",null],["3",null],["4",null],["5",null],["6",null]],"types":[23,23]}
+SELECT t.id, e.id FROM t RIGHT JOIN e ON true ORDER BY t.id
+=> {"affected":0,"names":["id","id"],"rows":[],"types":[23,23]}
+SELECT t.id, u.id, u2.id FROM t LEFT JOIN u ON t.id = u.tid LEFT JOIN u u2 ON u.id = u2.v ORDER BY 1,2,3
+=> {"affected":7,"names":["id","id","id"],"rows":[["1","1",null],["1","2",null],["2","3","6"],["3","6",null],["4",null,null],["5",null,null],["6",null,null]],"types":[23,23,23]}
+SELECT t.id, u.id, u2.id FROM t LEFT JOIN u ON t.id = u.tid JOIN u u2 ON u.id = u2.id ORDER BY 1,2,3
+=> {"affected":4,"names":["id","id","id"],"rows":[["1","1","1"],["1","2","2"],["2","3","3"],["3","6","6"]],"types":[23,23,23]}
+SELECT t.id, u.id, x.id FROM t LEFT JOIN u ON t.id = u.tid RIGHT JOIN u x ON u.id = x.v ORDER BY 1,2,3
+=> {"affected":6,"names":["id","id","id"],"rows":[["2","3","6"],[null,null,"1"],[null,null,"2"],[null,null,"3"],[null,null,"4"],[null,null,"5"]],"types":[23,23,23]}
+SELECT id, tid FROM u JOIN (SELECT id AS tid FROM t) q USING (tid) ORDER BY 1
+=> {"affected":4,"names":["id","tid"],"rows":[["1","1"],["2","1"],["3","2"],["6","3"]],"types":[23,23]}
+SELECT * FROM (SELECT 1 AS a, 2 AS b) x JOIN (SELECT 1 AS a, 3 AS c) y USING (a)
+=> {"affected":1,"names":["a","b","c"],"rows":[["1","2","3"]],"types":[23,23,23]}
+SELECT a FROM (SELECT 1 AS a) x FULL JOIN (SELECT 2 AS a) y USING (a) ORDER BY 1
+=> {"affected":2,"names":["a"],"rows":[["1"],["2"]],"types":[23]}
+SELECT t.id, l.v FROM t, LATERAL (SELECT v FROM u WHERE u.tid = t.id ORDER BY v DESC LIMIT 1) l ORDER BY 1
+=> {"affected":3,"names":["id","v"],"rows":[["1","20"],["2",null],["3","3"]],"types":[23,23]}
+SELECT t.id, l.v FROM t LEFT JOIN LATERAL (SELECT v FROM u WHERE u.tid = t.id ORDER BY v DESC LIMIT 1) l ON true ORDER BY 1
+=> {"affected":6,"names":["id","v"],"rows":[["1","20"],["2",null],["3","3"],["4",null],["5",null],["6",null]],"types":[23,23]}
+SELECT t.id, l.c FROM t CROSS JOIN LATERAL (SELECT count(*) AS c FROM u WHERE u.tid = t.id) l ORDER BY 1
+=> {"affected":6,"names":["id","c"],"rows":[["1","2"],["2","1"],["3","1"],["4","0"],["5","0"],["6","0"]],"types":[23,20]}
+SELECT count(*), count(a), sum(a), avg(a), min(a), max(a) FROM t
+=> {"affected":1,"names":["count","count","sum","avg","min","max"],"rows":[["6","5","2147483655","429496731.00000000","1","2147483647"]],"types":[20,20,20,1700,23,23]}
+SELECT count(*), count(x), sum(x), avg(x), min(x), max(x) FROM e
+=> {"affected":1,"names":["count","count","sum","avg","min","max"],"rows":[["0","0",null,null,null,null]],"types":[20,20,20,1700,23,23]}
+SELECT x, count(*) FROM e GROUP BY x
+=> {"affected":0,"names":["x","count"],"rows":[],"types":[23,20]}
+SELECT count(*) FROM e HAVING count(*) > 0
+=> {"affected":0,"names":["count"],"rows":[],"types":[20]}
+SELECT count(*) FROM e HAVING count(*) = 0
+=> {"affected":1,"names":["count"],"rows":[["0"]],"types":[20]}
+SELECT a, count(*), sum(b), avg(n), min(s), max(ts) FROM t GROUP BY a ORDER BY a
+=> {"affected":4,"names":["a","count","sum","avg","min","max"],"rows":[["1","2","9223372036854775817","50000000.745000000000","","2024-02-29 00:00:00"],["3","2","2","-0.37500000000000000000","ABC","1999-12-31 23:59:59.123456"],["2147483647","1","0","0.00000000000000000000","åäö🎉","2024-01-31 10:00:00"],[null,"1",null,null,null,null]],"types":[23,20,1700,1700,25,1114]}
+SELECT a, sum(b) FROM t GROUP BY a HAVING sum(b) > 5 ORDER BY 1
+=> {"affected":1,"names":["a","sum"],"rows":[["1","9223372036854775817"]],"types":[23,1700]}
+SELECT a, count(DISTINCT s) FROM t GROUP BY a ORDER BY a NULLS FIRST
+=> {"affected":4,"names":["a","count"],"rows":[[null,"0"],["1","2"],["3","2"],["2147483647","1"]],"types":[23,20]}
+SELECT sum(b) FROM t
+=> {"affected":1,"names":["sum"],"rows":[["9223372036854775819"]],"types":[1700]}
+SELECT sum(b + 1) FROM t
+=> {"error":"22003"}
+SELECT sum(iv), avg(iv), min(iv), max(iv) FROM t
+=> {"affected":1,"names":["sum","avg","min","max"],"rows":[["1 year 1 mon 2 days 03:04:05","2 mons 18 days 10:12:49","-1 days","1 year"]],"types":[1186,1186,1186,1186]}
+SELECT bool_and(ok), bool_or(ok), every(ok) FROM t
+=> {"affected":1,"names":["bool_and","bool_or","every"],"rows":[["f","t","f"]],"types":[16,16,16]}
+SELECT string_agg(s, ',' ORDER BY id) FROM t
+=> {"affected":1,"names":["string_agg"],"rows":[["abc,ABC,,åäö🎉,a%b_c"]],"types":[25]}
+SELECT string_agg(s, ',' ORDER BY s DESC NULLS LAST) FROM t
+=> {"affected":1,"names":["string_agg"],"rows":[["åäö🎉,abc,a%b_c,ABC,"]],"types":[25]}
+SELECT array_agg(a ORDER BY id) FROM t
+=> {"affected":1,"names":["array_agg"],"rows":[["{1,NULL,3,1,2147483647,3}"]],"types":[1007]}
+SELECT array_agg(DISTINCT a ORDER BY a) FROM t
+=> {"affected":1,"names":["array_agg"],"rows":[["{1,3,2147483647,NULL}"]],"types":[1007]}
+SELECT array_agg(s ORDER BY id) FROM t
+=> {"affected":1,"names":["array_agg"],"rows":[["{abc,NULL,ABC,\"\",åäö🎉,a%b_c}"]],"types":[1009]}
+SELECT array_agg(x) FROM e
+=> {"affected":1,"names":["array_agg"],"rows":[[null]],"types":[1007]}
+SELECT json_agg(a ORDER BY id) FROM t
+=> {"affected":1,"names":["json_agg"],"rows":[["[1, null, 3, 1, 2147483647, 3]"]],"types":[114]}
+SELECT jsonb_agg(s ORDER BY id) FROM t
+=> {"affected":1,"names":["jsonb_agg"],"rows":[["[\"abc\", null, \"ABC\", \"\", \"åäö🎉\", \"a%b_c\"]"]],"types":[3802]}
+SELECT jsonb_object_agg(id, s) FROM t
+=> {"affected":1,"names":["jsonb_object_agg"],"rows":[["{\"1\": \"abc\", \"2\": null, \"3\": \"ABC\", \"4\": \"\", \"5\": \"åäö🎉\", \"6\": \"a%b_c\"}"]],"types":[3802]}
+SELECT count(*) FILTER (WHERE a > 1), sum(a) FILTER (WHERE a IS NULL) FROM t
+=> {"affected":1,"names":["count","sum"],"rows":[["3",null]],"types":[20,20]}
+SELECT DISTINCT a FROM t ORDER BY a
+=> {"affected":4,"names":["a"],"rows":[["1"],["3"],["2147483647"],[null]],"types":[23]}
+SELECT DISTINCT ON (a) a, id FROM t ORDER BY a, id DESC
+=> {"affected":4,"names":["a","id"],"rows":[["1","4"],["3","6"],["2147483647","5"],[null,"2"]],"types":[23,23]}
+SELECT DISTINCT ON (a) a, id FROM t ORDER BY a NULLS FIRST, id
+=> {"affected":4,"names":["a","id"],"rows":[[null,"2"],["1","1"],["3","3"],["2147483647","5"]],"types":[23,23]}
+SELECT DISTINCT a, ok FROM t ORDER BY a, ok
+=> {"affected":5,"names":["a","ok"],"rows":[["1","t"],["3","f"],["3",null],["2147483647","f"],[null,null]],"types":[23,16]}
+SELECT DISTINCT a FROM t ORDER BY id
+=> {"error":"42P10"}
+SELECT DISTINCT ON (a) a, id FROM t ORDER BY id
+=> {"error":"42P10"}
+SELECT a FROM t GROUP BY a ORDER BY count(*) DESC, a
+=> {"affected":4,"names":["a"],"rows":[["1"],["3"],["2147483647"],[null]],"types":[23]}
+SELECT a, id FROM t GROUP BY a
+=> {"error":"42803"}
+SELECT id, a FROM t GROUP BY id ORDER BY id
+=> {"affected":6,"names":["id","a"],"rows":[["1","1"],["2",null],["3","3"],["4","1"],["5","2147483647"],["6","3"]],"types":[23,23]}
+SELECT id FROM t ORDER BY a NULLS FIRST, id LIMIT 3
+=> {"affected":3,"names":["id"],"rows":[["2"],["1"],["4"]],"types":[23]}
+SELECT id FROM t ORDER BY a DESC, id LIMIT 3 OFFSET 1
+=> {"affected":3,"names":["id"],"rows":[["5"],["3"],["6"]],"types":[23]}
+SELECT id FROM t ORDER BY a DESC NULLS LAST, id OFFSET 2
+=> {"affected":4,"names":["id"],"rows":[["6"],["1"],["4"],["2"]],"types":[23]}
+SELECT id FROM t ORDER BY id LIMIT 0
+=> {"affected":0,"names":["id"],"rows":[],"types":[23]}
+SELECT id FROM t ORDER BY id LIMIT NULL
+=> {"affected":6,"names":["id"],"rows":[["1"],["2"],["3"],["4"],["5"],["6"]],"types":[23]}
+SELECT id FROM t ORDER BY id LIMIT -1
+=> {"error":"2201W"}
+SELECT id FROM t ORDER BY id OFFSET -1
+=> {"error":"2201X"}
+SELECT id FROM t ORDER BY id LIMIT ALL OFFSET 4
+=> {"affected":2,"names":["id"],"rows":[["5"],["6"]],"types":[23]}
+SELECT id FROM t ORDER BY id FETCH FIRST 2 ROWS ONLY
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+SELECT id FROM t ORDER BY f, id
+=> {"affected":6,"names":["id"],"rows":[["3"],["5"],["1"],["4"],["6"],["2"]],"types":[23]}
+SELECT id FROM t ORDER BY s, id
+=> {"affected":6,"names":["id"],"rows":[["4"],["3"],["6"],["1"],["5"],["2"]],"types":[23]}
+SELECT id FROM t ORDER BY iv, id
+=> {"affected":6,"names":["id"],"rows":[["4"],["5"],["1"],["3"],["6"],["2"]],"types":[23]}
+SELECT id FROM t ORDER BY j, id
+=> {"affected":6,"names":["id"],"rows":[["5"],["6"],["4"],["3"],["1"],["2"]],"types":[23]}
+SELECT id FROM t ORDER BY arr, id
+=> {"affected":6,"names":["id"],"rows":[["3"],["6"],["1"],["5"],["4"],["2"]],"types":[23]}
+SELECT id FROM t ORDER BY n DESC, id
+=> {"affected":6,"names":["id"],"rows":[["2"],["4"],["1"],["6"],["5"],["3"]],"types":[23]}
+SELECT id, row_number() OVER (ORDER BY id), rank() OVER (ORDER BY a), dense_rank() OVER (ORDER BY a), percent_rank() OVER (ORDER BY a), cume_dist() OVER (ORDER BY a) FROM t ORDER BY id
+=> {"affected":6,"names":["id","row_number","rank","dense_rank","percent_rank","cume_dist"],"rows":[["1","1","1","1","0","0.3333333333333333"],["2","2","6","4","1","1"],["3","3","3","2","0.4","0.6666666666666666"],["4","4","1","1","0","0.3333333333333333"],["5","5","5","3","0.8","0.8333333333333334"],["6","6","3","2","0.4","0.6666666666666666"]],"types":[23,20,20,20,701,701]}
+SELECT id, sum(a) OVER (ORDER BY id), sum(a) OVER (), count(*) OVER (PARTITION BY a), avg(a) OVER (PARTITION BY ok ORDER BY id) FROM t ORDER BY id
+=> {"affected":6,"names":["id","sum","sum","count","avg"],"rows":[["1","1","2147483655","2","1.00000000000000000000"],["2","1","2147483655","1",null],["3","4","2147483655","2","3.0000000000000000"],["4","5","2147483655","2","1.00000000000000000000"],["5","2147483652","2147483655","1","1073741825.00000000"],["6","2147483655","2147483655","2","3.0000000000000000"]],"types":[23,20,20,20,1700]}
+SELECT id, lag(a) OVER (ORDER BY id), lead(a) OVER (ORDER BY id), lag(a, 2) OVER (ORDER BY id), lag(a, 1, -1) OVER (ORDER BY id), lead(a, 0) OVER (ORDER BY id) FROM t ORDER BY id
+=> {"affected":6,"names":["id","lag","lead","lag","lag","lead"],"rows":[["1",null,null,null,"-1","1"],["2","1","3",null,"1",null],["3",null,"1","1",null,"3"],["4","3","2147483647",null,"3","1"],["5","1","3","3","1","2147483647"],["6","2147483647",null,"1","2147483647","3"]],"types":[23,23,23,23,23,23]}
+SELECT id, first_value(a) OVER (ORDER BY id), last_value(a) OVER (ORDER BY id), nth_value(a, 2) OVER (ORDER BY id), ntile(4) OVER (ORDER BY id) FROM t ORDER BY id
+=> {"affected":6,"names":["id","first_value","last_value","nth_value","ntile"],"rows":[["1","1","1",null,"1"],["2","1",null,null,"1"],["3","1","3",null,"2"],["4","1","1",null,"2"],["5","1","2147483647",null,"3"],["6","1","3",null,"4"]],"types":[23,23,23,23,23]}
+SELECT id, sum(a) OVER (ORDER BY a), count(*) OVER (ORDER BY a) FROM t ORDER BY id
+=> {"affected":6,"names":["id","sum","count"],"rows":[["1","2","2"],["2","2147483655","6"],["3","8","4"],["4","2","2"],["5","2147483655","5"],["6","8","4"]],"types":[23,20,20]}
+SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id
+=> {"affected":6,"names":["id","sum"],"rows":[["1","3"],["2","6"],["3","9"],["4","12"],["5","15"],["6","11"]],"types":[23,20]}
+SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING), count(*) OVER (ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING) FROM t ORDER BY id
+=> {"affected":6,"names":["id","sum","count"],"rows":[["1","7","0"],["2","9","0"],["3","11","1"],["4","6","2"],["5",null,"2"],["6",null,"2"]],"types":[23,20,20]}
+SELECT id, sum(id) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING), min(id) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM t ORDER BY id
+=> {"affected":6,"names":["id","sum","min"],"rows":[["1","1","1"],["2","3","2"],["3","6","3"],["4","10","4"],["5","15","5"],["6","21","6"]],"types":[23,20,23]}
+SELECT id, sum(id) OVER (ORDER BY a RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id
+=> {"affected":6,"names":["id","sum"],"rows":[["1","5"],["2","2"],["3","9"],["4","5"],["5","5"],["6","9"]],"types":[23,20]}
+SELECT id, sum(id) OVER (ORDER BY a DESC RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id
+=> {"affected":6,"names":["id","sum"],"rows":[["1","5"],["2","2"],["3","9"],["4","5"],["5","5"],["6","9"]],"types":[23,20]}
+SELECT id, sum(id) OVER (ORDER BY a GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t ORDER BY id
+=> {"affected":6,"names":["id","sum"],"rows":[["1","14"],["2","7"],["3","19"],["4","14"],["5","16"],["6","19"]],"types":[23,20]}
+SELECT id, sum(a) OVER w, max(a) OVER w FROM t WINDOW w AS (PARTITION BY ok ORDER BY id) ORDER BY id
+=> {"affected":6,"names":["id","sum","max"],"rows":[["1","1","1"],["2",null,null],["3","3","3"],["4","2","1"],["5","2147483650","2147483647"],["6","3","3"]],"types":[23,20,23]}
+SELECT id, sum(count(*)) OVER (ORDER BY id) FROM t GROUP BY id ORDER BY id
+=> {"affected":6,"names":["id","sum"],"rows":[["1","1"],["2","2"],["3","3"],["4","4"],["5","5"],["6","6"]],"types":[23,1700]}
+SELECT a, sum(count(*)) OVER (ORDER BY a), rank() OVER (ORDER BY count(*) DESC) FROM t GROUP BY a ORDER BY a
+=> {"affected":4,"names":["a","sum","rank"],"rows":[["1","2","1"],["3","4","1"],["2147483647","5","3"],[null,"6","3"]],"types":[23,1700,20]}
+SELECT id FROM t WHERE row_number() OVER () = 1
+=> {"error":"42P20"}
+SELECT count(*) FILTER (WHERE a > 1) OVER (ORDER BY id) FROM t ORDER BY id
+=> {"affected":6,"names":["count"],"rows":[["0"],["0"],["1"],["1"],["2"],["3"]],"types":[20]}
+WITH q AS (SELECT * FROM t WHERE a > 1) SELECT id FROM q ORDER BY id
+=> {"affected":3,"names":["id"],"rows":[["3"],["5"],["6"]],"types":[23]}
+WITH q(x, y) AS (SELECT id, a FROM t) SELECT x, y FROM q ORDER BY x
+=> {"affected":6,"names":["x","y"],"rows":[["1","1"],["2",null],["3","3"],["4","1"],["5","2147483647"],["6","3"]],"types":[23,23]}
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT * FROM r
+=> {"affected":5,"names":["n"],"rows":[["1"],["2"],["3"],["4"],["5"]],"types":[23]}
+WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT (n + 1) % 3 FROM r) SELECT * FROM r ORDER BY 1
+=> {"affected":3,"names":["n"],"rows":[["0"],["1"],["2"]],"types":[23]}
+WITH RECURSIVE r(n, p) AS (SELECT id, ARRAY[id] FROM u WHERE tid = 1 UNION ALL SELECT u.id, p || u.id FROM u JOIN r ON u.tid = r.n WHERE NOT u.id = ANY(p)) SELECT * FROM r ORDER BY 1, 2
+=> {"affected":7,"names":["n","p"],"rows":[["1","{1}"],["2","{1,2}"],["2","{2}"],["3","{1,2,3}"],["3","{2,3}"],["6","{1,2,3,6}"],["6","{2,3,6}"]],"types":[23,1007]}
+WITH d AS (DELETE FROM u WHERE id = 6 RETURNING *) SELECT * FROM d
+=> {"affected":1,"names":["id","tid","v","s"],"rows":[["6","3","3","abc"]],"types":[23,23,23,25]}
+WITH i AS (INSERT INTO u VALUES (6,3,3,'abc') RETURNING id, v) SELECT id + 1, v FROM i
+=> {"affected":1,"names":["?column?","v"],"rows":[["7","3"]],"types":[23,23]}
+WITH i AS (UPDATE u SET v = v + 1 RETURNING id, v) SELECT sum(v), (SELECT sum(v) FROM u) FROM i
+=> {"affected":1,"names":["sum","sum"],"rows":[["50","45"]],"types":[20,20]}
+WITH a AS (SELECT 1 AS x), b AS (SELECT x + 1 AS y FROM a) SELECT * FROM a, b
+=> {"affected":1,"names":["x","y"],"rows":[["1","2"]],"types":[23,23]}
+SELECT 1 UNION SELECT 1 UNION ALL SELECT 1
+=> {"affected":2,"names":["?column?"],"rows":[["1"],["1"]],"types":[23]}
+SELECT 1 UNION ALL SELECT NULL UNION SELECT NULL
+=> {"affected":2,"names":["?column?"],"rows":[[null],["1"]],"types":[23]}
+SELECT a FROM t INTERSECT SELECT tid FROM u ORDER BY 1
+=> {"affected":3,"names":["a"],"rows":[["1"],["3"],[null]],"types":[23]}
+SELECT a FROM t EXCEPT SELECT tid FROM u ORDER BY 1
+=> {"affected":1,"names":["a"],"rows":[["2147483647"]],"types":[23]}
+SELECT a FROM t EXCEPT ALL SELECT tid FROM u ORDER BY 1
+=> {"affected":2,"names":["a"],"rows":[["3"],["2147483647"]],"types":[23]}
+SELECT a FROM t INTERSECT ALL SELECT tid FROM u ORDER BY 1
+=> {"affected":4,"names":["a"],"rows":[["1"],["1"],["3"],[null]],"types":[23]}
+SELECT 1 UNION SELECT 2 INTERSECT SELECT 3
+=> {"affected":1,"names":["?column?"],"rows":[["1"]],"types":[23]}
+SELECT 1 UNION SELECT 2 EXCEPT SELECT 2 ORDER BY 1
+=> {"affected":1,"names":["?column?"],"rows":[["1"]],"types":[23]}
+SELECT 1 AS a UNION SELECT 2.5 ORDER BY a
+=> {"affected":2,"names":["a"],"rows":[["1"],["2.5"]],"types":[1700]}
+SELECT 1 UNION SELECT 'a'
+=> {"error":"22P02"}
+SELECT 1, 2 UNION SELECT 1
+=> {"error":"42601"}
+VALUES (1, 'a'), (2, 'b') ORDER BY 1 DESC
+=> {"affected":2,"names":["column1","column2"],"rows":[["2","b"],["1","a"]],"types":[23,25]}
+SELECT * FROM (VALUES (1, 'a'), (2, NULL)) v(x, y) ORDER BY x
+=> {"affected":2,"names":["x","y"],"rows":[["1","a"],["2",null]],"types":[23,25]}
+INSERT INTO u VALUES (1, 5, 5, 'dup') ON CONFLICT DO NOTHING RETURNING *
+=> {"affected":0,"names":["id","tid","v","s"],"rows":[],"types":[23,23,23,25]}
+INSERT INTO u VALUES (1, 5, 5, 'dup') ON CONFLICT (id) DO UPDATE SET v = u.v + EXCLUDED.v, s = EXCLUDED.s RETURNING *
+=> {"affected":1,"names":["id","tid","v","s"],"rows":[["1","1","16","dup"]],"types":[23,23,23,25]}
+INSERT INTO u VALUES (1, 5, 5, 'dup') ON CONFLICT (id) DO UPDATE SET v = 0 WHERE u.v > 1000 RETURNING *
+=> {"affected":0,"names":["id","tid","v","s"],"rows":[],"types":[23,23,23,25]}
+INSERT INTO u VALUES (1, 5, 5, 'dup')
+=> {"error":"23505"}
+INSERT INTO u VALUES (7, 5, 5, 'a'), (7, 6, 6, 'b') ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v
+=> {"error":"21000"}
+INSERT INTO u VALUES (7, 5, 5, 'a'), (7, 6, 6, 'b') ON CONFLICT (id) DO NOTHING RETURNING id, s
+=> {"affected":1,"names":["id","s"],"rows":[["7","a"]],"types":[23,25]}
+INSERT INTO u (id) VALUES (NULL)
+=> {"error":"23502"}
+INSERT INTO u VALUES (8), (9, 1)
+=> {"error":"42601"}
+INSERT INTO u (id, v) SELECT id + 100, a FROM t WHERE a IS NOT NULL RETURNING id, v
+=> {"affected":5,"names":["id","v"],"rows":[["101","1"],["103","3"],["104","1"],["105","2147483647"],["106","3"]],"types":[23,23]}
+UPDATE u SET v = t.a FROM t WHERE t.id = u.tid RETURNING u.id, u.v, t.id
+=> {"affected":5,"names":["id","v","id"],"rows":[["2","1","1"],["3",null,"2"],["6","3","3"],["1","1","1"],["7","2147483647","5"]],"types":[23,23,23]}
+UPDATE u SET (v, s) = (1, 'q') WHERE id = 101 RETURNING *
+=> {"affected":1,"names":["id","tid","v","s"],"rows":[["101",null,"1","q"]],"types":[23,23,23,25]}
+UPDATE u SET v = (SELECT max(a) FROM t), s = DEFAULT WHERE id = 101 RETURNING *
+=> {"affected":1,"names":["id","tid","v","s"],"rows":[["101",null,"2147483647",null]],"types":[23,23,23,25]}
+UPDATE u SET v = v / 0 WHERE id = 101
+=> {"error":"22012"}
+UPDATE u SET id = id + 1
+=> {"error":"23505"}
+UPDATE u SET id = -id
+=> {"affected":12,"names":[],"rows":[],"types":[]}
+DELETE FROM u USING t WHERE u.tid = t.id AND t.a = 1 RETURNING u.id, t.id
+=> {"affected":2,"names":["id","id"],"rows":[["-2","1"],["-1","1"]],"types":[23,23]}
+DELETE FROM u WHERE id < -100 RETURNING id
+=> {"affected":5,"names":["id"],"rows":[["-103"],["-104"],["-105"],["-106"],["-101"]],"types":[23]}
+SELECT * FROM u ORDER BY id
+=> {"affected":5,"names":["id","tid","v","s"],"rows":[["-7","5","2147483647","a"],["-6","3","3","abc"],["-5","99","8","zzz"],["-4",null,"6","ABC"],["-3","2",null,"x"]],"types":[23,23,23,25]}

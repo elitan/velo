@@ -987,7 +987,7 @@ fn window_functions_follow_frames_and_peers() {
             "0;0;1",
         ),
         ("count(*) OVER (ORDER BY id ROWS 1 PRECEDING)", "1;2;2"),
-        ("sum(id) OVER (ORDER BY id RANGE 1 PRECEDING)", "0A000"),
+        ("sum(id) OVER (ORDER BY id RANGE 1 PRECEDING)", "1;3;5"),
         ("sum(id) OVER (ORDER BY id ROWS -1 PRECEDING)", "22013"),
         (
             "sum(id) OVER (ROWS BETWEEN CURRENT ROW AND 1 PRECEDING)",
@@ -1223,7 +1223,7 @@ fn round1_review_sql_correctness_regressions() {
         "2"
     );
     assert!(matches!(
-        code(&mut s, "SELECT '2024-01-01'::date + 2000000000"),
+        code(&mut s, "SELECT '2024-01-01'::date + 2147480000"),
         "22008" | "22003"
     ));
     run(
@@ -1330,4 +1330,381 @@ fn round2_review_sql_regressions() {
     assert_eq!(code(&mut s, "INSERT INTO ro_t VALUES (5)"), "25P02");
     run(&mut s, "ROLLBACK;");
     assert_eq!(q(&mut s, "SELECT count(*) FROM ro_t"), "3");
+}
+
+#[test]
+fn operands_of_different_types_are_rejected_wherever_they_are_compared() {
+    let setup = "CREATE TABLE a (id INT, i INT, t TEXT); CREATE TABLE b (i INT, t TEXT);
+         INSERT INTO a VALUES (1, 3, '3'), (2, 1, 'x'); INSERT INTO b VALUES (3, 'x');";
+    check_all(
+        setup,
+        &[
+            ("SELECT id FROM a, b WHERE a.t = b.i", "42883"),
+            ("SELECT id FROM a JOIN b ON true WHERE a.t = b.i", "42883"),
+            ("SELECT id FROM a, b WHERE a.i = b.i AND a.t = b.i", "42883"),
+            ("SELECT id FROM a, b WHERE a.i", "42804"),
+            ("SELECT id FROM a, b WHERE a.i = b.i AND b.t = 'x'", "1"),
+            ("SELECT id FROM a WHERE t IN (SELECT i FROM b)", "42883"),
+            (
+                "SELECT id FROM a WHERE (i, t) IN (SELECT i, i FROM b)",
+                "42883",
+            ),
+            (
+                "SELECT id FROM a WHERE (i, 'x') IN (SELECT i, t FROM b)",
+                "1",
+            ),
+            (
+                "SELECT id FROM a WHERE '3' IN (SELECT i FROM b) ORDER BY id",
+                "1;2",
+            ),
+            ("SELECT id FROM a WHERE 'x' IN (SELECT i FROM b)", "22P02"),
+            ("SELECT id FROM a WHERE t IN (1, 2)", "42883"),
+            ("SELECT id FROM a WHERE t BETWEEN 1 AND 2", "42883"),
+            ("SELECT id FROM a WHERE t = ANY (ARRAY[1, 2])", "42883"),
+            ("SELECT id FROM a WHERE t = ANY (SELECT i FROM b)", "42883"),
+            ("SELECT id FROM a WHERE i = ANY (id)", "42809"),
+            ("SELECT nullif(t, 1) FROM a", "42883"),
+            ("SELECT CASE t WHEN 1 THEN 2 END FROM a", "42883"),
+            ("SELECT id FROM a WHERE t IS DISTINCT FROM 1", "42883"),
+        ],
+    );
+}
+
+#[test]
+fn clauses_after_a_query_in_parentheses_belong_to_it() {
+    let setup = "CREATE TABLE a (id INT, i INT); INSERT INTO a VALUES (1, 3), (2, 1), (3, 2);";
+    check_all(
+        setup,
+        &[
+            ("(SELECT id FROM a LIMIT 3) ORDER BY i", "2;3;1"),
+            ("(SELECT id FROM a ORDER BY i) LIMIT 1", "2"),
+            ("((SELECT id FROM a ORDER BY i) LIMIT 2) OFFSET 1", "3;1"),
+            ("(SELECT id FROM a ORDER BY id) ORDER BY 1", "42601"),
+            ("(SELECT id FROM a LIMIT 1) LIMIT 1", "42601"),
+            (
+                "WITH x AS (SELECT 1) (WITH y AS (SELECT 2) SELECT * FROM y)",
+                "42601",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn read_only_transactions_stay_read_only() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT PRIMARY KEY); INSERT INTO a VALUES (1);",
+    );
+    run(&mut s, "BEGIN; SET TRANSACTION READ ONLY;");
+    assert_eq!(q(&mut s, "SHOW transaction_read_only"), "on");
+    assert_eq!(q(&mut s, "SELECT id FROM a"), "1");
+    assert_eq!(code(&mut s, "SET TRANSACTION READ WRITE"), "25001");
+    run(
+        &mut s,
+        "ROLLBACK; BEGIN; SELECT id FROM a; SET TRANSACTION READ ONLY;",
+    );
+    assert_eq!(code(&mut s, "DELETE FROM a"), "25006");
+    run(&mut s, "ROLLBACK; BEGIN READ ONLY;");
+    assert_eq!(code(&mut s, "SELECT id FROM a FOR UPDATE"), "25006");
+    run(
+        &mut s,
+        "ROLLBACK; BEGIN READ ONLY; SET TRANSACTION READ WRITE; DELETE FROM a; COMMIT;",
+    );
+    assert_eq!(q(&mut s, "SELECT count(*) FROM a"), "0");
+}
+
+#[test]
+fn names_are_checked_even_if_no_row_needs_them() {
+    let setup =
+        "CREATE TABLE e (id INT PRIMARY KEY, x INT, t TEXT); CREATE TABLE f (id INT, y INT);";
+    check_all(
+        setup,
+        &[
+            ("SELECT nope FROM e", "42703"),
+            ("SELECT e.nope FROM e", "42703"),
+            ("SELECT z.id FROM e", "42P01"),
+            ("SELECT 1 FROM e WHERE false AND nope = 1", "42703"),
+            ("SELECT id FROM e ORDER BY nope", "42703"),
+            (
+                "SELECT id FROM e UNION SELECT id FROM f ORDER BY x",
+                "42703",
+            ),
+            ("SELECT count(nope) FROM e", "42703"),
+            ("SELECT 1 FROM e JOIN f ON e.id = f.nope", "42703"),
+            ("SELECT 1 FROM e, (SELECT e.id) q", "42P01"),
+            ("SELECT row_number() OVER (ORDER BY nope) FROM e", "42703"),
+            (
+                "SELECT 1 FROM e WHERE EXISTS (SELECT 1 FROM f WHERE f.id = e.nope)",
+                "42703",
+            ),
+            ("WITH w AS (SELECT nope FROM f) SELECT 1", "42703"),
+            ("UPDATE e SET x = nope", "42703"),
+            ("DELETE FROM e USING f WHERE f.nope = e.id", "42703"),
+            ("DELETE FROM e RETURNING nope", "42703"),
+            (
+                "INSERT INTO e VALUES (1) ON CONFLICT (id) DO UPDATE SET x = nope",
+                "42703",
+            ),
+            ("CREATE VIEW v AS SELECT nope FROM f", "42703"),
+            ("CREATE VIEW v AS SELECT * FROM nope", "42P01"),
+            ("SELECT 1 FROM f WHERE id IN (SELECT 1, 2)", "42601"),
+            ("SELECT 1 FROM f WHERE id = (SELECT 1, 2)", "42601"),
+            // Names that do exist, in places where one could miss them.
+            ("SELECT id AS k, f FROM f ORDER BY k", ""),
+            ("SELECT id AS k, count(*) FROM f GROUP BY k", ""),
+            ("SELECT id FROM e UNION SELECT y FROM f ORDER BY id", ""),
+            ("SELECT q.a FROM e, LATERAL (SELECT e.id AS a) q", ""),
+            (
+                "SELECT (WITH w AS (SELECT e.id) SELECT * FROM w) FROM e",
+                "",
+            ),
+            (
+                "WITH RECURSIVE r (n) AS (SELECT 1 UNION SELECT n + 1 FROM r WHERE n < 2) SELECT n FROM r ORDER BY n",
+                "1;2",
+            ),
+            ("SELECT ctid FROM e", ""),
+        ],
+    );
+}
+
+#[test]
+fn expressions_of_a_table_are_checked_when_they_are_defined() {
+    check_all(
+        "CREATE TABLE t (x INT, d TEXT DEFAULT 'a'); CREATE TYPE mood AS ENUM ('ok', 'bad');",
+        &[
+            ("CREATE TABLE k (x TEXT, CHECK (x > 1))", "42883"),
+            ("CREATE TABLE k (x TEXT, CHECK (length(x)))", "42804"),
+            ("CREATE TABLE k (x INT, CHECK (y > 1))", "42703"),
+            ("CREATE TABLE k (x INT, CHECK (sum(x) > 1))", "42803"),
+            ("CREATE TABLE k (x INT DEFAULT 'q')", "22P02"),
+            ("CREATE TABLE k (x INT DEFAULT true)", "42804"),
+            ("CREATE TABLE k (x INT, y INT DEFAULT x)", "0A000"),
+            ("ALTER TABLE t ADD CHECK (x = 'q')", "22P02"),
+            ("ALTER TABLE t ADD CHECK (x IN (SELECT 1))", "0A000"),
+            ("ALTER TABLE t ADD COLUMN y INT DEFAULT 'a'", "22P02"),
+            ("ALTER TABLE t ALTER COLUMN x SET DEFAULT true", "42804"),
+            ("CREATE INDEX i ON t (x) WHERE x", "42804"),
+            ("CREATE INDEX i ON t (lower(y))", "42703"),
+            // The table still works, and so do all kinds of valid definitions.
+            ("INSERT INTO t VALUES (1); SELECT * FROM t", "1|a"),
+            (
+                "CREATE TABLE k (m mood DEFAULT 'ok' CHECK (m <> 'bad'), j JSONB DEFAULT '{}',
+                     a TEXT[] DEFAULT '{}', b BIGINT DEFAULT 1, d DATE CHECK (d > '2024-01-01'));
+                 INSERT INTO k DEFAULT VALUES; SELECT * FROM k",
+                "ok|{}|{}|1|NULL",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn operators_are_checked_even_if_no_row_needs_them() {
+    let setup = "CREATE TABLE e (i INT, t TEXT, b BOOL, j JSONB, d DATE, iv INTERVAL, a INT[]);";
+    let bad = [
+        "i + t",
+        "i * b",
+        "d * 2",
+        "iv - i",
+        "i LIKE '1%'",
+        "i ~ '1'",
+        "i -> 'a'",
+        "b ? 'a'",
+        "j @> i",
+        "i && a",
+        "b <@ a",
+        "i || i",
+        "j - 1.5",
+        "-t",
+        "t = ANY (a)",
+    ];
+    let good = [
+        "i || t",
+        "d + 1",
+        "iv * 2",
+        "iv / 1.5",
+        "t LIKE '1%'",
+        "j -> 'a'",
+        "j ? 'a'",
+        "j @> '{}'",
+        "a && '{1}'",
+        "a <@ a",
+        "a || i",
+        "j - 'a'",
+        "j - 1",
+        "-iv",
+        "a[1]",
+        "d - d",
+        "d + iv",
+    ];
+    let query = |e: &str| format!("SELECT (SELECT {e} FROM e) WHERE false");
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, setup);
+    for e in bad {
+        assert_eq!(code(&mut s, &query(e)), "42883", "{e}");
+    }
+    assert_eq!(code(&mut s, &query("i[1]")), "42804");
+    for e in good {
+        assert_eq!(q(&mut s, &query(e)), "", "{e}");
+    }
+}
+
+/// Some syntax is short for a longer expression that has an operand more than once. Nested, that
+/// must neither fill the memory nor take forever.
+#[test]
+fn short_statements_do_not_become_huge_expressions() {
+    let started = std::time::Instant::now();
+    let nest = |n: usize, start: &str, end: &str| start.repeat(n) + "1" + &end.repeat(n);
+    let mut windows = "w0 AS (PARTITION BY 1".to_string() + &" + 1".repeat(200) + ")";
+    let mut calls = String::new();
+    for i in 1..2_000 {
+        windows += &format!(", w{i} AS (w{})", i - 1);
+        calls += &format!("count(*) OVER w{i}, ");
+    }
+    let too_complex = [
+        nest(1, "SELECT ", &" BETWEEN SYMMETRIC 1 AND 2".repeat(30)),
+        nest(20, "(", " BETWEEN SYMMETRIC true AND false)"),
+        nest(25, "((", ", 1) < (1, 1))"),
+        nest(20, "(ROW(", ") IN (ROW(true), ROW(false), ROW(true)))"),
+        nest(20, "(ROW(", ") BETWEEN ROW(true) AND ROW(true))"),
+        format!("{calls} 1 WINDOW {windows}"),
+    ];
+    let st = store();
+    let mut s = sess(&st);
+    for sql in too_complex {
+        let sql = format!("SELECT {}", sql.trim_start_matches("SELECT "));
+        assert_eq!(code(&mut s, &sql), "54001", "{:.60}", sql);
+    }
+    // These are not copied at all.
+    let sql = format!("SELECT {}", nest(25, "substring(", ", 1)"));
+    assert_eq!(q(&mut s, &sql), "1");
+    let sql = format!("SELECT {}", nest(25, "position(", ", '1')"));
+    assert_eq!(q(&mut s, &sql), "1");
+    let sql = format!("SELECT {}", nest(25, "trim(", ")"));
+    assert_eq!(q(&mut s, &sql), "1");
+    // Long lists are fine.
+    let rows: Vec<String> = (0..20_000).map(|i| format!("({i}, 1)")).collect();
+    let sql = format!(
+        "SELECT (19999, 1) IN ({0}), (5, 5) IN ({0})",
+        rows.join(",")
+    );
+    assert_eq!(q(&mut s, &sql), "t|f");
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+#[test]
+fn calls_with_keywords_and_negative_numbers() {
+    check_all(
+        "",
+        &[
+            ("SELECT trim(LEADING 'x' FROM 'xxaxx')", "axx"),
+            ("SELECT trim(TRAILING 'x' FROM 'xxaxx')", "xxa"),
+            ("SELECT trim(BOTH 'x' FROM 'xxaxx')", "a"),
+            ("SELECT trim('x' FROM 'xxaxx')", "a"),
+            ("SELECT trim(FROM '  a ') || '.'", "a."),
+            ("SELECT trim('  a ') || '.'", "a."),
+            ("SELECT trim('xax', 'x')", "a"),
+            ("SELECT btrim('xax', 'x')", "a"),
+            ("SELECT substring('hello' FROM 2 FOR 3)", "ell"),
+            ("SELECT substring('hello' FOR 2)", "he"),
+            ("SELECT substring('hello', 2, 3)", "ell"),
+            ("SELECT substring('hello', 4)", "lo"),
+            ("SELECT substring()", "42601"),
+            ("SELECT position('l' IN 'hello')", "3"),
+            ("SELECT -(-9223372036854775808)", "22003"),
+            ("SELECT - -9223372036854775807", "9223372036854775807"),
+            ("SELECT -9223372036854775808", "-9223372036854775808"),
+            ("SELECT 'x<b>' ~ '\\<b\\>$'", "t"),
+        ],
+    );
+}
+
+/// `1` and `1.0` are equal, but have different keys in an index.
+#[test]
+fn indexes_on_json_find_equal_numbers() {
+    let setup = "CREATE TABLE t (id INT PRIMARY KEY, j JSONB); CREATE INDEX t_j ON t (j);
+        CREATE INDEX t_g ON t USING gin (j);
+        CREATE TABLE p (j JSONB PRIMARY KEY); INSERT INTO p VALUES ('{\"a\": 1.0}'), ('\"x\"');
+        INSERT INTO t VALUES (1, '{\"a\": 1}'), (2, '{\"a\": 1.0}'), (3, '{\"a\": 1.5}'),
+            (4, '{\"a\": 0}'), (5, '{\"a\": -0.0}')";
+    let cases = [
+        ("SELECT id FROM t WHERE j = '{\"a\": 1}' ORDER BY id", "1;2"),
+        (
+            "SELECT id FROM t WHERE j = '{\"a\": 1.0}' ORDER BY id",
+            "1;2",
+        ),
+        ("SELECT id FROM t WHERE j = '{\"a\": 1.5}'", "3"),
+        (
+            "SELECT id FROM t WHERE j @> '{\"a\": 1.0}' ORDER BY id",
+            "1;2",
+        ),
+        (
+            "SELECT id FROM t WHERE j @> '{\"a\": 0}' ORDER BY id",
+            "4;5",
+        ),
+        ("SELECT count(*) FROM p WHERE j = '{\"a\": 1}'", "1"),
+        ("SELECT count(*) FROM p WHERE j = '\"x\"'", "1"),
+    ];
+    check_all(setup, &cases);
+}
+
+#[test]
+fn rows_of_an_array_have_the_same_length() {
+    check_all(
+        "CREATE TABLE t (a INT[]); INSERT INTO t VALUES ('{1}'), ('{1,2}')",
+        &[
+            ("SELECT ARRAY[ARRAY[1], ARRAY[1, 2]]", "2202E"),
+            ("SELECT ARRAY[ARRAY[1, 2], ARRAY[3, 4]]", "{{1,2},{3,4}}"),
+            ("SELECT ARRAY[ARRAY[]::int[], ARRAY[]::int[]]", "{}"),
+            ("SELECT '{{1},{1,2}}'::int[]", "22P02"),
+            ("SELECT '{{},{}}'::int[]", "{}"),
+            ("SELECT array_agg(a) FROM t", "2202E"),
+            ("SELECT ARRAY[[1, 2]] || ARRAY[3]", "2202E"),
+            ("SELECT ARRAY[[1, 2]] || ARRAY[3, 4]", "{{1,2},{3,4}}"),
+            ("SELECT ARRAY[1, NULL]", "{1,NULL}"),
+            // `int[]` can become `numeric[]`.
+            (
+                "SELECT CASE WHEN true THEN '{1}'::int[] ELSE ARRAY[1.5] END, pg_typeof(coalesce('{1}'::int[], ARRAY[1.5]))",
+                "{1}|numeric[]",
+            ),
+            (
+                "SELECT '{1}'::int[] UNION SELECT ARRAY[2.5] ORDER BY 1",
+                "{1};{2.5}",
+            ),
+            ("SELECT coalesce('{1}'::int[], '{a}'::text[])", "42804"),
+            ("SELECT '{1}'::int[] || ARRAY[1.5]", "{1,1.5}"),
+            ("SELECT array_append('{1}'::int[], 1.5)", "{1,1.5}"),
+            ("SELECT array_prepend(1.5, '{1}'::int[])", "{1.5,1}"),
+            ("SELECT array_cat(ARRAY[1.5], '{1}'::int[])", "{1.5,1}"),
+        ],
+    );
+}
+
+/// What a function returns is not always known before it runs. Then it is not a text either.
+#[test]
+fn results_of_unknown_types_can_be_compared() {
+    check_all(
+        "CREATE TABLE users (id INT PRIMARY KEY)",
+        &[
+            (
+                "WITH t AS (SELECT 'users'::regclass AS oid) SELECT count(*) FROM t WHERE oid = 1",
+                "0",
+            ),
+            (
+                "SELECT count(*) FROM (SELECT 'int4'::regtype AS t) x WHERE t = 23",
+                "1",
+            ),
+            (
+                "SELECT count(*) FROM (SELECT 'public'::regnamespace AS n) x WHERE n = 2200",
+                "1",
+            ),
+            (
+                "SELECT count(*) FROM (SELECT pg_current_xact_id() AS n) x WHERE n > 0",
+                "1",
+            ),
+            ("SELECT * FROM (SELECT 'a' AS n) x WHERE n = 1", "42883"),
+        ],
+    );
 }

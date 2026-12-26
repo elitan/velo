@@ -216,10 +216,12 @@ fn review_hardening_type_inference_set_config_and_catalog_edges() {
     assert_eq!(mixed_greatest[0].columns[0].data_type, DataType::Numeric);
     assert_eq!(mixed_greatest[0].columns[1].data_type, DataType::Numeric);
 
-    // 2. INT4 arithmetic overflow must not narrow to DataType::Int4
-    let overflow = s.execute_sql("SELECT 2147483647 + 1").unwrap();
-    assert_eq!(overflow[0].columns[0].data_type, DataType::Int8);
-    assert_eq!(overflow[0].rows[0][0], Value::Int64(2_147_483_648));
+    // 2. INT4 arithmetic fails on overflow, as in PostgreSQL, and INT8 arithmetic goes on
+    let overflow = s.execute_sql("SELECT 2147483647 + 1").unwrap_err();
+    assert_eq!(overflow.sqlstate(), "22003");
+    let wide = s.execute_sql("SELECT 2147483647::bigint + 1").unwrap();
+    assert_eq!(wide[0].columns[0].data_type, DataType::Int8);
+    assert_eq!(wide[0].rows[0][0], Value::Int64(2_147_483_648));
 
     // 3. Whole-row alias lookup prefers inner scope over outer scope with the same alias
     let whole_row = s

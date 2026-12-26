@@ -1,0 +1,164 @@
+CREATE TABLE a (id INT PRIMARY KEY, v INT, t TEXT, d DATE, b BOOL, j JSONB, ts TIMESTAMP, tz TIMESTAMPTZ, n NUMERIC, big BIGINT, arr INT[])
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE e (id INT PRIMARY KEY, v INT)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT * FROM e WHERE v
+=> {"error":"42804"}
+SELECT * FROM e WHERE v = 'x'
+=> {"error":"22P02"}
+SELECT * FROM e WHERE v + 1
+=> {"error":"42804"}
+SELECT * FROM e WHERE NOT v
+=> {"error":"42804"}
+SELECT * FROM e WHERE v = 1 AND v
+=> {"error":"42804"}
+SELECT count(*) FROM e HAVING count(*)
+=> {"error":"42804"}
+SELECT * FROM e JOIN a ON e.id
+=> {"error":"42804"}
+SELECT * FROM e JOIN a ON e.id = a.id AND a.v
+=> {"error":"42804"}
+SELECT * FROM e LEFT JOIN a ON 1
+=> {"error":"42804"}
+SELECT 'a' = 1
+=> {"error":"22P02"}
+SELECT 1 IN ('1', '2')
+=> {"affected":1,"names":["?column?"],"rows":[["t"]],"types":[16]}
+SELECT 1 IN ('1', 'x')
+=> {"error":"22P02"}
+SELECT 1 BETWEEN '0' AND '5'
+=> {"affected":1,"names":["?column?"],"rows":[["t"]],"types":[16]}
+SELECT 1 + '2', '3' * 2, 7 / '2', 7.5 + '1'
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?"],"rows":[["3","6","3","8.5"]],"types":[23,23,23,1700]}
+SELECT 1 + 'x'
+=> {"error":"22P02"}
+SELECT NULLIF(1, '1'), NULLIF('a', 'b'), NULLIF(NULL, 1)
+=> {"affected":1,"names":["nullif","nullif","nullif"],"rows":[[null,"a",null]],"types":[23,25,23]}
+SELECT 1 IS DISTINCT FROM '1'
+=> {"affected":1,"names":["?column?"],"rows":[["f"]],"types":[16]}
+SELECT CASE 1 WHEN '1' THEN 'x' ELSE 'y' END
+=> {"affected":1,"names":["case"],"rows":[["x"]],"types":[25]}
+SELECT CASE WHEN 1 THEN 2 END
+=> {"error":"42804"}
+SELECT CASE WHEN 'true' THEN 2 END
+=> {"affected":1,"names":["case"],"rows":[["2"]],"types":[23]}
+INSERT INTO a VALUES (1, 10, 'x', '2024-01-01', true, '{"a":1}', '2024-01-01 10:00', '2024-01-01 10:00+00', 1.5, 9000000000, '{1,2}'), (2, NULL, 'y', NULL, false, '[1]', NULL, NULL, 'NaN', -5, NULL), (3, 30, NULL, '2023-05-05', NULL, NULL, '2020-02-02', '2020-02-02', -2.25, 0, '{}')
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+SELECT id FROM a WHERE d = '2024-01-01' ORDER BY 1
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT id FROM a WHERE d > '2023-12-31' ORDER BY 1
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT id FROM a WHERE ts >= '2024-01-01' ORDER BY 1
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT id FROM a WHERE ts BETWEEN '2020-01-01' AND '2024-01-01' ORDER BY 1
+=> {"affected":1,"names":["id"],"rows":[["3"]],"types":[23]}
+SELECT id FROM a WHERE j = '{"a": 1}' ORDER BY 1
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT id FROM a WHERE arr = '{1,2}' ORDER BY 1
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT id FROM a WHERE v = ANY('{10,30}') ORDER BY 1
+=> {"affected":2,"names":["id"],"rows":[["1"],["3"]],"types":[23]}
+SELECT id FROM a WHERE b = 't' ORDER BY 1
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT id FROM a WHERE b ORDER BY 1
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT id FROM a WHERE NOT b ORDER BY 1
+=> {"affected":1,"names":["id"],"rows":[["2"]],"types":[23]}
+SELECT id FROM a WHERE n = 'NaN' ORDER BY 1
+=> {"affected":1,"names":["id"],"rows":[["2"]],"types":[23]}
+SELECT id FROM a WHERE big = '9000000000' ORDER BY 1
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT id FROM a WHERE v = '9000000000' ORDER BY 1
+=> {"error":"22003"}
+SELECT id FROM a WHERE v = 9000000000 ORDER BY 1
+=> {"affected":0,"names":["id"],"rows":[],"types":[23]}
+SELECT id FROM a WHERE d = ts ORDER BY 1
+=> {"affected":0,"names":["id"],"rows":[],"types":[23]}
+SELECT count(*) FILTER (WHERE v) FROM a
+=> {"error":"42804"}
+SELECT count(*) FILTER (WHERE b) FROM a
+=> {"affected":1,"names":["count"],"rows":[["1"]],"types":[20]}
+SELECT string_agg(t, ',' ORDER BY id) FILTER (WHERE id > '1') FROM a
+=> {"affected":1,"names":["string_agg"],"rows":[["y"]],"types":[25]}
+WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT * FROM r ORDER BY 1
+=> {"affected":5,"names":["n"],"rows":[["1"],["2"],["3"],["4"],["5"]],"types":[23]}
+WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1.5 FROM r WHERE n < 5) SELECT * FROM r ORDER BY 1
+=> {"error":"42804"}
+WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1, 2 FROM r WHERE n < 5) SELECT * FROM r ORDER BY 1
+=> {"error":"42601"}
+WITH RECURSIVE r AS (SELECT 1.0 AS n UNION ALL SELECT 5 FROM r WHERE n < 5) SELECT * FROM r ORDER BY 1
+=> {"affected":2,"names":["n"],"rows":[["1.0"],["5"]],"types":[1700]}
+WITH RECURSIVE r(x, p) AS (SELECT 1, 'a' UNION ALL SELECT x + 1, p || 'b' FROM r WHERE x < 4) SELECT * FROM r ORDER BY 1
+=> {"affected":4,"names":["x","p"],"rows":[["1","a"],["2","ab"],["3","abb"],["4","abbb"]],"types":[23,25]}
+WITH RECURSIVE r(x, p) AS (SELECT 1, ARRAY[1] UNION ALL SELECT x + 1, p || x FROM r WHERE x < 4) SELECT * FROM r ORDER BY 1
+=> {"affected":4,"names":["x","p"],"rows":[["1","{1}"],["2","{1,1}"],["3","{1,1,2}"],["4","{1,1,2,3}"]],"types":[23,1007]}
+WITH i AS (UPDATE a SET v = v + 1 RETURNING id, v) SELECT sum(v), (SELECT sum(v) FROM a) FROM i
+=> {"affected":1,"names":["sum","sum"],"rows":[["42","40"]],"types":[20,20]}
+WITH i AS (INSERT INTO e VALUES (1, 1), (2, 2) RETURNING *) SELECT (SELECT count(*) FROM e), count(*) FROM i
+=> {"affected":1,"names":["count","count"],"rows":[["0","2"]],"types":[20,20]}
+WITH d AS (DELETE FROM e WHERE id = 1 RETURNING *) SELECT (SELECT count(*) FROM e), d.* FROM d
+=> {"affected":1,"names":["count","id","v"],"rows":[["2","1","1"]],"types":[20,23,23]}
+UPDATE e SET v = 8 RETURNING v, (SELECT max(v) FROM e)
+=> {"affected":1,"names":["v","max"],"rows":[["8","2"]],"types":[23,23]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+UPDATE e SET v = 9 RETURNING v, (SELECT max(v) FROM e)
+=> {"affected":1,"names":["v","max"],"rows":[["9","8"]],"types":[23,23]}
+WITH i AS (UPDATE a SET v = v + 1 RETURNING id, v) SELECT sum(v), (SELECT sum(v) FROM a) FROM i
+=> {"affected":1,"names":["sum","sum"],"rows":[["44","42"]],"types":[20,20]}
+DELETE FROM e RETURNING id, (SELECT count(*) FROM e)
+=> {"affected":1,"names":["id","count"],"rows":[["2","1"]],"types":[23,20]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT id FROM a WHERE v = a.b
+=> {"error":"42883"}
+SELECT id FROM a WHERE t = 5
+=> {"error":"42883"}
+SELECT id FROM a WHERE d = 5
+=> {"error":"42883"}
+UPDATE a SET v = '5' WHERE id = 1 RETURNING v
+=> {"affected":1,"names":["v"],"rows":[["5"]],"types":[23]}
+UPDATE a SET v = t
+=> {"error":"42804"}
+UPDATE a SET v = n WHERE id = 1 RETURNING v
+=> {"affected":1,"names":["v"],"rows":[["2"]],"types":[23]}
+UPDATE a SET v = b
+=> {"error":"42804"}
+UPDATE a SET t = v WHERE id = 1 RETURNING t
+=> {"affected":1,"names":["t"],"rows":[["2"]],"types":[25]}
+UPDATE a SET b = v
+=> {"error":"42804"}
+INSERT INTO e SELECT t, id FROM a
+=> {"error":"42804"}
+INSERT INTO e (id, v) SELECT id, n FROM a WHERE id <> 2 RETURNING *
+=> {"affected":2,"names":["id","v"],"rows":[["3","-2"],["1","2"]],"types":[23,23]}
+INSERT INTO e VALUES (50, 'x')
+=> {"error":"22P02"}
+INSERT INTO e VALUES (50, true)
+=> {"error":"42804"}
+INSERT INTO e VALUES (1.5, 2.5) RETURNING *
+=> {"error":"23505"}
+DELETE FROM e
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+INSERT INTO e VALUES (1, 1), (2, 2)
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+INSERT INTO e AS x VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET v = x.v + excluded.v RETURNING x.id, x.v
+=> {"affected":1,"names":["id","v"],"rows":[["1","6"]],"types":[23,23]}
+INSERT INTO e VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET v = 'z'
+=> {"error":"22P02"}
+INSERT INTO e VALUES (1, 2147483647) ON CONFLICT (id) DO UPDATE SET v = e.v + excluded.v
+=> {"error":"22003"}
+INSERT INTO e VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET v = excluded.v WHERE e.v
+=> {"error":"42804"}
+SELECT * FROM e LEFT JOIN LATERAL (SELECT e.v + 1 AS w) s ON true ORDER BY 1
+=> {"affected":2,"names":["id","v","w"],"rows":[["1","6","7"],["2","2","3"]],"types":[23,23,23]}
+SELECT * FROM e RIGHT JOIN LATERAL (SELECT e.v + 1 AS w) s ON true ORDER BY 1
+=> {"error":"42P10"}
+SELECT * FROM e, LATERAL (SELECT e.v + 1 AS w, 'x' AS k) s WHERE e.id > 100
+=> {"affected":0,"names":["id","v","w","k"],"rows":[],"types":[23,23,23,25]}
+SELECT * FROM (SELECT * FROM e WHERE id > 100) q LEFT JOIN LATERAL (SELECT q.v * 2.5 AS w) s ON true
+=> {"affected":0,"names":["id","v","w"],"rows":[],"types":[23,23,1700]}
+SELECT * FROM e CROSS JOIN LATERAL generate_series(1, e.id) g ORDER BY 1, 2
+=> {"affected":3,"names":["id","v","g"],"rows":[["1","6","1"],["2","2","1"],["2","2","2"]],"types":[23,23,23]}
+SELECT * FROM e JOIN LATERAL unnest(ARRAY[e.id, e.v]) u(x) ON x > 1 ORDER BY 1, 2
+=> {"affected":3,"names":["id","v","x"],"rows":[["1","6","6"],["2","2","2"],["2","2","2"]],"types":[23,23,23]}

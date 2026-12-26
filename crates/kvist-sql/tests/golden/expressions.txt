@@ -1,0 +1,222 @@
+SELECT 2147483647 + 1
+=> {"error":"22003"}
+SELECT 2147483647::int + 1::int
+=> {"error":"22003"}
+SELECT 9223372036854775807 + 1
+=> {"error":"22003"}
+SELECT 9223372036854775807::bigint * 2
+=> {"error":"22003"}
+SELECT -9223372036854775808
+=> {"affected":1,"names":["?column?"],"rows":[["-9223372036854775808"]],"types":[20]}
+SELECT -9223372036854775808 - 1
+=> {"error":"22003"}
+SELECT (-9223372036854775808)::bigint / -1
+=> {"error":"22003"}
+SELECT (-2147483648)::int / -1
+=> {"error":"22003"}
+SELECT (-2147483648)::int % -1
+=> {"affected":1,"names":["?column?"],"rows":[["0"]],"types":[23]}
+SELECT -(-2147483648)::int
+=> {"error":"22003"}
+SELECT abs((-2147483648)::int)
+=> {"error":"22003"}
+SELECT 32767::smallint + 1::smallint
+=> {"error":"22003"}
+SELECT 40000::smallint
+=> {"error":"22003"}
+SELECT 3000000000::int
+=> {"error":"22003"}
+SELECT '3000000000'::int
+=> {"error":"22003"}
+SELECT 1 / 0
+=> {"error":"22012"}
+SELECT 1 % 0
+=> {"error":"22012"}
+SELECT 1.0 / 0
+=> {"error":"22012"}
+SELECT 1::float8 / 0
+=> {"error":"22012"}
+SELECT 1.5::int, 2.5::int, -1.5::int, 0.5::int, -0.5::int
+=> {"affected":1,"names":["int4","int4","?column?","int4","?column?"],"rows":[["2","3","-2","1","-1"]],"types":[23,23,23,23,23]}
+SELECT 1.5::float8::int, 2.5::float8::int, 3.5::float8::int, -2.5::float8::int
+=> {"affected":1,"names":["int4","int4","int4","?column?"],"rows":[["2","2","4","-2"]],"types":[23,23,23,23]}
+SELECT 1e20::int
+=> {"error":"22003"}
+SELECT 'NaN'::float8::int
+=> {"error":"22003"}
+SELECT 'Infinity'::float8, '-Infinity'::float8, 'NaN'::float8
+=> {"affected":1,"names":["float8","float8","float8"],"rows":[["Infinity","-Infinity","NaN"]],"types":[701,701,701]}
+SELECT 'NaN'::float8 = 'NaN'::float8, 'NaN'::float8 > 1, 'NaN'::float8 < 1
+=> {"affected":1,"names":["?column?","?column?","?column?"],"rows":[["t","t","f"]],"types":[16,16,16]}
+SELECT 'NaN'::numeric, 'NaN'::numeric = 'NaN'::numeric, 'NaN'::numeric > 1e10
+=> {"affected":1,"names":["numeric","?column?","?column?"],"rows":[["NaN","t","t"]],"types":[1700,16,16]}
+SELECT 'Infinity'::numeric, '-Infinity'::numeric
+=> {"affected":1,"names":["numeric","numeric"],"rows":[["Infinity","-Infinity"]],"types":[1700,1700]}
+SELECT 1e400::float8
+=> {"error":"22003"}
+SELECT 1e308::float8 * 10
+=> {"error":"22003"}
+SELECT 1e-308::float8 / 1e10
+=> {"affected":1,"names":["?column?"],"rows":[["1e-318"]],"types":[701]}
+SELECT 1.0 / 3, 2.0 / 3, 10.00 / 4, 1 / 3.0, 100000000.0 / 3
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?"],"rows":[["0.33333333333333333333","0.66666666666666666667","2.5000000000000000","0.33333333333333333333","33333333.333333333333"]],"types":[1700,1700,1700,1700,1700]}
+SELECT 1.10 + 2.205, 1.10 * 2.205, 1.10 - 2.205, 5.5 % 2, -5.5 % 2
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?"],"rows":[["3.305","2.42550","-1.105","1.5","-1.5"]],"types":[1700,1700,1700,1700,1700]}
+SELECT 1.0::float8, 1e15::float8, 1e16::float8, 123456789012345678::float8, 1e-5::float8, 0.0001::float8, 1e21::float8
+=> {"affected":1,"names":["float8","float8","float8","float8","float8","float8","float8"],"rows":[["1","1e+15","1e+16","1.2345678901234568e+17","1e-05","0.0001","1e+21"]],"types":[701,701,701,701,701,701,701]}
+SELECT 1e10::float4, 1234567::float4, 12345678::float4, 1e-5::float4
+=> {"affected":1,"names":["float4","float4","float4","float4"],"rows":[["1e+10","1.234567e+06","1.2345678e+07","1e-05"]],"types":[700,700,700,700]}
+SELECT round(2.5), round(-2.5), round(2.567, 2), round(1234.5, -2), round(2.5::float8), round(3.5::float8)
+=> {"affected":1,"names":["round","round","round","round","round","round"],"rows":[["3","-3","2.57","1200","2","4"]],"types":[1700,1700,1700,1700,701,701]}
+SELECT trunc(2.7), trunc(-2.7), trunc(2.567, 2), ceil(2.1), ceil(-2.1), floor(2.7), floor(-2.7), ceiling(1.0)
+=> {"affected":1,"names":["trunc","trunc","trunc","ceil","ceil","floor","floor","ceiling"],"rows":[["2","-2","2.56","3","-2","2","-3","1"]],"types":[1700,1700,1700,1700,1700,1700,1700,1700]}
+SELECT ceil(-0.5::float8), floor(0.5::float8), round(-0.4::float8)
+=> {"affected":1,"names":["ceil","floor","round"],"rows":[["-0","0","-0"]],"types":[701,701,701]}
+SELECT sqrt(-1)
+=> {"error":"2201F"}
+SELECT greatest(1, 2, NULL), least(1, 2, NULL), greatest(NULL, NULL), greatest(1, 2.5), least('a', 'b')
+=> {"affected":1,"names":["greatest","least","greatest","greatest","least"],"rows":[["2","1",null,"2.5","a"]],"types":[23,23,25,1700,25]}
+SELECT NULL AND false, NULL AND true, NULL OR true, NULL OR false, NOT NULL::bool
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?"],"rows":[["f",null,"t",null,null]],"types":[16,16,16,16,16]}
+SELECT NULL = NULL, NULL IS NULL, NULL IS DISTINCT FROM NULL, 1 IS DISTINCT FROM NULL, 1 IS NOT DISTINCT FROM 1
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?"],"rows":[[null,"t","f","t","t"]],"types":[16,16,16,16,16]}
+SELECT true IS TRUE, NULL::bool IS TRUE, NULL::bool IS NOT TRUE, NULL::bool IS UNKNOWN, false IS NOT FALSE, true IS NOT UNKNOWN
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["t","f","t","t","f","t"]],"types":[16,16,16,16,16,16]}
+SELECT NULL BETWEEN 1 AND 2, 1 BETWEEN NULL AND 0, 1 BETWEEN 2 AND NULL, 1 BETWEEN 0 AND NULL, 5 NOT BETWEEN NULL AND 3
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?"],"rows":[[null,"f","f",null,"t"]],"types":[16,16,16,16,16]}
+SELECT 1 BETWEEN SYMMETRIC 2 AND 0
+=> {"affected":1,"names":["?column?"],"rows":[["t"]],"types":[16]}
+SELECT 1 IN (1, NULL), 2 IN (1, NULL), 2 NOT IN (1, NULL), 1 NOT IN (1, NULL), NULL IN (1)
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?"],"rows":[["t",null,null,"f",null]],"types":[16,16,16,16,16]}
+SELECT COALESCE(NULL, NULL), COALESCE(NULL, 1, 2), COALESCE(NULL, 'a')
+=> {"affected":1,"names":["coalesce","coalesce","coalesce"],"rows":[[null,"1","a"]],"types":[25,23,25]}
+SELECT COALESCE(1, 1/0)
+=> {"affected":1,"names":["coalesce"],"rows":[["1"]],"types":[23]}
+SELECT NULLIF(1, 1), NULLIF(1, 2), NULLIF(NULL, 1), NULLIF('a', 'a')
+=> {"affected":1,"names":["nullif","nullif","nullif","nullif"],"rows":[[null,"1",null,null]],"types":[23,23,23,25]}
+SELECT CASE WHEN NULL THEN 1 ELSE 2 END, CASE NULL WHEN NULL THEN 1 ELSE 2 END, CASE 1 WHEN 1 THEN 'a' END, CASE 2 WHEN 1 THEN 'a' END
+=> {"affected":1,"names":["case","case","case","case"],"rows":[["2","2","a",null]],"types":[23,23,25,25]}
+SELECT CASE WHEN true THEN 1 ELSE 1/0 END
+=> {"affected":1,"names":["case"],"rows":[["1"]],"types":[23]}
+SELECT CASE WHEN true THEN 1 ELSE 2.5 END
+=> {"affected":1,"names":["case"],"rows":[["1"]],"types":[1700]}
+SELECT false AND 1/0 = 1
+=> {"affected":1,"names":["?column?"],"rows":[["f"]],"types":[16]}
+SELECT 'a' || 'b', 'a' || NULL, 'a' || 1, 1 || 'a', 'a' || true, 'a' || 1.50
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["ab",null,"a1","1a","atrue","a1.50"]],"types":[25,25,25,25,25,25]}
+SELECT 'abc' < 'abd', 'a' < 'B', 'Z' < 'a', '' < 'a', 'a' < 'ab'
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?"],"rows":[["t","f","t","t","t"]],"types":[16,16,16,16,16]}
+SELECT 'abc' LIKE 'a%', 'abc' LIKE '_b_', 'abc' LIKE 'A%', 'abc' ILIKE 'A%', 'a%c' LIKE 'a\%c', 'abc' LIKE 'a\%c', NULL LIKE 'a', 'abc' NOT LIKE 'b%', '' LIKE '%', '' LIKE ''
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["t","t","f","t","t","f",null,"t","t","t"]],"types":[16,16,16,16,16,16,16,16,16,16]}
+SELECT 'a%c' LIKE 'a!%c' ESCAPE '!'
+=> {"affected":1,"names":["?column?"],"rows":[["t"]],"types":[16]}
+SELECT 'abc' ~ '^a', 'abc' ~ 'B', 'abc' ~* 'B', 'abc' !~ 'x', 'abc' !~* 'B', 'a1b2' ~ '\d', 'foo bar' ~ '\yfoo\y', 'aXb' ~ 'a[A-Z]b'
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["t","f","t","t","f","t","t","t"]],"types":[16,16,16,16,16,16,16,16]}
+SELECT substring('hello', 2, 3), substring('hello' FROM 2 FOR 3), substring('hello' FROM 2), substr('hello', -1, 3), substr('hello', 0), substring('hello', 10), substring('åäö', 2, 1)
+=> {"affected":1,"names":["substring","substring","substring","substr","substr","substring","substring"],"rows":[["ell","ell","ello","h","hello","","ä"]],"types":[25,25,25,25,25,25,25]}
+SELECT substring('hello', 2, -1)
+=> {"error":"22011"}
+SELECT substring('foobar' FROM 'o(.)b'), substring('foobar' from 'o.b')
+=> {"affected":1,"names":["substring","substring"],"rows":[["o","oob"]],"types":[25,25]}
+SELECT left('hello', 2), left('hello', -2), right('hello', 2), right('hello', -2), left('hello', 100), left('hello', 0)
+=> {"affected":1,"names":["left","left","right","right","left","left"],"rows":[["he","hel","lo","llo","hello",""]],"types":[25,25,25,25,25,25]}
+SELECT position('b' in 'abc'), position('' in 'abc'), position('z' in 'abc'), strpos('abc', 'c')
+=> {"affected":1,"names":["position","position","position","strpos"],"rows":[["2","1","0","3"]],"types":[23,23,23,23]}
+SELECT split_part('a,b,c', ',', 2), split_part('a,b,c', ',', 5), split_part('a,b,c', ',', -1), split_part('abc', '', 1)
+=> {"affected":1,"names":["split_part","split_part","split_part","split_part"],"rows":[["b","","c","abc"]],"types":[25,25,25,25]}
+SELECT split_part('a,b,c', ',', 0)
+=> {"error":"22023"}
+SELECT string_to_array('a,b,,c', ','), string_to_array('a,b,,c', ',', ''), string_to_array('abc', NULL), string_to_array('', ','), array_to_string(ARRAY['a', NULL, 'b'], ','), array_to_string(ARRAY['a', NULL, 'b'], ',', '*')
+=> {"affected":1,"names":["string_to_array","string_to_array","string_to_array","string_to_array","array_to_string","array_to_string"],"rows":[["{a,b,\"\",c}","{a,b,NULL,c}","{a,b,c}","{}","a,b","a,*,b"]],"types":[1009,1009,1009,1009,25,25]}
+SELECT ARRAY[1,2,3], ARRAY['a','b c','d"e','f,g',NULL,'NULL',''], ARRAY[]::int[], ARRAY[1.5, 2], ARRAY[[1,2],[3,4]]
+=> {"affected":1,"names":["array","array","array","array","array"],"rows":[["{1,2,3}","{a,\"b c\",\"d\\\"e\",\"f,g\",NULL,\"NULL\",\"\"}","{}","{1.5,2}","{{1,2},{3,4}}"]],"types":[1007,1009,1007,1231,1007]}
+SELECT ARRAY[1,2] || 3, 0 || ARRAY[1,2], ARRAY[1] || ARRAY[2,3], ARRAY[1,2] || NULL::int[], array_append(ARRAY[1], 2), array_prepend(0, ARRAY[1]), array_cat(ARRAY[1], ARRAY[2])
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","array_append","array_prepend","array_cat"],"rows":[["{1,2,3}","{0,1,2}","{1,2,3}","{1,2}","{1,2}","{0,1}","{1,2}"]],"types":[1007,1007,1007,1007,1007,1007,1007]}
+SELECT ARRAY[1,2] || NULL
+=> {"affected":1,"names":["?column?"],"rows":[["{1,2}"]],"types":[1007]}
+SELECT (ARRAY[1,2,3])[1], (ARRAY[1,2,3])[0], (ARRAY[1,2,3])[4], (ARRAY[1,2,3])[2:3], (ARRAY[1,2,3])[NULL], (ARRAY[1,2,3])[:2]
+=> {"affected":1,"names":["array","array","array","array","array","array"],"rows":[["1",null,null,"{2,3}",null,"{1,2}"]],"types":[23,23,23,1007,23,1007]}
+SELECT ARRAY[1,2] @> ARRAY[1], ARRAY[1] <@ ARRAY[1,2], ARRAY[1,2] && ARRAY[2,3], ARRAY[1,2] && ARRAY[3], ARRAY[1] @> ARRAY[]::int[], ARRAY[1,NULL] @> ARRAY[NULL]::int[]
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["t","t","t","f","t","f"]],"types":[16,16,16,16,16,16]}
+SELECT ARRAY[1,2] = ARRAY[1,2], ARRAY[1,2] < ARRAY[1,3], ARRAY[1,2] < ARRAY[1,2,3], ARRAY[1,NULL] = ARRAY[1,NULL], ARRAY[2] > ARRAY[1,5]
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?"],"rows":[["t","t","t","t","t"]],"types":[16,16,16,16,16]}
+SELECT 1 = ANY(ARRAY[1,NULL]), 2 = ANY(ARRAY[1,NULL]), 1 = ANY(NULL::int[]), 1 <> ALL(ARRAY[2,NULL]), 1 <> ALL(ARRAY[]::int[]), 1 = ANY(ARRAY[]::int[])
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["t",null,null,null,"t","f"]],"types":[16,16,16,16,16,16]}
+SELECT unnest(ARRAY[1,2,3])
+=> {"affected":3,"names":["unnest"],"rows":[["1"],["2"],["3"]],"types":[23]}
+SELECT unnest(ARRAY[1,2]), 'x'
+=> {"affected":2,"names":["unnest","?column?"],"rows":[["1","x"],["2","x"]],"types":[23,25]}
+SELECT unnest(ARRAY[1,2]), unnest(ARRAY[1,2,3])
+=> {"affected":3,"names":["unnest","unnest"],"rows":[["1","1"],["2","2"],[null,"3"]],"types":[23,23]}
+SELECT generate_series(1, 3)
+=> {"affected":3,"names":["generate_series"],"rows":[["1"],["2"],["3"]],"types":[23]}
+SELECT * FROM generate_series(1, 10, 3)
+=> {"affected":4,"names":["generate_series"],"rows":[["1"],["4"],["7"],["10"]],"types":[23]}
+SELECT * FROM generate_series(5, 1)
+=> {"affected":0,"names":["generate_series"],"rows":[],"types":[23]}
+SELECT * FROM generate_series(5, 1, -2)
+=> {"affected":3,"names":["generate_series"],"rows":[["5"],["3"],["1"]],"types":[23]}
+SELECT * FROM generate_series(1, 5, 0)
+=> {"error":"22023"}
+SELECT * FROM generate_series('2024-01-01'::timestamp, '2024-01-03'::timestamp, '1 day')
+=> {"affected":3,"names":["generate_series"],"rows":[["2024-01-01 00:00:00"],["2024-01-02 00:00:00"],["2024-01-03 00:00:00"]],"types":[1114]}
+SELECT * FROM generate_series('2024-01-31'::timestamp, '2024-05-01'::timestamp, '1 month')
+=> {"affected":4,"names":["generate_series"],"rows":[["2024-01-31 00:00:00"],["2024-02-29 00:00:00"],["2024-03-29 00:00:00"],["2024-04-29 00:00:00"]],"types":[1114]}
+SELECT * FROM generate_series(1.0, 2.0, 0.5)
+=> {"affected":3,"names":["generate_series"],"rows":[["1.0"],["1.5"],["2.0"]],"types":[1700]}
+SELECT * FROM unnest(ARRAY[1,2], ARRAY['a','b','c']) AS x(a, b)
+=> {"affected":3,"names":["a","b"],"rows":[["1","a"],["2","b"],[null,"c"]],"types":[23,25]}
+SELECT * FROM unnest(ARRAY['a','b']) WITH ORDINALITY
+=> {"affected":2,"names":["unnest","ordinality"],"rows":[["a","1"],["b","2"]],"types":[25,20]}
+SELECT * FROM generate_series(1,3) AS g(x) WHERE x > 1
+=> {"affected":2,"names":["x"],"rows":[["2"],["3"]],"types":[23]}
+SELECT 't'::bool, 'yes'::bool, 'on'::bool, '1'::bool, 'f'::bool, 'no'::bool, 'off'::bool, '0'::bool, ' true '::bool, 'TRUE'::bool
+=> {"affected":1,"names":["bool","bool","bool","bool","bool","bool","bool","bool","bool","bool"],"rows":[["t","t","t","t","f","f","f","f","t","t"]],"types":[16,16,16,16,16,16,16,16,16,16]}
+SELECT 'maybe'::bool
+=> {"error":"22P02"}
+SELECT 1::bool, 0::bool, true::int, false::int, true::text
+=> {"affected":1,"names":["bool","bool","int4","int4","text"],"rows":[["t","f","1","0","true"]],"types":[16,16,23,23,25]}
+SELECT 1.5::bool
+=> {"error":"42846"}
+SELECT ' 42 '::int, '-42'::int, '+42'::int, '42'::bigint
+=> {"affected":1,"names":["int4","int4","int4","int8"],"rows":[["42","-42","42","42"]],"types":[23,23,23,20]}
+SELECT '4.2'::int
+=> {"error":"22P02"}
+SELECT ''::int
+=> {"error":"22P02"}
+SELECT 'abc'::int
+=> {"error":"22P02"}
+SELECT '0x1F'::int, '1_000'::int
+=> {"affected":1,"names":["int4","int4"],"rows":[["31","1000"]],"types":[23,23]}
+SELECT 0x1F, 1_000, 0b101, 0o17
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?"],"rows":[["31","1000","5","15"]],"types":[23,23,23,23]}
+SELECT '1e3'::numeric, '1e3'::float8, ' 1.50 '::numeric, '.5'::numeric, '5.'::numeric, .5, 5.
+=> {"affected":1,"names":["numeric","float8","numeric","numeric","numeric","?column?","?column?"],"rows":[["1000","1000","1.50","0.5","5","0.5","5"]],"types":[1700,701,1700,1700,1700,1700,1700]}
+SELECT 1.23456::numeric(5,2), 123.456::numeric(5,2), 0.005::numeric(5,2), -0.005::numeric(5,2), 1.5::numeric(3)
+=> {"affected":1,"names":["numeric","numeric","numeric","?column?","numeric"],"rows":[["1.23","123.46","0.01","-0.01","2"]],"types":[1700,1700,1700,1700,1700]}
+SELECT 1234.5::numeric(5,2)
+=> {"error":"22003"}
+SELECT 1.500::text, 1.0::text, 100::numeric::text, 1e5::numeric::text, 1.10::float8::text
+=> {"affected":1,"names":["text","text","text","text","text"],"rows":[["1.500","1.0","100","100000","1.1"]],"types":[25,25,25,25,25]}
+SELECT cast('5' as int), cast(5 as text), 5::text || 'a', int '5', numeric '1.5', bool 't'
+=> {"affected":1,"names":["int4","text","?column?","int4","numeric","bool"],"rows":[["5","5","5a","5","1.5","t"]],"types":[23,25,25,23,1700,16]}
+SELECT 123::text::int, '2024-01-01'::date::text, true::text::bool
+=> {"affected":1,"names":["int4","text","bool"],"rows":[["123","2024-01-01","t"]],"types":[23,25,16]}
+SELECT 1 = 1.0, 1 = 1::float8, 1.0 = 1.00, '1' = 1, 1::bigint = 1::smallint
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?"],"rows":[["t","t","t","t","t"]],"types":[16,16,16,16,16]}
+SELECT 'a' = 1
+=> {"error":"22P02"}
+SELECT NOT true = false, NOT 1 = 2, NOT true AND false, NOT (true AND false), true OR true AND false
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?"],"rows":[["t","t","f","t","t"]],"types":[16,16,16,16,16]}
+SELECT 1 < 2 = true, 1 + 1 = 2 AND 2 > 1, 'a' || 'b' = 'ab', 1 = 1 IS TRUE, 2 > 1 IS NOT NULL
+=> {"error":"42601"}
+SELECT 1 + 2 || 'a', 'a' || 1 + 2
+=> {"affected":1,"names":["?column?","?column?"],"rows":[["3a","a3"]],"types":[25,25]}
+SELECT - 5 + 3, -(5), - -5, +5, -5::text, -5.5::int
+=> {"error":"42883"}
+SELECT 1 IN (1) = true, NOT 1 IN (2), 1 NOT IN (2) AND true, 5 BETWEEN 1 AND 10 AND true
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?"],"rows":[["t","t","t","t"]],"types":[16,16,16,16]}
+SELECT (1, 2) = (1, 2), (1, 2) < (1, 3), (1, NULL) = (1, 2), (1, NULL) = (2, NULL), ROW(1, 2) <> ROW(1, 3), (1, 2) IN ((1, 2), (3, 4)), (2, 1) > (1, 5)
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["t","t",null,"f","t","t","t"]],"types":[16,16,16,16,16,16,16]}
+SELECT (1, NULL) IS NULL, (NULL, NULL) IS NULL, (1, 2) IS NOT NULL
+=> {"affected":1,"names":["?column?","?column?","?column?"],"rows":[["f","t","t"]],"types":[16,16,16]}
