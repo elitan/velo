@@ -121,11 +121,20 @@ fn columns(alias: &str, table: &str) -> String {
 
 const NAMES: [&str; 4] = ["a", "b", "c", "d"];
 
+/// A cast that would fail for some rows without the condition before it.
+fn guarded_cast(alias: &str, table: &str) -> String {
+    let text = if table == "d" { "y" } else { "t" };
+    format!("{alias}.{text} = '2' AND {alias}.{text}::int")
+}
+
 /// `SELECT <out> FROM <table> x ... WHERE <condition with left>`.
 fn correlated(r: &mut Rng, out: &str, left: (&str, &str), table: &str) -> String {
     let x = ("x", table);
     let mut sql = format!("SELECT {out} FROM {table} x");
     let mut filter = fix_columns(&condition(r, left, x), &[left], x);
+    if left == ("t0", table) && r.below(3) == 0 {
+        filter = "x.ctid = t0.ctid".into();
+    }
     if r.below(2) == 0 {
         // `t0` may hide a table of the query around this one.
         let y = if left.0 == "t0" { "y" } else { "t0" };
@@ -140,6 +149,18 @@ fn correlated(r: &mut Rng, out: &str, left: (&str, &str), table: &str) -> String
         if r.below(2) == 0 {
             let col = if y.1 == "d" { "x" } else { "k" };
             filter += &format!(" AND {}.{col} = {}", y.0, r.below(6));
+        }
+        if r.below(4) == 0 {
+            let key = if matches!(table, "a" | "b") {
+                "id"
+            } else {
+                "v"
+            };
+            let cast = match r.below(2) {
+                0 => format!("{} = x.{key}", guarded_cast(left.0, left.1)),
+                _ => format!("{} = 2", guarded_cast("x", table)),
+            };
+            filter = format!("{cast} AND {filter}");
         }
     }
     format!("{sql} WHERE {filter}{}", by_ctid("x"))
@@ -204,7 +225,8 @@ fn random_query(r: &mut Rng) -> String {
             _ => "x",
         };
         let n = r.below(6);
-        filters.push(match r.below(7) {
+        filters.push(match r.below(8) {
+            7 => format!("{} = {n}", guarded_cast(alias, table)),
             6 => {
                 let inner = r.pick(&tables);
                 format!("EXISTS ({})", correlated(r, "1", (alias, table), inner))
@@ -216,6 +238,14 @@ fn random_query(r: &mut Rng) -> String {
             4 => format!("{alias}.{} = 'a'", if table == "d" { "y" } else { "t" }),
             _ => format!("{alias}.{col} = {n}"),
         });
+    }
+    // Fails for some rows. If all joins are inner ones, also for those without a match.
+    let outer = [" LEFT ", " RIGHT ", " FULL "]
+        .iter()
+        .any(|j| from.contains(j));
+    if (outer || after_comma > 0) && r.below(8) == 0 {
+        let number = if first == "d" { "x" } else { "k" };
+        filters.push(format!("10 / t0.{number} > 1"));
     }
     let out: Vec<String> = used.iter().map(|(a, t)| columns(a, t)).collect();
     let mut sql = format!("SELECT {} FROM {from}", out.join(", "));
@@ -238,10 +268,16 @@ fn fix_columns(on: &str, used: &[(&str, &str)], new: (&str, &str)) -> String {
     on
 }
 
-/// Sorted rows, or the error code.
+/// Sorted rows, or the error code. An open transaction goes on after an error.
 fn rows(s: &mut Session, sql: &str) -> Vec<String> {
+    let in_tx = s.execute_sql("SAVEPOINT q").is_ok();
     match s.execute_sql(sql) {
-        Err(e) => vec![format!("error {}: {e}", e.sqlstate())],
+        Err(e) => {
+            if in_tx {
+                run(s, "ROLLBACK TO q");
+            }
+            vec![format!("error {}: {e}", e.sqlstate())]
+        }
         Ok(mut res) => {
             let rows = res.pop().unwrap().rows;
             let mut rows: Vec<String> = rows.iter().map(|r| format!("{r:?}")).collect();
@@ -251,26 +287,36 @@ fn rows(s: &mut Session, sql: &str) -> Vec<String> {
     }
 }
 
-/// Compare `s` with `plain`, which has the same rows but no keys or indexes.
-fn compare(s: &mut Session, plain: &mut Session, r: &mut Rng, queries: usize) -> usize {
-    let mut matched = 0;
+/// Compare `s` with `plain`, which has the same rows but no keys or indexes. Returns how many queries
+/// found rows, and how many failed.
+fn compare(s: &mut Session, plain: &mut Session, r: &mut Rng, queries: usize) -> (usize, usize) {
+    let (mut matched, mut failed) = (0, 0);
     for _ in 0..queries {
         let sql = random_query(r);
         let want = rows(plain, &sql);
+        let is_error = |rows: &[String]| rows.first().is_some_and(|r| r.starts_with("error"));
+        let fails = is_error(&want);
         assert!(
-            !want.first().is_some_and(|w| w.starts_with("error")),
+            !fails || want[0].starts_with("error 22012"),
             "{sql}: {want:?}"
         );
-        let sql = filtered_early(&sql);
-        assert_eq!(rows(s, &sql), want, "{sql}");
-        assert_eq!(rows(plain, &sql), want, "without indexes: {sql}");
-        matched += usize::from(!want.is_empty());
+        let early = filtered_early(&sql);
+        for (keyed, sql) in [(true, &sql), (true, &early), (false, &early)] {
+            let got = rows(if keyed { &mut *s } else { &mut *plain }, sql);
+            // Rows that are left out early cannot fail any more.
+            assert!(
+                got == want || fails && !is_error(&got),
+                "{sql}: {got:?}, not {want:?}"
+            );
+        }
+        matched += usize::from(!want.is_empty() && !fails);
+        failed += usize::from(fails);
     }
-    matched
+    (matched, failed)
 }
 
-fn compare_seed(seed: u64) -> usize {
-    let mut matched = 0;
+fn compare_seed(seed: u64) -> (usize, usize) {
+    let (mut matched, mut failed) = (0, 0);
     let mut r = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
     let (st, plain) = (store(), store());
     let mut sessions = [sess(&st), sess(&plain)];
@@ -294,7 +340,9 @@ fn compare_seed(seed: u64) -> usize {
     let old = [&st, &plain].map(|st| st.branch_head("main").unwrap().0);
     let mut check = |sessions: &mut [Session; 2], r: &mut Rng, queries| {
         let [s, plain] = sessions;
-        matched += compare(s, plain, r, queries);
+        let (m, f) = compare(s, plain, r, queries);
+        matched += m;
+        failed += f;
     };
     check(&mut sessions, &mut r, 80);
 
@@ -329,17 +377,20 @@ fn compare_seed(seed: u64) -> usize {
         run(s, &format!("SET kvist.as_of_commit = {old}"));
     }
     check(&mut sessions, &mut r, 15);
-    matched
+    (matched, failed)
 }
 
 #[test]
 fn filtering_before_joins_never_changes_the_result() {
-    let matched: usize = std::thread::scope(|sc| {
+    let counts: Vec<(usize, usize)> = std::thread::scope(|sc| {
         let threads: Vec<_> = (1..=6)
             .map(|seed| sc.spawn(move || compare_seed(seed)))
             .collect();
-        threads.into_iter().map(|t| t.join().unwrap()).sum()
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
     });
+    let matched: usize = counts.iter().map(|c| c.0).sum();
+    let failed: usize = counts.iter().map(|c| c.1).sum();
+    assert!(failed > 20, "only {failed} queries failed");
     assert!(matched > 400, "only {matched} queries found any rows");
 }
 
@@ -585,5 +636,52 @@ fn errors_for_rows_without_a_match_are_not_reported() {
         let sql = "SELECT a.id FROM a LEFT JOIN b ON a.id = b.id WHERE 10 / a.x > 1";
         let err = s.execute_sql(sql).unwrap_err().to_string();
         assert!(err.contains("division by zero"), "{err}");
+    }
+}
+
+#[test]
+fn a_key_is_only_computed_if_other_conditions_allow_it() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE p (id INT PRIMARY KEY, u INT, t TEXT); CREATE TABLE u (id INT PRIMARY KEY);
+         CREATE TABLE ev (id INT PRIMARY KEY, kind TEXT, ref TEXT);
+         INSERT INTO p VALUES (1, 1, 'x'), (2, 1, 'post'); INSERT INTO u VALUES (1);
+         INSERT INTO ev VALUES (1, 'url', 'abc'), (2, 'post', '2')",
+    );
+    for join in ["JOIN", "LEFT JOIN"] {
+        for guard in ["ev.kind = 'post'", "p.t = ev.kind"] {
+            for key in ["= ev.ref::int", "IN (ev.ref::int, 7)", "> ev.ref::int - 1"] {
+                let sql = format!(
+                    "SELECT string_agg(n::text, ',' ORDER BY id) FROM (SELECT ev.id, (
+                     SELECT count(*) FROM p {join} u ON u.id = p.u WHERE {guard} AND p.id {key}
+                     ) AS n FROM ev) x"
+                );
+                assert_eq!(q(&mut s, &sql), "0,1", "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ctid_in_a_lateral_subquery_is_the_position_in_the_table() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT PRIMARY KEY); INSERT INTO a VALUES (1), (2), (3)",
+    );
+    for join in ["CROSS JOIN LATERAL", "LEFT JOIN LATERAL"] {
+        let on = if join.starts_with("LEFT") {
+            "ON true"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT l.id FROM a {join} (SELECT z.id FROM a z WHERE z.ctid = a.ctid) l {on}
+             WHERE a.id = 3"
+        );
+        assert_eq!(q(&mut s, &sql), "3", "{sql}");
     }
 }

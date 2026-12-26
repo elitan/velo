@@ -288,7 +288,7 @@ fn lookup_cost(
 }
 
 /// What `plan` costs, as a number of rows found by their key.
-fn estimate_cost(
+pub(crate) fn estimate_cost(
     planning: &Planning<'_>,
     schema: &TableSchema,
     plan: &ScanPlan,

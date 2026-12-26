@@ -75,7 +75,6 @@ use describe::{series_name, settle_types, unnest_names, values_types};
 pub(crate) use enums::enum_call_argument;
 use enums::{EnumType, label_position};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
-use first_table::uses_ctid;
 use joins::{
     EarlyWhere, JoinKey, Joined, RowIndex, connected, equal_columns, is_constant_cast, keep_rows,
     may_go_first,
@@ -5756,7 +5755,8 @@ impl Session {
             let early = (!sel.joins.is_empty() && !sel.joins.iter().any(makes_rows))
                 .then(|| self.early_where(sel, &conjuncts, &outer, params, ctes));
             let (mut names, mut types, mut cur_rows) = if let Some(early) = &early
-                && !uses_ctid(sel, order_by)
+                // With a primary key, `ctid` is the position in a full scan.
+                && !self.needs_ctid.get()
             {
                 self.scan_first_table(early, used, &mut used_conjuncts, ctes)?
             } else {
