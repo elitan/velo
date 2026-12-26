@@ -6353,6 +6353,37 @@ impl Session {
         Ok((comb_names, comb_types, out_rows))
     }
 
+    /// A table of `pg_catalog` or `information_schema`. Not a part of `scan_table_factor`, as that
+    /// calls itself for views and needs its stack.
+    #[inline(never)]
+    fn scan_virtual_table(
+        &self,
+        view: &dyn KvView,
+        root_view: &dyn KvView,
+        schema: Option<&str>,
+        name: &str,
+        qual: &str,
+        is_history: bool,
+    ) -> SqlResult<Option<Relation>> {
+        let catalog = (!is_history).then(|| self.catalog()).transpose()?;
+        let view_columns = |view: &ViewSchema| match &catalog {
+            Some(c) => c.view_columns(view, || self.view_columns(&view.query)),
+            None => self.view_columns(&view.query),
+        };
+        let database = &self.database;
+        let found = resolve_virtual_table(view, root_view, schema, name, database, &view_columns)?;
+        let Some(mut table) = found else {
+            return Ok(None);
+        };
+        if name.eq_ignore_ascii_case("pg_sequences") {
+            self.show_last_values(&mut table.rows)?;
+        }
+        let (names, types) = (table.columns.into_iter())
+            .map(|c| ((Some(qual.to_string()), c.name), c.data_type))
+            .unzip();
+        Ok(Some((names, types, table.rows)))
+    }
+
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn scan_table_factor(
         &self,
@@ -6526,45 +6557,20 @@ impl Session {
                     prefix: &self.db_prefix,
                 };
 
-                // Virtual `pg_catalog` / `information_schema` tables
-                if let Some(vt) = resolve_virtual_table(
+                if let Some(found) = self.scan_virtual_table(
                     &scoped_view,
                     root_view,
                     schema.as_deref(),
                     name,
-                    &self.database,
-                    &|view| match (&time_snap, self.catalog()) {
-                        (None, Ok(c)) => c.view_columns(view, || self.view_columns(&view.query)),
-                        _ => self.view_columns(&view.query),
-                    },
+                    &qual,
+                    as_of.is_some(),
                 )? {
-                    let names = vt
-                        .columns
-                        .iter()
-                        .map(|c| (Some(qual.clone()), c.name.clone()))
-                        .collect();
-                    let types = vt.columns.iter().map(|c| c.data_type.clone()).collect();
-                    let mut rows = vt.rows;
-                    if name.eq_ignore_ascii_case("pg_sequences") {
-                        self.show_last_values(&mut rows)?;
-                    }
-                    return Ok((names, types, rows));
+                    return Ok(found);
                 }
 
                 // Versioned SQL Views (`CREATE VIEW`)
                 let sp = self.search_path();
-                let view_opt = if let Some(s) = schema.as_deref() {
-                    load_view_in_schema(&scoped_view, s, name)?
-                } else {
-                    let mut found = None;
-                    for p in &sp {
-                        if let Some(v) = load_view_in_schema(&scoped_view, p, name)? {
-                            found = Some(v);
-                            break;
-                        }
-                    }
-                    found
-                };
+                let view_opt = find_view_in(&scoped_view, schema.as_deref(), name, &sp)?;
                 if let Some(vs) = view_opt {
                     let depth = self.view_depth.get();
                     if depth >= MAX_VIEW_DEPTH {
@@ -9779,6 +9785,24 @@ pub(crate) fn copy_ops(src: &WriteBatch, dst: &mut WriteBatch) {
             }
         }
     }
+}
+
+#[inline(never)]
+fn find_view_in(
+    view: &dyn KvView,
+    schema: Option<&str>,
+    name: &str,
+    search_path: &[String],
+) -> SqlResult<Option<ViewSchema>> {
+    if let Some(schema) = schema {
+        return load_view_in_schema(view, schema, name);
+    }
+    for schema in search_path {
+        if let Some(found) = load_view_in_schema(view, schema, name)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
 }
 
 fn is_lateral(tf: &TableFactor) -> bool {
