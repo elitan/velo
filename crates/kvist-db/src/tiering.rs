@@ -481,11 +481,15 @@ pub fn cold_recover_from_object_store(
     // If an existing database has uncheckpointed WAL records, checkpoint it first under our
     // held `DirLock` so parking/removing `kvist.wal` before replacing `kvist.data` can NEVER
     // lose committed records even if power is cut between the two renames!
-    if data_path.exists()
-        && fs::metadata(&wal_path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false)
-    {
+    let has_nonempty_wal = match fs::metadata(&wal_path) {
+        Ok(m) => m.len() > 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = fs::remove_file(&staged_path);
+            return Err(e.into());
+        }
+    };
+    if data_path.exists() && has_nonempty_wal {
         let existing_data: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&data_path)?);
         let existing_wal: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&wal_path)?);
         match KvistStore::open_with_io(

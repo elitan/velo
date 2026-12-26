@@ -1541,9 +1541,6 @@ fn restore_branch_from_vault_archive(
         drop(snap);
         drop(recovered);
 
-        // Re-pin `_bk_<backup_id>` on the isolated staged commit before exposing `target_branch_slug`
-        // so subsequent restores can use the sub-ms snapshot fast path.
-        let _ = store.create_snapshot(&snap_name, &stage_branch);
         store
             .publish_branch_root(
                 target_branch_slug,
