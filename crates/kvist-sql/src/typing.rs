@@ -140,7 +140,7 @@ pub(crate) fn common_type(a: &T, b: &T) -> Option<T> {
 }
 
 /// Is there a comparison of these types?
-fn comparable(a: &T, b: &T) -> bool {
+pub(crate) fn comparable(a: &T, b: &T) -> bool {
     match (a, b) {
         (T::Array(a), T::Array(b)) => comparable(a, b),
         (T::Vector(_) | T::Array(_) | T::Text, T::Vector(_))

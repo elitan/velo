@@ -272,17 +272,83 @@ impl HashableValue {
     }
 }
 
-/// Hash keys for `=` between two columns. PostgreSQL compares as floats when either side is one.
+/// Hash keys for `=` between two columns.
+#[derive(Clone, Copy)]
 pub struct JoinKeys {
+    /// PostgreSQL compares as floats when either side is one.
     as_float: bool,
+    /// Do equal keys mean the same as `=`? Not for a column that mixes types, nor for a vector and
+    /// a text, which is parsed.
+    exact: bool,
+    /// Both columns only have integers and NULLs.
+    ints: bool,
+}
+
+const INT: u16 = 1;
+const NUMERIC: u16 = 1 << 1;
+const FLOAT: u16 = 1 << 2;
+const TIME: u16 = 1 << 3;
+const ARRAY: u16 = 1 << 4;
+
+/// The type as a bit, with those of the items for an array. Types with the same keys share a bit.
+fn kinds(v: &Value) -> u16 {
+    match v {
+        Value::Null => 0,
+        Value::Int64(_) => INT,
+        Value::Numeric(_) => NUMERIC,
+        Value::Float64(_) => FLOAT,
+        Value::Date(_) | Value::Timestamp(_) | Value::LocalTimestamp(_) => TIME,
+        Value::Vector(_) => 1 << 5,
+        Value::Array(items) => items.iter().fold(ARRAY, |all, item| all | kinds(item)),
+        Value::Text(_) => 1 << 6,
+        Value::Bool(_) => 1 << 7,
+        Value::Bytea(_) => 1 << 8,
+        Value::Uuid(_) => 1 << 9,
+        Value::Interval(_) => 1 << 10,
+        Value::Jsonb(_) => 1 << 11,
+        Value::TsVector(_) => 1 << 12,
+        Value::TsQuery(_) => 1 << 13,
+    }
 }
 
 impl JoinKeys {
+    /// Keys for values that are compared with those of any other column.
     pub fn new<'a>(values: impl IntoIterator<Item = &'a Value>) -> Self {
         let mut values = values.into_iter();
         Self {
             as_float: values.any(|v| matches!(v, Value::Float64(_))),
+            exact: false,
+            ints: false,
         }
+    }
+
+    /// Keys for column `l` of `left` and column `r` of `right`.
+    pub fn for_columns(left: &[Vec<Value>], l: usize, right: &[Vec<Value>], r: usize) -> Self {
+        let left = left.iter().fold(0, |all, row| all | kinds(&row[l]));
+        let right = right.iter().fold(0, |all, row| all | kinds(&row[r]));
+        let all = left | right;
+        let (left_items, right_items) = (left & !ARRAY, right & !ARRAY);
+        let exact = if left == 0 || right == 0 {
+            true
+        } else if left & ARRAY != right & ARRAY {
+            false
+        } else if left_items == 0 || right_items == 0 {
+            true
+        } else if (left_items | right_items) & !(INT | NUMERIC | FLOAT) == 0 {
+            // Two integers in different columns are not compared as floats.
+            all & FLOAT == 0 || left_items == FLOAT || right_items == FLOAT
+        } else {
+            left_items == right_items && left_items.is_power_of_two()
+        };
+        Self {
+            as_float: all & FLOAT != 0,
+            exact,
+            ints: all & !INT == 0,
+        }
+    }
+
+    pub fn is_exact(&self) -> bool {
+        self.exact
     }
 
     pub fn key(&self, v: &Value) -> HashableValue {
@@ -293,6 +359,7 @@ impl JoinKeys {
             Value::Numeric(n) if self.as_float => {
                 HashableValue::from_value(&Value::Float64(n.to_f64()))
             }
+            Value::Array(items) => HashableValue::List(items.iter().map(|v| self.key(v)).collect()),
             _ => HashableValue::from_value(v),
         }
     }
@@ -304,8 +371,7 @@ impl JoinKeys {
 pub fn vectorized_hash_join(
     left_rows: &[Vec<Value>],
     right_rows: &[Vec<Value>],
-    left_key_idx: usize,
-    right_key_idx: usize,
+    (left_key_idx, right_key_idx, keys): (usize, usize, JoinKeys),
     left_width: usize,
     right_width: usize,
     join_type: crate::ast::JoinType,
@@ -314,14 +380,7 @@ pub fn vectorized_hash_join(
     use crate::ast::JoinType;
 
     // Fast Int64 Inner Join path: ALWAYS build the hash table on the SMALLER side!
-    let is_int_join = matches!(
-        (
-            left_rows.first().and_then(|r| r.get(left_key_idx)),
-            right_rows.first().and_then(|r| r.get(right_key_idx)),
-        ),
-        (Some(Value::Int64(_)), Some(Value::Int64(_)))
-    );
-    if join_type == JoinType::Inner && is_int_join {
+    if join_type == JoinType::Inner && keys.ints {
         if left_rows.len() <= right_rows.len() {
             let mut ht: HashMap<i64, Vec<usize>> = HashMap::with_capacity(left_rows.len());
             for (li, lrow) in left_rows.iter().enumerate() {
@@ -369,10 +428,6 @@ pub fn vectorized_hash_join(
         }
     }
 
-    let keys = JoinKeys::new(
-        (left_rows.iter().map(|r| &r[left_key_idx]))
-            .chain(right_rows.iter().map(|r| &r[right_key_idx])),
-    );
     // Build hash table on right side: key -> Vec<right_row_idx>
     let mut ht: HashMap<HashableValue, Vec<usize>> = HashMap::with_capacity(right_rows.len());
     for (r_idx, r) in right_rows.iter().enumerate() {
@@ -546,7 +601,7 @@ impl Total {
 pub fn vectorized_hash_join_multi(
     left_rows: &[Vec<Value>],
     right_rows: &[Vec<Value>],
-    key_pairs: &[(usize, usize)],
+    key_pairs: &[(usize, usize, JoinKeys)],
     left_width: usize,
     right_width: usize,
     join_type: crate::ast::JoinType,
@@ -554,41 +609,27 @@ pub fn vectorized_hash_join_multi(
 ) -> SqlResult<Vec<Vec<Value>>> {
     use crate::ast::JoinType;
     if key_pairs.len() == 1 {
-        let (li, ri) = key_pairs[0];
         return vectorized_hash_join(
             left_rows,
             right_rows,
-            li,
-            ri,
+            key_pairs[0],
             left_width,
             right_width,
             join_type,
             interrupt,
         );
     }
-    let key_schemas: Vec<JoinKeys> = key_pairs
-        .iter()
-        .map(|&(li, ri)| {
-            JoinKeys::new(
-                left_rows
-                    .iter()
-                    .map(move |r| &r[li])
-                    .chain(right_rows.iter().map(move |r| &r[ri])),
-            )
-        })
-        .collect();
-
     let mut ht: HashMap<Vec<HashableValue>, Vec<usize>> = HashMap::with_capacity(right_rows.len());
     for (r_idx, r) in right_rows.iter().enumerate() {
         let mut any_null = false;
         let mut k = Vec::with_capacity(key_pairs.len());
-        for (pos, &(_, ri)) in key_pairs.iter().enumerate() {
-            let v = &r[ri];
+        for (_, ri, keys) in key_pairs {
+            let v = &r[*ri];
             if v.is_null() {
                 any_null = true;
                 break;
             }
-            k.push(key_schemas[pos].key(v));
+            k.push(keys.key(v));
         }
         if !any_null {
             ht.entry(k).or_default().push(r_idx);
@@ -603,13 +644,13 @@ pub fn vectorized_hash_join_multi(
         for lrow in chunk {
             probe_key.clear();
             let mut any_null = false;
-            for (pos, &(li, _)) in key_pairs.iter().enumerate() {
-                let v = &lrow[li];
+            for (li, _, keys) in key_pairs {
+                let v = &lrow[*li];
                 if v.is_null() {
                     any_null = true;
                     break;
                 }
-                probe_key.push(key_schemas[pos].key(v));
+                probe_key.push(keys.key(v));
             }
             let mut matched = false;
             if !any_null && let Some(r_indices) = ht.get(&probe_key) {
