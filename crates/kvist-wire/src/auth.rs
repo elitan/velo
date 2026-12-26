@@ -108,6 +108,8 @@ pub struct ScramServerState {
     salted_password: [u8; 32],
     combined_nonce: String,
     auth_message_prefix: String,
+    /// The final message repeats the header in base64.
+    channel_binding: String,
 }
 
 impl ScramServerState {
@@ -132,11 +134,11 @@ impl ScramServerState {
         let client_first = std::str::from_utf8(&body[pos + 4..pos + 4 + init_len as usize])
             .map_err(|_| "non-UTF8 SCRAM client-first-message".to_string())?;
 
-        // Strip GS2 header `n,,` or `y,,`
-        let client_first_bare = client_first
-            .split_once(",,")
-            .map(|(_, rest)| rest)
-            .ok_or_else(|| "missing GS2 header in SCRAM client-first-message".to_string())?;
+        // The GS2 header: no channel binding, no other user.
+        let (gs2_header, client_first_bare) = client_first
+            .split_at_checked(3)
+            .filter(|(header, _)| ["n,,", "y,,"].contains(header))
+            .ok_or_else(|| "bad GS2 header in SCRAM client-first-message".to_string())?;
 
         let mut client_nonce = None;
         for part in client_first_bare.split(',') {
@@ -165,6 +167,7 @@ impl ScramServerState {
                 salted_password,
                 combined_nonce,
                 auth_message_prefix,
+                channel_binding: format!("c={},", B64.encode(gs2_header)),
             },
             server_first,
         ))
@@ -177,6 +180,10 @@ impl ScramServerState {
         let (without_proof, proof_b64) = client_final
             .rsplit_once(",p=")
             .ok_or_else(|| "missing proof in SCRAM client-final-message".to_string())?;
+
+        if !without_proof.starts_with(&self.channel_binding) {
+            return Err("SCRAM channel binding mismatch".into());
+        }
 
         // Validate combined nonce matches
         let mut got_nonce = None;

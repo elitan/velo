@@ -1,9 +1,7 @@
 use kvist_store::{ReadSnapshot, WriteBatch, next_prefix};
 use serde::{Deserialize, Serialize};
 
-use crate::ast::{
-    BinaryOp, ColumnDef, Expr, ForeignKeyAction, IndexMethod, Query, TableConstraint, UnaryOp,
-};
+use crate::ast::{ColumnDef, Expr, ForeignKeyAction, IndexMethod, Query, TableConstraint, UnaryOp};
 use crate::error::{SqlError, SqlResult};
 use crate::multimodal::VectorMetric;
 use crate::types::{DataType, Value, encode_sort_key, sort_key_value_len};
@@ -133,6 +131,13 @@ pub struct ForeignKeyConstraint {
     pub on_delete: ForeignKeyAction,
     #[serde(default)]
     pub on_update: ForeignKeyAction,
+}
+
+impl ForeignKeyConstraint {
+    /// `table` is the one that has this constraint.
+    pub fn constraint_name(&self, table: &str) -> String {
+        (self.name.clone()).unwrap_or_else(|| format!("{table}_{}_fkey", self.ref_table))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1019,48 +1024,10 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             }
         }
         Expr::Binary { left, op, right } => {
-            let op_str = match op {
-                BinaryOp::Add => "+",
-                BinaryOp::Sub => "-",
-                BinaryOp::Mul => "*",
-                BinaryOp::Div => "/",
-                BinaryOp::Mod => "%",
-                BinaryOp::BitAnd => "&",
-                BinaryOp::BitOr => "|",
-                BinaryOp::Eq => "=",
-                BinaryOp::Neq => "<>",
-                BinaryOp::Lt => "<",
-                BinaryOp::Lte => "<=",
-                BinaryOp::Gt => ">",
-                BinaryOp::Gte => ">=",
-                BinaryOp::And => "AND",
-                BinaryOp::Or => "OR",
-                BinaryOp::Concat => "||",
-                BinaryOp::Like => "LIKE",
-                BinaryOp::ILike => "ILIKE",
-                BinaryOp::RegexMatch => "~",
-                BinaryOp::RegexIMatch => "~*",
-                BinaryOp::RegexNotMatch => "!~",
-                BinaryOp::RegexNotIMatch => "!~*",
-                BinaryOp::JsonGet => "->",
-                BinaryOp::JsonGetText => "->>",
-                BinaryOp::JsonPath => "#>",
-                BinaryOp::JsonPathText => "#>>",
-                BinaryOp::JsonContains => "@>",
-                BinaryOp::ContainedBy => "<@",
-                BinaryOp::ArrayOverlap => "&&",
-                BinaryOp::JsonKeyExists => "?",
-                BinaryOp::JsonKeyAny => "?|",
-                BinaryOp::JsonKeyAll => "?&",
-                BinaryOp::VecL2 => "<->",
-                BinaryOp::VecCosine => "<=>",
-                BinaryOp::VecIp => "<#>",
-                BinaryOp::TsMatch => "@@",
-            };
             format!(
                 "({} {} {})",
                 format_expr_sql(left),
-                op_str,
+                op.symbol(),
                 format_expr_sql(right)
             )
         }
@@ -1109,6 +1076,7 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             let dt = match (data_type, numeric_precision, numeric_scale) {
                 (DataType::Numeric, Some(p), Some(s)) => format!("numeric({p},{s})"),
                 (DataType::Numeric, Some(p), None) => format!("numeric({p})"),
+                (DataType::Text, Some(n), _) => format!("character varying({n})"),
                 _ => data_type.pg_display_name(),
             };
             format!("({})::{}", format_expr_sql(expr), dt)

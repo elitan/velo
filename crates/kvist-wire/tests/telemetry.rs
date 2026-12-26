@@ -409,7 +409,10 @@ async fn a_client_that_does_not_read_can_be_terminated() {
     stuck.write_i32(4 + sql.len() as i32).await.unwrap();
     stuck.write_all(sql.as_bytes()).await.unwrap();
     let s = srv
-        .wait_for("stuck", |s| s.state == SessionState::IdleInTransaction)
+        .wait_for("stuck", |s| {
+            // The answer is sent in parts, so the query runs until all of it is read.
+            s.query.as_deref() == Some("SELECT ? FROM big")
+        })
         .await;
 
     let waiting = tokio::spawn(async move {

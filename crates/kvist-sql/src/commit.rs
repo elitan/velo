@@ -176,7 +176,7 @@ impl WriteSet {
     fn locked_by_others(&self, locker: &Locker<'_>) -> BTreeSet<Vec<u8>> {
         let locked = locker
             .store
-            .rows_locked_by_others(locker.branch, locker.owner);
+            .rows_locked_by_others(locker.branch_id, locker.owner);
         (locked.into_iter())
             .filter(|k| self.keys.contains(k) || self.unique.contains(k))
             .collect()

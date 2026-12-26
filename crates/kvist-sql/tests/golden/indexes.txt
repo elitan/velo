@@ -1,0 +1,132 @@
+SELECT 1.5::bool
+=> {"error":"42846"}
+SELECT true::numeric
+=> {"error":"42846"}
+SELECT 1::bigint::bool
+=> {"error":"42846"}
+SELECT 1::bool, true::int
+=> {"affected":1,"names":["bool","int4"],"rows":[["t","1"]],"types":[16,23]}
+SELECT 5::jsonb
+=> {"error":"42846"}
+SELECT '2024-01-01'::date::int
+=> {"error":"42846"}
+SELECT ARRAY[1,2]::text[], ARRAY['1','2']::int[], ARRAY[1.5]::int[]
+=> {"affected":1,"names":["array","array","array"],"rows":[["{1,2}","{1,2}","{2}"]],"types":[1009,1007,1007]}
+SELECT ARRAY[1,2]::date[]
+=> {"error":"42846"}
+SELECT '[1]'::jsonb::int
+=> {"error":"22023"}
+SELECT '5'::jsonb::int, 'true'::jsonb::bool
+=> {"affected":1,"names":["int4","bool"],"rows":[["5","t"]],"types":[23,16]}
+SELECT jsonb_array_length('{}')
+=> {"error":"22023"}
+SELECT 1e20::int
+=> {"error":"22003"}
+SELECT 'NaN'::numeric::int
+=> {"error":"0A000"}
+SELECT 'NaN'::float8::int
+=> {"error":"22003"}
+SELECT 1e400::float8
+=> {"error":"22003"}
+SELECT 1e40::float4
+=> {"error":"22003"}
+CREATE TABLE k (id INT PRIMARY KEY, j JSONB, a INT[], d DATE, f FLOAT8, n NUMERIC, i INTERVAL, t TEXT, v INT, ts TIMESTAMP)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO k VALUES (1, '1', '{1}', '2024-01-01', 'NaN', 1.10, '1 day', 'a', 5, '2024-01-01 00:00'), (2, '"x"', '{2,1}', '2024-01-02', '-0', 1.1, '24 hours', 'B', NULL, '2024-01-02 12:00'), (3, '[1,2]', '{}', NULL, 'Infinity', 'NaN', '1 mon', '', -5, NULL), (4, '{"a":1}', NULL, '1999-12-31', 0, -3, '-1 day', 'é', 7, NULL), (5, 'null', '{10}', '2024-02-29', 1e-300, 0, '30 days', 'aa', 2147483647, '2020-01-01'), (6, '1.0', '{1,NULL}', '2024-01-01', -5, 100, '00:00', NULL, 0, '2024-01-01')
+=> {"affected":6,"names":[],"rows":[],"types":[]}
+CREATE INDEX kj ON k (j)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX ka ON k (a)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX kd ON k (d)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX kf ON k (f)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX kn ON k (n)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX ki ON k (i)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX kt ON k (t)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX kv ON k (v)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX kts ON k (ts)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT id FROM k WHERE j > '1' ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["3"],["4"]],"types":[23]}
+SELECT id FROM k WHERE j < '[1,2]' ORDER BY id
+=> {"affected":4,"names":["id"],"rows":[["1"],["2"],["5"],["6"]],"types":[23]}
+SELECT id FROM k WHERE j = '1' ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["1"],["6"]],"types":[23]}
+SELECT id FROM k WHERE a > '{1}' ORDER BY id
+=> {"affected":3,"names":["id"],"rows":[["2"],["5"],["6"]],"types":[23]}
+SELECT id FROM k WHERE a = '{1,NULL}' ORDER BY id
+=> {"affected":1,"names":["id"],"rows":[["6"]],"types":[23]}
+SELECT id FROM k WHERE d < '2024-01-01 12:00'::timestamp ORDER BY id
+=> {"affected":3,"names":["id"],"rows":[["1"],["4"],["6"]],"types":[23]}
+SELECT id FROM k WHERE d > '2024-01-01 12:00'::timestamp ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["2"],["5"]],"types":[23]}
+SELECT id FROM k WHERE d = '2024-01-01 12:00'::timestamp ORDER BY id
+=> {"affected":0,"names":["id"],"rows":[],"types":[23]}
+SELECT id FROM k WHERE d = '2024-01-01 00:00'::timestamp ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["1"],["6"]],"types":[23]}
+SELECT id FROM k WHERE f = 0 ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["2"],["4"]],"types":[23]}
+SELECT id FROM k WHERE f = 'NaN' ORDER BY id
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT id FROM k WHERE f > 1 ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["1"],["3"]],"types":[23]}
+SELECT id FROM k WHERE f <= 0 ORDER BY id
+=> {"affected":3,"names":["id"],"rows":[["2"],["4"],["6"]],"types":[23]}
+SELECT id FROM k WHERE n = 1.1 ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+SELECT id FROM k WHERE n > 1 ORDER BY id
+=> {"affected":4,"names":["id"],"rows":[["1"],["2"],["3"],["6"]],"types":[23]}
+SELECT id FROM k WHERE i = '1 day' ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+SELECT id FROM k WHERE i >= '1 mon' ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["3"],["5"]],"types":[23]}
+SELECT id FROM k WHERE t >= 'a' ORDER BY id
+=> {"affected":3,"names":["id"],"rows":[["1"],["4"],["5"]],"types":[23]}
+SELECT id FROM k WHERE t < 'a' ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["2"],["3"]],"types":[23]}
+SELECT id FROM k WHERE t LIKE 'a%' ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["1"],["5"]],"types":[23]}
+SELECT id FROM k WHERE v < 'NaN'::float8 ORDER BY id
+=> {"affected":5,"names":["id"],"rows":[["1"],["3"],["4"],["5"],["6"]],"types":[23]}
+SELECT id FROM k WHERE v > 5.5 ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["4"],["5"]],"types":[23]}
+SELECT id FROM k WHERE v >= 4.5 AND v < 7.0 ORDER BY id
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT id FROM k WHERE v < 3000000000 ORDER BY id
+=> {"affected":5,"names":["id"],"rows":[["1"],["3"],["4"],["5"],["6"]],"types":[23]}
+SELECT id FROM k WHERE v = 5.0 ORDER BY id
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT id FROM k WHERE v = 5.5 ORDER BY id
+=> {"affected":0,"names":["id"],"rows":[],"types":[23]}
+SELECT id FROM k WHERE ts >= '2024-01-01'::date ORDER BY id
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["6"]],"types":[23]}
+SELECT id FROM k WHERE ts > '2024-01-01'::date ORDER BY id
+=> {"affected":1,"names":["id"],"rows":[["2"]],"types":[23]}
+SELECT j FROM k ORDER BY j LIMIT 4
+=> {"affected":4,"names":["j"],"rows":[["null"],["\"x\""],["1"],["1.0"]],"types":[3802]}
+SELECT a FROM k ORDER BY a LIMIT 4
+=> {"affected":4,"names":["a"],"rows":[["{}"],["{1}"],["{1,NULL}"],["{2,1}"]],"types":[1007]}
+SELECT d FROM k ORDER BY d LIMIT 5
+=> {"affected":5,"names":["d"],"rows":[["1999-12-31"],["2024-01-01"],["2024-01-01"],["2024-01-02"],["2024-02-29"]],"types":[1082]}
+SELECT f FROM k ORDER BY f LIMIT 5
+=> {"affected":5,"names":["f"],"rows":[["-5"],["-0"],["0"],["1e-300"],["Infinity"]],"types":[701]}
+SELECT f FROM k ORDER BY f DESC LIMIT 2
+=> {"affected":2,"names":["f"],"rows":[["NaN"],["Infinity"]],"types":[701]}
+SELECT n FROM k WHERE n <> 1.1 ORDER BY n LIMIT 5
+=> {"affected":4,"names":["n"],"rows":[["-3"],["0"],["100"],["NaN"]],"types":[1700]}
+SELECT t FROM k ORDER BY t LIMIT 6
+=> {"affected":6,"names":["t"],"rows":[[""],["B"],["a"],["aa"],["é"],[null]],"types":[25]}
+SELECT v FROM k ORDER BY v LIMIT 6
+=> {"affected":6,"names":["v"],"rows":[["-5"],["0"],["5"],["7"],["2147483647"],[null]],"types":[23]}
+SELECT v FROM k ORDER BY v NULLS FIRST LIMIT 2
+=> {"affected":2,"names":["v"],"rows":[[null],["-5"]],"types":[23]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}

@@ -149,20 +149,28 @@ pub(crate) fn check_references<'a>(
 ) -> SqlResult<()> {
     match missing_references(view, effects, schema, rows)?.first() {
         None => Ok(()),
-        Some((_, parent)) => Err(SqlError::foreign_key_violation(format!(
-            "insert or update on table \"{}\" violates foreign key constraint referencing \"{parent}\"",
-            schema.name
+        Some(m) => Err(SqlError::foreign_key_violation(format!(
+            "insert or update on table \"{}\" violates foreign key constraint \"{}\"",
+            schema.name, m.constraint
         ))),
     }
 }
 
-/// Position of a row for every missing key that `rows` reference, and the table it is missing in.
+/// A key that a row references, but that does not exist.
+pub(crate) struct Missing {
+    /// Position of the row.
+    pub row: usize,
+    pub parent: String,
+    pub constraint: String,
+}
+
+/// Every missing key that `rows` reference.
 pub(crate) fn missing_references<'a>(
     view: &dyn KvView,
     effects: &mut Effects,
     schema: &TableSchema,
     rows: impl IntoIterator<Item = &'a Row> + Clone,
-) -> SqlResult<Vec<(usize, String)>> {
+) -> SqlResult<Vec<Missing>> {
     let mut missing = Vec::new();
     for fk in &schema.foreign_keys {
         let parent = load_table_in_schema(view, &fk.ref_schema, &fk.ref_table)?
@@ -184,7 +192,11 @@ pub(crate) fn missing_references<'a>(
                 continue;
             }
             if !is_exact || !key_exists(view, &parent, &ref_cols, &vals)? {
-                missing.push((i, parent.name.clone()));
+                missing.push(Missing {
+                    row: i,
+                    parent: parent.name.clone(),
+                    constraint: fk.constraint_name(&schema.name),
+                });
             }
             // The parent must not be deleted before this commits.
             effects
@@ -242,10 +254,23 @@ fn referencing_rows<V>(
     Ok(out)
 }
 
-fn still_referenced(parent: &str, child: &str) -> SqlError {
-    SqlError::foreign_key_violation(format!(
-        "update or delete on table \"{parent}\" violates foreign key constraint on table \"{child}\""
-    ))
+fn still_referenced(
+    parent: &str,
+    child: &str,
+    fk: &ForeignKeyConstraint,
+    action: ForeignKeyAction,
+) -> SqlError {
+    let (code, setting) = match action {
+        ForeignKeyAction::Restrict => ("23001", "RESTRICT setting of "),
+        _ => ("23503", ""),
+    };
+    SqlError::Pg {
+        code,
+        message: format!(
+            "update or delete on table \"{parent}\" violates {setting}foreign key constraint \"{}\" on table \"{child}\"",
+            fk.constraint_name(child)
+        ),
+    }
 }
 
 /// Apply `ON DELETE` / `ON UPDATE` actions after the rows of `parent` in `changes` were changed.
@@ -327,7 +352,7 @@ pub(crate) fn apply_parent_changes(
                         }
                         ForeignKeyAction::SetNull => Some(vec![Value::Null; fk.columns.len()]),
                         ForeignKeyAction::Restrict | ForeignKeyAction::NoAction => {
-                            return Err(still_referenced(&parent.name, &child.name));
+                            return Err(still_referenced(&parent.name, &child.name, fk, action));
                         }
                     };
                     let Some(new_key) = new_key else {
@@ -374,7 +399,8 @@ pub(crate) fn apply_parent_changes(
             }
         }
         if !gone.is_empty() && !referencing_rows(ov, child, &fk.columns, &gone)?.is_empty() {
-            return Err(still_referenced(&parent.name, &child.name));
+            let action = ForeignKeyAction::NoAction;
+            return Err(still_referenced(&parent.name, &child.name, fk, action));
         }
     }
     // Cascaded columns may be part of other foreign keys, or not fit the new value exactly.

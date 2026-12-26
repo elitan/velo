@@ -1,6 +1,7 @@
 //! PostgreSQL Wire Protocol v3 message framing and Text/Binary value codecs.
 
 use bytes::{BufMut, BytesMut};
+use kvist_sql::types::{array_dimensions, uneven_array};
 use kvist_sql::{ColumnInfo, DataType, PgInterval, PgNumeric, SqlError, SqlResult, Value};
 use uuid::Uuid;
 
@@ -36,6 +37,35 @@ pub fn parse_i64_fast(bytes: &[u8]) -> Option<i64> {
     Some(if neg { -acc } else { acc })
 }
 
+/// The type `oid` has no sign, unlike all other integers.
+const OID_OF_OID: i32 = 26;
+
+/// Text from a client. PostgreSQL has no strings with NUL bytes.
+pub fn utf8(bytes: &[u8]) -> SqlResult<&str> {
+    let invalid = |at: usize| SqlError::Pg {
+        code: "22021",
+        message: format!("invalid byte sequence for encoding \"UTF8\" at byte {at}"),
+    };
+    if let Some(at) = bytes.iter().position(|&b| b == 0) {
+        return Err(invalid(at));
+    }
+    std::str::from_utf8(bytes).map_err(|e| invalid(e.valid_up_to()))
+}
+
+/// A binary value that always has the same length.
+fn fixed<const N: usize>(bytes: &[u8]) -> SqlResult<[u8; N]> {
+    bytes.try_into().map_err(|_| {
+        let (code, message) = match bytes.len() < N {
+            true => ("08P01", "insufficient data left in message"),
+            false => ("22P03", "incorrect binary data format in bind parameter"),
+        };
+        SqlError::Pg {
+            code,
+            message: message.into(),
+        }
+    })
+}
+
 /// Decode a PostgreSQL wire parameter (format 0 = text, format 1 = binary) into a `Value`.
 pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Value> {
     let Some(bytes) = raw else {
@@ -43,112 +73,44 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
     };
     let dt = DataType::from_pg_oid(oid);
     if format == 0 {
-        if oid == 0 {
-            let s = std::str::from_utf8(bytes)
-                .map_err(|_| SqlError::invalid_value("invalid UTF-8 parameter"))?;
-            return Ok(Value::Text(s.to_string()));
+        // Zero-allocation fast path for integers.
+        if matches!(dt, DataType::Int2 | DataType::Int4 | DataType::Int8)
+            && let Some(n) = parse_i64_fast(bytes)
+        {
+            return Value::Int64(n).cast_to(&dt);
         }
-        // Zero-allocation fast paths for numeric & boolean text parameters!
-        if matches!(dt, DataType::Int2 | DataType::Int4 | DataType::Int8) {
-            let n = parse_i64_fast(bytes).ok_or_else(|| {
-                let s = String::from_utf8_lossy(bytes);
-                SqlError::invalid_value(format!("invalid integer: \"{s}\""))
-            })?;
-            return Ok(Value::Int64(n));
-        }
-        let s = std::str::from_utf8(bytes)
-            .map_err(|_| SqlError::invalid_value("invalid UTF-8 parameter"))?;
-        return match dt {
-            DataType::Float4 | DataType::Float8 => {
-                let f = s
-                    .trim()
-                    .parse::<f64>()
-                    .map_err(|_| SqlError::invalid_value(format!("invalid float: \"{s}\"")))?;
-                Ok(Value::Float64(f))
-            }
-            DataType::Numeric => PgNumeric::parse(s).map(Value::Numeric),
-            DataType::Interval => PgInterval::parse(s).map(Value::Interval),
-            DataType::Bool => match s.trim().to_ascii_lowercase().as_str() {
-                "t" | "true" | "1" | "yes" | "on" => Ok(Value::Bool(true)),
-                "f" | "false" | "0" | "no" | "off" => Ok(Value::Bool(false)),
-                _ => Err(SqlError::invalid_value(format!("invalid boolean: \"{s}\""))),
-            },
-            DataType::Text => Ok(Value::Text(s.to_string())),
-            _ => Value::Text(s.to_string()).cast_to(&dt),
-        };
+        return Value::Text(utf8(bytes)?.to_string()).into_type(&dt);
+    }
+    if oid == OID_OF_OID && bytes.len() == 4 {
+        let n = u32::from_be_bytes(bytes.try_into().unwrap());
+        return Ok(Value::Int64(i64::from(n)));
     }
 
-    // Binary format (format == 1)
     match dt {
-        DataType::Bool => {
-            if bytes.is_empty() {
-                return Err(SqlError::invalid_value("empty binary bool"));
-            }
-            Ok(Value::Bool(bytes[0] != 0))
-        }
-        DataType::Int2 => {
-            if bytes.len() != 2 {
-                return Err(SqlError::invalid_value("invalid binary int2 length"));
-            }
-            Ok(Value::Int64(i16::from_be_bytes([bytes[0], bytes[1]]) as i64))
-        }
-        DataType::Int4 => {
-            if bytes.len() != 4 {
-                return Err(SqlError::invalid_value("invalid binary int4 length"));
-            }
-            Ok(Value::Int64(
-                i32::from_be_bytes(bytes.try_into().unwrap()) as i64
-            ))
-        }
-        DataType::Int8 => {
-            if bytes.len() != 8 {
-                return Err(SqlError::invalid_value("invalid binary int8 length"));
-            }
-            Ok(Value::Int64(i64::from_be_bytes(bytes.try_into().unwrap())))
-        }
+        DataType::Bool => Ok(Value::Bool(fixed::<1>(bytes)?[0] != 0)),
+        DataType::Int2 => Ok(Value::Int64(i16::from_be_bytes(fixed(bytes)?).into())),
+        DataType::Int4 => Ok(Value::Int64(i32::from_be_bytes(fixed(bytes)?).into())),
+        DataType::Int8 => Ok(Value::Int64(i64::from_be_bytes(fixed(bytes)?))),
         DataType::Float4 => {
-            if bytes.len() != 4 {
-                return Err(SqlError::invalid_value("invalid binary float4 length"));
-            }
-            Ok(Value::Float64(
-                f32::from_be_bytes(bytes.try_into().unwrap()) as f64,
-            ))
+            Value::Float64(f32::from_be_bytes(fixed(bytes)?).into()).cast_to(&DataType::Float4)
         }
-        DataType::Float8 => {
-            if bytes.len() != 8 {
-                return Err(SqlError::invalid_value("invalid binary float8 length"));
-            }
-            Ok(Value::Float64(f64::from_be_bytes(
-                bytes.try_into().unwrap(),
-            )))
-        }
+        DataType::Float8 => Ok(Value::Float64(f64::from_be_bytes(fixed(bytes)?))),
         DataType::Numeric => PgNumeric::from_pg_binary(bytes).map(Value::Numeric),
         DataType::Interval => PgInterval::from_pg_binary(bytes).map(Value::Interval),
         DataType::Bytea => Ok(Value::Bytea(bytes.to_vec())),
-        DataType::Uuid => {
-            if bytes.len() != 16 {
-                return Err(SqlError::invalid_value("invalid binary uuid length"));
-            }
-            let arr: [u8; 16] = bytes.try_into().unwrap();
-            Ok(Value::Uuid(Uuid::from_bytes(arr)))
-        }
-        DataType::Date => {
-            if bytes.len() != 4 {
-                return Err(SqlError::invalid_value("invalid binary date length"));
-            }
-            let pg_days = i32::from_be_bytes(bytes.try_into().unwrap());
-            (pg_days.checked_add(PG_EPOCH_UNIX_DAYS))
-                .map(Value::Date)
-                .ok_or_else(|| SqlError::out_of_range("date"))
-        }
+        DataType::Uuid => Ok(Value::Uuid(Uuid::from_bytes(fixed(bytes)?))),
+        DataType::Date => (i32::from_be_bytes(fixed(bytes)?))
+            .checked_add(PG_EPOCH_UNIX_DAYS)
+            .map(Value::Date)
+            .ok_or_else(|| SqlError::datetime_range("date out of range")),
         DataType::Timestamp | DataType::Timestamptz => {
-            if bytes.len() != 8 {
-                return Err(SqlError::invalid_value("invalid binary timestamp length"));
-            }
-            let pg_us = i64::from_be_bytes(bytes.try_into().unwrap());
-            (pg_us.checked_add(PG_EPOCH_UNIX_MICROS))
-                .map(Value::Timestamp)
-                .ok_or_else(|| SqlError::out_of_range("timestamp"))
+            let us = (i64::from_be_bytes(fixed(bytes)?))
+                .checked_add(PG_EPOCH_UNIX_MICROS)
+                .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))?;
+            Ok(match dt {
+                DataType::Timestamp => Value::LocalTimestamp(us),
+                _ => Value::Timestamp(us),
+            })
         }
         DataType::Jsonb => {
             let slice = if bytes.first() == Some(&1) {
@@ -165,11 +127,7 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
             "binary {} parameters; send them as text",
             dt.pg_name()
         ))),
-        _ => {
-            let s = std::str::from_utf8(bytes)
-                .map_err(|_| SqlError::invalid_value("invalid UTF-8 binary text"))?;
-            Ok(Value::Text(s.to_string()))
-        }
+        _ => utf8(bytes).map(|s| Value::Text(s.into())),
     }
 }
 
@@ -184,7 +142,7 @@ pub fn encode_field_checked(
         return Ok(None);
     }
     if format == 0 {
-        return Ok(Some(val.to_pg_text().into_bytes()));
+        return Ok(Some(val.to_column_text(col_type).into_bytes()));
     }
     let mismatch = || {
         SqlError::invalid_value(format!(
@@ -260,23 +218,11 @@ pub fn encode_field_checked(
                 ))
             }
         },
-        DataType::Timestamp | DataType::Timestamptz => match val {
-            Value::Timestamp(us) => Ok(Some(
-                us.saturating_sub(PG_EPOCH_UNIX_MICROS)
-                    .to_be_bytes()
-                    .to_vec(),
-            )),
-            other => {
-                let Value::Timestamp(us) = other.cast_to(col_type)? else {
-                    return Err(mismatch());
-                };
-                Ok(Some(
-                    us.saturating_sub(PG_EPOCH_UNIX_MICROS)
-                        .to_be_bytes()
-                        .to_vec(),
-                ))
-            }
-        },
+        DataType::Timestamp | DataType::Timestamptz => {
+            let us = val.as_timestamp_us().ok_or_else(mismatch)?;
+            let us = us.saturating_sub(PG_EPOCH_UNIX_MICROS);
+            Ok(Some(us.to_be_bytes().to_vec()))
+        }
         DataType::Jsonb => {
             let s = val.to_pg_text();
             let mut out = Vec::with_capacity(1 + s.len());
@@ -285,6 +231,7 @@ pub fn encode_field_checked(
             Ok(Some(out))
         }
         DataType::Array(inner) => match val {
+            Value::Array(items) if array_dimensions(items).is_none() => Err(uneven_array()),
             Value::Array(items) => Ok(Some(encode_pg_binary_array(items, inner))),
             _ => Err(mismatch()),
         },
@@ -306,7 +253,7 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> Option<Vec
         return None;
     }
     if format == 0 {
-        return Some(val.to_pg_text().into_bytes());
+        return Some(val.to_column_text(col_type).into_bytes());
     }
     // Binary encoding matching `col_type`
     match col_type {
@@ -366,20 +313,12 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> Option<Vec
                 _ => Some(other.to_pg_text().into_bytes()),
             },
         },
-        DataType::Timestamp | DataType::Timestamptz => match val {
-            Value::Timestamp(us) => Some(
-                us.saturating_sub(PG_EPOCH_UNIX_MICROS)
-                    .to_be_bytes()
-                    .to_vec(),
-            ),
-            other => match other.cast_to(col_type) {
-                Ok(Value::Timestamp(us)) => Some(
-                    us.saturating_sub(PG_EPOCH_UNIX_MICROS)
-                        .to_be_bytes()
-                        .to_vec(),
-                ),
-                _ => Some(other.to_pg_text().into_bytes()),
-            },
+        DataType::Timestamp | DataType::Timestamptz => match val.as_timestamp_us() {
+            Some(us) => {
+                let us = us.saturating_sub(PG_EPOCH_UNIX_MICROS);
+                Some(us.to_be_bytes().to_vec())
+            }
+            None => Some(val.to_pg_text().into_bytes()),
         },
         DataType::Jsonb => {
             let s = val.to_pg_text();
@@ -410,6 +349,7 @@ fn decode_pg_binary_array(bytes: &[u8], inner: &DataType) -> SqlResult<Value> {
         return Err(SqlError::invalid_value("invalid binary array dimensions"));
     }
     let mut pos = 12usize;
+    let mut dims = Vec::with_capacity(ndim as usize);
     let mut total_elems = 1usize;
     for _ in 0..ndim {
         if pos + 8 > bytes.len() {
@@ -420,6 +360,7 @@ fn decode_pg_binary_array(bytes: &[u8], inner: &DataType) -> SqlResult<Value> {
         if dim_len < 0 {
             return Err(SqlError::invalid_value("negative array dimension length"));
         }
+        dims.push(dim_len as usize);
         total_elems = total_elems
             .checked_mul(dim_len as usize)
             .ok_or_else(|| SqlError::invalid_value("binary array dimension overflow"))?;
@@ -454,28 +395,45 @@ fn decode_pg_binary_array(bytes: &[u8], inner: &DataType) -> SqlResult<Value> {
             items.push(elem);
         }
     }
+    // Rows of the last dimension first, then what contains them.
+    for &len in dims[1..].iter().rev() {
+        let mut rest = items.into_iter();
+        items = std::iter::from_fn(|| {
+            let row: Vec<Value> = rest.by_ref().take(len).collect();
+            (!row.is_empty()).then_some(Value::Array(row))
+        })
+        .collect();
+    }
     Ok(Value::Array(items))
 }
 
+/// Every row of a multi-dimensional array must have the same length: an array for which that does
+/// not hold is sent as an empty one, see `encode_field_checked`.
 fn encode_pg_binary_array(items: &[Value], inner: &DataType) -> Vec<u8> {
-    let has_null = if items.iter().any(Value::is_null) {
-        1i32
+    let dims = array_dimensions(items).unwrap_or_default();
+    let mut elements: Vec<&Value> = if dims.is_empty() {
+        Vec::new()
     } else {
-        0i32
+        items.iter().collect()
     };
-    let mut out = Vec::with_capacity(20 + items.len() * 8);
-    if items.is_empty() {
-        out.extend_from_slice(&0i32.to_be_bytes()); // ndim = 0
-        out.extend_from_slice(&0i32.to_be_bytes()); // has_null = 0
-        out.extend_from_slice(&inner.pg_oid().to_be_bytes());
-        return out;
+    for _ in 1..dims.len() {
+        elements = (elements.into_iter())
+            .flat_map(|v| match v {
+                Value::Array(row) => row.as_slice(),
+                v => std::slice::from_ref(v),
+            })
+            .collect();
     }
-    out.extend_from_slice(&1i32.to_be_bytes()); // ndim = 1
-    out.extend_from_slice(&has_null.to_be_bytes());
-    out.extend_from_slice(&inner.pg_oid().to_be_bytes());
-    out.extend_from_slice(&(items.len() as i32).to_be_bytes());
-    out.extend_from_slice(&1i32.to_be_bytes()); // lower bound = 1
-    for it in items {
+    let mut out = Vec::with_capacity(20 + elements.len() * 8);
+    let mut put = |n: i32| out.extend_from_slice(&n.to_be_bytes());
+    put(dims.len() as i32);
+    put(i32::from(elements.iter().any(|v| v.is_null())));
+    put(inner.pg_oid());
+    for len in dims {
+        put(len as i32);
+        put(1); // lower bound
+    }
+    for it in elements {
         match encode_field(it, inner, 1) {
             None => out.extend_from_slice(&(-1i32).to_be_bytes()),
             Some(eb) => {
@@ -535,6 +493,21 @@ pub fn write_close_complete(buf: &mut BytesMut) {
 
 pub fn write_no_data(buf: &mut BytesMut) {
     write_framed(buf, b'n', &[]);
+}
+
+pub fn write_portal_suspended(buf: &mut BytesMut) {
+    write_framed(buf, b's', &[]);
+}
+
+/// The newest minor version, and the options that the server does not know.
+pub fn write_negotiate_protocol_version(buf: &mut BytesMut, minor: i32, unknown: &[String]) {
+    let mut p = minor.to_be_bytes().to_vec();
+    p.extend_from_slice(&(unknown.len() as i32).to_be_bytes());
+    for name in unknown {
+        p.extend_from_slice(name.as_bytes());
+        p.push(0);
+    }
+    write_framed(buf, b'v', &p);
 }
 
 pub fn write_empty_query(buf: &mut BytesMut) {
@@ -758,11 +731,6 @@ pub fn write_data_row_checked(
     Ok(())
 }
 
-pub fn write_portal_suspended(buf: &mut BytesMut) {
-    buf.put_u8(b's');
-    buf.put_i32(4);
-}
-
 pub fn write_copy_in_response(buf: &mut BytesMut, num_cols: usize) {
     let mut p = Vec::with_capacity(3 + num_cols * 2);
     p.push(0u8); // text format
@@ -814,4 +782,24 @@ fn write_severity_error_response(
     p.push(0);
     p.push(0); // terminator
     write_framed(buf, b'E', &p);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrays_with_uneven_or_empty_rows_are_never_malformed() {
+        let row = |items: &[i64]| Value::Array(items.iter().map(|&n| Value::Int64(n)).collect());
+        let int4s = DataType::Array(Box::new(DataType::Int4));
+        let uneven = Value::Array(vec![row(&[1]), row(&[1, 2])]);
+        let err = encode_field_checked(&uneven, &int4s, 1).unwrap_err();
+        assert_eq!(err.sqlstate(), "2202E");
+        let empty = Value::Array(vec![row(&[]), row(&[])]);
+        let raw = encode_field_checked(&empty, &int4s, 1).unwrap().unwrap();
+        assert_eq!(raw, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 23]);
+        let even = Value::Array(vec![row(&[1, 2]), row(&[3, 4])]);
+        let raw = encode_field_checked(&even, &int4s, 1).unwrap().unwrap();
+        assert_eq!(decode_param(Some(&raw), 1, 1007).unwrap(), even);
+    }
 }

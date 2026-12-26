@@ -20,6 +20,7 @@ pub use hnsw::*;
 use crate::ast::BinaryOp;
 use crate::catalog::{KvView, PREFIX_FTS, split_db_namespace};
 use crate::error::{SqlError, SqlResult};
+use crate::format::cmp_jsonb;
 use crate::tsearch::{self, TsQuery, TsVector};
 use crate::types::Value;
 
@@ -45,15 +46,43 @@ pub fn jsonb_get(val: &serde_json::Value, key: &Value) -> Option<serde_json::Val
     }
 }
 
+/// `haystack @> needle`. An array also contains a bare scalar, but only at the top level.
 pub fn jsonb_contains(haystack: &serde_json::Value, needle: &serde_json::Value) -> bool {
+    match (haystack, needle) {
+        (serde_json::Value::Array(h), n) if !n.is_array() && !n.is_object() => {
+            h.iter().any(|hv| cmp_jsonb(hv, n).is_eq())
+        }
+        _ => contains_nested(haystack, needle),
+    }
+}
+
+fn contains_nested(haystack: &serde_json::Value, needle: &serde_json::Value) -> bool {
     match (haystack, needle) {
         (serde_json::Value::Object(h), serde_json::Value::Object(n)) => n
             .iter()
-            .all(|(k, nv)| h.get(k).is_some_and(|hv| jsonb_contains(hv, nv))),
-        (serde_json::Value::Array(h), serde_json::Value::Array(n)) => {
-            n.iter().all(|nv| h.iter().any(|hv| jsonb_contains(hv, nv)))
-        }
-        _ => haystack == needle,
+            .all(|(k, nv)| h.get(k).is_some_and(|hv| contains_nested(hv, nv))),
+        (serde_json::Value::Array(h), serde_json::Value::Array(n)) => n
+            .iter()
+            .all(|nv| h.iter().any(|hv| contains_nested(hv, nv))),
+        _ => cmp_jsonb(haystack, needle).is_eq(),
+    }
+}
+
+fn whole_float(n: &serde_json::Number) -> Option<i64> {
+    let f = n.as_f64().filter(|_| n.is_f64())?;
+    (f.fract() == 0.0 && f.abs() < 1e15).then_some(f as i64)
+}
+
+/// The tokens that older versions used for the same value: they told `1.0` from `1`.
+fn old_gin_tokens(token: &str) -> Vec<String> {
+    let whole = |(_, value): (&str, &str)| value.parse::<i64>().ok();
+    match token.rsplit_once('=').and_then(whole) {
+        None => Vec::new(),
+        Some(0) => vec![
+            format!("{token}.0"),
+            format!("{}-0.0", &token[..token.len() - 1]),
+        ],
+        Some(_) => vec![format!("{token}.0")],
     }
 }
 
@@ -79,6 +108,10 @@ pub fn extract_gin_tokens(val: &serde_json::Value, prefix: &str, out: &mut Vec<S
                 };
                 extract_gin_tokens(v, &p, out);
             }
+        }
+        // `1.0` equals `1`, so both need the same token.
+        serde_json::Value::Number(n) if whole_float(n).is_some() => {
+            out.push(format!("{prefix}={}", whole_float(n).unwrap_or_default()));
         }
         primitive => {
             out.push(format!("{prefix}={primitive}"));
@@ -138,6 +171,8 @@ pub fn gin_delete_doc(
 ) {
     let mut tokens = Vec::new();
     extract_gin_tokens(old_doc, "", &mut tokens);
+    let old: Vec<_> = tokens.iter().flat_map(|t| old_gin_tokens(t)).collect();
+    tokens.extend(old);
     tokens.sort();
     tokens.dedup();
     for tok in tokens {
@@ -156,24 +191,21 @@ pub fn gin_search_contains<V: KvView + ?Sized>(
     extract_gin_tokens(needle, "", &mut tokens);
     tokens.sort();
     tokens.dedup();
-    if tokens.is_empty() {
+    // A bare scalar can also be an item of an array, which has another token.
+    if tokens.is_empty() || !(needle.is_array() || needle.is_object()) {
         return Ok(None);
     }
 
     let mut intersection: Option<HashSet<Vec<u8>>> = None;
     for tok in tokens {
-        let pref = gin_token_prefix(table_id, index_id, &tok);
-        let hits = view.kv_scan_prefix(&pref)?;
-        let set: HashSet<Vec<u8>> = hits
-            .into_iter()
-            .filter_map(|(k, _)| {
-                if k.len() > pref.len() {
-                    Some(k[pref.len()..].to_vec())
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let mut set = HashSet::new();
+        for tok in old_gin_tokens(&tok).into_iter().chain([tok]) {
+            let pref = gin_token_prefix(table_id, index_id, &tok);
+            let keys = view.kv_scan_prefix(&pref)?.into_iter().map(|(k, _)| k);
+            set.extend(
+                keys.filter_map(|k| Some(k[pref.len()..].to_vec()).filter(|k| !k.is_empty())),
+            );
+        }
         intersection = Some(match intersection {
             None => set,
             Some(prev) => prev.intersection(&set).cloned().collect(),
@@ -955,4 +987,43 @@ pub fn hybrid_search_rrf<V: KvView + ?Sized>(
     ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
     ranked.truncate(limit);
     Ok(ranked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
+    use std::sync::Arc;
+
+    /// Older versions kept `1.0` and `1` apart, and their indexes are still in use.
+    #[test]
+    fn gin_entries_of_older_versions_are_found_and_deleted() {
+        let store = KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let mut batch = WriteBatch::new("main");
+        for (token, row) in [("n=10.0", b"old"), ("n=0.0", b"nil"), ("n=-0.0", b"neg")] {
+            batch.put(gin_posting_key(1, 2, token, row), Vec::new());
+        }
+        let doc = serde_json::json!({"n": 10});
+        gin_insert_doc(&mut batch, 1, 2, b"new", &doc);
+        store.commit(batch).unwrap();
+        let find = |doc: serde_json::Value| {
+            let view = store.read_branch("main").unwrap();
+            gin_search_contains(&view, 1, 2, &doc).unwrap().unwrap()
+        };
+        assert_eq!(find(doc), [b"new", b"old"]);
+        assert_eq!(find(serde_json::json!({"n": 0.0})), [b"neg", b"nil"]);
+
+        let mut batch = WriteBatch::new("main");
+        gin_delete_doc(&mut batch, 1, 2, b"old", &serde_json::json!({"n": 10.0}));
+        gin_delete_doc(&mut batch, 1, 2, b"neg", &serde_json::json!({"n": -0.0}));
+        store.commit(batch).unwrap();
+        assert_eq!(find(serde_json::json!({"n": 10.0})), [b"new"]);
+        assert_eq!(find(serde_json::json!({"n": 0})), [b"nil"]);
+    }
 }

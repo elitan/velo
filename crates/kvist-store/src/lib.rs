@@ -29,7 +29,7 @@ pub use btree::{BTreeCursor, DiffEntry, DiffStats, MergeConflict};
 pub use dag::{BranchInfo, CommitId, CommitNode, MergeStrategy, SnapshotInfo};
 pub use error::{Result, StoreError};
 pub use io::{Clock, DirLock, OsFileIo, SimClock, SimIo, StorageIo, SystemClock};
-pub use locks::{LOCK_POLL, RowLockFuture, RowLockGuard};
+pub use locks::{AdvisoryKey, LOCK_POLL, RowLockFuture, RowLockGuard};
 pub use page::{PAGE_SIZE, PageId};
 pub use reactive::{CommitEvent, KeyRange, ReactiveRegistry, ReadSet, RegisterSummary};
 pub use store::{
@@ -195,73 +195,85 @@ mod tests {
         assert_eq!(store.get("main", b"blob").unwrap(), Some(big));
     }
 
+    /// Commits that arrive while the disk is busy share the next fsync. The disk stays busy until
+    /// all of them are there, so the result does not depend on how fast anything runs.
     #[test]
     fn concurrent_group_commit_reduces_fsyncs() {
-        // Wrap `SimIo` with a realistic 200 µs NVMe fsync duration so group-commit coalescing
-        // is tested deterministically without OS scheduler timing flake.
-        struct NvmeSimIo(Arc<SimIo>);
-        impl StorageIo for NvmeSimIo {
+        struct BusyIo {
+            disk: SimIo,
+            busy: parking_lot::Mutex<bool>,
+            free: parking_lot::Condvar,
+        }
+        impl StorageIo for BusyIo {
             fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-                self.0.read_at(offset, buf)
+                self.disk.read_at(offset, buf)
             }
             fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
-                self.0.write_at(offset, buf)
+                self.disk.write_at(offset, buf)
             }
             fn sync(&self) -> Result<()> {
-                thread::sleep(std::time::Duration::from_micros(1_000));
-                self.0.sync()
+                self.free.wait_while(&mut self.busy.lock(), |busy| *busy);
+                self.disk.sync()
             }
             fn len(&self) -> Result<u64> {
-                self.0.len()
+                self.disk.len()
             }
             fn truncate(&self, len: u64) -> Result<()> {
-                self.0.truncate(len)
+                self.disk.truncate(len)
             }
         }
 
-        let data_io = Arc::new(SimIo::new());
-        let wal_raw = Arc::new(SimIo::new());
-        let wal_io: Arc<dyn StorageIo> = Arc::new(NvmeSimIo(wal_raw.clone()));
+        let wal = Arc::new(BusyIo {
+            disk: SimIo::new(),
+            busy: false.into(),
+            free: parking_lot::Condvar::new(),
+        });
+        let config = StoreConfig {
+            auto_checkpoint_wal_bytes: 0,
+            ..StoreConfig::default()
+        };
         let clock = Arc::new(SimClock::new(1000));
-        let store = KvistStore::open_with_io(
-            data_io,
-            wal_io,
-            clock,
-            StoreConfig {
-                auto_checkpoint_wal_bytes: 0,
-                ..StoreConfig::default()
-            },
-        )
-        .unwrap();
+        let store =
+            KvistStore::open_with_io(Arc::new(SimIo::new()), wal.clone(), clock, config).unwrap();
 
-        let threads = 16;
-        let per_thread = 50;
-        let mut handles = Vec::new();
-        for t in 0..threads {
-            let s = store.clone();
-            handles.push(thread::spawn(move || {
-                for i in 0..per_thread {
-                    s.put("main", format!("t{t:02}:k{i:04}"), format!("v{i}"))
-                        .unwrap();
-                }
-            }));
-        }
-        for h in handles {
-            h.join().unwrap();
+        let (threads, per_thread) = (16, 50);
+        let before = wal.disk.sync_count();
+        *wal.busy.lock() = true;
+        let commits: Vec<WalSyncFuture> = thread::scope(|scope| {
+            let writers: Vec<_> = (0..threads)
+                .map(|t| {
+                    let store = &store;
+                    scope.spawn(move || {
+                        let commit = |i| {
+                            let mut batch = WriteBatch::new("main");
+                            batch.put(format!("t{t:02}:k{i:04}"), format!("v{i}"));
+                            let any = |_: &ReadSnapshot, _: &mut Vec<KvOp>| Ok::<_, StoreError>(());
+                            store.stage_commit(batch, any, || {}).unwrap().1
+                        };
+                        (0..per_thread).map(commit).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            (writers.into_iter())
+                .flat_map(|w| w.join().unwrap())
+                .collect()
+        });
+        assert_eq!(wal.disk.sync_count(), before, "the disk is busy");
+        *wal.busy.lock() = false;
+        wal.free.notify_all();
+        for commit in commits {
+            commit.wait().unwrap();
         }
 
-        let total = threads * per_thread;
-        let entries = store
-            .read_branch("main")
-            .unwrap()
-            .range(None, None)
-            .unwrap();
-        assert_eq!(entries.len(), total);
-        let syncs = wal_raw.sync_count();
-        assert!(
-            syncs < (total / 4) as u64,
-            "expected group commit to batch fsyncs significantly (syncs={syncs}, total={total})"
-        );
+        // One for the first commits, and one for all that came while it was running.
+        let syncs = wal.disk.sync_count() - before;
+        assert!((1..=2).contains(&syncs), "{syncs} fsyncs");
+        // They really are on disk.
+        wal.disk.drop_unsynced();
+        let mut buf = vec![0; wal.disk.len().unwrap() as usize];
+        wal.disk.read_at(0, &mut buf).unwrap();
+        let found = buf.windows(4).filter(|w| w == b":k00").count();
+        assert_eq!(found, threads * per_thread);
     }
 
     #[test]

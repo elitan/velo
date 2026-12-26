@@ -14,10 +14,12 @@ KvistDB targets the **80% of PostgreSQL that powers ~95% of modern applications*
 
 ## Known gaps
 
-- **`NATURAL JOIN`** is not supported, and `SELECT *` shows the columns of `JOIN ... USING` twice.
+- **`NATURAL JOIN`** is not supported.
 - **`COPY`** only reads the text format, not CSV or binary.
 - **`DEFERRABLE INITIALLY DEFERRED`** constraints are checked at the end of each statement, not at commit.
 - **`FOR SHARE`** locks rows as strictly as `FOR UPDATE`.
+- **Regular expressions** have no back references or lookaround.
+- **Prepared statements:** missing tables and columns are reported at `Parse`, but most other mistakes only at `Execute`. A function that does not exist is only reported once a row needs it.
 - **Text search** has the `english` and `simple` configurations. `ts_headline()`, generated `TSVECTOR` columns and binary `TSVECTOR` parameters are missing.
 - **`pg_sleep()`** and other less common built-in functions may be missing.
 

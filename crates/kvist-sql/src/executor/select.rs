@@ -10,8 +10,9 @@ fn pg_error(code: &'static str, message: String) -> SqlError {
 
 // ---- Expression trees ----
 
-/// Call `f` for the direct operands of `expr`, without entering subqueries or windows.
-pub(super) fn for_each_child<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
+/// Call `f` for the direct operands of `expr`, without entering subqueries. Those of `FILTER`,
+/// `ORDER BY` and `OVER` come after the arguments of a function.
+pub(crate) fn for_each_child<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     match expr {
         Expr::Binary { left, right, .. } => {
             f(left);
@@ -48,7 +49,26 @@ pub(super) fn for_each_child<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
             }
             else_expr.iter().for_each(|e| f(e));
         }
-        Expr::Function { args, .. } => args.iter().for_each(f),
+        Expr::Function {
+            args,
+            filter,
+            order_by,
+            over,
+            ..
+        } => {
+            args.iter().for_each(&mut *f);
+            filter.iter().for_each(|e| f(e));
+            order_by.iter().for_each(|ob| f(&ob.expr));
+            if let Some(spec) = over {
+                spec.partition_by.iter().for_each(&mut *f);
+                spec.order_by.iter().for_each(|ob| f(&ob.expr));
+                for b in spec.frame.iter().flat_map(|fr| [&fr.start, &fr.end]) {
+                    if let FrameBound::Preceding(e) | FrameBound::Following(e) = b {
+                        f(e);
+                    }
+                }
+            }
+        }
         Expr::ArrayLiteral(items) => items.iter().for_each(f),
         Expr::Literal(_)
         | Expr::Param(_)
@@ -61,7 +81,7 @@ pub(super) fn for_each_child<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     }
 }
 
-fn for_each_child_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
+pub(crate) fn for_each_child_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
     match expr {
         Expr::Binary { left, right, .. } => {
             f(left);
@@ -98,7 +118,26 @@ fn for_each_child_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
             }
             else_expr.iter_mut().for_each(|e| f(e));
         }
-        Expr::Function { args, .. } => args.iter_mut().for_each(f),
+        Expr::Function {
+            args,
+            filter,
+            order_by,
+            over,
+            ..
+        } => {
+            args.iter_mut().for_each(&mut *f);
+            filter.iter_mut().for_each(|e| f(e));
+            order_by.iter_mut().for_each(|ob| f(&mut ob.expr));
+            if let Some(spec) = over {
+                spec.partition_by.iter_mut().for_each(&mut *f);
+                spec.order_by.iter_mut().for_each(|ob| f(&mut ob.expr));
+                for b in (spec.frame.iter_mut()).flat_map(|fr| [&mut fr.start, &mut fr.end]) {
+                    if let FrameBound::Preceding(e) | FrameBound::Following(e) = b {
+                        f(e);
+                    }
+                }
+            }
+        }
         Expr::ArrayLiteral(items) => items.iter_mut().for_each(f),
         Expr::Literal(_)
         | Expr::Param(_)
@@ -133,12 +172,12 @@ fn collect(expr: &Expr, what: fn(&Expr) -> bool, out: &mut Vec<Expr>) {
     }
 }
 
-/// Replace each of `calls` with the column `<prefix><position>`.
+/// Replace each of `calls` with the column `placeholder(prefix, position)`.
 fn replace_calls(expr: &Expr, calls: &[String], prefix: &str) -> Expr {
     fn replace(expr: &mut Expr, calls: &[String], prefix: &str) {
         let text = format!("{expr:?}");
         match calls.iter().position(|c| *c == text) {
-            Some(i) => *expr = Expr::Identifier(format!("{prefix}{i}")),
+            Some(i) => *expr = Expr::Identifier(placeholder(prefix, i)),
             None => for_each_child_mut(expr, &mut |e| replace(e, calls, prefix)),
         }
     }
@@ -149,12 +188,33 @@ fn replace_calls(expr: &Expr, calls: &[String], prefix: &str) -> Expr {
     expr
 }
 
-pub(super) fn contains_aggregate(expr: &Expr) -> bool {
+pub(crate) fn contains_aggregate(expr: &Expr) -> bool {
     contains(expr, is_aggregate_call)
 }
 
-pub(super) fn contains_window(expr: &Expr) -> bool {
+pub(crate) fn contains_window(expr: &Expr) -> bool {
     contains(expr, is_window_call)
+}
+
+/// Does it return several rows?
+fn is_srf_call(expr: &Expr) -> bool {
+    matches!(expr, Expr::Function { name, over: None, .. }
+        if ["unnest", "generate_series", "generate_subscripts"]
+            .iter()
+            .any(|n| name.eq_ignore_ascii_case(n)))
+}
+
+pub(super) fn contains_srf(expr: &Expr) -> bool {
+    contains(expr, is_srf_call)
+}
+
+pub(super) fn collect_srfs(expr: &Expr, out: &mut Vec<Expr>) {
+    collect(expr, is_srf_call, out);
+}
+
+pub(super) fn rewrite_srfs(expr: &Expr, calls: &[Expr]) -> Expr {
+    let calls: Vec<String> = calls.iter().map(|c| format!("{c:?}")).collect();
+    replace_calls(expr, &calls, "srf")
 }
 
 pub(super) fn collect_aggregates(expr: &Expr, out: &mut Vec<Expr>) {
@@ -167,12 +227,20 @@ pub(super) fn collect_windows(expr: &Expr, out: &mut Vec<Expr>) {
 
 pub(super) fn rewrite_aggregates(expr: &Expr, aggs: &[Expr]) -> Expr {
     let calls: Vec<String> = aggs.iter().map(|a| format!("{a:?}")).collect();
-    replace_calls(expr, &calls, "__agg_")
+    replace_calls(expr, &calls, "agg")
 }
 
 pub(super) fn rewrite_windows(expr: &Expr, wins: &[Expr]) -> Expr {
     let calls: Vec<String> = wins.iter().map(|w| format!("{w:?}")).collect();
-    replace_calls(expr, &calls, "__win_")
+    replace_calls(expr, &calls, "win")
+}
+
+/// Starts the names of columns that stand for aggregates, window functions and set-returning
+/// functions which were computed before the rest of the expression.
+const PLACEHOLDER: char = '\0';
+
+pub(super) fn placeholder(what: &str, i: usize) -> String {
+    format!("{PLACEHOLDER}{what}{i}")
 }
 
 // ---- Columns merged by `JOIN ... USING` ----
@@ -202,6 +270,7 @@ pub(super) fn star_columns(bindings: &Bindings) -> Vec<usize> {
     (0..bindings.len())
         .filter(|&i| {
             bindings[i].1 != "ctid"
+                && !bindings[i].1.starts_with(PLACEHOLDER)
                 && (i < merged || !(0..merged).any(|m| is_merged_into(bindings, m, i)))
         })
         .collect()
@@ -290,10 +359,10 @@ pub(super) fn check_unambiguous(expr: &Expr, bindings: &Bindings) -> SqlResult<(
 
 // ---- GROUP BY ----
 
-fn item_name(item: &SelectItem, idx: usize) -> Option<String> {
+fn item_name(item: &SelectItem) -> Option<String> {
     match item {
         SelectItem::Expr { expr, alias } => {
-            Some((alias.clone()).unwrap_or_else(|| default_expr_name(expr, idx)))
+            Some((alias.clone()).unwrap_or_else(|| default_expr_name(expr)))
         }
         _ => None,
     }
@@ -443,11 +512,8 @@ impl<'a> Grouping<'a> {
         ))
     }
 
-    pub(super) fn check_output(
-        &self,
-        projection: &[SelectItem],
-        order_by: &[OrderByExpr],
-    ) -> SqlResult<()> {
+    /// `ORDER BY` only has columns of `projection`, see `OutputPlan`.
+    pub(super) fn check_output(&self, projection: &[SelectItem]) -> SqlResult<()> {
         for item in projection {
             match item {
                 SelectItem::Expr { expr, .. } => self.check(expr)?,
@@ -466,20 +532,8 @@ impl<'a> Grouping<'a> {
                 }
             }
         }
-        (order_by.iter())
-            .filter(|ob| !is_output_name(&ob.expr, projection))
-            .try_for_each(|ob| self.check(&ob.expr))
+        Ok(())
     }
-}
-
-/// Does this name one of the output columns?
-fn is_output_name(expr: &Expr, projection: &[SelectItem]) -> bool {
-    let Expr::Identifier(name) = expr else {
-        return false;
-    };
-    (projection.iter().enumerate())
-        .filter_map(|(i, item)| item_name(item, i))
-        .any(|n| n.eq_ignore_ascii_case(name))
 }
 
 // ---- ORDER BY and DISTINCT ON ----
@@ -522,18 +576,32 @@ impl OutputPlan {
         }
         for ob in order_by {
             let e = &ob.expr;
-            let is_computed = contains_aggregate(e) || contains_window(e);
             let key = match output_column(e, projection, "ORDER BY")? {
                 Some(i) => SortKey::Column(i),
-                None if !distinct_on.is_empty() => plan.hide(e),
-                None if distinct && projection.iter().all(|i| item_name(i, 0).is_some()) => {
+                None if distinct
+                    && distinct_on.is_empty()
+                    && projection.iter().all(|i| item_name(i).is_some()) =>
+                {
                     return Err(pg_error(
                         "42P10",
                         "for SELECT DISTINCT, ORDER BY expressions must appear in select list"
                             .into(),
                     ));
                 }
-                None if sel.is_some() && is_computed => plan.hide(e),
+                None if distinct && distinct_on.is_empty() => SortKey::Expr,
+                None if sel.is_some() => plan.hide(match e {
+                    // An output name behind a `*`.
+                    Expr::Identifier(name) => (projection.iter())
+                        .find_map(|i| match i {
+                            SelectItem::Expr {
+                                expr,
+                                alias: Some(alias),
+                            } if alias.eq_ignore_ascii_case(name) => Some(expr),
+                            _ => None,
+                        })
+                        .unwrap_or(e),
+                    _ => e,
+                }),
                 None => SortKey::Expr,
             };
             plan.sort.push(key);
@@ -577,6 +645,37 @@ impl OutputPlan {
         Some(SetExpr::Select(sel))
     }
 
+    /// `ORDER BY` in terms of the tables' columns, for a scan that can return its rows in order.
+    /// `None` if that is not known.
+    pub(super) fn scan_order(
+        &self,
+        body: &SetExpr,
+        order_by: &[OrderByExpr],
+    ) -> Option<Vec<OrderByExpr>> {
+        let SetExpr::Select(sel) = body else {
+            return order_by.is_empty().then(Vec::new);
+        };
+        let expr = |key: &SortKey| match key {
+            SortKey::Column(i) => {
+                let known = (sel.projection.iter()).map_while(|item| match item {
+                    SelectItem::Expr { expr, .. } => Some(expr),
+                    _ => None,
+                });
+                known.into_iter().nth(*i)
+            }
+            SortKey::Hidden(i) => self.hidden.get(*i),
+            SortKey::Expr => None,
+        };
+        (self.sort.iter().zip(order_by))
+            .map(|(key, ob)| {
+                Some(OrderByExpr {
+                    expr: expr(key)?.clone(),
+                    ..ob.clone()
+                })
+            })
+            .collect()
+    }
+
     /// Fails if an output position is too high for `width` columns.
     pub(super) fn check_width(&self, width: usize) -> SqlResult<()> {
         let keys = (self.sort.iter().map(|k| (k, "ORDER BY")))
@@ -614,7 +713,7 @@ fn output_column(expr: &Expr, projection: &[SelectItem], clause: &str) -> SqlRes
     };
     if let Expr::Identifier(name) = expr {
         let is_named =
-            |i: usize| item_name(&projection[i], i).is_some_and(|n| n.eq_ignore_ascii_case(name));
+            |i: usize| item_name(&projection[i]).is_some_and(|n| n.eq_ignore_ascii_case(name));
         if let Some((i, _)) = items().find(|(i, _)| is_named(*i)) {
             return Ok(Some(i));
         }

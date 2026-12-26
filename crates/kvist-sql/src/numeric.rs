@@ -940,15 +940,16 @@ impl PgNumeric {
 
     pub fn to_i64(&self) -> SqlResult<i64> {
         if !self.is_finite() {
-            return Err(SqlError::invalid_value(
-                "cannot convert non-finite numeric to integer",
-            ));
+            return Err(SqlError::Pg {
+                code: "0A000",
+                message: "cannot convert NaN or infinity to integer".into(),
+            });
         }
         let rounded = self.round(0);
         rounded
             .to_pg_text()
             .parse::<i64>()
-            .map_err(|_| SqlError::invalid_value("bigint out of range"))
+            .map_err(|_| SqlError::out_of_range("bigint"))
     }
 
     pub fn to_pg_text(&self) -> String {

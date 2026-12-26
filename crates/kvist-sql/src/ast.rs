@@ -203,6 +203,7 @@ pub struct ColumnDef {
     pub default_expr: Option<Expr>,
     pub check_expr: Option<Expr>,
     pub references: Option<ForeignKeyRef>,
+    /// Also the length of `varchar(n)`.
     #[serde(default)]
     pub numeric_precision: Option<u16>,
     #[serde(default)]
@@ -337,6 +338,8 @@ pub struct InsertStmt {
     #[serde(default)]
     pub schema: Option<String>,
     pub table: String,
+    #[serde(default)]
+    pub alias: Option<String>,
     pub columns: Option<Vec<String>>,
     pub source: InsertSource,
     pub on_conflict: Option<OnConflict>,
@@ -510,6 +513,9 @@ pub enum TableFactor {
         stop: Expr,
         step: Option<Expr>,
         alias: Option<String>,
+        /// Name of the column, if it is not that of the table.
+        #[serde(default)]
+        column: Option<String>,
         #[serde(default)]
         lateral: bool,
     },
@@ -523,6 +529,33 @@ pub enum TableFactor {
         #[serde(default)]
         lateral: bool,
     },
+}
+
+impl TableFactor {
+    /// The tables of `(a JOIN b ON ...)`, whose names can be used outside of the parentheses.
+    pub fn as_joins(&self) -> Option<(&[TableFactor], &[Join])> {
+        let TableFactor::Subquery {
+            query, alias: None, ..
+        } = self
+        else {
+            return None;
+        };
+        let SetExpr::Select(sel) = &query.body else {
+            return None;
+        };
+        let is_plain = query.with.is_empty()
+            && query.order_by.is_empty()
+            && query.limit.is_none()
+            && query.offset.is_none()
+            && query.locking.is_none()
+            && !sel.joins.is_empty()
+            && !sel.distinct
+            && sel.where_clause.is_none()
+            && sel.group_by.is_empty()
+            && sel.having.is_none()
+            && matches!(sel.projection[..], [SelectItem::Wildcard]);
+        is_plain.then_some((&sel.from, &sel.joins))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -590,6 +623,49 @@ pub enum BinaryOp {
     TsMatch,        // @@
 }
 
+impl BinaryOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::Mod => "%",
+            Self::BitAnd => "&",
+            Self::BitOr => "|",
+            Self::Eq => "=",
+            Self::Neq => "<>",
+            Self::Lt => "<",
+            Self::Lte => "<=",
+            Self::Gt => ">",
+            Self::Gte => ">=",
+            Self::And => "AND",
+            Self::Or => "OR",
+            Self::Concat => "||",
+            Self::Like => "LIKE",
+            Self::ILike => "ILIKE",
+            Self::RegexMatch => "~",
+            Self::RegexIMatch => "~*",
+            Self::RegexNotMatch => "!~",
+            Self::RegexNotIMatch => "!~*",
+            Self::JsonGet => "->",
+            Self::JsonGetText => "->>",
+            Self::JsonPath => "#>",
+            Self::JsonPathText => "#>>",
+            Self::JsonContains => "@>",
+            Self::ContainedBy => "<@",
+            Self::ArrayOverlap => "&&",
+            Self::JsonKeyExists => "?",
+            Self::JsonKeyAny => "?|",
+            Self::JsonKeyAll => "?&",
+            Self::VecL2 => "<->",
+            Self::VecCosine => "<=>",
+            Self::VecIp => "<#>",
+            Self::TsMatch => "@@",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnaryOp {
     Not,
@@ -599,6 +675,9 @@ pub enum UnaryOp {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowSpec {
+    /// The `WINDOW` that this one extends. Only set while parsing.
+    #[serde(default)]
+    pub name: Option<String>,
     pub partition_by: Vec<Expr>,
     pub order_by: Vec<OrderByExpr>,
     #[serde(default)]
@@ -609,8 +688,25 @@ pub struct WindowSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowFrame {
     pub by_rows: bool,
+    /// `GROUPS`: like `RANGE`, but offsets count groups of rows that sort the same.
+    #[serde(default)]
+    pub by_groups: bool,
     pub start: FrameBound,
     pub end: FrameBound,
+    #[serde(default)]
+    pub exclude: FrameExclusion,
+}
+
+/// Rows that are left out of a window frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrameExclusion {
+    #[default]
+    NoOthers,
+    CurrentRow,
+    /// The current row and those that sort the same.
+    Group,
+    /// Those that sort the same as the current row, but not that one.
+    Ties,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

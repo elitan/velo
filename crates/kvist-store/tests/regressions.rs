@@ -8,8 +8,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use kvist_store::{
-    Clock, KvistStore, MergeStrategy, PAGE_SIZE, ReadSnapshot, SimClock, SimIo, StorageIo,
-    StoreConfig, StoreError, WriteBatch,
+    AdvisoryKey, Clock, KvistStore, MergeStrategy, PAGE_SIZE, ReadSnapshot, SimClock, SimIo,
+    StorageIo, StoreConfig, StoreError, WriteBatch,
 };
 
 type Kv = (Vec<u8>, Vec<u8>);
@@ -298,7 +298,7 @@ fn poll<F: Future + Unpin>(f: &mut F) -> Poll<F::Output> {
 #[test]
 fn row_locks_are_passed_on_in_order_and_detect_deadlocks() {
     let store = mem();
-    let lock = |key: &[u8], owner| store.lock_row_async("main", key, owner);
+    let lock = |key: &[u8], owner| store.lock_row_async(1, key, owner);
     let Poll::Ready(held) = poll(&mut lock(b"a", 1)) else {
         panic!("free lock not granted")
     };
@@ -310,11 +310,11 @@ fn row_locks_are_passed_on_in_order_and_detect_deadlocks() {
     let Poll::Ready(held) = poll(&mut third) else {
         panic!("lost wakeup")
     };
-    assert!(store.try_lock_row("main", b"a", 4).is_none());
+    assert!(store.try_lock_row(1, b"a", 4).is_none());
     drop(held);
 
-    let _a = store.try_lock_row("main", b"a", 1).unwrap();
-    let _b = store.try_lock_row("main", b"b", 2).unwrap();
+    let _a = store.try_lock_row(1, b"a", 1).unwrap();
+    let _b = store.try_lock_row(1, b"b", 2).unwrap();
     let (mut older, mut younger) = (lock(b"b", 1), lock(b"a", 2));
     assert!(poll(&mut older).is_pending() && poll(&mut younger).is_pending());
     assert!(younger.check_deadlock().is_ok());
@@ -613,6 +613,28 @@ fn vacuum_waits_for_point_reads_in_progress() {
     });
 }
 
+/// If the last fsync before a restart failed, the newest commits are only in the cache of the
+/// operating system. Whoever opens the store sees them, so they have to survive from then on.
+#[test]
+fn what_recovery_shows_is_durable() {
+    let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+    let store = open(&data, &wal);
+    store.put("main", "k", "v").unwrap();
+    let copy = |io: &SimIo| {
+        let mut bytes = vec![0; io.len().unwrap() as usize];
+        io.read_at(0, &mut bytes).unwrap();
+        let copy = Arc::new(SimIo::new());
+        copy.write_at(0, &bytes).unwrap();
+        copy
+    };
+    let (data, wal) = (copy(&data), copy(&wal));
+    let seen = dump(&open(&data, &wal), "main");
+    assert_eq!(seen.len(), 1);
+    data.drop_unsynced();
+    wal.drop_unsynced();
+    assert_eq!(dump(&open(&data, &wal), "main"), seen);
+}
+
 #[test]
 fn duplicate_in_process_open_returns_locked() {
     let dir = std::env::temp_dir().join(format!("kvist-store-lock-{}", std::process::id()));
@@ -770,20 +792,25 @@ fn streaming_cursor_keeps_snapshot_pinned_across_gc() {
 }
 
 #[test]
-fn advisory_locks_are_branch_isolated_and_pruned_on_delete() {
+fn advisory_locks_belong_to_one_branch() {
     let store = mem();
     store.create_branch("feat", "main").unwrap();
+    let key = |branch: &str| AdvisoryKey {
+        branch_id: store.branch_id(branch).unwrap(),
+        database: "postgres".into(),
+        is_pair: false,
+        key: 42,
+    };
+    let [a, b, c] = [(); 3].map(|()| KvistStore::new_lock_owner());
 
-    assert!(store.try_advisory_lock(1, "main", "postgres", false, 42));
-    // Same key on another branch must NOT conflict!
-    assert!(store.try_advisory_lock(2, "feat", "postgres", false, 42));
-    // Same key on same branch from another session MUST conflict!
-    assert!(!store.try_advisory_lock(2, "main", "postgres", false, 42));
+    assert!(store.try_advisory_lock(&key("main"), a, false));
+    assert!(store.try_advisory_lock(&key("feat"), b, false));
+    assert!(!store.try_advisory_lock(&key("main"), b, false));
 
+    // A new branch with the old name has none of the old locks.
     store.delete_branch("feat").unwrap();
     store.create_branch("feat", "main").unwrap();
-    // After branch delete + recreate, previous session's lock on `feat` must be gone!
-    assert!(store.try_advisory_lock(3, "feat", "postgres", false, 42));
+    assert!(store.try_advisory_lock(&key("feat"), c, false));
 }
 
 #[test]

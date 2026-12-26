@@ -1,6 +1,9 @@
 //! Helpers shared by the integration tests.
 #![allow(dead_code)]
 
+pub mod pg;
+pub mod sqlgen;
+
 use std::sync::{Arc, Barrier};
 
 use kvist_sql::{Session, Value, sql_three_way_merge};

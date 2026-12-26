@@ -1,5 +1,6 @@
 use crate::ast::*;
 use crate::error::{SqlError, SqlResult};
+use crate::executor::{contains_aggregate, contains_window, for_each_child_mut};
 use crate::lexer::{Token, tokenize};
 use crate::multimodal::VectorMetric;
 use crate::types::{DataType, Value};
@@ -13,13 +14,33 @@ type ParsedDataType = (
     Option<u32>,
 );
 
+/// The statements of a script, which can't have parameters.
 pub fn parse_sql(sql: &str) -> SqlResult<Vec<Statement>> {
     let tokens = tokenize(sql)?;
+    let param = tokens.iter().find_map(|t| match t {
+        Token::Param(n) => Some(*n),
+        _ => None,
+    });
+    let stmts = parse_tokens(tokens)?;
+    match param {
+        None => Ok(stmts),
+        Some(n) => Err(SqlError::Pg {
+            code: "42P02",
+            message: format!("there is no parameter ${n}"),
+        }),
+    }
+}
+
+fn parse_tokens(tokens: Vec<Token>) -> SqlResult<Vec<Statement>> {
     let mut p = Parser {
         tokens,
         pos: 0,
         depth: 0,
         height: 0,
+        size: 0,
+        copied: 0,
+        named_windows: false,
+        order_by: None,
     };
     let mut stmts = Vec::new();
     while !p.at_eof() {
@@ -28,17 +49,24 @@ pub fn parse_sql(sql: &str) -> SqlResult<Vec<Statement>> {
             break;
         }
         stmts.push(p.parse_statement()?);
-        let _ = p.eat(&Token::Semi);
+        if !p.at_eof() {
+            p.expect(&Token::Semi)?;
+        }
     }
     Ok(stmts)
 }
 
+/// A single statement, which may have parameters.
 pub fn parse_one(sql: &str) -> SqlResult<Statement> {
-    let mut stmts = parse_sql(sql)?;
-    if stmts.is_empty() {
-        return Ok(Statement::Empty);
+    let mut stmts = parse_tokens(tokenize(sql)?)?;
+    match stmts.len() {
+        0 => Ok(Statement::Empty),
+        1 => Ok(stmts.remove(0)),
+        _ => Err(SqlError::Pg {
+            code: "42601",
+            message: "cannot insert multiple commands into a prepared statement".into(),
+        }),
     }
-    Ok(stmts.remove(0))
 }
 
 /// How deeply expressions and subqueries may be nested, e.g. `((((1))))`.
@@ -47,6 +75,14 @@ const MAX_NESTING: usize = if cfg!(debug_assertions) { 32 } else { 64 };
 /// Maximum height of the syntax tree. Long operator chains (`a OR b OR ...`) are parsed in a loop
 /// but still build a tree that is evaluated and dropped recursively.
 const MAX_TREE_HEIGHT: usize = if cfg!(debug_assertions) { 250 } else { 1_000 };
+/// How many nodes a statement may get because the parser writes an operand out more than once.
+/// Nested, `x BETWEEN SYMMETRIC a AND b` would otherwise grow by four times per level.
+const MAX_COPIED_NODES: usize = 200_000;
+
+enum KeywordCall {
+    Done(Expr),
+    Ordinary(Option<Expr>),
+}
 
 struct Parser {
     tokens: Vec<Token>,
@@ -55,6 +91,233 @@ struct Parser {
     depth: usize,
     /// Height of the tallest syntax tree built so far inside the innermost `nested` call.
     height: usize,
+    /// Nodes in the syntax trees built so far inside the innermost `nested` call, or some more.
+    size: usize,
+    /// Nodes that are copies of others.
+    copied: usize,
+    /// Is there an `OVER w` whose `WINDOW w AS (...)` has yet to be found?
+    named_windows: bool,
+    /// `ORDER BY` of the current query, if it is parsed already.
+    order_by: Option<Vec<OrderByExpr>>,
+}
+
+fn call(name: &str, args: Vec<Expr>) -> Expr {
+    Expr::Function {
+        name: name.into(),
+        args,
+        distinct: false,
+        over: None,
+        filter: None,
+        order_by: Vec::new(),
+    }
+}
+
+fn binary(left: Expr, op: BinaryOp, right: Expr) -> Expr {
+    Expr::Binary {
+        left: Box::new(left),
+        op,
+        right: Box::new(right),
+    }
+}
+
+/// `a op b op c ...`, as a tree that is as low as possible: lists can be long.
+fn join_all(mut items: Vec<Expr>, op: BinaryOp) -> Option<Expr> {
+    if items.len() < 2 {
+        return items.pop();
+    }
+    let rest = items.split_off(items.len() / 2);
+    Some(binary(join_all(items, op)?, op, join_all(rest, op)?))
+}
+
+fn not(expr: Expr) -> Expr {
+    Expr::Unary {
+        op: UnaryOp::Not,
+        expr: Box::new(expr),
+    }
+}
+
+/// Name of the function that stands for `ROW(a, b)`.
+const ROW: &str = "__kvist_row";
+
+fn as_row(expr: &Expr) -> Option<&[Expr]> {
+    match expr {
+        Expr::Function { name, args, .. } if name == ROW => Some(args),
+        _ => None,
+    }
+}
+
+/// `left op right`, where both may be rows. `(a, b) < (c, d)` is `a < c OR a = c AND b < d`.
+fn compare(left: Expr, op: BinaryOp, right: Expr) -> SqlResult<Expr> {
+    use BinaryOp::{And, Eq, Gt, Gte, Lt, Lte, Neq, Or};
+    let (l, r) = match (as_row(&left), as_row(&right)) {
+        (Some(l), Some(r)) => (l, r),
+        (Some(_), _) | (_, Some(_)) => {
+            return Err(SqlError::feature_not_supported(
+                "a row can only be compared with another ROW(...)",
+            ));
+        }
+        _ => return Ok(binary(left, op, right)),
+    };
+    if l.len() != r.len() {
+        return Err(SqlError::syntax(
+            "unequal number of entries in row expressions",
+        ));
+    }
+    let pairs = || l.iter().cloned().zip(r.iter().cloned());
+    let all = |op, join| {
+        let each = pairs().map(|(a, b)| binary(a, op, b));
+        join_all(each.collect(), join)
+    };
+    let res = match op {
+        Eq => all(Eq, And),
+        Neq => all(Neq, Or),
+        Lt | Lte | Gt | Gte => {
+            let strict = if matches!(op, Lt | Lte) { Lt } else { Gt };
+            pairs().rev().fold(None, |rest, (a, b)| {
+                Some(match rest {
+                    None => binary(a, op, b),
+                    Some(rest) => {
+                        let equal = binary(a.clone(), Eq, b.clone());
+                        binary(binary(a, strict, b), Or, binary(equal, And, rest))
+                    }
+                })
+            })
+        }
+        _ => None,
+    };
+    res.ok_or_else(|| SqlError::feature_not_supported("this operator for rows"))
+}
+
+fn misplaced_window(place: &str) -> SqlError {
+    SqlError::Pg {
+        code: "42P20",
+        message: format!("window functions are not allowed in {place}"),
+    }
+}
+
+/// Fails for aggregates and window functions, which have no value yet in `place`.
+pub(crate) fn reject_calls(expr: &Expr, place: &str) -> SqlResult<()> {
+    if contains_window(expr) {
+        return Err(misplaced_window(place));
+    }
+    if contains_aggregate(expr) {
+        return Err(SqlError::Pg {
+            code: "42803",
+            message: format!("aggregate functions are not allowed in {place}"),
+        });
+    }
+    Ok(())
+}
+
+/// A named window and the number of its nodes.
+type Window = (String, WindowSpec, usize);
+
+/// Fill in what `spec` takes from the window it names, and count the nodes of that.
+fn use_window(spec: &mut WindowSpec, windows: &[Window], copied: &mut usize) -> SqlResult<()> {
+    let Some(name) = spec.name.take() else {
+        return Ok(());
+    };
+    let Some((_, base, size)) = windows.iter().find(|(n, ..)| *n == name) else {
+        return Err(SqlError::Pg {
+            code: "42704",
+            message: format!("window \"{name}\" does not exist"),
+        });
+    };
+    if !spec.partition_by.is_empty() || !(spec.order_by.is_empty() || base.order_by.is_empty()) {
+        return Err(SqlError::Pg {
+            code: "42P20",
+            message: format!("cannot override the clauses of window \"{name}\""),
+        });
+    }
+    *copied = copied.saturating_add(*size);
+    if *copied > MAX_COPIED_NODES {
+        return Err(SqlError::too_complex());
+    }
+    spec.partition_by.clone_from(&base.partition_by);
+    if spec.order_by.is_empty() {
+        spec.order_by.clone_from(&base.order_by);
+    }
+    if spec.frame.is_none() {
+        spec.frame.clone_from(&base.frame);
+    }
+    Ok(())
+}
+
+fn use_windows(expr: &mut Expr, windows: &[Window], copied: &mut usize) -> SqlResult<()> {
+    if let Expr::Function {
+        over: Some(spec), ..
+    } = expr
+    {
+        use_window(spec, windows, copied)?;
+    }
+    let mut res = Ok(());
+    for_each_child_mut(expr, &mut |e| {
+        if res.is_ok() {
+            res = use_windows(e, windows, copied);
+        }
+    });
+    res
+}
+
+/// How strongly `=` and `<` bind. All operators without a level of their own have 40.
+const COMPARISON: u8 = 30;
+
+/// Words after a table that are not its alias.
+const AFTER_TABLE: &[&str] = &[
+    "WHERE",
+    "GROUP",
+    "HAVING",
+    "ORDER",
+    "FOR",
+    "LIMIT",
+    "OFFSET",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+    "JOIN",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "FULL",
+    "CROSS",
+    "ON",
+    "USING",
+    "SET",
+    "RETURNING",
+    "FETCH",
+    "WINDOW",
+];
+
+/// `SELECT * FROM first JOIN ...`, to use where one table is expected.
+fn join_group(first: TableFactor, joins: Vec<Join>) -> TableFactor {
+    TableFactor::Subquery {
+        query: Box::new(select_all(first, joins)),
+        alias: None,
+        col_aliases: Vec::new(),
+        lateral: false,
+    }
+}
+
+fn select_all(first: TableFactor, joins: Vec<Join>) -> Query {
+    Query {
+        with: Vec::new(),
+        recursive: false,
+        body: SetExpr::Select(Box::new(SelectStmt {
+            distinct: false,
+            distinct_on: Vec::new(),
+            projection: vec![SelectItem::Wildcard],
+            from: vec![first],
+            joins,
+            where_clause: None,
+            group_by: Vec::new(),
+            having: None,
+        })),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        locking: None,
+        id: QueryId::default(),
+    }
 }
 
 impl Parser {
@@ -65,8 +328,10 @@ impl Parser {
         }
         self.depth += 1;
         let outer = std::mem::take(&mut self.height);
+        let outer_size = std::mem::take(&mut self.size);
         let res = f(self).and_then(|v| self.grow().map(|()| v));
         self.height = self.height.max(outer);
+        self.size += outer_size;
         self.depth -= 1;
         res
     }
@@ -74,10 +339,33 @@ impl Parser {
     /// The tree under construction got one level taller.
     fn grow(&mut self) -> SqlResult<()> {
         self.height += 1;
+        self.size += 1;
         if self.height > MAX_TREE_HEIGHT {
             return Err(SqlError::too_complex());
         }
         Ok(())
+    }
+
+    /// `nodes` of the tree under construction are about to be written out `times` as often.
+    fn repeat(&mut self, nodes: usize, times: usize) -> SqlResult<()> {
+        let more = nodes.saturating_mul(times.saturating_sub(1));
+        self.size = self.size.saturating_add(more);
+        self.copied = self.copied.saturating_add(more);
+        if self.copied > MAX_COPIED_NODES {
+            return Err(SqlError::too_complex());
+        }
+        Ok(())
+    }
+
+    /// Like `repeat` and `grow` for `row < other`, if that is what `row` is.
+    fn grow_rows(&mut self, row: &Expr) -> SqlResult<()> {
+        let Some(columns) = as_row(row) else {
+            return Ok(());
+        };
+        self.repeat(self.size, 2)?;
+        columns
+            .iter()
+            .try_for_each(|_| self.grow().and(self.grow()))
     }
 
     fn peek(&self) -> &Token {
@@ -119,6 +407,48 @@ impl Parser {
                 self.peek()
             )))
         }
+    }
+
+    /// Does a query start here?
+    fn is_query(&self) -> bool {
+        let starts = |i: usize| {
+            ["SELECT", "WITH", "VALUES"]
+                .iter()
+                .any(|kw| self.is_kw_at(i, kw))
+        };
+        let mut open = 0;
+        while matches!(self.peek_at(open), Token::LParen) {
+            open += 1;
+        }
+        // `(SELECT ...) + 1` is no query, but `(SELECT ...) UNION ...` is.
+        starts(open) && (0..open).all(|i| self.is_operand_of_query(i))
+    }
+
+    /// Is the parenthesis at `offset` around a query that is all of a query, or part of `UNION`
+    /// and so on? Only right if all parentheses in it are, too.
+    fn is_operand_of_query(&self, offset: usize) -> bool {
+        let mut depth = 0;
+        let after = (offset..).find(|&i| {
+            match self.peek_at(i) {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::Eof => depth = 0,
+                _ => {}
+            }
+            depth == 0
+        });
+        let after = after.map_or(offset, |i| i + 1);
+        const MORE: [&str; 7] = [
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+            "ORDER",
+            "LIMIT",
+            "OFFSET",
+            "FETCH",
+        ];
+        matches!(self.peek_at(after), Token::RParen)
+            || MORE.iter().any(|kw| self.is_kw_at(after, kw))
     }
 
     fn is_kw(&self, kw: &str) -> bool {
@@ -427,9 +757,11 @@ impl Parser {
             if self.eat(&Token::Dot) {
                 let part = self.parse_ident()?;
                 name = format!("{name}.{part}");
-            } else if self.is_kw("ZONE") {
-                self.next();
-                name.push_str("_zone");
+            } else if name.eq_ignore_ascii_case("time") && self.eat_kw("ZONE") {
+                name = "timezone".into();
+            } else if name.eq_ignore_ascii_case("transaction") && self.eat_kw("ISOLATION") {
+                self.expect_kw("LEVEL")?;
+                name = "transaction_isolation".into();
             }
             return Ok(Statement::Show { name });
         }
@@ -1021,20 +1353,29 @@ impl Parser {
                 DataType::Numeric
             }
             "text" | "varchar" | "char" | "character" | "citext" | "name" | "bpchar" => {
-                let _ = self.eat_kw("VARYING");
+                let varying = self.eat_kw("VARYING") || base_lower == "varchar";
                 if self.eat(&Token::LParen) {
-                    if let Token::IntLit(n) = self.next() {
-                        if n < 1 {
-                            return Err(SqlError::invalid_value(format!(
-                                "length for type {base_lower} must be at least 1"
-                            )));
+                    let problem = match self.next() {
+                        Token::IntLit(n @ 1..=10_485_760) => {
+                            char_max_length = Some(n as u32);
+                            None
                         }
-                        char_max_length = Some(n.min(10_485_760) as u32);
+                        Token::IntLit(n) if n > 0 => Some("cannot exceed 10485760"),
+                        Token::IntLit(_) | Token::Minus => Some("must be at least 1"),
+                        _ => return Err(SqlError::syntax("the length of a type must be a number")),
+                    };
+                    if let Some(problem) = problem {
+                        return Err(SqlError::Pg {
+                            code: "22023",
+                            message: format!("length for type {base_lower} {problem}"),
+                        });
                     }
-                    while !self.eat(&Token::RParen) && !self.at_eof() {
-                        self.next();
-                    }
+                    self.expect(&Token::RParen)?;
+                } else if !varying && matches!(base_lower.as_str(), "char" | "character") {
+                    char_max_length = Some(1);
                 }
+                // Casts only know this one. Longer than what fits is as good as no limit.
+                numeric_precision = char_max_length.and_then(|n| u16::try_from(n).ok());
                 DataType::Text
             }
             "bytea" | "blob" => DataType::Bytea,
@@ -1086,8 +1427,14 @@ impl Parser {
 
         // Optional array brackets `TEXT[]`, `INT[]`
         while self.eat(&Token::LBracket) {
+            if matches!(self.peek(), Token::IntLit(_)) {
+                self.next();
+            }
             self.expect(&Token::RBracket)?;
-            dt = DataType::Array(Box::new(dt));
+            // The number of dimensions is not part of the type.
+            if !matches!(dt, DataType::Array(_)) {
+                dt = DataType::Array(Box::new(dt));
+            }
         }
 
         Ok((
@@ -1365,8 +1712,10 @@ impl Parser {
     fn parse_insert(&mut self, with: Vec<Cte>, recursive: bool) -> SqlResult<InsertStmt> {
         self.expect_kw("INTO")?;
         let (schema, table) = self.parse_object_name()?;
-        let _ =
-            self.parse_optional_alias(&["VALUES", "SELECT", "WITH", "DEFAULT", "ON", "RETURNING"])?;
+        let alias = match self.eat_kw("AS") {
+            true => Some(self.parse_ident()?),
+            false => None,
+        };
         let columns = if matches!(self.peek(), Token::LParen) && !self.is_kw_at(1, "SELECT") {
             Some(self.parse_ident_list()?)
         } else {
@@ -1461,6 +1810,7 @@ impl Parser {
             recursive,
             schema,
             table,
+            alias,
             columns,
             source,
             on_conflict,
@@ -1469,14 +1819,59 @@ impl Parser {
     }
 
     fn parse_assignments(&mut self) -> SqlResult<Vec<(String, Expr)>> {
-        let mut out = Vec::new();
+        let mut out: Vec<(String, Expr)> = Vec::new();
         loop {
-            let col = self.parse_ident()?;
-            self.expect(&Token::Eq)?;
-            let val = self.parse_expr()?;
-            out.push((col, val));
+            if matches!(self.peek(), Token::LParen) {
+                let cols = self.parse_ident_list()?;
+                self.expect(&Token::Eq)?;
+                let values = match self.parse_expr()? {
+                    Expr::Subquery(query) => (0..cols.len())
+                        .map(|i| {
+                            let names: Vec<_> = (1..=cols.len()).map(|i| format!("c{i}")).collect();
+                            let mut one = select_all(
+                                TableFactor::Subquery {
+                                    query: query.clone(),
+                                    alias: Some("source".into()),
+                                    col_aliases: names.clone(),
+                                    lateral: false,
+                                },
+                                Vec::new(),
+                            );
+                            if let SetExpr::Select(sel) = &mut one.body {
+                                sel.projection = vec![SelectItem::Expr {
+                                    expr: Expr::Identifier(names[i].clone()),
+                                    alias: None,
+                                }];
+                            }
+                            Expr::Subquery(Box::new(one))
+                        })
+                        .collect(),
+                    e => match as_row(&e) {
+                        Some(values) => values.to_vec(),
+                        None => vec![e],
+                    },
+                };
+                if values.len() != cols.len() {
+                    return Err(SqlError::syntax(
+                        "number of columns does not match number of values",
+                    ));
+                }
+                out.extend(cols.into_iter().zip(values));
+            } else {
+                let col = self.parse_ident()?;
+                self.expect(&Token::Eq)?;
+                let value = self.parse_value()?;
+                out.push((col, value));
+            }
             if !self.eat(&Token::Comma) {
                 break;
+            }
+        }
+        for (i, (col, _)) in out.iter().enumerate() {
+            if out[..i].iter().any(|(c, _)| c.eq_ignore_ascii_case(col)) {
+                return Err(SqlError::syntax(format!(
+                    "multiple assignments to same column \"{col}\""
+                )));
             }
         }
         Ok(out)
@@ -1491,22 +1886,9 @@ impl Parser {
         let mut from = Vec::new();
         let mut from_joins = Vec::new();
         if self.eat_kw("FROM") {
-            from.push(self.parse_table_factor()?);
-            loop {
-                if let Some(j) = self.try_parse_join()? {
-                    from_joins.push(j);
-                } else if self.eat(&Token::Comma) {
-                    let right = self.parse_table_factor()?;
-                    from_joins.push(Join {
-                        join_type: JoinType::Cross,
-                        right,
-                        on: None,
-                        using: Vec::new(),
-                    });
-                } else {
-                    break;
-                }
-            }
+            let (first, joined) = self.parse_from_list()?;
+            from.push(first);
+            from_joins = joined;
         }
         let where_clause = if self.eat_kw("WHERE") {
             Some(self.parse_expr()?)
@@ -1540,22 +1922,9 @@ impl Parser {
         let mut using = Vec::new();
         let mut using_joins = Vec::new();
         if self.eat_kw("USING") {
-            using.push(self.parse_table_factor()?);
-            loop {
-                if let Some(j) = self.try_parse_join()? {
-                    using_joins.push(j);
-                } else if self.eat(&Token::Comma) {
-                    let right = self.parse_table_factor()?;
-                    using_joins.push(Join {
-                        join_type: JoinType::Cross,
-                        right,
-                        on: None,
-                        using: Vec::new(),
-                    });
-                } else {
-                    break;
-                }
-            }
+            let (first, joined) = self.parse_from_list()?;
+            using.push(first);
+            using_joins = joined;
         }
         let where_clause = if self.eat_kw("WHERE") {
             Some(self.parse_expr()?)
@@ -1608,7 +1977,9 @@ impl Parser {
             };
         }
 
-        let order_by = if self.eat_kw("ORDER") {
+        let order_by = if let Some(order_by) = self.order_by.take() {
+            order_by
+        } else if self.eat_kw("ORDER") {
             self.expect_kw("BY")?;
             self.parse_order_by_list()?
         } else {
@@ -1679,7 +2050,7 @@ impl Parser {
             }
         }
 
-        Ok(Query {
+        let mut query = Query {
             with,
             recursive,
             body,
@@ -1688,7 +2059,40 @@ impl Parser {
             offset,
             locking,
             id: QueryId::default(),
-        })
+        };
+        // `(SELECT ... LIMIT 3) ORDER BY i` is one query, whose clauses can stand on either side.
+        if let SetExpr::Query(inner) = query.body {
+            let inner = *inner;
+            let twice = [
+                (!inner.with.is_empty() && !query.with.is_empty(), "WITH"),
+                (
+                    !inner.order_by.is_empty() && !query.order_by.is_empty(),
+                    "ORDER BY",
+                ),
+                (inner.limit.is_some() && query.limit.is_some(), "LIMIT"),
+                (inner.offset.is_some() && query.offset.is_some(), "OFFSET"),
+                (
+                    inner.locking.is_some() && query.locking.is_some(),
+                    "FOR UPDATE",
+                ),
+            ];
+            if let Some((_, clause)) = twice.iter().find(|(twice, _)| *twice) {
+                return Err(SqlError::syntax(format!(
+                    "multiple {clause} clauses not allowed"
+                )));
+            }
+            if query.with.is_empty() {
+                (query.with, query.recursive) = (inner.with, inner.recursive);
+            }
+            if query.order_by.is_empty() {
+                query.order_by = inner.order_by;
+            }
+            query.limit = query.limit.or(inner.limit);
+            query.offset = query.offset.or(inner.offset);
+            query.locking = query.locking.or(inner.locking);
+            query.body = inner.body;
+        }
+        Ok(query)
     }
 
     /// `INTERSECT` binds tighter than `UNION` and `EXCEPT`.
@@ -1741,6 +2145,7 @@ impl Parser {
             return Ok(SetExpr::Values(rows));
         }
         self.expect_kw("SELECT")?;
+        let outer_named_windows = std::mem::take(&mut self.named_windows);
         let mut distinct = false;
         let mut distinct_on = Vec::new();
         let _ = self.eat_kw("ALL");
@@ -1765,22 +2170,9 @@ impl Parser {
         let mut from = Vec::new();
         let mut joins = Vec::new();
         if self.eat_kw("FROM") {
-            from.push(self.parse_table_factor()?);
-            loop {
-                if let Some(j) = self.try_parse_join()? {
-                    joins.push(j);
-                } else if self.eat(&Token::Comma) {
-                    let right = self.parse_table_factor()?;
-                    joins.push(Join {
-                        join_type: JoinType::Cross,
-                        right,
-                        on: None,
-                        using: Vec::new(),
-                    });
-                } else {
-                    break;
-                }
-            }
+            let (first, joined) = self.parse_from_list()?;
+            from.push(first);
+            joins = joined;
         }
 
         let where_clause = if self.eat_kw("WHERE") {
@@ -1808,8 +2200,19 @@ impl Parser {
         } else {
             None
         };
+        let ons = joins
+            .iter()
+            .filter_map(|j| Some((j.on.as_ref()?, "JOIN conditions")));
+        for (e, place) in (ons.chain(where_clause.as_ref().map(|e| (e, "WHERE"))))
+            .chain(group_by.iter().map(|e| (e, "GROUP BY")))
+        {
+            reject_calls(e, place)?;
+        }
+        if having.as_ref().is_some_and(contains_window) {
+            return Err(misplaced_window("HAVING"));
+        }
 
-        Ok(SetExpr::Select(Box::new(SelectStmt {
+        let mut sel = SelectStmt {
             distinct,
             distinct_on,
             projection,
@@ -1818,7 +2221,49 @@ impl Parser {
             where_clause,
             group_by,
             having,
-        })))
+        };
+        let mut windows = Vec::new();
+        if self.eat_kw("WINDOW") {
+            loop {
+                let name = self.parse_ident()?;
+                self.expect_kw("AS")?;
+                self.expect(&Token::LParen)?;
+                let (size, copied) = (self.size, self.copied);
+                let mut spec = self.parse_window_spec()?;
+                use_window(&mut spec, &windows, &mut self.copied)?;
+                if windows.iter().any(|(n, ..)| *n == name) {
+                    return Err(SqlError::Pg {
+                        code: "42P20",
+                        message: format!("window \"{name}\" is already defined"),
+                    });
+                }
+                windows.push((name, spec, self.size - size + self.copied - copied));
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        if self.named_windows {
+            // `ORDER BY` follows, and belongs to this query as well.
+            let order_by = match self.eat_kw("ORDER") {
+                true => {
+                    self.expect_kw("BY")?;
+                    self.parse_order_by_list()?
+                }
+                false => Vec::new(),
+            };
+            let mut order_by = order_by;
+            let items = sel.projection.iter_mut().filter_map(|i| match i {
+                SelectItem::Expr { expr, .. } => Some(expr),
+                _ => None,
+            });
+            for e in items.chain(order_by.iter_mut().map(|ob| &mut ob.expr)) {
+                use_windows(e, &windows, &mut self.copied)?;
+            }
+            self.order_by = Some(order_by).filter(|o| !o.is_empty());
+        }
+        self.named_windows = outer_named_windows;
+        Ok(SetExpr::Select(Box::new(sel)))
     }
 
     fn parse_select_items(&mut self, allow_empty: bool) -> SqlResult<Vec<SelectItem>> {
@@ -1879,6 +2324,7 @@ impl Parser {
                             "INTO",
                             "FOR",
                             "FETCH",
+                            "WINDOW",
                         ])?
                     };
                     items.push(SelectItem::Expr { expr, alias });
@@ -1898,31 +2344,10 @@ impl Parser {
     fn parse_table_factor_inner(&mut self) -> SqlResult<TableFactor> {
         let lateral = self.eat_kw("LATERAL");
         if self.eat(&Token::LParen) {
-            if self.is_kw("SELECT") || self.is_kw("WITH") || self.is_kw("VALUES") {
+            if self.is_query() {
                 let query = self.parse_query()?;
                 self.expect(&Token::RParen)?;
-                let alias = self.parse_optional_alias(&[
-                    "WHERE",
-                    "GROUP",
-                    "HAVING",
-                    "ORDER",
-                    "LIMIT",
-                    "OFFSET",
-                    "UNION",
-                    "INTERSECT",
-                    "EXCEPT",
-                    "JOIN",
-                    "INNER",
-                    "LEFT",
-                    "RIGHT",
-                    "FULL",
-                    "CROSS",
-                    "ON",
-                    "USING",
-                    "FOR",
-                    "FETCH",
-                    "RETURNING",
-                ])?;
+                let alias = self.parse_optional_alias(AFTER_TABLE)?;
                 let col_aliases = if alias.is_some() && matches!(self.peek(), Token::LParen) {
                     self.parse_ident_list()?
                 } else {
@@ -1936,51 +2361,11 @@ impl Parser {
                 });
             }
             // Parenthesized table/join expression: `FROM (tab0 AS cor0 CROSS JOIN tab0 cor1)`
-            let first = self.parse_table_factor()?;
-            let mut joins = Vec::new();
-            loop {
-                if let Some(j) = self.try_parse_join()? {
-                    joins.push(j);
-                } else if self.eat(&Token::Comma) {
-                    let right = self.parse_table_factor()?;
-                    joins.push(Join {
-                        join_type: JoinType::Cross,
-                        right,
-                        on: None,
-                        using: Vec::new(),
-                    });
-                } else {
-                    break;
-                }
-            }
+            let (first, joins) = self.parse_from_list()?;
             self.expect(&Token::RParen)?;
-            if joins.is_empty() {
-                return Ok(first);
-            }
-            let synth = Query {
-                with: Vec::new(),
-                recursive: false,
-                body: SetExpr::Select(Box::new(SelectStmt {
-                    distinct: false,
-                    distinct_on: Vec::new(),
-                    projection: vec![SelectItem::Wildcard],
-                    from: vec![first],
-                    joins,
-                    where_clause: None,
-                    group_by: Vec::new(),
-                    having: None,
-                })),
-                order_by: Vec::new(),
-                limit: None,
-                offset: None,
-                locking: None,
-                id: QueryId::default(),
-            };
-            return Ok(TableFactor::Subquery {
-                query: Box::new(synth),
-                alias: None,
-                col_aliases: Vec::new(),
-                lateral,
+            return Ok(match joins.is_empty() {
+                true => first,
+                false => join_group(first, joins),
             });
         }
         let (schema, name) = self.parse_object_name()?;
@@ -1995,33 +2380,17 @@ impl Parser {
                 None
             };
             self.expect(&Token::RParen)?;
-            let alias = self.parse_optional_alias(&[
-                "WHERE",
-                "GROUP",
-                "HAVING",
-                "ORDER",
-                "LIMIT",
-                "OFFSET",
-                "UNION",
-                "INTERSECT",
-                "EXCEPT",
-                "JOIN",
-                "INNER",
-                "LEFT",
-                "RIGHT",
-                "FULL",
-                "CROSS",
-                "ON",
-                "USING",
-                "FOR",
-                "FETCH",
-                "RETURNING",
-            ])?;
+            let alias = self.parse_optional_alias(AFTER_TABLE)?;
+            let column = match alias.is_some() && matches!(self.peek(), Token::LParen) {
+                true => self.parse_ident_list()?.into_iter().next(),
+                false => None,
+            };
             return Ok(TableFactor::GenerateSeries {
                 start,
                 stop,
                 step,
                 alias,
+                column,
                 lateral,
             });
         }
@@ -2043,28 +2412,7 @@ impl Parser {
             } else {
                 false
             };
-            let alias = self.parse_optional_alias(&[
-                "WHERE",
-                "GROUP",
-                "HAVING",
-                "ORDER",
-                "LIMIT",
-                "OFFSET",
-                "UNION",
-                "INTERSECT",
-                "EXCEPT",
-                "JOIN",
-                "INNER",
-                "LEFT",
-                "RIGHT",
-                "FULL",
-                "CROSS",
-                "ON",
-                "USING",
-                "FOR",
-                "FETCH",
-                "RETURNING",
-            ])?;
+            let alias = self.parse_optional_alias(AFTER_TABLE)?;
             let col_aliases = if alias.is_some() && matches!(self.peek(), Token::LParen) {
                 self.parse_ident_list()?
             } else {
@@ -2096,28 +2444,7 @@ impl Parser {
             } else {
                 false
             };
-            let alias = self.parse_optional_alias(&[
-                "WHERE",
-                "GROUP",
-                "HAVING",
-                "ORDER",
-                "LIMIT",
-                "OFFSET",
-                "UNION",
-                "INTERSECT",
-                "EXCEPT",
-                "JOIN",
-                "INNER",
-                "LEFT",
-                "RIGHT",
-                "FULL",
-                "CROSS",
-                "ON",
-                "USING",
-                "FOR",
-                "FETCH",
-                "RETURNING",
-            ])?;
+            let alias = self.parse_optional_alias(AFTER_TABLE)?;
             let col_aliases = if alias.is_some() && matches!(self.peek(), Token::LParen) {
                 self.parse_ident_list()?
             } else {
@@ -2151,36 +2478,60 @@ impl Parser {
         } else {
             None
         };
-        let alias = self.parse_optional_alias(&[
-            "WHERE",
-            "GROUP",
-            "HAVING",
-            "ORDER",
-            "FOR",
-            "LIMIT",
-            "OFFSET",
-            "UNION",
-            "INTERSECT",
-            "EXCEPT",
-            "JOIN",
-            "INNER",
-            "LEFT",
-            "RIGHT",
-            "FULL",
-            "CROSS",
-            "ON",
-            "USING",
-            "SET",
-            "RETURNING",
-            "FOR",
-            "FETCH",
-        ])?;
+        let alias = self.parse_optional_alias(AFTER_TABLE)?;
+        if alias.is_some() && matches!(self.peek(), Token::LParen) {
+            let col_aliases = self.parse_ident_list()?;
+            let table = TableFactor::Table {
+                schema,
+                name,
+                as_of,
+                alias: None,
+            };
+            return Ok(TableFactor::Subquery {
+                query: Box::new(select_all(table, Vec::new())),
+                alias,
+                col_aliases,
+                lateral: false,
+            });
+        }
         Ok(TableFactor::Table {
             schema,
             name,
             as_of,
             alias,
         })
+    }
+
+    /// Tables and joins, separated by commas.
+    fn parse_from_list(&mut self) -> SqlResult<(TableFactor, Vec<Join>)> {
+        let first = self.parse_table_factor()?;
+        let mut joins = Vec::new();
+        while let Some(j) = self.try_parse_join()? {
+            joins.push(j);
+        }
+        while self.eat(&Token::Comma) {
+            let table = self.parse_table_factor()?;
+            let mut own = Vec::new();
+            while let Some(j) = self.try_parse_join()? {
+                own.push(j);
+            }
+            // These joins do not reach the tables before the comma. For the others it is the same.
+            let is_group = (own.iter()).any(|j| {
+                matches!(j.join_type, JoinType::Right | JoinType::Full) || !j.using.is_empty()
+            });
+            let (right, rest) = match is_group {
+                true => (join_group(table, own), Vec::new()),
+                false => (table, own),
+            };
+            joins.push(Join {
+                join_type: JoinType::Cross,
+                right,
+                on: None,
+                using: Vec::new(),
+            });
+            joins.extend(rest);
+        }
+        Ok((first, joins))
     }
 
     fn try_parse_join(&mut self) -> SqlResult<Option<Join>> {
@@ -2215,6 +2566,13 @@ impl Parser {
             on = Some(self.parse_expr()?);
         } else if self.eat_kw("USING") {
             using = self.parse_ident_list()?;
+        }
+        if (join_type == JoinType::Cross) != (on.is_none() && using.is_empty()) {
+            let message = match join_type {
+                JoinType::Cross => "CROSS JOIN takes no condition",
+                _ => "a join needs ON or USING",
+            };
+            return Err(SqlError::syntax(message));
         }
         Ok(Some(Join {
             join_type,
@@ -2281,6 +2639,14 @@ impl Parser {
 
     // ---- Pratt expression parser ----
 
+    /// An expression, or `DEFAULT`.
+    fn parse_value(&mut self) -> SqlResult<Expr> {
+        match self.eat_kw("DEFAULT") {
+            true => Ok(Expr::Default),
+            false => self.parse_expr(),
+        }
+    }
+
     fn parse_expr(&mut self) -> SqlResult<Expr> {
         self.parse_expr_bp(0)
     }
@@ -2291,148 +2657,33 @@ impl Parser {
 
     fn parse_expr_bp_inner(&mut self, min_bp: u8) -> SqlResult<Expr> {
         let mut lhs = self.parse_prefix_expr()?;
+        // Comparisons do not chain: `a < b < c` is an error.
+        let mut is_comparison = false;
 
         loop {
             // Every round wraps `lhs` in one more node.
             self.grow()?;
             // Postfix array subscript `expr[idx]`
             if self.eat(&Token::LBracket) {
-                let index = self.parse_expr()?;
-                self.expect(&Token::RBracket)?;
-                lhs = Expr::Subscript {
-                    expr: Box::new(lhs),
-                    index: Box::new(index),
-                };
+                lhs = self.parse_subscript(lhs)?;
                 continue;
             }
 
             // Postfix `::type` cast (highest precedence)
             if self.eat(&Token::DoubleColon) {
-                let save = self.pos;
-                let mut tname = self.parse_ident().unwrap_or_default();
-                if self.eat(&Token::Dot) {
-                    tname = self.parse_ident().unwrap_or_default();
-                }
-                if tname.eq_ignore_ascii_case("regclass") {
-                    lhs = Expr::Function {
-                        name: "__kvist_regclass".into(),
-                        args: vec![lhs],
-                        distinct: false,
-                        over: None,
-                        filter: None,
-                        order_by: Vec::new(),
-                    };
-                } else if tname.eq_ignore_ascii_case("regtype") {
-                    let is_array = if self.eat(&Token::LBracket) {
-                        self.expect(&Token::RBracket)?;
-                        true
-                    } else {
-                        false
-                    };
-                    lhs = Expr::Function {
-                        name: if is_array {
-                            "__kvist_regtype_array".into()
-                        } else {
-                            "__kvist_regtype".into()
-                        },
-                        args: vec![lhs],
-                        distinct: false,
-                        over: None,
-                        filter: None,
-                        order_by: Vec::new(),
-                    };
-                } else if tname.eq_ignore_ascii_case("regnamespace") {
-                    lhs = Expr::Function {
-                        name: "__kvist_regnamespace".into(),
-                        args: vec![lhs],
-                        distinct: false,
-                        over: None,
-                        filter: None,
-                        order_by: Vec::new(),
-                    };
-                } else {
-                    self.pos = save;
-                    let (dt, p, s) = self.parse_data_type()?;
-                    lhs = Expr::Cast {
-                        expr: Box::new(lhs),
-                        data_type: dt,
-                        numeric_precision: p,
-                        numeric_scale: s,
-                    };
-                }
+                lhs = self.parse_cast_suffix(lhs)?;
                 continue;
             }
 
             // Postfix `IS [NOT] NULL` / `IS [NOT] TRUE|FALSE` / `IS [NOT] DISTINCT FROM expr`
-            if min_bp <= 30 && self.eat_kw("IS") {
-                let negated = self.eat_kw("NOT");
-                if self.eat_kw("NULL") {
-                    lhs = Expr::IsNull {
-                        expr: Box::new(lhs),
-                        negated,
-                    };
-                    continue;
-                } else if self.eat_kw("DISTINCT") {
-                    self.expect_kw("FROM")?;
-                    let rhs = self.parse_expr_bp(31)?;
-                    lhs = Expr::Function {
-                        name: if negated {
-                            "__kvist_not_distinct_from".into()
-                        } else {
-                            "__kvist_distinct_from".into()
-                        },
-                        args: vec![lhs, rhs],
-                        distinct: false,
-                        over: None,
-                        filter: None,
-                        order_by: Vec::new(),
-                    };
-                    continue;
-                } else if self.eat_kw("TRUE") {
-                    // ANSI SQL: `NULL IS TRUE` => false, `NULL IS NOT TRUE` => true!
-                    lhs = Expr::Function {
-                        name: "coalesce".into(),
-                        args: vec![
-                            Expr::Binary {
-                                left: Box::new(lhs),
-                                op: if negated { BinaryOp::Neq } else { BinaryOp::Eq },
-                                right: Box::new(Expr::Literal(Value::Bool(true))),
-                            },
-                            Expr::Literal(Value::Bool(negated)),
-                        ],
-                        distinct: false,
-                        over: None,
-                        filter: None,
-                        order_by: Vec::new(),
-                    };
-                    continue;
-                } else if self.eat_kw("FALSE") {
-                    // ANSI SQL: `NULL IS FALSE` => false, `NULL IS NOT FALSE` => true!
-                    lhs = Expr::Function {
-                        name: "coalesce".into(),
-                        args: vec![
-                            Expr::Binary {
-                                left: Box::new(lhs),
-                                op: if negated { BinaryOp::Neq } else { BinaryOp::Eq },
-                                right: Box::new(Expr::Literal(Value::Bool(false))),
-                            },
-                            Expr::Literal(Value::Bool(negated)),
-                        ],
-                        distinct: false,
-                        over: None,
-                        filter: None,
-                        order_by: Vec::new(),
-                    };
-                    continue;
-                } else {
-                    return Err(SqlError::syntax(
-                        "expected NULL, TRUE, FALSE, or DISTINCT FROM after IS",
-                    ));
-                }
+            if min_bp <= 28 && self.eat_kw("IS") {
+                is_comparison = false;
+                lhs = self.parse_is(lhs)?;
+                continue;
             }
 
             // `[NOT] IN (...)`, `[NOT] BETWEEN a AND b`, `[NOT] LIKE / ILIKE`
-            if min_bp <= 30
+            if min_bp <= 34
                 && (self.is_kw("IN")
                     || self.is_kw("BETWEEN")
                     || self.is_kw("LIKE")
@@ -2443,69 +2694,7 @@ impl Parser {
                             || self.is_kw_at(1, "LIKE")
                             || self.is_kw_at(1, "ILIKE"))))
             {
-                let negated = self.eat_kw("NOT");
-                if self.eat_kw("IN") {
-                    self.expect(&Token::LParen)?;
-                    if self.is_kw("SELECT") || self.is_kw("WITH") {
-                        let sq = self.parse_query()?;
-                        self.expect(&Token::RParen)?;
-                        lhs = Expr::InSubquery {
-                            expr: Box::new(lhs),
-                            subquery: Box::new(sq),
-                            negated,
-                        };
-                    } else {
-                        let mut list = Vec::new();
-                        if !matches!(self.peek(), Token::RParen) {
-                            loop {
-                                list.push(self.parse_expr()?);
-                                if !self.eat(&Token::Comma) {
-                                    break;
-                                }
-                            }
-                        }
-                        self.expect(&Token::RParen)?;
-                        lhs = Expr::InList {
-                            expr: Box::new(lhs),
-                            list,
-                            negated,
-                        };
-                    }
-                    continue;
-                }
-                if self.eat_kw("BETWEEN") {
-                    let low = self.parse_expr_bp(35)?;
-                    self.expect_kw("AND")?;
-                    let high = self.parse_expr_bp(35)?;
-                    lhs = Expr::Between {
-                        expr: Box::new(lhs),
-                        low: Box::new(low),
-                        high: Box::new(high),
-                        negated,
-                    };
-                    continue;
-                }
-                let is_ilike = self.eat_kw("ILIKE");
-                if !is_ilike {
-                    self.expect_kw("LIKE")?;
-                }
-                let rhs = self.parse_expr_bp(35)?;
-                let mut e = Expr::Binary {
-                    left: Box::new(lhs),
-                    op: if is_ilike {
-                        BinaryOp::ILike
-                    } else {
-                        BinaryOp::Like
-                    },
-                    right: Box::new(rhs),
-                };
-                if negated {
-                    e = Expr::Unary {
-                        op: UnaryOp::Not,
-                        expr: Box::new(e),
-                    };
-                }
-                lhs = e;
+                lhs = self.parse_in_between_like(lhs)?;
                 continue;
             }
 
@@ -2520,41 +2709,13 @@ impl Parser {
 
             // PostgreSQL `OPERATOR(schema.op)` infix operator syntax (used by `psql \d`)
             if min_bp <= 30 && self.eat_kw("OPERATOR") {
-                self.expect(&Token::LParen)?;
-                if matches!(self.peek(), Token::Ident(_)) && matches!(self.peek_at(1), Token::Dot) {
-                    self.next();
-                    self.next();
-                }
-                let op = match self.next() {
-                    Token::Tilde => BinaryOp::RegexMatch,
-                    Token::TildeStar => BinaryOp::RegexIMatch,
-                    Token::BangTilde => BinaryOp::RegexNotMatch,
-                    Token::BangTildeStar => BinaryOp::RegexNotIMatch,
-                    Token::Eq => BinaryOp::Eq,
-                    Token::Neq => BinaryOp::Neq,
-                    Token::Lt => BinaryOp::Lt,
-                    Token::Lte => BinaryOp::Lte,
-                    Token::Gt => BinaryOp::Gt,
-                    Token::Gte => BinaryOp::Gte,
-                    Token::Plus => BinaryOp::Add,
-                    Token::Minus => BinaryOp::Sub,
-                    Token::Star => BinaryOp::Mul,
-                    Token::Slash => BinaryOp::Div,
-                    Token::AtAt => BinaryOp::TsMatch,
-                    Token::VecL2 => BinaryOp::VecL2,
-                    Token::VecCosine => BinaryOp::VecCosine,
-                    Token::VecIp => BinaryOp::VecIp,
-                    other => {
-                        return Err(SqlError::syntax(format!("unsupported OPERATOR({other:?})")));
-                    }
-                };
-                self.expect(&Token::RParen)?;
-                let rhs = self.parse_expr_bp(31)?;
-                lhs = Expr::Binary {
-                    left: Box::new(lhs),
-                    op,
-                    right: Box::new(rhs),
-                };
+                lhs = self.parse_named_operator(lhs)?;
+                continue;
+            }
+
+            if min_bp <= 64 && self.eat(&Token::Caret) {
+                let rhs = self.parse_expr_bp(65)?;
+                lhs = call("power", vec![lhs, rhs]);
                 continue;
             }
 
@@ -2565,38 +2726,312 @@ impl Parser {
             if l_bp < min_bp {
                 break;
             }
+            let compares = l_bp == COMPARISON;
+            if compares && is_comparison {
+                return Err(SqlError::syntax("comparisons cannot be chained"));
+            }
+            is_comparison = compares;
             self.next();
             // Check for `expr op ANY(...)` / `expr op SOME(...)` / `expr op ALL(...)`
             if (self.is_kw("ANY") || self.is_kw("SOME") || self.is_kw("ALL"))
                 && matches!(self.peek_at(1), Token::LParen)
             {
-                let is_all = self.eat_kw("ALL");
-                if !is_all {
-                    self.next();
-                }
-                self.expect(&Token::LParen)?;
-                let right = if self.is_kw("SELECT") || self.is_kw("WITH") {
-                    Expr::Subquery(Box::new(self.parse_query()?))
-                } else {
-                    self.parse_expr()?
-                };
-                self.expect(&Token::RParen)?;
-                lhs = Expr::AnyAll {
-                    expr: Box::new(lhs),
-                    op,
-                    all: is_all,
-                    right: Box::new(right),
-                };
+                lhs = self.parse_any_all(lhs, op)?;
                 continue;
             }
             let rhs = self.parse_expr_bp(r_bp)?;
-            lhs = Expr::Binary {
-                left: Box::new(lhs),
-                op,
-                right: Box::new(rhs),
+            lhs = match compares {
+                true => {
+                    if !matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
+                        self.grow_rows(&lhs)?;
+                    }
+                    compare(lhs, op, rhs)?
+                }
+                false => binary(lhs, op, rhs),
             };
         }
 
+        Ok(lhs)
+    }
+
+    /// `expr[idx]` or `expr[from:to]`, after the bracket.
+    fn parse_subscript(&mut self, mut lhs: Expr) -> SqlResult<Expr> {
+        let from = match self.peek() {
+            Token::Colon => Expr::Literal(Value::Int64(1)),
+            _ => self.parse_expr()?,
+        };
+        if self.eat(&Token::Colon) {
+            let to = match self.peek() {
+                Token::RBracket => Expr::Literal(Value::Int64(i64::MAX)),
+                _ => self.parse_expr()?,
+            };
+            self.expect(&Token::RBracket)?;
+            lhs = call("__kvist_slice", vec![lhs, from, to]);
+            return Ok(lhs);
+        }
+        let index = from;
+        self.expect(&Token::RBracket)?;
+        lhs = Expr::Subscript {
+            expr: Box::new(lhs),
+            index: Box::new(index),
+        };
+        Ok(lhs)
+    }
+
+    /// The type after `expr::`.
+    fn parse_cast_suffix(&mut self, mut lhs: Expr) -> SqlResult<Expr> {
+        let save = self.pos;
+        let mut tname = self.parse_ident().unwrap_or_default();
+        if self.eat(&Token::Dot) {
+            tname = self.parse_ident().unwrap_or_default();
+        }
+        if tname.eq_ignore_ascii_case("regclass") {
+            lhs = call("__kvist_regclass", vec![lhs]);
+        } else if tname.eq_ignore_ascii_case("regtype") {
+            let is_array = if self.eat(&Token::LBracket) {
+                self.expect(&Token::RBracket)?;
+                true
+            } else {
+                false
+            };
+            lhs = Expr::Function {
+                name: if is_array {
+                    "__kvist_regtype_array".into()
+                } else {
+                    "__kvist_regtype".into()
+                },
+                args: vec![lhs],
+                distinct: false,
+                over: None,
+                filter: None,
+                order_by: Vec::new(),
+            };
+        } else if tname.eq_ignore_ascii_case("regnamespace") {
+            lhs = call("__kvist_regnamespace", vec![lhs]);
+        } else {
+            self.pos = save;
+            let (dt, p, s) = self.parse_data_type()?;
+            lhs = Expr::Cast {
+                expr: Box::new(lhs),
+                data_type: dt,
+                numeric_precision: p,
+                numeric_scale: s,
+            };
+        }
+        Ok(lhs)
+    }
+
+    /// What follows `expr IS`.
+    fn parse_is(&mut self, mut lhs: Expr) -> SqlResult<Expr> {
+        let negated = self.eat_kw("NOT");
+        if let Some(values) = as_row(&lhs)
+            && self.is_kw("NULL")
+        {
+            self.next();
+            let each = values.iter().map(|e| Expr::IsNull {
+                expr: Box::new(e.clone()),
+                negated,
+            });
+            lhs =
+                join_all(each.collect(), BinaryOp::And).unwrap_or(Expr::Literal(Value::Bool(true)));
+            return Ok(lhs);
+        }
+        if self.eat_kw("NULL") || self.eat_kw("UNKNOWN") {
+            lhs = Expr::IsNull {
+                expr: Box::new(lhs),
+                negated,
+            };
+            Ok(lhs)
+        } else if self.eat_kw("DISTINCT") {
+            self.expect_kw("FROM")?;
+            let rhs = self.parse_expr_bp(31)?;
+            let distinct =
+                |a: &Expr, b: &Expr| call("__kvist_distinct_from", vec![a.clone(), b.clone()]);
+            lhs = match (as_row(&lhs), as_row(&rhs)) {
+                (Some(l), Some(r)) if l.len() == r.len() => {
+                    let each = l.iter().zip(r).map(|(a, b)| distinct(a, b));
+                    let any = join_all(each.collect(), BinaryOp::Or);
+                    let any = any.unwrap_or(Expr::Literal(Value::Bool(false)));
+                    if negated { not(any) } else { any }
+                }
+                _ if negated => call("__kvist_not_distinct_from", vec![lhs, rhs]),
+                _ => distinct(&lhs, &rhs),
+            };
+            Ok(lhs)
+        } else if self.is_kw("TRUE") || self.is_kw("FALSE") {
+            // Never NULL: `NULL IS TRUE` is false, and `NULL IS NOT TRUE` is true.
+            let value = Expr::Literal(Value::Bool(self.eat_kw("TRUE") || !self.eat_kw("FALSE")));
+            let name = match negated {
+                true => "__kvist_distinct_from",
+                false => "__kvist_not_distinct_from",
+            };
+            Ok(call(name, vec![lhs, value]))
+        } else {
+            Err(SqlError::syntax(
+                "expected NULL, TRUE, FALSE, or DISTINCT FROM after IS",
+            ))
+        }
+    }
+
+    /// `[NOT] IN | BETWEEN | LIKE | ILIKE` after an expression.
+    fn parse_in_between_like(&mut self, mut lhs: Expr) -> SqlResult<Expr> {
+        let negated = self.eat_kw("NOT");
+        if self.eat_kw("IN") {
+            self.expect(&Token::LParen)?;
+            if self.is_query() {
+                let sq = self.parse_query()?;
+                self.expect(&Token::RParen)?;
+                lhs = Expr::InSubquery {
+                    expr: Box::new(lhs),
+                    subquery: Box::new(sq),
+                    negated,
+                };
+            } else {
+                let size = self.size;
+                let mut list = Vec::new();
+                if !matches!(self.peek(), Token::RParen) {
+                    loop {
+                        list.push(self.parse_expr()?);
+                        if !self.eat(&Token::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                if as_row(&lhs).is_some() {
+                    self.repeat(size, list.len())?;
+                    let each = (list.into_iter())
+                        .map(|r| compare(lhs.clone(), BinaryOp::Eq, r))
+                        .collect::<SqlResult<Vec<_>>>()?;
+                    let any = join_all(each, BinaryOp::Or);
+                    let any = any.unwrap_or(Expr::Literal(Value::Bool(false)));
+                    lhs = if negated { not(any) } else { any };
+                    return Ok(lhs);
+                }
+                lhs = Expr::InList {
+                    expr: Box::new(lhs),
+                    list,
+                    negated,
+                };
+            }
+            return Ok(lhs);
+        }
+        if self.eat_kw("BETWEEN") {
+            let symmetric = self.eat_kw("SYMMETRIC");
+            let _ = !symmetric && self.eat_kw("ASYMMETRIC");
+            let low = self.parse_expr_bp(35)?;
+            self.expect_kw("AND")?;
+            let high = self.parse_expr_bp(35)?;
+            if symmetric || as_row(&lhs).is_some() {
+                self.repeat(self.size, if symmetric { 4 } else { 2 })?;
+                self.grow_rows(&lhs)?;
+                let between = |low: &Expr, high: &Expr| -> SqlResult<Expr> {
+                    let from = compare(lhs.clone(), BinaryOp::Gte, low.clone())?;
+                    let to = compare(lhs.clone(), BinaryOp::Lte, high.clone())?;
+                    Ok(binary(from, BinaryOp::And, to))
+                };
+                let mut res = between(&low, &high)?;
+                if symmetric {
+                    res = binary(res, BinaryOp::Or, between(&high, &low)?);
+                }
+                lhs = if negated { not(res) } else { res };
+                return Ok(lhs);
+            }
+            lhs = Expr::Between {
+                expr: Box::new(lhs),
+                low: Box::new(low),
+                high: Box::new(high),
+                negated,
+            };
+            return Ok(lhs);
+        }
+        let is_ilike = self.eat_kw("ILIKE");
+        if !is_ilike {
+            self.expect_kw("LIKE")?;
+        }
+        let mut rhs = self.parse_expr_bp(35)?;
+        if self.eat_kw("ESCAPE") {
+            let escape = self.parse_expr_bp(35)?;
+            rhs = call("__kvist_like_escape", vec![rhs, escape]);
+        }
+        let mut e = Expr::Binary {
+            left: Box::new(lhs),
+            op: if is_ilike {
+                BinaryOp::ILike
+            } else {
+                BinaryOp::Like
+            },
+            right: Box::new(rhs),
+        };
+        if negated {
+            e = Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(e),
+            };
+        }
+        lhs = e;
+        Ok(lhs)
+    }
+
+    /// What follows `expr OPERATOR`.
+    fn parse_named_operator(&mut self, mut lhs: Expr) -> SqlResult<Expr> {
+        self.expect(&Token::LParen)?;
+        if matches!(self.peek(), Token::Ident(_)) && matches!(self.peek_at(1), Token::Dot) {
+            self.next();
+            self.next();
+        }
+        let op = match self.next() {
+            Token::Tilde => BinaryOp::RegexMatch,
+            Token::TildeStar => BinaryOp::RegexIMatch,
+            Token::BangTilde => BinaryOp::RegexNotMatch,
+            Token::BangTildeStar => BinaryOp::RegexNotIMatch,
+            Token::Eq => BinaryOp::Eq,
+            Token::Neq => BinaryOp::Neq,
+            Token::Lt => BinaryOp::Lt,
+            Token::Lte => BinaryOp::Lte,
+            Token::Gt => BinaryOp::Gt,
+            Token::Gte => BinaryOp::Gte,
+            Token::Plus => BinaryOp::Add,
+            Token::Minus => BinaryOp::Sub,
+            Token::Star => BinaryOp::Mul,
+            Token::Slash => BinaryOp::Div,
+            Token::AtAt => BinaryOp::TsMatch,
+            Token::VecL2 => BinaryOp::VecL2,
+            Token::VecCosine => BinaryOp::VecCosine,
+            Token::VecIp => BinaryOp::VecIp,
+            other => {
+                return Err(SqlError::syntax(format!("unsupported OPERATOR({other:?})")));
+            }
+        };
+        self.expect(&Token::RParen)?;
+        let rhs = self.parse_expr_bp(31)?;
+        lhs = Expr::Binary {
+            left: Box::new(lhs),
+            op,
+            right: Box::new(rhs),
+        };
+        Ok(lhs)
+    }
+
+    /// `ANY (...)`, `SOME (...)` or `ALL (...)` after an operator.
+    fn parse_any_all(&mut self, mut lhs: Expr, op: BinaryOp) -> SqlResult<Expr> {
+        let is_all = self.eat_kw("ALL");
+        if !is_all {
+            self.next();
+        }
+        self.expect(&Token::LParen)?;
+        let right = if self.is_query() {
+            Expr::Subquery(Box::new(self.parse_query()?))
+        } else {
+            self.parse_expr()?
+        };
+        self.expect(&Token::RParen)?;
+        lhs = Expr::AnyAll {
+            expr: Box::new(lhs),
+            op,
+            all: is_all,
+            right: Box::new(right),
+        };
         Ok(lhs)
     }
 
@@ -2604,38 +3039,38 @@ impl Parser {
         match self.peek() {
             Token::Ident(s) if s.eq_ignore_ascii_case("OR") => Some((BinaryOp::Or, 10, 11)),
             Token::Ident(s) if s.eq_ignore_ascii_case("AND") => Some((BinaryOp::And, 20, 21)),
-            Token::Eq => Some((BinaryOp::Eq, 30, 31)),
-            Token::Neq => Some((BinaryOp::Neq, 30, 31)),
-            Token::Lt => Some((BinaryOp::Lt, 30, 31)),
-            Token::Lte => Some((BinaryOp::Lte, 30, 31)),
-            Token::Gt => Some((BinaryOp::Gt, 30, 31)),
-            Token::Gte => Some((BinaryOp::Gte, 30, 31)),
-            Token::Tilde => Some((BinaryOp::RegexMatch, 30, 31)),
-            Token::TildeStar => Some((BinaryOp::RegexIMatch, 30, 31)),
-            Token::BangTilde => Some((BinaryOp::RegexNotMatch, 30, 31)),
-            Token::BangTildeStar => Some((BinaryOp::RegexNotIMatch, 30, 31)),
-            Token::AtGt => Some((BinaryOp::JsonContains, 30, 31)),
-            Token::LtAt => Some((BinaryOp::ContainedBy, 30, 31)),
-            Token::AmpAmp => Some((BinaryOp::ArrayOverlap, 30, 31)),
-            Token::Question => Some((BinaryOp::JsonKeyExists, 30, 31)),
-            Token::QuestionPipe => Some((BinaryOp::JsonKeyAny, 30, 31)),
-            Token::QuestionAmp => Some((BinaryOp::JsonKeyAll, 30, 31)),
+            Token::Eq => Some((BinaryOp::Eq, COMPARISON, 31)),
+            Token::Neq => Some((BinaryOp::Neq, COMPARISON, 31)),
+            Token::Lt => Some((BinaryOp::Lt, COMPARISON, 31)),
+            Token::Lte => Some((BinaryOp::Lte, COMPARISON, 31)),
+            Token::Gt => Some((BinaryOp::Gt, COMPARISON, 31)),
+            Token::Gte => Some((BinaryOp::Gte, COMPARISON, 31)),
+            Token::Tilde => Some((BinaryOp::RegexMatch, 40, 41)),
+            Token::TildeStar => Some((BinaryOp::RegexIMatch, 40, 41)),
+            Token::BangTilde => Some((BinaryOp::RegexNotMatch, 40, 41)),
+            Token::BangTildeStar => Some((BinaryOp::RegexNotIMatch, 40, 41)),
+            Token::AtGt => Some((BinaryOp::JsonContains, 40, 41)),
+            Token::LtAt => Some((BinaryOp::ContainedBy, 40, 41)),
+            Token::AmpAmp => Some((BinaryOp::ArrayOverlap, 40, 41)),
+            Token::Question => Some((BinaryOp::JsonKeyExists, 40, 41)),
+            Token::QuestionPipe => Some((BinaryOp::JsonKeyAny, 40, 41)),
+            Token::QuestionAmp => Some((BinaryOp::JsonKeyAll, 40, 41)),
             Token::Concat => Some((BinaryOp::Concat, 40, 41)),
-            Token::VecL2 => Some((BinaryOp::VecL2, 42, 43)),
-            Token::VecCosine => Some((BinaryOp::VecCosine, 42, 43)),
-            Token::VecIp => Some((BinaryOp::VecIp, 42, 43)),
-            Token::AtAt => Some((BinaryOp::TsMatch, 30, 31)),
+            Token::VecL2 => Some((BinaryOp::VecL2, 40, 41)),
+            Token::VecCosine => Some((BinaryOp::VecCosine, 40, 41)),
+            Token::VecIp => Some((BinaryOp::VecIp, 40, 41)),
+            Token::AtAt => Some((BinaryOp::TsMatch, 40, 41)),
             Token::Plus => Some((BinaryOp::Add, 50, 51)),
             Token::Minus => Some((BinaryOp::Sub, 50, 51)),
             Token::Star => Some((BinaryOp::Mul, 60, 61)),
             Token::Slash => Some((BinaryOp::Div, 60, 61)),
             Token::Percent => Some((BinaryOp::Mod, 60, 61)),
-            Token::Amp => Some((BinaryOp::BitAnd, 55, 56)),
-            Token::Pipe => Some((BinaryOp::BitOr, 52, 53)),
-            Token::Arrow => Some((BinaryOp::JsonGet, 70, 71)),
-            Token::DoubleArrow => Some((BinaryOp::JsonGetText, 70, 71)),
-            Token::HashArrow => Some((BinaryOp::JsonPath, 70, 71)),
-            Token::HashDoubleArrow => Some((BinaryOp::JsonPathText, 70, 71)),
+            Token::Amp => Some((BinaryOp::BitAnd, 40, 41)),
+            Token::Pipe => Some((BinaryOp::BitOr, 40, 41)),
+            Token::Arrow => Some((BinaryOp::JsonGet, 40, 41)),
+            Token::DoubleArrow => Some((BinaryOp::JsonGetText, 40, 41)),
+            Token::HashArrow => Some((BinaryOp::JsonPath, 40, 41)),
+            Token::HashDoubleArrow => Some((BinaryOp::JsonPathText, 40, 41)),
             _ => None,
         }
     }
@@ -2659,21 +3094,25 @@ impl Parser {
         }
         if self.eat(&Token::Minus) {
             let inner = self.parse_expr_bp(75)?;
+            // Part of the number: `-9223372036854775808` fits into a bigint.
+            let smallest = |n: &crate::numeric::PgNumeric| n.to_string() == "9223372036854775808";
+            match &inner {
+                Expr::Literal(Value::Int64(n)) if *n != i64::MIN => {
+                    return Ok(Expr::Literal(Value::Int64(-n)));
+                }
+                Expr::Literal(Value::Numeric(n)) if smallest(n) => {
+                    return Ok(Expr::Literal(Value::Int64(i64::MIN)));
+                }
+                _ => {}
+            }
             return Ok(Expr::Unary {
                 op: UnaryOp::Neg,
                 expr: Box::new(inner),
             });
         }
         if self.eat(&Token::BangBang) {
-            let inner = self.parse_expr_bp(75)?;
-            return Ok(Expr::Function {
-                name: "tsquery_not".into(),
-                args: vec![inner],
-                distinct: false,
-                over: None,
-                filter: None,
-                order_by: Vec::new(),
-            });
+            let inner = self.parse_expr_bp(41)?;
+            return Ok(call("tsquery_not", vec![inner]));
         }
         if self.eat(&Token::Plus) {
             let inner = self.parse_expr_bp(75)?;
@@ -2691,66 +3130,94 @@ impl Parser {
                 negated: false,
             });
         }
+        if let Some(e) = self.parse_keyword_expr()? {
+            return Ok(e);
+        }
+        if self.is_kw("ARRAY") && matches!(self.peek_at(1), Token::LBracket) {
+            self.next();
+            self.next();
+            return self.parse_array_items();
+        }
+        if self.is_kw("ARRAY") && matches!(self.peek_at(1), Token::LParen) {
+            self.next();
+            self.next();
+            let sq = self.parse_query()?;
+            self.expect(&Token::RParen)?;
+            return Ok(call(
+                "__kvist_array_subquery",
+                vec![Expr::Subquery(Box::new(sq))],
+            ));
+        }
+
+        if let Some(cast) = self.parse_typed_literal()? {
+            return Ok(cast);
+        }
+        match self.next() {
+            Token::IntLit(i) => Ok(Expr::Literal(Value::Int64(i))),
+            Token::FloatLit(f) => Ok(Expr::Literal(Value::Float64(f))),
+            Token::NumericLit(s) => Ok(Expr::Literal(Value::Numeric(
+                crate::numeric::PgNumeric::parse(&s)?,
+            ))),
+            Token::StringLit(s) => Ok(Expr::Literal(Value::Text(s))),
+            Token::Param(n) => Ok(Expr::Param(n)),
+            Token::Star => Ok(Expr::Wildcard),
+            Token::LParen => self.parse_parens(),
+            Token::Ident(s) => self.parse_named(s.to_ascii_lowercase()),
+            Token::QuotedIdent(s) => self.parse_column(s),
+            other => Err(SqlError::syntax(format!(
+                "unexpected token in expression: {other:?}"
+            ))),
+        }
+    }
+
+    /// `(SELECT ...)`, `(expr)` or a row `(a, b)`, after the parenthesis.
+    fn parse_parens(&mut self) -> SqlResult<Expr> {
+        if self.is_query() {
+            let sq = self.parse_query()?;
+            self.expect(&Token::RParen)?;
+            Ok(Expr::Subquery(Box::new(sq)))
+        } else {
+            let first = self.parse_expr()?;
+            if !matches!(self.peek(), Token::Comma) {
+                self.expect(&Token::RParen)?;
+                return Ok(first);
+            }
+            let mut items = vec![first];
+            while self.eat(&Token::Comma) {
+                items.push(self.parse_expr()?);
+            }
+            self.expect(&Token::RParen)?;
+            Ok(call(ROW, items))
+        }
+    }
+
+    /// Constants, `INTERVAL`, `EXTRACT`, `CAST` and `CASE`.
+    fn parse_keyword_expr(&mut self) -> SqlResult<Option<Expr>> {
         if self.eat_kw("NULL") {
-            return Ok(Expr::Literal(Value::Null));
+            return Ok(Some(Expr::Literal(Value::Null)));
         }
         if self.eat_kw("TRUE") {
-            return Ok(Expr::Literal(Value::Bool(true)));
+            return Ok(Some(Expr::Literal(Value::Bool(true))));
         }
         if self.eat_kw("FALSE") {
-            return Ok(Expr::Literal(Value::Bool(false)));
+            return Ok(Some(Expr::Literal(Value::Bool(false))));
         }
         if self.eat_kw("CURRENT_TIMESTAMP") {
-            return Ok(Expr::Function {
-                name: "now".into(),
-                args: Vec::new(),
-                distinct: false,
-                over: None,
-                filter: None,
-                order_by: Vec::new(),
-            });
+            return Ok(Some(call("now", Vec::new())));
         }
         if self.eat_kw("CURRENT_DATE") {
-            return Ok(Expr::Function {
-                name: "current_date".into(),
-                args: Vec::new(),
-                distinct: false,
-                over: None,
-                filter: None,
-                order_by: Vec::new(),
-            });
+            return Ok(Some(call("current_date", Vec::new())));
         }
         if self.eat_kw("CURRENT_SCHEMA") && !matches!(self.peek(), Token::LParen) {
-            return Ok(Expr::Function {
-                name: "current_schema".into(),
-                args: Vec::new(),
-                distinct: false,
-                over: None,
-                filter: None,
-                order_by: Vec::new(),
-            });
+            return Ok(Some(call("current_schema", Vec::new())));
         }
         if (self.eat_kw("CURRENT_USER") || self.eat_kw("SESSION_USER"))
             && !matches!(self.peek(), Token::LParen)
         {
-            return Ok(Expr::Function {
-                name: "current_user".into(),
-                args: Vec::new(),
-                distinct: false,
-                over: None,
-                filter: None,
-                order_by: Vec::new(),
-            });
+            return Ok(Some(call("current_user", Vec::new())));
         }
         if self.eat_kw("CURRENT_CATALOG") && !matches!(self.peek(), Token::LParen) {
-            return Ok(Expr::Function {
-                name: "current_database".into(),
-                args: Vec::new(),
-                distinct: false,
-                over: None,
-                filter: None,
-                order_by: Vec::new(),
-            });
+            return Ok(Some(call("current_database", Vec::new())));
         }
         if self.eat_kw("INTERVAL") {
             let spec = self.parse_string_lit()?;
@@ -2778,7 +3245,7 @@ impl Parser {
             } else {
                 crate::interval::PgInterval::parse(&spec)?
             };
-            return Ok(Expr::Literal(Value::Interval(iv)));
+            return Ok(Some(Expr::Literal(Value::Interval(iv))));
         }
         if self.eat_kw("EXTRACT") {
             self.expect(&Token::LParen)?;
@@ -2786,14 +3253,10 @@ impl Parser {
             self.expect_kw("FROM")?;
             let target = self.parse_expr()?;
             self.expect(&Token::RParen)?;
-            return Ok(Expr::Function {
-                name: "extract".into(),
-                args: vec![Expr::Literal(Value::Text(field)), target],
-                distinct: false,
-                over: None,
-                filter: None,
-                order_by: Vec::new(),
-            });
+            return Ok(Some(call(
+                "extract",
+                vec![Expr::Literal(Value::Text(field)), target],
+            )));
         }
         if self.eat_kw("CAST") {
             self.expect(&Token::LParen)?;
@@ -2801,12 +3264,12 @@ impl Parser {
             self.expect_kw("AS")?;
             let (data_type, numeric_precision, numeric_scale) = self.parse_data_type()?;
             self.expect(&Token::RParen)?;
-            return Ok(Expr::Cast {
+            return Ok(Some(Expr::Cast {
                 expr: Box::new(expr),
                 data_type,
                 numeric_precision,
                 numeric_scale,
-            });
+            }));
         }
         if self.eat_kw("CASE") {
             let operand = if !self.is_kw("WHEN") {
@@ -2827,132 +3290,251 @@ impl Parser {
                 None
             };
             self.expect_kw("END")?;
-            return Ok(Expr::Case {
+            return Ok(Some(Expr::Case {
                 operand,
                 when_then,
                 else_expr,
-            });
+            }));
         }
-        if self.is_kw("ARRAY") && matches!(self.peek_at(1), Token::LBracket) {
-            self.next();
-            self.next();
-            let mut items = Vec::new();
-            if !matches!(self.peek(), Token::RBracket) {
-                loop {
-                    items.push(self.parse_expr()?);
-                    if !self.eat(&Token::Comma) {
-                        break;
-                    }
-                }
-            }
-            self.expect(&Token::RBracket)?;
-            return Ok(Expr::ArrayLiteral(items));
-        }
-        if self.is_kw("ARRAY") && matches!(self.peek_at(1), Token::LParen) {
-            self.next();
-            self.next();
-            let sq = self.parse_query()?;
-            self.expect(&Token::RParen)?;
-            return Ok(Expr::Function {
-                name: "__kvist_array_subquery".into(),
-                args: vec![Expr::Subquery(Box::new(sq))],
-                distinct: false,
-                over: None,
-                filter: None,
-                order_by: Vec::new(),
-            });
-        }
+        Ok(None)
+    }
 
-        match self.next() {
-            Token::IntLit(i) => Ok(Expr::Literal(Value::Int64(i))),
-            Token::FloatLit(f) => Ok(Expr::Literal(Value::Float64(f))),
-            Token::NumericLit(s) => Ok(Expr::Literal(Value::Numeric(
-                crate::numeric::PgNumeric::parse(&s)?,
-            ))),
-            Token::StringLit(s) => Ok(Expr::Literal(Value::Text(s))),
-            Token::Param(n) => Ok(Expr::Param(n)),
-            Token::Star => Ok(Expr::Wildcard),
-            Token::LParen => {
-                if self.is_kw("SELECT") || self.is_kw("WITH") {
-                    let sq = self.parse_query()?;
-                    self.expect(&Token::RParen)?;
-                    Ok(Expr::Subquery(Box::new(sq)))
-                } else {
-                    let e = self.parse_expr()?;
-                    self.expect(&Token::RParen)?;
-                    Ok(e)
-                }
-            }
-            Token::Ident(s) => {
-                let lower = s.to_ascii_lowercase();
-                // Function call: `name(...)`
-                if self.eat(&Token::LParen) {
-                    return self.parse_function_call(lower);
-                }
-                // Qualified name: `table.col` or `table.*` or `schema.fn(...)`
-                if self.eat(&Token::Dot) {
-                    let mut parts = vec![lower];
-                    loop {
-                        if self.eat(&Token::Star) {
-                            parts.push("*".into());
-                            break;
-                        }
-                        let part = self.parse_ident()?;
-                        parts.push(part);
-                        if !self.eat(&Token::Dot) {
-                            break;
-                        }
-                    }
-                    if self.eat(&Token::LParen) {
-                        let fname = parts.pop().unwrap();
-                        return self.parse_function_call(fname);
-                    }
-                    return Ok(Expr::CompoundIdent(parts));
-                }
-                Ok(Expr::Identifier(lower))
-            }
-            Token::QuotedIdent(s) => {
-                if self.eat(&Token::Dot) {
-                    let mut parts = vec![s];
-                    loop {
-                        if self.eat(&Token::Star) {
-                            parts.push("*".into());
-                            break;
-                        }
-                        parts.push(self.parse_ident()?);
-                        if !self.eat(&Token::Dot) {
-                            break;
-                        }
-                    }
-                    if self.eat(&Token::LParen) {
-                        let fname = parts.pop().unwrap();
-                        return self.parse_function_call(fname);
-                    }
-                    Ok(Expr::CompoundIdent(parts))
-                } else {
-                    Ok(Expr::Identifier(s))
-                }
-            }
-            other => Err(SqlError::syntax(format!(
-                "unexpected token in expression: {other:?}"
-            ))),
+    /// A column or function call that starts with an unquoted name.
+    fn parse_named(&mut self, name: String) -> SqlResult<Expr> {
+        match self.eat(&Token::LParen) {
+            true => self.parse_function_call(name),
+            false => self.parse_column(name),
         }
+    }
+
+    /// `col`, `table.col`, `table.*` or `schema.fn(...)`.
+    fn parse_column(&mut self, first: String) -> SqlResult<Expr> {
+        if !self.eat(&Token::Dot) {
+            return Ok(Expr::Identifier(first));
+        }
+        let mut parts = vec![first];
+        loop {
+            if self.eat(&Token::Star) {
+                parts.push("*".into());
+                break;
+            }
+            parts.push(self.parse_ident()?);
+            if !self.eat(&Token::Dot) {
+                break;
+            }
+        }
+        if self.eat(&Token::LParen) {
+            let name = parts.pop().unwrap_or_default();
+            return self.parse_function_call(name);
+        }
+        Ok(Expr::CompoundIdent(parts))
+    }
+
+    /// `date '2024-01-01'`
+    fn parse_typed_literal(&mut self) -> SqlResult<Option<Expr>> {
+        const TYPES: &[&str] = &[
+            "bool",
+            "boolean",
+            "smallint",
+            "int2",
+            "int",
+            "integer",
+            "int4",
+            "bigint",
+            "int8",
+            "real",
+            "float4",
+            "float",
+            "float8",
+            "double",
+            "numeric",
+            "decimal",
+            "text",
+            "varchar",
+            "uuid",
+            "date",
+            "timestamp",
+            "timestamptz",
+            "json",
+            "jsonb",
+            "bytea",
+        ];
+        let is_type = matches!(self.peek(), Token::Ident(s)
+            if TYPES.iter().any(|t| s.eq_ignore_ascii_case(t)));
+        let may_follow = matches!(self.peek_at(1), Token::StringLit(_) | Token::LParen)
+            || ["PRECISION", "WITH", "WITHOUT"]
+                .iter()
+                .any(|kw| self.is_kw_at(1, kw));
+        if !is_type || !may_follow {
+            return Ok(None);
+        }
+        let start = self.pos;
+        if let Ok((data_type, numeric_precision, numeric_scale)) = self.parse_data_type()
+            && let Token::StringLit(s) = self.peek().clone()
+        {
+            self.next();
+            return Ok(Some(Expr::Cast {
+                expr: Box::new(Expr::Literal(Value::Text(s))),
+                data_type,
+                numeric_precision,
+                numeric_scale,
+            }));
+        }
+        self.pos = start;
+        Ok(None)
+    }
+
+    /// The rest of a call with keywords between the arguments: `substring(s FROM 2 FOR 3)`,
+    /// `trim(LEADING 'x' FROM s)` and `position('x' IN s)`. For ordinary arguments, this is the
+    /// first of them, if it had to be parsed to find that out.
+    fn parse_keyword_call(&mut self, name: &str) -> SqlResult<KeywordCall> {
+        let args = match name {
+            "row" => {
+                let mut items = Vec::new();
+                while !self.eat(&Token::RParen) {
+                    items.push(self.parse_expr()?);
+                    if !matches!(self.peek(), Token::RParen) {
+                        self.expect(&Token::Comma)?;
+                    }
+                }
+                return Ok(KeywordCall::Done(call(ROW, items)));
+            }
+            "position" => {
+                let needle = self.parse_expr_bp(35)?;
+                if !self.eat_kw("IN") {
+                    return Ok(KeywordCall::Ordinary(Some(needle)));
+                }
+                return self.finish_call("position", |p| Ok(vec![p.parse_expr()?, needle]));
+            }
+            "substring" => {
+                let text = self.parse_expr()?;
+                let from = match self.eat_kw("FROM") {
+                    true => Some(self.parse_expr()?),
+                    false => None,
+                };
+                let length = match self.eat_kw("FOR") {
+                    true => Some(self.parse_expr()?),
+                    false => None,
+                };
+                match (from, length) {
+                    (None, None) => return Ok(KeywordCall::Ordinary(Some(text))),
+                    (Some(from), None) => vec![text, from],
+                    (from, Some(length)) => {
+                        let from = from.unwrap_or(Expr::Literal(Value::Int64(1)));
+                        vec![text, from, length]
+                    }
+                }
+            }
+            "trim" => {
+                let name = if self.eat_kw("LEADING") {
+                    "ltrim"
+                } else if self.eat_kw("TRAILING") {
+                    "rtrim"
+                } else if self.eat_kw("BOTH") {
+                    "btrim"
+                } else {
+                    "trim"
+                };
+                let chars = match self.is_kw("FROM") {
+                    true => None,
+                    false => Some(self.parse_expr()?),
+                };
+                if !self.eat_kw("FROM") {
+                    let Some(text) = chars else {
+                        return Err(SqlError::syntax("expected FROM in trim()"));
+                    };
+                    if name == "trim" {
+                        return Ok(KeywordCall::Ordinary(Some(text)));
+                    }
+                    return self.finish_call(name, |_| Ok(vec![text]));
+                }
+                let name = if name == "trim" { "btrim" } else { name };
+                return self.finish_call(name, |p| {
+                    Ok([p.parse_expr()?].into_iter().chain(chars).collect())
+                });
+            }
+            _ => return Ok(KeywordCall::Ordinary(None)),
+        };
+        self.finish_call(name, |_| Ok(args))
+    }
+
+    fn finish_call(
+        &mut self,
+        name: &str,
+        args: impl FnOnce(&mut Self) -> SqlResult<Vec<Expr>>,
+    ) -> SqlResult<KeywordCall> {
+        let args = args(self)?;
+        self.expect(&Token::RParen)?;
+        Ok(KeywordCall::Done(call(name, args)))
+    }
+
+    /// The rest of `ARRAY[...]`.
+    fn parse_array_items(&mut self) -> SqlResult<Expr> {
+        let mut items = Vec::new();
+        if !matches!(self.peek(), Token::RBracket) {
+            loop {
+                items.push(match self.eat(&Token::LBracket) {
+                    true => self.nested(Self::parse_array_items)?,
+                    false => self.parse_expr()?,
+                });
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&Token::RBracket)?;
+        Ok(Expr::ArrayLiteral(items))
+    }
+
+    /// The rest of `(PARTITION BY ... ORDER BY ... ROWS ...)`.
+    fn parse_window_spec(&mut self) -> SqlResult<WindowSpec> {
+        let is_clause = ["PARTITION", "ORDER", "ROWS", "RANGE", "GROUPS"]
+            .iter()
+            .any(|kw| self.is_kw(kw));
+        let name = match self.peek() {
+            Token::Ident(_) | Token::QuotedIdent(_) if !is_clause => {
+                self.named_windows = true;
+                Some(self.parse_ident()?)
+            }
+            _ => None,
+        };
+        let mut partition_by = Vec::new();
+        let mut order_by = Vec::new();
+        if self.eat_kw("PARTITION") {
+            self.expect_kw("BY")?;
+            loop {
+                partition_by.push(self.parse_expr()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        if self.eat_kw("ORDER") {
+            self.expect_kw("BY")?;
+            order_by = self.parse_order_by_list()?;
+        }
+        let frame = self.parse_window_frame()?;
+        self.expect(&Token::RParen)?;
+        Ok(WindowSpec {
+            name,
+            partition_by,
+            order_by,
+            frame,
+        })
     }
 
     fn parse_window_frame(&mut self) -> SqlResult<Option<Box<WindowFrame>>> {
         let by_rows = self.eat_kw("ROWS");
-        if !by_rows && !self.eat_kw("RANGE") {
-            if self.is_kw("GROUPS") {
-                return Err(SqlError::feature_not_supported("GROUPS in a window frame"));
-            }
+        let by_groups = !by_rows && self.eat_kw("GROUPS");
+        if !by_rows && !by_groups && !self.eat_kw("RANGE") {
             return Ok(None);
         }
         let (start, end) = if self.eat_kw("BETWEEN") {
-            let start = self.parse_frame_bound(by_rows)?;
+            let start = self.parse_frame_bound()?;
             self.expect_kw("AND")?;
-            (start, self.parse_frame_bound(by_rows)?)
+            (start, self.parse_frame_bound()?)
         } else {
-            (self.parse_frame_bound(by_rows)?, FrameBound::CurrentRow)
+            (self.parse_frame_bound()?, FrameBound::CurrentRow)
         };
         let order = |b: &FrameBound| match b {
             FrameBound::UnboundedPreceding => 0,
@@ -2967,17 +3549,31 @@ impl Parser {
                 message: "window frame ends before it starts".into(),
             });
         }
-        if self.is_kw("EXCLUDE") {
-            return Err(SqlError::feature_not_supported("EXCLUDE in a window frame"));
+        let mut exclude = FrameExclusion::NoOthers;
+        if self.eat_kw("EXCLUDE") {
+            exclude = if self.eat_kw("GROUP") {
+                FrameExclusion::Group
+            } else if self.eat_kw("TIES") {
+                FrameExclusion::Ties
+            } else if self.eat_kw("CURRENT") {
+                self.expect_kw("ROW")?;
+                FrameExclusion::CurrentRow
+            } else {
+                self.expect_kw("NO")?;
+                self.expect_kw("OTHERS")?;
+                FrameExclusion::NoOthers
+            };
         }
         Ok(Some(Box::new(WindowFrame {
             by_rows,
+            by_groups,
             start,
             end,
+            exclude,
         })))
     }
 
-    fn parse_frame_bound(&mut self, by_rows: bool) -> SqlResult<FrameBound> {
+    fn parse_frame_bound(&mut self) -> SqlResult<FrameBound> {
         if self.eat_kw("CURRENT") {
             self.expect_kw("ROW")?;
             return Ok(FrameBound::CurrentRow);
@@ -2989,11 +3585,6 @@ impl Parser {
             self.expect_kw("FOLLOWING")?;
             return Ok(FrameBound::UnboundedFollowing);
         }
-        if !by_rows {
-            return Err(SqlError::feature_not_supported(
-                "RANGE with an offset in a window frame",
-            ));
-        }
         let offset = Box::new(self.parse_expr()?);
         if self.eat_kw("PRECEDING") {
             return Ok(FrameBound::Preceding(offset));
@@ -3002,18 +3593,29 @@ impl Parser {
         Ok(FrameBound::Following(offset))
     }
 
-    fn parse_function_call(&mut self, name: String) -> SqlResult<Expr> {
+    fn parse_function_call(&mut self, mut name: String) -> SqlResult<Expr> {
+        let mut first = match self.parse_keyword_call(&name)? {
+            KeywordCall::Done(e) => return Ok(e),
+            KeywordCall::Ordinary(first) => first,
+        };
+        if name == "trim" {
+            name = "btrim".into();
+        }
         let mut distinct = false;
         let mut args = Vec::new();
         let mut order_by = Vec::new();
-        if !self.eat(&Token::RParen) {
-            if self.eat_kw("DISTINCT") {
+        if first.is_some() || !self.eat(&Token::RParen) {
+            if first.is_some() {
+                // Nothing can stand before it.
+            } else if self.eat_kw("DISTINCT") {
                 distinct = true;
             } else {
                 let _ = self.eat_kw("ALL");
             }
             loop {
-                if self.eat(&Token::Star) {
+                if let Some(e) = first.take() {
+                    args.push(e);
+                } else if self.eat(&Token::Star) {
                     args.push(Expr::Wildcard);
                 } else {
                     args.push(self.parse_expr()?);
@@ -3040,32 +3642,18 @@ impl Parser {
             None
         };
 
-        let over = if self.eat_kw("OVER") {
-            self.expect(&Token::LParen)?;
-            let mut partition_by = Vec::new();
-            let mut win_order_by = Vec::new();
-            if self.eat_kw("PARTITION") {
-                self.expect_kw("BY")?;
-                loop {
-                    partition_by.push(self.parse_expr()?);
-                    if !self.eat(&Token::Comma) {
-                        break;
-                    }
-                }
-            }
-            if self.eat_kw("ORDER") {
-                self.expect_kw("BY")?;
-                win_order_by = self.parse_order_by_list()?;
-            }
-            let frame = self.parse_window_frame()?;
-            self.expect(&Token::RParen)?;
-            Some(WindowSpec {
-                partition_by,
-                order_by: win_order_by,
-                frame,
-            })
-        } else {
+        let over = if !self.eat_kw("OVER") {
             None
+        } else if self.eat(&Token::LParen) {
+            Some(self.parse_window_spec()?)
+        } else {
+            self.named_windows = true;
+            Some(WindowSpec {
+                name: Some(self.parse_ident()?),
+                partition_by: Vec::new(),
+                order_by: Vec::new(),
+                frame: None,
+            })
         };
 
         Ok(Expr::Function {

@@ -1,0 +1,72 @@
+CREATE TABLE t(id int, n numeric, f float8, r real, s smallint);
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO t VALUES (1, 1.50, 2.5, 0.1, 3);
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT nullif(1, 1.0), nullif(id, 2.5), nullif(id, f), nullif(n, f), nullif(r, f), nullif(s, id), nullif(id, s) FROM t;
+=> {"affected":1,"names":["nullif","nullif","nullif","nullif","nullif","nullif","nullif"],"rows":[[null,"1","1","1.5","0.1","3","1"]],"types":[1700,1700,701,701,700,21,23]}
+SELECT nullif('1 mon'::interval, '30 days'), nullif('2024-01-01'::date, '2024-01-01 00:00:00'::timestamp);
+=> {"affected":1,"names":["nullif","nullif"],"rows":[[null,null]],"types":[1186,1082]}
+SELECT '1'::jsonb -> 0, '1'::jsonb ->> -1, '1'::jsonb -> 1, '"a"'::jsonb ->> 0, 'null'::jsonb -> 0, 'null'::jsonb ->> 0, ('1'::jsonb)[0], '1'::jsonb #> '{0}', '1'::jsonb #> '{}', '{"a":1}'::jsonb -> 0;
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?","jsonb","?column?","?column?","?column?"],"rows":[["1","1",null,"a","null",null,null,null,"1",null]],"types":[3802,25,3802,25,3802,25,3802,3802,3802,3802]}
+SELECT v.* FROM (SELECT id, ARRAY[id] FROM t) q(x, a) CROSS JOIN LATERAL (VALUES (CASE q.x WHEN 0 THEN NULL::int[] ELSE q.a END)) v(a);
+=> {"affected":1,"names":["a"],"rows":[["{1}"]],"types":[1007]}
+SELECT (SELECT t.n / 2), (SELECT t.id / 2), (SELECT t.id / 2.0), (SELECT pg_typeof(t.s)), (SELECT coalesce(NULL, t.id)) FROM t;
+=> {"affected":1,"names":["?column?","?column?","?column?","pg_typeof","coalesce"],"rows":[["0.75000000000000000000","0","0.50000000000000000000","smallint","1"]],"types":[1700,23,1700,2206,23]}
+SELECT * FROM (SELECT 1 AS a) x JOIN (SELECT 1 AS a, 2 AS b) y USING (a);
+=> {"affected":1,"names":["a","b"],"rows":[["1","2"]],"types":[23,23]}
+SELECT id, count(*) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW), sum(id) OVER (ORDER BY id / 3 GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP), array_agg(id) OVER (ORDER BY id / 3 RANGE UNBOUNDED PRECEDING EXCLUDE TIES), last_value(id) OVER (ORDER BY id / 3 RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP), nth_value(id, 2) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW) FROM generate_series(1, 9) g(id);
+=> {"affected":9,"names":["id","count","sum","array_agg","last_value","nth_value"],"rows":[["1","1","12","{1}","9","3"],["2","2","12","{2}","9","3"],["3","2","24","{1,2,3}","9","2"],["4","2","24","{1,2,4}","9","3"],["5","2","24","{1,2,5}","9","4"],["6","2","21","{1,2,3,4,5,6}","9","5"],["7","2","21","{1,2,3,4,5,7}","9","6"],["8","2","21","{1,2,3,4,5,8}","9","7"],["9","1","21","{1,2,3,4,5,6,7,8,9}","8","8"]],"types":[23,20,20,1007,23,23]}
+SELECT ((SELECT 1) UNION (SELECT 2) ORDER BY 1 LIMIT 1), ((SELECT 1) + 1), 1 IN ((SELECT 1)), 1 IN ((SELECT 1) UNION (SELECT 2)), EXISTS ((SELECT 1) EXCEPT (SELECT 1));
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","exists"],"rows":[["1","2","t","t","f"]],"types":[23,23,16,16,16]}
+SELECT * FROM ((SELECT 1 AS a) UNION ALL (SELECT 2) ORDER BY 1 DESC) q;
+=> {"affected":2,"names":["a"],"rows":[["2"],["1"]],"types":[23]}
+SELECT * FROM ((SELECT 1 AS a) q CROSS JOIN (SELECT 2 AS b) r);
+=> {"affected":1,"names":["a","b"],"rows":[["1","2"]],"types":[23,23]}
+SELECT (id * id) FROM t GROUP BY 1 ORDER BY 1;
+=> {"affected":1,"names":["?column?"],"rows":[["1"]],"types":[23]}
+SELECT -id, count(*) FROM t GROUP BY 1 HAVING count(*) > 0 ORDER BY 1 DESC, 2;
+=> {"affected":1,"names":["?column?","count"],"rows":[["-1","1"]],"types":[23,20]}
+SELECT '[]'::jsonb < 'null'::jsonb, '[[]]'::jsonb < '[null]'::jsonb, '[]'::jsonb < '{}'::jsonb, '1'::jsonb < '[]'::jsonb;
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?"],"rows":[["t","f","t","f"]],"types":[16,16,16,16]}
+SELECT array_cat(NULL::int[], NULL), array_cat(NULL, '{1}'::int[]), array_cat('{1}'::int[], NULL), array_cat('{}'::int[], '{}'), array_cat('{1}'::int[], '{NULL}');
+=> {"affected":1,"names":["array_cat","array_cat","array_cat","array_cat","array_cat"],"rows":[[null,"{1}","{1}","{}","{1,NULL}"]],"types":[1007,1007,1007,1007,1007]}
+SELECT 'abc'::varchar(2), 'abc'::text::varchar(2);
+=> {"affected":1,"names":["varchar","varchar"],"rows":[["ab","ab"]],"types":[1043,1043]}
+CREATE TABLE p(id int PRIMARY KEY);
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE c(id int PRIMARY KEY, a int REFERENCES p ON DELETE RESTRICT, b int REFERENCES p);
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO p VALUES (1), (2);
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+INSERT INTO c VALUES (1, 1, 2);
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+DELETE FROM p WHERE id = 1;
+=> {"error":"23001"}
+DELETE FROM p WHERE id = 2;
+=> {"error":"23503"}
+UPDATE p SET id = 3 WHERE id = 1;
+=> {"error":"23503"}
+INSERT INTO c VALUES (2, 5, 1);
+=> {"error":"23503"}
+CREATE TABLE narrow (a int, b int DEFAULT 7, c text);
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO narrow SELECT i FROM generate_series(1, 20) i;
+=> {"affected":20,"names":[],"rows":[],"types":[]}
+INSERT INTO narrow VALUES (30), (31);
+=> {"affected":2,"names":[],"rows":[],"types":[]}
+INSERT INTO narrow VALUES (40, 41);
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+INSERT INTO narrow VALUES (1, 2, 'x', 4);
+=> {"error":"42601"}
+INSERT INTO narrow VALUES (1, 2), (3);
+=> {"error":"42601"}
+INSERT INTO narrow (a, b) VALUES (1);
+=> {"error":"42601"}
+INSERT INTO narrow (a) SELECT 1, 2;
+=> {"error":"42601"}
+INSERT INTO narrow SELECT 1, 2, 'x', 4 WHERE false;
+=> {"error":"42601"}
+SELECT count(*), sum(a), sum(b), count(c) FROM narrow;
+=> {"affected":1,"names":["count","sum","sum","count"],"rows":[["23","311","195","0"]],"types":[20,20,20,20]}
+SELECT pg_try_advisory_lock(NULL), pg_try_advisory_lock(1, NULL), pg_advisory_unlock(NULL), pg_try_advisory_lock(5), pg_advisory_unlock(5);
+=> {"affected":1,"names":["pg_try_advisory_lock","pg_try_advisory_lock","pg_advisory_unlock","pg_try_advisory_lock","pg_advisory_unlock"],"rows":[[null,null,null,"t","t"]],"types":[16,16,16,16,16]}

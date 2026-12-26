@@ -166,12 +166,12 @@ async fn errors_outside_the_executor_abort_the_transaction() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn negative_parameter_count_does_not_kill_the_connection() {
+async fn a_huge_parameter_count_does_not_kill_the_connection() {
     let srv = start().await;
     let mut c = Raw::connect(srv.port).await;
     c.send(b'P', b"\0SELECT 1\0\xff\xff").await;
     c.send(b'S', b"").await;
-    assert_eq!(c.ready().await, (None, b'I'));
+    assert_eq!(c.ready().await, (Some("08P01".into()), b'I'));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -435,7 +435,7 @@ async fn binary_infinity_is_out_of_range() {
         let bind = [&b"\0\0\0\x01\0\x01\0\x01"[..], &len, val, b"\0\0"].concat();
         c.send(b'B', &bind).await;
         c.send(b'S', b"").await;
-        assert_eq!(c.ready().await, (Some("22003".into()), b'I'), "{ty}");
+        assert_eq!(c.ready().await, (Some("22008".into()), b'I'), "{ty}");
     }
 }
 
@@ -518,6 +518,116 @@ async fn joins_with_using_are_described_like_their_rows() {
     let columns = body(b'T');
     assert_eq!(columns[..5], *b"\0\x03id\0");
     assert_eq!(body(b'D')[..], *b"\0\x03\0\0\0\x011\0\0\0\x015\0\0\0\x01x");
+}
+
+/// Accepts any certificate.
+#[derive(Debug)]
+struct Trusting(rustls::crypto::CryptoProvider);
+
+impl rustls::client::danger::ServerCertVerifier for Trusting {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// The end of a large answer stayed in the TLS buffers if the client was slow to read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_tls_client_gets_the_whole_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    let made = std::process::Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=kvist",
+        ])
+        .args([
+            "-keyout".as_ref(),
+            key.as_os_str(),
+            "-out".as_ref(),
+            cert.as_os_str(),
+        ])
+        .output()
+        .expect("openssl");
+    assert!(made.status.success());
+    let tls = kvist_wire::load_tls_acceptor(&cert, &key).unwrap();
+    let srv = start_with(|s| s.with_tls(tls)).await;
+
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider.clone()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Trusting(provider)))
+        .with_no_client_auth();
+    let mut tcp = send_untyped(srv.port, 80_877_103, b"").await;
+    assert_eq!(tcp.read_u8().await.unwrap(), b'S');
+    let name = "kvist".try_into().unwrap();
+    let mut c = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await
+        .unwrap();
+    let hello = [&b"\0\0\0\x17\0\x03\0\0user\0postgres\0\0"[..], b"Q"].concat();
+    c.write_all(&hello).await.unwrap();
+    let sql = format!(
+        "SELECT '{}' FROM generate_series(1, 5000)\0",
+        "x".repeat(1000)
+    );
+    c.write_all(&(sql.len() as i32 + 4).to_be_bytes())
+        .await
+        .unwrap();
+    c.write_all(sql.as_bytes()).await.unwrap();
+    c.flush().await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut ready = 0;
+    while ready < 2 {
+        let read = async {
+            let kind = c.read_u8().await?;
+            let len = c.read_i32().await?;
+            let mut body = vec![0; len as usize - 4];
+            c.read_exact(&mut body).await?;
+            std::io::Result::Ok(kind)
+        };
+        let kind = tokio::time::timeout(Duration::from_secs(5), read).await;
+        ready += i32::from(kind.expect("the rest of the answer").unwrap() == b'Z');
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

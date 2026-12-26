@@ -1,0 +1,118 @@
+SELECT '2024-01-31'::date + 1, '2024-01-31'::date - 1, '2024-03-01'::date - '2024-02-01'::date, '2024-01-31'::date + '1 month'::interval
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?"],"rows":[["2024-02-01","2024-01-30","29","2024-02-29 00:00:00"]],"types":[1082,1082,23,1114]}
+SELECT '2024-01-31'::timestamp + '1 month'::interval, '2024-03-31'::timestamp - '1 month'::interval, '2024-02-29'::timestamp + '1 year'::interval
+=> {"affected":1,"names":["?column?","?column?","?column?"],"rows":[["2024-02-29 00:00:00","2024-02-29 00:00:00","2025-02-28 00:00:00"]],"types":[1114,1114,1114]}
+SELECT '2024-03-01 12:00'::timestamp - '2024-02-01 13:30'::timestamp, '2024-01-01'::timestamp - '2025-01-01'::timestamp
+=> {"affected":1,"names":["?column?","?column?"],"rows":[["28 days 22:30:00","-366 days"]],"types":[1186,1186]}
+SELECT '2024-02-30'::date
+=> {"error":"22008"}
+SELECT '2024-13-01'::date
+=> {"error":"22008"}
+SELECT '2023-02-29'::date
+=> {"error":"22008"}
+SELECT '2024-01-01 25:00:00'::timestamp
+=> {"error":"22008"}
+SELECT '2024-01-01 24:00:00'::timestamp
+=> {"affected":1,"names":["timestamp"],"rows":[["2024-01-02 00:00:00"]],"types":[1114]}
+SELECT '0044-03-15 BC'::date, '10000-01-01'::date, '0001-01-01'::date - 1
+=> {"affected":1,"names":["date","date","?column?"],"rows":[["0044-03-15 BC","10000-01-01","0001-12-31 BC"]],"types":[1082,1082,1082]}
+SELECT '2024-01-01 10:00:00.5'::timestamp, '2024-01-01 10:00:00.123456789'::timestamp, '2024-01-01 10:00'::timestamp, '2024-01-01T10:00:00'::timestamp, '2024-01-01T10:00:00Z'::timestamp
+=> {"affected":1,"names":["timestamp","timestamp","timestamp","timestamp","timestamp"],"rows":[["2024-01-01 10:00:00.5","2024-01-01 10:00:00.123457","2024-01-01 10:00:00","2024-01-01 10:00:00","2024-01-01 10:00:00"]],"types":[1114,1114,1114,1114,1114]}
+SELECT '2024-01-01 10:00:00+02'::timestamptz, '2024-01-01 10:00:00-05:30'::timestamptz, '2024-01-01'::timestamptz, '2024-01-01 10:00:00+02'::timestamp
+=> {"affected":1,"names":["timestamptz","timestamptz","timestamptz","timestamp"],"rows":[["2024-01-01 08:00:00+00","2024-01-01 15:30:00+00","2024-01-01 00:00:00+00","2024-01-01 10:00:00"]],"types":[1184,1184,1184,1114]}
+SELECT extract(year from '2024-03-15'::date), extract(month from '2024-03-15 10:11:12.5'::timestamp), extract(second from '2024-03-15 10:11:12.5'::timestamp), extract(epoch from '2024-03-15'::timestamp), extract(dow from '2024-03-15'::date), extract(doy from '2024-03-15'::date), extract(week from '2024-03-15'::date), extract(quarter from '2024-03-15'::date), extract(isodow from '2024-03-17'::date), extract(isoyear from '2024-12-30'::date)
+=> {"affected":1,"names":["extract","extract","extract","extract","extract","extract","extract","extract","extract","extract"],"rows":[["2024","3","12.500000","1710460800.000000","5","75","11","1","7","2025"]],"types":[1700,1700,1700,1700,1700,1700,1700,1700,1700,1700]}
+SELECT extract(epoch from '1 day 2 hours'::interval), extract(day from '40 days 30 hours'::interval), extract(month from '14 months'::interval), extract(year from '14 months'::interval), extract(milliseconds from '2024-03-15 10:11:12.5'::timestamp), extract(century from '2024-03-15'::date), extract(decade from '2024-03-15'::date), extract(microseconds from '1.5 seconds'::interval)
+=> {"affected":1,"names":["extract","extract","extract","extract","extract","extract","extract","extract"],"rows":[["93600.000000","40","2","1","12500.000","21","202","1500000"]],"types":[1700,1700,1700,1700,1700,1700,1700,1700]}
+SELECT date_part('year', '2024-03-15'::date), date_part('hour', '2024-03-15 10:11:12.5'::timestamp), date_part('epoch', '1 hour'::interval)
+=> {"affected":1,"names":["date_part","date_part","date_part"],"rows":[["2024","10","3600"]],"types":[701,701,701]}
+SELECT date_trunc('month', '2024-03-15 10:11:12'::timestamp), date_trunc('week', '2024-03-15 10:11:12'::timestamp), date_trunc('quarter', '2024-05-15'::timestamp), date_trunc('hour', '2024-03-15 10:11:12'::timestamp), date_trunc('year', '2024-03-15'::date), date_trunc('decade', '2024-03-15'::timestamp), date_trunc('day', '2 days 5 hours'::interval)
+=> {"affected":1,"names":["date_trunc","date_trunc","date_trunc","date_trunc","date_trunc","date_trunc","date_trunc"],"rows":[["2024-03-01 00:00:00","2024-03-11 00:00:00","2024-04-01 00:00:00","2024-03-15 10:00:00","2024-01-01 00:00:00+00","2020-01-01 00:00:00","2 days"]],"types":[1114,1114,1114,1114,1184,1114,1186]}
+SELECT '1 day'::interval, '25 hours'::interval, '1 day 25 hours'::interval, '90 minutes'::interval, '1.5 days'::interval, '1.5 months'::interval, '-1 day +2 hours'::interval, '1 week'::interval, '1 year 2 months 3 days 4 hours 5 minutes 6.789 seconds'::interval
+=> {"affected":1,"names":["interval","interval","interval","interval","interval","interval","interval","interval","interval"],"rows":[["1 day","25:00:00","1 day 25:00:00","01:30:00","1 day 12:00:00","1 mon 15 days","-1 days +02:00:00","7 days","1 year 2 mons 3 days 04:05:06.789"]],"types":[1186,1186,1186,1186,1186,1186,1186,1186,1186]}
+SELECT '1 day'::interval = '24 hours'::interval, '1 month'::interval = '30 days'::interval, '1 day'::interval < '25 hours'::interval, '1 month'::interval > '29 days'::interval
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?"],"rows":[["t","t","t","t"]],"types":[16,16,16,16]}
+SELECT '1 day'::interval * 2, '1 day'::interval * 1.5, '1 day'::interval / 2, '1 month'::interval / 2, '1 day'::interval + '1 hour'::interval, -'1 day 1 hour'::interval, '1 month'::interval * 0.5, 2 * '1 hour'::interval, '7 days'::interval / 3
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["2 days","1 day 12:00:00","12:00:00","15 days","1 day 01:00:00","-1 days -01:00:00","15 days","02:00:00","2 days 08:00:00"]],"types":[1186,1186,1186,1186,1186,1186,1186,1186,1186]}
+SELECT '1 day'::interval / 0
+=> {"error":"22012"}
+SELECT '2024-01-01'::date < '2024-01-02'::timestamp, '2024-01-01'::date = '2024-01-01 00:00'::timestamp, '2024-01-01'::date BETWEEN '2023-12-31' AND '2024-01-01'
+=> {"affected":1,"names":["?column?","?column?","?column?"],"rows":[["t","t","t"]],"types":[16,16,16]}
+SELECT '{"a":1}'::jsonb -> 'a', '{"a":1}'::jsonb ->> 'a', '{"a":"x"}'::jsonb -> 'a', '{"a":"x"}'::jsonb ->> 'a', '{"a":null}'::jsonb -> 'a', '{"a":null}'::jsonb ->> 'a', '{"a":1}'::jsonb -> 'z'
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["1","1","\"x\"","x","null",null,null]],"types":[3802,25,3802,25,3802,25,3802]}
+SELECT '[1,2,3]'::jsonb -> 0, '[1,2,3]'::jsonb -> -1, '[1,2,3]'::jsonb -> 5, '[1,2,3]'::jsonb ->> 1, '{"a":[1,{"b":2}]}'::jsonb #> '{a,1,b}', '{"a":[1,{"b":2}]}'::jsonb #>> '{a,1}', '{"1":2}'::jsonb -> '1'
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["1","3",null,"2","2","{\"b\": 2}","2"]],"types":[3802,3802,3802,25,3802,25,3802]}
+SELECT '{bad'::jsonb
+=> {"error":"22P02"}
+SELECT '{"a":1,"b":2}'::jsonb @> '{"a":1}', '{"a":[1,2,3]}'::jsonb @> '{"a":[1]}', '[1,2]'::jsonb @> '1', '{"a":{"b":1}}'::jsonb @> '{"a":{}}', '[1,2]'::jsonb <@ '[1,2,3]', '1'::jsonb @> '1.0'
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["t","t","t","t","t","t"]],"types":[16,16,16,16,16,16]}
+SELECT '{"a":1}'::jsonb ? 'a', '{"a":1}'::jsonb ?| ARRAY['z','a'], '{"a":1}'::jsonb ?& ARRAY['z','a'], '["a"]'::jsonb ? 'a', '"a"'::jsonb ? 'a'
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?"],"rows":[["t","t","f","t","t"]],"types":[16,16,16,16,16]}
+SELECT '{"a":1}'::jsonb || '{"b":2}', '{"a":1}'::jsonb || '{"a":2}', '[1]'::jsonb || '[2]', '[1]'::jsonb || '2', '{"a":1}'::jsonb || '[1]', '1'::jsonb || '2'
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["{\"a\": 1, \"b\": 2}","{\"a\": 2}","[1, 2]","[1, 2]","[{\"a\": 1}, 1]","[1, 2]"]],"types":[3802,3802,3802,3802,3802,3802]}
+SELECT '{"a":1,"b":2}'::jsonb = '{"b":2,"a":1}'::jsonb, '1'::jsonb = '1.0'::jsonb, '[1,2]'::jsonb < '[1,3]'::jsonb, '{"a":1}'::jsonb > '[1]'::jsonb, '"a"'::jsonb < '1'::jsonb, 'null'::jsonb < '"a"'::jsonb
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?","?column?","?column?"],"rows":[["t","t","t","t","t","t"]],"types":[16,16,16,16,16,16]}
+SELECT jsonb_typeof('1'), jsonb_typeof('null'), jsonb_typeof('"a"'), jsonb_typeof('[]'), jsonb_typeof('{}'), jsonb_typeof('true'), jsonb_typeof(NULL)
+=> {"affected":1,"names":["jsonb_typeof","jsonb_typeof","jsonb_typeof","jsonb_typeof","jsonb_typeof","jsonb_typeof","jsonb_typeof"],"rows":[["number","null","string","array","object","boolean",null]],"types":[25,25,25,25,25,25,25]}
+SELECT jsonb_array_length('{}')
+=> {"error":"22023"}
+SELECT ('{"a":5}'::jsonb ->> 'a')::int + 1, ('{"a":5}'::jsonb -> 'a')::int, ('{"a":true}'::jsonb -> 'a')::bool, ('{"a":"x"}'::jsonb -> 'a')::text
+=> {"affected":1,"names":["?column?","int4","bool","text"],"rows":[["6","5","t","\"x\""]],"types":[23,23,16,25]}
+SELECT '\x616263'::bytea, 'abc'::bytea, '\x'::bytea, length('\x6162'::bytea), '\x01'::bytea || '\x02'::bytea, '\x01'::bytea < '\x02'::bytea
+=> {"affected":1,"names":["bytea","bytea","bytea","length","?column?","?column?"],"rows":[["\\x616263","\\x616263","\\x","2","\\x0102","t"]],"types":[17,17,17,23,17,16]}
+SELECT 'xyz'::uuid
+=> {"error":"22P02"}
+SELECT 'a' 'b'
+=> {"error":"42601"}
+SELECT 1 AS "Weird Name", 2 AS select
+=> {"affected":1,"names":["Weird Name","select"],"rows":[["1","2"]],"types":[23,23]}
+SELECT pg_typeof(1 + 1.5), pg_typeof(1::int + 1::float8), pg_typeof(1.5::numeric + 1::float8), pg_typeof(sum(1)), pg_typeof(sum(1::bigint)), pg_typeof(avg(1)), pg_typeof(count(*)), pg_typeof(1/2), pg_typeof(ARRAY[1]), pg_typeof('2024-01-01'::date + 1), pg_typeof('2024-01-01'::date + '1 day'::interval)
+=> {"affected":1,"names":["pg_typeof","pg_typeof","pg_typeof","pg_typeof","pg_typeof","pg_typeof","pg_typeof","pg_typeof","pg_typeof","pg_typeof","pg_typeof"],"rows":[["numeric","double precision","double precision","bigint","numeric","numeric","bigint","integer","integer[]","date","timestamp without time zone"]],"types":[2206,2206,2206,2206,2206,2206,2206,2206,2206,2206,2206]}
+SELECT 1 /* c /* nested */ */ + 1 -- x
+=> {"affected":1,"names":["?column?"],"rows":[["2"]],"types":[23]}
+SELECT
+=> {"affected":1,"names":[],"rows":[[]],"types":[]}
+SELECT 1,
+=> {"error":"42601"}
+SELEC 1
+=> {"error":"42601"}
+SELECT * FROM nope
+=> {"error":"42P01"}
+SELECT nope
+=> {"error":"42703"}
+SELECT 1 WHERE false
+=> {"affected":0,"names":["?column?"],"rows":[],"types":[23]}
+SELECT 1 WHERE NULL
+=> {"affected":0,"names":["?column?"],"rows":[],"types":[23]}
+SELECT 1 WHERE 1
+=> {"error":"42804"}
+SELECT 'a'::text WHERE 'x' = 'x'
+=> {"affected":1,"names":["text"],"rows":[["a"]],"types":[25]}
+SELECT count(*)
+=> {"affected":1,"names":["count"],"rows":[["1"]],"types":[20]}
+SELECT sum(1), max('a')
+=> {"affected":1,"names":["sum","max"],"rows":[["1","a"]],"types":[20,25]}
+SELECT max(1) + 1, max(1) FILTER (WHERE false)
+=> {"affected":1,"names":["?column?","max"],"rows":[["2",null]],"types":[23,23]}
+SELECT x FROM (SELECT 1 AS x) q GROUP BY 1
+=> {"affected":1,"names":["x"],"rows":[["1"]],"types":[23]}
+SELECT x + 1 AS y FROM (SELECT 1 AS x) q ORDER BY y + 1
+=> {"error":"42703"}
+SELECT x AS y FROM (SELECT 1 AS x) q WHERE y = 1
+=> {"error":"42703"}
+SELECT x FROM (VALUES (3), (1), (2)) q(x) ORDER BY -x
+=> {"affected":3,"names":["x"],"rows":[["3"],["2"],["1"]],"types":[23]}
+SELECT x FROM (VALUES (3), (1), (2)) q(x) ORDER BY 2
+=> {"error":"42P10"}
+SELECT DISTINCT x FROM (VALUES (3), (1), (3)) q(x) ORDER BY x DESC LIMIT 1
+=> {"affected":1,"names":["x"],"rows":[["3"]],"types":[23]}
+SELECT exists(SELECT 1), NOT exists(SELECT 1 WHERE false)
+=> {"affected":1,"names":["exists","?column?"],"rows":[["t","t"]],"types":[16,16]}
+SELECT ARRAY(SELECT x FROM (VALUES (2), (1)) q(x) ORDER BY x), ARRAY(SELECT 1 WHERE false)
+=> {"affected":1,"names":["array","array"],"rows":[["{1,2}","{}"]],"types":[1007,1007]}
+SELECT count(*) FROM (SELECT 1 UNION ALL SELECT 1) q, (SELECT 2) r
+=> {"affected":1,"names":["count"],"rows":[["2"]],"types":[20]}
+SELECT q.* FROM (SELECT 1 AS a, 2 AS b) q
+=> {"affected":1,"names":["a","b"],"rows":[["1","2"]],"types":[23,23]}
+SELECT to_jsonb(q) FROM (SELECT 1 AS a, 'b c' AS b) q
+=> {"affected":1,"names":["to_jsonb"],"rows":[["{\"a\": 1, \"b\": \"b c\"}"]],"types":[3802]}
