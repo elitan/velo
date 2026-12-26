@@ -4659,10 +4659,8 @@ impl Session {
         let Ok(group_by) = resolve_group_by(sel, &col_bindings) else {
             return Ok(None);
         };
-        if (Grouping::new(&group_by, &col_bindings))
-            .check_output(&sel.projection)
-            .is_err()
-        {
+        let grouping = Grouping::new(&group_by, &col_bindings);
+        if grouping.check_output(&sel.projection).is_err() {
             return Ok(None);
         }
 
@@ -4719,6 +4717,10 @@ impl Session {
         }
         for ac in agg_args_c.iter().flatten() {
             ac.mark_cols(&mut mask);
+        }
+        // The select list sees the first row of each group.
+        if !group_by.is_empty() && grouping.may_use_whole_row(&sel.projection) {
+            mask.fill(true);
         }
 
         let interrupt = &*self.interrupt;

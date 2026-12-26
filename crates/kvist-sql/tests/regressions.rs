@@ -24,6 +24,128 @@ fn projection_can_skip_any_column_type() {
     assert_eq!(q(&mut s, "SELECT max(name) FROM t"), "bob");
 }
 
+/// The columns that a group may use besides those in `GROUP BY` and in aggregates.
+#[test]
+fn grouped_queries_can_use_the_other_columns_of_a_group() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, g INT, name TEXT);
+         CREATE TABLE u (k INT, v INT);
+         INSERT INTO t VALUES (1, 10, 'a'), (2, 20, 'b'), (3, NULL, 'c');
+         INSERT INTO u VALUES (10, 90), (10, 100), (20, 200);
+         CREATE TABLE big (id INT PRIMARY KEY, a INT, b TEXT);
+         INSERT INTO big SELECT i, i % 7, 'text ' || i FROM generate_series(1, 3000) i",
+    );
+    let head = q(&mut s, "SELECT kvist_current_commit()");
+    let max = "(SELECT max(v) FROM u WHERE u.k = t.g)";
+    let queries = [
+        (
+            format!("SELECT id, {max} FROM t GROUP BY id"),
+            "1|100;2|200;3|NULL",
+        ),
+        (
+            format!("SELECT id, count(*), coalesce((SELECT {max} + 1), 0) FROM t GROUP BY id"),
+            "1|1|101;2|1|201;3|1|0",
+        ),
+        (
+            "SELECT id, EXISTS (SELECT 1 FROM u WHERE u.k = t.g) FROM t GROUP BY id".into(),
+            "1|t;2|t;3|f",
+        ),
+        (
+            "SELECT id, 200 IN (SELECT v FROM u WHERE u.k = t.g) FROM t GROUP BY id".into(),
+            "1|f;2|t;3|f",
+        ),
+        (
+            "SELECT id, 200 = ANY (SELECT v FROM u WHERE u.k = t.g) FROM t GROUP BY id".into(),
+            "1|f;2|t;3|f",
+        ),
+        (
+            "SELECT id, t.g IN (SELECT k FROM u) FROM t GROUP BY id".into(),
+            "1|t;2|t;3|NULL",
+        ),
+        (
+            "SELECT to_jsonb(t) FROM t GROUP BY id".into(),
+            "{\"g\": 10, \"id\": 1, \"name\": \"a\"};\
+             {\"g\": 20, \"id\": 2, \"name\": \"b\"};\
+             {\"g\": null, \"id\": 3, \"name\": \"c\"}",
+        ),
+        (
+            "SELECT count(*), to_jsonb(x) ->> 'name' FROM t x GROUP BY x.id".into(),
+            "1|a;1|b;1|c",
+        ),
+        (
+            format!("SELECT id FROM t GROUP BY id HAVING {max} > 100"),
+            "2",
+        ),
+        (
+            "SELECT id FROM t GROUP BY id HAVING to_jsonb(t) ->> 'name' = 'c'".into(),
+            "3",
+        ),
+        (
+            format!("SELECT id FROM t GROUP BY id ORDER BY {max} DESC NULLS LAST"),
+            "2;1;3",
+        ),
+        (
+            "SELECT id FROM t GROUP BY id ORDER BY to_jsonb(t) ->> 'name' DESC".into(),
+            "3;2;1",
+        ),
+        (
+            "SELECT id, name, g + 1 FROM t GROUP BY id ORDER BY name DESC".into(),
+            "3|c|NULL;2|b|21;1|a|11",
+        ),
+        (
+            "SELECT g + 1, (SELECT max(v) FROM u WHERE u.k + 1 = t.g + 1) FROM t GROUP BY g + 1"
+                .into(),
+            "11|100;21|200;NULL|NULL",
+        ),
+        (
+            format!("SELECT t.id, {max} FROM t JOIN u x ON x.k = t.g GROUP BY t.id ORDER BY 1"),
+            "1|100;2|200",
+        ),
+        (
+            "SELECT to_jsonb(t) ->> 'name' FROM t JOIN u x ON x.k = t.g GROUP BY t.id ORDER BY 1"
+                .into(),
+            "a;b",
+        ),
+        // These need no other columns.
+        (
+            "SELECT count(*), (SELECT count(*) FROM u) FROM t".into(),
+            "3|3",
+        ),
+        (
+            "SELECT id % 2, count(*) * 10 / (SELECT count(*) FROM t) FROM t GROUP BY 1".into(),
+            "1|6;0|3",
+        ),
+    ];
+    let rows = q(&mut s, "SELECT to_jsonb(big) FROM big ORDER BY id");
+    let mut failed = Vec::new();
+    for setup in [
+        "SELECT 1",
+        "BEGIN",
+        "BEGIN ISOLATION LEVEL SERIALIZABLE",
+        &format!("SET kvist.as_of_commit = {head}"),
+    ] {
+        let mut s = sess(&st);
+        run(&mut s, setup);
+        for (sql, want) in &queries {
+            let got = q(&mut s, sql);
+            if got != *want {
+                failed.push(format!("{setup}: {sql}: {got}"));
+            }
+        }
+        if q(
+            &mut s,
+            "SELECT to_jsonb(big) FROM big GROUP BY id ORDER BY id",
+        ) != rows
+        {
+            failed.push(format!("{setup}: big"));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 #[test]
 fn composite_index_leading_column_lookup() {
     let st = store();
