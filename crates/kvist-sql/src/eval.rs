@@ -396,6 +396,8 @@ fn check_comparable(op: &str, l: &Value, r: &Value) -> SqlResult<()> {
         Value::Array(_) => 8,
         Value::TsVector(_) => 9,
         Value::TsQuery(_) => 10,
+        Value::Spatial(s) if s.kind() == crate::geo::SpatialKind::Geometry => 11,
+        Value::Spatial(_) => 12,
     };
     match (class(l), class(r)) {
         (0, _) | (_, 0) => Ok(()),
@@ -1920,9 +1922,19 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                     return result;
                 }
             }
-            if crate::extensions::result_type(other).is_some() {
+            type Call = fn(&str, &[Value]) -> SqlResult<Value>;
+            let call: Option<Call> = if crate::extensions::result_type(other).is_some() {
+                Some(crate::extensions::call)
+            } else if crate::geo::functions::is_function(other) {
+                Some(crate::geo::functions::call)
+            } else if crate::encoding::result_type(other).is_some() {
+                Some(crate::encoding::call)
+            } else {
+                None
+            };
+            if let Some(call) = call {
                 let args: SqlResult<Vec<Value>> = args.iter().map(|a| eval_expr(a, env)).collect();
-                return crate::extensions::call(other, &args?);
+                return call(other, &args?);
             }
             if crate::executor::is_agg_name(other) {
                 // Aggregates are computed before anything else is, except for conditions.
@@ -2035,6 +2047,7 @@ pub fn value_to_json(v: Value) -> serde_json::Value {
         }
         Value::Text(s) => serde_json::Value::String(s),
         Value::Jsonb(j) => j,
+        Value::Spatial(s) => s.to_json(),
         Value::Array(items) => {
             serde_json::Value::Array(items.into_iter().map(value_to_json).collect())
         }

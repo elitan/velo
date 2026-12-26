@@ -107,7 +107,7 @@ Overloads, default and named arguments, `OUT`, `VARIADIC`, `STRICT` and `SETOF` 
 | `pgcrypto` | `digest`, `gen_random_bytes` and `gen_random_uuid` |
 | `rum` | Indexes on `TSVECTOR` columns, for `@@`. They are the same as `gin` indexes |
 | `uuid-ossp` | `uuid_generate_v4` |
-| `postgis` | Only the `CREATE EXTENSION` statement, not its functions and types |
+| `postgis` | [`GEOMETRY` and `GEOGRAPHY`](#geometry-and-geography) in two dimensions, with the most common functions |
 
 An index with a trigram class speeds up `LIKE`, `ILIKE`, `%`, `<%` and `<<%`:
 
@@ -118,6 +118,40 @@ CREATE INDEX docs_title ON docs USING gin (title gin_trgm_ops);
 SELECT id, title FROM docs WHERE title ILIKE '%branch%';
 SELECT id, title FROM docs WHERE title % 'instnt branchng' ORDER BY title <-> 'instnt branchng';
 ```
+
+## Geometry and geography
+
+Columns can be `GEOMETRY` or `GEOGRAPHY`, with or without a type and an SRID. Clients get EWKB, as from PostGIS:
+
+```sql
+CREATE TABLE markets (id INT PRIMARY KEY, boundary GEOMETRY(MultiPolygon, 4326));
+CREATE TABLE places (id INT PRIMARY KEY, location GEOGRAPHY(Point, 4326));
+CREATE INDEX markets_boundary ON markets USING gist (boundary);
+INSERT INTO markets VALUES (1, 'MULTIPOLYGON(((18 59, 19 59, 19 60, 18 60, 18 59)))');
+INSERT INTO places VALUES (1, 'POINT(18.0686 59.3293)');
+
+-- Which market is each place in?
+SELECT p.id, m.id
+FROM places p
+JOIN markets m ON ST_Covers(m.boundary, p.location::geometry);
+
+-- Places within 500 meters
+SELECT id
+FROM places
+WHERE ST_DWithin(location, ST_SetSRID(ST_MakePoint(18.07, 59.33), 4326)::geography, 500);
+```
+
+| Kind | Functions |
+|---|---|
+| Predicates | `ST_Covers`, `ST_CoveredBy`, `ST_Contains`, `ST_Within`, `ST_Intersects`, `ST_DWithin` |
+| Distance | `ST_Distance`: in the unit of the coordinates for `GEOMETRY`, in meters for `GEOGRAPHY` |
+| Input | `ST_MakePoint`, `ST_Point`, `ST_GeomFromText`, `ST_GeomFromEWKT`, `ST_GeomFromWKB`, `ST_GeomFromEWKB`, `ST_GeomFromGeoJSON`, `ST_GeogFromText` |
+| Output | `ST_AsText`, `ST_AsEWKT`, `ST_AsBinary`, `ST_AsEWKB`, `ST_AsGeoJSON`, `ST_X`, `ST_Y`, `ST_SRID`, `ST_SetSRID` |
+
+- `gist` indexes on these columns are accepted, but queries do not use them yet: they compare every row.
+- `GEOGRAPHY` is always SRID 4326. `ST_Covers` and `ST_CoveredBy` can only look for points in one; cast both sides to `GEOMETRY` for other shapes.
+- Z and M coordinates and curves are an error.
+- Optional arguments such as `use_spheroid` or the number of digits, the functions `geometry()` and `geography()`, and operators such as `<->` and `&&` are missing.
 
 ## Full-text and vector search
 

@@ -1234,3 +1234,29 @@ fn functions_do_not_change_tables_in_use() {
     run(&mut s, "SELECT pg_advisory_unlock(1)");
     assert_eq!(q(&mut sess(&st), "SELECT pg_try_advisory_lock(1)"), "t");
 }
+
+#[test]
+fn functions_with_shapes() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE EXTENSION postgis;
+         CREATE FUNCTION east(p geometry, by FLOAT8 DEFAULT 1) RETURNS geometry LANGUAGE sql AS
+         'SELECT ST_MakePoint(ST_X(p) + by, ST_Y(p))'",
+    );
+    let sql = "SELECT ST_AsText(east(ST_MakePoint(1, 2))), encode(decode('ff', 'hex'), 'hex')";
+    assert_eq!(q(&mut s, sql), "POINT(2 2)|ff");
+    let sql = "SELECT format_type(prorettype, NULL), pg_get_function_arguments(oid) FROM pg_proc
+               WHERE proname = 'east'";
+    assert_eq!(
+        q(&mut s, sql),
+        "geometry|p geometry, by double precision DEFAULT 1"
+    );
+    assert_eq!(
+        code(
+            &mut s,
+            "CREATE FUNCTION st_x(a INT) RETURNS INT LANGUAGE sql AS 'SELECT 1'"
+        ),
+        "0A000"
+    );
+}

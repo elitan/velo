@@ -663,6 +663,8 @@ pub enum IndexMethod {
     Gin,
     Bm25,
     Hnsw,
+    /// Over spatial types. It has no entries, and queries do not use it.
+    Gist,
 }
 
 #[derive(Debug, Clone)]

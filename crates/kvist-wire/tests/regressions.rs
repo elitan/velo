@@ -1892,3 +1892,51 @@ async fn wait_for_values(store: &KvistStore, want: &str) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+// ---- PostGIS types ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_spatial_values_are_ewkb() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    let setup = "CREATE TABLE g (a geometry(Point, 4326), b geography, c geometry[])";
+    assert_eq!(c.query(setup).await.0, None);
+    let point = |srid: u32| {
+        let head = [
+            &[1u8][..],
+            &0x2000_0001u32.to_le_bytes(),
+            &srid.to_le_bytes(),
+        ]
+        .concat();
+        [head, 1f64.to_le_bytes().into(), 2f64.to_le_bytes().into()].concat()
+    };
+    let field = |raw: &[u8]| [&(raw.len() as i32).to_be_bytes()[..], raw].concat();
+
+    let insert = b"\0INSERT INTO g VALUES ($1, $2, ARRAY[$1::geometry])\0\0\0";
+    // Both parameters and all results are binary.
+    let bind = |raw: &[u8]| {
+        let head = b"\0\0\0\x01\0\x01\0\x02";
+        [&head[..], &field(raw), &field(raw), b"\0\x01\0\x01"].concat()
+    };
+    for (raw, code) in [
+        (point(3857), Some("22023")),
+        (point(4326)[..9].to_vec(), Some("XX000")),
+        (point(4326), None),
+    ] {
+        c.send(b'P', insert).await;
+        c.send(b'B', &bind(&raw)).await;
+        c.send(b'E', b"\0\0\0\0\0").await;
+        assert_eq!(c.sync().await.0.as_deref(), code);
+    }
+
+    bind_and_execute(&mut c, "SELECT a, b, c FROM g", true).await;
+    c.send(b'S', b"").await;
+    let msgs = c.until(b'Z').await;
+    let rows: Vec<_> = msgs.iter().filter(|m| m.0 == b'D').collect();
+    let raw = field(&point(4326));
+    // One dimension, no NULLs, the OID of `geometry`, one item from index 1.
+    let header = [1i32, 0, 499_000, 1, 1].map(i32::to_be_bytes).concat();
+    let array = field(&[header, raw.clone()].concat());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, [&[0, 3][..], &raw, &raw, &array].concat());
+}
