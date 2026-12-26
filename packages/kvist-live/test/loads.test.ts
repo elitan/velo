@@ -32,10 +32,10 @@ describe("loadLimit", () => {
     expect(limits).toEqual([1, 1, 1, 1, 2, 3, 4, 8, 8]);
   });
 
-  it("follows `maxParallelLoads`, but always leaves one connection", () => {
-    expect(loadLimit(undefined, 6)).toBe(6);
+  it("follows `maxParallelLoads`, but always leaves two connections", () => {
+    expect(loadLimit(undefined, 6)).toBe(1);
     expect(loadLimit(10, 6)).toBe(6);
-    expect(loadLimit(5, 6)).toBe(4);
+    expect(loadLimit(5, 6)).toBe(3);
     expect(loadLimit(1, 6)).toBe(1);
     expect(loadLimit(10, 0)).toBe(1);
   });
@@ -54,21 +54,28 @@ describe("loadLimit", () => {
 });
 
 describe("LoadGate", () => {
-  it("never runs more than the limit, or than one per page", async () => {
+  it("leaves a connection free while a page runs extra queries", async () => {
     let seed = 7;
     const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
-    for (const limit of [1, 2, 4, 8]) {
-      const gate = new LoadGate(limit);
+    for (const [limit, poolSize] of [
+      [1, 2],
+      [2, 5],
+      [4, 10],
+      [8, 10],
+    ] as const) {
+      const gate = new LoadGate(limit, poolSize);
       let total = 0;
       const running = new Map<number, number>();
       const order: Record<number, number[]> = {};
       const jobs = Array.from({ length: 400 }, async (_, i) => {
         await Bun.sleep(random(40));
         const page = random(12);
-        await gate.run(page, async () => {
+        await gate.run(page, i, async () => {
           total += 1;
           running.set(page, (running.get(page) ?? 0) + 1);
-          if (total > limit) expect(total).toBe(running.size);
+          // More than one per page only up to the limit.
+          if (running.get(page)! > 1) expect(total).toBeLessThanOrEqual(limit);
+          if (total > poolSize - 1) expect(total).toBe(running.size);
           (order[page] ??= []).push(i);
           await Bun.sleep(random(4));
           total -= 1;
@@ -84,11 +91,12 @@ describe("LoadGate", () => {
   });
 
   it("lets a new page in before a busy page gets more", async () => {
-    const gate = new LoadGate(2);
+    // With a pool of 3, "new" has to leave the last connection free.
+    const gate = new LoadGate(2, 3);
     const started: string[] = [];
     const finish: Array<() => void> = [];
-    const add = (page: string) =>
-      gate.run(page, () => {
+    const add = (page: string, i: number) =>
+      gate.run(page, i, () => {
         started.push(page);
         return new Promise<void>((resolve) => finish.push(resolve));
       });
@@ -109,7 +117,7 @@ describe("LoadGate", () => {
 describe("a handler that takes a second connection", () => {
   // Loading one query after the other finishes when a connection is left, so this has to as well.
   for (const size of [1, 2, 5, 8, 10]) {
-    for (const pages of [1, 3, 20]) {
+    for (const pages of new Set([1, 3, Math.max(1, size - 1), 20])) {
       const finishes = pages < size;
       it(`pool of ${size}, ${pages} pages${finishes ? "" : " (only `trx`: too small for more)"}`, async () => {
         for (const known of [true, false]) {

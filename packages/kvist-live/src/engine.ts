@@ -52,8 +52,8 @@ export interface KvistLiveOptions<TTx, TAuth = unknown> {
   onError?: (err: Error) => void;
   /**
    * How many live queries may run at the same time on one branch so that a page loads faster.
-   * Default: just under half of the connection pool, at most 8. The adapter must know the size of
-   * the pool, otherwise each page loads one query after the other.
+   * Default: just under half of the connection pool, at most 8. Never more than the pool size minus
+   * two. The adapter must know that size, otherwise each page loads one query after the other.
    */
   maxParallelLoads?: number;
   /** Optional default auth extractor if not passed per-session. */
@@ -362,7 +362,8 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
   }
 
   private newLoadGate(runner: TransactionRunner<TTx>): LoadGate {
-    return new LoadGate(loadLimit(runner.maxConnections, this.opts.maxParallelLoads));
+    const { maxConnections } = runner;
+    return new LoadGate(loadLimit(maxConnections, this.opts.maxParallelLoads), maxConnections);
   }
 
   /** A later branch with the same name must not be served results from this one. */
@@ -562,6 +563,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       if (shared.lastState && snapshotCommit === null) {
         state = shared.lastState;
       } else if (shared.inFlight && snapshotCommit === null) {
+        branchState.loads.join(params.subscriber.id, shared);
         state = await shared.inFlight;
       } else {
         const evalCommit = pinnedCommit ?? snapshotCommit;
@@ -856,7 +858,6 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
             this.metrics.suppressedNoOps += 1;
           }
         } catch (err) {
-          if (!isWanted(shared)) return;
           this.onError(err instanceof Error ? err : new Error(String(err)));
         }
       }),
@@ -937,8 +938,9 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
 
     const { runner, loads } = await this.branch(shared.branch);
     const inTransaction: typeof runner.runInTransaction = (fn) =>
-      loads.run(page, () => {
-        if (!isWanted(shared)) {
+      loads.run(page, shared, () => {
+        // Only a first load may be skipped: a commit re-run has to replace the old result.
+        if (page !== shared && retryDepth === 0 && !isWanted(shared)) {
           // Somebody who subscribes from now on must not wait for this one.
           shared.inFlight = undefined;
           throw new Error("All subscribers are gone");
