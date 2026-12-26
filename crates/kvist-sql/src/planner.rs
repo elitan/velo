@@ -631,6 +631,7 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
             data_type,
             numeric_precision,
             numeric_scale,
+            type_name,
         } => match (&**inner, data_type) {
             (literal @ Expr::Literal(Value::Text(_)), DataType::Text) => literal.clone(),
             _ => Expr::Cast {
@@ -638,6 +639,7 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
                 data_type: data_type.clone(),
                 numeric_precision: *numeric_precision,
                 numeric_scale: *numeric_scale,
+                type_name: type_name.clone(),
             },
         },
         Expr::Binary { left, op, right } => Expr::Binary {

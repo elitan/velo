@@ -29,8 +29,8 @@ fn ids(db: &KvistDb, branch: &str) -> Vec<String> {
 
 fn code(result: Result<impl std::fmt::Debug, SqlError>) -> &'static str {
     match result.unwrap_err() {
-        SqlError::Pg { code, .. } => code,
         SqlError::Store(e) => panic!("not a SQL error: {e}"),
+        e => e.sqlstate(),
     }
 }
 

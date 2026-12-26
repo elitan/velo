@@ -150,7 +150,7 @@ pub(crate) fn for_each_child_mut(expr: &mut Expr, f: &mut dyn FnMut(&mut Expr)) 
     }
 }
 
-fn is_aggregate_call(expr: &Expr) -> bool {
+pub(crate) fn is_aggregate_call(expr: &Expr) -> bool {
     matches!(expr, Expr::Function { name, over: None, .. } if is_agg_name(name))
 }
 

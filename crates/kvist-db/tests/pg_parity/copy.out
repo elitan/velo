@@ -1,0 +1,1203 @@
+-- COPY in the text and CSV formats
+# drop table if exists c1; drop table if exists c2; drop table if exists cg; drop view if exists cv;
+DROP TABLE
+DROP TABLE
+DROP TABLE
+DROP VIEW
+# create table c1(id int, a text, b text default 'dflt');
+CREATE TABLE
+# create table c2(id int primary key, n int not null, f float8, d date, j jsonb, arr int[], y bytea, bo bool, nu numeric(6,2), ts timestamp, check (n < 1000));
+CREATE TABLE
+# create table cg(id int, g int generated always as (id*2) stored, s serial);
+CREATE TABLE
+# create view cv as select * from c1;
+CREATE VIEW
+# copy c1 from stdin with (format csv)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a|b
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+COPY 4
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a,1|b\nc
+ 2|q"q|NULL
+ 3||
+ 4|NULL|NULL
+SELECT 4
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+COPY 2
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a b"c|d
+ 2|x|y
+SELECT 2
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+COPY 2
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a|b
+ 2|c|d
+SELECT 2
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+COPY 2
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a|b
+ 2|c|d
+SELECT 2
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+ERROR 22P04 unquoted carriage return found in data
+  hint: Use quoted CSV field to represent carriage return.
+  context: COPY c1, line 2
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+ERROR 22P04 unquoted newline found in data
+  hint: Use quoted CSV field to represent newline.
+  context: COPY c1, line 2
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+ERROR 22P04 missing data for column "b"
+  context: COPY c1, line 1: "1,a"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a\rx\r\n|b\n
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+ERROR 22P04 missing data for column "b"
+  context: COPY c1, line 1: "1,a"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+ERROR 22P04 extra data after last expected column
+  context: COPY c1, line 1: "1,a,b,c"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+ERROR 22P04 missing data for column "a"
+  context: COPY c1, line 1: ""
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+ERROR 22P04 missing data for column "a"
+  context: COPY c1, line 2: ""
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+COPY 0
+# copy c1 from stdin with (format csv)
+ERROR 22P04 unterminated CSV quoted field
+  context: COPY c1, line 1: "1,"abc,d\n"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+ERROR 22P02 invalid input syntax for type integer: "x"
+  context: COPY c1, line 1, column id: "x"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+ERROR 22P02 invalid input syntax for type integer: "\\."
+  context: COPY c1, line 2, column id: "\\."
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+ERROR 22P02 invalid input syntax for type integer: "\\."
+  context: COPY c1, line 2, column id: "\\."
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+ERROR 22P02 invalid input syntax for type integer: "\\."
+  context: COPY c1, line 1, column id: "\\."
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|\\.|b
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|\\.|b
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|abc,de|f
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|abc|z
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1| a | b 
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1| a |b
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|åäö🎉|é,è
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+ERROR 22021 invalid byte sequence for encoding "UTF8": 0xff
+  context: COPY c1, line 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+ERROR 22021 invalid byte sequence for encoding "UTF8": 0x00
+  context: COPY c1, line 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|å|b
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin with (format csv)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|\\N|\\n
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin csv header
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|x|y
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin with csv header delimiter ';' quote ''''
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|x;|y
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, header false)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|x|y
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, header match)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|x|y
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, header match)
+ERROR 22P04 wrong number of fields in header line: got 2, expected 3
+  context: COPY c1, line 1: "id,a"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, header match)
+ERROR 22P04 column name mismatch in header line field 2: got "A", expected "a"
+  context: COPY c1, line 1: "id,A,b"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, header match)
+ERROR 22P04 column name mismatch in header line field 1: got null value (""), expected "id"
+  context: COPY c1, line 1: ",a,b"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, header)
+COPY 0
+# copy c1 from stdin (format csv, header)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|2|3
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, header)
+ERROR 22P02 invalid input syntax for type integer: "x"
+  context: COPY c1, line 2, column id: "x"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, escape '\')
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a"b\\c\\d|x
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, null 'NULL')
+COPY 2
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|NULL|NULL
+ 2||
+SELECT 2
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, null 'x', force_null (a), force_not_null (b))
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|NULL|x
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, force_not_null *)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1||
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, force_null *)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|NULL|NULL
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, force_not_null (zz))
+ERROR 42703 column "zz" of relation "c1" does not exist
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1(id,a) from stdin (format csv, force_null (b))
+ERROR 42P10 FORCE_NULL column "b" not referenced by COPY
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, default '\D')
+ERROR 22P04 unexpected default marker in COPY data
+  detail: Column "a" has no default value.
+  context: COPY c1, line 1: "1,\\D,\\D"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin (default 'DD')
+ERROR 22P04 unexpected default marker in COPY data
+  detail: Column "a" has no default value.
+  context: COPY c1, line 1: "1\tDD\tDD"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1(id,a) from stdin csv
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|x|dflt
+SELECT 1
+TRUNCATE TABLE
+# copy c1(b,id) from stdin csv
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 2|NULL|1
+SELECT 1
+TRUNCATE TABLE
+# copy c1(id,zz) from stdin csv
+ERROR 42703 column "zz" of relation "c1" does not exist
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1(id,id) from stdin csv
+ERROR 42701 column "id" specified more than once
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, delimiter '	')
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a|b
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin (delimiter '|')
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a|b|c
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin (delimiter '|', null '')
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|NULL|c
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin (header)
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|x|y
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin (header match)
+ERROR 22P04 column name mismatch in header line field 3: got "c", expected "b"
+  context: COPY c1, line 1: "id\ta\tc"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a|b
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a\tb\n\r\u{8}\u{c}\u{b}\\AAq|NULL
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin
+ERROR 22P04 missing data for column "b"
+  context: COPY c1, line 1: "1\t\\N"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin
+ERROR 22P04 extra data after last expected column
+  context: COPY c1, line 1: "1\ta\tb\tc"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin
+COPY 0
+# copy c1 from stdin
+ERROR 22P02 invalid input syntax for type integer: ""
+  context: COPY c1, line 1, column id: ""
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a|b
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a|b
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a\nb|c
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a|b
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a|b
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin
+ERROR 22P02 invalid input syntax for type integer: "x"
+  context: COPY c1, line 1, column id: "x"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin
+ERROR 22P04 missing data for column "b"
+  context: COPY c1, line 1: "1\ta"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin
+ERROR 22P04 literal newline found in data
+  hint: Use "\\n" to represent newline.
+  context: COPY c1, line 2
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin
+ERROR 22P04 literal carriage return found in data
+  hint: Use "\\r" to represent carriage return.
+  context: COPY c1, line 2
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin
+ERROR 22021 invalid byte sequence for encoding "UTF8": 0xff
+  context: COPY c1, line 1: "1\t\\xff\tb"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin
+ERROR 22P04 end-of-copy marker is not alone on its line
+  context: COPY c1, line 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin
+ERROR 22P04 end-of-copy marker is not alone on its line
+  context: COPY c1, line 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin
+ERROR 22P04 end-of-copy marker is not alone on its line
+  context: COPY c1, line 2
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c1 from stdin
+COPY 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ NULL|\\N|NULL
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin
+ERROR 22021 invalid byte sequence for encoding "UTF8": 0x00
+  context: COPY c1, line 1: "1\t\\x4\\7\\08\tx"
+# select * from c1; truncate c1 restart identity;
+id|a|b
+SELECT 0
+TRUNCATE TABLE
+# copy c2 from stdin csv
+COPY 1
+# select * from c2; truncate c2 restart identity;
+id|n|f|d|j|arr|y|bo|nu|ts
+ 1|2|1.5|2020-01-02|{"a": 1}|{1,2}|\\x00ff|t|3.14|2020-01-01 00:00:00
+SELECT 1
+TRUNCATE TABLE
+# copy c2 from stdin csv
+ERROR 23505 duplicate key value violates unique constraint "c2_pkey"
+  detail: Key (id)=(1) already exists.
+  schema: public
+  table: c2
+  constraint: c2_pkey
+  context: COPY c2, line 2
+# select * from c2; truncate c2 restart identity;
+id|n|f|d|j|arr|y|bo|nu|ts
+SELECT 0
+TRUNCATE TABLE
+# copy c2 from stdin csv
+ERROR 23502 null value in column "n" of relation "c2" violates not-null constraint
+  detail: Failing row contains (1, null, null, null, null, null, null, null, null, null).
+  schema: public
+  table: c2
+  column: n
+  context: COPY c2, line 1: "1,,,,,,,,,"
+# select * from c2; truncate c2 restart identity;
+id|n|f|d|j|arr|y|bo|nu|ts
+SELECT 0
+TRUNCATE TABLE
+# copy c2 from stdin csv
+ERROR 23514 new row for relation "c2" violates check constraint "c2_n_check"
+  detail: Failing row contains (1, 5000, null, null, null, null, null, null, null, null).
+  schema: public
+  table: c2
+  constraint: c2_n_check
+  context: COPY c2, line 1: "1,5000,,,,,,,,"
+# select * from c2; truncate c2 restart identity;
+id|n|f|d|j|arr|y|bo|nu|ts
+SELECT 0
+TRUNCATE TABLE
+# copy c2 from stdin csv
+ERROR 22P02 invalid input syntax for type double precision: "x"
+  context: COPY c2, line 1, column f: "x"
+# select * from c2; truncate c2 restart identity;
+id|n|f|d|j|arr|y|bo|nu|ts
+SELECT 0
+TRUNCATE TABLE
+# copy c2 from stdin csv
+ERROR 22P02 malformed array literal: "x"
+  detail: Array value must start with "{" or dimension information.
+  context: COPY c2, line 1, column arr: "x"
+# select * from c2; truncate c2 restart identity;
+id|n|f|d|j|arr|y|bo|nu|ts
+SELECT 0
+TRUNCATE TABLE
+# copy c2 from stdin csv
+ERROR 22P02 invalid input syntax for type boolean: "maybe"
+  context: COPY c2, line 1, column bo: "maybe"
+# select * from c2; truncate c2 restart identity;
+id|n|f|d|j|arr|y|bo|nu|ts
+SELECT 0
+TRUNCATE TABLE
+# copy c2 from stdin csv
+ERROR 22003 numeric field overflow
+  detail: A field with precision 6, scale 2 must round to an absolute value less than 10^4.
+  context: COPY c2, line 1, column nu: "99999"
+# select * from c2; truncate c2 restart identity;
+id|n|f|d|j|arr|y|bo|nu|ts
+SELECT 0
+TRUNCATE TABLE
+# copy c2 from stdin csv
+ERROR 22003 value "99999999999" is out of range for type integer
+  context: COPY c2, line 1, column id: "99999999999"
+# select * from c2; truncate c2 restart identity;
+id|n|f|d|j|arr|y|bo|nu|ts
+SELECT 0
+TRUNCATE TABLE
+# copy c2 from stdin csv
+ERROR 22P02 invalid input syntax for type integer: ""
+  context: COPY c2, line 1, column id: ""
+# select * from c2; truncate c2 restart identity;
+id|n|f|d|j|arr|y|bo|nu|ts
+SELECT 0
+TRUNCATE TABLE
+# copy c2 from stdin csv
+ERROR 22003 value "999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999" is out of range for type integer
+  context: COPY c2, line 1, column n: "9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999..."
+# select * from c2; truncate c2 restart identity;
+id|n|f|d|j|arr|y|bo|nu|ts
+SELECT 0
+TRUNCATE TABLE
+# copy cg from stdin csv
+COPY 1
+# select * from cg; truncate cg restart identity;
+id|g|s
+ 1|2|1
+SELECT 1
+TRUNCATE TABLE
+# copy cg(id) from stdin csv
+COPY 2
+# select * from cg; truncate cg restart identity;
+id|g|s
+ 1|2|1
+ 2|4|2
+SELECT 2
+TRUNCATE TABLE
+# copy cg(id,g) from stdin csv
+ERROR 42P10 column "g" is a generated column
+  detail: Generated columns cannot be used in COPY.
+# select * from cg; truncate cg restart identity;
+id|g|s
+SELECT 0
+TRUNCATE TABLE
+# copy nope from stdin
+ERROR 42P01 relation "nope" does not exist
+# copy c1 from stdin (format csv); select 1
+COPY 1
+?column?
+ 1
+SELECT 1
+# select * from c1; truncate c1 restart identity;
+id|a|b
+ 1|a|b
+SELECT 1
+TRUNCATE TABLE
+# copy c1 from stdin (format csv, delimiter ',,')
+ERROR 0A000 COPY delimiter must be a single one-byte character
+# copy c1 from stdin (format csv, delimiter '')
+ERROR 0A000 COPY delimiter must be a single one-byte character
+# copy c1 from stdin (format csv, delimiter E'\n')
+ERROR 22023 COPY delimiter cannot be newline or carriage return
+# copy c1 from stdin (delimiter 'a')
+ERROR 22023 COPY delimiter cannot be "a"
+# copy c1 from stdin (delimiter '\')
+ERROR 22023 COPY delimiter cannot be "\\"
+# copy c1 from stdin (delimiter '.')
+ERROR 22023 COPY delimiter cannot be "."
+# copy c1 from stdin (format csv, quote 'ab')
+ERROR 0A000 COPY quote must be a single one-byte character
+# copy c1 from stdin (format csv, quote ',')
+ERROR 22023 COPY delimiter and quote must be different
+# copy c1 from stdin (quote '"')
+ERROR 0A000 COPY QUOTE requires CSV mode
+# copy c1 from stdin (escape 'x')
+ERROR 0A000 COPY ESCAPE requires CSV mode
+# copy c1 from stdin (format csv, escape 'xx')
+ERROR 0A000 COPY escape must be a single one-byte character
+# copy c1 from stdin (force_quote *)
+ERROR 0A000 COPY FORCE_QUOTE requires CSV mode
+# copy c1 from stdin (format csv, force_quote *)
+ERROR 0A000 COPY FORCE_QUOTE cannot be used with COPY FROM
+# copy c1 from stdin (force_null (a))
+ERROR 0A000 COPY FORCE_NULL requires CSV mode
+# copy c1 from stdin (force_not_null (a))
+ERROR 0A000 COPY FORCE_NOT_NULL requires CSV mode
+# copy c1 from stdin (format csv, null E'a\nb')
+ERROR 22023 COPY null representation cannot use newline or carriage return
+# copy c1 from stdin (null E'\r')
+ERROR 22023 COPY null representation cannot use newline or carriage return
+# copy c1 from stdin (format csv, null ',')
+ERROR 22023 COPY delimiter character must not appear in the NULL specification
+# copy c1 from stdin (format csv, null 'a"')
+ERROR 22023 CSV quote character must not appear in the NULL specification
+# copy c1 from stdin (delimiter ',', null 'a,b')
+ERROR 22023 COPY delimiter character must not appear in the NULL specification
+# copy c1 from stdin (format csv, format csv)
+ERROR 42601 
+# copy c1 from stdin (header, header)
+ERROR 42601 
+# copy c1 from stdin (delimiter ',', delimiter ',')
+ERROR 42601 
+# copy c1 from stdin (format xml)
+ERROR 22023 COPY format "xml" not recognized
+# copy c1 from stdin (format text, header maybe)
+ERROR 42601 
+# copy c1 from stdin (nope 1)
+ERROR 42601 
+# copy c1 from stdin (nope)
+ERROR 42601 
+# copy c1 from stdin (format csv, default 'x', null 'x')
+ERROR 0A000 NULL specification and DEFAULT specification cannot be the same
+# copy c1 from stdin (default E'\n')
+ERROR 22023 COPY default representation cannot use newline or carriage return
+# copy c1 from stdin (default ',', format csv)
+ERROR 0A000 COPY delimiter character must not appear in the DEFAULT specification
+# copy c1 from stdin (header 2)
+ERROR 42601 
+# copy c1 from stdin (header 'match')
+ERROR 22P04 wrong number of fields in header line: got 1, expected 3
+  context: COPY c1, line 1: ""
+# copy c1 from stdin (header 0)
+COPY 0
+# copy c1 from stdin (header on)
+COPY 0
+# copy c1 from stdin (header off)
+COPY 0
+# copy c1 from stdin (encoding 'utf8')
+COPY 0
+# copy c1 from stdin (on_error stop)
+COPY 0
+# copy c1 from stdin (on_error what)
+ERROR 22023 COPY ON_ERROR "what" not recognized
+# copy c1 from stdin (format csv, header true, quote '''', escape '"')
+COPY 0
+# copy c1 from stdin (log_verbosity default)
+COPY 0
+# copy c1 from stdin (format 'csv')
+COPY 0
+# copy c1 from stdin (FORMAT CSV, HEADER TRUE)
+COPY 0
+# copy c1 from stdin ()
+ERROR 42601 
+# copy c1 to stdout (format csv, delimiter ',,')
+ERROR 0A000 COPY delimiter must be a single one-byte character
+# copy c1 to stdout (format csv, delimiter '')
+ERROR 0A000 COPY delimiter must be a single one-byte character
+# copy c1 to stdout (format csv, delimiter E'\n')
+ERROR 22023 COPY delimiter cannot be newline or carriage return
+# copy c1 to stdout (delimiter 'a')
+ERROR 22023 COPY delimiter cannot be "a"
+# copy c1 to stdout (delimiter '\')
+ERROR 22023 COPY delimiter cannot be "\\"
+# copy c1 to stdout (delimiter '.')
+ERROR 22023 COPY delimiter cannot be "."
+# copy c1 to stdout (format csv, quote 'ab')
+ERROR 0A000 COPY quote must be a single one-byte character
+# copy c1 to stdout (format csv, quote ',')
+ERROR 22023 COPY delimiter and quote must be different
+# copy c1 to stdout (quote '"')
+ERROR 0A000 COPY QUOTE requires CSV mode
+# copy c1 to stdout (escape 'x')
+ERROR 0A000 COPY ESCAPE requires CSV mode
+# copy c1 to stdout (format csv, escape 'xx')
+ERROR 0A000 COPY escape must be a single one-byte character
+# copy c1 to stdout (force_quote *)
+ERROR 0A000 COPY FORCE_QUOTE requires CSV mode
+# copy c1 to stdout (format csv, force_quote *)
+copy out, 3 columns
+COPY 0
+# copy c1 to stdout (force_null (a))
+ERROR 0A000 COPY FORCE_NULL requires CSV mode
+# copy c1 to stdout (force_not_null (a))
+ERROR 0A000 COPY FORCE_NOT_NULL requires CSV mode
+# copy c1 to stdout (format csv, null E'a\nb')
+ERROR 22023 COPY null representation cannot use newline or carriage return
+# copy c1 to stdout (null E'\r')
+ERROR 22023 COPY null representation cannot use newline or carriage return
+# copy c1 to stdout (format csv, null ',')
+ERROR 22023 COPY delimiter character must not appear in the NULL specification
+# copy c1 to stdout (format csv, null 'a"')
+ERROR 22023 CSV quote character must not appear in the NULL specification
+# copy c1 to stdout (delimiter ',', null 'a,b')
+ERROR 22023 COPY delimiter character must not appear in the NULL specification
+# copy c1 to stdout (format csv, format csv)
+ERROR 42601 
+# copy c1 to stdout (header, header)
+ERROR 42601 
+# copy c1 to stdout (delimiter ',', delimiter ',')
+ERROR 42601 
+# copy c1 to stdout (format xml)
+ERROR 22023 COPY format "xml" not recognized
+# copy c1 to stdout (format text, header maybe)
+ERROR 42601 
+# copy c1 to stdout (nope 1)
+ERROR 42601 
+# copy c1 to stdout (nope)
+ERROR 42601 
+# copy c1 to stdout (format csv, default 'x', null 'x')
+ERROR 0A000 COPY DEFAULT cannot be used with COPY TO
+# copy c1 to stdout (default E'\n')
+ERROR 22023 COPY default representation cannot use newline or carriage return
+# copy c1 to stdout (default ',', format csv)
+ERROR 0A000 COPY DEFAULT cannot be used with COPY TO
+# copy c1 to stdout (header 2)
+ERROR 42601 
+# copy c1 to stdout (header 'match')
+ERROR 0A000 cannot use "match" with HEADER in COPY TO
+# copy c1 to stdout (header 0)
+copy out, 3 columns
+COPY 0
+# copy c1 to stdout (header on)
+copy out, 3 columns
+ > id\ta\tb\n
+COPY 0
+# copy c1 to stdout (header off)
+copy out, 3 columns
+COPY 0
+# copy c1 to stdout (encoding 'utf8')
+copy out, 3 columns
+COPY 0
+# copy c1 to stdout (on_error stop)
+ERROR 22023 COPY ON_ERROR cannot be used with COPY TO
+# copy c1 to stdout (on_error what)
+ERROR 22023 COPY ON_ERROR cannot be used with COPY TO
+# copy c1 to stdout (format csv, header true, quote '''', escape '"')
+copy out, 3 columns
+ > id,a,b\n
+COPY 0
+# copy c1 to stdout (log_verbosity default)
+copy out, 3 columns
+COPY 0
+# copy c1 to stdout (format 'csv')
+copy out, 3 columns
+COPY 0
+# copy c1 to stdout (FORMAT CSV, HEADER TRUE)
+copy out, 3 columns
+ > id,a,b\n
+COPY 0
+# copy c1 to stdout ()
+ERROR 42601 
+# copy c1 from stdin csv header
+COPY 0
+# copy c1 to stdout csv header
+copy out, 3 columns
+ > id,a,b\n
+COPY 0
+# copy c1 from stdin with csv
+COPY 0
+# copy c1 to stdout with csv
+copy out, 3 columns
+COPY 0
+# copy c1 from stdin csv quote '|' escape '!'
+COPY 0
+# copy c1 to stdout csv quote '|' escape '!'
+copy out, 3 columns
+COPY 0
+# copy c1 from stdin delimiter '|'
+COPY 0
+# copy c1 to stdout delimiter '|'
+copy out, 3 columns
+COPY 0
+# copy c1 from stdin delimiters ','
+COPY 0
+# copy c1 to stdout delimiters ','
+copy out, 3 columns
+COPY 0
+# copy c1 from stdin with null 'x'
+COPY 0
+# copy c1 to stdout with null 'x'
+copy out, 3 columns
+COPY 0
+# copy c1 from stdin csv force quote a, b
+ERROR 0A000 COPY FORCE_QUOTE cannot be used with COPY FROM
+# copy c1 to stdout csv force quote a, b
+copy out, 3 columns
+COPY 0
+# copy c1 from stdin csv force quote *
+ERROR 0A000 COPY FORCE_QUOTE cannot be used with COPY FROM
+# copy c1 to stdout csv force quote *
+copy out, 3 columns
+COPY 0
+# copy c1 from stdin csv header header
+ERROR 42601 
+# copy c1 to stdout csv header header
+ERROR 42601 
+# copy c1 from stdin with delimiter as ',' null as 'N'
+COPY 0
+# copy c1 to stdout with delimiter as ',' null as 'N'
+copy out, 3 columns
+COPY 0
+# copy c1 from stdin csv force not null a
+COPY 0
+# copy c1 to stdout csv force not null a
+ERROR 22023 COPY FORCE_NOT_NULL cannot be used with COPY TO
+# copy c1 from stdin to x
+ERROR 42601 
+# copy c1 to stdout to x
+ERROR 42601 
+# insert into c1 values (1,'a,b','c"d'),(2,'',null),(3,E'new\nline',E'tab\tx'),(4,'\N','\.'),(5,E'cr\r',E'back\\slash'),(6,' sp ','åäö🎉'),(7,'NULL','x'),(null,E'\x01\x08\x0b\x0c','\.')
+INSERT 0 8
+# insert into c2 values (1,2,1.5,'2020-01-02','{"a": [1, "x"]}','{1,NULL}','\x00ff',true,3.14,'2020-01-01 00:00:00+00'),(2,3,'NaN',null,null,'{}',null,false,-0.5,null)
+INSERT 0 2
+# insert into cg(id) values (1),(2)
+INSERT 0 2
+# copy c1 to stdout
+copy out, 3 columns
+ > 1\ta,b\tc"d\n
+ > 2\t\t\\N\n
+ > 3\tnew\\nline\ttab\\tx\n
+ > 4\t\\\\N\t\\\\.\n
+ > 5\tcr\\r\tback\\\\slash\n
+ > 6\t sp \tåäö🎉\n
+ > 7\tNULL\tx\n
+ > \\N\t\u{1}\\b\\v\\f\t\\\\.\n
+COPY 8
+# copy c1 to stdout csv
+copy out, 3 columns
+ > 1,"a,b","c""d"\n
+ > 2,"",\n
+ > 3,"new\nline",tab\tx\n
+ > 4,\\N,\\.\n
+ > 5,"cr\r",back\\slash\n
+ > 6, sp ,åäö🎉\n
+ > 7,NULL,x\n
+ > ,\u{1}\u{8}\u{b}\u{c},\\.\n
+COPY 8
+# copy c1 to stdout csv header
+copy out, 3 columns
+ > id,a,b\n
+ > 1,"a,b","c""d"\n
+ > 2,"",\n
+ > 3,"new\nline",tab\tx\n
+ > 4,\\N,\\.\n
+ > 5,"cr\r",back\\slash\n
+ > 6, sp ,åäö🎉\n
+ > 7,NULL,x\n
+ > ,\u{1}\u{8}\u{b}\u{c},\\.\n
+COPY 8
+# copy c1(b,id) to stdout (format csv, header)
+copy out, 2 columns
+ > b,id\n
+ > "c""d",1\n
+ > ,2\n
+ > tab\tx,3\n
+ > \\.,4\n
+ > back\\slash,5\n
+ > åäö🎉,6\n
+ > x,7\n
+ > \\.,\n
+COPY 8
+# copy c1 to stdout (header)
+copy out, 3 columns
+ > id\ta\tb\n
+ > 1\ta,b\tc"d\n
+ > 2\t\t\\N\n
+ > 3\tnew\\nline\ttab\\tx\n
+ > 4\t\\\\N\t\\\\.\n
+ > 5\tcr\\r\tback\\\\slash\n
+ > 6\t sp \tåäö🎉\n
+ > 7\tNULL\tx\n
+ > \\N\t\u{1}\\b\\v\\f\t\\\\.\n
+COPY 8
+# copy c1 to stdout (format csv, force_quote *)
+copy out, 3 columns
+ > "1","a,b","c""d"\n
+ > "2","",\n
+ > "3","new\nline","tab\tx"\n
+ > "4","\\N","\\."\n
+ > "5","cr\r","back\\slash"\n
+ > "6"," sp ","åäö🎉"\n
+ > "7","NULL","x"\n
+ > ,"\u{1}\u{8}\u{b}\u{c}","\\."\n
+COPY 8
+# copy c1 to stdout (format csv, force_quote (id,b))
+copy out, 3 columns
+ > "1","a,b","c""d"\n
+ > "2","",\n
+ > "3","new\nline","tab\tx"\n
+ > "4",\\N,"\\."\n
+ > "5","cr\r","back\\slash"\n
+ > "6", sp ,"åäö🎉"\n
+ > "7",NULL,"x"\n
+ > ,\u{1}\u{8}\u{b}\u{c},"\\."\n
+COPY 8
+# copy c1 to stdout (format csv, null 'NULL')
+copy out, 3 columns
+ > 1,"a,b","c""d"\n
+ > 2,,NULL\n
+ > 3,"new\nline",tab\tx\n
+ > 4,\\N,\\.\n
+ > 5,"cr\r",back\\slash\n
+ > 6, sp ,åäö🎉\n
+ > 7,"NULL",x\n
+ > NULL,\u{1}\u{8}\u{b}\u{c},\\.\n
+COPY 8
+# copy c1 to stdout (format csv, quote '''', escape '\', delimiter ';')
+copy out, 3 columns
+ > 1;a,b;c"d\n
+ > 2;'';\n
+ > 3;'new\nline';tab\tx\n
+ > 4;\\N;\\.\n
+ > 5;'cr\r';back\\slash\n
+ > 6; sp ;åäö🎉\n
+ > 7;NULL;x\n
+ > ;\u{1}\u{8}\u{b}\u{c};\\.\n
+COPY 8
+# copy c1 to stdout (delimiter 'x')
+ERROR 22023 COPY delimiter cannot be "x"
+# copy c1 to stdout (delimiter ',', null 'n')
+copy out, 3 columns
+ > 1,a\\,b,c"d\n
+ > 2,,n\n
+ > 3,new\\nline,tab\\tx\n
+ > 4,\\\\N,\\\\.\n
+ > 5,cr\\r,back\\\\slash\n
+ > 6, sp ,åäö🎉\n
+ > 7,NULL,x\n
+ > n,\u{1}\\b\\v\\f,\\\\.\n
+COPY 8
+# copy c2 to stdout
+copy out, 10 columns
+ > 1\t2\t1.5\t2020-01-02\t{"a": [1, "x"]}\t{1,NULL}\t\\\\x00ff\tt\t3.14\t2020-01-01 00:00:00\n
+ > 2\t3\tNaN\t\\N\t\\N\t{}\t\\N\tf\t-0.50\t\\N\n
+COPY 2
+# copy c2 to stdout csv
+copy out, 10 columns
+ > 1,2,1.5,2020-01-02,"{""a"": [1, ""x""]}","{1,NULL}",\\x00ff,t,3.14,2020-01-01 00:00:00\n
+ > 2,3,NaN,,,{},,f,-0.50,\n
+COPY 2
+# copy cg to stdout csv header
+copy out, 2 columns
+ > id,s\n
+ > 1,1\n
+ > 2,2\n
+COPY 2
+# copy cg(g) to stdout
+ERROR 42P10 column "g" is a generated column
+  detail: Generated columns cannot be used in COPY.
+# copy cv to stdout
+ERROR 42809 cannot copy from view "cv"
+  hint: Try the COPY (SELECT ...) TO variant.
+# copy (select * from cv) to stdout csv header
+copy out, 3 columns
+ > id,a,b\n
+ > 1,"a,b","c""d"\n
+ > 2,"",\n
+ > 3,"new\nline",tab\tx\n
+ > 4,\\N,\\.\n
+ > 5,"cr\r",back\\slash\n
+ > 6, sp ,åäö🎉\n
+ > 7,NULL,x\n
+ > ,\u{1}\u{8}\u{b}\u{c},\\.\n
+COPY 8
+# copy (select id, a||'!' as x from c1 order by id desc limit 2) to stdout (format csv, header)
+copy out, 2 columns
+ > id,x\n
+ > ,\u{1}\u{8}\u{b}\u{c}!\n
+ > 7,NULL!\n
+COPY 2
+# copy (select 1) to stdout csv header
+copy out, 1 columns
+ > ?column?\n
+ > 1\n
+COPY 1
+# copy (select '\.') to stdout csv
+copy out, 1 columns
+ > "\\."\n
+COPY 1
+# copy (select '\.' a, 1 b) to stdout csv
+copy out, 2 columns
+ > \\.,1\n
+COPY 1
+# copy (select ''::text) to stdout csv
+copy out, 1 columns
+ > ""\n
+COPY 1
+# copy (select null::text) to stdout csv
+copy out, 1 columns
+ > \n
+COPY 1
+# copy (select where false) to stdout
+copy out, 0 columns
+COPY 0
+# copy (select) to stdout csv
+copy out, 0 columns
+ > \n
+COPY 1
+# copy (select 1/0) to stdout
+ERROR 22012 division by zero
+# copy (values (1,'a'),(2,'b')) to stdout
+copy out, 2 columns
+ > 1\ta\n
+ > 2\tb\n
+COPY 2
+# copy (with x as (select 1) select * from x) to stdout
+copy out, 1 columns
+ > 1\n
+COPY 1
+# copy (select 1;) to stdout
+ERROR 42601 
+# copy nope to stdout
+ERROR 42P01 relation "nope" does not exist
+# copy (select * from nope) to stdout
+ERROR 42P01 relation "nope" does not exist
+# copy c1 to stdout (format csv, header match)
+ERROR 0A000 cannot use "match" with HEADER in COPY TO
+# copy (select 'a' "x,y") to stdout csv header
+copy out, 1 columns
+ > "x,y"\n
+ > a\n
+COPY 1
+# copy c1 from stdout
+COPY 0
+# copy c1 to stdin
+copy out, 3 columns
+ > 1\ta,b\tc"d\n
+ > 2\t\t\\N\n
+ > 3\tnew\\nline\ttab\\tx\n
+ > 4\t\\\\N\t\\\\.\n
+ > 5\tcr\\r\tback\\\\slash\n
+ > 6\t sp \tåäö🎉\n
+ > 7\tNULL\tx\n
+ > \\N\t\u{1}\\b\\v\\f\t\\\\.\n
+COPY 8
+# copy (select 1) from stdin
+ERROR 42601 
+
+-- Line numbers in errors after values with line breaks.
+# create table m12(a text, b int);
+CREATE TABLE
+# copy m12 from stdin csv;
+COPY 0
+# "x
+ERROR 42601 
+# y",1
+ERROR 42601 
+# z,q
+ERROR 42601 
+# \.
+ERROR 42601 
+# copy m12 from stdin csv;
+COPY 0
+# a,1
+ERROR 42601 
+# "x
+ERROR 42601 
+# y",1
+ERROR 42601 
+# z,q
+ERROR 42601 
+# \.
+ERROR 42601 
+# copy m12 from stdin csv;
+COPY 0
+# a,1
+ERROR 42601 
+# b,"2
+ERROR 42601 
+# 2"
+ERROR 42601 
+# \.
+ERROR 42601 
+# copy m12 from stdin csv;
+COPY 0
+# a,1
+ERROR 42601 
+# "x
+ERROR 42601 
+# y",1,3
+ERROR 42601 
+# \.
+ERROR 42601 

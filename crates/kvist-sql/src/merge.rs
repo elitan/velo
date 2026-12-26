@@ -3,13 +3,15 @@
 //! Goes far beyond raw KV merging:
 //! - Concurrent non-conflicting `ALTER TABLE ADD COLUMN` / `CREATE INDEX` across branches auto-merge!
 //! - Concurrent updates to *different* columns of the same row auto-merge at column granularity!
-//! - Sequence & catalog metadata counters auto-resolve via `max(target, source)`!
+//! - Sequences continue from whichever branch got further!
 //! - True conflicts produce rich, human-readable `SqlMergeConflict` entries with decoded JSON values!
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use kvist_store::{CommitId, DiffEntry, KvistStore, MergeConflict, MergeStrategy, WriteBatch};
+use kvist_store::{
+    CommitId, DiffEntry, KvistStore, MergeConflict, MergeStrategy, SequenceState, WriteBatch,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::ast::{ColumnDef, IndexMethod};
@@ -18,8 +20,9 @@ use crate::commit::{Effects, diff_key};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::{RowEnv, eval_expr};
 use crate::executor::{
-    OverlayView, coerce_column_value, copy_ops, delete_all_indexes, delete_index_entries,
-    insert_all_indexes, insert_single_index_entry, unique_prefix, validate_row,
+    OverlayView, coerce_column_value, compute_generated, copy_ops, delete_all_indexes,
+    delete_index_entries, for_each_sequence_name, insert_all_indexes, insert_single_index_entry,
+    unique_prefix, validate_row,
 };
 use crate::foreign_keys::{Missing, missing_references};
 use crate::multimodal::{PREFIX_GIN, update_fts_stats};
@@ -552,10 +555,6 @@ struct TableVersions {
 }
 
 /// Table id in a row or index key (`kind | table id | ...`).
-fn sequence_prefix(table_id: u32) -> Vec<u8> {
-    [PREFIX_CAT_SEQ, &table_id.to_be_bytes()].concat()
-}
-
 fn data_key_table(key: &[u8]) -> Option<u32> {
     if !matches!(key.first(), Some(PREFIX_ROW..=PREFIX_GIN)) {
         return None;
@@ -732,12 +731,21 @@ fn plan_database(
         })
         .map(|(id, _)| *id)
         .collect();
+    let mut contested_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for snap in [snap_base, snap_tgt, snap_src] {
+        for seq in list_sequences(snap)? {
+            if (seq.owner.as_ref()).is_some_and(|(table, _)| contested.contains(table)) {
+                contested_keys.insert(seq.state_key());
+                if seq.implicit.is_none() {
+                    contested_keys.insert(seq.catalog_key());
+                }
+            }
+        }
+    }
     let is_contested = |key: &[u8]| {
-        (contested.iter()).any(|id| {
-            data_key_table(key) == Some(*id)
-                || key.starts_with(&sequence_prefix(*id))
-                || owns_catalog_key(&tables[id], key)
-        })
+        contested_keys.contains(key)
+            || (contested.iter())
+                .any(|id| data_key_table(key) == Some(*id) || owns_catalog_key(&tables[id], key))
     };
     // Vector graphs and full-text totals describe an index as a whole. If both sides changed one,
     // neither version fits the merged rows, even if no single entry conflicts.
@@ -821,12 +829,17 @@ fn plan_database(
         })
         .map(|(_, tid, iid)| (tid, iid))
         .collect();
+    let mut moved_sequences = Vec::new();
     for c in raw_conflicts {
         if is_logical(&c.key) || is_contested(&c.key) {
             continue;
         }
         let mut step = WriteBatch::new("");
-        // Auto-resolve monotonic catalog counters / sequences using max(target, source)
+        if c.key.starts_with(PREFIX_CAT_SEQ) {
+            moved_sequences.push(c);
+            continue;
+        }
+        // The next table id only grows.
         if is_counter_key(&c.key) {
             let max = [&c.target, &c.source]
                 .into_iter()
@@ -880,7 +893,7 @@ fn plan_database(
                 .transpose()?;
             let tgt = c.target.as_deref().map(decode_row).transpose()?;
             let src = c.source.as_deref().map(decode_row).transpose()?;
-            let merged = plan.merge_row(schema, &c.key, &base, &tgt, &src, strategy);
+            let merged = plan.merge_row(schema, &c.key, [&base, &tgt, &src], strategy)?;
             // Step 1 already applied the source's index changes for this row. Drop every entry
             // the three versions could have, then index the final row.
             for row in [&base, &tgt, &src].into_iter().flatten() {
@@ -940,7 +953,7 @@ fn plan_database(
         }
         let mut step = WriteBatch::new("");
         let data = (PREFIX_ROW..=PREFIX_GIN).map(|p| [&[p][..], &id.to_be_bytes()].concat());
-        for prefix in data.chain([sequence_prefix(*id)]) {
+        for prefix in data {
             for (k, _) in snap_tgt.kv_scan_prefix(&prefix)? {
                 step.delete(k);
             }
@@ -948,8 +961,11 @@ fn plan_database(
                 step.put(k, val);
             }
         }
-        for t in [&v.base, &v.target, &v.source].into_iter().flatten() {
-            let key = t.catalog_key();
+        let versions = [&v.base, &v.target, &v.source].into_iter().flatten();
+        for key in versions
+            .map(TableSchema::catalog_key)
+            .chain(contested_keys.iter().cloned())
+        {
             match snap_src.kv_get(&key)? {
                 Some(val) => step.put(key, val),
                 None => step.delete(key),
@@ -970,7 +986,25 @@ fn plan_database(
         )?;
     }
 
-    // 4. Vector indexes changed on both sides
+    // 4. Sequences used on both sides: neither may hand out what the other one has.
+    let left: BTreeSet<Vec<u8>> = (list_sequences(&ov)?.iter())
+        .map(SequenceSchema::state_key)
+        .collect();
+    let mut step = WriteBatch::new("");
+    for c in moved_sequences {
+        let state = |raw: &Option<Vec<u8>>| SequenceState::decode(raw.as_deref()?);
+        let merged = match (state(&c.target), state(&c.source)) {
+            (Some(target), Some(source)) => Some(SequenceState::merge(target, source)),
+            (target, source) => target.or(source),
+        };
+        match merged {
+            Some(state) if left.contains(&c.key) => step.put(c.key, state.encode()),
+            _ => step.delete(c.key),
+        };
+    }
+    apply(&mut ov, &mut batch, step);
+
+    // 5. Vector indexes changed on both sides
     for (tid, iid) in rebuild {
         let schema = list_tables(&ov)?.into_iter().find(|t| t.id == tid);
         let Some(schema) = schema else { continue };
@@ -985,6 +1019,9 @@ fn plan_database(
             }
         }
     }
+    if both_changed {
+        plan.broken.extend(missing_sequences(&ov)?);
+    }
     if !key_level || (both_changed && constrained) {
         plan.broken.extend(broken_constraints(
             &ov,
@@ -993,6 +1030,45 @@ fn plan_database(
         )?);
     }
     Ok(batch)
+}
+
+/// Find defaults that use a sequence which one side dropped.
+fn missing_sequences(view: &dyn KvView) -> SqlResult<Vec<SqlMergeConflict>> {
+    let mut out = Vec::new();
+    let mut known: Option<HashSet<String>> = None;
+    for t in list_tables(view)? {
+        for col in &t.columns {
+            let Some(mut default) = col.default_expr.clone() else {
+                continue;
+            };
+            let mut used = Vec::new();
+            for_each_sequence_name(&mut default, &mut |name| used.push(name.clone()));
+            for name in used {
+                let known = match &mut known {
+                    Some(known) => known,
+                    None => known.insert(
+                        (list_sequences(view)?.iter())
+                            .map(SequenceSchema::qualified_name)
+                            .collect(),
+                    ),
+                };
+                if !known.contains(&name) {
+                    out.push(SqlMergeConflict {
+                        kind: "schema".into(),
+                        table_name: table_label(&t),
+                        key_desc: format!(
+                            "default of column \"{}\" uses the dropped sequence {name}",
+                            col.name
+                        ),
+                        base_value: None,
+                        target_value: None,
+                        source_value: None,
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Keys of the rows each side added, changed or deleted since the branches split.
@@ -1159,9 +1235,32 @@ impl MergePlan {
         &mut self,
         schema: &TableSchema,
         key: &[u8],
-        base: &Option<Vec<Value>>,
-        target: &Option<Vec<Value>>,
-        source: &Option<Vec<Value>>,
+        versions: [&Option<Vec<Value>>; 3],
+        strategy: MergeStrategy,
+    ) -> SqlResult<Option<Vec<Value>>> {
+        if schema.columns.iter().all(|c| c.generated_expr.is_none()) {
+            return Ok(self.merge_values(schema, key, versions, strategy));
+        }
+        // Generated columns follow the others.
+        let [base, target, source] = versions.map(|row| {
+            let mut row = row.clone()?;
+            for (value, col) in row.iter_mut().zip(&schema.columns) {
+                if col.generated_expr.is_some() {
+                    *value = Value::Null;
+                }
+            }
+            Some(row)
+        });
+        let mut merged = self.merge_values(schema, key, [&base, &target, &source], strategy);
+        compute_generated(schema, merged.as_mut(), "")?;
+        Ok(merged)
+    }
+
+    fn merge_values(
+        &mut self,
+        schema: &TableSchema,
+        key: &[u8],
+        [base, target, source]: [&Option<Vec<Value>>; 3],
         strategy: MergeStrategy,
     ) -> Option<Vec<Value>> {
         if target == source || source == base {
@@ -1230,7 +1329,7 @@ fn merge_table(
             for k in keys {
                 let b = base.get(&k).cloned();
                 let (t, s) = (tgt.remove(&k), src.remove(&k));
-                if let Some(row) = plan.merge_row(&m, &k, &b, &t, &s, strategy) {
+                if let Some(row) = plan.merge_row(&m, &k, [&b, &t, &s], strategy)? {
                     out.insert(k, row);
                 }
             }

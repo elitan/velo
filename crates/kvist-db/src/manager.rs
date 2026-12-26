@@ -1315,8 +1315,8 @@ pub(crate) fn store_err(e: StoreError) -> KvistError {
 fn sql_err(e: SqlError) -> KvistError {
     match e {
         SqlError::Store(e) => store_err(e),
-        SqlError::Pg { code: "XX000", .. } => KvistError::Storage(e.to_string()),
-        SqlError::Pg { message, .. } => KvistError::Conflict(message),
+        e if e.sqlstate() == "XX000" => KvistError::Storage(e.to_string()),
+        e => KvistError::Conflict(e.to_string()),
     }
 }
 

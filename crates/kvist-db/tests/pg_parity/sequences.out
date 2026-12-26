@@ -1,0 +1,483 @@
+-- Sequences
+# create sequence s1;
+CREATE SEQUENCE
+# select currval('s1');
+ERROR 55000 currval of sequence "s1" is not yet defined in this session
+# select lastval();
+ERROR 55000 lastval is not yet defined in this session
+# select nextval('s1'), nextval('s1');
+nextval|nextval
+ 1|2
+SELECT 1
+# select currval('s1'), lastval();
+currval|lastval
+ 2|2
+SELECT 1
+# create sequence s1;
+ERROR 42P07 relation "s1" already exists
+# create sequence if not exists s1;
+CREATE SEQUENCE
+# create sequence s2 increment by -2 minvalue -5 maxvalue 10 start with 1 cycle cache 1;
+CREATE SEQUENCE
+# select nextval('s2'),nextval('s2'),nextval('s2'),nextval('s2'),nextval('s2'),nextval('s2');
+nextval|nextval|nextval|nextval|nextval|nextval
+ 1|-1|-3|-5|10|8
+SELECT 1
+# create sequence bad increment 0;
+ERROR 22023 INCREMENT must not be zero
+# create sequence bad minvalue 10 maxvalue 5;
+ERROR 22023 MINVALUE (10) must be less than MAXVALUE (5)
+# create sequence bad start 0;
+ERROR 22023 START value (0) cannot be less than MINVALUE (1)
+# create sequence bad start 11 maxvalue 10;
+ERROR 22023 START value (11) cannot be greater than MAXVALUE (10)
+# create sequence bad as smallint maxvalue 100000;
+ERROR 22023 MAXVALUE (100000) is out of range for sequence data type smallint
+# create sequence bad as text;
+ERROR 22023 sequence type must be smallint, integer, or bigint
+# create sequence bad cache 0;
+ERROR 22023 CACHE (0) must be greater than zero
+# create sequence bad increment 1 increment 2;
+ERROR 42601 
+# create sequence s3 maxvalue 2;
+CREATE SEQUENCE
+# select nextval('s3'); select nextval('s3'); select nextval('s3');
+nextval
+ 1
+SELECT 1
+nextval
+ 2
+SELECT 1
+ERROR 2200H nextval: reached maximum value of sequence "s3" (2)
+# select setval('s3', 5);
+ERROR 22003 setval: value 5 is out of bounds for sequence "s3" (1..2)
+# select setval('s3', 1, false); select nextval('s3');
+setval
+ 1
+SELECT 1
+nextval
+ 1
+SELECT 1
+# select setval('s3', 1); select nextval('s3');
+setval
+ 1
+SELECT 1
+nextval
+ 2
+SELECT 1
+# select setval('s3', null);
+setval
+ NULL
+SELECT 1
+# select currval('s3'), lastval();
+currval|lastval
+ 2|2
+SELECT 1
+# create sequence s4 increment -1;
+CREATE SEQUENCE
+# select nextval('s4'), nextval('s4');
+nextval|nextval
+ -1|-2
+SELECT 1
+# select last_value, is_called from s3;
+last_value|is_called
+ 2|t
+SELECT 1
+# create sequence s5 increment -1 minvalue -2;
+CREATE SEQUENCE
+# select nextval('s5'); select nextval('s5'); select nextval('s5');
+nextval
+ -1
+SELECT 1
+nextval
+ -2
+SELECT 1
+ERROR 2200H nextval: reached minimum value of sequence "s5" (-2)
+# begin; select nextval('s1'); rollback; select nextval('s1');
+BEGIN
+nextval
+ 3
+SELECT 1
+ROLLBACK
+nextval
+ 4
+SELECT 1
+# begin; select nextval('s1'); savepoint a; select nextval('s1'); rollback to a; select nextval('s1'); commit;
+BEGIN
+nextval
+ 5
+SELECT 1
+SAVEPOINT
+nextval
+ 6
+SELECT 1
+ROLLBACK
+nextval
+ 7
+SELECT 1
+COMMIT
+# alter sequence s1 restart; select nextval('s1');
+ALTER SEQUENCE
+nextval
+ 1
+SELECT 1
+# alter sequence s1 restart with 100; select nextval('s1'), currval('s1');
+ALTER SEQUENCE
+nextval|currval
+ 100|100
+SELECT 1
+# begin; alter sequence s1 restart with 5; select nextval('s1'); rollback; select nextval('s1');
+BEGIN
+ALTER SEQUENCE
+nextval
+ 5
+SELECT 1
+ROLLBACK
+nextval
+ 101
+SELECT 1
+# alter sequence s1 increment by 10; select nextval('s1');
+ALTER SEQUENCE
+nextval
+ 111
+SELECT 1
+# alter sequence s1 maxvalue 50;
+ERROR 22023 RESTART value (111) cannot be greater than MAXVALUE (50)
+# alter sequence s1 minvalue 200;
+ERROR 22023 START value (1) cannot be less than MINVALUE (200)
+# alter sequence s1 start with 7 minvalue 5 maxvalue 1000; alter sequence s1 restart; select nextval('s1');
+ALTER SEQUENCE
+ALTER SEQUENCE
+nextval
+ 7
+SELECT 1
+# alter sequence s1 no maxvalue no minvalue cycle; 
+ALTER SEQUENCE
+# alter sequence s1 as smallint;
+ALTER SEQUENCE
+# select schemaname,sequencename,data_type,start_value,min_value,max_value,increment_by,cycle,cache_size,last_value from pg_sequences order by 2;
+schemaname|sequencename|data_type|start_value|min_value|max_value|increment_by|cycle|cache_size|last_value
+ public|s1|smallint|7|1|32767|10|t|1|7
+ public|s2|bigint|1|-5|10|-2|t|1|8
+ public|s3|bigint|1|1|2|1|f|1|2
+ public|s4|bigint|-1|-9223372036854775808|-1|-1|f|1|-2
+ public|s5|bigint|-1|-2|-1|-1|f|1|-2
+SELECT 5
+# select sequence_schema,sequence_name,data_type,numeric_precision,numeric_precision_radix,numeric_scale,start_value,minimum_value,maximum_value,increment,cycle_option from information_schema.sequences order by 2;
+sequence_schema|sequence_name|data_type|numeric_precision|numeric_precision_radix|numeric_scale|start_value|minimum_value|maximum_value|increment|cycle_option
+ public|s1|smallint|16|2|0|7|1|32767|10|YES
+ public|s2|bigint|64|2|0|1|-5|10|-2|YES
+ public|s3|bigint|64|2|0|1|1|2|1|NO
+ public|s4|bigint|64|2|0|-1|-9223372036854775808|-1|-1|NO
+ public|s5|bigint|64|2|0|-1|-2|-1|-1|NO
+SELECT 5
+# select relname, relkind from pg_class where relkind='S' order by 1;
+relname|relkind
+ s1|S
+ s2|S
+ s3|S
+ s4|S
+ s5|S
+SELECT 5
+# alter sequence nope restart;
+ERROR 42P01 relation "nope" does not exist
+# alter sequence if exists nope restart;
+ALTER SEQUENCE
+# drop sequence nope;
+ERROR 42P01 sequence "nope" does not exist
+# drop sequence if exists nope;
+DROP SEQUENCE
+# select nextval('nope');
+ERROR 42P01 relation "nope" does not exist
+# create table t(id serial primary key, a int);
+CREATE TABLE
+# select nextval('t');
+ERROR 42809 cannot open relation "t"
+  detail: This operation is not supported for tables.
+# insert into t(a) values (1),(2) returning *;
+id|a
+ 1|1
+ 2|2
+INSERT 0 2
+# select pg_get_serial_sequence('t','id'), pg_get_serial_sequence('t','a');
+pg_get_serial_sequence|pg_get_serial_sequence
+ public.t_id_seq|NULL
+SELECT 1
+# select pg_get_serial_sequence('t','nope');
+ERROR 42703 column "nope" of relation "t" does not exist
+# select pg_get_serial_sequence('nope','id');
+ERROR 42P01 relation "nope" does not exist
+# select column_default from information_schema.columns where table_name='t' order by ordinal_position;
+column_default
+ nextval('t_id_seq'::regclass)
+ NULL
+SELECT 2
+# drop sequence t_id_seq;
+ERROR 2BP01 cannot drop sequence t_id_seq because other objects depend on it
+  detail: default value for column id of table t depends on sequence t_id_seq
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# insert into t values (3,3); insert into t(a) values (4);
+INSERT 0 1
+ERROR 23505 duplicate key value violates unique constraint "t_pkey"
+  detail: Key (id)=(3) already exists.
+  schema: public
+  table: t
+  constraint: t_pkey
+# insert into t(a) values (4) returning *;
+id|a
+ 4|4
+INSERT 0 1
+# create table t2(id int default nextval('t_id_seq'), b bigserial, c smallserial);
+CREATE TABLE
+# insert into t2 default values returning *;
+id|b|c
+ 5|1|1
+INSERT 0 1
+# drop table t;
+ERROR 2BP01 cannot drop table t because other objects depend on it
+  detail: default value for column id of table t2 depends on sequence t_id_seq
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# drop table t cascade;
+DROP TABLE
+# insert into t2 default values returning id, b, c;
+id|b|c
+ NULL|2|2
+INSERT 0 1
+# create table t3(id int default nextval('nope'));
+ERROR 42P01 relation "nope" does not exist
+# create table t4(id int generated always as identity (start with 10 increment by 5), b int);
+CREATE TABLE
+# insert into t4(b) values (1),(2) returning *;
+id|b
+ 10|1
+ 15|2
+INSERT 0 2
+# truncate t4; insert into t4(b) values (3) returning *;
+TRUNCATE TABLE
+id|b
+ 20|3
+INSERT 0 1
+# truncate t4 restart identity; insert into t4(b) values (3) returning *;
+TRUNCATE TABLE
+id|b
+ 10|3
+INSERT 0 1
+# begin; truncate t4 restart identity; insert into t4(b) values (3) returning *; rollback; insert into t4(b) values (3) returning *;
+BEGIN
+TRUNCATE TABLE
+id|b
+ 10|3
+INSERT 0 1
+ROLLBACK
+id|b
+ 15|3
+INSERT 0 1
+# create sequence own owned by t2.b;
+CREATE SEQUENCE
+# create sequence own2 owned by t2.nope;
+ERROR 42703 column "nope" of relation "t2" does not exist
+# create sequence own2 owned by nope.nope;
+ERROR 42P01 relation "nope" does not exist
+# alter table t2 drop column b;
+ALTER TABLE
+# select sequencename from pg_sequences order by 1;
+sequencename
+ s1
+ s2
+ s3
+ s4
+ s5
+ t2_c_seq
+ t4_id_seq
+SELECT 7
+# alter table t2 rename column c to cc;
+ALTER TABLE
+# select pg_get_serial_sequence('t2','cc');
+pg_get_serial_sequence
+ public.t2_c_seq
+SELECT 1
+# alter table t2 rename to t2b;
+ALTER TABLE
+# insert into t2b default values returning *;
+id|cc
+ NULL|3
+INSERT 0 1
+# select pg_get_serial_sequence('t2b','cc');
+pg_get_serial_sequence
+ public.t2_c_seq
+SELECT 1
+# alter sequence t2_c_seq rename to zz;
+ALTER SEQUENCE
+# insert into t2b default values returning *;
+id|cc
+ NULL|4
+INSERT 0 1
+# alter sequence zz owned by none; drop table t2b; select nextval('zz');
+ALTER SEQUENCE
+DROP TABLE
+nextval
+ 5
+SELECT 1
+# create schema sc; create sequence sc."Q s"; select nextval('sc."Q s"'); select nextval('sc.nope');
+CREATE SCHEMA
+CREATE SEQUENCE
+nextval
+ 1
+SELECT 1
+ERROR 42P01 relation "sc.nope" does not exist
+# select 'sc."Q s"'::regclass::text, 'x' || 's1'::regclass;
+ERROR 42P01 relation "sc.Q s" does not exist
+# create table sc.t(id serial); insert into sc.t default values returning *;
+ERROR 3F000 schema "sc" does not exist
+# select column_default from information_schema.columns where table_schema='sc';
+column_default
+SELECT 0
+# drop schema sc cascade;
+ERROR 3F000 schema "sc" does not exist
+# select sequencename from pg_sequences order by 1;
+sequencename
+ s1
+ s2
+ s3
+ s4
+ s5
+ t4_id_seq
+ zz
+SELECT 7
+# create table t_id_seq(x int); create table t(id serial); select pg_get_serial_sequence('t','id');
+CREATE TABLE
+CREATE TABLE
+pg_get_serial_sequence
+ public.t_id_seq1
+SELECT 1
+# create table s1(x int);
+ERROR 42P07 relation "s1" already exists
+# create sequence t;
+ERROR 42P07 relation "t" already exists
+# alter table t alter column id drop default; insert into t default values;
+ALTER TABLE
+ERROR 23502 null value in column "id" of relation "t" violates not-null constraint
+  detail: Failing row contains (null).
+  schema: public
+  table: t
+  column: id
+# alter table t alter column id set default nextval('s4'); insert into t default values returning *;
+ALTER TABLE
+id
+ -3
+INSERT 0 1
+# alter table t add column q serial; select * from t;
+ALTER TABLE
+id|q
+ -3|1
+SELECT 1
+# alter table t add column id2 int; alter table t alter column id2 add generated by default as identity;
+ALTER TABLE
+ERROR 55000 column "id2" of relation "t" must be declared NOT NULL before identity can be added
+# update t set id2 = 1; alter table t alter column id2 set not null; alter table t alter column id2 add generated by default as identity;
+ERROR 42703 column "id2" of relation "t" does not exist
+# insert into t default values returning *;
+id|q
+ -4|2
+INSERT 0 1
+# begin read only; select nextval('s4'); rollback;
+BEGIN
+ERROR 25006 cannot execute nextval() in a read-only transaction
+in transaction: E
+# select nextval('s3'::text), nextval('s3'::regclass);
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# select nextval('s4') from generate_series(1,3);
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# create sequence big start 9223372036854775807; select nextval('big'); select nextval('big');
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# select * from t where id = currval('s4') order by 1;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# update t set id = default where q = 1 returning id;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# insert into t(id) values (default) returning id;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# insert into t(id) select nextval('s4') returning id;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# drop table s4; drop sequence t;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+
+-- Relations of another kind
+# create sequence s4; create table t(id int); create index i1 on t(id);
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# drop table s4; drop sequence t; drop view t; drop table if exists v; drop index t; drop sequence if exists i1; drop index if exists s4;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# select nextval('t');
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# insert into t(id) select nextval('s4') returning id;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# alter table t rename column nope to x;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# create table t2(id int default nextval('s4'));
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# alter sequence s4 owned by t.id;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# drop table t;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# alter table t drop column id;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# create table r(id int primary key); create table r2(a int references r);
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# alter table r drop constraint r_pkey;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# alter table r drop column id;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+
+-- Move a sequence to another schema.
+# create schema s12; create sequence q12; create sequence s12.taken; create sequence taken;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# create table uses_q12(i int default nextval($$q12$$), own serial);
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# alter sequence q12 set schema missing;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# alter sequence q12 set schema public;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# alter sequence taken set schema s12;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# alter sequence uses_q12_own_seq set schema s12;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# insert into uses_q12 default values;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# alter sequence q12 set schema s12;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# insert into uses_q12 default values returning *;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# select nextval($$s12.q12$$);
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# select nextval($$q12$$);
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E

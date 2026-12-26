@@ -103,7 +103,7 @@ impl<'a> RowEnv<'a> {
                     return Ok(val.clone());
                 }
             }
-            return Err(SqlError::undefined_column(&format!("{q}.{name}")));
+            return Err(SqlError::undefined_column_in(q, name));
         }
         for ((_, col), val) in self.col_names.iter().zip(self.values.iter()) {
             if col.eq_ignore_ascii_case(name) {
@@ -226,6 +226,7 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
             data_type,
             numeric_precision,
             numeric_scale,
+            ..
         } => {
             let v = eval_expr(expr, env)?;
             eval_cast(v, data_type, *numeric_precision, *numeric_scale)
@@ -1354,7 +1355,16 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             if expr_val.is_null() {
                 Ok(Value::Null)
             } else {
-                Ok(Value::Text(expr_val.to_pg_text()))
+                let sql = expr_val.to_pg_text();
+                let pretty = match args.get(2) {
+                    Some(pretty) => eval_expr(pretty, env)? == Value::Bool(true),
+                    None => false,
+                };
+                Ok(Value::Text(if pretty {
+                    without_outer_parens(sql)
+                } else {
+                    sql
+                }))
             }
         }
         "pg_partition_ancestors" => {
@@ -1424,6 +1434,14 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }
         }
         "txid_current" | "pg_current_xact_id" => Ok(Value::Int64(1)),
+        "__kvist_enum_rank" | "__kvist_enum_label" => {
+            let value = eval_arg(args, 0, env)?;
+            let labels = match args.get(1) {
+                Some(Expr::Literal(Value::Array(labels))) => labels,
+                _ => return Err(SqlError::invalid_value("expected the labels of an enum")),
+            };
+            swap_enum_value(value, labels, &|| eval_arg(args, 2, env))
+        }
         "__kvist_distinct_from" => {
             let a = eval_arg(args, 0, env)?;
             let b = eval_arg(args, 1, env)?;
@@ -1776,6 +1794,13 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                     return result;
                 }
             }
+            if crate::executor::is_agg_name(other) {
+                // Aggregates are computed before anything else is, except for conditions.
+                return Err(SqlError::Pg {
+                    code: "42803",
+                    message: "aggregate functions are not allowed in WHERE".into(),
+                });
+            }
             Err(SqlError::feature_not_supported(format!(
                 "unknown function: {other}()"
             )))
@@ -2067,4 +2092,57 @@ pub(crate) fn is_pg_zero_based_vector_expr(expr: Option<&Expr>) -> bool {
         || col.eq_ignore_ascii_case("indcollation")
         || col.eq_ignore_ascii_case("indoption")
         || col.eq_ignore_ascii_case("proargtypes")
+}
+
+/// `a + b` for `(a + b)`, but `(a) + (b)` stays as it is.
+fn without_outer_parens(sql: String) -> String {
+    let mut depth = 0;
+    let mut quote = None;
+    for (i, c) in sql.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && i + 1 < sql.len() {
+            return sql;
+        }
+    }
+    match sql.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        Some(inner) => inner.to_string(),
+        None => sql,
+    }
+}
+
+/// The position of a label, or the other way around. Arrays keep their form.
+fn swap_enum_value(
+    value: Value,
+    labels: &[Value],
+    name: &dyn Fn() -> SqlResult<Value>,
+) -> SqlResult<Value> {
+    match value {
+        Value::Null => Ok(Value::Null),
+        Value::Int64(i) => {
+            let label = usize::try_from(i).ok().and_then(|i| labels.get(i));
+            Ok(label.cloned().unwrap_or(Value::Null))
+        }
+        Value::Array(items) => {
+            let items = items.into_iter().map(|v| swap_enum_value(v, labels, name));
+            items.collect::<SqlResult<_>>().map(Value::Array)
+        }
+        value => match labels.iter().position(|l| *l == value) {
+            Some(i) => Ok(Value::Int64(i as i64)),
+            None => Err(SqlError::Pg {
+                code: "22P02",
+                message: format!(
+                    "invalid input value for enum {}: \"{}\"",
+                    name()?,
+                    value.to_pg_text()
+                ),
+            }),
+        },
+    }
 }

@@ -2,13 +2,15 @@
 //! `psql` (`\d`, `\d+`, `\dt`, `\di`, `\dn`, `\l`, `\dv`), `tokio-postgres`, `sqlx`,
 //! Prisma, Drizzle, and Kysely introspect KvistDB seamlessly.
 
-use crate::ast::ForeignKeyAction;
+use crate::ast::{ForeignKeyAction, Identity};
 use crate::catalog::{
-    ColumnInfo, KvView, TableSchema, encode_numeric_typmod, format_expr_sql, list_databases,
-    list_enums, list_schemas, list_tables, list_views, schema_oid,
+    ColumnInfo, KvView, SequenceSchema, TableSchema, encode_numeric_typmod, format_expr_sql,
+    list_databases, list_enums, list_schemas, list_sequences, list_tables, list_views, schema_oid,
 };
 use crate::error::SqlResult;
+use crate::executor::for_each_sequence_name;
 use crate::types::{DataType, Value};
+use kvist_store::SequenceState;
 
 pub struct VirtualTable {
     pub columns: Vec<ColumnInfo>,
@@ -172,43 +174,6 @@ pub fn lookup_indexdef<V: KvView + ?Sized>(
                 }
                 return Ok(Some(format_index_def(t, idx)));
             }
-        }
-    }
-    Ok(None)
-}
-
-/// Look up `pg_get_serial_sequence(table_name, column_name)`.
-pub fn lookup_serial_sequence<V: KvView + ?Sized>(
-    view: &V,
-    table_spec: &str,
-    col_name: &str,
-) -> SqlResult<Option<String>> {
-    let trimmed = table_spec.trim();
-    let (sch, tbl) = if let Some((s, t)) = trimmed.split_once('.') {
-        (Some(s.trim().trim_matches('"')), t.trim().trim_matches('"'))
-    } else {
-        (None, trimmed.trim_matches('"'))
-    };
-    let tables = list_tables(view)?;
-    for t in &tables {
-        let schema_ok = match sch {
-            Some(s) => t.schema.eq_ignore_ascii_case(s),
-            None => t.schema.eq_ignore_ascii_case("public"),
-        };
-        if schema_ok && t.name.eq_ignore_ascii_case(tbl) {
-            if let Some(c) = t
-                .columns
-                .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(col_name))
-                && c.auto_increment
-            {
-                return Ok(Some(format!(
-                    "{}.{}",
-                    crate::eval::pg_quote_ident(&t.schema),
-                    crate::eval::pg_quote_ident(&format!("{}_{}_seq", t.name, c.name))
-                )));
-            }
-            return Ok(None);
         }
     }
     Ok(None)
@@ -397,20 +362,47 @@ pub fn lookup_constraintdef<V: KvView + ?Sized>(
         .map(|c| c.definition))
 }
 
-fn col_default_sql(t: &TableSchema, c: &crate::ast::ColumnDef) -> Option<String> {
-    if let Some(expr) = &c.default_expr {
-        Some(format_expr_sql(expr))
-    } else if c.auto_increment {
-        let seq = crate::eval::pg_quote_ident(&format!("{}_{}_seq", t.name, c.name));
-        let qualified = if t.schema.eq_ignore_ascii_case("public") {
-            seq
-        } else {
-            format!("{}.{seq}", crate::eval::pg_quote_ident(&t.schema))
-        };
-        Some(format!("nextval('{qualified}'::regclass)"))
-    } else {
-        None
+/// What `pg_get_expr` gives for the default or the generation expression of a column.
+fn col_default_sql(t: &TableSchema, position: usize) -> Option<String> {
+    let c = &t.columns[position];
+    if c.identity.is_some() {
+        return None;
     }
+    if c.auto_increment {
+        let sequence = SequenceSchema::implicit(t, position).qualified_name();
+        return Some(format!("nextval({})", regclass_literal(&sequence)));
+    }
+    let mut expr = c
+        .default_expr
+        .as_ref()
+        .or(c.generated_expr.as_ref())?
+        .clone();
+    // Shown as PostgreSQL does, but stored without the cast.
+    let mut names = Vec::new();
+    for_each_sequence_name(&mut expr, &mut |name| {
+        names.push(std::mem::replace(name, format!("\u{0}{}", names.len())));
+    });
+    let mut sql = format_expr_sql(&expr);
+    for (i, name) in names.iter().enumerate() {
+        sql = sql.replacen(&format!("'\u{0}{i}'"), &regclass_literal(name), 1);
+    }
+    Some(sql)
+}
+
+fn regclass_literal(sequence: &str) -> String {
+    let short = sequence.strip_prefix("public.").unwrap_or(sequence);
+    format!("'{}'::regclass", short.replace('\'', "''"))
+}
+
+/// The last value of a sequence that is part of a commit.
+fn stored_last_value<V: KvView + ?Sized>(view: &V, seq: &SequenceSchema) -> SqlResult<Value> {
+    let raw = view.kv_get(&seq.state_key())?;
+    let state = raw.and_then(|raw| SequenceState::decode(&raw));
+    let state = state.unwrap_or(seq.initial_state());
+    Ok(match state.is_called {
+        true => Value::Int64(state.last),
+        false => Value::Null,
+    })
 }
 
 pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
@@ -512,13 +504,25 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("generation_expression", DataType::Text),
                     col("is_updatable", DataType::Text),
                 ];
+                let sequences = list_sequences(view)?;
                 let enums = list_enums(view)?;
                 let mut rows = Vec::new();
                 for t in &tables {
                     for (i, c) in t.columns.iter().enumerate() {
-                        let def_val = col_default_sql(t, c)
-                            .map(Value::Text)
-                            .unwrap_or(Value::Null);
+                        let sql = col_default_sql(t, i).map_or(Value::Null, Value::Text);
+                        let is_owned = |s: &&SequenceSchema| {
+                            (s.owner.as_ref()).is_some_and(|(id, name)| {
+                                *id == t.id && c.name.eq_ignore_ascii_case(name)
+                            })
+                        };
+                        let sequence = (c.identity).and_then(|_| sequences.iter().find(is_owned));
+                        let identity = |f: fn(&SequenceSchema) -> String| {
+                            sequence.map_or(Value::Null, |s| Value::Text(f(s)))
+                        };
+                        let (default, generated) = match c.generated_expr {
+                            Some(_) => (Value::Null, sql),
+                            None => (sql, Value::Null),
+                        };
                         let (prec, radix, scale) = match c.data_type {
                             DataType::Int2 => (Some(16), Some(2), Some(0)),
                             DataType::Int4 => (Some(32), Some(2), Some(0)),
@@ -581,7 +585,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Text(t.name.clone()),
                             Value::Text(c.name.clone()),
                             Value::Int64((i + 1) as i64),
-                            def_val,
+                            default,
                             Value::Text(if c.nullable { "YES" } else { "NO" }.into()),
                             Value::Text(info_data_type),
                             Value::Null,
@@ -593,15 +597,31 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Text(active_database.to_string()),
                             Value::Text(udt_schema),
                             Value::Text(udt_name),
-                            Value::Text("NO".into()),
-                            Value::Null,
-                            Value::Null,
-                            Value::Null,
-                            Value::Null,
-                            Value::Null,
-                            Value::Null,
-                            Value::Text("NEVER".into()),
-                            Value::Null,
+                            Value::Text(if sequence.is_some() { "YES" } else { "NO" }.into()),
+                            c.identity.map_or(Value::Null, |i| {
+                                let text = match i {
+                                    Identity::Always => "ALWAYS",
+                                    Identity::ByDefault => "BY DEFAULT",
+                                };
+                                Value::Text(text.into())
+                            }),
+                            identity(|s| s.start.to_string()),
+                            identity(|s| s.increment.to_string()),
+                            identity(|s| s.max_value.to_string()),
+                            identity(|s| s.min_value.to_string()),
+                            Value::Text(match sequence {
+                                Some(s) if s.cycle => "YES".into(),
+                                _ => "NO".into(),
+                            }),
+                            Value::Text(
+                                if generated.is_null() {
+                                    "NEVER"
+                                } else {
+                                    "ALWAYS"
+                                }
+                                .into(),
+                            ),
+                            generated,
                             Value::Text("YES".into()),
                         ]);
                     }
@@ -943,32 +963,29 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("increment", DataType::Text),
                     col("cycle_option", DataType::Text),
                 ];
-                let mut rows = Vec::new();
-                for t in &tables {
-                    for c in &t.columns {
-                        if c.auto_increment {
-                            let (dt_name, prec, max_v) = match c.data_type {
-                                DataType::Int2 => ("smallint", 16i64, "32767"),
-                                DataType::Int4 => ("integer", 32i64, "2147483647"),
-                                _ => ("bigint", 64i64, "9223372036854775807"),
-                            };
-                            rows.push(vec![
-                                Value::Text(active_database.to_string()),
-                                Value::Text(t.schema.clone()),
-                                Value::Text(format!("{}_{}_seq", t.name, c.name)),
-                                Value::Text(dt_name.into()),
-                                Value::Int64(prec),
-                                Value::Int64(2),
-                                Value::Int64(0),
-                                Value::Text("1".into()),
-                                Value::Text("1".into()),
-                                Value::Text(max_v.into()),
-                                Value::Text("1".into()),
-                                Value::Text("NO".into()),
-                            ]);
-                        }
-                    }
-                }
+                let rows = (list_sequences(view)?.into_iter())
+                    .map(|seq| {
+                        let precision = match seq.data_type {
+                            DataType::Int2 => 16,
+                            DataType::Int4 => 32,
+                            _ => 64,
+                        };
+                        vec![
+                            Value::Text(active_database.to_string()),
+                            Value::Text(seq.schema),
+                            Value::Text(seq.name),
+                            Value::Text(seq.data_type.pg_display_name()),
+                            Value::Int64(precision),
+                            Value::Int64(2),
+                            Value::Int64(0),
+                            Value::Text(seq.start.to_string()),
+                            Value::Text(seq.min_value.to_string()),
+                            Value::Text(seq.max_value.to_string()),
+                            Value::Text(seq.increment.to_string()),
+                            Value::Text(if seq.cycle { "YES" } else { "NO" }.into()),
+                        ]
+                    })
+                    .collect();
                 return Ok(Some(VirtualTable {
                     columns: cols,
                     rows,
@@ -1267,6 +1284,27 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         ]);
                     }
                 }
+                for seq in list_sequences(view)? {
+                    let oid = Value::Int64(table_oid(seq.id));
+                    let nsp = Value::Int64(schema_oid(view, &seq.schema));
+                    let row = (cols.iter()).map(|c| match c.name.as_str() {
+                        "oid" | "relfilenode" => oid.clone(),
+                        "relname" => Value::Text(seq.name.clone()),
+                        "relnamespace" => nsp.clone(),
+                        "relkind" => Value::Text("S".into()),
+                        "relowner" => Value::Int64(10),
+                        "relpages" => Value::Int64(1),
+                        "relnatts" => Value::Int64(3),
+                        "reltuples" => Value::Float64(1.0),
+                        "relpersistence" => Value::Text("p".into()),
+                        "relreplident" => Value::Text("n".into()),
+                        "relispopulated" => Value::Bool(true),
+                        "relacl" | "reloptions" | "relpartbound" => Value::Null,
+                        _ if c.data_type == DataType::Bool => Value::Bool(false),
+                        _ => Value::Int64(0),
+                    });
+                    rows.push(row.collect());
+                }
                 for (vi, v) in list_views(view)?.iter().enumerate() {
                     let void = view_oid(vi);
                     let nsp = schema_oid(view, &v.schema);
@@ -1357,11 +1395,10 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         } else {
                             0
                         };
-                        let collation = if matches!(c.data_type, DataType::Text) {
-                            100
-                        } else {
-                            0
-                        };
+                        // Text, but not the enum types that are stored as text.
+                        let is_text = c.data_type == DataType::Text
+                            && typid == i64::from(c.data_type.pg_oid());
+                        let collation = if is_text { 100 } else { 0 };
                         let storage = if c.data_type.pg_type_size() < 0 {
                             "x"
                         } else {
@@ -1377,10 +1414,18 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Int64(ndims),
                             Value::Int64(typmod as i64),
                             Value::Bool(!c.nullable),
-                            Value::Bool(c.default_expr.is_some() || c.auto_increment),
+                            Value::Bool(
+                                (c.default_expr.is_some() && c.identity.is_none())
+                                    || c.generated_expr.is_some()
+                                    || c.auto_increment,
+                            ),
                             Value::Bool(false),
-                            Value::Text(String::new()),
-                            Value::Text(String::new()),
+                            Value::Text(match c.identity {
+                                Some(Identity::Always) => "a".into(),
+                                Some(Identity::ByDefault) => "d".into(),
+                                None => String::new(),
+                            }),
+                            Value::Text(if c.generated_expr.is_some() { "s" } else { "" }.into()),
                             Value::Bool(false),
                             Value::Bool(true),
                             Value::Int64(0),
@@ -1406,8 +1451,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                 let mut oid = 70000i64;
                 for t in &tables {
                     let toid = table_oid(t.id);
-                    for (i, c) in t.columns.iter().enumerate() {
-                        if let Some(def_sql) = col_default_sql(t, c) {
+                    for i in 0..t.columns.len() {
+                        if let Some(def_sql) = col_default_sql(t, i) {
                             rows.push(vec![
                                 Value::Int64(oid),
                                 Value::Int64(toid),
@@ -2326,6 +2371,26 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                 }));
             }
             "pg_depend" => {
+                // Sequences that are dropped with a column.
+                let mut rows = Vec::new();
+                for seq in list_sequences(view)? {
+                    let owner = seq.owner.as_ref().and_then(|(id, column)| {
+                        let t = tables.iter().find(|t| t.id == *id)?;
+                        let c = t.col_index(column)?;
+                        Some((t.id, c + 1, t.columns[c].identity.is_some()))
+                    });
+                    if let Some((table, column, is_identity)) = owner {
+                        rows.push(vec![
+                            Value::Int64(1259),
+                            Value::Int64(table_oid(seq.id)),
+                            Value::Int64(0),
+                            Value::Int64(1259),
+                            Value::Int64(table_oid(table)),
+                            Value::Int64(column as i64),
+                            Value::Text(if is_identity { "i" } else { "a" }.into()),
+                        ]);
+                    }
+                }
                 return Ok(Some(VirtualTable {
                     columns: vec![
                         col("classid", DataType::Int4),
@@ -2336,7 +2401,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         col("refobjsubid", DataType::Int4),
                         col("deptype", DataType::Text),
                     ],
-                    rows: Vec::new(),
+                    rows,
                 }));
             }
             "pg_sequence" => {
@@ -2351,34 +2416,39 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         col("seqcache", DataType::Int8),
                         col("seqcycle", DataType::Bool),
                     ],
-                    rows: Vec::new(),
+                    rows: (list_sequences(view)?.iter())
+                        .map(|seq| {
+                            vec![
+                                Value::Int64(table_oid(seq.id)),
+                                Value::Int64(seq.data_type.pg_oid().into()),
+                                Value::Int64(seq.start),
+                                Value::Int64(seq.increment),
+                                Value::Int64(seq.max_value),
+                                Value::Int64(seq.min_value),
+                                Value::Int64(seq.cache),
+                                Value::Bool(seq.cycle),
+                            ]
+                        })
+                        .collect(),
                 }));
             }
             "pg_sequences" => {
                 let mut rows = Vec::new();
-                for t in &tables {
-                    for c in &t.columns {
-                        if c.auto_increment {
-                            let (dt_name, max_v) = match c.data_type {
-                                DataType::Int2 => ("smallint", i16::MAX as i64),
-                                DataType::Int4 => ("integer", i32::MAX as i64),
-                                _ => ("bigint", i64::MAX),
-                            };
-                            rows.push(vec![
-                                Value::Text(t.schema.clone()),
-                                Value::Text(format!("{}_{}_seq", t.name, c.name)),
-                                Value::Text("postgres".into()),
-                                Value::Text(dt_name.into()),
-                                Value::Int64(1),
-                                Value::Int64(1),
-                                Value::Int64(max_v),
-                                Value::Int64(1),
-                                Value::Bool(false),
-                                Value::Int64(1),
-                                Value::Null,
-                            ]);
-                        }
-                    }
+                for seq in list_sequences(view)? {
+                    let last_value = stored_last_value(view, &seq)?;
+                    rows.push(vec![
+                        Value::Text(seq.schema),
+                        Value::Text(seq.name),
+                        Value::Text("postgres".into()),
+                        Value::Text(seq.data_type.pg_display_name()),
+                        Value::Int64(seq.start),
+                        Value::Int64(seq.min_value),
+                        Value::Int64(seq.max_value),
+                        Value::Int64(seq.increment),
+                        Value::Bool(seq.cycle),
+                        Value::Int64(seq.cache),
+                        last_value,
+                    ]);
                 }
                 return Ok(Some(VirtualTable {
                     columns: vec![

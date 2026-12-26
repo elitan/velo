@@ -340,6 +340,27 @@ impl Value {
         Ok(self.as_i64()?.unwrap_or_default())
     }
 
+    /// Like `cast_i64`, with the name of the integer type for errors.
+    fn cast_int(&self, ty: &str) -> SqlResult<i64> {
+        self.cast_i64().map_err(|e| match (self, e.sqlstate()) {
+            (Self::Text(_), "22003") => self.int_out_of_range(ty),
+            (Self::Text(s), "22P02") => {
+                SqlError::invalid_value(format!("invalid input syntax for type {ty}: \"{s}\""))
+            }
+            _ => e,
+        })
+    }
+
+    fn int_out_of_range(&self, ty: &str) -> SqlError {
+        match self {
+            Self::Text(s) => SqlError::Pg {
+                code: "22003",
+                message: format!("value \"{s}\" is out of range for type {ty}"),
+            },
+            _ => SqlError::out_of_range(ty),
+        }
+    }
+
     /// Like [`Self::cast_to`], but moves values that already have the right type.
     pub fn into_type(self, target: &DataType) -> SqlResult<Value> {
         match (&self, target) {
@@ -394,20 +415,20 @@ impl Value {
                 _ => Ok(Value::Bool(self.as_bool()?.unwrap())),
             },
             DataType::Int2 => {
-                let v = self.cast_i64()?;
+                let v = self.cast_int("smallint")?;
                 if !(i16::MIN as i64..=i16::MAX as i64).contains(&v) {
-                    return Err(SqlError::out_of_range("smallint"));
+                    return Err(self.int_out_of_range("smallint"));
                 }
                 Ok(Value::Int64(v))
             }
             DataType::Int4 => {
-                let v = self.cast_i64()?;
+                let v = self.cast_int("integer")?;
                 if !(i32::MIN as i64..=i32::MAX as i64).contains(&v) {
-                    return Err(SqlError::out_of_range("integer"));
+                    return Err(self.int_out_of_range("integer"));
                 }
                 Ok(Value::Int64(v))
             }
-            DataType::Int8 => Ok(Value::Int64(self.cast_i64()?)),
+            DataType::Int8 => Ok(Value::Int64(self.cast_int("bigint")?)),
             DataType::Float4 => to_float4(self.as_f64()?.unwrap()).map(Value::Float64),
             DataType::Float8 => {
                 let f = self.as_f64()?.unwrap_or_default();
@@ -438,9 +459,9 @@ impl Value {
             },
             DataType::Uuid => match self {
                 Self::Uuid(u) => Ok(Self::Uuid(*u)),
-                Self::Text(s) => Uuid::parse_str(s.trim())
-                    .map(Self::Uuid)
-                    .map_err(|_| SqlError::invalid_value(format!("invalid uuid: \"{s}\""))),
+                Self::Text(s) => Uuid::parse_str(s.trim()).map(Self::Uuid).map_err(|_| {
+                    SqlError::invalid_value(format!("invalid input syntax for type uuid: \"{s}\""))
+                }),
                 _ => Err(SqlError::invalid_value("cannot cast to uuid")),
             },
             DataType::Date => match self {
@@ -470,9 +491,10 @@ impl Value {
             }
             DataType::Jsonb => match self {
                 Self::Jsonb(j) => Ok(Self::Jsonb(j.clone())),
-                Self::Text(s) => serde_json::from_str(s)
-                    .map(Self::Jsonb)
-                    .map_err(|e| SqlError::invalid_value(format!("invalid jsonb: {e}"))),
+                Self::Text(s) => serde_json::from_str(s).map(Self::Jsonb).map_err(|e| {
+                    SqlError::invalid_value("invalid input syntax for type json")
+                        .with_detail(format!("The input is not valid JSON: {e}."))
+                }),
                 _ => Ok(Self::Jsonb(crate::eval::value_to_json(self.clone()))),
             },
             DataType::Vector(dim) => {
@@ -1502,7 +1524,8 @@ fn parse_pg_array_text(s: &str, inner: &DataType) -> SqlResult<Value> {
     }
     let mut chars = s.trim().chars().peekable();
     if chars.next() != Some('{') {
-        return Err(bad());
+        let detail = "Array value must start with \"{\" or dimension information.";
+        return Err(bad().with_detail(detail));
     }
     // Arrays that are still open, innermost last.
     let mut open: Vec<Vec<Value>> = vec![Vec::new()];

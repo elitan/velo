@@ -8,8 +8,10 @@ use kvist_store::{WriteBatch, next_prefix};
 use crate::ast::{ForeignKeyAction, IndexMethod};
 use crate::catalog::*;
 use crate::commit::{ChildRef, Effects};
-use crate::error::{SqlError, SqlResult};
-use crate::executor::{OverlayView, copy_ops, delete_all_indexes, replace_row, validate_row};
+use crate::error::{SqlError, SqlResult, describe_key};
+use crate::executor::{
+    OverlayView, compute_generated, copy_ops, delete_all_indexes, replace_row, validate_row,
+};
 use crate::interrupt::Interrupt;
 use crate::types::{Value, decode_row};
 
@@ -149,10 +151,15 @@ pub(crate) fn check_references<'a>(
 ) -> SqlResult<()> {
     match missing_references(view, effects, schema, rows)?.first() {
         None => Ok(()),
-        Some(m) => Err(SqlError::foreign_key_violation(format!(
-            "insert or update on table \"{}\" violates foreign key constraint \"{}\"",
-            schema.name, m.constraint
-        ))),
+        Some(m) => Err(SqlError::foreign_key_violation(
+            format!(
+                "insert or update on table \"{}\" violates foreign key constraint \"{}\"",
+                schema.name, m.constraint
+            ),
+            format!("Key {} is not present in table \"{}\".", m.key, m.parent),
+            schema,
+            &m.constraint,
+        )),
     }
 }
 
@@ -162,6 +169,8 @@ pub(crate) struct Missing {
     pub row: usize,
     pub parent: String,
     pub constraint: String,
+    /// Its columns and values.
+    pub key: String,
 }
 
 /// Every missing key that `rows` reference.
@@ -196,6 +205,7 @@ pub(crate) fn missing_references<'a>(
                     row: i,
                     parent: parent.name.clone(),
                     constraint: fk.constraint_name(&schema.name),
+                    key: describe_key(schema, &fk.columns, row, false),
                 });
             }
             // The parent must not be deleted before this commits.
@@ -254,9 +264,11 @@ fn referencing_rows<V>(
     Ok(out)
 }
 
+/// `vals` are what `child` references in the columns `ref_cols` of `parent`.
 fn still_referenced(
-    parent: &str,
-    child: &str,
+    (parent, ref_cols): (&TableSchema, &[usize]),
+    vals: &[Value],
+    child: &TableSchema,
     fk: &ForeignKeyConstraint,
     action: ForeignKeyAction,
 ) -> SqlError {
@@ -264,13 +276,26 @@ fn still_referenced(
         ForeignKeyAction::Restrict => ("23001", "RESTRICT setting of "),
         _ => ("23503", ""),
     };
+    let constraint = fk.constraint_name(&child.name);
+    let mut row = vec![Value::Null; parent.columns.len()];
+    for (&c, v) in ref_cols.iter().zip(vals) {
+        row[c] = v.clone();
+    }
+    let key = describe_key(parent, ref_cols, &row, false);
     SqlError::Pg {
         code,
         message: format!(
-            "update or delete on table \"{parent}\" violates {setting}foreign key constraint \"{}\" on table \"{child}\"",
-            fk.constraint_name(child)
+            "update or delete on table \"{}\" violates {setting}foreign key constraint \"{constraint}\" on table \"{}\"",
+            parent.name, child.name
         ),
     }
+    .with_detail(match action {
+        ForeignKeyAction::Restrict => {
+            format!("Key {key} is referenced from table \"{}\".", child.name)
+        }
+        _ => format!("Key {key} is still referenced from table \"{}\".", child.name),
+    })
+    .on_constraint(child, &constraint)
 }
 
 /// Apply `ON DELETE` / `ON UPDATE` actions after the rows of `parent` in `changes` were changed.
@@ -352,7 +377,9 @@ pub(crate) fn apply_parent_changes(
                         }
                         ForeignKeyAction::SetNull => Some(vec![Value::Null; fk.columns.len()]),
                         ForeignKeyAction::Restrict | ForeignKeyAction::NoAction => {
-                            return Err(still_referenced(&parent.name, &child.name, fk, action));
+                            let (vals, _) = &keys[&enc];
+                            let parent = (parent, ref_cols.as_slice());
+                            return Err(still_referenced(parent, vals, child, fk, action));
                         }
                     };
                     let Some(new_key) = new_key else {
@@ -371,6 +398,7 @@ pub(crate) fn apply_parent_changes(
                     for (&c, v) in fk.columns.iter().zip(new_key) {
                         new_row[c] = v;
                     }
+                    compute_generated(child, [&mut new_row], branch)?;
                     validate_row(child, &new_row, &[], branch)?;
                     let new_rk =
                         replace_row(ov, batch, effects, child, (&rk, &row), &new_row, branch)?;
@@ -398,9 +426,13 @@ pub(crate) fn apply_parent_changes(
                 gone.insert(enc, (old, new));
             }
         }
-        if !gone.is_empty() && !referencing_rows(ov, child, &fk.columns, &gone)?.is_empty() {
+        if gone.is_empty() {
+            continue;
+        }
+        if let Some((_, _, enc)) = referencing_rows(ov, child, &fk.columns, &gone)?.first() {
+            let parent = (parent, ref_cols.as_slice());
             let action = ForeignKeyAction::NoAction;
-            return Err(still_referenced(&parent.name, &child.name, fk, action));
+            return Err(still_referenced(parent, &gone[enc].0, child, fk, action));
         }
     }
     // Cascaded columns may be part of other foreign keys, or not fit the new value exactly.
