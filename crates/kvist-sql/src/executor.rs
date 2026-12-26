@@ -5896,7 +5896,7 @@ impl Session {
         while if up { cur <= stop } else { cur >= stop } {
             self.interrupt.tick()?;
             out.push(Value::Numeric(cur.clone()));
-            cur = cur.add(&step);
+            cur = cur.add(&step)?;
         }
         Ok((data_type, out))
     }
@@ -7771,7 +7771,7 @@ fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
             Ok((Value::Int64(i), down == f && i as f64 == f))
         }
         (Value::Numeric(n), DataType::Int2 | DataType::Int4 | DataType::Int8) => {
-            let down = n.floor();
+            let down = n.floor()?;
             Ok(match down.to_i64() {
                 Ok(i) => (Value::Int64(i), down == n),
                 Err(_) if n < PgNumeric::zero() => (Value::Int64(i64::MIN), false),

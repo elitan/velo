@@ -446,7 +446,7 @@ impl Total {
             }
             Value::Numeric(n) => {
                 self.numeric = Some(match self.numeric.take() {
-                    Some(sum) => sum.add(n),
+                    Some(sum) => sum.add(n)?,
                     None => n.clone(),
                 });
             }
@@ -484,7 +484,7 @@ impl Total {
             (self.ints.checked_add(other.ints)).ok_or_else(|| SqlError::out_of_range("bigint"))?;
         if let Some(n) = other.numeric {
             self.numeric = Some(match self.numeric.take() {
-                Some(sum) => sum.add(&n),
+                Some(sum) => sum.add(&n)?,
                 None => n,
             });
         }
@@ -498,13 +498,13 @@ impl Total {
     }
 
     /// Everything but intervals, or `None` if there is a float.
-    fn exact(&self) -> Option<PgNumeric> {
+    fn exact(&self) -> SqlResult<Option<PgNumeric>> {
         let ints = PgNumeric::from_i128(self.ints);
-        match (&self.float, &self.numeric) {
+        Ok(match (&self.float, &self.numeric) {
             (Some(_), _) => None,
-            (None, Some(n)) => Some(n.add(&ints)),
+            (None, Some(n)) => Some(n.add(&ints)?),
             (None, None) => Some(ints),
-        }
+        })
     }
 
     fn as_float(&self) -> f64 {
@@ -512,18 +512,18 @@ impl Total {
         self.float.unwrap_or(0.0) + numeric + self.ints as f64
     }
 
-    fn sum(&self) -> Value {
+    fn sum(&self) -> SqlResult<Value> {
         if self.count == 0 {
-            return Value::Null;
+            return Ok(Value::Null);
         }
         if let Some(iv) = self.interval {
-            return Value::Interval(iv);
+            return Ok(Value::Interval(iv));
         }
-        match (self.exact(), i64::try_from(self.ints)) {
+        Ok(match (self.exact()?, i64::try_from(self.ints)) {
             (Some(_), Ok(i)) if self.numeric.is_none() => Value::Int64(i),
             (Some(n), _) => Value::Numeric(n),
             (None, _) => Value::Float64(self.as_float()),
-        }
+        })
     }
 
     fn avg(&self) -> SqlResult<Value> {
@@ -533,7 +533,7 @@ impl Total {
         if let Some(iv) = self.interval {
             return iv.div_scalar(self.count as f64).map(Value::Interval);
         }
-        match self.exact() {
+        match self.exact()? {
             Some(n) => n.div(&PgNumeric::from_i64(self.count)).map(Value::Numeric),
             None => Ok(Value::Float64(self.as_float() / self.count as f64)),
         }
@@ -828,7 +828,7 @@ impl AggState {
     pub fn finalize(self) -> SqlResult<Value> {
         Ok(match self {
             Self::CountStar(c) | Self::Count { count: c, .. } => Value::Int64(c),
-            Self::Sum(total) => total.sum(),
+            Self::Sum(total) => total.sum()?,
             Self::Avg(total) => total.avg()?,
             Self::Min(v) | Self::Max(v) => v.unwrap_or(Value::Null),
             Self::Distinct { inner, .. } => inner.finalize()?,
@@ -839,14 +839,14 @@ impl AggState {
                 if items.is_empty() {
                     Value::Null
                 } else {
-                    Value::Jsonb(serde_json::Value::Array(items))
+                    Value::jsonb(serde_json::Value::Array(items))?
                 }
             }
             Self::JsonObjectAgg { map } => {
                 if map.is_empty() {
                     Value::Null
                 } else {
-                    Value::Jsonb(serde_json::Value::Object(map))
+                    Value::jsonb(serde_json::Value::Object(map))?
                 }
             }
             Self::StringAgg { parts, delim } => {

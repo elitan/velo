@@ -2,8 +2,10 @@
 
 use std::cmp::Ordering;
 
+use serde::Deserialize;
 use serde_json::{Map, Number, Value as Json};
 
+use crate::error::{SqlError, SqlResult};
 use crate::numeric::PgNumeric;
 
 const MICROS_PER_DAY: i64 = 86_400_000_000;
@@ -85,7 +87,94 @@ fn sorted_entries(map: &Map<String, Json>) -> Vec<(&String, &Json)> {
     entries
 }
 
+/// Most levels of arrays and objects inside each other, the same as for JSON input.
+pub const MAX_JSON_DEPTH: usize = 127;
+
+pub fn json_too_deep() -> SqlError {
+    SqlError::Pg {
+        code: "54001",
+        message: format!("JSON is nested too deeply (maximum {MAX_JSON_DEPTH} levels)"),
+    }
+}
+
+pub fn is_nested_deeper(j: &Json, levels: usize) -> bool {
+    let mut items: Box<dyn Iterator<Item = &Json>> = match j {
+        Json::Array(items) => Box::new(items.iter()),
+        Json::Object(map) => Box::new(map.values()),
+        _ => return false,
+    };
+    levels == 0 || items.any(|j| is_nested_deeper(j, levels - 1))
+}
+
+/// Levels of arrays and objects in JSON text.
+fn text_depth(s: &str) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0);
+    let (mut in_string, mut escaped) = (false, false);
+    for b in s.bytes() {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if in_string => escaped = true,
+            b'"' => in_string = !in_string,
+            _ if in_string => {}
+            b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// Parse JSON input.
+pub fn parse_jsonb(s: &str) -> SqlResult<Json> {
+    let j = serde_json::from_str(s).map_err(|e| {
+        if text_depth(s) > MAX_JSON_DEPTH {
+            return json_too_deep();
+        }
+        SqlError::invalid_value("invalid input syntax for type json")
+            .with_detail(format!("The input is not valid JSON: {e}."))
+    })?;
+    // Text cannot hold a zero byte, so strings with one could not be read with `->>`.
+    if s.contains("\\u0000") && has_zero_byte(&j) {
+        return Err(SqlError::Pg {
+            code: "22P05",
+            message: "unsupported Unicode escape sequence".into(),
+        }
+        .with_detail("\\u0000 cannot be converted to text."));
+    }
+    Ok(j)
+}
+
+fn has_zero_byte(j: &Json) -> bool {
+    match j {
+        Json::String(s) => s.contains('\0'),
+        Json::Array(items) => items.iter().any(has_zero_byte),
+        Json::Object(map) => (map.iter()).any(|(k, v)| k.contains('\0') || has_zero_byte(v)),
+        _ => false,
+    }
+}
+
+/// Read stored JSON. Older versions could store JSON that is nested deeper than it may be now.
+pub fn decode_jsonb(s: &str) -> SqlResult<Json> {
+    /// What a small stack still has room for.
+    const MAX_STORED_DEPTH: usize = 512;
+    match serde_json::from_str(s) {
+        Err(_) if (MAX_JSON_DEPTH + 1..=MAX_STORED_DEPTH).contains(&text_depth(s)) => {
+            let mut input = serde_json::Deserializer::from_str(s);
+            input.disable_recursion_limit();
+            Json::deserialize(&mut input)
+        }
+        parsed => parsed,
+    }
+    .map_err(|e| SqlError::internal(e.to_string()))
+}
+
 fn number_text(n: &Number) -> String {
+    if n.as_f64() == Some(0.0) && n.is_f64() {
+        return "0.0".into();
+    }
     let s = n.to_string();
     // JSONB numbers are decimals and never use an exponent.
     if s.contains(['e', 'E'])
@@ -183,15 +272,36 @@ fn cmp_nested(a: &Json, b: &Json) -> Ordering {
     }
 }
 
+/// The integer that equals a number, for numbers in the range of JSON integers.
+pub fn whole_number(n: &Number) -> Option<Number> {
+    if !n.is_f64() {
+        return Some(n.clone());
+    }
+    let f = n.as_f64().filter(|f| f.fract() == 0.0)?;
+    if f.abs() < 1e15 {
+        return Some(Number::from(f as i64));
+    }
+    // The value is the one of the decimal text, like in `cmp_numbers`.
+    if f.abs() >= 1.9e19 {
+        return None;
+    }
+    let text = PgNumeric::parse(&n.to_string())
+        .ok()?
+        .trunc(0)
+        .ok()?
+        .to_pg_text();
+    (text.parse::<i64>().map(Number::from))
+        .or_else(|_| text.parse::<u64>().map(Number::from))
+        .ok()
+}
+
 /// Text that is the same exactly for equal JSONB values.
 pub fn jsonb_key(j: &Json) -> String {
     fn normalize(j: &mut Json) {
         match j {
             Json::Number(n) => {
-                if let Some(f) = n.as_f64().filter(|f| n.is_f64() && f.fract() == 0.0)
-                    && f.abs() < 1e15
-                {
-                    *j = Json::from(f as i64);
+                if let Some(n) = whole_number(n) {
+                    *j = Json::Number(n);
                 }
             }
             Json::Array(items) => items.iter_mut().for_each(normalize),

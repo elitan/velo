@@ -75,4 +75,4 @@ macro_rules! golden {
     )*};
 }
 
-golden! { queries expressions values typing indexes fuzz }
+golden! { queries expressions values typing indexes fuzz types }

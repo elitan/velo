@@ -110,6 +110,7 @@ impl DataType {
             Self::Jsonb => "jsonb".into(),
             Self::TsVector => "tsvector".into(),
             Self::TsQuery => "tsquery".into(),
+            Self::Vector(0) => "vector".into(),
             Self::Vector(d) => format!("vector({d})"),
             Self::Array(inner) => format!("_{}", inner.pg_name()),
         }
@@ -134,6 +135,7 @@ impl DataType {
             Self::Jsonb => "jsonb".into(),
             Self::TsVector => "tsvector".into(),
             Self::TsQuery => "tsquery".into(),
+            Self::Vector(0) => "vector".into(),
             Self::Vector(d) => format!("vector({d})"),
             Self::Array(inner) => format!("{}[]", inner.pg_display_name()),
         }
@@ -429,11 +431,23 @@ impl Value {
                 Ok(Value::Int64(v))
             }
             DataType::Int8 => Ok(Value::Int64(self.cast_int("bigint")?)),
-            DataType::Float4 => to_float4(self.as_f64()?.unwrap()).map(Value::Float64),
+            DataType::Float4 => {
+                let f = self.as_f64()?.unwrap_or_default();
+                match self {
+                    Self::Numeric(n)
+                        if n.is_finite() && (f.is_infinite() || (f == 0.0 && !n.is_zero())) =>
+                    {
+                        Err(SqlError::out_of_range("real"))
+                    }
+                    _ => to_float4(f).map(Value::Float64),
+                }
+            }
             DataType::Float8 => {
                 let f = self.as_f64()?.unwrap_or_default();
                 match self {
-                    Self::Numeric(n) if f.is_infinite() && n.is_finite() => {
+                    Self::Numeric(n)
+                        if n.is_finite() && (f.is_infinite() || (f == 0.0 && !n.is_zero())) =>
+                    {
                         Err(SqlError::out_of_range("double precision"))
                     }
                     _ => Ok(Value::Float64(f)),
@@ -480,7 +494,7 @@ impl Value {
                         .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))?,
                     Self::Text(s) if zoned => parse_timestamp(s)?,
                     // The offset of a `TIMESTAMP` literal is ignored.
-                    Self::Text(s) => parse_datetime(s, "timestamp")?.0,
+                    Self::Text(s) => parse_datetime(s, "timestamp")?.local,
                     _ => return Err(SqlError::invalid_value("cannot cast to timestamp")),
                 };
                 Ok(if zoned {
@@ -491,11 +505,8 @@ impl Value {
             }
             DataType::Jsonb => match self {
                 Self::Jsonb(j) => Ok(Self::Jsonb(j.clone())),
-                Self::Text(s) => serde_json::from_str(s).map(Self::Jsonb).map_err(|e| {
-                    SqlError::invalid_value("invalid input syntax for type json")
-                        .with_detail(format!("The input is not valid JSON: {e}."))
-                }),
-                _ => Ok(Self::Jsonb(crate::eval::value_to_json(self.clone()))),
+                Self::Text(s) => format::parse_jsonb(s).map(Self::Jsonb),
+                _ => Self::jsonb(crate::eval::value_to_json(self.clone())),
             },
             DataType::Vector(dim) => {
                 let vec = match self {
@@ -504,10 +515,13 @@ impl Value {
                     Self::Array(items) => {
                         let mut out = Vec::with_capacity(items.len());
                         for it in items {
-                            out.push(it.as_f64()?.unwrap_or(0.0) as f32);
+                            let x = it.as_f64()?.ok_or_else(|| SqlError::Pg {
+                                code: "22004",
+                                message: "array must not contain nulls".into(),
+                            })?;
+                            out.push(x as f32);
                         }
-                        check_vector_finite(&out)?;
-                        out
+                        checked_vector(out)?
                     }
                     _ => return Err(SqlError::invalid_value("cannot cast to vector")),
                 };
@@ -611,10 +625,19 @@ impl Value {
         }
     }
 
+    /// JSON built from other values. Fails if it is nested deeper than JSON input may be.
+    pub(crate) fn jsonb(j: serde_json::Value) -> SqlResult<Self> {
+        match format::is_nested_deeper(&j, format::MAX_JSON_DEPTH) {
+            true => Err(format::json_too_deep()),
+            false => Ok(Self::Jsonb(j)),
+        }
+    }
+
     /// An array of `items`, which may be arrays themselves, but then all of the same size.
     pub(crate) fn array(items: Vec<Self>) -> SqlResult<Self> {
         match array_dimensions(&items) {
             Some(dims) if dims.is_empty() => Ok(Self::Array(Vec::new())),
+            Some(dims) if dims.len() > MAX_DIMENSIONS => Err(too_many_dimensions()),
             Some(_) => Ok(Self::Array(items)),
             None => Err(uneven_array()),
         }
@@ -632,6 +655,8 @@ impl Value {
         }
         match self {
             Self::Jsonb(j) => has_whole_number(j),
+            // Older versions kept -0.
+            Self::Vector(v) => v.contains(&0.0),
             Self::Array(items) => items.iter().any(Self::has_other_keys),
             _ => false,
         }
@@ -677,6 +702,7 @@ impl Value {
             (Self::TsVector(a), Self::TsVector(b)) => Some(a.cmp(b)),
             (Self::TsQuery(a), Self::TsQuery(b)) => Some(a.cmp(b)),
             (Self::Jsonb(a), Self::Jsonb(b)) => Some(format::cmp_jsonb(a, b)),
+            (Self::Vector(a), Self::Vector(b)) => Some(cmp_vectors(a, b)),
             // `NULL` items are equal to each other and larger than any value.
             (Self::Array(a), Self::Array(b)) => Some(a.cmp(b)),
             (Self::Text(a), b) => b.cmp_literal(a).map(Ordering::reverse),
@@ -692,6 +718,14 @@ impl Value {
 /// PostgreSQL's order: NaN equals itself and is larger than anything else.
 fn cmp_f64(a: f64, b: f64) -> Ordering {
     (a.partial_cmp(&b)).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+}
+
+/// By component, and then by the number of dimensions.
+fn cmp_vectors(a: &[f32], b: &[f32]) -> Ordering {
+    (a.iter().zip(b))
+        .map(|(a, b)| cmp_f64(f64::from(*a), f64::from(*b)))
+        .find(|o| o.is_ne())
+        .unwrap_or_else(|| a.len().cmp(&b.len()))
 }
 
 impl Value {
@@ -711,6 +745,8 @@ impl Value {
             | Self::Interval(_)
             | Self::TsVector(_)
             | Self::TsQuery(_) => text().cast_to(&self.data_type()),
+            // The literal may have another number of dimensions.
+            Self::Vector(_) => text().cast_to(&DataType::Vector(0)),
             _ => Ok(text()),
         };
         match parsed {
@@ -1196,9 +1232,7 @@ fn decode_value(src: &[u8], pos: &mut usize) -> SqlResult<Value> {
             let len = u32::from_le_bytes(take(pos, 4)?.try_into().unwrap()) as usize;
             let s = std::str::from_utf8(take(pos, len)?)
                 .map_err(|e| SqlError::internal(e.to_string()))?;
-            let j: serde_json::Value =
-                serde_json::from_str(s).map_err(|e| SqlError::internal(e.to_string()))?;
-            Ok(Value::Jsonb(j))
+            format::decode_jsonb(s).map(Value::Jsonb)
         }
         10 => {
             let len = u32::from_le_bytes(take(pos, 4)?.try_into().unwrap()) as usize;
@@ -1323,25 +1357,38 @@ fn to_float4(f: f64) -> SqlResult<f64> {
 }
 
 pub fn parse_date(s: &str) -> SqlResult<i32> {
-    let (us, _) = parse_datetime(s, "date")?;
-    Ok(us.div_euclid(86_400_000_000) as i32)
+    Ok(parse_datetime(s, "date")?.day)
 }
 
 /// Parse a `TIMESTAMPTZ`. Without an offset it is in UTC.
 pub fn parse_timestamp(s: &str) -> SqlResult<i64> {
-    let (local, offset) = parse_datetime(s, "timestamp")?;
-    (local.checked_sub(offset)).ok_or_else(|| SqlError::datetime_range("timestamp out of range"))
+    let parsed = parse_datetime(s, "timestamp")?;
+    (parsed.local.checked_sub(parsed.offset))
+        .filter(|us| *us >= format::MIN_TIMESTAMP)
+        .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))
 }
 
-/// Parse `YYYY-MM-DD[{T| }HH:MM[:SS[.fff]]][zone]` into the wall clock and its offset from UTC, both
-/// in microseconds.
-fn parse_datetime(s: &str, ty: &str) -> SqlResult<(i64, i64)> {
+struct DateTimeInput {
+    /// Days since 1970-01-01. Not the day of `local` for a time like `24:00`.
+    day: i32,
+    /// The wall clock, in microseconds since 1970-01-01.
+    local: i64,
+    /// Offset of the wall clock from UTC, in microseconds.
+    offset: i64,
+}
+
+/// Parse `YYYY-MM-DD[{T| }HH:MM[:SS[.fff]]][zone]`. The date can also be `MM-DD-YY[YY]`.
+fn parse_datetime(s: &str, ty: &str) -> SqlResult<DateTimeInput> {
     let bad = || SqlError::Pg {
         code: "22007",
         message: format!("invalid input syntax for type {ty}: \"{s}\""),
     };
     let range = || SqlError::datetime_range(format!("date/time field value out of range: \"{s}\""));
-    // Number of leading digits, and the text after them.
+    let bad_offset = || SqlError::Pg {
+        code: "22009",
+        message: format!("time zone displacement out of range: \"{s}\""),
+    };
+    // The number at the start, and the text after it.
     fn digits(t: &str) -> Option<(i64, &str)> {
         let n = t.bytes().take_while(u8::is_ascii_digit).count();
         Some((t.get(..n)?.parse().ok()?, &t[n..]))
@@ -1352,13 +1399,23 @@ fn parse_datetime(s: &str, ty: &str) -> SqlResult<(i64, i64)> {
         }
         t => (t, false),
     };
-    let ymd = |t| {
-        let (y, t) = digits(t)?;
-        let (m, t) = digits(t.strip_prefix('-')?)?;
-        let (d, t) = digits(t.strip_prefix('-')?)?;
-        Some((y, m, d, t))
-    };
-    let (year, month, day, mut rest) = ymd(t).ok_or_else(bad)?;
+    fn date_fields(t: &str, bc: bool) -> Option<(i64, i64, i64, &str)> {
+        let (first, after_first) = digits(t)?;
+        let (second, after_second) = digits(after_first.strip_prefix('-')?)?;
+        let third_text = after_second.strip_prefix('-')?;
+        let (third, rest) = digits(third_text)?;
+        // Years have at least three digits, or come last.
+        if t.len() - after_first.len() > 2 {
+            return Some((first, second, third, rest));
+        }
+        let year = match third {
+            _ if bc || third_text.len() - rest.len() > 2 => third,
+            0..70 => 2000 + third,
+            _ => 1900 + third,
+        };
+        Some((year, first, second, rest))
+    }
+    let (year, month, day, mut rest) = date_fields(t, bc).ok_or_else(bad)?;
     let year = if bc { 1 - year } else { year };
     if year == 0 && !bc {
         return Err(range());
@@ -1410,12 +1467,15 @@ fn parse_datetime(s: &str, ty: &str) -> SqlResult<(i64, i64)> {
                 return Err(bad());
             };
             if n > 59 {
-                return Err(range());
+                return Err(bad_offset());
             }
             secs += n * unit;
         }
-        if parts.len() > 3 || secs >= 16 * 3600 {
+        if parts.len() > 3 {
             return Err(range());
+        }
+        if secs >= 16 * 3600 {
+            return Err(bad_offset());
         }
         sign * secs * 1_000_000
     };
@@ -1428,24 +1488,34 @@ fn parse_datetime(s: &str, ty: &str) -> SqlResult<(i64, i64)> {
     (days.checked_mul(86_400_000_000))
         .and_then(|us| us.checked_add(time_us))
         .filter(|us| *us >= format::MIN_TIMESTAMP)
-        .map(|us| (us, offset_us))
+        .map(|local| DateTimeInput {
+            day: days as i32,
+            local,
+            offset: offset_us,
+        })
         .ok_or_else(|| SqlError::datetime_range(format!("{ty} out of range: \"{s}\"")))
 }
 
+/// Parse `[1,2,3]`.
 pub fn parse_vector_text(s: &str) -> SqlResult<Vec<f32>> {
-    let trimmed = s.trim().trim_start_matches('[').trim_end_matches(']');
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
+    let bad = || SqlError::invalid_value(format!("invalid input syntax for type vector: \"{s}\""));
+    let items = (s.trim().strip_prefix('['))
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| bad().with_detail("Vector contents must be inside of \"[\" and \"]\"."))?;
+    if items.trim().is_empty() {
+        return checked_vector(Vec::new());
     }
-    let mut out = Vec::new();
-    for part in trimmed.split(',') {
-        let v = part.trim().parse::<f32>().map_err(|_| {
-            SqlError::invalid_value(format!("invalid vector component: \"{part}\""))
-        })?;
-        out.push(v);
-    }
-    check_vector_finite(&out)?;
-    Ok(out)
+    let parse = |item: &str| {
+        let x: f32 = item.trim().parse().map_err(|_| bad())?;
+        match x.is_infinite() && item.contains(|c: char| c.is_ascii_digit()) {
+            true => Err(SqlError::Pg {
+                code: "22003",
+                message: format!("\"{}\" is out of range for type vector", item.trim()),
+            }),
+            false => Ok(x),
+        }
+    };
+    checked_vector(items.split(',').map(parse).collect::<SqlResult<_>>()?)
 }
 
 fn array_text(items: &[Value], item_text: &dyn Fn(&Value) -> String) -> String {
@@ -1460,17 +1530,43 @@ fn array_text(items: &[Value], item_text: &dyn Fn(&Value) -> String) -> String {
     format!("{{{}}}", parts.join(","))
 }
 
-/// Distances to `NaN` or infinite components have no order, so vectors may not contain them.
-fn check_vector_finite(components: &[f32]) -> SqlResult<()> {
-    let name = match components.iter().find(|x| !x.is_finite()) {
-        None => return Ok(()),
-        Some(x) if x.is_nan() => "NaN",
-        Some(_) => "infinite value",
-    };
-    Err(SqlError::Pg {
-        code: "22023",
-        message: format!("{name} not allowed in vector"),
-    })
+/// Most dimensions of a vector.
+pub const MAX_VECTOR_DIM: usize = 16_000;
+
+/// A vector of `components`. Distances to `NaN` or infinite components have no order, so vectors
+/// may not contain them.
+fn checked_vector(mut components: Vec<f32>) -> SqlResult<Vec<f32>> {
+    let problem = |code, message: String| Err(SqlError::Pg { code, message });
+    if components.is_empty() {
+        return problem("22000", "vector must have at least 1 dimension".into());
+    }
+    if components.len() > MAX_VECTOR_DIM {
+        let message = format!("vector cannot have more than {MAX_VECTOR_DIM} dimensions");
+        return problem("54000", message);
+    }
+    for x in &mut components {
+        if x.is_nan() {
+            return problem("22023", "NaN not allowed in vector".into());
+        }
+        if x.is_infinite() {
+            return problem("22023", "infinite value not allowed in vector".into());
+        }
+        // Without -0, equal vectors have the same text and index key.
+        *x += 0.0;
+    }
+    Ok(components)
+}
+
+/// Most dimensions of an array.
+const MAX_DIMENSIONS: usize = 6;
+
+fn too_many_dimensions() -> SqlError {
+    SqlError::Pg {
+        code: "54000",
+        message: format!(
+            "number of array dimensions exceeds the maximum allowed ({MAX_DIMENSIONS})"
+        ),
+    }
 }
 
 pub fn uneven_array() -> SqlError {
@@ -1535,6 +1631,9 @@ fn parse_pg_array_text(s: &str, inner: &DataType) -> SqlResult<Value> {
         match chars.peek().ok_or_else(bad)? {
             '{' => {
                 chars.next();
+                if open.len() == MAX_DIMENSIONS {
+                    return Err(too_many_dimensions());
+                }
                 open.push(Vec::new());
                 continue;
             }

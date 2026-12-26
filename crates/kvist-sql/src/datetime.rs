@@ -3,7 +3,7 @@
 use chrono::{Datelike, NaiveDate};
 
 use crate::error::{SqlError, SqlResult};
-use crate::format::civil_from_days;
+use crate::format::{MIN_TIMESTAMP, civil_from_days};
 use crate::interval::{
     MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MIN, MICROS_PER_SEC, PgInterval,
 };
@@ -59,6 +59,11 @@ fn unit_name(field: &str) -> Option<&'static str> {
     })
 }
 
+/// PostgreSQL knows these for `date_trunc`, but the other units only for `extract`.
+fn is_time_zone(unit: &str) -> bool {
+    unit.starts_with("timezone")
+}
+
 /// First year of the period of `len` years that contains `year`. Periods start at year 1.
 fn period_start(year: i64, len: i64) -> i64 {
     (year - 1).div_euclid(len) * len + 1
@@ -83,7 +88,7 @@ pub fn date_trunc(field: &str, v: &Value) -> SqlResult<Value> {
     let (y, m, _) = civil_from_days(days);
     let floor = |len: i64| Ok(us.div_euclid(len) * len);
     let start = |y, m| Ok(days_from_civil(y, m, 1)? * MICROS_PER_DAY);
-    let out = match unit {
+    let out: i64 = match unit {
         "microseconds" => Ok(us),
         "milliseconds" => floor(1_000),
         "second" => floor(MICROS_PER_SEC),
@@ -98,8 +103,11 @@ pub fn date_trunc(field: &str, v: &Value) -> SqlResult<Value> {
         "decade" => start(y.div_euclid(10) * 10, 1),
         "century" => start(period_start(y, 100), 1),
         "millennium" => start(period_start(y, 1000), 1),
-        _ => Err(bad_unit(field, true, &ty)),
+        _ => Err(bad_unit(field, is_time_zone(unit), &ty)),
     }?;
+    if out < MIN_TIMESTAMP {
+        return Err(SqlError::datetime_range("timestamp out of range"));
+    }
     Ok(if local {
         Value::LocalTimestamp(out)
     } else {
@@ -124,7 +132,7 @@ fn trunc_interval(field: &str, iv: PgInterval) -> SqlResult<PgInterval> {
         "second" => time(MICROS_PER_SEC),
         "milliseconds" => time(1_000),
         "microseconds" => iv,
-        _ => return Err(bad_unit(field, true, "interval")),
+        _ => return Err(bad_unit(field, is_time_zone(unit), "interval")),
     })
 }
 
