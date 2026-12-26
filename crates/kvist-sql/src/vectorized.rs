@@ -314,6 +314,7 @@ fn kinds(v: &Value) -> u16 {
         Value::Jsonb(_) => 1 << 11,
         Value::TsVector(_) => 1 << 12,
         Value::TsQuery(_) => 1 << 13,
+        Value::Spatial(_) => 1 << 14,
     }
 }
 

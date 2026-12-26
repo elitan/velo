@@ -434,3 +434,22 @@ async fn a_statement_timeout_does_not_outlive_its_statement() {
     }
     assert_eq!(show(&c, "SHOW statement_timeout").await, "500ms");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coordinates_are_numbers_and_shapes_text_for_a_driver() {
+    let server = start().await;
+    let c = server.connect("").await;
+    let setup = "CREATE TABLE g (id INT PRIMARY KEY, a geometry(Point, 4326), b geography)";
+    c.batch_execute(setup).await.unwrap();
+    let insert =
+        "INSERT INTO g VALUES (1, ST_SetSRID(ST_MakePoint($1, $2), $3), ST_GeogFromText($4))";
+    let wkt = "POINT(1 2)";
+    c.execute(insert, &[&1.0f64, &2.0f64, &4326i32, &wkt])
+        .await
+        .unwrap();
+    let hex = "0101000020E6100000000000000000F03F0000000000000040";
+    assert_eq!(show(&c, "SELECT a FROM g").await, hex);
+    let sql = "SELECT ST_X(a), ST_AsText(b), ST_Covers(a, a) FROM g";
+    let row = c.query_one(sql, &[]).await.unwrap();
+    assert_eq!((row.get(0), row.get(1), row.get(2)), (1.0f64, wkt, true));
+}

@@ -8,7 +8,7 @@ Kvist speaks the PostgreSQL protocol and aims for the SQL that most applications
 |---|---|
 | **Protocol:** simple and extended queries, pipelining, text and binary values, `COPY`, `LISTEN`/`NOTIFY`, query cancellation, SCRAM-SHA-256 and TLS | PL/pgSQL, functions, procedures and triggers |
 | **Errors:** SQLSTATE codes with the schema, table, column, constraint, detail and hint | C extensions |
-| **Types:** `SMALLINT`/`INT`/`BIGINT`, `REAL`/`DOUBLE PRECISION`, `NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`/`CHAR`, `BYTEA`, `UUID`, `DATE`, `TIMESTAMP`/`TIMESTAMPTZ`, `INTERVAL`, `JSON`/`JSONB`, arrays, enums, `TSVECTOR`/`TSQUERY`, `VECTOR(N)` | Table inheritance, rules, XML, geometric and range types |
+| **Types:** `SMALLINT`/`INT`/`BIGINT`, `REAL`/`DOUBLE PRECISION`, `NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`/`CHAR`, `BYTEA`, `UUID`, `DATE`, `TIMESTAMP`/`TIMESTAMPTZ`, `INTERVAL`, `JSON`/`JSONB`, arrays, enums, `TSVECTOR`/`TSQUERY`, `VECTOR(N)`, `GEOMETRY`/`GEOGRAPHY` | Table inheritance, rules, XML, range types, and the geometric types that PostgreSQL has itself |
 | **Tables:** `SERIAL`, identity and stored generated columns, sequences, views, schemas, primary, unique and foreign keys, `CHECK`, partial and expression indexes, `ALTER TABLE` | Two-phase commit and logical replication slots |
 | **Queries:** joins, `LATERAL`, CTEs (also recursive), subqueries, window functions, `DISTINCT ON`, `ON CONFLICT`, `RETURNING`, `ILIKE`, regular expressions, `EXPLAIN` | Autovacuum settings: Kvist drops old history by itself |
 | **Transactions:** `READ COMMITTED`, `REPEATABLE READ`, `SERIALIZABLE`, savepoints, row locks, advisory locks and deadlock detection | |
@@ -57,7 +57,7 @@ CI runs these against a real `kvistdb`:
 - `DEFERRABLE INITIALLY DEFERRED` constraints are checked at the end of each statement, not at commit.
 - `ON DELETE SET DEFAULT`, `EXCLUDE`, `UNIQUE NULLS NOT DISTINCT` and virtual generated columns are missing.
 - `TIME`, `TIMETZ`, `INET`, `CIDR`, `MONEY` and `BIT` are missing. `JSON` columns are stored like `JSONB`.
-- Indexes can be `btree`, `gin`, `rum`, `hnsw` or `bm25`, but not `hash` or `brin`. `gist` only works with `gist_trgm_ops`.
+- Indexes can be `btree`, `gin`, `rum`, `hnsw` or `bm25`, but not `hash` or `brin`. `gist` only works with `gist_trgm_ops`, and on `GEOMETRY` and `GEOGRAPHY`, where queries do not use it yet.
 
 **`COPY`**
 

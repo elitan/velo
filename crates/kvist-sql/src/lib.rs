@@ -12,6 +12,7 @@ pub mod copy;
 mod ctid;
 mod datetime;
 pub mod diff;
+mod encoding;
 pub mod error;
 pub mod eval;
 pub mod executor;

@@ -144,14 +144,24 @@ impl Session {
     fn dependents_of_extension(&self, name: &str) -> SqlResult<Vec<(Dependent, String)>> {
         let mut found = Vec::new();
         for t in self.with_view(|v| list_tables(v))? {
-            if name == "vector" {
-                let is_vector = |ty: &DataType| match ty {
-                    DataType::Array(item) => matches!(**item, DataType::Vector(_)),
-                    ty => matches!(ty, DataType::Vector(_)),
+            if matches!(name, "vector" | "postgis") {
+                let type_of = |ty: &DataType| {
+                    let item = match ty {
+                        DataType::Array(item) => item,
+                        ty => ty,
+                    };
+                    match item {
+                        DataType::Vector(_) if name == "vector" => Some("vector"),
+                        DataType::Spatial(t) if name == "postgis" => Some(t.kind.name()),
+                        _ => None,
+                    }
                 };
-                for c in t.columns.iter().filter(|c| is_vector(&c.data_type)) {
+                for c in &t.columns {
+                    let Some(ty) = type_of(&c.data_type) else {
+                        continue;
+                    };
                     let why = format!(
-                        "column {} of table {} depends on type vector",
+                        "column {} of table {} depends on type {ty}",
                         pg_quote_ident(&c.name),
                         pg_quote_ident(&t.name)
                     );
