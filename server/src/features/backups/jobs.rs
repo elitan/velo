@@ -153,12 +153,14 @@ pub async fn run_backup_maintenance(
         .await?;
 
         for b in expired {
-            // Atomically claim the unpinned row in SQLite FIRST so a concurrent `pin` can never
-            // be followed by deletion of its archive/S3 object/snapshot.
+            // Atomically claim the still-expired unpinned row in SQLite FIRST so a concurrent
+            // `pin` or retention extension can never be followed by deletion of its archive/S3/snapshot.
             let mut tx = northstack::db::begin(&state.db).await?;
             let claimed = sqlx::query!(
-                r#"DELETE FROM backups WHERE id = $1 AND pinned = false"#,
-                b.id
+                r#"DELETE FROM backups
+                   WHERE id = $1 AND pinned = false AND expires_at IS NOT NULL AND expires_at <= $2"#,
+                b.id,
+                now
             )
             .execute(&mut *tx)
             .await?

@@ -497,6 +497,11 @@ impl StoreShared {
                 (target_branch, self.clock.now_ms(), None)
             }
             WalOp::ResetBranch { name, .. } => (name, self.clock.now_ms(), None),
+            WalOp::PublishBranchRoot {
+                target,
+                timestamp_ms,
+                ..
+            } => (target, *timestamp_ms, None),
             _ => return None,
         };
         let mut written_keys = Vec::new();
@@ -718,6 +723,11 @@ impl StoreShared {
                     return Err(StoreError::BranchNotFound(name.clone()));
                 }
                 self.sequences.lock().remove(name);
+                // Prune advisory locks & reactive subscriptions while `write_state` + `dag` write
+                // lock are held so a concurrently recreated branch with the same slug cannot lose
+                // its newly registered state.
+                self.advisory_locks.prune_branch(name);
+                self.reactive.remove_branch(name);
                 self.branch_deletes.fetch_add(1, Ordering::Release);
                 Ok(None)
             }
@@ -854,6 +864,7 @@ impl StoreShared {
                     dag.branches.get_mut(target).unwrap().head = cid;
                     cid
                 };
+                self.sequences.lock().remove(target);
                 ws.superblock.commit_seq = cid.0;
                 self.catalog_version.fetch_add(1, Ordering::Release);
                 Ok(Some(cid))
@@ -2177,10 +2188,26 @@ impl KvistStore {
         self.delete_branch_if_id(name, None)
     }
 
+    /// Current persisted/in-memory implicit rowid watermark (for keyless tables).
+    pub fn implicit_rowid_floor(&self) -> u64 {
+        self.shared.implicit_rowid_seq.load(Ordering::Acquire)
+    }
+
+    /// Advance the implicit rowid watermark to at least `floor` (e.g. after archive restore)
+    /// so subsequent keyless-table inserts can never collide with imported rowids.
+    pub fn advance_implicit_rowid_floor(&self, floor: u64) {
+        self.shared
+            .implicit_rowid_seq
+            .fetch_max(floor, Ordering::AcqRel);
+        let mut dag = self.shared.dag.write();
+        if floor > dag.next_implicit_rowid {
+            dag.next_implicit_rowid = floor;
+        }
+    }
+
     /// Atomically delete `name` only if its immutable branch ID matches `expected_branch_id`
     /// (when `Some`), preventing concurrent delete+recreate races from deleting a replacement.
     pub fn delete_branch_if_id(&self, name: &str, expected_branch_id: Option<u64>) -> Result<()> {
-        let shared = &self.shared;
         let staged = self.stage(
             WalOp::DeleteBranch {
                 name: name.to_string(),
@@ -2195,12 +2222,7 @@ impl KvistStore {
                 }
                 Ok(())
             },
-            || {
-                // Prune locks & reactive registrations while `write_state` is still held so a
-                // concurrent `create_branch` with the same slug cannot have its new state wiped.
-                shared.advisory_locks.prune_branch(name);
-                shared.reactive.remove_branch(name);
-            },
+            || {},
         )?;
         staged.wait()?;
         let listeners = self.shared.branch_delete_listeners.read().clone();
@@ -2258,8 +2280,37 @@ impl KvistStore {
     }
 
     pub fn reset_branch_to_branch(&self, name: &str, source_branch: &str) -> Result<()> {
+        self.reset_branch_to_branch_if_id(name, None, source_branch)
+    }
+
+    /// Atomically reset `name` to `source_branch`'s head only if `name`'s immutable branch ID
+    /// matches `expected_target_id` (when `Some`), checked under `write_state`.
+    pub fn reset_branch_to_branch_if_id(
+        &self,
+        name: &str,
+        expected_target_id: Option<u64>,
+        source_branch: &str,
+    ) -> Result<()> {
         let to_commit = self.shared.dag.read().branch(source_branch)?.head;
-        self.reset_branch(name, to_commit)
+        let staged = self.stage(
+            WalOp::ResetBranch {
+                name: name.to_string(),
+                to_commit,
+            },
+            |_op| {
+                if let Some(exp) = expected_target_id {
+                    let dag = self.shared.dag.read();
+                    let info = dag.branch(name)?;
+                    if info.id != exp {
+                        return Err(StoreError::BranchNotFound(name.to_string()));
+                    }
+                }
+                Ok(())
+            },
+            || {},
+        )?;
+        staged.wait()?;
+        Ok(())
     }
 
     pub fn create_snapshot(&self, name: &str, branch: &str) -> Result<CommitId> {
@@ -2281,10 +2332,36 @@ impl KvistStore {
     }
 
     pub fn restore_snapshot(&self, snapshot: &str, target_branch: &str) -> Result<CommitId> {
-        let cid = self.execute_wal_op(WalOp::RestoreSnapshot {
-            snapshot: snapshot.to_string(),
-            target_branch: target_branch.to_string(),
-        })?;
+        self.restore_snapshot_if_id(snapshot, target_branch, None)
+    }
+
+    /// Atomically restore `snapshot` onto `target_branch` only if its immutable branch ID matches
+    /// `expected_target_id` (when `Some`), validated under `write_state`.
+    pub fn restore_snapshot_if_id(
+        &self,
+        snapshot: &str,
+        target_branch: &str,
+        expected_target_id: Option<u64>,
+    ) -> Result<CommitId> {
+        let staged = self.stage(
+            WalOp::RestoreSnapshot {
+                snapshot: snapshot.to_string(),
+                target_branch: target_branch.to_string(),
+            },
+            |_op| {
+                if let Some(exp) = expected_target_id {
+                    let dag = self.shared.dag.read();
+                    let info = dag.branch(target_branch)?;
+                    if info.id != exp {
+                        return Err(StoreError::BranchNotFound(target_branch.to_string()));
+                    }
+                }
+                Ok(())
+            },
+            || {},
+        )?;
+        let cid = staged.commit;
+        staged.wait()?;
         Ok(cid.unwrap())
     }
 

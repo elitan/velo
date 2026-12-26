@@ -2198,6 +2198,14 @@ async fn handle_connection(
                                 out.clear();
                             }
                         }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            // If a branch was deleted and recreated, re-attach to the live hub channel.
+                            if session.is_branch_current() && !listener.channels.is_empty() {
+                                listener.rx = Some(listener.hub.subscribe(session.branch()));
+                            } else {
+                                listener.rx = None;
+                            }
+                        }
                         _ => {}
                     }
                     continue;
@@ -2769,11 +2777,19 @@ async fn handle_connection(
                 // Execute+Sync stays on the autocommit path so READ COMMITTED retries (40001),
                 // session `track_reads`, and prepared PK lookup fast paths keep working.
                 let next_is_sync = read_pos < read_buf.len() && read_buf[read_pos] == b'S';
-                let binary_mutating = portal.result_formats.contains(&1)
-                    && matches!(
-                        &ps.stmt,
-                        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
-                    );
+                let stmt_is_mutating = match &ps.stmt {
+                    Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => true,
+                    Statement::Query(q) => q.with.iter().any(|c| {
+                        matches!(
+                            c.body,
+                            kvist_sql::ast::CteBody::Insert(_)
+                                | kvist_sql::ast::CteBody::Update(_)
+                                | kvist_sql::ast::CteBody::Delete(_)
+                        )
+                    }),
+                    _ => false,
+                };
+                let binary_mutating = portal.result_formats.contains(&1) && stmt_is_mutating;
                 let stmt_forbids_tx = matches!(
                     &ps.stmt,
                     Statement::Begin { .. }

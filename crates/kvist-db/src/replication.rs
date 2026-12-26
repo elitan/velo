@@ -164,43 +164,73 @@ async fn handle_replica_conn(
     }
     drop(reader);
 
-    let (generation, total_pages, delta_pages) =
-        tokio::task::spawn_blocking(move || read_delta(&store, &known)).await??;
+    // Stream changed pages from a pinned checkpoint off the Tokio worker thread using a
+    // bounded 64-page (256 KiB) channel so concurrent initial syncs use constant memory.
+    let (hdr_tx, hdr_rx) = tokio::sync::oneshot::channel::<std::io::Result<(u64, u64, u32)>>();
+    let (page_tx, mut page_rx) =
+        tokio::sync::mpsc::channel::<std::io::Result<(PageId, [u8; PAGE_SIZE])>>(64);
+    let producer = tokio::task::spawn_blocking(move || {
+        let other = |e: kvist_store::StoreError| std::io::Error::other(e.to_string());
+        let checkpoint = match store.read_checkpoint().map_err(other) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = hdr_tx.send(Err(e));
+                return;
+            }
+        };
+        let active_sb = checkpoint.active_superblock_page();
+        let generation = checkpoint.generation();
+        let total_pages = checkpoint.total_pages();
+        let mut changed_pids = Vec::new();
+        for pid in 0..total_pages {
+            if pid < FIRST_DATA_PAGE && pid != active_sb {
+                continue;
+            }
+            match checkpoint.read_page(pid).map_err(other) {
+                Ok(page) => {
+                    let hash: [u8; 32] = Sha256::digest(page).into();
+                    if known.get(&pid) != Some(&hash) {
+                        changed_pids.push(pid);
+                    }
+                }
+                Err(e) => {
+                    let _ = hdr_tx.send(Err(e));
+                    return;
+                }
+            }
+        }
+        if hdr_tx
+            .send(Ok((generation, total_pages, changed_pids.len() as u32)))
+            .is_err()
+        {
+            return;
+        }
+        for pid in changed_pids {
+            let item = checkpoint.read_page(pid).map_err(other).map(|p| (pid, p));
+            if page_tx.blocking_send(item).is_err() {
+                return;
+            }
+        }
+    });
+
+    let (generation, total_pages, delta_count) = hdr_rx
+        .await
+        .map_err(|_| std::io::Error::other("replication producer aborted"))??;
 
     // Response format: [4B magic "KREP"] [8B gen] [8B total_pages] [4B delta_count] { [8B pid] [4096B page] }*
-    stream.write_all(REPL_MAGIC).await?;
-    stream.write_u64(generation).await?;
-    stream.write_u64(total_pages).await?;
-    stream.write_u32(delta_pages.len() as u32).await?;
-    for (pid, page_bytes) in &delta_pages {
-        stream.write_u64(*pid).await?;
-        stream.write_all(page_bytes).await?;
+    let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, &mut stream);
+    writer.write_all(REPL_MAGIC).await?;
+    writer.write_u64(generation).await?;
+    writer.write_u64(total_pages).await?;
+    writer.write_u32(delta_count).await?;
+    while let Some(item) = page_rx.recv().await {
+        let (pid, page) = item?;
+        writer.write_u64(pid).await?;
+        writer.write_all(&page).await?;
     }
-    stream.flush().await?;
+    writer.flush().await?;
+    let _ = producer.await;
     Ok(())
-}
-
-type Delta = (u64, u64, Vec<(PageId, [u8; PAGE_SIZE])>);
-
-/// Generation, total page count, and all pages of the latest checkpoint that differ from `known`.
-fn read_delta(store: &KvistStore, known: &HashMap<PageId, [u8; 32]>) -> std::io::Result<Delta> {
-    let other = |e: kvist_store::StoreError| std::io::Error::other(e.to_string());
-    let checkpoint = store.read_checkpoint().map_err(other)?;
-    let active_sb = checkpoint.active_superblock_page();
-    let mut delta_pages = Vec::new();
-    for pid in 0..checkpoint.total_pages() {
-        // Never overwrite the replica's inactive superblock slot with zeros.
-        if pid < FIRST_DATA_PAGE && pid != active_sb {
-            continue;
-        }
-        let page = checkpoint.read_page(pid).map_err(other)?;
-        let hash: [u8; 32] = Sha256::digest(page).into();
-        if known.get(&pid) != Some(&hash) {
-            delta_pages.push((pid, page));
-        }
-    }
-    let (generation, total_pages) = (checkpoint.generation(), checkpoint.total_pages());
-    Ok((generation, total_pages, delta_pages))
 }
 
 /// Read-Replica client: pulls ONLY changed 4KB CoW pages from a `ReplicationPrimary` over TCP
@@ -237,6 +267,11 @@ impl ReplicationReplica {
     /// Pull incremental 4KB CoW page deltas from primary and reopen the replica `KvistStore`!
     pub async fn sync_once(&mut self) -> std::io::Result<ReplicaSyncReport> {
         fs::create_dir_all(&self.local_dir)?;
+        // Acquire exclusive directory ownership BEFORE advertising `known_hashes` so no other
+        // writer or replica can replace `kvist.data` between advertising hashes and copying it.
+        let _dir_lock = kvist_store::DirLock::acquire(&self.local_dir)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+
         let mut stream = TcpStream::connect(self.primary_addr).await?;
         let mut server_nonce = [0u8; 32];
         stream.read_exact(&mut server_nonce).await?;
@@ -273,11 +308,6 @@ impl ReplicationReplica {
         let generation = stream.read_u64().await?;
         let total_pages = stream.read_u64().await?;
         let delta_count = stream.read_u32().await? as usize;
-
-        // Acquire an exclusive directory lock for the duration of the file installation so we
-        // never replace an active writer's inode, then release it once `open_read_only` opens.
-        let _dir_lock = kvist_store::DirLock::acquire(&self.local_dir)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
 
         // Stage the new generation into a private temporary file, streaming received pages
         // directly to disk (holding only superblock pages in memory until data pages are synced).

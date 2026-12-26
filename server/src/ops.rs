@@ -299,16 +299,22 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
             branches.iter().map(|b| b.slug.clone()).collect();
         if let Ok(store) = state.kvistdb.get_or_open_store(&project.id.to_string()) {
             for sb in store.list_branches() {
-                let is_temp =
-                    sb.name.starts_with("_restore_stage_") || sb.name.starts_with("_pitr_tmp_");
-                let is_orphan = sb.name != "main" && !known_slugs.contains(&sb.name);
-                if is_temp || is_orphan {
+                // Only auto-delete reserved internal staging prefixes (user slugs cannot start with `_`).
+                // Never auto-delete user branches missing from SQLite in case SQLite WAL lost recent rows
+                // or `app.db` was restored from an older backup; log them for operator visibility instead.
+                if sb.name.starts_with("_restore_stage_") || sb.name.starts_with("_pitr_tmp_") {
                     tracing::warn!(
                         project = %project.slug,
                         branch = %sb.name,
-                        "pruning orphaned KvistDB store branch on startup"
+                        "pruning interrupted temporary KvistDB staging branch on startup"
                     );
                     let _ = store.delete_branch_if_id(&sb.name, Some(sb.id));
+                } else if sb.name != "main" && !known_slugs.contains(&sb.name) {
+                    tracing::warn!(
+                        project = %project.slug,
+                        branch = %sb.name,
+                        "found KvistDB store branch with no matching SQLite metadata row (retained)"
+                    );
                 }
             }
         }

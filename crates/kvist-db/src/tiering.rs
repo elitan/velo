@@ -556,13 +556,37 @@ pub fn cold_recover_from_object_store(
         return Err(e);
     }
 
+    // If an existing database has uncheckpointed WAL records, checkpoint it first under our
+    // held `DirLock` so parking/removing `kvist.wal` before replacing `kvist.data` can NEVER
+    // lose committed records even if power is cut between the two renames!
+    if data_path.exists()
+        && fs::metadata(&wal_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+    {
+        let existing_data: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&data_path)?);
+        let existing_wal: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&wal_path)?);
+        if let Ok(existing_store) = KvistStore::open_with_io(
+            existing_data,
+            existing_wal,
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        ) {
+            let _ = existing_store.checkpoint();
+        }
+    }
+
     // Park any existing WAL aside before swapping `kvist.data`:
     // - If `rename(staged_path, data_path)` fails, we restore the original WAL intact.
     // - If we crash after `rename`, `KvistStore::open` will never replay `kvist.wal.recover_bak`.
     let wal_bak = target_dir.join("kvist.wal.recover_bak");
     let parked_wal = match fs::rename(&wal_path, &wal_bak) {
         Ok(()) => {
-            sync_parent_dir(&data_path)?;
+            if let Err(e) = sync_parent_dir(&data_path) {
+                let _ = fs::remove_file(&staged_path);
+                let _ = fs::rename(&wal_bak, &wal_path);
+                return Err(e.into());
+            }
             true
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -633,6 +657,8 @@ pub struct TieredStorageIo {
     logical_len: AtomicU64,
     local_dirty: std::sync::atomic::AtomicBool,
     write_epoch: AtomicU64,
+    /// Serializes `write_at`/`truncate` epoch updates with `sync()` and `mark_pushed()` metadata writes.
+    meta_lock: Mutex<()>,
     local_hits: AtomicU64,
     remote_faults: AtomicU64,
 }
@@ -719,15 +745,40 @@ impl TieredStorageIo {
             }
         };
 
-        let (reused_cache, initial_mat, logical_bytes, initial_dirty) = if let Some(meta) =
-            matching_meta
+        let (initial_mat, logical_bytes, initial_dirty) = if let Some(meta) = matching_meta
             && local_cache_file.exists()
         {
             let mat: HashSet<PageId> = meta.materialized.into_iter().collect();
             let len = meta.logical_len.max(manifest_bytes);
-            (true, mat, len, meta.local_dirty)
+            (mat, len, meta.local_dirty)
         } else {
-            // Remove stale WAL and fsync parent dir BEFORE initializing the fresh cache file/meta.
+            // Write `.meta` FIRST (empty materialized set, clean) so a crash before/during
+            // `kvist.data` creation can never leave a non-empty data file without `.meta`!
+            let init_meta = TieredLocalMeta {
+                db_id: manifest.db_id.clone(),
+                generation: manifest.generation,
+                manifest_sha256: manifest_sha256.clone(),
+                logical_len: manifest_bytes,
+                materialized: Vec::new(),
+                local_dirty: false,
+            };
+            let meta_bytes =
+                serde_json::to_vec(&init_meta).map_err(|e| TierError::Manifest(e.to_string()))?;
+            let tmp = unique_tmp_path(&meta_path, "meta");
+            let write_res = (|| -> std::io::Result<()> {
+                let mut f = create_private_file(&tmp)?;
+                f.write_all(&meta_bytes)?;
+                f.sync_all()?;
+                drop(f);
+                fs::rename(&tmp, &meta_path)?;
+                sync_parent_dir(&meta_path)?;
+                Ok(())
+            })();
+            if write_res.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            write_res?;
+
             match fs::remove_file(&wal_path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
@@ -741,7 +792,7 @@ impl TieredStorageIo {
             f.sync_all()?;
             drop(f);
             sync_parent_dir(local_cache_file)?;
-            (false, HashSet::new(), manifest_bytes, false)
+            (HashSet::new(), manifest_bytes, false)
         };
 
         let local = OsFileIo::open(local_cache_file)?;
@@ -764,13 +815,10 @@ impl TieredStorageIo {
             logical_len: AtomicU64::new(logical_bytes),
             local_dirty: std::sync::atomic::AtomicBool::new(initial_dirty),
             write_epoch: AtomicU64::new(0),
+            meta_lock: Mutex::new(()),
             local_hits: AtomicU64::new(0),
             remote_faults: AtomicU64::new(0),
         };
-        if !reused_cache {
-            io.persist_meta_snapshot(Vec::new(), logical_bytes, false)
-                .map_err(|e| TierError::Io(std::io::Error::other(e.to_string())))?;
-        }
         Ok(io)
     }
 
@@ -787,12 +835,15 @@ impl TieredStorageIo {
         new_manifest_sha256: &str,
         before_epoch: u64,
     ) -> TierResult<()> {
+        let _guard = self.meta_lock.lock().unwrap();
         let materialized: Vec<PageId> = self.materialized.read().unwrap().iter().copied().collect();
         let logical_len = self.logical_len.load(Ordering::Acquire);
+        self.local
+            .sync()
+            .map_err(|e| TierError::Io(std::io::Error::other(e.to_string())))?;
         self.generation.store(new_generation, Ordering::Release);
         *self.manifest_sha256.write().unwrap() = new_manifest_sha256.to_string();
-        let still_clean = self.write_epoch.load(Ordering::Acquire) == before_epoch;
-        if still_clean {
+        if self.write_epoch.load(Ordering::Acquire) == before_epoch {
             self.local_dirty.store(false, Ordering::Release);
         }
         let dirty = self.local_dirty.load(Ordering::Acquire);
@@ -915,12 +966,16 @@ impl StorageIo for TieredStorageIo {
         }
         let end = offset + buf.len() as u64;
         self.logical_len.fetch_max(end, Ordering::Release);
-        self.write_epoch.fetch_add(1, Ordering::AcqRel);
-        self.local_dirty.store(true, Ordering::Release);
+        {
+            let _mg = self.meta_lock.lock().unwrap();
+            self.write_epoch.fetch_add(1, Ordering::AcqRel);
+            self.local_dirty.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
     fn sync(&self) -> kvist_store::Result<()> {
+        let _mg = self.meta_lock.lock().unwrap();
         // Snapshot the materialized set BEFORE syncing the file so pages faulted concurrently
         // during `local.sync()` are never recorded in `.meta` before their bytes are durable.
         let materialized: Vec<PageId> = self.materialized.read().unwrap().iter().copied().collect();
@@ -937,8 +992,11 @@ impl StorageIo for TieredStorageIo {
     fn truncate(&self, len: u64) -> kvist_store::Result<()> {
         self.local.truncate(len)?;
         self.logical_len.store(len, Ordering::Release);
-        self.write_epoch.fetch_add(1, Ordering::AcqRel);
-        self.local_dirty.store(true, Ordering::Release);
+        {
+            let _mg = self.meta_lock.lock().unwrap();
+            self.write_epoch.fetch_add(1, Ordering::AcqRel);
+            self.local_dirty.store(true, Ordering::Release);
+        }
         Ok(())
     }
 }
@@ -1017,6 +1075,40 @@ pub fn push_branch_delta(
     let ref_bytes =
         serde_json::to_vec_pretty(&bref).map_err(|e| TierError::Manifest(e.to_string()))?;
     object_store.put_object(&format!("{db_id}/refs/branches/{branch}.json"), &ref_bytes)?;
+    Ok((report, bref))
+}
+
+/// Push a branch delta from a lazily tiered store and mark its local cache clean so subsequent
+/// reopens against the new remote manifest succeed without a false dirty-cache error.
+pub fn push_tiered_branch_delta(
+    store: &KvistStore,
+    tiered_io: &TieredStorageIo,
+    db_id: &str,
+    branch: &str,
+    object_store: &dyn ObjectStore,
+) -> TierResult<(TierSyncReport, RemoteBranchRef)> {
+    let checkpoint = store.read_checkpoint()?;
+    let before_epoch = tiered_io.write_epoch();
+    let head: CommitId = checkpoint.branch_head(branch)?;
+    let (report, manifest_key) = push_checkpoint_to_object_store(&checkpoint, db_id, object_store)?;
+    let bref = RemoteBranchRef {
+        db_id: db_id.to_string(),
+        branch: branch.to_string(),
+        head_commit: head.0,
+        generation: report.generation,
+        total_pages: report.total_pages,
+        manifest_key: Some(manifest_key.clone()),
+    };
+    let ref_bytes =
+        serde_json::to_vec_pretty(&bref).map_err(|e| TierError::Manifest(e.to_string()))?;
+    object_store.put_object(&format!("{db_id}/refs/branches/{branch}.json"), &ref_bytes)?;
+    if let Some(sha) = manifest_key
+        .rsplit('/')
+        .next()
+        .and_then(|s| s.strip_suffix(".json"))
+    {
+        tiered_io.mark_pushed(report.generation, sha, before_epoch)?;
+    }
     Ok((report, bref))
 }
 

@@ -892,12 +892,14 @@ pub async fn recover_pitr(
                 target.slug
             );
             let safety_name = capture_pre_restore_snapshot(&ctx.state, &target).await?;
+            let expected_store_bid = target.store_branch_id.and_then(|v| u64::try_from(v).ok());
             let restore_ms = ctx
                 .state
                 .kvistdb
-                .restore_branch_pitr_in_place(
+                .restore_branch_pitr_in_place_checked(
                     &project.id.to_string(),
                     &target.slug,
+                    expected_store_bid,
                     &root.slug,
                     target_ms,
                 )

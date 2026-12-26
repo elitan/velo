@@ -831,6 +831,23 @@ impl KvistDbManager {
         source_branch_slug: &str,
         target_timestamp_ms: u64,
     ) -> Result<f64> {
+        self.restore_branch_pitr_in_place_checked(
+            project_id,
+            target_branch_slug,
+            None,
+            source_branch_slug,
+            target_timestamp_ms,
+        )
+    }
+
+    pub fn restore_branch_pitr_in_place_checked(
+        &self,
+        project_id: &str,
+        target_branch_slug: &str,
+        expected_target_branch_id: Option<u64>,
+        source_branch_slug: &str,
+        target_timestamp_ms: u64,
+    ) -> Result<f64> {
         let t0 = Instant::now();
         let store = self.get_or_open_store(project_id)?;
         let tmp = format!("_pitr_tmp_{}", chrono::Utc::now().timestamp_micros());
@@ -838,7 +855,7 @@ impl KvistDbManager {
             .create_branch_at_time(&tmp, source_branch_slug, target_timestamp_ms)
             .map_err(|e| KvistError::Storage(e.to_string()))?;
         let res = store
-            .reset_branch_to_branch(target_branch_slug, &tmp)
+            .reset_branch_to_branch_if_id(target_branch_slug, expected_target_branch_id, &tmp)
             .map_err(|e| KvistError::Storage(e.to_string()));
         let _ = store.delete_branch(&tmp);
         res?;
@@ -1207,20 +1224,8 @@ impl KvistDbManager {
         let store = self.get_or_open_store(project_id)?;
         let snap_name = format!("_bk_{backup_id}");
         if store.read_snapshot(&snap_name).is_ok() {
-            if let Some(exp) = expected_target_branch_id {
-                let actual = store
-                    .list_branches()
-                    .into_iter()
-                    .find(|b| b.name == target_branch_slug)
-                    .map(|b| b.id);
-                if actual != Some(exp) {
-                    return Err(KvistError::Storage(format!(
-                        "branch '{target_branch_slug}' was deleted or recreated during restore"
-                    )));
-                }
-            }
             store
-                .restore_snapshot(&snap_name, target_branch_slug)
+                .restore_snapshot_if_id(&snap_name, target_branch_slug, expected_target_branch_id)
                 .map_err(|e| KvistError::Storage(e.to_string()))?;
         } else {
             restore_branch_from_vault_archive(
@@ -1346,6 +1351,7 @@ fn restore_branch_from_vault_archive(
 
     let recovered = KvistStore::open_read_only(&staging_dir, StoreConfig::default())
         .map_err(|e| KvistError::Storage(format!("failed opening recovered backup store: {e}")))?;
+    let recovered_rowid_floor = recovered.implicit_rowid_floor();
     let snap_name = format!("_bk_{backup_id}");
     let snap = recovered
         .read_snapshot(&snap_name)
@@ -1388,7 +1394,7 @@ fn restore_branch_from_vault_archive(
         let mut chunk_bytes = 0usize;
 
         loop {
-            let page = cursor.next_batch(1024).map_err(|e| {
+            let page = cursor.next_batch(64).map_err(|e| {
                 KvistError::Storage(format!("failed streaming backup entries: {e}"))
             })?;
             if page.is_empty() {
@@ -1422,6 +1428,7 @@ fn restore_branch_from_vault_archive(
         drop(snap);
         drop(recovered);
 
+        store.advance_implicit_rowid_floor(recovered_rowid_floor);
         store
             .publish_branch_root(
                 target_branch_slug,

@@ -539,6 +539,8 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
         const evalCommit = pinnedCommit ?? snapshotCommit;
         // Disable per-subscription stale retry when evaluating at an explicit `snapshotCommit`
         // (e.g. `rebindAllSubscriptions`) so every query in the batch reflects the exact same commit.
+        // If a concurrent commit invalidated the ReadSet before registration, schedule a branch-wide
+        // follow-up batch at `staleHead` so the subscription never stays permanently stale.
         const allowStaleRetry = snapshotCommit === null;
         const p = this.evaluateSharedInner(
           shared,
@@ -546,7 +548,33 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
           pinnedCommit === null,
           0,
           allowStaleRetry,
-        ).then((r) => r.state);
+        ).then((r) => {
+          if (
+            !allowStaleRetry &&
+            r.staleHead !== null &&
+            pinnedCommit === null &&
+            !this.closed
+          ) {
+            const targetHead = r.staleHead;
+            void this.branch(shared.branch)
+              .then((brState) => {
+                const allLiveOnBranch = [...this.sharedSubs.values()].filter(
+                  (s) => s.branch === brState.name && s.pinnedCommit === null && s.bindings.size > 0,
+                );
+                if (allLiveOnBranch.length > 0 && !this.closed) {
+                  return this.reevaluateAndFanOut(
+                    brState,
+                    targetHead,
+                    Date.now(),
+                    allLiveOnBranch,
+                    false,
+                  );
+                }
+              })
+              .catch(() => {});
+          }
+          return r.state;
+        });
         shared.inFlight = p;
         try {
           state = await p;
