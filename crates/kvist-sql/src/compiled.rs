@@ -485,7 +485,7 @@ impl CompiledExpr {
             return Ok(Value::Int64(n));
         }
         match self {
-            CompiledExpr::Col(i) => Ok(row.get(*i).cloned().unwrap_or(Value::Null)),
+            CompiledExpr::Col(i) => Ok(row.get(*i).unwrap_or(&Value::Null).loaded()?.clone()),
             CompiledExpr::Lit(v) => Ok(v.clone()),
             CompiledExpr::Add(a, b) => {
                 eval_binary(BinaryOp::Add, a.eval_val(row)?, b.eval_val(row)?)

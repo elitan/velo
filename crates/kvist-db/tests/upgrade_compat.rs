@@ -779,6 +779,154 @@ fn parallel_scans_read_old_rows_like_other_queries() {
     );
 }
 
+/// Reading only some columns of the rows of `table` gives what reading all of them gives. A derived
+/// table with `*` reads all.
+fn check_column_reads(db: &KvistDb, branch: &str, table: &str) {
+    let columns = on(
+        db,
+        branch,
+        &format!(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = '{table}'
+             ORDER BY ordinal_position"
+        ),
+    );
+    let columns: Vec<&str> = columns.split(' ').collect();
+    assert!(columns.len() > 1, "{table}: {columns:?}");
+    for (i, c) in columns.iter().enumerate() {
+        let other = columns[(i + 1) % columns.len()];
+        for query in [
+            format!("SELECT {c} FROM {{t}}"),
+            format!("SELECT {c} FROM {{t}} WHERE {other} IS NOT NULL"),
+            format!("SELECT * FROM {{t}} WHERE {c} IS NULL"),
+            format!("SELECT * FROM {{t}} WHERE {c} IS NOT NULL"),
+            format!("SELECT * FROM {{t}} WHERE {c} IS NULL OR {c} = {c}"),
+            format!("SELECT count(*), count({c}), max({c}) FROM {{t}}"),
+            format!("SELECT {c}, count({other}) FROM {{t}} GROUP BY {c} ORDER BY {c}"),
+            format!("SELECT {other} FROM {{t}} ORDER BY {c}, {other}"),
+            format!("SELECT a.{other} FROM {{t}} a JOIN {{t}} b ON a.{c} = b.{c} ORDER BY 1"),
+        ] {
+            let some = on(db, branch, &query.replace("{t}", table));
+            let all = (query.replace("{t} a", &format!("(SELECT * FROM {table}) a")))
+                .replace("{t} b", &format!("(SELECT * FROM {table}) b"))
+                .replace("{t}", &format!("(SELECT * FROM {table}) {table}"));
+            assert_eq!(some, on(db, branch, &all), "{branch}: {query} of {table}");
+        }
+    }
+}
+
+#[test]
+fn some_columns_of_old_rows_are_read_like_all_of_them() {
+    let (_dir, db) = old_database();
+    db.create_branch("old", "main").unwrap();
+    db.restore_snapshot("s1", "old").unwrap();
+    for branch in ["main", "dev", "old"] {
+        for table in [
+            "users", "orders", "prices", "keyless", "types", "docs", "multi", "moved", "cut",
+            "cut_last", "merged",
+        ] {
+            check_column_reads(&db, branch, table);
+        }
+    }
+}
+
+/// The same for rows of each old kind, also with a value that is stored in pages of its own.
+#[test]
+fn some_columns_of_large_old_rows_are_read_like_all_of_them() {
+    let db = KvistDb::open_in_memory().unwrap();
+    db.execute(
+        "CREATE TABLE big (id INT PRIMARY KEY, at TIMESTAMP, body TEXT, ats TIMESTAMP[], tz TIMESTAMPTZ, extra INT, note TEXT);
+         INSERT INTO big SELECT g FROM generate_series(1, 14) g;
+         CREATE TABLE log (uid INT, at TIMESTAMP, tz TIMESTAMPTZ, note TEXT, n INT);
+         INSERT INTO log VALUES (1, now(), now(), NULL, 5), (2, now(), now(), 'new', 6);",
+    )
+    .unwrap();
+    let view = db.store().read_branch("main").unwrap();
+    let rows = view.scan_prefix(b"\x02").unwrap();
+    let us = 1_735_787_045_000_000;
+    let old = Value::Timestamp(us);
+    let mut batch = WriteBatch::new("main");
+    // Without the last 0 to 6 columns.
+    for (i, (key, _)) in rows[..14].iter().enumerate() {
+        let all = [
+            Value::Int64(i as i64 + 1),
+            old.clone(),
+            Value::Text("x".repeat([10, 20_000][i % 2])),
+            Value::Array(vec![old.clone(), Value::Null]),
+            old.clone(),
+            Value::Int64(7),
+            Value::Text("n".into()),
+        ];
+        batch.put(key.clone(), encode_row(&all[..7 - i / 2]));
+    }
+    // `now()` with the tag of a `tsvector`.
+    let int = |n: i64| [&[2][..], &n.to_le_bytes()].concat();
+    let us = us.to_le_bytes();
+    let row = [&[5, 0][..], &int(1), &[14], &us, &[7], &us, &[0], &int(5)].concat();
+    batch.put(rows[14].0.clone(), row);
+    db.store().commit(batch).unwrap();
+
+    for table in ["big", "log"] {
+        check_column_reads(&db, "main", table);
+    }
+    let time = "2025-01-02 03:04:05";
+    check(
+        &db,
+        "main",
+        &[
+            ("SELECT DISTINCT at FROM big WHERE id < 13", time),
+            ("SELECT id FROM big WHERE at IS NULL", "13 14"),
+            (
+                "SELECT count(extra), count(tz), count(*) FROM big",
+                "4|6|14",
+            ),
+            (
+                "SELECT id, note, extra FROM big WHERE id IN (2, 4, 6)",
+                "2|n|7 4|NULL|7 6|NULL|NULL",
+            ),
+            (
+                "SELECT count(*) FROM (SELECT * FROM big WHERE at = '2025-01-02 03:04:05') b",
+                "12",
+            ),
+            (
+                "SELECT length(b.body) FROM (SELECT * FROM big WHERE note = 'n') b",
+                "10 20000",
+            ),
+            ("SELECT at, n FROM log WHERE uid = 1", &format!("{time}|5")),
+        ],
+    );
+}
+
+/// The mark of a column that was not read is no value of a stored row.
+#[test]
+fn a_damaged_row_is_not_a_row_without_some_columns() {
+    let db = KvistDb::open_in_memory().unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, a TEXT, b INT); INSERT INTO t VALUES (1)")
+        .unwrap();
+    let key = db.store().read_branch("main").unwrap();
+    let key = key.scan_prefix(b"\x02").unwrap()[0].0.clone();
+    let id = [&[2][..], &1_i64.to_le_bytes()].concat();
+    let text = [&[4][..], &20_000_u32.to_le_bytes(), &[b'x'; 20_000]].concat();
+    for a in [&[0xFF][..], &text] {
+        let mut batch = WriteBatch::new("main");
+        batch.put(key.clone(), [&[3, 0][..], &id, a, &[0xFF]].concat());
+        db.store().commit(batch).unwrap();
+        for sql in [
+            "SELECT b FROM t",
+            "SELECT * FROM t",
+            "SELECT * FROM t WHERE b = 1",
+            "SELECT * FROM t WHERE id = 1",
+            "SELECT max(b) FROM t",
+            "UPDATE t SET id = 2",
+        ] {
+            let found = on(&db, "main", sql);
+            assert!(
+                found.contains(" tag") || found.contains("corrupt"),
+                "{sql}: {found}"
+            );
+        }
+    }
+}
+
 /// Put a data file into a backup vault, like every version did.
 fn archive(vault: &Path, id: &str, data: &[u8]) {
     std::fs::create_dir_all(vault.join(id).join("pages")).unwrap();

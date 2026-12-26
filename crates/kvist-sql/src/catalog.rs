@@ -9,8 +9,8 @@ use crate::error::{SqlError, SqlResult};
 use crate::executor::{enum_call_argument, for_each_child};
 use crate::multimodal::VectorMetric;
 use crate::types::{
-    DataType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_sort_key,
-    sort_key_value_len,
+    Columns, DataType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_sort_key,
+    row_not_loaded, sort_key_value_len, split_shortened,
 };
 
 pub const PREFIX_CAT_TABLE: &[u8] = b"\x01cat/tbl/";
@@ -857,6 +857,23 @@ pub trait KvView {
     fn kv_pending_writes(&self, _: Option<&[u8]>, _: Option<&[u8]>, _far: usize) -> usize {
         0
     }
+
+    /// Like `kv_get` for the key of a row, but columns that are not in `columns` may be left out.
+    fn kv_get_columns(&self, key: &[u8], columns: &Columns<'_>) -> SqlResult<Option<Vec<u8>>> {
+        let _ = columns;
+        self.kv_get(key)
+    }
+    /// Like `kv_range_limit` for rows, but columns that are not in `columns` may be left out.
+    fn kv_range_columns(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+        columns: &Columns<'_>,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let _ = columns;
+        self.kv_range_limit(start, end, limit)
+    }
 }
 
 impl KvView for ReadSnapshot {
@@ -891,6 +908,20 @@ impl KvView for ReadSnapshot {
 
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         Ok(self.rough_range_size(start, end)?)
+    }
+
+    fn kv_get_columns(&self, key: &[u8], columns: &Columns<'_>) -> SqlResult<Option<Vec<u8>>> {
+        Ok(self.get_shortened(key, &|row| columns.shorten(row))?)
+    }
+
+    fn kv_range_columns(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+        columns: &Columns<'_>,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(self.range_shortened(start, end, limit, &|row| columns.shorten(row))?)
     }
 }
 
@@ -1007,6 +1038,22 @@ impl<V: KvView + ?Sized> KvView for DbScopedView<'_, V> {
         }
         let (s, e) = self.scope_range(start, end);
         self.inner.kv_pending_writes(Some(&s), e.as_deref(), far)
+    }
+
+    fn kv_get_columns(&self, key: &[u8], columns: &Columns<'_>) -> SqlResult<Option<Vec<u8>>> {
+        self.inner.kv_get_columns(&self.scope_key(key), columns)
+    }
+
+    fn kv_range_columns(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+        columns: &Columns<'_>,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let (s, e) = self.scope_range(start, end);
+        let entries = (self.inner).kv_range_columns(Some(&s), e.as_deref(), limit, columns)?;
+        Ok(self.unscope_entries(entries))
     }
 }
 
@@ -1210,6 +1257,7 @@ fn use_first_storage_type(data_type: &mut DataType) {
 }
 
 /// Reads rows of a table that any version wrote.
+#[derive(Debug)]
 pub(crate) struct RowDecoder {
     columns: usize,
     /// Older versions stored `timestamp` as `timestamptz`.
@@ -1246,7 +1294,7 @@ impl RowDecoder {
     /// last ones, which are NULL then.
     #[inline]
     fn check_width(&self, raw: &[u8]) -> SqlResult<usize> {
-        let count = raw.first_chunk().map(|n| u16::from_le_bytes(*n) as usize);
+        let count = (split_shortened(raw).0.first_chunk()).map(|n| u16::from_le_bytes(*n) as usize);
         (count.filter(|&n| n <= self.columns))
             .ok_or_else(|| SqlError::internal("a row does not have the columns of its table"))
     }
@@ -1255,6 +1303,9 @@ impl RowDecoder {
     /// insert did that, and just for rows of integers and times.
     #[cold]
     fn decode_fast_insert(&self, raw: &[u8]) -> Option<Vec<Value>> {
+        let (raw, None) = split_shortened(raw) else {
+            return None;
+        };
         let (_, mut raw) = raw.split_at_checked(2)?;
         let mut row = Vec::with_capacity(self.columns);
         while let Some(&tag) = raw.split_off_first() {
@@ -1297,6 +1348,13 @@ impl RowDecoder {
         }
         self.fix(out);
         Ok(())
+    }
+
+    /// Like [`Self::decode`], with [`Value::NotLoaded`] for the columns that are not wanted.
+    pub fn decode_columns(&self, raw: &[u8], columns: &Columns<'_>) -> SqlResult<Vec<Value>> {
+        let mut out = row_not_loaded(columns.table_id, self.columns);
+        self.decode_into_mask(raw, &columns.wanted, columns.end, &mut out)?;
+        Ok(out)
     }
 
     /// See [`decode_row_single`].

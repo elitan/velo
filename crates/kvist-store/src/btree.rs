@@ -362,8 +362,63 @@ fn corrupt(page_id: PageId, reason: impl Into<String>) -> StoreError {
     }
 }
 
-/// Read the `total_len` bytes stored in the pages from `first` on. A chain that does not have
-/// exactly that many is an error, and never a value that is cut off.
+/// The pages of a large value. A chain that does not have exactly as many bytes as expected is an
+/// error, and never a value that is cut off.
+struct PageChain<'a> {
+    io: &'a dyn StorageIo,
+    cache: &'a PageCache,
+    kind: PageKind,
+    first: PageId,
+    next: PageId,
+    /// Bytes in the pages from `next` on.
+    left: usize,
+    // Brent's algorithm: `seen` moves on at each power of two, so that a cycle leads back to it.
+    seen: PageId,
+    count: usize,
+}
+
+impl<'a> PageChain<'a> {
+    fn new(
+        io: &'a dyn StorageIo,
+        cache: &'a PageCache,
+        first: PageId,
+        total_len: usize,
+        kind: PageKind,
+    ) -> Self {
+        Self {
+            io,
+            cache,
+            kind,
+            first,
+            next: first,
+            left: total_len,
+            seen: 0,
+            count: 0,
+        }
+    }
+
+    fn next_page(&mut self) -> Result<Arc<Page>> {
+        let pid = self.next;
+        if pid == 0 || pid == self.seen {
+            return Err(corrupt(self.first, "the chain of pages is broken"));
+        }
+        self.count += 1;
+        if self.count.is_power_of_two() {
+            self.seen = pid;
+        }
+        let page = self.cache.get(self.io, pid)?;
+        let len = self.left.min(Page::OVERFLOW_CAPACITY);
+        let is_last = len == self.left;
+        if page.kind() != self.kind || page.payload_len() != len || (page.extra() == 0) != is_last {
+            return Err(corrupt(pid, "does not belong into this chain of pages"));
+        }
+        self.left -= len;
+        self.next = page.extra();
+        Ok(page)
+    }
+}
+
+/// Read the `total_len` bytes stored in the pages from `first` on.
 fn read_chain(
     io: &dyn StorageIo,
     cache: &PageCache,
@@ -372,25 +427,9 @@ fn read_chain(
     kind: PageKind,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(total_len.min(1 << 20));
-    let mut pid = first;
-    // Brent's algorithm: `seen` moves on at each power of two, so that a cycle leads back to it.
-    let (mut seen, mut count) = (0, 0usize);
-    while out.len() < total_len {
-        if pid == 0 || pid == seen {
-            return Err(corrupt(first, "the chain of pages is broken"));
-        }
-        count += 1;
-        if count.is_power_of_two() {
-            seen = pid;
-        }
-        let page = cache.get(io, pid)?;
-        let len = (total_len - out.len()).min(Page::OVERFLOW_CAPACITY);
-        let is_last = out.len() + len == total_len;
-        if page.kind() != kind || page.payload_len() != len || (page.extra() == 0) != is_last {
-            return Err(corrupt(pid, "does not belong into this chain of pages"));
-        }
-        out.extend_from_slice(page.payload_slice());
-        pid = page.extra();
+    let mut chain = PageChain::new(io, cache, first, total_len, kind);
+    while chain.left > 0 {
+        out.extend_from_slice(chain.next_page()?.payload_slice());
     }
     Ok(out)
 }
@@ -402,6 +441,124 @@ pub fn read_overflow(
     total_len: usize,
 ) -> Result<Vec<u8>> {
     read_chain(io, cache, pid, total_len, PageKind::Overflow)
+}
+
+/// Reads a stored value from front to back. The pages of a large value are only read when it gets
+/// to them.
+pub struct ValueReader<'a> {
+    value: LeafValueRef<'a>,
+    /// The value itself if it is stored in the leaf.
+    inline: &'a [u8],
+    chain: PageChain<'a>,
+    page: Option<Arc<Page>>,
+    /// Position in `page`, or in `inline` if there is no page.
+    pos: usize,
+    left: usize,
+}
+
+/// Builds a shorter version of a stored value for a reader that needs only a part of it. `None`
+/// reads the whole value instead.
+pub type Shorten<'a> = dyn Fn(&mut ValueReader<'_>) -> Result<Option<Vec<u8>>> + Sync + 'a;
+
+impl<'a> ValueReader<'a> {
+    fn new(io: &'a dyn StorageIo, cache: &'a PageCache, value: &LeafValueRef<'a>) -> Self {
+        let (inline, first_page, chain_len) = match *value {
+            LeafValueRef::Inline(b) => (b, 0, 0),
+            LeafValueRef::Overflow {
+                total_len,
+                first_page,
+            } => (&[][..], first_page, total_len as usize),
+        };
+        Self {
+            value: value.clone(),
+            inline,
+            chain: PageChain::new(io, cache, first_page, chain_len, PageKind::Overflow),
+            page: None,
+            pos: 0,
+            left: inline.len() + chain_len,
+        }
+    }
+
+    /// Whether the value is stored in pages of its own.
+    pub fn is_large(&self) -> bool {
+        matches!(self.value, LeafValueRef::Overflow { .. })
+    }
+
+    /// Start again with the first byte.
+    pub fn rewind(&mut self) {
+        *self = Self::new(self.chain.io, self.chain.cache, &self.value.clone());
+    }
+
+    /// The next bytes, as far as they can be read without another page.
+    pub fn buffered(&self) -> &[u8] {
+        let chunk = (self.page.as_deref()).map_or(self.inline, Page::payload_slice);
+        let rest = &chunk[self.pos..];
+        &rest[..rest.len().min(self.left)]
+    }
+
+    /// `false` if the value has fewer than `n` bytes left.
+    fn advance(&mut self, mut n: usize, mut keep: impl FnMut(&[u8])) -> Result<bool> {
+        if n > self.left {
+            return Ok(false);
+        }
+        self.left -= n;
+        while n > 0 {
+            let chunk = (self.page.as_deref()).map_or(self.inline, Page::payload_slice);
+            let rest = &chunk[self.pos..];
+            if rest.is_empty() {
+                self.page = Some(self.chain.next_page()?);
+                self.pos = 0;
+                continue;
+            }
+            let part = &rest[..n.min(rest.len())];
+            keep(part);
+            self.pos += part.len();
+            n -= part.len();
+        }
+        Ok(true)
+    }
+
+    /// Append the next `n` bytes to `out`. `false` if there are not that many.
+    pub fn read(&mut self, n: usize, out: &mut Vec<u8>) -> Result<bool> {
+        out.reserve(n.min(self.left));
+        self.advance(n, |part| out.extend_from_slice(part))
+    }
+
+    /// The next `N` bytes, or `None` if there are not that many.
+    pub fn array<const N: usize>(&mut self) -> Result<Option<[u8; N]>> {
+        let mut out = [0; N];
+        let mut at = 0;
+        let ok = self.advance(N, |part| {
+            out[at..at + part.len()].copy_from_slice(part);
+            at += part.len();
+        })?;
+        Ok(ok.then_some(out))
+    }
+
+    /// Move past the next `n` bytes without copying them. `false` if there are not that many.
+    pub fn skip(&mut self, n: usize) -> Result<bool> {
+        self.advance(n, |_| {})
+    }
+}
+
+fn read_value(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    value: &LeafValueRef<'_>,
+    shorten: Option<&Shorten<'_>>,
+) -> Result<Vec<u8>> {
+    if let Some(shorten) = shorten
+        && let Some(short) = shorten(&mut ValueReader::new(io, cache, value))?
+    {
+        return Ok(short);
+    }
+    match *value {
+        LeafValueRef::Inline(b) => Ok(b.to_vec()),
+        LeafValueRef::Overflow {
+            total_len,
+            first_page,
+        } => read_overflow(io, cache, first_page, total_len as usize),
+    }
 }
 
 pub fn read_meta_blob(
@@ -601,11 +758,14 @@ pub fn btree_is_short_scan(
     io: &dyn StorageIo,
     cache: &PageCache,
     subtrees: &[PageId],
+    shorten: Option<&Shorten<'_>>,
 ) -> Result<bool> {
     // Tests have small tables, and should use threads too.
     const FEW_ROWS: usize = if cfg!(debug_assertions) { 100 } else { 2000 };
     // Copying this much of a value that has its own pages takes about as long as a row.
     const OVERFLOW_BYTES_PER_ROW: usize = 1024;
+    // How far `shorten` reads into a value. The first one with its own pages stands for the others.
+    let mut read_up_to = shorten.is_none().then_some(usize::MAX);
     let mut rows = 0;
     for &pid in subtrees {
         let page = cache.get(io, pid)?;
@@ -614,12 +774,21 @@ pub fn btree_is_short_scan(
             return Ok(false);
         }
         for i in 0..page.entry_count() {
-            rows += match page.leaf_entry(i).1 {
-                LeafValueRef::Inline(_) => 1,
-                LeafValueRef::Overflow { total_len, .. } => {
-                    1 + total_len as usize / OVERFLOW_BYTES_PER_ROW
-                }
-            };
+            let value = page.leaf_entry(i).1;
+            rows += 1;
+            if let LeafValueRef::Overflow { total_len, .. } = value {
+                let end = match (read_up_to, shorten) {
+                    (Some(end), _) => end,
+                    (None, Some(shorten)) => {
+                        let mut reader = ValueReader::new(io, cache, &value);
+                        let is_shortened = shorten(&mut reader)?.is_some();
+                        let end = total_len as usize - reader.left;
+                        *read_up_to.insert(if is_shortened { end } else { usize::MAX })
+                    }
+                    (None, None) => usize::MAX,
+                };
+                rows += end.min(total_len as usize) / OVERFLOW_BYTES_PER_ROW;
+            }
         }
         if rows >= FEW_ROWS {
             return Ok(false);
@@ -685,13 +854,36 @@ pub fn btree_rough_range_size(
 
 /// Zero-copy streaming prefix scan: visits every `(key, val)` in `[start, end)` directly from 4KB
 /// leaf pages without allocating `Vec<(Vec<u8>, Vec<u8>)>`! Return `Ok(false)` from `f` to stop early.
+/// `shorten` applies to values outside of the leaf only.
 pub fn btree_for_each_range<E>(
     io: &dyn StorageIo,
     cache: &PageCache,
     root: PageId,
     start: Option<&[u8]>,
     end: Option<&[u8]>,
+    shorten: Option<&Shorten<'_>>,
     f: &mut impl FnMut(&[u8], &[u8]) -> std::result::Result<bool, E>,
+) -> std::result::Result<bool, std::result::Result<StoreError, E>> {
+    btree_visit_range(io, cache, root, start, end, &mut |k, value| match value {
+        LeafValueRef::Inline(b) => f(k, b).map_err(Err),
+        LeafValueRef::Overflow { .. } => {
+            let buf = read_value(io, cache, &value, shorten).map_err(Ok)?;
+            f(k, &buf).map_err(Err)
+        }
+    })
+}
+
+/// Like [`btree_for_each_range`], without reading values that are not in the leaf.
+fn btree_visit_range<E>(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    f: &mut impl FnMut(
+        &[u8],
+        LeafValueRef<'_>,
+    ) -> std::result::Result<bool, std::result::Result<StoreError, E>>,
 ) -> std::result::Result<bool, std::result::Result<StoreError, E>> {
     if root == 0 {
         return Ok(true);
@@ -720,18 +912,7 @@ pub fn btree_for_each_range<E>(
                     {
                         return Ok(false);
                     }
-                    let keep_going = match vref {
-                        LeafValueRef::Inline(b) => f(k, b).map_err(Err)?,
-                        LeafValueRef::Overflow {
-                            total_len,
-                            first_page,
-                        } => {
-                            let buf = read_overflow(io, cache, first_page, total_len as usize)
-                                .map_err(Ok)?;
-                            f(k, &buf).map_err(Err)?
-                        }
-                    };
-                    if !keep_going {
+                    if !f(k, vref)? {
                         return Ok(false);
                     }
                 }
@@ -771,6 +952,7 @@ pub fn btree_get(
     cache: &PageCache,
     mut root: PageId,
     key: &[u8],
+    shorten: Option<&Shorten<'_>>,
 ) -> Result<Option<Vec<u8>>> {
     if root == 0 {
         return Ok(None);
@@ -782,18 +964,7 @@ pub fn btree_get(
             PageKind::Leaf => match page.leaf_search(key) {
                 Ok(idx) => {
                     let (_, vref) = page.leaf_entry(idx);
-                    return match vref {
-                        LeafValueRef::Inline(b) => Ok(Some(b.to_vec())),
-                        LeafValueRef::Overflow {
-                            total_len,
-                            first_page,
-                        } => Ok(Some(read_overflow(
-                            io,
-                            cache,
-                            first_page,
-                            total_len as usize,
-                        )?)),
-                    };
+                    return read_value(io, cache, &vref, shorten).map(Some);
                 }
                 Err(_) => return Ok(None),
             },
@@ -813,6 +984,7 @@ pub fn btree_get(
 }
 
 /// Ordered range scan `[start, end)` with optional early-stop `limit` (reads only needed leaves!).
+#[allow(clippy::too_many_arguments)]
 pub fn btree_range_limit(
     io: &dyn StorageIo,
     cache: &PageCache,
@@ -820,17 +992,19 @@ pub fn btree_range_limit(
     start: Option<&[u8]>,
     end: Option<&[u8]>,
     limit: Option<usize>,
+    shorten: Option<&Shorten<'_>>,
     out: &mut Vec<(Vec<u8>, Vec<u8>)>,
 ) -> Result<()> {
     let limit = limit.unwrap_or(usize::MAX);
     if out.len() >= limit {
         return Ok(());
     }
-    let mut push = |k: &[u8], v: &[u8]| {
-        out.push((k.to_vec(), v.to_vec()));
-        Ok::<_, Infallible>(out.len() < limit)
+    let mut push = |k: &[u8], value: LeafValueRef<'_>| {
+        let value = read_value(io, cache, &value, shorten).map_err(Ok)?;
+        out.push((k.to_vec(), value));
+        Ok(out.len() < limit)
     };
-    match btree_for_each_range(io, cache, root, start, end, &mut push) {
+    match btree_visit_range::<Infallible>(io, cache, root, start, end, &mut push) {
         Ok(_) => Ok(()),
         Err(Ok(e)) => Err(e),
         Err(Err(never)) => match never {},
@@ -939,7 +1113,7 @@ pub fn btree_range(
     end: Option<&[u8]>,
     out: &mut Vec<(Vec<u8>, Vec<u8>)>,
 ) -> Result<()> {
-    btree_range_limit(io, cache, root, start, end, None, out)
+    btree_range_limit(io, cache, root, start, end, None, None, out)
 }
 
 /// Lazy O(tree_height)-memory streaming cursor for 1,024-row vectorized HTAP scans!

@@ -77,8 +77,10 @@ impl<'a> RowEnv<'a> {
     }
 
     pub fn lookup(&self, qualifier: Option<&str>, name: &str) -> SqlResult<Value> {
+        // Only a missing name can belong to a surrounding query.
+        let is_missing = |r: &SqlResult<Value>| r.as_ref().is_err_and(|e| e.sqlstate() == "42703");
         let own = self.lookup_own(qualifier, name);
-        if own.is_ok() || self.outer.is_empty() {
+        if !is_missing(&own) || self.outer.is_empty() {
             return own;
         }
         let in_row = |row: &OuterRow| {
@@ -90,9 +92,9 @@ impl<'a> RowEnv<'a> {
                 active_branch: self.active_branch,
                 outer: &[],
             };
-            env.lookup_own(qualifier, name).ok()
+            Some(env.lookup_own(qualifier, name)).filter(|r| !is_missing(r))
         };
-        self.outer.iter().rev().find_map(in_row).map_or(own, Ok)
+        self.outer.iter().rev().find_map(in_row).unwrap_or(own)
     }
 
     fn lookup_own(&self, qualifier: Option<&str>, name: &str) -> SqlResult<Value> {
@@ -101,14 +103,14 @@ impl<'a> RowEnv<'a> {
                 if tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q))
                     && col.eq_ignore_ascii_case(name)
                 {
-                    return Ok(val.clone());
+                    return Ok(val.loaded()?.clone());
                 }
             }
             return Err(SqlError::undefined_column_in(q, name));
         }
         for ((_, col), val) in self.col_names.iter().zip(self.values.iter()) {
             if col.eq_ignore_ascii_case(name) {
-                return Ok(val.clone());
+                return Ok(val.loaded()?.clone());
             }
         }
         // Whole-row alias reference (e.g. Kysely `json_agg(agg)` or `to_json(t)`):
@@ -118,6 +120,7 @@ impl<'a> RowEnv<'a> {
         let mut obj = serde_json::Map::new();
         for ((tbl, col), val) in self.col_names.iter().zip(self.values.iter()) {
             if col != "ctid" && tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(name)) {
+                let val = val.loaded()?;
                 obj.entry(col.clone())
                     .or_insert_with(|| value_to_json(val.clone()));
             }
@@ -372,7 +375,7 @@ fn no_operator(op: &str, l: &Value, r: &Value) -> SqlError {
 /// may be an untyped literal or parameter.
 fn check_comparable(op: &str, l: &Value, r: &Value) -> SqlResult<()> {
     let class = |v: &Value| match v {
-        Value::Null | Value::Text(_) | Value::Vector(_) => 0,
+        Value::Null | Value::NotLoaded { .. } | Value::Text(_) | Value::Vector(_) => 0,
         Value::Int64(_) | Value::Float64(_) | Value::Numeric(_) => 1,
         Value::Timestamp(_) | Value::LocalTimestamp(_) | Value::Date(_) => 2,
         Value::Bool(_) => 3,
@@ -1607,6 +1610,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                             .as_deref()
                             .is_some_and(|t| t.eq_ignore_ascii_case(alias))
                     {
+                        let val = val.loaded()?;
                         obj.entry(col.clone())
                             .or_insert_with(|| value_to_json(val.clone()));
                     }
