@@ -1,0 +1,6 @@
+# For `scripts/ci-tests.sh`.
+
+# This test expects its last backup to finish within 300 ms, so nothing else may run next to it.
+[[profile.default.overrides]]
+filter = 'package(server) & test(=long_backup_answers_running_then_finishes_and_blocks_a_second_one)'
+threads-required = "num-test-threads"
