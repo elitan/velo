@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
 import { ArrowRightIcon, GitMergeIcon } from "lucide-react";
-import { useQueryClient } from "@tanstack/react-query";
 import { api, navigate, type BranchView, type DataDiffOutput } from "northstack";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -11,7 +10,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { refetchInTurn } from "@/lib/commit-refetch";
 import { groupByTable } from "@/lib/data-diff";
 import { formatMs, plural } from "@/lib/format";
 import { CommitGraph } from "./commit-graph";
@@ -23,7 +21,7 @@ import { Section } from "./section";
 import { Segmented } from "./segmented";
 import { StatusDot } from "./status";
 import { useAllBranches } from "./use-active-project";
-import { useSettledCommits, useIsNativeEngine } from "./use-native-engine";
+import { useCommitListSync, useDiffSync, useIsNativeEngine } from "./use-native-engine";
 
 export function GitStudioTab({ view, location }: { view: BranchView; location: { into?: string } }) {
   const isNative = useIsNativeEngine();
@@ -49,7 +47,6 @@ export function GitStudioTab({ view, location }: { view: BranchView; location: {
 
 function Studio({ view, into }: { view: BranchView; into?: string }) {
   const { branch } = view;
-  const queryClient = useQueryClient();
   const others = useAllBranches().filter(
     (b) => b.branch.projectId === branch.projectId && b.branch.id !== branch.id,
   );
@@ -60,14 +57,8 @@ function Studio({ view, into }: { view: BranchView; into?: string }) {
     others[0];
 
   // Writes from any client change the diff and the graph. The graph shows the whole project.
-  const { projectId } = branch;
-  const compared = target ? [branch.slug, target.branch.slug] : [];
-  useSettledCommits({ projectId, slugs: compared }, () =>
-    refetchInTurn(queryClient, { queryKey: ["branches", "dataDiff"] }),
-  );
-  useSettledCommits({ projectId }, () =>
-    refetchInTurn(queryClient, { queryKey: ["branches", "commitDag"] }),
-  );
+  useDiffSync(branch.projectId, branch, target?.branch);
+  useCommitListSync({ projectId: branch.projectId });
 
   return (
     <div className="flex flex-col gap-6">

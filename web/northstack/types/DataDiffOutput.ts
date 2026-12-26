@@ -2,7 +2,11 @@
 import type { DataDiffRowView } from "./DataDiffRowView";
 import type { MergeConflictView } from "./MergeConflictView";
 
-export type DataDiffOutput = { available: boolean, sourceSlug: string, targetSlug: string, durationMs: number, rows: Array<DataDiffRowView>, 
+export type DataDiffOutput = { available: boolean, sourceSlug: string, targetSlug: string, 
+/**
+ * The commits the branches were at. The rows may include a later one that landed meanwhile.
+ */
+sourceCommit: number, targetCommit: number, durationMs: number, rows: Array<DataDiffRowView>, 
 /**
  * There are more changes than `rows` lists.
  */

@@ -21,6 +21,7 @@ pub fn rpc() -> Rpc<AppState> {
         .query("branches.events", procedures::events)
         .query("branches.commitDag", procedures::commit_dag)
         .query("branches.dataDiff", procedures::data_diff)
+        .query("branches.diffCommits", procedures::diff_commits)
         .mutation("branches.create", procedures::create)
         .mutation("branches.delete", procedures::delete)
         .mutation("branches.freeze", procedures::freeze)

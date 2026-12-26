@@ -236,6 +236,9 @@ pub struct DataDiffOutput {
     pub available: bool,
     pub source_slug: String,
     pub target_slug: String,
+    /// The commits the branches were at. The rows may include a later one that landed meanwhile.
+    pub source_commit: i64,
+    pub target_commit: i64,
     pub duration_ms: f64,
     pub rows: Vec<DataDiffRowView>,
     /// There are more changes than `rows` lists.
@@ -243,6 +246,14 @@ pub struct DataDiffOutput {
     pub schema_merges: i64,
     pub column_merges: i64,
     pub conflicts: Vec<MergeConflictView>,
+}
+
+/// The commits two branches are at now, to tell whether a diff of them is still right.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffCommitsOutput {
+    pub source_commit: i64,
+    pub target_commit: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

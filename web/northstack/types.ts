@@ -62,6 +62,7 @@ export type { DeleteProjectOutput } from "./types/DeleteProjectOutput";
 export type { DeleteRoleInput } from "./types/DeleteRoleInput";
 export type { DeleteRoleOutput } from "./types/DeleteRoleOutput";
 export type { DeleteSnapshotOutput } from "./types/DeleteSnapshotOutput";
+export type { DiffCommitsOutput } from "./types/DiffCommitsOutput";
 export type { DiffLine } from "./types/DiffLine";
 export type { ErrorCode } from "./types/ErrorCode";
 export type { ExplorerMetadataInput } from "./types/ExplorerMetadataInput";

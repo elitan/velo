@@ -2,6 +2,8 @@ import type { QueryClient, QueryFilters } from "@tanstack/react-query";
 import type {
   CommitDagInput,
   DataDiffInput,
+  DataDiffOutput,
+  DiffCommitsOutput,
   ExplorerMetadataInput,
   ListBranchesOutput,
 } from "northstack";
@@ -23,6 +25,24 @@ export async function refetchInTurn(client: QueryClient, filters: QueryFilters):
 function requestsInFlight(client: QueryClient, filters: QueryFilters): Promise<unknown> {
   const queries = client.getQueryCache().findAll({ ...filters, fetchStatus: "fetching" });
   return Promise.allSettled(queries.map((query) => query.promise));
+}
+
+/**
+ * Whether the diff in the cache was read at the commits its branches are at now.
+ * Asking for the commits is cheap, asking for the diff again may take seconds.
+ */
+export async function isDiffCurrent(
+  client: QueryClient,
+  input: DataDiffInput,
+  askCommits: (input: DataDiffInput) => Promise<DiffCommitsOutput>,
+): Promise<boolean> {
+  const queryKey = ["branches", "dataDiff", input];
+  await requestsInFlight(client, { queryKey, exact: true });
+  const now = await askCommits(input);
+  const shown = client.getQueryData<DataDiffOutput>(queryKey);
+  // Without an answer there is an error on screen, with its own way to try again.
+  if (!shown) return true;
+  return shown.sourceCommit === now.sourceCommit && shown.targetCommit === now.targetCommit;
 }
 
 const keyOf = (projectId: string, slug: string) => `${projectId}/${slug}`;

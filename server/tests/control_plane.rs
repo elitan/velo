@@ -13,7 +13,7 @@ use tempfile::TempDir;
 
 use server::features::api_keys::types::CreateApiKeyOutput;
 use server::features::branches::types::{
-    CreateBranchOutput, ListBranchesOutput, ResetBranchOutput,
+    CreateBranchOutput, DataDiffOutput, DiffCommitsOutput, ListBranchesOutput, ResetBranchOutput,
 };
 use server::features::explorer::types::{ExplorerMetadataOutput, ExplorerRowsOutput, RunSqlOutput};
 use server::features::projects::types::{CreateProjectOutput, ListProjectsOutput};
@@ -288,4 +288,33 @@ async fn duplicate_project_slug_leaves_no_leaked_store_directory() {
     );
 
     h.kvistdb.shutdown_all().await;
+}
+
+/// The dashboard asks for a diff again only when these two disagree.
+#[tokio::test]
+async fn a_diff_names_the_commits_it_was_computed_from() {
+    let h = setup().await;
+    let new = json!({ "name": "Diffs", "seedDemoData": true });
+    let proj: CreateProjectOutput = h.client.call("projects.create", &new).await.unwrap();
+    let new = json!({ "projectId": proj.project.id, "name": "dev" });
+    let dev: CreateBranchOutput = h.client.call("branches.create", &new).await.unwrap();
+    let dev = dev.branch.branch.id;
+    let input = json!({ "sourceBranchId": dev, "targetBranchId": proj.root_branch.id });
+    let diff =
+        async || -> DataDiffOutput { h.client.call("branches.dataDiff", &input).await.unwrap() };
+    let now = async || -> DiffCommitsOutput {
+        h.client.call("branches.diffCommits", &input).await.unwrap()
+    };
+
+    let before = diff().await;
+    let commits = now().await;
+    assert_eq!(before.source_commit, commits.source_commit);
+    assert_eq!(before.target_commit, commits.target_commit);
+
+    let sql = json!({ "branchId": dev, "sql": "DELETE FROM workspaces" });
+    let _: RunSqlOutput = h.client.call("explorer.runSql", &sql).await.unwrap();
+    let commits = now().await;
+    assert_ne!(before.source_commit, commits.source_commit);
+    assert_eq!(before.target_commit, commits.target_commit);
+    assert_eq!(diff().await.source_commit, commits.source_commit);
 }

@@ -43,6 +43,7 @@ import type { DeleteProjectOutput } from "./types/DeleteProjectOutput";
 import type { DeleteRoleInput } from "./types/DeleteRoleInput";
 import type { DeleteRoleOutput } from "./types/DeleteRoleOutput";
 import type { DeleteSnapshotOutput } from "./types/DeleteSnapshotOutput";
+import type { DiffCommitsOutput } from "./types/DiffCommitsOutput";
 import type { ExplorerMetadataInput } from "./types/ExplorerMetadataInput";
 import type { ExplorerMetadataOutput } from "./types/ExplorerMetadataOutput";
 import type { ExplorerRowsInput } from "./types/ExplorerRowsInput";
@@ -133,6 +134,7 @@ export type Procedures = {
   "branches.create": { kind: "mutation"; input: CreateBranchInput; output: CreateBranchOutput };
   "branches.dataDiff": { kind: "query"; input: DataDiffInput; output: DataDiffOutput };
   "branches.delete": { kind: "mutation"; input: BranchIdInput; output: DeleteBranchOutput };
+  "branches.diffCommits": { kind: "query"; input: DataDiffInput; output: DiffCommitsOutput };
   "branches.events": { kind: "query"; input: ListEventsInput; output: ListEventsOutput };
   "branches.freeze": { kind: "mutation"; input: BranchIdInput; output: BranchView };
   "branches.get": { kind: "query"; input: BranchIdInput; output: BranchView };

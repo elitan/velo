@@ -1096,15 +1096,43 @@ pub async fn data_diff(ctx: Ctx<AppState>, input: DataDiffInput) -> RpcResult<Da
     data_diff_inner(&ctx.state, &src, &tgt)
 }
 
-/// What `src` changed compared to `tgt`, and what merging it into `tgt` would conflict on.
-pub fn data_diff_inner(state: &AppState, src: &Branch, tgt: &Branch) -> RpcResult<DataDiffOutput> {
-    const MAX_ROWS: usize = 500;
+/// Costs next to nothing, unlike the diff itself.
+pub async fn diff_commits(
+    ctx: Ctx<AppState>,
+    input: DataDiffInput,
+) -> RpcResult<DiffCommitsOutput> {
+    require_auth(&ctx).await?;
+    let src = load_branch(&ctx.state, input.source_branch_id, "source").await?;
+    let tgt = load_branch(&ctx.state, input.target_branch_id, "target").await?;
+    diff_commits_inner(&ctx.state, &src, &tgt)
+}
+
+fn diff_commits_inner(
+    state: &AppState,
+    src: &Branch,
+    tgt: &Branch,
+) -> RpcResult<DiffCommitsOutput> {
     ensure!(
         src.project_id == tgt.project_id,
         "branches must belong to the same project"
     );
+    let pid = src.project_id.to_string();
+    let head = |branch: &Branch| {
+        let head = state.kvistdb.branch_head(&pid, &branch.slug);
+        head.map(|commit| commit.0 as i64).map_err(map_kvist_err)
+    };
+    Ok(DiffCommitsOutput {
+        source_commit: head(src)?,
+        target_commit: head(tgt)?,
+    })
+}
 
+/// What `src` changed compared to `tgt`, and what merging it into `tgt` would conflict on.
+pub fn data_diff_inner(state: &AppState, src: &Branch, tgt: &Branch) -> RpcResult<DataDiffOutput> {
+    const MAX_ROWS: usize = 500;
     let t0 = std::time::Instant::now();
+    // Read before the diff, so a commit that lands meanwhile makes it look old, never current.
+    let commits = diff_commits_inner(state, src, tgt)?;
     let pid = src.project_id.to_string();
     let rows = state
         .kvistdb
@@ -1120,6 +1148,8 @@ pub fn data_diff_inner(state: &AppState, src: &Branch, tgt: &Branch) -> RpcResul
         available: true,
         source_slug: src.slug.clone(),
         target_slug: tgt.slug.clone(),
+        source_commit: commits.source_commit,
+        target_commit: commits.target_commit,
         duration_ms,
         truncated: rows.len() > MAX_ROWS,
         rows: rows

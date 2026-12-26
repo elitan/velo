@@ -1,8 +1,13 @@
 import { useCallback, useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { api, useRealtime } from "northstack";
+import { api, call, useRealtime, type RealtimeStatus } from "northstack";
 import { coalesce, type Coalesced } from "@/lib/coalesce";
-import { refetchAfterCommits, type CommitsEvent } from "@/lib/commit-refetch";
+import {
+  isDiffCurrent,
+  refetchAfterCommits,
+  refetchInTurn,
+  type CommitsEvent,
+} from "@/lib/commit-refetch";
 import { settle, type Settled } from "@/lib/settle";
 
 /** KvistDB records every write as a commit. Row diffs, merges and live queries need that. */
@@ -31,27 +36,39 @@ function useCoalesced(job: () => unknown): () => void {
   return useCallback(() => runs.current?.request(), []);
 }
 
-/** Calls `request` after commits in scope, and when the event stream opens, since it may have missed some. */
-function useCommitEvents({ projectId, slugs }: Scope, request: () => void) {
-  const status = useRealtime<CommitsEvent>(EVENT, (commits) => {
+/** Calls `request` after commits in scope. */
+function useCommitEvents({ projectId, slugs }: Scope, request: () => void): RealtimeStatus {
+  return useRealtime<CommitsEvent>(EVENT, (commits) => {
     const isOurs = commits.some(
       (c) => c.projectId === projectId && (slugs === undefined || slugs.includes(c.branch)),
     );
     if (isOurs) request();
   });
+}
 
+/** Calls `request` when the event stream opens, since commits may have been missed until then. */
+function useCatchUp(status: RealtimeStatus, request: () => void) {
   // Nothing was missed if it was already open when this mounted.
   const isCaughtUp = useRef(status === "open");
-  useEffect(
-    function catchUpOnOpen() {
-      if (status !== "open") isCaughtUp.current = false;
-      else if (!isCaughtUp.current) {
-        isCaughtUp.current = true;
-        request();
-      }
-    },
-    [status, request],
-  );
+  useEffect(() => {
+    if (status !== "open") isCaughtUp.current = false;
+    else if (!isCaughtUp.current) {
+      isCaughtUp.current = true;
+      request();
+    }
+  }, [status, request]);
+}
+
+/** Waits for a quiet moment, or a few seconds when the requests never stop. */
+function useSettled(job: () => unknown): () => void {
+  const run = useCoalesced(job);
+  const settled = useRef<Settled>(undefined);
+  useEffect(() => {
+    const current = settle(run, QUIET_MS, MAX_WAIT_MS);
+    settled.current = current;
+    return () => current.stop();
+  }, [run]);
+  return useCallback(() => settled.current?.request(), []);
 }
 
 /**
@@ -59,24 +76,51 @@ function useCommitEvents({ projectId, slugs }: Scope, request: () => void) {
  * Return a promise and the next run waits for it.
  */
 export function useCommits(scope: Scope, onCommit: () => unknown) {
-  useCommitEvents(scope, useCoalesced(onCommit));
+  const request = useCoalesced(onCommit);
+  useCatchUp(useCommitEvents(scope, request), request);
 }
 
-/**
- * Like `useCommits`, for answers that cost the database a lot, such as diffs.
- * Waits for a quiet moment, or a few seconds when the writes never stop.
- */
-export function useSettledCommits(scope: Scope, onCommit: () => unknown) {
-  const run = useCoalesced(onCommit);
-  const settled = useRef<Settled>(undefined);
-  useEffect(() => {
-    const current = settle(run, QUIET_MS, MAX_WAIT_MS);
-    settled.current = current;
-    return () => current.stop();
-  }, [run]);
-  useCommitEvents(
-    scope,
-    useCallback(() => settled.current?.request(), []),
+/** Refetches the commit list once commits in scope settle. */
+export function useCommitListSync(scope: Scope) {
+  const client = useQueryClient();
+  const request = useSettled(() => refetchInTurn(client, { queryKey: ["branches", "commitDag"] }));
+  useCatchUp(useCommitEvents(scope, request), request);
+}
+
+type Side = { id: string; slug: string };
+
+/** Refetches the diff of two branches once the commits on them settle. */
+export function useDiffSync(projectId: string, source: Side, target: Side | undefined) {
+  const client = useQueryClient();
+  const request = useSettled(() => refetchInTurn(client, { queryKey: ["branches", "dataDiff"] }));
+  const slugs = target ? [source.slug, target.slug] : [];
+  const hasAsked = useRef(false);
+  const status = useCommitEvents({ projectId, slugs }, () => {
+    hasAsked.current = true;
+    request();
+  });
+
+  // Commits may have been missed before the stream opened, or while the first diff
+  // was loading. A diff can take seconds, so don't ask for another without a reason.
+  const sourceBranchId = source.id;
+  const targetBranchId = target?.id;
+  useEffect(
+    function catchUpIfMoved() {
+      if (status !== "open" || !targetBranchId) return;
+      let isWanted = true;
+      hasAsked.current = false;
+      const input = { sourceBranchId, targetBranchId };
+      isDiffCurrent(client, input, (input) => call("branches.diffCommits", input))
+        .catch(() => false)
+        .then((isCurrent) => {
+          // A commit since then already asked for a diff that has everything before it too.
+          if (isWanted && !isCurrent && !hasAsked.current) request();
+        });
+      return () => {
+        isWanted = false;
+      };
+    },
+    [client, status, sourceBranchId, targetBranchId, request],
   );
 }
 

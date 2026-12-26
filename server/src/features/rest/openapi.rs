@@ -184,6 +184,8 @@ fn schemas() -> Value {
             ("available", "bool"),
             ("sourceSlug", "string"),
             ("targetSlug", "string"),
+            ("sourceCommit", "int"),
+            ("targetCommit", "int"),
             ("durationMs", "number"),
             ("rows", "DataDiffRow[]"),
             ("truncated", "bool"),

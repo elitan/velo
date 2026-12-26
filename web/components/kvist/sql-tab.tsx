@@ -29,7 +29,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { historyOf } from "@/lib/commit-graph";
-import { refetchInTurn } from "@/lib/commit-refetch";
 import { formatCount, plural } from "@/lib/format";
 import { IS_MAC } from "@/lib/platform";
 import { isReadOnly, toCsv } from "@/lib/sql";
@@ -43,7 +42,7 @@ import { SqlEditor } from "./sql-editor";
 import { remember, sqlSession, type SqlOutput, type SqlRequest } from "./sql-session";
 import { statusLabel } from "./status";
 import { useFillViewport } from "./stream";
-import { useCommits, useIsNativeEngine, useSettledCommits } from "./use-native-engine";
+import { useCommitListSync, useCommits, useIsNativeEngine } from "./use-native-engine";
 
 const PRESETS = [
   {
@@ -392,11 +391,8 @@ function CommitPinSelect({
   value: number | undefined;
   onChange: (commitId: number | undefined) => void;
 }) {
-  const queryClient = useQueryClient();
   const { commits } = api.branches.commitDag.useQuery({ projectId });
-  useSettledCommits({ projectId, slugs: [branchSlug] }, () =>
-    refetchInTurn(queryClient, { queryKey: ["branches", "commitDag"] }),
-  );
+  useCommitListSync({ projectId, slugs: [branchSlug] });
   const branchCommits = useMemo(() => {
     const ids = historyOf(commits, branchSlug);
     return commits.filter((c) => ids.has(c.id)).slice(0, 30);

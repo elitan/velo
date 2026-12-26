@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
-import { refetchAfterCommits, refetchInTurn } from "./commit-refetch";
+import { isDiffCurrent, refetchAfterCommits, refetchInTurn } from "./commit-refetch";
 
 const settled = () => new Promise((resolve) => setTimeout(resolve, 5));
 
@@ -101,5 +101,26 @@ test("a slow diff doesn't hold back tables, and is stale once it arrives", async
   await loading;
   await settled();
   expect(client.getQueryState(diffOf("2", "1"))?.isInvalidated).toBe(true);
+  client.clear();
+});
+
+test("a diff is current until one of its branches moves, also while it is loading", async () => {
+  const client = new QueryClient();
+  const input = { sourceBranchId: "2", targetBranchId: "1" };
+  const now = { sourceCommit: 7, targetCommit: 3 };
+  const isCurrent = () => isDiffCurrent(client, input, async () => ({ ...now }));
+  const diff = answer<typeof now>();
+  const loading = client.fetchQuery({ queryKey: diffOf("2", "1"), queryFn: () => diff.promise });
+
+  const whileLoading = isCurrent();
+  now.sourceCommit = 8;
+  diff.give({ sourceCommit: 7, targetCommit: 3 });
+  await loading;
+  expect(await whileLoading).toBe(false);
+
+  client.setQueryData(diffOf("2", "1"), { ...now });
+  expect(await isCurrent()).toBe(true);
+  now.targetCommit = 2; // the target was reset
+  expect(await isCurrent()).toBe(false);
   client.clear();
 });
