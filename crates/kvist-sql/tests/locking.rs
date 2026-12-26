@@ -7,7 +7,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use common::*;
-use kvist_sql::Session;
+use kvist_sql::{Session, SqlResult, parse_one};
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -519,6 +519,87 @@ fn sessions_notice_a_new_branch_with_the_same_name() {
         assert_eq!(code(&mut old, sql), "3D000", "{sql}");
     }
     assert_eq!(q(&mut early, "SELECT * FROM t WHERE id = 1"), "1|7");
+}
+
+/// Whether the session knows the schemas already or not, and also if they do not fit the new branch.
+#[test]
+fn everything_on_a_deleted_or_replaced_branch_gives_3d000() {
+    let copy_in = |s: &mut Session, sql: &str| -> SqlResult<()> {
+        let mut copy = s.begin_copy_in(&parse_one(sql)?)?;
+        copy.push(b"5\n");
+        copy.finish();
+        s.copy_rows(&mut copy).map(drop)
+    };
+    let copy_out = |s: &mut Session, sql: &str| s.begin_copy_out(&parse_one(sql)?).map(drop);
+    let parameters =
+        |s: &mut Session, sql: &str| s.parameter_types(&parse_one(sql)?, &[None]).map(drop);
+    let run_sql = |s: &mut Session, sql: &str| s.execute_sql(sql).map(drop);
+    type Op<'a> = &'a dyn Fn(&mut Session, &str) -> SqlResult<()>;
+    let ops: [(&str, Op, &str); 17] = [
+        ("", &run_sql, "SELECT * FROM t WHERE id = 1"),
+        ("", &run_sql, "SELECT * FROM t"),
+        ("", &run_sql, "SELECT count(*) FROM t WHERE id > 0"),
+        (
+            "",
+            &run_sql,
+            "SELECT * FROM t ORDER BY id LIMIT 1 FOR UPDATE",
+        ),
+        ("", &run_sql, "SELECT * FROM only_old"),
+        ("", &run_sql, "SELECT 1 / (id - 1) FROM t"),
+        ("", &run_sql, "INSERT INTO t VALUES (1)"),
+        ("", &run_sql, "UPDATE t SET id = id + 1"),
+        ("", &run_sql, "UPDATE t SET id = 3 WHERE id = 1"),
+        ("", &run_sql, "DELETE FROM t WHERE id = 1"),
+        ("", &run_sql, "ALTER TABLE t ADD COLUMN v INT"),
+        ("", &run_sql, "BEGIN"),
+        (
+            "BEGIN; INSERT INTO t VALUES (8)",
+            &run_sql,
+            "SELECT * FROM t WHERE id = 1",
+        ),
+        ("BEGIN; INSERT INTO t VALUES (9)", &run_sql, "COMMIT"),
+        ("", &copy_in, "COPY only_old FROM STDIN"),
+        ("", &copy_out, "COPY t TO STDOUT"),
+        ("", &parameters, "SELECT * FROM only_old WHERE id = $1"),
+    ];
+    for replaced in [false, true] {
+        for knows_schemas in [false, true] {
+            let st = store();
+            let mut main = sess(&st);
+            run(
+                &mut main,
+                "CREATE TABLE t (id INT PRIMARY KEY); CREATE TABLE only_old (id INT)",
+            );
+            st.create_branch("b", "main").unwrap();
+            let mut sessions = ops.map(|(before, ..)| {
+                let mut s = Session::new(st.clone(), "b");
+                run(&mut s, "SET lock_timeout = '5s'");
+                if knows_schemas {
+                    run(&mut s, "SELECT * FROM t; SELECT * FROM only_old");
+                }
+                run(&mut s, before);
+                s
+            });
+            // The rows of the new branch have more columns than the sessions know.
+            run(
+                &mut main,
+                "DROP TABLE only_old; ALTER TABLE t ADD COLUMN v INT; INSERT INTO t VALUES (1, 7)",
+            );
+            st.delete_branch("b").unwrap();
+            if replaced {
+                st.create_branch("b", "main").unwrap();
+            }
+            for (s, (_, op, sql)) in sessions.iter_mut().zip(&ops) {
+                let what = format!("{sql}, replaced: {replaced}, knows schemas: {knows_schemas}");
+                let e = op(s, sql).expect_err(&what);
+                assert_eq!(e.sqlstate(), "3D000", "{what}: {e}");
+            }
+            if replaced {
+                let mut new = Session::new(st.clone(), "b");
+                assert_eq!(q(&mut new, "SELECT * FROM t"), "1|7");
+            }
+        }
+    }
 }
 
 /// Migrations and writes on three branches at once, while a fourth one is replaced all the time.

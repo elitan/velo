@@ -1031,10 +1031,11 @@ impl Session {
         current
     }
 
-    /// Fails if `res` may have come from another branch than the session's.
-    fn on_own_branch<T>(&self, res: T) -> SqlResult<T> {
+    /// Fails if `res` may have come from another branch than the session's. An error may, too: rows
+    /// of a new branch with the same name need not fit the schemas that the session knows.
+    fn on_own_branch<T>(&self, res: SqlResult<T>) -> SqlResult<T> {
         if self.is_branch_current() {
-            Ok(res)
+            res
         } else {
             Err(StoreError::BranchNotFound(self.branch.clone()).into())
         }
@@ -1420,12 +1421,10 @@ impl Session {
                 .and_then(|()| f(self));
             self.in_statement = false;
             self.keep_pending_locks(res.is_ok());
-            if res.is_ok() || !self.retry.get() || attempt >= MAX_ATTEMPTS {
-                break res;
-            }
-            if let Err(gone) = self.on_own_branch(()) {
-                // Trying again cannot help, neither here nor in the client.
-                break Err(gone);
+            let own = self.is_branch_current();
+            // On another branch, trying again cannot help, neither here nor in the client.
+            if res.is_ok() || !self.retry.get() || attempt >= MAX_ATTEMPTS || !own {
+                break self.on_own_branch(res);
             }
             std::thread::yield_now();
         };
@@ -1636,7 +1635,7 @@ impl Session {
         types: Vec<Option<DataType>>,
     ) -> SqlResult<QueryResult> {
         *self.param_types.get_mut() = types;
-        let result = self.run_stmt(stmt, params)?;
+        let result = self.run_stmt(stmt, params);
         self.on_own_branch(result)
     }
 
