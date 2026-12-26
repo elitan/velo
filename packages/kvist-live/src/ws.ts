@@ -16,16 +16,12 @@ import {
   type KvistLiveEngine,
   type LiveSubscriber,
 } from "./engine";
+import { Outbox, type SocketLike } from "./outbox";
 import type {
   ClientToServerMessage,
   LiveQueryPatch,
   ServerToClientMessage,
 } from "./types";
-
-export interface SocketLike {
-  send(data: string): void;
-  close?(): void;
-}
 
 interface ActiveClientSub {
   subKey: string;
@@ -33,6 +29,8 @@ interface ActiveClientSub {
   input: unknown;
   unsubscribe: () => Promise<void>;
 }
+
+export type { SocketLike };
 
 export interface KvistLiveSessionOptions<TAuth> {
   auth: TAuth;
@@ -44,7 +42,7 @@ export interface KvistLiveSessionOptions<TAuth> {
 export class KvistLiveSession<TTx, TAuth = unknown> {
   public readonly id: string;
   private readonly engine: KvistLiveEngine<TTx, TAuth>;
-  private readonly socket: SocketLike;
+  private readonly outbox: Outbox;
   private readonly auth: TAuth;
   private readonly allowDevTools: boolean;
   private branch: string;
@@ -61,7 +59,7 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
   ) {
     this.id = `sess_${randomBytes(6).toString("hex")}`;
     this.engine = engine;
-    this.socket = socket;
+    this.outbox = new Outbox(socket);
     this.auth = opts.auth;
     this.branch = sanitizeIdent(opts.branch ?? engine.defaultBranch, "branch");
     this.allowDevTools = opts.allowDevTools ?? false;
@@ -72,12 +70,7 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
   }
 
   private send(msg: ServerToClientMessage): void {
-    if (this.closed) return;
-    try {
-      this.socket.send(JSON.stringify(msg));
-    } catch {
-      // socket closed
-    }
+    this.outbox.send(msg);
   }
 
   handleRawMessage(raw: string | Uint8Array): Promise<void> {
@@ -284,6 +277,7 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
 
   close(): Promise<void> {
     this.closed = true;
+    this.outbox.close();
     this.opQueue = this.opQueue
       .catch(() => {})
       .then(async () => {

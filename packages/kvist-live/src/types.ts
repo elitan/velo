@@ -45,6 +45,8 @@ export interface LiveQueryPatch<T = unknown> {
   data?: T;
   error?: { message: string; code?: string };
   fullTableScans?: string[];
+  /** Commit of this result if several batches became one. Default: `commitId` of the batch. */
+  commitId?: number;
 }
 
 /**
