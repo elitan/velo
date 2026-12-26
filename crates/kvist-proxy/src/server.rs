@@ -424,9 +424,15 @@ async fn reject_before_startup(
         }
     })
     .await;
-    let err_pkt = encode_pg_error(sqlstate, message);
-    let _ = client.write_all(&err_pkt).await;
+    turn_away(client, sqlstate, message).await;
     Ok(())
+}
+
+/// Tell a client why it can't log in. One that does not read must not keep its connection slot:
+/// what it was sent before, like the answer to its protocol options, can fill the buffers.
+async fn turn_away<S: AsyncWrite + Unpin>(client: &mut S, sqlstate: &str, message: &str) {
+    let error = encode_pg_error(sqlstate, message);
+    let _ = tokio::time::timeout(LINGER, client.write_all(&error)).await;
 }
 
 /// Notice clients whose machine or network disappeared without a word: within two minutes if they
@@ -513,11 +519,12 @@ async fn handle_client(mut client: TcpStream, runtime: Arc<SharedProxyRuntime>) 
         }
         HandshakeStep::Startup(startup) => {
             if runtime.require_tls {
-                let err_pkt = encode_pg_error(
+                turn_away(
+                    &mut client,
                     "28000",
                     "TLS is required by Kvist proxy. Reconnect with sslmode=require.",
-                );
-                let _ = client.write_all(&err_pkt).await;
+                )
+                .await;
                 return Ok(());
             }
             proxy_startup_stream(client, peer, startup, None, runtime).await
@@ -591,13 +598,14 @@ where
             return Ok(());
         }
         let requested = route_token.unwrap_or("<default>");
-        let err_pkt = encode_pg_error(
+        turn_away(
+            &mut client,
             "3D000",
             &format!(
                 "Kvist branch '{requested}' was not found. Check branch slug or create it first."
             ),
-        );
-        let _ = client.write_all(&err_pkt).await;
+        )
+        .await;
         return Ok(());
     };
 
@@ -618,8 +626,7 @@ where
                 route.branch_slug, runtime.max_connections_per_branch
             )
         };
-        let err_pkt = encode_pg_error("53300", &msg);
-        let _ = client.write_all(&err_pkt).await;
+        turn_away(&mut client, "53300", &msg).await;
         return Ok(());
     };
 
@@ -632,8 +639,7 @@ where
             } else {
                 format!("Kvist failed to wake branch: {err}")
             };
-            let err_pkt = encode_pg_error("57P03", &msg);
-            let _ = client.write_all(&err_pkt).await;
+            turn_away(&mut client, "57P03", &msg).await;
             return Err(err);
         }
     };
@@ -1036,6 +1042,14 @@ mod tests {
         assert_eq!(&session.await.unwrap(), b"query");
         drop((from_proxy, to_proxy));
         relayed.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_never_reads_is_turned_away() {
+        let (_client, mut proxy_side) = tokio::io::duplex(16);
+        let turned_away = turn_away(&mut proxy_side, "53300", "too many connections");
+        let ended = tokio::time::timeout(Duration::from_secs(60), turned_away).await;
+        assert!(ended.is_ok(), "it holds its slot");
     }
 
     #[tokio::test]
