@@ -19,12 +19,11 @@ import { Pool } from "pg";
 import { createKvistLive, kyselyAdapter, KvistLiveSession, surviveLostConnections } from "@kvist/live";
 
 const connectionString = process.env.DATABASE_URL!;
-const db = new Kysely<Database>({
-  dialect: new PostgresDialect({ pool: surviveLostConnections(new Pool({ connectionString })) }),
-});
+const pool = surviveLostConnections(new Pool({ connectionString }));
+const db = new Kysely<Database>({ dialect: new PostgresDialect({ pool }) });
 
 export const kvistLive = createKvistLive({
-  runner: kyselyAdapter(db),
+  runner: kyselyAdapter(db, { maxConnections: pool.options.max }),
   connectionString,
   warnOnFullTableScan: process.env.NODE_ENV !== "production",
 });
@@ -89,7 +88,8 @@ export const kvistLive = createKvistLive({
   connect: (url) => {
     // Node would otherwise exit when a branch is deleted while its pool is open.
     const pool = surviveLostConnections(new Pool({ connectionString: url }));
-    return kyselyAdapter(new Kysely<Database>({ dialect: new PostgresDialect({ pool }) }));
+    const branchDb = new Kysely<Database>({ dialect: new PostgresDialect({ pool }) });
+    return kyselyAdapter(branchDb, { maxConnections: pool.options.max });
   },
 });
 
@@ -102,6 +102,18 @@ await kvistLive.deleteBranch(branch);
 - Wrap `pg.Pool` instances passed to Kysely or Drizzle with `surviveLostConnections(pool)` so Node does not exit on an unhandled `error` event when a branch is deleted (`pgPoolAdapter` does this automatically).
 - `kvistdbBranches()` can open every branch. Keep it in your backend and give each agent only its own connection string (`branches.url("agent_1")`).
 - It needs `kvistdb` on the same machine. For another setup, pass your own object with the `KvistBranches` methods.
+
+## Page Loads and the Connection Pool
+
+The live queries on a page load in parallel if the engine knows the size of your connection pool. One page can then use up to just under half of the pool (4 of 10, at most 8). Extra queries of a page only start when no other page waits for its first one, and updates after a commit do not wait for them.
+
+- `pgPoolAdapter` and `drizzleAdapter` find the size themselves.
+- Kysely hides its pool, so pass the size: `kyselyAdapter(db, { maxConnections: pool.options.max })`. Without it, a page loads one query after the other.
+- In `connect`, do the same for the pools of other branches. Each branch has its own limit.
+- `maxParallelLoads` in `createKvistLive` sets another limit, up to the pool size minus two. `1` turns parallel loads off.
+- With parallel loads the pool fills up sooner, so with a pool of 10 any one of these can block it earlier than with `1`: handlers and other code on the same pool that both take a second connection (six loading pages and one such transaction), handlers that hold three connections (two pages), or queries that never end (six pages). Handlers that use only `trx` and finish cannot cause this.
+
+**Use only `trx` in a live query handler.** A query through `db` or the pool needs a second connection while the first one is held, so enough of them at once wait for each other forever. It also reads outside the snapshot, and changes to that data do not update the live query.
 
 ## ORM Adapters
 
