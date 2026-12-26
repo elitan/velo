@@ -542,7 +542,7 @@ mod tests {
     #[test]
     fn what_a_restore_undid_stays_until_it_is_too_old() {
         let mut dag = DagState::initial(0);
-        let mut commit = |dag: &mut DagState, t| {
+        let commit = |dag: &mut DagState, t| {
             let head = dag.branches["main"].head;
             let id = dag.add_commit(Some(head), None, 0, t, String::new());
             dag.branches.get_mut("main").unwrap().head = id;
