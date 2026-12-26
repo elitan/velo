@@ -828,8 +828,8 @@ pub struct Query {
     pub id: QueryId,
 }
 
-/// Unique per parsed query. Copies share it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Unique per parsed query, and higher than those of queries parsed before. Copies share it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QueryId(u64);
 
 impl Default for QueryId {

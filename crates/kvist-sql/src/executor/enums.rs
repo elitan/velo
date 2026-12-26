@@ -20,7 +20,10 @@ struct SourceColumn {
 }
 
 /// Names and enums of the columns of a query.
-type Outputs = Vec<(String, Option<EnumType>)>;
+pub(super) type Outputs = Vec<(String, Option<EnumType>)>;
+
+/// The columns of views, by schema, name and how many views they are inside of.
+pub(super) type EnumsOfViews = HashMap<(Option<String>, String, usize), Outputs>;
 
 /// The columns that a query can refer to: its own, and those of the queries around it.
 struct EnumScope<'a> {
@@ -672,25 +675,56 @@ impl Session {
                     out.extend(self.table_columns(&t, qualifier)?);
                     return Ok(());
                 }
-                let view = self.with_view(|v| {
-                    for s in self.schemas_of(schema.as_deref()) {
-                        if let Some(found) = load_view_in_schema(v, &s, name)? {
-                            return Ok(Some(found));
-                        }
-                    }
-                    Ok(None)
-                })?;
-                let depth = self.view_depth.get();
-                if let Some(view) = view.filter(|_| depth < MAX_VIEW_DEPTH) {
-                    self.view_depth.set(depth + 1);
-                    let res = self.query_enums(&view.query, (&CteMap::new()).into());
-                    self.view_depth.set(depth);
-                    add(res?, Some(qualifier), &[]);
+                let is_first = self.enums_of_views.borrow().is_none();
+                if is_first {
+                    self.enums_of_views.replace(Some(HashMap::new()));
                 }
+                let columns = self.view_enums(schema.as_deref(), name);
+                if is_first {
+                    self.enums_of_views.take();
+                }
+                add(columns?, Some(qualifier), &[]);
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// `query_enums` for a view, or nothing if there is no such view.
+    fn view_enums(&self, schema: Option<&str>, name: &str) -> SqlResult<Outputs> {
+        let depth = self.view_depth.get();
+        if depth >= MAX_VIEW_DEPTH {
+            return Ok(Vec::new());
+        }
+        let key = (
+            schema.map(str::to_ascii_lowercase),
+            name.to_ascii_lowercase(),
+            depth,
+        );
+        let known = |views: &EnumsOfViews| views.get(&key).cloned();
+        if let Some(columns) = self.enums_of_views.borrow().as_ref().and_then(known) {
+            return Ok(columns);
+        }
+        self.interrupt.check()?;
+        let view = self.with_view(|v| {
+            for s in self.schemas_of(schema) {
+                if let Some(found) = load_view_in_schema(v, &s, name)? {
+                    return Ok(Some(found));
+                }
+            }
+            Ok(None)
+        })?;
+        let Some(view) = view else {
+            return Ok(Vec::new());
+        };
+        self.view_depth.set(depth + 1);
+        let res = self.query_enums(&view.query, (&CteMap::new()).into());
+        self.view_depth.set(depth);
+        let columns = res?;
+        if let Some(views) = &mut *self.enums_of_views.borrow_mut() {
+            views.insert(key, columns.clone());
+        }
+        Ok(columns)
     }
 
     /// Names and enums of the columns of a query, or nothing if no enum is among them.

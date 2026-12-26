@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::{SqlError, SqlResult};
 use crate::interrupt::Interrupt;
-use crate::interval::PgInterval;
+use crate::interval::{MICROS_PER_DAY, PgInterval};
 use crate::numeric::PgNumeric;
 use crate::types::{DataType, Value};
 
@@ -266,7 +266,8 @@ impl HashableValue {
             Value::Timestamp(us) | Value::LocalTimestamp(us) => Self::Int64(*us),
             Value::Array(items) => Self::List(items.iter().map(Self::from_value).collect()),
             Value::Jsonb(j) => Self::Text(crate::format::jsonb_key(j)),
-            Value::Date(d) => Self::Int64(i64::from(*d) * 86_400_000_000),
+            // Dates go further than timestamps, but no two of them wrap to the same key.
+            Value::Date(d) => Self::Int64(i64::from(*d).wrapping_mul(MICROS_PER_DAY)),
             // Older versions stored -0, which this turns into 0.
             Value::Vector(v) => {
                 Self::Bytes(v.iter().flat_map(|x| (x + 0.0).to_be_bytes()).collect())
@@ -297,7 +298,7 @@ const TIME: u16 = 1 << 3;
 const ARRAY: u16 = 1 << 4;
 
 /// The type as a bit, with those of the items for an array. Types with the same keys share a bit.
-fn kinds(v: &Value) -> u16 {
+pub(crate) fn kinds(v: &Value) -> u16 {
     match v {
         Value::Null | Value::NotLoaded { .. } => 0,
         Value::Int64(_) => INT,
@@ -342,6 +343,11 @@ impl JoinKeys {
             (rows.iter()).try_fold(0, |all, row| Ok(all | kinds(row[column].loaded()?)))
         };
         let (left, right) = (all_kinds(left, l)?, all_kinds(right, r)?);
+        Ok(Self::for_kinds(left, right))
+    }
+
+    /// Keys for values with these `kinds` on either side.
+    pub(crate) fn for_kinds(left: u16, right: u16) -> Self {
         let all = left | right;
         let (left_items, right_items) = (left & !ARRAY, right & !ARRAY);
         let are_numbers = (left_items | right_items) & !(INT | NUMERIC | FLOAT) == 0;
@@ -358,12 +364,17 @@ impl JoinKeys {
         // have both floats and numerics.
         let mixes_floats =
             are_numbers && all & FLOAT != 0 && left_items != FLOAT && right_items != FLOAT;
-        Ok(Self {
+        Self {
             as_float: all & FLOAT != 0,
             same_key: !has_keys,
             exact: has_keys && !mixes_floats,
             ints: all & !INT == 0,
-        })
+        }
+    }
+
+    /// Are two values equal if and only if their keys are? If so, tells if the keys are floats.
+    pub(crate) fn are_enough(&self) -> Option<bool> {
+        (self.exact && !self.same_key).then_some(self.as_float)
     }
 
     /// Is `left = right`, for two values with the same key?

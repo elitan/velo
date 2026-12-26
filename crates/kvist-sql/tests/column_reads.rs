@@ -121,6 +121,17 @@ const QUERIES: &[&str] = &[
     "SELECT u.name, (SELECT max(length(body)) FROM {docs} WHERE owner = u.id) FROM users u ORDER BY 1",
     "SELECT id, (SELECT bio FROM users WHERE users.id = docs.owner) = '' FROM {docs} ORDER BY id",
     "SELECT id, (SELECT upper(docs.title)) FROM {docs} ORDER BY id",
+    // Columns that only a correlated subquery uses: as a key of an index, for the order, two levels
+    // deep, in a list, and in one that gets to it only for some rows.
+    "SELECT id FROM {docs} WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = docs.owner) ORDER BY id",
+    "SELECT id, (SELECT u.name FROM users u ORDER BY u.id = docs.views DESC, u.id LIMIT 1)
+     FROM {docs} ORDER BY id",
+    "SELECT id, (SELECT count(*) FROM users u WHERE EXISTS
+       (SELECT 1 FROM users v WHERE v.id = u.id AND docs.note IS NOT NULL)) FROM {docs} ORDER BY id",
+    "SELECT id FROM {docs} WHERE 1 IN (SELECT u.id FROM users u WHERE length(docs.body) > 100)
+     ORDER BY id",
+    "SELECT id, (SELECT count(*) FROM users u WHERE u.id > docs.id AND docs.title <> '')
+     FROM {docs} ORDER BY id",
     "SELECT (SELECT sum(docs.views)) FROM {docs}",
     "SELECT owner, (SELECT max(docs.note) FROM users u LIMIT 1) FROM {docs} GROUP BY owner ORDER BY 1",
     "SELECT id FROM {docs} WHERE owner IN (SELECT id FROM users WHERE bio = '') ORDER BY id",

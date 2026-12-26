@@ -657,8 +657,16 @@ fn max_waste(
     })
 }
 
-/// The first rows that match `where_clause`, up to the limit, and whether that took reading the
-/// whole table for want of a better index. `None` if the scan does not pay off or could give a
+/// What a walk has found.
+pub(super) struct Walked {
+    pub(super) rows: Rows,
+    /// How many it read for that.
+    pub(super) seen: usize,
+    /// It took reading the whole table for want of a better index.
+    pub(super) full_scan: bool,
+}
+
+/// The first rows that match `where_clause`, up to the limit. `None` if the scan does not pay off or could give a
 /// wrong order. With `ORDER BY`, the rows are those that come first, but not sorted yet, and rows
 /// that tie with the last one may follow.
 pub(super) fn run(
@@ -669,7 +677,7 @@ pub(super) fn run(
     alias: Option<&str>,
     where_clause: Option<&Expr>,
     params: &[Value],
-) -> SqlResult<Option<(Rows, bool)>> {
+) -> SqlResult<Option<Walked>> {
     let env = RowEnv::empty(params, &session.branch);
     let Some(ranges) = scan.ranges(schema, &env) else {
         return Ok(None);
@@ -733,13 +741,21 @@ pub(super) fn run(
                 // Only a group of rows that was not read to its end can lack one that comes first.
                 let inner = used..scan.sorted_to;
                 let is_odd = scan.has_odd_keys(view, schema, &last, inner)?;
-                return Ok((!is_odd).then_some((walk.rows, false)));
+                return Ok((!is_odd).then_some(Walked {
+                    rows: walk.rows,
+                    seen: walk.seen,
+                    full_scan: false,
+                }));
             }
             Step::GiveUp => return Ok(None),
         }
     }
     let full_scan = where_clause.is_some() && scan.is_unbounded() && scan.other.is_none();
-    Ok(Some((walk.rows, full_scan)))
+    Ok(Some(Walked {
+        rows: walk.rows,
+        seen: walk.seen,
+        full_scan,
+    }))
 }
 
 #[cfg(test)]

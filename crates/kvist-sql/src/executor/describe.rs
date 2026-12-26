@@ -19,6 +19,8 @@ type Columns = Vec<(String, Option<DataType>)>;
 /// Names and types of the columns of a `FROM` item.
 pub(super) type Relation = (Vec<(Option<String>, String)>, Vec<DataType>);
 
+type ColumnsOfViews = HashMap<(Option<String>, String, usize), Vec<ColumnInfo>>;
+
 /// Where a table keeps an expression.
 #[derive(Clone, Copy)]
 pub(super) enum TableExpr<'a> {
@@ -42,8 +44,21 @@ pub(super) struct Describer<'a> {
     outer: Arc<Vec<OuterRow>>,
     params: &'a RefCell<Vec<Option<DataType>>>,
     problems: Rc<RefCell<Problems>>,
+    /// Those in `done` that were named.
+    read_ctes: Rc<RefCell<HashSet<String>>>,
+    /// Columns of the views seen so far, by name and `depth`. Without this, views that name each
+    /// other several times would take exponential time.
+    views: Rc<RefCell<ColumnsOfViews>>,
     /// Look for operators that do not fit their operands, too. Needs the types of all parameters.
     check_types: bool,
+}
+
+/// What a subquery reads besides its own tables.
+pub(super) struct Needs {
+    /// Columns of a query around it, so every row can have another result.
+    pub(super) outer_row: bool,
+    /// `WITH` queries defined around it, in lower case.
+    pub(super) ctes: HashSet<String>,
 }
 
 /// What is wrong with the names in a statement.
@@ -123,6 +138,8 @@ impl<'a> Describer<'a> {
             outer: done.map(|_| session.outer()).unwrap_or_default(),
             params: &session.param_types,
             problems: Rc::default(),
+            read_ctes: Rc::default(),
+            views: Rc::default(),
             check_types: false,
         }
     }
@@ -136,6 +153,8 @@ impl<'a> Describer<'a> {
             outer: Arc::clone(&self.outer),
             params: self.params,
             problems: Rc::clone(&self.problems),
+            read_ctes: Rc::clone(&self.read_ctes),
+            views: Rc::clone(&self.views),
             check_types: self.check_types,
         }
     }
@@ -220,7 +239,8 @@ impl<'a> Describer<'a> {
     }
 
     fn query(&self, q: &Query, parent: Option<&TypeEnv<'_>>) -> Columns {
-        if self.depth > MAX_VIEW_DEPTH {
+        // The caller notices an interrupt itself.
+        if self.depth > MAX_VIEW_DEPTH || self.session.interrupt.check().is_err() {
             self.unsure();
             return Vec::new();
         }
@@ -317,7 +337,8 @@ impl<'a> Describer<'a> {
         let subquery = |q: &Query, env: &TypeEnv<'_>| self.query_types_in(q, env);
         let env = self.env(left, parent, &subquery);
         if let Some((from, joins)) = tf.as_joins() {
-            return self.from(from, joins, Some(&env));
+            // `ON` in the parentheses does not see the tables before them.
+            return self.from(from, joins, parent);
         }
         match tf {
             TableFactor::Table {
@@ -412,6 +433,7 @@ impl<'a> Describer<'a> {
                 return columns.clone();
             }
             if let Some(cte) = self.done.and_then(|d| d.get(&key)) {
+                self.read_ctes.borrow_mut().insert(key);
                 return cte.columns.clone();
             }
         }
@@ -432,6 +454,14 @@ impl<'a> Describer<'a> {
         );
         if let Some(columns) = self.session.virtual_columns.borrow().get(&key) {
             self.unsure();
+            return columns.clone();
+        }
+        if self.depth >= MAX_VIEW_DEPTH {
+            // Running the query fails here too.
+            return self.unsure();
+        }
+        let view_key = (key.0.clone(), key.1.clone(), self.depth);
+        if let Some(columns) = self.views.borrow().get(&view_key) {
             return columns.clone();
         }
         let found = self.session.with_root_view(|root| {
@@ -474,7 +504,10 @@ impl<'a> Describer<'a> {
             Ok((_, Some(query))) => {
                 let mut inner = Self::new(self.session, None);
                 inner.depth = self.depth + 1;
-                known(inner.query(&query, None))
+                inner.views = Rc::clone(&self.views);
+                let columns = known(inner.query(&query, None));
+                self.views.borrow_mut().insert(view_key, columns.clone());
+                columns
             }
             Ok((columns, None)) => columns,
             Err(_) => self.unsure(),
@@ -638,6 +671,7 @@ impl<'a> Describer<'a> {
         let mut target = Self::new(self.session, None);
         target.depth = self.depth;
         target.problems = Rc::clone(&self.problems);
+        target.views = Rc::clone(&self.views);
         let columns = target.table(schema.as_deref(), table);
         let qualifier = Some(alias.cloned().unwrap_or_else(|| table.to_string()));
         let mut relation: (Vec<_>, Vec<_>) = (columns.into_iter())
@@ -885,7 +919,7 @@ impl Describer<'_> {
             let env = self.env(&left, parent, &subquery);
             let tf = from.get(i).unwrap_or_else(|| &joins[i - from.len()].right);
             if let Some((from, joins)) = tf.as_joins() {
-                self.visit_from(from, joins, Some(&env));
+                self.visit_from(from, joins, parent);
                 continue;
             }
             match tf {
@@ -1200,8 +1234,25 @@ impl Session {
             Statement::Delete(s) => describer.visit_delete(s),
             _ => {}
         }
+        self.interrupt.check()?;
         let first = describer.problems.take().first;
         first.map_or(Ok(()), Err)
+    }
+
+    /// What a query needs from around it, found by looking up its names without anything there.
+    /// `None` if the columns of some table are not known.
+    pub(super) fn query_needs(&self, q: &Query, ctes: &CteMap) -> SqlResult<Option<Needs>> {
+        let params = self.param_types.clone();
+        let mut describer = Describer::new(self, Some(ctes));
+        describer.outer = Arc::default();
+        describer.params = &params;
+        describer.visit_query(q, None, &[]);
+        self.interrupt.check()?;
+        let problems = describer.problems.take();
+        Ok((!problems.unsure).then(|| Needs {
+            outer_row: problems.first.is_some(),
+            ctes: describer.read_ctes.take(),
+        }))
     }
 
     /// `check_statement` for the query of a view.
@@ -1211,6 +1262,7 @@ impl Session {
         describer.params = &params;
         describer.check_types = true;
         describer.visit_query(q, None, &[]);
+        self.interrupt.check()?;
         let first = describer.problems.take().first;
         first.map_or(Ok(()), Err)
     }

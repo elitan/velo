@@ -99,6 +99,24 @@ pub enum ScanPlan {
 }
 
 impl ScanPlan {
+    /// Does the plan alone tell which rows are read? If not, other conditions and how many rows
+    /// there are can matter too. If unsure, say no.
+    pub fn decides_rows(&self) -> bool {
+        match self {
+            Self::PkLookup { .. }
+            | Self::IndexScan { .. }
+            | Self::KeyLookup(_)
+            | Self::IndexRangeScan { .. }
+            | Self::GinJsonbScan { .. }
+            | Self::GinTextScan { .. }
+            | Self::GinTrigramScan { .. }
+            | Self::SeqScan { .. } => true,
+            // Checks all conditions to find enough rows, or uses another index.
+            Self::HnswVectorScan { .. } => false,
+            Self::Bm25FtsScan { .. } => false,
+        }
+    }
+
     pub fn describe(&self) -> String {
         match self {
             Self::PkLookup { table, .. } => {
@@ -276,6 +294,7 @@ fn plan_by_rules(
         && let Expr::Function { name, args, .. } = &first_ord.expr
         && name.eq_ignore_ascii_case("bm25_score")
         && args.len() == 2
+        && is_same_for_all_rows(&args[1])
         && let Some(col_name) = extract_col_for_scan(&args[0], schema, alias)
         && let Some(col_idx) = schema.col_index(col_name)
         && let Some(idx) = schema.indexes.iter().find(|i| {

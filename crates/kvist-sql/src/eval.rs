@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use chrono::Utc;
 use uuid::Uuid;
@@ -53,6 +54,42 @@ pub struct OuterRow {
     pub values: Vec<Value>,
     /// Their types, see `RowEnv::types`.
     pub types: Vec<DataType>,
+    pub was_read: WasRead,
+    /// Whether a value decided which rows to read from an index. `was_read` does not cover that.
+    pub chose_rows: WasRead,
+}
+
+/// Whether a value of a row was used. A copy starts without that.
+#[derive(Debug, Default)]
+pub struct WasRead(AtomicBool);
+
+impl WasRead {
+    pub fn get(&self) -> bool {
+        self.0.load(Relaxed)
+    }
+
+    pub fn set(&self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+impl Clone for WasRead {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+// Per thread, because a statement stays on its thread and others must not matter.
+thread_local!(static VOLATILE_CALLS: Cell<u64> = const { Cell::new(0) });
+
+/// Calls of functions that can return something else the next time, or do something. If this did
+/// not change, there was none.
+pub(crate) fn volatile_calls() -> u64 {
+    VOLATILE_CALLS.get()
+}
+
+pub(crate) fn count_volatile_call() {
+    VOLATILE_CALLS.set(VOLATILE_CALLS.get() + 1);
 }
 
 /// Row binding environment for expression evaluation (supports qualified `alias.col` and unqualified `col`).
@@ -95,7 +132,9 @@ impl<'a> RowEnv<'a> {
                 active_branch: self.active_branch,
                 outer: &[],
             };
-            Some(env.lookup_own(qualifier, name)).filter(|r| !is_missing(r))
+            let found = Some(env.lookup_own(qualifier, name)).filter(|r| !is_missing(r))?;
+            row.was_read.set();
+            Some(found)
         };
         self.outer.iter().rev().find_map(in_row).unwrap_or(own)
     }
@@ -1087,7 +1126,10 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             };
             Ok(Value::Text(val.into()))
         }
-        "clock_timestamp" => Ok(Value::Timestamp(Utc::now().timestamp_micros())),
+        "clock_timestamp" => {
+            count_volatile_call();
+            Ok(Value::Timestamp(Utc::now().timestamp_micros()))
+        }
         "now" | "statement_timestamp" | "transaction_timestamp" => {
             Ok(Value::Timestamp(effective_now_us()))
         }
@@ -1096,8 +1138,14 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             let days = secs.div_euclid(86_400);
             Ok(Value::Date(days as i32))
         }
-        "gen_random_uuid" | "uuid_generate_v4" => Ok(Value::Uuid(Uuid::new_v4())),
-        "uuidv7" | "gen_uuid_v7" => Ok(Value::Uuid(Uuid::now_v7())),
+        "gen_random_uuid" | "uuid_generate_v4" => {
+            count_volatile_call();
+            Ok(Value::Uuid(Uuid::new_v4()))
+        }
+        "uuidv7" | "gen_uuid_v7" => {
+            count_volatile_call();
+            Ok(Value::Uuid(Uuid::now_v7()))
+        }
         "pg_typeof" => {
             let v = eval_arg(args, 0, env)?;
             Ok(Value::Text(match v {
@@ -1902,6 +1950,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             ))
         }
         "random" => {
+            count_volatile_call();
             use std::sync::atomic::{AtomicU64, Ordering};
             static SEED: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
             let prev = SEED.fetch_add(0x6c62_272e_07bb_0142, Ordering::Relaxed);

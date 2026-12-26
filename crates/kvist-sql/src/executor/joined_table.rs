@@ -72,8 +72,15 @@ impl Session {
             return Ok(None);
         };
         let params = early.params;
-        let bound = bind_outer_refs(&condition, &table, Some(qual), &early.outer);
+        let reads = OuterReads::default();
+        let bound = bind_outer_refs(&condition, &table, Some(qual), &early.outer, &reads);
         let plan = self.plan_early_scan(&table, qual, Some(&bound), params, max_lookup_cost);
+        match &plan {
+            // The scan notes itself what it uses the values for.
+            Ok(_) => reads.not_used(),
+            // That may be due to the values.
+            Err(_) => drop(reads),
+        }
         let scan = match plan {
             Ok((plan, true)) if !self.finds_all_rows(&table, &plan, params)? => return Ok(None),
             Ok((_, true)) => self.scan_table_factor(
@@ -94,14 +101,20 @@ impl Session {
             Err(e) => return self.if_retry_may_help(e).map(|()| None),
         };
         // The scan may find more rows, and leaves out large columns of those.
-        let pred = (self
-            .resolve_condition(&condition, "WHERE", &names, &types, ctes)
-            .ok())
-        .and_then(|c| early.compile(&c, &names));
-        let Some(pred) = pred else {
+        let Ok(condition) = self.resolve_condition(&condition, "WHERE", &names, &types, ctes)
+        else {
             return Ok(None);
         };
-        keep_rows(&mut rows, &[pred], &self.interrupt)?;
+        let mut conjuncts = Vec::new();
+        split_and_conjuncts(&condition, &mut conjuncts);
+        let mut filter = EarlyFilter::default();
+        for c in conjuncts {
+            if !filter.add(early, c, &names) {
+                return Ok(None);
+            }
+        }
+        filter.keep_own(&mut rows, &self.interrupt)?;
+        filter.keep_by_outer(&mut rows, &self.interrupt)?;
         Ok(Some((names, types, rows)))
     }
 
@@ -207,7 +220,12 @@ impl Session {
                     Some((t, l, r))
                 }));
             }
-            if early.compile(c, names).is_some() {
+            let reads = OuterReads::default();
+            let is_early = early.compile(c, names, &reads).is_some()
+                && (reads.is_empty() || self.may_use_outer(&early.outer));
+            // This only looks at the names.
+            reads.not_used();
+            if is_early {
                 condition = and(condition, c.clone());
             }
         }
