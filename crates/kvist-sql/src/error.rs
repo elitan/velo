@@ -39,6 +39,8 @@ pub struct ErrorFields {
     pub constraint: Option<String>,
     /// Where it happened, like a line of the input of `COPY`.
     pub context: Option<String>,
+    /// The function of PostgreSQL that reports it. Some drivers go by that.
+    pub routine: Option<&'static str>,
 }
 
 impl SqlError {
@@ -70,6 +72,10 @@ impl SqlError {
 
     pub fn with_hint(self, hint: impl Into<String>) -> Self {
         self.with(|f| f.hint = Some(hint.into()))
+    }
+
+    pub fn with_routine(self, routine: &'static str) -> Self {
+        self.with(|f| f.routine = Some(routine))
     }
 
     pub(crate) fn in_context(self, set: impl FnOnce(&mut Option<String>)) -> Self {

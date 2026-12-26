@@ -371,3 +371,1404 @@ Q NOTIFY c
 
 Q NOTIFY c, 'a'; LISTEN c
 => done NOTIFY; done LISTEN; notify c a; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- Values in the binary format, and what is wrong with some of them.
+P s|SELECT $1::bool|
+B |s|1|\x00|1
+E |0
+S
+B |s|1|\x01|1
+E |0
+S
+B |s|1|\x02|1
+E |0
+S
+B |s|1|\x0001|1
+E |0
+S
+B |s|1|\x|1
+E |0
+S
+B |s|1|\x00|0
+E |0
+S
+B |s|1|\x01|0
+E |0
+S
+B |s|1|\x02|0
+E |0
+S
+=> parsed; bound; row \x00; done SELECT 1; ready I; bound; row \x01; done SELECT 1; ready I; bound; row \x01; done SELECT 1; ready I; ERROR 22P03; ready I; ERROR 08P01; ready I; bound; row f; done SELECT 1; ready I; bound; row t; done SELECT 1; ready I; bound; row t; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::int2|
+B |s|1|\x8000|1
+E |0
+S
+B |s|1|\x7fff|1
+E |0
+S
+B |s|1|\x01|1
+E |0
+S
+B |s|1|\x00000001|1
+E |0
+S
+B |s|1|\x8000|0
+E |0
+S
+B |s|1|\x7fff|0
+E |0
+S
+B |s|1|\x01|0
+E |0
+S
+=> parsed; bound; row \x8000; done SELECT 1; ready I; bound; row \x7fff; done SELECT 1; ready I; ERROR 08P01; ready I; ERROR 22P03; ready I; bound; row -32768; done SELECT 1; ready I; bound; row 32767; done SELECT 1; ready I; ERROR 08P01; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::int4|
+B |s|1|\x80000000|1
+E |0
+S
+B |s|1|\x7fffffff|1
+E |0
+S
+B |s|1|\x0001|1
+E |0
+S
+B |s|1|\x80000000|0
+E |0
+S
+B |s|1|\x7fffffff|0
+E |0
+S
+B |s|1|\x0001|0
+E |0
+S
+=> parsed; bound; row \x80000000; done SELECT 1; ready I; bound; row \x7fffffff; done SELECT 1; ready I; ERROR 08P01; ready I; bound; row -2147483648; done SELECT 1; ready I; bound; row 2147483647; done SELECT 1; ready I; ERROR 08P01; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::int8|
+B |s|1|\x8000000000000000|1
+E |0
+S
+B |s|1|\x7fffffffffffffff|1
+E |0
+S
+B |s|1|\x00000001|1
+E |0
+S
+B |s|1|\x8000000000000000|0
+E |0
+S
+B |s|1|\x7fffffffffffffff|0
+E |0
+S
+B |s|1|\x00000001|0
+E |0
+S
+=> parsed; bound; row \x8000000000000000; done SELECT 1; ready I; bound; row \x7fffffffffffffff; done SELECT 1; ready I; ERROR 08P01; ready I; bound; row -9223372036854775808; done SELECT 1; ready I; bound; row 9223372036854775807; done SELECT 1; ready I; ERROR 08P01; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::float4|
+B |s|1|\x7fc00000|1
+E |0
+S
+B |s|1|\x7f800000|1
+E |0
+S
+B |s|1|\xff800000|1
+E |0
+S
+B |s|1|\x80000000|1
+E |0
+S
+B |s|1|\x3fc00000|1
+E |0
+S
+B |s|1|\x7f7fc99e|1
+E |0
+S
+B |s|1|\x00000001|1
+E |0
+S
+B |s|1|\x3dcccccd|1
+E |0
+S
+B |s|1|\x00|1
+E |0
+S
+B |s|1|\x7fc00000|0
+E |0
+S
+B |s|1|\x7f800000|0
+E |0
+S
+B |s|1|\xff800000|0
+E |0
+S
+=> parsed; bound; row \x7fc00000; done SELECT 1; ready I; bound; row \x7f800000; done SELECT 1; ready I; bound; row \xff800000; done SELECT 1; ready I; bound; row \x80000000; done SELECT 1; ready I; bound; row \x3fc00000; done SELECT 1; ready I; bound; row \x7f7fc99e; done SELECT 1; ready I; bound; row \x00000001; done SELECT 1; ready I; bound; row \x3dcccccd; done SELECT 1; ready I; ERROR 08P01; ready I; bound; row NaN; done SELECT 1; ready I; bound; row Infinity; done SELECT 1; ready I; bound; row -Infinity; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::float8|
+B |s|1|\x7ff8000000000000|1
+E |0
+S
+B |s|1|\x7ff0000000000000|1
+E |0
+S
+B |s|1|\xfff0000000000000|1
+E |0
+S
+B |s|1|\x8000000000000000|1
+E |0
+S
+B |s|1|\x3fb999999999999a|1
+E |0
+S
+B |s|1|\x0000000000000001|1
+E |0
+S
+B |s|1|\x7fee42d130773b76|1
+E |0
+S
+B |s|1|\x00|1
+E |0
+S
+B |s|1|\xfff8000000000001|1
+E |0
+S
+B |s|1|\x7ff8000000000000|0
+E |0
+S
+B |s|1|\x7ff0000000000000|0
+E |0
+S
+B |s|1|\xfff0000000000000|0
+E |0
+S
+=> parsed; bound; row \x7ff8000000000000; done SELECT 1; ready I; bound; row \x7ff0000000000000; done SELECT 1; ready I; bound; row \xfff0000000000000; done SELECT 1; ready I; bound; row \x8000000000000000; done SELECT 1; ready I; bound; row \x3fb999999999999a; done SELECT 1; ready I; bound; row \x0000000000000001; done SELECT 1; ready I; bound; row \x7fee42d130773b76; done SELECT 1; ready I; ERROR 08P01; ready I; bound; row \xfff8000000000001; done SELECT 1; ready I; bound; row NaN; done SELECT 1; ready I; bound; row Infinity; done SELECT 1; ready I; bound; row -Infinity; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::numeric|
+B |s|1|\x0000000000000000|1
+E |0
+S
+B |s|1|\x0000000000000002|1
+E |0
+S
+B |s|1|\x00010000400000000001|1
+E |0
+S
+B |s|1|\x000200000000000400010929|1
+E |0
+S
+B |s|1|\x000200000000000200010929|1
+E |0
+S
+B |s|1|\x0001fffb000000140001|1
+E |0
+S
+B |s|1|\x0001001e000000000001|1
+E |0
+S
+B |s|1|\x0003000200000000000000000001|1
+E |0
+S
+B |s|1|\x0003000200000003000100000000|1
+E |0
+S
+B |s|1|\x000100004000012c0005|1
+E |0
+S
+B |s|1|\x00000000c0000000|1
+E |0
+S
+B |s|1|\x00010000c00000000001|1
+E |0
+S
+B |s|1|\x00010000000000002710|1
+E |0
+S
+B |s|1|\x00010000123400000001|1
+E |0
+S
+B |s|1|\x0001000000004e200001|1
+E |0
+S
+B |s|1|\x00017fff000000000001|1
+E |0
+S
+B |s|1|\x00018000000000000001|1
+E |0
+S
+B |s|1|\x0000|1
+E |0
+S
+B |s|1|\x00010000000000000001ff|1
+E |0
+S
+B |s|1|\x00020000000000000001|1
+E |0
+S
+B |s|1|\x0000000000000000|0
+E |0
+S
+B |s|1|\x0000000000000002|0
+E |0
+S
+B |s|1|\x00010000400000000001|0
+E |0
+S
+=> parsed; bound; row \x0000000000000000; done SELECT 1; ready I; bound; row \x0000000000000002; done SELECT 1; ready I; bound; row \x00010000400000000001; done SELECT 1; ready I; bound; row \x000200000000000400010929; done SELECT 1; ready I; bound; row \x0002000000000002000108fc; done SELECT 1; ready I; bound; row \x0001fffb000000140001; done SELECT 1; ready I; bound; row \x0001001e000000000001; done SELECT 1; ready I; bound; row \x00010000000000000001; done SELECT 1; ready I; bound; row \x00010002000000030001; done SELECT 1; ready I; bound; row \x000100004000012c0005; done SELECT 1; ready I; bound; row \x00000000c0000000; done SELECT 1; ready I; bound; row \x00000000c0000000; done SELECT 1; ready I; ERROR 22P03; ready I; ERROR 22P03; ready I; ERROR 22P03; ready I; bound; row \x00017fff000000000001; done SELECT 1; ready I; bound; row \x0000000000000000; done SELECT 1; ready I; ERROR 08P01; ready I; ERROR 22P03; ready I; ERROR 08P01; ready I; bound; row 0; done SELECT 1; ready I; bound; row 0.00; done SELECT 1; ready I; bound; row -1; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::bytea|
+B |s|1|\x00ff|1
+E |0
+S
+B |s|1|\x|1
+E |0
+S
+B |s|1|\x00ff|0
+E |0
+S
+B |s|1|\x|0
+E |0
+S
+=> parsed; bound; row \x00ff; done SELECT 1; ready I; bound; row ; done SELECT 1; ready I; bound; row \x00ff; done SELECT 1; ready I; bound; row \x; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::uuid|
+B |s|1|\x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f|1
+E |0
+S
+B |s|1|\x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f|1
+E |0
+S
+B |s|1|\x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f|1
+E |0
+S
+B |s|1|\x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f|0
+E |0
+S
+B |s|1|\x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f|0
+E |0
+S
+B |s|1|\x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f|0
+E |0
+S
+=> parsed; bound; row \x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f; done SELECT 1; ready I; ERROR 08P01; ready I; ERROR 22P03; ready I; bound; row 0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f; done SELECT 1; ready I; ERROR 08P01; ready I; ERROR 22P03; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::date|
+B |s|1|\x00000000|1
+E |0
+S
+B |s|1|\xffffffff|1
+E |0
+S
+B |s|1|\xffda97a7|1
+E |0
+S
+B |s|1|\xffda97a6|1
+E |0
+S
+B |s|1|\x7fdac06d|1
+E |0
+S
+B |s|1|\x7fdac06e|1
+E |0
+S
+B |s|1|\x7ffffffe|1
+E |0
+S
+B |s|1|\x80000001|1
+E |0
+S
+B |s|1|\x00|1
+E |0
+S
+B |s|1|\x00000000|0
+E |0
+S
+B |s|1|\xffffffff|0
+E |0
+S
+B |s|1|\xffda97a7|0
+E |0
+S
+=> parsed; bound; row \x00000000; done SELECT 1; ready I; bound; row \xffffffff; done SELECT 1; ready I; bound; row \xffda97a7; done SELECT 1; ready I; ERROR 22008; ready I; ERROR 22008; ready I; ERROR 22008; ready I; ERROR 22008; ready I; ERROR 22008; ready I; ERROR 08P01; ready I; bound; row 2000-01-01; done SELECT 1; ready I; bound; row 1999-12-31; done SELECT 1; ready I; bound; row 4714-11-24 BC; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::timestamp|
+B |s|1|\x0000000000000000|1
+E |0
+S
+B |s|1|\xffffffffffffffff|1
+E |0
+S
+B |s|1|\xfd0f7cc1411fa000|1
+E |0
+S
+B |s|1|\xfd0f7cc1411f9fff|1
+E |0
+S
+B |s|1|\x7fffff5bb3b2a000|1
+E |0
+S
+B |s|1|\x7ffffffffffffffe|1
+E |0
+S
+B |s|1|\x8000000000000001|1
+E |0
+S
+B |s|1|\x00|1
+E |0
+S
+B |s|1|\x0000000000000000|0
+E |0
+S
+B |s|1|\xffffffffffffffff|0
+E |0
+S
+B |s|1|\xfd0f7cc1411fa000|0
+E |0
+S
+=> parsed; bound; row \x0000000000000000; done SELECT 1; ready I; bound; row \xffffffffffffffff; done SELECT 1; ready I; bound; row \xfd0f7cc1411fa000; done SELECT 1; ready I; ERROR 22008; ready I; ERROR 22008; ready I; ERROR 22008; ready I; ERROR 22008; ready I; ERROR 08P01; ready I; bound; row 2000-01-01 00:00:00; done SELECT 1; ready I; bound; row 1999-12-31 23:59:59.999999; done SELECT 1; ready I; bound; row 4714-11-24 00:00:00 BC; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::timestamptz|
+B |s|1|\x0000000000000000|1
+E |0
+S
+B |s|1|\x0000000000000001|1
+E |0
+S
+B |s|1|\xfd0f7cc1411fa000|1
+E |0
+S
+B |s|1|\xfd0f7cc1411f9fff|1
+E |0
+S
+B |s|1|\x7fffff5bb3b2a000|1
+E |0
+S
+B |s|1|\x7ffffffffffffffe|1
+E |0
+S
+B |s|1|\x8000000000000001|1
+E |0
+S
+B |s|1|\x0000000000000000|0
+E |0
+S
+B |s|1|\x0000000000000001|0
+E |0
+S
+B |s|1|\xfd0f7cc1411fa000|0
+E |0
+S
+=> parsed; bound; row \x0000000000000000; done SELECT 1; ready I; bound; row \x0000000000000001; done SELECT 1; ready I; bound; row \xfd0f7cc1411fa000; done SELECT 1; ready I; ERROR 22008; ready I; ERROR 22008; ready I; ERROR 22008; ready I; ERROR 22008; ready I; bound; row 2000-01-01 00:00:00+00; done SELECT 1; ready I; bound; row 2000-01-01 00:00:00.000001+00; done SELECT 1; ready I; bound; row 4714-11-24 00:00:00+00 BC; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::interval|
+B |s|1|\x00000000000000000000000000000000|1
+E |0
+S
+B |s|1|\xffffffffffffffff00000002fffffffd|1
+E |0
+S
+B |s|1|\x7fffffffffffffff7ffffffe7fffffff|1
+E |0
+S
+B |s|1|\x80000000000000000000000000000000|1
+E |0
+S
+B |s|1|\x00000000000000018000000080000000|1
+E |0
+S
+B |s|1|\x00|1
+E |0
+S
+B |s|1|\x00000000000000000000000000000000|0
+E |0
+S
+B |s|1|\xffffffffffffffff00000002fffffffd|0
+E |0
+S
+B |s|1|\x7fffffffffffffff7ffffffe7fffffff|0
+E |0
+S
+=> parsed; bound; row \x00000000000000000000000000000000; done SELECT 1; ready I; bound; row \xffffffffffffffff00000002fffffffd; done SELECT 1; ready I; bound; row \x7fffffffffffffff7ffffffe7fffffff; done SELECT 1; ready I; bound; row \x80000000000000000000000000000000; done SELECT 1; ready I; bound; row \x00000000000000018000000080000000; done SELECT 1; ready I; ERROR 08P01; ready I; bound; row 00:00:00; done SELECT 1; ready I; bound; row -3 mons +2 days -00:00:00.000001; done SELECT 1; ready I; bound; row 178956970 years 7 mons 2147483646 days 2562047788:00:54.775807; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::jsonb|
+B |s|1|\x0131|1
+E |0
+S
+B |s|1|\x01|1
+E |0
+S
+B |s|1|\x017b|1
+E |0
+S
+B |s|1|\x0122ff22|1
+E |0
+S
+B |s|1|\x|1
+E |0
+S
+B |s|1|\x0131|0
+E |0
+S
+B |s|1|\x01|0
+E |0
+S
+=> parsed; bound; row \x0131; done SELECT 1; ready I; ERROR 22P02; ready I; ERROR 22P02; ready I; ERROR 22021; ready I; ERROR 08P01; ready I; bound; row 1; done SELECT 1; ready I; ERROR 22P02; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::json::text|114
+B |s|1|\x5b315d|
+E |
+S
+B |s|1|\x015b315d|
+E |
+S
+B |s|1|\x5b31|
+E |
+S
+=> parsed; bound; row [1]; done SELECT 1; ready I; ERROR 22P02; ready I; ERROR 22P02; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::text|
+B |s|1|\xc3a56e67737472c3b66d20f09fa680|1
+E |0
+S
+B |s|1|\xff|1
+E |0
+S
+B |s|1|\x6100|1
+E |0
+S
+B |s|1|\x|1
+E |0
+S
+B |s|1|\xc3a56e67737472c3b66d20f09fa680|0
+E |0
+S
+B |s|1|\xff|0
+E |0
+S
+B |s|1|\x6100|0
+E |0
+S
+=> parsed; bound; row ångström 🦀; done SELECT 1; ready I; ERROR 22021; ready I; ERROR 22021; ready I; bound; row ; done SELECT 1; ready I; bound; row ångström 🦀; done SELECT 1; ready I; ERROR 22021; ready I; ERROR 22021; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::int4[]|
+B |s|1|\x000000000000000000000017|1
+E |0
+S
+B |s|1|\x00000001000000010000001700000003000000010000000400000001ffffffff0000000400000003|1
+E |0
+S
+B |s|1|\x0000000100000001000000170000000100000001ffffffff|1
+E |0
+S
+B |s|1|\x000000020000000000000017000000020000000100000002000000010000000400000001000000040000000200000004000000030000000400000004|1
+E |0
+S
+B |s|1|\x00000001000000000000001700000002000000010000000400000001|1
+E |0
+S
+B |s|1|\x0000000100000000000000170000000100000001000000040000000100|1
+E |0
+S
+B |s|1|\x00000000000000000000001700|1
+E |0
+S
+B |s|1|\x00000001000000000000001900000001000000010000000131|1
+E |0
+S
+B |s|1|\x0000000100000000000000140000000100000001000000080000000000000001|1
+E |0
+S
+B |s|1|\x00000001000000020000001700000001000000010000000400000001|1
+E |0
+S
+B |s|1|\x00000001000000000000001700000001000000010000000400000001|1
+E |0
+S
+B |s|1|\x0000000100000000000000170000000100000001ffffffff|1
+E |0
+S
+B |s|1|\x0000000600000000000000170000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000400000001|1
+E |0
+S
+B |s|1|\x00000007000000000000001700000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000400000001|1
+E |0
+S
+B |s|1|\xffffffff0000000000000017|1
+E |0
+S
+B |s|1|\x0000000100000000000000170000000000000001|1
+E |0
+S
+B |s|1|\x00000002000000000000001700000002000000010000000000000001|1
+E |0
+S
+B |s|1|\x000000010000000000000017ffffffff00000001|1
+E |0
+S
+B |s|1|\x0000000100000000000000177fffffff00000001|1
+E |0
+S
+B |s|1|\x000000030000000000000017000100000000000100010000000000010001000000000001|1
+E |0
+S
+B |s|1|\x00000001000000000000001700000001000000010000000101|1
+E |0
+S
+B |s|1|\x0000000100000000000000170000000100000001000000050000000100|1
+E |0
+S
+B |s|1|\x00000001000000000000000000000001000000010000000400000001|1
+E |0
+S
+B |s|1|\x00|1
+E |0
+S
+B |s|1|\x0000000000000000|1
+E |0
+S
+B |s|1|\x000000010000000000000017|1
+E |0
+S
+B |s|1|\x0000000100000000000000170000000100000001fffffffe|1
+E |0
+S
+B |s|1|\x000000000000000000000017|0
+E |0
+S
+B |s|1|\x00000001000000010000001700000003000000010000000400000001ffffffff0000000400000003|0
+E |0
+S
+B |s|1|\x0000000100000001000000170000000100000001ffffffff|0
+E |0
+S
+=> parsed; bound; row \x000000000000000000000017; done SELECT 1; ready I; bound; row \x00000001000000010000001700000003000000010000000400000001ffffffff0000000400000003; done SELECT 1; ready I; bound; row \x0000000100000001000000170000000100000001ffffffff; done SELECT 1; ready I; bound; row \x000000020000000000000017000000020000000100000002000000010000000400000001000000040000000200000004000000030000000400000004; done SELECT 1; ready I; ERROR 08P01; ready I; ERROR 22P03; ready I; ERROR 22P03; ready I; ERROR 42804; ready I; ERROR 42804; ready I; ERROR 22P03; ready I; bound; row \x00000001000000000000001700000001000000010000000400000001; done SELECT 1; ready I; bound; row \x0000000100000001000000170000000100000001ffffffff; done SELECT 1; ready I; bound; row \x0000000600000000000000170000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000400000001; done SELECT 1; ready I; ERROR 54000; ready I; ERROR 22P03; ready I; bound; row \x000000000000000000000017; done SELECT 1; ready I; bound; row \x000000000000000000000017; done SELECT 1; ready I; ERROR 54000; ready I; ERROR 54000; ready I; ERROR 54000; ready I; ERROR 08P01; ready I; ERROR 22P03; ready I; ERROR 42804; ready I; ERROR 08P01; ready I; ERROR 08P01; ready I; ERROR 08P01; ready I; ERROR 22P03; ready I; bound; row {}; done SELECT 1; ready I; bound; row {1,NULL,3}; done SELECT 1; ready I; bound; row {NULL}; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::text[]|
+B |s|1|\x0000000100000001000000190000000600000001000000016100000000000000044e554c4cffffffff0000000671225c2c7b7d000000022078|1
+E |0
+S
+B |s|1|\x000000010000000000000019000000010000000100000001ff|1
+E |0
+S
+B |s|1|\x00000001000000000000001700000001000000010000000400000001|1
+E |0
+S
+B |s|1|\x0000000100000001000000190000000600000001000000016100000000000000044e554c4cffffffff0000000671225c2c7b7d000000022078|0
+E |0
+S
+B |s|1|\x000000010000000000000019000000010000000100000001ff|0
+E |0
+S
+=> parsed; bound; row \x0000000100000001000000190000000600000001000000016100000000000000044e554c4cffffffff0000000671225c2c7b7d000000022078; done SELECT 1; ready I; ERROR 22021; ready I; ERROR 42804; ready I; bound; row {a,"","NULL",NULL,"q\"\\,{}"," x"}; done SELECT 1; ready I; ERROR 22021; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::int8[]|
+B |s|1|\x000000010000000100000014000000020000000100000008ffffffffffffffffffffffff|1
+E |0
+S
+B |s|1|\x00000001000000000000001700000001000000010000000400000007|1
+E |0
+S
+B |s|1|\x000000010000000100000014000000020000000100000008ffffffffffffffffffffffff|0
+E |0
+S
+B |s|1|\x00000001000000000000001700000001000000010000000400000007|0
+E |0
+S
+=> parsed; bound; row \x000000010000000100000014000000020000000100000008ffffffffffffffffffffffff; done SELECT 1; ready I; ERROR 42804; ready I; bound; row {-1,NULL}; done SELECT 1; ready I; ERROR 42804; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::bool[]|
+B |s|1|\x000000010000000100000010000000030000000100000001000000000101ffffffff|1
+E |0
+S
+B |s|1|\x000000010000000100000010000000030000000100000001000000000101ffffffff|0
+E |0
+S
+=> parsed; bound; row \x000000010000000100000010000000030000000100000001000000000101ffffffff; done SELECT 1; ready I; bound; row {f,t,NULL}; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::float8[]|
+B |s|1|\x0000000100000000000002bd0000000300000001000000087ff800000000000000000008800000000000000000000008fff0000000000000|1
+E |0
+S
+B |s|1|\x0000000100000000000002bd0000000300000001000000087ff800000000000000000008800000000000000000000008fff0000000000000|0
+E |0
+S
+=> parsed; bound; row \x0000000100000000000002bd0000000300000001000000087ff800000000000000000008800000000000000000000008fff0000000000000; done SELECT 1; ready I; bound; row {NaN,-0,-Infinity}; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::float4[]|
+B |s|1|\x0000000100000000000002bc0000000200000001000000043dcccccd0000000480000000|1
+E |0
+S
+B |s|1|\x0000000100000000000002bc0000000200000001000000043dcccccd0000000480000000|0
+E |0
+S
+=> parsed; bound; row \x0000000100000000000002bc0000000200000001000000043dcccccd0000000480000000; done SELECT 1; ready I; bound; row {0.1,-0}; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::uuid[]|
+B |s|1|\x000000010000000100000b860000000200000001000000100f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0fffffffff|1
+E |0
+S
+B |s|1|\x000000010000000000000b8600000001000000010000000f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f|1
+E |0
+S
+B |s|1|\x000000010000000100000b860000000200000001000000100f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0fffffffff|0
+E |0
+S
+B |s|1|\x000000010000000000000b8600000001000000010000000f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f|0
+E |0
+S
+=> parsed; bound; row \x000000010000000100000b860000000200000001000000100f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0fffffffff; done SELECT 1; ready I; ERROR 08P01; ready I; bound; row {0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f,NULL}; done SELECT 1; ready I; ERROR 08P01; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::numeric[]|
+B |s|1|\x0000000100000001000006a400000002000000010000000c000200004000000200010929ffffffff|1
+E |0
+S
+B |s|1|\x0000000100000001000006a400000002000000010000000c000200004000000200010929ffffffff|0
+E |0
+S
+=> parsed; bound; row \x0000000100000001000006a400000002000000010000000c0002000040000002000108fcffffffff; done SELECT 1; ready I; bound; row {-1.23,NULL}; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::jsonb[]|
+B |s|1|\x000000010000000100000eda000000030000000100000008017b2261223a317d00000005016e756c6cffffffff|1
+E |0
+S
+B |s|1|\x000000010000000100000eda000000030000000100000008017b2261223a317d00000005016e756c6cffffffff|0
+E |0
+S
+=> parsed; bound; row \x000000010000000100000eda000000030000000100000009017b2261223a20317d00000005016e756c6cffffffff; done SELECT 1; ready I; bound; row {"{\"a\": 1}","null",NULL}; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::timestamptz[]|
+B |s|1|\x0000000100000000000004a00000000100000001000000080000000000000001|1
+E |0
+S
+B |s|1|\x0000000100000000000004a00000000100000001000000080000000000000001|0
+E |0
+S
+=> parsed; bound; row \x0000000100000000000004a00000000100000001000000080000000000000001; done SELECT 1; ready I; bound; row {"2000-01-01 00:00:00.000001+00"}; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::date[]|
+B |s|1|\x00000001000000000000043a00000001000000010000000400000001|1
+E |0
+S
+B |s|1|\x00000001000000000000043a0000000100000001000000047ffffffe|1
+E |0
+S
+B |s|1|\x00000001000000000000043a00000001000000010000000400000001|0
+E |0
+S
+B |s|1|\x00000001000000000000043a0000000100000001000000047ffffffe|0
+E |0
+S
+=> parsed; bound; row \x00000001000000000000043a00000001000000010000000400000001; done SELECT 1; ready I; ERROR 22008; ready I; bound; row {2000-01-02}; done SELECT 1; ready I; ERROR 22008; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::bytea[]|
+B |s|1|\x00000001000000000000001100000002000000010000000200ff00000000|1
+E |0
+S
+B |s|1|\x00000001000000000000001100000002000000010000000200ff00000000|0
+E |0
+S
+=> parsed; bound; row \x00000001000000000000001100000002000000010000000200ff00000000; done SELECT 1; ready I; bound; row {"\\x00ff","\\x"}; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- Text in, binary out.
+P s|SELECT $1::bool|
+B |s|0|\x74|1
+E |0
+S
+B |s|0|\x205452554520|1
+E |0
+S
+B |s|0|\x6f6666|1
+E |0
+S
+B |s|0|\x32|1
+E |0
+S
+B |s|0|\x|1
+E |0
+S
+=> parsed; bound; row \x01; done SELECT 1; ready I; bound; row \x01; done SELECT 1; ready I; bound; row \x00; done SELECT 1; ready I; ERROR 22P02; ready I; ERROR 22P02; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::int2|
+B |s|0|\x3332373638|1
+E |0
+S
+B |s|0|\x2d3332373638|1
+E |0
+S
+B |s|0|\x203520|1
+E |0
+S
+B |s|0|\x|1
+E |0
+S
+B |s|0|\x312e35|1
+E |0
+S
+B |s|0|\x2b35|1
+E |0
+S
+B |s|0|\x30783130|1
+E |0
+S
+B |s|0|\x315f303030|1
+E |0
+S
+=> parsed; ERROR 22003; ready I; bound; row \x8000; done SELECT 1; ready I; bound; row \x0005; done SELECT 1; ready I; ERROR 22P02; ready I; ERROR 22P02; ready I; bound; row \x0005; done SELECT 1; ready I; bound; row \x0010; done SELECT 1; ready I; bound; row \x03e8; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::int4|
+B |s|0|\x32313437343833363438|1
+E |0
+S
+B |s|0|\x2d32313437343833363438|1
+E |0
+S
+B |s|0|\x203520|1
+E |0
+S
+B |s|0|\x|1
+E |0
+S
+B |s|0|\x316532|1
+E |0
+S
+B |s|0|\x3939393939393939393939393939393939393939|1
+E |0
+S
+B |s|0|\x2d2d35|1
+E |0
+S
+=> parsed; ERROR 22003; ready I; bound; row \x80000000; done SELECT 1; ready I; bound; row \x00000005; done SELECT 1; ready I; ERROR 22P02; ready I; ERROR 22P02; ready I; ERROR 22003; ready I; ERROR 22P02; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::int8|
+B |s|0|\x39323233333732303336383534373735383037|1
+E |0
+S
+B |s|0|\x39323233333732303336383534373735383038|1
+E |0
+S
+B |s|0|\x2d39323233333732303336383534373735383038|1
+E |0
+S
+=> parsed; bound; row \x7fffffffffffffff; done SELECT 1; ready I; ERROR 22003; ready I; bound; row \x8000000000000000; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::float4|
+B |s|0|\x4e614e|1
+E |0
+S
+B |s|0|\x2d496e66696e697479|1
+E |0
+S
+B |s|0|\x31653339|1
+E |0
+S
+B |s|0|\x2d30|1
+E |0
+S
+B |s|0|\x31652d3530|1
+E |0
+S
+B |s|0|\x696e66|1
+E |0
+S
+B |s|0|\x|1
+E |0
+S
+=> parsed; bound; row \x7fc00000; done SELECT 1; ready I; bound; row \xff800000; done SELECT 1; ready I; ERROR 22003; ready I; bound; row \x80000000; done SELECT 1; ready I; ERROR 22003; ready I; bound; row \x7f800000; done SELECT 1; ready I; ERROR 22P02; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::float8|
+B |s|0|\x4e614e|1
+E |0
+S
+B |s|0|\x2d696e66|1
+E |0
+S
+B |s|0|\x3165333039|1
+E |0
+S
+B |s|0|\x2d30|1
+E |0
+S
+B |s|0|\x|1
+E |0
+S
+=> parsed; bound; row \x7ff8000000000000; done SELECT 1; ready I; bound; row \xfff0000000000000; done SELECT 1; ready I; ERROR 22003; ready I; bound; row \x8000000000000000; done SELECT 1; ready I; ERROR 22P02; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::numeric|
+B |s|0|\x4e614e|1
+E |0
+S
+B |s|0|\x31653130|1
+E |0
+S
+B |s|0|\x2d302e3030|1
+E |0
+S
+B |s|0|\x3030303132332e34353030|1
+E |0
+S
+B |s|0|\x31652d3230|1
+E |0
+S
+B |s|0|\x|1
+E |0
+S
+B |s|0|\x203120|1
+E |0
+S
+B |s|0|\x39393939393939393939393939393939393939393939393939393939393939393939393939392e39393939393939393939|1
+E |0
+S
+=> parsed; bound; row \x00000000c0000000; done SELECT 1; ready I; bound; row \x00010002000000000064; done SELECT 1; ready I; bound; row \x0000000000000002; done SELECT 1; ready I; bound; row \x0002000000000004007b1194; done SELECT 1; ready I; bound; row \x0001fffb000000140001; done SELECT 1; ready I; ERROR 22P02; ready I; bound; row \x00010000000000000001; done SELECT 1; ready I; bound; row \x000d00090000000a0063270f270f270f270f270f270f270f270f270f270f270f26ac; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::bytea|
+B |s|0|\x5c7830304646|1
+E |0
+S
+=> parsed; bound; row \x00ff; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::uuid|
+B |s|0|\x30663066|1
+E |0
+S
+B |s|0|\x30463046304630462d306630662d306630662d306630662d306630663066306630663066|1
+E |0
+S
+=> parsed; ERROR 22P02; ready I; bound; row \x0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::date|
+B |s|0|\x323032342d30322d3239|1
+E |0
+S
+B |s|0|\x323032332d30322d3239|1
+E |0
+S
+B |s|0|\x343731342d31312d3234204243|1
+E |0
+S
+B |s|0|\x323030302d30312d3031|1
+E |0
+S
+B |s|0|\x|1
+E |0
+S
+=> parsed; bound; row \x00002279; done SELECT 1; ready I; ERROR 22008; ready I; bound; row \xffda97a7; done SELECT 1; ready I; bound; row \x00000000; done SELECT 1; ready I; ERROR 22007; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::timestamp|
+B |s|0|\x323032342d30322d32392031323a33343a35362e373839303132|1
+E |0
+S
+B |s|0|\x323032342d30322d32395431323a33343a35362b3032|1
+E |0
+S
+B |s|0|\x323032342d31332d3031|1
+E |0
+S
+=> parsed; bound; row \x0002b58341728614; done SELECT 1; ready I; bound; row \x0002b58341667c00; done SELECT 1; ready I; ERROR 22008; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::timestamptz|
+B |s|0|\x323032342d30322d32392031323a33343a35362e352b30323a3330|1
+E |0
+S
+B |s|0|\x323032342d30322d3239|1
+E |0
+S
+B |s|0|\x323032342d30322d32392032343a30303a30305a|1
+E |0
+S
+=> parsed; bound; row \x0002b58128fd0320; done SELECT 1; ready I; bound; row \x0002b578b58c6000; done SELECT 1; ready I; bound; row \x0002b58cd363c000; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::interval|
+B |s|0|\x312079656172202d3220646179732030333a30343a30352e36|1
+E |0
+S
+B |s|0|\x50314d|1
+E |0
+S
+B |s|0|\x2d31206d6f6e|1
+E |0
+S
+=> parsed; bound; row \x00000002925e7b00fffffffe0000000c; done SELECT 1; ready I; bound; row \x00000000000000000000000000000001; done SELECT 1; ready I; bound; row \x000000000000000000000000ffffffff; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::jsonb|
+B |s|0|\x7b2261223a312c2261223a327d|1
+E |0
+S
+B |s|0|\x|1
+E |0
+S
+B |s|0|\x5b312c5d|1
+E |0
+S
+=> parsed; bound; row \x017b2261223a20327d; done SELECT 1; ready I; ERROR 22P02; ready I; ERROR 22P02; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::int4[]|
+B |s|0|\x7b7d|1
+E |0
+S
+B |s|0|\x7b312c4e554c4c2c337d|1
+E |0
+S
+B |s|0|\x7b7b312c327d2c7b332c347d7d|1
+E |0
+S
+B |s|0|\x7b312c32|1
+E |0
+S
+B |s|0|\x7b312c787d|1
+E |0
+S
+B |s|0|\x7b7b317d2c7b322c337d7d|1
+E |0
+S
+B |s|0|\x207b2031202c2032207d20|1
+E |0
+S
+B |s|0|\x7b4e554c4c7d|1
+E |0
+S
+B |s|0|\x|1
+E |0
+S
+B |s|0|\x7b312c2c327d|1
+E |0
+S
+=> parsed; bound; row \x000000000000000000000017; done SELECT 1; ready I; bound; row \x00000001000000010000001700000003000000010000000400000001ffffffff0000000400000003; done SELECT 1; ready I; bound; row \x000000020000000000000017000000020000000100000002000000010000000400000001000000040000000200000004000000030000000400000004; done SELECT 1; ready I; ERROR 22P02; ready I; ERROR 22P02; ready I; ERROR 22P02; ready I; bound; row \x000000010000000000000017000000020000000100000004000000010000000400000002; done SELECT 1; ready I; bound; row \x0000000100000001000000170000000100000001ffffffff; done SELECT 1; ready I; ERROR 22P02; ready I; ERROR 22P02; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::text[]|
+B |s|0|\x7b612c22622c63222c224e554c4c222c6e756c6c2c22715c225c5c227d|1
+E |0
+S
+B |s|0|\x7b22227d|1
+E |0
+S
+B |s|0|\x7b6120627d|1
+E |0
+S
+B |s|0|\x7b226122627d|1
+E |0
+S
+=> parsed; bound; row \x0000000100000001000000190000000500000001000000016100000003622c63000000044e554c4cffffffff0000000371225c; done SELECT 1; ready I; bound; row \x000000010000000000000019000000010000000100000000; done SELECT 1; ready I; bound; row \x000000010000000000000019000000010000000100000003612062; done SELECT 1; ready I; ERROR 22P02; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT $1::bool[]|
+B |s|0|\x7b742c662c4e554c4c7d|1
+E |0
+S
+=> parsed; bound; row \x000000010000000100000010000000030000000100000001010000000100ffffffff; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- An integer that is too large is an error, even where nothing would match it.
+P |SELECT v FROM t WHERE id = $1|
+B |||3000000000|
+E |0
+S
+B |||1|
+E |0
+S
+P |SELECT v FROM t WHERE id = $1|20
+B |||3000000000|
+E |0
+S
+=> parsed; ERROR 22003; ready I; bound; row a; done SELECT 1; ready I; parsed; bound; done SELECT 0; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q CREATE TABLE u (id int2 primary key, n int2); INSERT INTO u VALUES (1,1)
+P |UPDATE u SET n = $1 WHERE id = $2|
+B |||32768,1|
+E |0
+S
+B |||5,32768|
+E |0
+S
+B |||32767,1|
+E |0
+S
+Q SELECT n FROM u; DROP TABLE u
+=> done CREATE TABLE; done INSERT 0 1; ready I; parsed; ERROR 22003; ready I; ERROR 22003; ready I; bound; done UPDATE 1; ready I; columns n:21:0; row 32767; done SELECT 1; done DROP TABLE; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- Types that are not known here cannot be read in binary.
+P |SELECT $1::text|25
+B ||1|\x61|
+E |0
+S
+P |SELECT $1::text|1043
+B ||1|\x61|
+E |0
+S
+=> parsed; bound; row a; done SELECT 1; ready I; parsed; bound; row a; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- Forgetting statements and settings.
+P s|SELECT 1|
+S
+Q DEALLOCATE s
+B |s|||
+E |0
+S
+P s|SELECT 2|
+P S|SELECT 3|
+S
+Q DEALLOCATE PREPARE "S"
+B |s|||
+E |0
+S
+Q DEALLOCATE ALL
+P s|SELECT 4|
+B |s|||
+E |0
+S
+Q DEALLOCATE nothing
+=> parsed; ready I; done DEALLOCATE; ready I; ERROR 26000; ready I; parsed; parsed; ready I; done DEALLOCATE; ready I; bound; row 2; done SELECT 1; ready I; done DEALLOCATE ALL; ready I; parsed; bound; row 4; done SELECT 1; ready I; ERROR 26000; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT 1|
+S
+P |DEALLOCATE s|
+B ||||
+E |0
+S
+B |s|||
+E |0
+S
+=> parsed; ready I; parsed; bound; done DEALLOCATE; ready I; ERROR 26000; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT 1|
+S
+Q LISTEN c
+Q SET application_name = 'x'; SET statement_timeout = 77
+Q DISCARD ALL
+Q NOTIFY c, 'x'
+Q SHOW application_name; SHOW statement_timeout
+P s|SELECT 2|
+B |s|||
+E |0
+S
+=> parsed; ready I; done LISTEN; ready I; done SET; done SET; ready I; done DISCARD ALL; ready I; done NOTIFY; ready I; columns application_name:25:0; row ; done SHOW; columns statement_timeout:25:0; row 0; done SHOW; ready I; parsed; bound; row 2; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q BEGIN; DISCARD ALL
+=> done BEGIN; ERROR 25001; ready E; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P |INSERT INTO t VALUES (4, 'x')|
+B ||||
+E |0
+P |DISCARD ALL|
+B ||||
+E |0
+S
+=> parsed; bound; done INSERT 0 1; parsed; bound; ERROR 25001; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q SET application_name = 'x'; SET lock_timeout = 77
+Q RESET ALL
+Q SHOW application_name; SHOW lock_timeout
+=> done SET; done SET; ready I; done RESET; ready I; columns application_name:25:0; row ; done SHOW; columns lock_timeout:25:0; row 0; done SHOW; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- Portals are gone once the savepoint before them is rolled back.
+Q BEGIN
+P s|SELECT id FROM t ORDER BY id|
+B p|s|||
+E p|1
+S
+Q SAVEPOINT a
+B q|s|||
+S
+Q SAVEPOINT b
+B r|s|||
+S
+Q RELEASE b
+Q ROLLBACK TO a
+E p|1
+S
+E q|0
+S
+Q ROLLBACK TO a
+E r|0
+S
+Q ROLLBACK
+=> done BEGIN; ready T; parsed; bound; row 1; suspended; ready T; done SAVEPOINT; ready T; bound; ready T; done SAVEPOINT; ready T; bound; ready T; done RELEASE; ready T; done ROLLBACK; ready T; row 2; suspended; ready T; ERROR 34000; ready E; done ROLLBACK; ready T; ERROR 34000; ready E; done ROLLBACK; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- Timeouts.
+Q SET statement_timeout = 0
+Q SET statement_timeout = 2147483647
+Q SET statement_timeout = '1.5s'
+Q SET statement_timeout = 1.5
+Q SET statement_timeout = '100us'
+Q SET statement_timeout = ' 5 min '
+Q SET statement_timeout = -1
+Q SET statement_timeout = '-5s'
+Q SET statement_timeout = 'x'
+Q SET statement_timeout = ''
+Q SET statement_timeout = 2147483648
+Q SET statement_timeout = 99999999999999999999
+Q SET statement_timeout = '25d'
+Q SET statement_timeout = '5S'
+Q SET statement_timeout = on
+Q SET statement_timeout = '5 parsecs'
+Q SET statement_timeout = DEFAULT
+Q SHOW statement_timeout
+Q SET LOCAL statement_timeout = 5000
+Q SHOW statement_timeout
+Q SELECT set_config('statement_timeout', '-1', false)
+Q SHOW statement_timeout
+=> done SET; ready I; done SET; ready I; done SET; ready I; done SET; ready I; done SET; ready I; done SET; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; done SET; ready I; columns statement_timeout:25:0; row 0; done SHOW; ready I; done SET; ready I; columns statement_timeout:25:0; row 0; done SHOW; ready I; ERROR 22023; ready I; columns statement_timeout:25:0; row 0; done SHOW; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q SET lock_timeout = 0
+Q SET lock_timeout = 2147483647
+Q SET lock_timeout = '1.5s'
+Q SET lock_timeout = 1.5
+Q SET lock_timeout = '100us'
+Q SET lock_timeout = ' 5 min '
+Q SET lock_timeout = -1
+Q SET lock_timeout = '-5s'
+Q SET lock_timeout = 'x'
+Q SET lock_timeout = ''
+Q SET lock_timeout = 2147483648
+Q SET lock_timeout = 99999999999999999999
+Q SET lock_timeout = '25d'
+Q SET lock_timeout = '5S'
+Q SET lock_timeout = on
+Q SET lock_timeout = '5 parsecs'
+Q SET lock_timeout = DEFAULT
+Q SHOW lock_timeout
+Q SET LOCAL lock_timeout = 5000
+Q SHOW lock_timeout
+Q SELECT set_config('lock_timeout', '-1', false)
+Q SHOW lock_timeout
+=> done SET; ready I; done SET; ready I; done SET; ready I; done SET; ready I; done SET; ready I; done SET; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; done SET; ready I; columns lock_timeout:25:0; row 0; done SHOW; ready I; done SET; ready I; columns lock_timeout:25:0; row 0; done SHOW; ready I; ERROR 22023; ready I; columns lock_timeout:25:0; row 0; done SHOW; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q SET idle_in_transaction_session_timeout = 0
+Q SET idle_in_transaction_session_timeout = 2147483647
+Q SET idle_in_transaction_session_timeout = '1.5s'
+Q SET idle_in_transaction_session_timeout = 1.5
+Q SET idle_in_transaction_session_timeout = '100us'
+Q SET idle_in_transaction_session_timeout = ' 5 min '
+Q SET idle_in_transaction_session_timeout = -1
+Q SET idle_in_transaction_session_timeout = '-5s'
+Q SET idle_in_transaction_session_timeout = 'x'
+Q SET idle_in_transaction_session_timeout = ''
+Q SET idle_in_transaction_session_timeout = 2147483648
+Q SET idle_in_transaction_session_timeout = 99999999999999999999
+Q SET idle_in_transaction_session_timeout = '25d'
+Q SET idle_in_transaction_session_timeout = '5S'
+Q SET idle_in_transaction_session_timeout = on
+Q SET idle_in_transaction_session_timeout = '5 parsecs'
+Q SET idle_in_transaction_session_timeout = DEFAULT
+Q SHOW idle_in_transaction_session_timeout
+Q SET LOCAL idle_in_transaction_session_timeout = 5000
+Q SHOW idle_in_transaction_session_timeout
+Q SELECT set_config('idle_in_transaction_session_timeout', '-1', false)
+Q SHOW idle_in_transaction_session_timeout
+=> done SET; ready I; done SET; ready I; done SET; ready I; done SET; ready I; done SET; ready I; done SET; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; ERROR 22023; ready I; done SET; ready I; columns idle_in_transaction_session_timeout:25:0; row 0; done SHOW; ready I; done SET; ready I; columns idle_in_transaction_session_timeout:25:0; row 0; done SHOW; ready I; ERROR 22023; ready I; columns idle_in_transaction_session_timeout:25:0; row 0; done SHOW; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- COPY data can be cut anywhere.
+Q COPY t FROM STDIN
+raw 640000000534
+raw 640000000509
+raw 6400000005c3
+raw 6400000005a5
+raw 6400000005f0
+raw 64000000059f
+raw 6400000005a6
+raw 640000000580
+raw 6400000005c3
+raw 6400000005a9
+raw 64000000050a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; done COPY 1; ready I; columns id:23:0 v:25:0; row 4 å🦀é; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 å🦀é; done SELECT 4; ready I
+
+Q COPY t FROM STDIN
+raw 64000000093409c3a5f0
+raw 64000000050a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; ERROR 22021; ready I; columns id:23:0 v:25:0; done SELECT 0; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q COPY t FROM STDIN
+raw 640000000a34096100620a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; ERROR 22021; ready I; columns id:23:0 v:25:0; done SELECT 0; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q COPY t FROM STDIN
+raw 640000000734095c
+raw 64000000094e0a35095c
+raw 640000000a5c4e0a36090a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; done COPY 3; ready I; columns id:23:0 v:25:0; row 4 NULL; row 5 \N; row 6 ; done SELECT 3; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 NULL; row 5 \N; row 6 ; done SELECT 6; ready I
+
+Q COPY t FROM STDIN
+raw 64000000083409615c
+raw 64000000070a620a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; done COPY 1; ready I; columns id:23:0 v:25:0; row 4 \x610a62; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 \x610a62; done SELECT 4; ready I
+
+Q COPY t FROM STDIN
+raw 64000000083409610d
+raw 64000000090a3509620d
+raw 64000000050a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; done COPY 2; ready I; columns id:23:0 v:25:0; row 4 a; row 5 b; done SELECT 2; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 a; row 5 b; done SELECT 5; ready I
+
+Q COPY t FROM STDIN
+raw 6400000007340961
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; done COPY 1; ready I; columns id:23:0 v:25:0; row 4 a; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 a; done SELECT 4; ready I
+
+Q COPY t FROM STDIN
+raw 64000000093409610a5c
+raw 64000000062e0a
+raw 64000000086a756e6b
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; done COPY 1; ready I; columns id:23:0 v:25:0; row 4 a; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 a; done SELECT 4; ready I
+
+Q COPY t FROM STDIN
+raw 64000000050a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; ERROR 22P02; ready I; columns id:23:0 v:25:0; done SELECT 0; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q COPY t FROM STDIN
+raw 640000000d3409610a0a3509620a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; ERROR 22P02; ready I; columns id:23:0 v:25:0; done SELECT 0; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q COPY t FROM STDIN
+raw 640000000c3409610a3409620a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; ERROR 23505; ready I; columns id:23:0 v:25:0; done SELECT 0; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q COPY t FROM STDIN (FORMAT csv)
+raw 640000001d342c2261222262220a352c22780a79220a362c22220a372c0a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; done COPY 4; ready I; columns id:23:0 v:25:0; row 4 a"b; row 5 \x780a79; row 6 ; row 7 NULL; done SELECT 4; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 a"b; row 5 \x780a79; row 6 ; row 7 NULL; done SELECT 7; ready I
+
+Q COPY t FROM STDIN (FORMAT csv)
+raw 6400000009342c226122
+raw 64000000082262220a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; done COPY 1; ready I; columns id:23:0 v:25:0; row 4 a"b; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 a"b; done SELECT 4; ready I
+
+Q COPY t FROM STDIN (FORMAT csv)
+raw 6400000009342c22610d
+raw 64000000080a62220a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; done COPY 1; ready I; columns id:23:0 v:25:0; row 4 \x610d0a62; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 \x610d0a62; done SELECT 4; ready I
+
+Q COPY t FROM STDIN (FORMAT csv)
+raw 6400000015342c5c4e0a352c225c4e220a362c5c2e0a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; done COPY 3; ready I; columns id:23:0 v:25:0; row 4 \N; row 5 \N; row 6 \.; done SELECT 3; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 \N; row 5 \N; row 6 \.; done SELECT 6; ready I
+
+Q COPY t FROM STDIN (FORMAT csv)
+raw 6400000009342c610a0a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; ERROR 22P04; ready I; columns id:23:0 v:25:0; done SELECT 0; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q COPY t FROM STDIN (FORMAT csv)
+raw 640000000c342c226f70656e0a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; ERROR 22P04; ready I; columns id:23:0 v:25:0; done SELECT 0; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q COPY t FROM STDIN (FORMAT csv)
+raw 6400000014342c61226222630a352c20226122200a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; done COPY 2; ready I; columns id:23:0 v:25:0; row 4 abc; row 5  a ; done SELECT 2; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 abc; row 5  a ; done SELECT 5; ready I
+
+Q COPY t FROM STDIN (FORMAT csv)
+raw 640000000b342c22c3a5f09f
+raw 640000000aa680c3a9220a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; done COPY 1; ready I; columns id:23:0 v:25:0; row 4 å🦀é; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 å🦀é; done SELECT 4; ready I
+
+Q COPY t FROM STDIN (FORMAT csv)
+raw 640000000d342c610d0a352c620a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; ERROR 22P04; ready I; columns id:23:0 v:25:0; done SELECT 0; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q COPY t FROM STDIN (FORMAT csv, HEADER)
+raw 640000001022690a64222c760a342c610a
+c
+Q SELECT id, v FROM t WHERE id > 3 ORDER BY id
+=> copy in; done COPY 1; ready I; columns id:23:0 v:25:0; row 4 a; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 a; done SELECT 4; ready I
+
+Q BEGIN; SAVEPOINT a
+Q COPY t FROM STDIN
+raw 64000000083409610a
+raw 6400000006780a
+c
+Q ROLLBACK TO a; COPY t FROM STDIN
+raw 64000000083509610a
+c
+Q COMMIT
+=> done BEGIN; done SAVEPOINT; ready T; copy in; ERROR 22P02; ready E; done ROLLBACK; copy in; done COPY 1; ready T; done COMMIT; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 5 a; done SELECT 4; ready I
+
+P |COPY t FROM STDIN|
+B ||||
+E |0
+raw 64000000083409610a
+c
+P |SELECT count(*) FROM t|
+B ||||
+E |0
+S
+=> parsed; bound; copy in; done COPY 1; parsed; bound; row 4; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 a; done SELECT 4; ready I
+
+P |COPY t FROM STDIN|
+B ||||
+E |0
+raw 64000000087809610a
+c
+P |SELECT count(*) FROM t|
+B ||||
+E |0
+S
+Q SELECT 1
+=> parsed; bound; copy in; ERROR 22P02; ready I; columns ?column?:23:0; row 1; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q COPY t FROM STDIN
+raw 64000000083409610a
+X
+=> copy in; ERROR 08P01; FATAL 08P01; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q COPY t FROM STDIN
+raw 64000000083409610a
+raw 6600000005 ff
+=> copy in; ERROR 08P01; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q INSERT INTO t VALUES (4, E'a,"b"\n\t\\å'), (5, E'\\N'), (6, E'\\.'), (7, ''), (8, E'\r')
+Q COPY t TO STDOUT
+Q COPY t TO STDOUT (FORMAT csv, HEADER, FORCE_QUOTE *)
+Q COPY (SELECT v FROM t WHERE id > 4 ORDER BY id) TO STDOUT (FORMAT csv)
+Q COPY (SELECT 1 / 0) TO STDOUT
+P |COPY t TO STDOUT|
+B ||||
+E |1
+S
+=> done INSERT 0 5; ready I; copy out; data \x3109610a; data \x3209620a; data \x33095c4e0a; data \x3409612c2262225c6e5c745c5cc3a50a; data \x35095c5c4e0a; data \x36095c5c2e0a; data \x37090a; data \x38095c720a; copy done; done COPY 8; ready I; copy out; data \x69642c760a; data \x2231222c2261220a; data \x2232222c2262220a; data \x2233222c0a; data \x2234222c22612c22226222220a095cc3a5220a; data \x2235222c225c4e220a; data \x2236222c225c2e220a; data \x2237222c22220a; data \x2238222c220d220a; copy done; done COPY 8; ready I; copy out; data \x5c4e0a; data \x225c2e220a; data \x22220a; data \x220d220a; copy done; done COPY 4; ready I; ERROR 22012; ready I; parsed; bound; copy out; data \x3109610a; data \x3209620a; data \x33095c4e0a; data \x3409612c2262225c6e5c745c5cc3a50a; data \x35095c5c4e0a; data \x36095c5c2e0a; data \x37090a; data \x38095c720a; copy done; done COPY 8; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 \x612c2262220a095cc3a5; row 5 \N; row 6 \.; row 7 ; row 8 \x0d; done SELECT 8; ready I
+
+-- A result format for each column, and then there is one more.
+P s|SELECT * FROM t WHERE id = $1|
+S
+Q ALTER TABLE t ADD COLUMN w INT
+B |s||1|0,0
+S
+=> parsed; ready I; done ALTER TABLE; ready I; ERROR 0A000; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P s|SELECT * FROM t WHERE id = $1|
+S
+Q ALTER TABLE t ADD COLUMN w INT
+B |s||1|0,0,0
+E |0
+S
+=> parsed; ready I; done ALTER TABLE; ready I; ERROR 0A000; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I

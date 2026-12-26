@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, BytesMut};
 use kvist_sql::ast::{
@@ -1066,26 +1066,16 @@ impl Listener {
     }
 }
 
-/// The columns a statement returns, as long as `scope` matches.
+/// Tells that the columns of a statement are still those it was prepared with.
 struct DescribeCache {
     scope: PlanScope,
     /// Encoded `'T'` (RowDescription) or `'n'` (NoData) message for text results.
     text_wire: BytesMut,
-    cols: Vec<ColumnInfo>,
 }
 
-impl DescribeCache {
-    fn new(session: &Session, stmt: &Statement, params: &[Option<DataType>]) -> Option<Self> {
-        let scope = PlanScope::of(session)?;
-        let cols = session.describe(stmt, params);
-        let mut text_wire = BytesMut::new();
-        write_description(&mut text_wire, &cols, &[0]);
-        Some(Self {
-            scope,
-            text_wire,
-            cols,
-        })
-    }
+fn same_columns(a: &[ColumnInfo], b: &[ColumnInfo]) -> bool {
+    let same = |(a, b): (&ColumnInfo, &ColumnInfo)| a.name == b.name && a.data_type == b.data_type;
+    a.len() == b.len() && a.iter().zip(b).all(same)
 }
 
 fn write_description(out: &mut BytesMut, cols: &[ColumnInfo], formats: &[i16]) {
@@ -1101,22 +1091,96 @@ fn param_type(oid: i32) -> Option<DataType> {
     Some(DataType::from_pg_oid(oid)).filter(|t| oid != 0 && *t != DataType::Text)
 }
 
-struct PreparedStmt {
+/// What a client asked for, and the types of its parameters.
+struct Prepared {
     stmt: Statement,
     tracked: Option<TrackedQuery>,
     param_oids: Vec<i32>,
     /// The same, without those that are just text: PostgreSQL's `unknown`.
     param_types: Vec<Option<DataType>>,
+}
+
+struct PreparedStmt {
+    source: Arc<Prepared>,
     fast_plan: Option<FastPlan>,
+    /// The columns it returned when it was prepared.
+    cols: Vec<ColumnInfo>,
     describe: Option<DescribeCache>,
 }
 
+impl std::ops::Deref for PreparedStmt {
+    type Target = Prepared;
+
+    fn deref(&self) -> &Prepared {
+        &self.source
+    }
+}
+
 impl PreparedStmt {
-    fn columns(&self, session: &Session) -> Cow<'_, [ColumnInfo]> {
-        match &self.describe {
-            Some(cache) if cache.scope.matches(session) => Cow::Borrowed(&cache.cols),
-            _ => session.describe(&self.stmt, &self.param_types).into(),
+    fn new(session: &Session, source: Arc<Prepared>) -> Self {
+        let scope = PlanScope::of(session);
+        let cols = session.describe(&source.stmt, &source.param_types);
+        Self::with_columns(session, source, scope, cols)
+    }
+
+    fn with_columns(
+        session: &Session,
+        source: Arc<Prepared>,
+        scope: Option<PlanScope>,
+        cols: Vec<ColumnInfo>,
+    ) -> Self {
+        let fast_plan = FastPlan::compile(session, &source.stmt);
+        let describe = scope.map(|scope| {
+            let mut text_wire = BytesMut::new();
+            write_description(&mut text_wire, &cols, &[0]);
+            DescribeCache { scope, text_wire }
+        });
+        Self {
+            source,
+            fast_plan,
+            cols,
+            describe,
         }
+    }
+
+    /// Has no table changed since it was prepared?
+    fn is_current(&self, session: &Session) -> bool {
+        (self.describe.as_ref()).is_some_and(|cache| cache.scope.matches(session))
+    }
+
+    fn columns(&self, session: &Session) -> Cow<'_, [ColumnInfo]> {
+        match self.is_current(session) {
+            true => Cow::Borrowed(&self.cols),
+            false => session.describe(&self.stmt, &self.param_types).into(),
+        }
+    }
+
+    /// The same for the tables as they are now, if that can be kept. With other columns only if the
+    /// client is about to be told.
+    fn renewed(&self, session: &Session, tells_columns: bool) -> Option<Arc<Self>> {
+        let scope = PlanScope::of(session)?;
+        let cols = session.describe(&self.stmt, &self.param_types);
+        let is_told = tells_columns && !cols.is_empty();
+        (is_told || same_columns(&cols, &self.cols)).then(|| {
+            let source = Arc::clone(&self.source);
+            Arc::new(Self::with_columns(session, source, Some(scope), cols))
+        })
+    }
+
+    /// Clients read the rows as what they were `told` last, often when they prepared the
+    /// statement.
+    fn check_columns(&self, session: &Session, told: &[ColumnInfo]) -> SqlResult<()> {
+        let now = self.columns(session);
+        // Without columns, the statement fails or has none.
+        if now.is_empty() || told.is_empty() || same_columns(&now, told) {
+            return Ok(());
+        }
+        let error = SqlError::Pg {
+            code: "0A000",
+            message: "cached plan must not change result type".into(),
+        };
+        // JDBC prepares the statement again if it sees this.
+        Err(error.with_routine("RevalidateCachedQuery"))
     }
 
     /// A failed transaction can still describe what has no result, like `ROLLBACK`.
@@ -1137,7 +1201,7 @@ impl PreparedStmt {
                 if formats.iter().all(|&f| f == 0) {
                     out.extend_from_slice(&cache.text_wire);
                 } else {
-                    write_description(out, &cache.cols, formats);
+                    write_description(out, &self.cols, formats);
                 }
             }
             _ => write_description(out, &self.columns(session), formats),
@@ -1155,6 +1219,10 @@ struct Portal {
     /// Fast stack slots for integer-only parameters (avoids `Vec<Value>` pushes on OLTP hot paths).
     fast_i64_params: [Option<i64>; 8],
     fast_i64_valid: bool,
+    /// The columns that the client was told after Bind, if they were not those of `ps`.
+    told: Option<Vec<ColumnInfo>>,
+    /// Counts the portals of the connection.
+    number: u64,
     run: Run,
 }
 
@@ -1182,6 +1250,8 @@ impl Portal {
             result_formats: Vec::new(),
             fast_i64_params: [None; 8],
             fast_i64_valid: false,
+            told: None,
+            number: 0,
             run: Run::Dropped,
         }
     }
@@ -1702,12 +1772,7 @@ async fn log_in(
         return Ok(None);
     }
     for (name, value) in settings {
-        let set = Statement::Set {
-            name,
-            value,
-            is_local: false,
-        };
-        if let Err(e) = session.execute_stmt(&set, &[]) {
+        if let Err(e) = session.set_at_startup(&name, &value) {
             write_fatal_error_response(&mut out, e.sqlstate(), &e.to_string());
             stream.write_all(&out).await?;
             return Ok(None);
@@ -2003,6 +2068,7 @@ fn bind(
         });
     }
     portal.run = Run::Dropped;
+    portal.told = None;
     if !Arc::ptr_eq(&portal.ps, ps) {
         portal.ps = Arc::clone(ps);
     }
@@ -2018,7 +2084,9 @@ fn bind(
         if portal.fast_i64_valid {
             let int = match (raw, format, oid) {
                 (None, ..) => Some(None),
-                (Some(raw), 0, _) => parse_i64_fast(raw).map(Some),
+                (Some(raw), 0, _) => (parse_i64_fast(raw))
+                    .filter(|&n| check_int_range(n, &DataType::from_pg_oid(oid)).is_ok())
+                    .map(Some),
                 (Some(&[a, b]), 1, 21) => Some(Some(i16::from_be_bytes([a, b]).into())),
                 (Some(&[a, b, c, d]), 1, 23) => Some(Some(i32::from_be_bytes([a, b, c, d]).into())),
                 (Some(raw), 1, 20) => raw.try_into().ok().map(|b| Some(i64::from_be_bytes(b))),
@@ -2038,6 +2106,8 @@ fn bind(
     let results = msg.formats()?;
     msg.end()?;
     if results.len() > 1 {
+        // They are for the columns that the client knows.
+        ps.check_columns(session, &ps.cols)?;
         let columns = ps.columns(session).len();
         if columns > 0 && results.len() != columns {
             return Err(protocol_violation(format!(
@@ -2091,7 +2161,10 @@ fn returns_written_rows(stmt: &Statement) -> bool {
 fn runs_outside_transactions(stmt: &Statement) -> bool {
     matches!(
         stmt,
-        Statement::Vacuum | Statement::CreateDatabase { .. } | Statement::DropDatabase { .. }
+        Statement::Vacuum
+            | Statement::DiscardAll
+            | Statement::CreateDatabase { .. }
+            | Statement::DropDatabase { .. }
     )
 }
 
@@ -2139,6 +2212,12 @@ struct Connection {
     portals: HashMap<String, Portal>,
     /// Kept for its buffers when it can't be used any longer.
     unnamed_portal: Option<Portal>,
+    /// How many portals there were so far.
+    portal_count: u64,
+    /// The savepoints of the transaction, and `portal_count` when they were made.
+    savepoints: Vec<(String, u64)>,
+    /// The transaction ends at this time if the client says nothing until then.
+    idle_deadline: Option<Instant>,
     /// After an error in the extended protocol.
     skip_until_sync: bool,
 }
@@ -2211,6 +2290,9 @@ async fn handle_connection(
         last_stmt: None,
         portals: HashMap::new(),
         unnamed_portal: None,
+        portal_count: 0,
+        savepoints: Vec::new(),
+        idle_deadline: None,
         skip_until_sync: false,
     };
     match conn.serve().await {
@@ -2306,7 +2388,14 @@ impl Connection {
             let sub = (self.listener.subscription.as_mut())
                 .filter(|_| self.session.tx_status_byte() == b'I');
             let Some(sub) = sub else {
-                return self.link.read_frame().await;
+                let Some(deadline) = self.idle_deadline.take() else {
+                    return self.link.read_frame().await;
+                };
+                let frame = tokio::time::timeout_at(deadline.into(), self.link.read_frame());
+                return frame.await.unwrap_or_else(|_| {
+                    let message = "terminating connection due to idle-in-transaction timeout";
+                    Err(Stop::Fatal("25P03", message.into()))
+                });
             };
             let notification = tokio::select! {
                 biased;
@@ -2348,6 +2437,7 @@ impl Connection {
 
     /// Portals do not outlive their transaction.
     fn drop_portals(&mut self) {
+        self.savepoints.clear();
         self.portals.clear();
         if let Some(portal) = &mut self.unnamed_portal {
             portal.run = Run::Dropped;
@@ -2375,7 +2465,13 @@ impl Connection {
         self.check_revoked()?;
         self.link.tracker.ready(&self.session);
         write_ready_for_query(&mut self.link.out, status);
-        self.link.flush().await
+        self.link.flush().await?;
+        self.idle_deadline = match status {
+            b'I' => None,
+            _ => (self.session.idle_in_transaction_timeout())
+                .and_then(|timeout| Instant::now().checked_add(timeout)),
+        };
+        Ok(())
     }
 
     async fn sync(&mut self) -> Result<(), Stop> {
@@ -2478,13 +2574,59 @@ impl Connection {
     fn end_statement(&mut self, stmt: &Statement) -> Result<(), Stop> {
         self.check_revoked()?;
         self.listener.apply(&mut self.session);
-        if matches!(
-            stmt,
-            Statement::Commit | Statement::Rollback { to_savepoint: None }
-        ) {
-            self.drop_portals();
+        match stmt {
+            Statement::Commit | Statement::Rollback { to_savepoint: None } => self.drop_portals(),
+            Statement::Savepoint(name) => {
+                self.savepoints.push((name.clone(), self.portal_count));
+            }
+            Statement::ReleaseSavepoint(name) => {
+                if let Some(at) = self.savepoint(name) {
+                    self.savepoints.truncate(at);
+                }
+            }
+            Statement::Rollback {
+                to_savepoint: Some(name),
+            } => {
+                if let Some(at) = self.savepoint(name) {
+                    self.savepoints.truncate(at + 1);
+                    self.drop_portals_since(self.savepoints[at].1);
+                }
+            }
+            Statement::Deallocate(Some(name)) => {
+                if !self.prepared.contains_key(name) {
+                    return Err(undefined_statement(name).into());
+                }
+                self.forget_statement(name);
+            }
+            Statement::Deallocate(None) => self.forget_all_statements(),
+            Statement::DiscardAll => {
+                self.forget_all_statements();
+                self.drop_portals();
+            }
+            _ => {}
         }
         Ok(())
+    }
+
+    /// Position of the newest savepoint with this name.
+    fn savepoint(&self, name: &str) -> Option<usize> {
+        (self.savepoints.iter()).rposition(|(n, _)| n.eq_ignore_ascii_case(name))
+    }
+
+    /// Drop the portals that are newer than the first `count`.
+    fn drop_portals_since(&mut self, count: u64) {
+        self.portals.retain(|_, portal| portal.number <= count);
+        if let Some(portal) = &mut self.unnamed_portal
+            && portal.number > count
+        {
+            portal.run = Run::Dropped;
+        }
+    }
+
+    /// The unnamed statement stays, as in PostgreSQL: it is that of the driver.
+    fn forget_all_statements(&mut self) {
+        self.prepared.retain(|name, _| name.is_empty());
+        self.last_stmt = None;
     }
 
     /// Run one statement of a simple query and write its rows as text.
@@ -2570,14 +2712,13 @@ impl Connection {
                 message: format!("prepared statement \"{name}\" already exists"),
             });
         }
-        let ps = Arc::new(PreparedStmt {
-            fast_plan: FastPlan::compile(&self.session, &stmt),
-            describe: DescribeCache::new(&self.session, &stmt, &param_types),
+        let source = Prepared {
             stmt,
             tracked,
             param_oids: oids,
             param_types,
-        });
+        };
+        let ps = Arc::new(PreparedStmt::new(&self.session, source.into()));
         self.prepared.insert(name.clone(), Arc::clone(&ps));
         self.last_stmt = Some((name, ps));
         write_parse_complete(&mut self.link.out);
@@ -2597,15 +2738,23 @@ impl Connection {
                 .ok_or_else(|| undefined_statement(name))?;
             self.last_stmt = Some((name.to_string(), Arc::clone(ps)));
         }
-        let Some((_, ps)) = &self.last_stmt else {
+        let Some((_, ps)) = &mut self.last_stmt else {
             return Err(undefined_statement(name));
         };
+        if !ps.is_current(&self.session)
+            && let Some(new) = ps.renewed(&self.session, false)
+        {
+            *ps = new;
+            self.prepared.insert(name.to_string(), Arc::clone(ps));
+        }
         let failed = |e: &SqlError| self.link.tracker.bind_failed(ps.tracked.as_ref(), e);
         if portal_name.is_empty() {
             // Its buffers are used again, so this allocates nothing.
             let portal = self.unnamed_portal.get_or_insert_with(|| Portal::new(ps));
             bind(&self.session, portal, ps, name, &mut msg, &self.portals, "")
                 .inspect_err(failed)?;
+            self.portal_count += 1;
+            portal.number = self.portal_count;
         } else {
             let mut portal = Portal::new(ps);
             bind(
@@ -2618,6 +2767,8 @@ impl Connection {
                 portal_name,
             )
             .inspect_err(failed)?;
+            self.portal_count += 1;
+            portal.number = self.portal_count;
             self.portals.insert(portal_name.to_string(), portal);
         }
         write_bind_complete(&mut self.link.out);
@@ -2635,22 +2786,27 @@ impl Connection {
         let out = &mut self.link.out;
         match kind {
             b'S' => {
-                let ps = self
-                    .prepared
-                    .get(name)
-                    .ok_or_else(|| undefined_statement(name))?;
+                let ps = (self.prepared.get_mut(name)).ok_or_else(|| undefined_statement(name))?;
                 ps.check_describe(&self.session)?;
+                if !ps.is_current(&self.session)
+                    && let Some(new) = ps.renewed(&self.session, true)
+                {
+                    *ps = new;
+                    self.last_stmt = None;
+                }
                 write_parameter_description(out, &ps.param_oids);
                 ps.describe(&self.session, &[0], out);
             }
             b'P' => {
                 let portal = match name {
-                    "" => self.unnamed_portal.as_ref(),
-                    _ => self.portals.get(name),
+                    "" => self.unnamed_portal.as_mut(),
+                    _ => self.portals.get_mut(name),
                 };
                 let portal = (portal.filter(|p| !matches!(p.run, Run::Dropped)))
                     .ok_or_else(|| undefined_portal(name))?;
                 portal.ps.check_describe(&self.session)?;
+                portal.told = (!portal.ps.is_current(&self.session))
+                    .then(|| portal.ps.columns(&self.session).into_owned());
                 portal
                     .ps
                     .describe(&self.session, &portal.result_formats, out);
@@ -2752,6 +2908,7 @@ impl Connection {
         }
         if let Some(plan) = &ps.fast_plan
             && max_rows == 0
+            && portal.told.is_none()
             && portal
                 .result_formats
                 .iter()
@@ -2770,9 +2927,14 @@ impl Connection {
             self.link.write_tag(&tag);
             return Ok(Affected::from_tag(&tag));
         }
-        let qr = {
+        let told = portal.told.as_deref().unwrap_or(&ps.cols);
+        let qr = if told.is_empty() {
             let params = portal.params();
             run_statement(&mut self.session, &ps.stmt, &params, &ps.param_types).await?
+        } else {
+            let (params, types) = (portal.params(), ps.param_types.clone());
+            let (session, check) = (&mut self.session, |s: &Session| ps.check_columns(s, told));
+            run_sync(|| session.execute_checked(&ps.stmt, &params, types, check))?
         };
         let tag = qr.command_tag;
         let done = Affected::from_tag(&tag);
@@ -2788,7 +2950,10 @@ impl Connection {
         }
         // Binary values are encoded as the types that Describe promised.
         let described = (portal.result_formats.contains(&1))
-            .then(|| self.session.describe(&ps.stmt, &ps.param_types))
+            .then(|| match told {
+                [] => self.session.describe(&ps.stmt, &ps.param_types),
+                told => told.to_vec(),
+            })
             .filter(|d| d.len() == qr.columns.len());
         portal.run = Run::Rows {
             cols: described.unwrap_or(qr.columns),
@@ -2938,7 +3103,12 @@ struct Startup {
 }
 
 /// Settings a client can choose when it connects.
-const STARTUP_SETTINGS: [&str; 3] = ["statement_timeout", "lock_timeout", "application_name"];
+const STARTUP_SETTINGS: [&str; 4] = [
+    "statement_timeout",
+    "lock_timeout",
+    "idle_in_transaction_session_timeout",
+    "application_name",
+];
 
 /// Startup parameter in which `kvist-proxy` passes on who it connects for.
 pub const CLIENT_ADDR_PARAM: &str = "kvist.client_addr";

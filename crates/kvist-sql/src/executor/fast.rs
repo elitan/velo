@@ -56,8 +56,32 @@ impl Session {
     pub fn visible_catalog_version(&self) -> u64 {
         match &self.tx {
             Some(tx) => tx.cat_ver,
-            None => self.store.catalog_version(),
+            None => {
+                (self.statement.borrow().cat_ver).unwrap_or_else(|| self.store.catalog_version())
+            }
         }
+    }
+
+    /// `execute_typed` for a statement that returns rows, unless `check` fails. That runs before
+    /// every attempt: once a statement has waited for a row, the tables may be others.
+    pub fn execute_checked(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        types: Vec<Option<DataType>>,
+        check: impl Fn(&Session) -> SqlResult<()>,
+    ) -> SqlResult<QueryResult> {
+        *self.param_types.get_mut() = types;
+        self.channel_actions.clear();
+        let result = self.run_statement(|s| {
+            if s.tx.is_none() && !s.is_as_of_pinned() {
+                // The attempt fails if it gets to see other tables than the check.
+                s.statement.get_mut().cat_ver = Some(s.store.catalog_version());
+            }
+            check(s)?;
+            s.execute_inner(stmt, params)
+        })?;
+        self.on_own_branch(result)
     }
 
     /// Let an open `READ COMMITTED` transaction see schema changes that its next statement will

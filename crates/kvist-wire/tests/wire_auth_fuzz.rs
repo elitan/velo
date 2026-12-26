@@ -261,6 +261,9 @@ fn describe(kind: u8, body: &[u8]) -> Option<String> {
         b's' => "suspended".into(),
         b'I' => "empty".into(),
         b'G' => "copy in".into(),
+        b'H' => "copy out".into(),
+        b'd' => format!("data {}", printable(body)),
+        b'c' => "copy done".into(),
         other => format!("?{}", other as char),
     })
 }

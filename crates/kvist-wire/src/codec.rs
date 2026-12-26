@@ -1,6 +1,7 @@
 //! PostgreSQL Wire Protocol v3 message framing and Text/Binary value codecs.
 
 use bytes::{BufMut, BytesMut};
+use kvist_sql::format::{DATE_RANGE, MIN_TIMESTAMP};
 use kvist_sql::types::{array_dimensions, uneven_array};
 use kvist_sql::{
     ColumnInfo, DataType, ErrorFields, PgInterval, PgNumeric, SqlError, SqlResult, Value,
@@ -41,6 +42,58 @@ pub fn parse_i64_fast(bytes: &[u8]) -> Option<i64> {
 
 /// The type `oid` has no sign, unlike all other integers.
 const OID_OF_OID: i32 = 26;
+const OID_OF_JSON: i32 = 114;
+/// Types with a smaller OID come with PostgreSQL. Others are enums and the like, sent as text.
+const FIRST_OTHER_OID: i32 = 10_000;
+
+/// Limits of PostgreSQL.
+const MAX_ARRAY_DIMENSIONS: i32 = 6;
+const MAX_ARRAY_ITEMS: usize = 134_217_727;
+
+/// Are binary values of this type just their text?
+fn is_text_in_binary(oid: i32) -> bool {
+    // unknown (0 or 705), "char", name, text, xml, bpchar, varchar
+    matches!(oid, 0 | 18 | 19 | 25 | 142 | 705 | 1042 | 1043)
+        || !(0..FIRST_OTHER_OID).contains(&oid)
+}
+
+fn pg_error(code: &'static str, message: impl Into<String>) -> SqlError {
+    SqlError::Pg {
+        code,
+        message: message.into(),
+    }
+}
+
+/// Reads the parts of a binary value.
+struct Parts<'a>(&'a [u8]);
+
+impl<'a> Parts<'a> {
+    fn bytes(&mut self, len: usize) -> SqlResult<&'a [u8]> {
+        let (bytes, rest) = (self.0.split_at_checked(len))
+            .ok_or_else(|| pg_error("08P01", "insufficient data left in message"))?;
+        self.0 = rest;
+        Ok(bytes)
+    }
+
+    fn u16(&mut self) -> SqlResult<u16> {
+        fixed(self.bytes(2)?).map(u16::from_be_bytes)
+    }
+
+    fn i32(&mut self) -> SqlResult<i32> {
+        fixed(self.bytes(4)?).map(i32::from_be_bytes)
+    }
+
+    fn end(&self) -> SqlResult<()> {
+        match self.0 {
+            [] => Ok(()),
+            _ => Err(bad_binary("incorrect binary data format in bind parameter")),
+        }
+    }
+}
+
+fn bad_binary(message: impl Into<String>) -> SqlError {
+    pg_error("22P03", message)
+}
 
 /// Text from a client. PostgreSQL has no strings with NUL bytes.
 pub fn utf8(bytes: &[u8]) -> SqlResult<&str> {
@@ -56,15 +109,9 @@ pub fn utf8(bytes: &[u8]) -> SqlResult<&str> {
 
 /// A binary value that always has the same length.
 fn fixed<const N: usize>(bytes: &[u8]) -> SqlResult<[u8; N]> {
-    bytes.try_into().map_err(|_| {
-        let (code, message) = match bytes.len() < N {
-            true => ("08P01", "insufficient data left in message"),
-            false => ("22P03", "incorrect binary data format in bind parameter"),
-        };
-        SqlError::Pg {
-            code,
-            message: message.into(),
-        }
+    bytes.try_into().map_err(|_| match bytes.len() < N {
+        true => pg_error("08P01", "insufficient data left in message"),
+        false => bad_binary("incorrect binary data format in bind parameter"),
     })
 }
 
@@ -88,6 +135,12 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
         return Ok(Value::Int64(i64::from(n)));
     }
 
+    if dt == DataType::Text && !is_text_in_binary(oid) {
+        return Err(SqlError::feature_not_supported(format!(
+            "binary parameters of the type with OID {oid}; send them as text"
+        )));
+    }
+
     match dt {
         DataType::Bool => Ok(Value::Bool(fixed::<1>(bytes)?[0] != 0)),
         DataType::Int2 => Ok(Value::Int64(i16::from_be_bytes(fixed(bytes)?).into())),
@@ -97,26 +150,19 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
             Value::Float64(f32::from_be_bytes(fixed(bytes)?).into()).cast_to(&DataType::Float4)
         }
         DataType::Float8 => Ok(Value::Float64(f64::from_be_bytes(fixed(bytes)?))),
-        DataType::Numeric => {
-            let n = PgNumeric::from_pg_binary(bytes)?;
-            if n.dscale > kvist_sql::numeric::MAX_DSCALE {
-                return Err(SqlError::Pg {
-                    code: "22P03",
-                    message: "invalid scale in external \"numeric\" value".into(),
-                });
-            }
-            Ok(Value::Numeric(n))
-        }
-        DataType::Interval => PgInterval::from_pg_binary(bytes).map(Value::Interval),
+        DataType::Numeric => decode_numeric(bytes).map(Value::Numeric),
+        DataType::Interval => PgInterval::from_pg_binary(&fixed::<16>(bytes)?).map(Value::Interval),
         DataType::Bytea => Ok(Value::Bytea(bytes.to_vec())),
         DataType::Uuid => Ok(Value::Uuid(Uuid::from_bytes(fixed(bytes)?))),
         DataType::Date => (i32::from_be_bytes(fixed(bytes)?))
             .checked_add(PG_EPOCH_UNIX_DAYS)
+            .filter(|&days| DATE_RANGE.contains(&days.into()))
             .map(Value::Date)
             .ok_or_else(|| SqlError::datetime_range("date out of range")),
         DataType::Timestamp | DataType::Timestamptz => {
             let us = (i64::from_be_bytes(fixed(bytes)?))
                 .checked_add(PG_EPOCH_UNIX_MICROS)
+                .filter(|&us| us >= MIN_TIMESTAMP)
                 .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))?;
             Ok(match dt {
                 DataType::Timestamp => Value::LocalTimestamp(us),
@@ -124,13 +170,16 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
             })
         }
         DataType::Jsonb => {
-            let slice = if bytes.first() == Some(&1) {
-                &bytes[1..]
-            } else {
-                bytes
-            };
+            let mut parts = Parts(bytes);
+            if oid != OID_OF_JSON {
+                let version = parts.bytes(1)?[0];
+                if version != 1 {
+                    let message = format!("unsupported jsonb version number {version}");
+                    return Err(bad_binary(message));
+                }
+            }
             // The same checks as for text.
-            Value::Text(utf8(slice)?.to_string()).cast_to(&DataType::Jsonb)
+            Value::Text(utf8(parts.0)?.to_string()).cast_to(&DataType::Jsonb)
         }
         DataType::Array(inner) => decode_pg_binary_array(bytes, &inner),
         DataType::TsVector | DataType::TsQuery => Err(SqlError::feature_not_supported(format!(
@@ -345,75 +394,93 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> Option<Vec
     }
 }
 
+fn decode_numeric(bytes: &[u8]) -> SqlResult<PgNumeric> {
+    let mut parts = Parts(bytes);
+    let digits = usize::from(parts.u16()?);
+    let (_weight, sign, scale) = (parts.u16()?, parts.u16()?, parts.u16()?);
+    if !matches!(sign, 0 | 0x4000 | 0xC000 | 0xD000 | 0xF000) {
+        return Err(bad_binary("invalid sign in external \"numeric\" value"));
+    }
+    if scale > kvist_sql::numeric::MAX_DSCALE {
+        return Err(bad_binary("invalid scale in external \"numeric\" value"));
+    }
+    for _ in 0..digits {
+        if parts.u16()? >= 10_000 {
+            return Err(bad_binary("invalid digit in external \"numeric\" value"));
+        }
+    }
+    parts.end()?;
+    let n = PgNumeric::from_pg_binary(bytes)?;
+    // Digits after the scale would not be shown, but still count.
+    Ok(match n.is_finite() {
+        true => n.trunc(scale.into())?,
+        false => n,
+    })
+}
+
 fn decode_pg_binary_array(bytes: &[u8], inner: &DataType) -> SqlResult<Value> {
-    if bytes.len() < 12 {
-        return Err(SqlError::invalid_value("invalid binary array header"));
+    let mut parts = Parts(bytes);
+    let (ndim, flags, item_oid) = (parts.i32()?, parts.i32()?, parts.i32()?);
+    if ndim < 0 {
+        return Err(bad_binary(format!("invalid number of dimensions: {ndim}")));
     }
-    let ndim = i32::from_be_bytes(bytes[0..4].try_into().unwrap());
-    let _has_null = i32::from_be_bytes(bytes[4..8].try_into().unwrap());
-    let elem_oid = i32::from_be_bytes(bytes[8..12].try_into().unwrap());
-    if ndim == 0 {
-        return Ok(Value::Array(Vec::new()));
+    if ndim > MAX_ARRAY_DIMENSIONS {
+        let message = format!(
+            "number of array dimensions ({ndim}) exceeds the maximum allowed \
+             ({MAX_ARRAY_DIMENSIONS})"
+        );
+        return Err(pg_error("54000", message));
     }
-    if !(1..=6).contains(&ndim) {
-        return Err(SqlError::invalid_value("invalid binary array dimensions"));
+    if !matches!(flags, 0 | 1) {
+        return Err(bad_binary("invalid array flags"));
     }
-    let mut pos = 12usize;
-    let mut dims = Vec::with_capacity(ndim as usize);
-    let mut total_elems = 1usize;
-    for _ in 0..ndim {
-        if pos + 8 > bytes.len() {
-            return Err(SqlError::invalid_value("truncated binary array dimensions"));
-        }
-        let dim_len = i32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
-        pos += 8; // dim_len + lower_bound
-        if dim_len < 0 {
-            return Err(SqlError::invalid_value("negative array dimension length"));
-        }
-        dims.push(dim_len as usize);
-        total_elems = total_elems
-            .checked_mul(dim_len as usize)
-            .ok_or_else(|| SqlError::invalid_value("binary array dimension overflow"))?;
-    }
-    let max_possible = (bytes.len().saturating_sub(pos)) / 4;
-    if total_elems > max_possible {
-        return Err(SqlError::invalid_value(
-            "binary array element count exceeds payload size",
+    // Dimensions are in the header, so no item is an array.
+    if matches!(DataType::from_pg_oid(item_oid), DataType::Array(_)) {
+        return Err(pg_error(
+            "42804",
+            "binary data has array element type that is an array",
         ));
     }
-    let use_oid = if elem_oid != 0 {
-        elem_oid
-    } else {
-        inner.pg_oid()
-    };
-    // Dimensions are in the header, so no item is an array.
-    if matches!(DataType::from_pg_oid(use_oid), DataType::Array(_)) {
-        return Err(SqlError::Pg {
-            code: "42804",
-            message: "binary data has array element type that is an array".into(),
+    let fits = DataType::from_pg_oid(item_oid) == *inner
+        && (*inner != DataType::Text || is_text_in_binary(item_oid));
+    if item_oid == 0 || !fits {
+        let message = format!(
+            "binary data has array element type {item_oid} instead of expected {} ({})",
+            inner.pg_oid(),
+            inner.pg_display_name()
+        );
+        return Err(pg_error("42804", message));
+    }
+    let mut dims = Vec::with_capacity(ndim as usize);
+    let mut total = 1usize;
+    for _ in 0..ndim {
+        let (len, _lower_bound) = (parts.i32()?, parts.i32()?);
+        let len = usize::try_from(len).ok();
+        let product = len.and_then(|len| total.checked_mul(len));
+        let (Some(len), Some(product)) = (len, product.filter(|&n| n <= MAX_ARRAY_ITEMS)) else {
+            let message = format!("array size exceeds the maximum allowed ({MAX_ARRAY_ITEMS})");
+            return Err(pg_error("54000", message));
+        };
+        dims.push(len);
+        total = product;
+    }
+    if ndim == 0 {
+        total = 0;
+    }
+    // Every item takes at least the four bytes of its length.
+    let mut items = Vec::with_capacity(total.min(parts.0.len() / 4));
+    for _ in 0..total {
+        items.push(match parts.i32()? {
+            -1 => Value::Null,
+            len => {
+                let len = usize::try_from(len).map_err(|_| bad_binary("invalid array item"))?;
+                decode_param(Some(parts.bytes(len)?), 1, item_oid)?
+            }
         });
     }
-    let mut items = Vec::with_capacity(total_elems);
-    for _ in 0..total_elems {
-        if pos + 4 > bytes.len() {
-            return Err(SqlError::invalid_value("truncated binary array element"));
-        }
-        let elen = i32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
-        pos += 4;
-        if elen < 0 {
-            items.push(Value::Null);
-        } else {
-            let ulen = elen as usize;
-            if pos + ulen > bytes.len() {
-                return Err(SqlError::invalid_value("truncated binary array payload"));
-            }
-            let elem = decode_param(Some(&bytes[pos..pos + ulen]), 1, use_oid)?;
-            pos += ulen;
-            items.push(elem);
-        }
-    }
+    parts.end()?;
     // Rows of the last dimension first, then what contains them.
-    for &len in dims[1..].iter().rev() {
+    for &len in dims.iter().skip(1).rev() {
         let mut rest = items.into_iter();
         items = std::iter::from_fn(|| {
             let row: Vec<Value> = rest.by_ref().take(len).collect();
@@ -832,6 +899,9 @@ fn write_severity_error_response(
                 field(kind, value);
             }
         }
+        if let Some(routine) = f.routine {
+            field(b'R', routine);
+        }
     }
     p.push(0); // terminator
     write_framed(buf, b'E', &p);
@@ -888,5 +958,45 @@ mod tests {
         let even = Value::Array(vec![row(&[1, 2]), row(&[3, 4])]);
         let raw = encode_field_checked(&even, &int4s, 1).unwrap().unwrap();
         assert_eq!(decode_param(Some(&raw), 1, 1007).unwrap(), even);
+    }
+
+    /// The SQLSTATE for a binary value that is not valid.
+    fn rejected(raw: &[u8], oid: i32) -> &'static str {
+        decode_param(Some(raw), 1, oid).unwrap_err().sqlstate()
+    }
+
+    #[test]
+    fn jsonb_has_a_version_and_json_does_not() {
+        let json = Value::Jsonb(serde_json::json!([1]));
+        assert_eq!(decode_param(Some(b"\x01[1]"), 1, 3802).unwrap(), json);
+        assert_eq!(decode_param(Some(b"[1]"), 1, 114).unwrap(), json);
+        for (raw, oid, code) in [
+            (&b"[1]"[..], 3802, "22P03"),
+            (b"\x02[1]", 3802, "22P03"),
+            (b"", 3802, "08P01"),
+            (b"\x01[1]", 114, "22P02"),
+            (b"\x01\"\xff\"", 3802, "22021"),
+        ] {
+            assert_eq!(rejected(raw, oid), code, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn binary_values_of_unknown_types_are_not_taken_for_text() {
+        // time, macaddr and time[]
+        for oid in [1083, 829, 1183] {
+            assert_eq!(rejected(b"abcdefgh", oid), "0A000", "{oid}");
+        }
+        // unknown, varchar, and an enum
+        for oid in [0, 1043, 16_385, i32::MIN] {
+            let text = decode_param(Some(b"abc"), 1, oid).unwrap();
+            assert_eq!(text, Value::Text("abc".into()), "{oid}");
+        }
+        // An array whose items are not what it says.
+        let item = |oid: i32| [&[0, 0, 0, 0, 0, 0, 0, 0][..], &oid.to_be_bytes()].concat();
+        assert!(decode_param(Some(&item(1043)), 1, 1015).is_ok());
+        for oid in [0, 23, 1083] {
+            assert_eq!(rejected(&item(oid), 1009), "42804", "{oid}");
+        }
     }
 }
