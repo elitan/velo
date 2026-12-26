@@ -3269,3 +3269,26 @@ fn read_cstr(buf: &[u8], start: usize) -> (String, usize) {
         ),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use kvist_store::{SimIo, StoreConfig, SystemClock};
+
+    use super::*;
+
+    /// `prepared_inserts_store_the_same_bytes_as_other_inserts` checks what such a plan writes.
+    #[test]
+    fn inserts_of_integers_and_times_without_a_key_need_no_planning() {
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let clock = Arc::new(SystemClock);
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+        let mut session = Session::new(store, "main");
+        let create = "CREATE TABLE t (local TIMESTAMP, zoned TIMESTAMPTZ, a INT2, b INT4, c INT8,
+                                      no_param INT, no_time TIMESTAMP, omitted TEXT, last INT)";
+        session.execute_sql(create).unwrap();
+        let insert = "INSERT INTO t (local, zoned, a, b, c, no_param, no_time, last)
+                      VALUES (now(), now(), 7, $1, 9000000000, $2, NULL, 9)";
+        let plan = FastPlan::compile(&session, &parse_one(insert).unwrap());
+        assert!(matches!(plan, Some(FastPlan::KeylessInsert(_))));
+    }
+}

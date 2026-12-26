@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kvist_sql::Session;
+use kvist_sql::{Session, Value};
 use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
 use kvist_wire::PgWireServer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -1139,6 +1139,19 @@ fn stored_rows(store: &KvistStore) -> Vec<Vec<u8>> {
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
+/// The values in the body of a `DataRow` message.
+fn text_fields(body: &[u8]) -> Vec<Option<&str>> {
+    let mut rest = &body[2..];
+    let mut fields = Vec::new();
+    while let Some((len, tail)) = rest.split_first_chunk() {
+        let len = usize::try_from(i32::from_be_bytes(*len)).ok();
+        let (field, tail) = tail.split_at(len.unwrap_or(0));
+        fields.push(len.map(|_| std::str::from_utf8(field).unwrap()));
+        rest = tail;
+    }
+    fields
+}
+
 /// Prepared inserts into a table without a key write their rows without the executor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_inserts_store_the_same_bytes_as_other_inserts() {
@@ -1196,7 +1209,15 @@ async fn prepared_inserts_store_the_same_bytes_as_other_inserts() {
     let msgs = c.until(b'Z').await;
     let rows: Vec<_> = msgs.iter().filter(|m| m.0 == b'D').collect();
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0], rows[1]);
+    let us = i64::from_le_bytes(us.try_into().unwrap());
+    let local = Value::LocalTimestamp(us).to_pg_text();
+    let zoned = format!("{local}+00");
+    let times = [Some(local.as_str()), Some(zoned.as_str())];
+    let rest = [Some("7"), Some("-8"), Some("9000000000")];
+    let expected = [&times[..], &rest, &[None; 3], &[Some("9")]].concat();
+    for row in rows {
+        assert_eq!(text_fields(&row.1), expected);
+    }
     c.send(b'Q', b"SELECT 1 FROM t WHERE local = zoned::timestamp\0")
         .await;
     let msgs = c.until(b'Z').await;
