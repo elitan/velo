@@ -82,16 +82,16 @@ For live queries in React, see the [TypeScript SDK](../packages/README.md).
 `CREATE FUNCTION` works with `LANGUAGE sql` and `LANGUAGE plpgsql`. Functions are part of a branch, like tables.
 
 ```sql
-CREATE FUNCTION full_name(u users) RETURNS TEXT LANGUAGE sql STABLE
-AS $$ SELECT format('%s %s', u.first_name, u.last_name) $$;
+CREATE FUNCTION greeting(u users) RETURNS TEXT LANGUAGE sql STABLE
+AS $$ SELECT format('Hello, %s!', u.name) $$;
 
-CREATE FUNCTION top_users(size INT DEFAULT 10) RETURNS TABLE (id INT, name TEXT)
+CREATE FUNCTION greetings(size INT DEFAULT 10) RETURNS TABLE (id INT, message TEXT)
 LANGUAGE plpgsql AS $$
 BEGIN
-  RETURN QUERY SELECT u.id, full_name(u) FROM users u ORDER BY u.score DESC LIMIT size;
+  RETURN QUERY SELECT u.id, greeting(u) FROM users u ORDER BY u.name LIMIT size;
 END $$;
 
-SELECT * FROM top_users(5);
+SELECT * FROM greetings(5);
 ```
 
 Overloads, default and named arguments, `OUT`, `VARIADIC`, `STRICT` and `SETOF` work. `SECURITY DEFINER` changes nothing, as every connection to a branch can do everything on it. A function can return `TRIGGER`, but `CREATE TRIGGER` is missing.

@@ -898,8 +898,8 @@ fn documented_functions() {
     let mut s = sess(&store());
     run(
         &mut s,
-        "CREATE TABLE users (id INT PRIMARY KEY, first_name TEXT, last_name TEXT, score INT);
-         INSERT INTO users VALUES (1, 'Ada', 'L', 5), (2, 'Bo', NULL, 9), (3, 'Cy', 'M', 7)",
+        "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);
+         INSERT INTO users VALUES (1, 'Cy'), (2, 'Ada'), (3, 'Bo')",
     );
     let docs = include_str!("../../../docs/sql.md");
     let part = docs.split("\n## Functions\n").nth(1).unwrap();
@@ -908,8 +908,9 @@ fn documented_functions() {
     let (create, select) = code.rsplit_once("\n\n").unwrap();
     run(&mut s, create);
     let select = select.trim().trim_end_matches(';');
-    assert_eq!(q(&mut s, select), "2|Bo ;3|Cy M;1|Ada L");
-    assert_eq!(q(&mut s, "SELECT id FROM top_users(size => 1)"), "2");
+    let want = "2|Hello, Ada!;3|Hello, Bo!;1|Hello, Cy!";
+    assert_eq!(q(&mut s, select), want);
+    assert_eq!(q(&mut s, "SELECT id FROM greetings(size => 1)"), "2");
 }
 
 /// Constraints hold for what a function writes and for the statement that calls it.

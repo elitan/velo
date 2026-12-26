@@ -315,7 +315,18 @@ fn documented_mcp_tools_exist() {
 fn statements(sql: &str) -> Vec<String> {
     let lines = sql.lines().map(|l| l.split("--").next().unwrap().trim());
     let sql = lines.collect::<Vec<_>>().join(" ");
-    let parts = sql.split(';').map(|s| s.trim().to_string());
+    // The body of a function between `$$` has its own semicolons.
+    let mut parts = vec![String::new()];
+    for (i, text) in sql.split("$$").enumerate() {
+        if i % 2 == 1 {
+            parts.last_mut().unwrap().push_str(&format!("$${text}$$"));
+            continue;
+        }
+        let mut pieces = text.split(';');
+        parts.last_mut().unwrap().push_str(pieces.next().unwrap());
+        parts.extend(pieces.map(String::from));
+    }
+    let parts = parts.into_iter().map(|s| s.trim().to_string());
     parts.filter(|s| !s.is_empty()).collect()
 }
 
