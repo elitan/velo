@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Stands in front of the real cargo while `scripts/check.sh` runs. Keeps the output of a
+# `cargo test` that fails in $KVIST_TEST_LOG; everything else goes straight to cargo.
+set -uo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PATH="${PATH//"$here:"/}"
+
+[[ "${1:-}" == test ]] || exec cargo "$@"
+
+if cargo "$@" >"$KVIST_TEST_LOG" 2>&1; then
+  rm -f "$KVIST_TEST_LOG"
+else
+  rc=$?
+  echo "The failing tests are at the end of this log."
+  exit "$rc"
+fi
