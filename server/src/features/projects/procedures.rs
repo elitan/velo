@@ -13,6 +13,7 @@ use crate::db::{
     Branch, BranchCloneStrategy, BranchEventType, BranchStatus, Project, ProjectWalLevel,
 };
 use crate::errors::map_kvist_err;
+use crate::features::backups::{delete_s3_objects_now, queue_s3_deletes};
 use crate::lifecycle::{change_project, finish};
 use crate::ops::{
     build_branch_route, build_connection_info, is_default_project, listed_password,
@@ -445,8 +446,9 @@ async fn oldest_project(state: &AppState) -> RpcResult<Option<Project>> {
 struct DeletedProject {
     project: Project,
     backup_policy: Option<crate::db::BackupPolicy>,
-    /// Local path and S3 key.
-    backups: Vec<(String, Option<String>)>,
+    s3_keys: Vec<String>,
+    /// Of its backups.
+    archive_paths: Vec<String>,
 }
 
 async fn delete_project_locked(
@@ -478,25 +480,28 @@ async fn delete_project_locked(
     .fetch_all(&state.db)
     .await?;
 
+    // Delete the SQLite row first so concurrent list requests cannot reopen the deleted store.
+    let mut tx = northstack::db::begin(&state.db).await?;
     let backup_policy = sqlx::query_as!(
         crate::db::BackupPolicy,
         r#"SELECT * FROM backup_policies WHERE project_id = $1"#,
         project.id
     )
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await?;
 
     let backups = sqlx::query!(
         r#"SELECT archive_path, s3_key FROM backups WHERE project_id = $1"#,
         project.id
     )
-    .fetch_all(&state.db)
+    .fetch_all(&mut *tx)
     .await?;
-
-    // Delete the SQLite row first so concurrent list requests cannot reopen the deleted store.
+    let s3_keys: Vec<String> = backups.iter().filter_map(|b| b.s3_key.clone()).collect();
+    if let Some(policy) = &backup_policy {
+        queue_s3_deletes(&mut tx, policy, s3_keys.clone()).await?;
+    }
     // Clear self-referential parent_branch_id links first because `ON DELETE RESTRICT` blocks
     // cascading `DELETE FROM projects` when child branches exist.
-    let mut tx = northstack::db::begin(&state.db).await?;
     sqlx::query!(
         r#"UPDATE branches SET parent_branch_id = NULL WHERE project_id = $1"#,
         project.id
@@ -548,34 +553,18 @@ async fn delete_project_locked(
     Ok(DeletedProject {
         project,
         backup_policy,
-        backups: (backups.into_iter())
-            .map(|b| (b.archive_path, b.s3_key))
-            .collect(),
+        s3_keys,
+        archive_paths: backups.into_iter().map(|b| b.archive_path).collect(),
     })
 }
 
 /// Can take long with S3, so nothing else waits for it.
 async fn delete_backup_files(state: &AppState, deleted: &DeletedProject) {
     let project = &deleted.project;
-    let s3_storage = (deleted.backup_policy)
-        .as_ref()
-        .filter(|p| p.s3_bucket.as_deref().is_some_and(|s| !s.trim().is_empty()))
-        .and_then(|p| {
-            crate::features::backups::s3::resolve_s3_storage_with_config(p, &state.config, false)
-                .ok()
-                .flatten()
-        });
-    for (archive_path, s3_key) in &deleted.backups {
-        if let (Some(s3), Some(key)) = (&s3_storage, s3_key.as_deref())
-            && let Err(err) = crate::features::backups::s3::delete_backup_from_s3(s3, key).await
-        {
-            tracing::warn!(
-                project = %project.slug,
-                key = %key,
-                error = %err,
-                "failed deleting S3 backup object during project deletion"
-            );
-        }
+    if let Some(policy) = &deleted.backup_policy {
+        delete_s3_objects_now(state, policy, deleted.s3_keys.clone()).await;
+    }
+    for archive_path in &deleted.archive_paths {
         let _ = tokio::fs::remove_file(archive_path).await;
         let _ = tokio::fs::remove_dir_all(archive_path).await;
     }

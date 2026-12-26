@@ -222,8 +222,9 @@ impl std::error::Error for S3ChecksumMismatchError {}
 /// Download a backup archive from S3 into a staging temp path, optionally verify its SHA-256
 /// digest BEFORE touching `local_path`, and atomically move it into `local_path`.
 ///
-/// Returns `Ok(true)` when hydrated (or already present after a benign concurrent race),
-/// or `Ok(false)` when the object does not exist in S3.
+/// Returns `Ok(true)` when hydrated (or already present after a benign concurrent race). A copy in
+/// `local_path` that does not have the digest is replaced.
+/// Returns `Ok(false)` when the object does not exist in S3.
 pub async fn hydrate_backup_from_s3(
     storage: &Storage,
     key: &str,
@@ -263,21 +264,32 @@ pub async fn hydrate_backup_from_s3(
         return Err(S3ChecksumMismatchError(err.to_string()).into());
     }
 
-    if let Err(err) = tokio::fs::rename(&staging, local_path).await {
-        // If another concurrent caller finished hydrating the exact same path, clean up our
-        // staging copy and verify the existing path is present.
-        cleanup_path(&staging).await;
-        if tokio::fs::try_exists(local_path).await.unwrap_or(false) {
-            if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
-                verify_backup_sha256(local_path, expected)
-                    .await
-                    .map_err(|e| S3ChecksumMismatchError(e.to_string()))?;
-            }
+    // Two callers that find the same damaged copy must not replace each other's good one.
+    static REPLACING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _replacing = REPLACING.lock().await;
+    let damaged = parent.join(format!(".{base_name}.damaged-{nonce}"));
+    if tokio::fs::try_exists(local_path).await.unwrap_or(false) {
+        let intact = match expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(expected) => verify_backup_sha256(local_path, expected).await.is_ok(),
+            None => true,
+        };
+        if intact {
+            cleanup_path(&staging).await;
             return Ok(true);
         }
-        return Err(err)
-            .with_context(|| format!("moving hydrated S3 backup into {}", local_path.display()));
+        if let Err(err) = tokio::fs::rename(local_path, &damaged).await {
+            cleanup_path(&staging).await;
+            return Err(err)
+                .with_context(|| format!("replacing damaged backup {}", local_path.display()));
+        }
     }
+    let moved = tokio::fs::rename(&staging, local_path).await;
+    if moved.is_err() {
+        let _ = tokio::fs::rename(&damaged, local_path).await;
+        cleanup_path(&staging).await;
+    }
+    moved.with_context(|| format!("moving hydrated S3 backup into {}", local_path.display()))?;
+    cleanup_path(&damaged).await;
 
     Ok(true)
 }

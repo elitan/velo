@@ -57,6 +57,10 @@ pub struct DagState {
     /// Durable high-water mark for implicit row IDs allocated to keyless tables.
     #[serde(default)]
     pub next_implicit_rowid: u64,
+    /// For each restore: the head of the branch right before it. Not a parent, as merges must not
+    /// take what was undone for merged. Time travel and pruning do follow it.
+    #[serde(default)]
+    pub undone: BTreeMap<CommitId, CommitId>,
 }
 
 impl DagState {
@@ -91,6 +95,7 @@ impl DagState {
             free_pages: Vec::new(),
             history_floor_ms: 0,
             next_implicit_rowid: 0,
+            undone: BTreeMap::new(),
         }
     }
 
@@ -130,6 +135,27 @@ impl DagState {
         id
     }
 
+    /// Give `branch` the content of `commit` again, and remember what that undoes.
+    pub fn add_restore(
+        &mut self,
+        branch: &str,
+        commit: CommitId,
+        timestamp_ms: u64,
+        message: String,
+    ) -> Result<CommitId> {
+        let head = self.branch(branch)?.head;
+        let root = self.commit(commit)?.root_page;
+        let id = self.add_commit(Some(commit), None, root, timestamp_ms, message);
+        self.undone.insert(id, head);
+        self.branches.get_mut(branch).unwrap().head = id;
+        Ok(id)
+    }
+
+    /// What was the head of the branch before `node`.
+    fn previous(&self, node: &CommitNode) -> Option<CommitId> {
+        self.undone.get(&node.id).copied().or(node.parent)
+    }
+
     /// Find the Lowest Common Ancestor (LCA) of two commits in the Commit DAG.
     pub fn find_lca(&self, a: CommitId, b: CommitId) -> Result<CommitId> {
         // Commit ids only grow along parent links, so the largest shared id is a lowest common
@@ -159,20 +185,27 @@ impl DagState {
             if node.timestamp_ms <= target_ms {
                 return Ok(cid);
             }
-            cur = node.parent;
+            cur = self.previous(node);
         }
         Ok(oldest)
     }
 
     /// Return all commits reachable from live branches, snapshots, and pinned reader commits.
     pub fn reachable_commits(&self, pinned: &[CommitId]) -> HashSet<CommitId> {
-        self.ancestors(
+        let mut live = self.ancestors(
             self.branches
                 .values()
                 .map(|b| b.head)
                 .chain(self.snapshots.values().map(|s| s.commit))
                 .chain(pinned.iter().copied()),
-        )
+        );
+        // Newest first: what a restore undid can contain older restores.
+        for (restore, head) in self.undone.iter().rev() {
+            if live.contains(restore) && !live.contains(head) {
+                live.extend(self.ancestors([*head]));
+            }
+        }
+        live
     }
 
     /// Forget history older than `cutoff_ms` and return how many commits were dropped.
@@ -205,7 +238,7 @@ impl DagState {
                     keep.insert(node.id);
                     break;
                 }
-                cur = node.parent;
+                cur = self.previous(node);
             }
         }
 
@@ -251,6 +284,12 @@ impl DagState {
                 }
             }
         }
+
+        let commits = &self.commits;
+        self.undone.retain(|restore, head| {
+            let node = commits.get(&restore.0);
+            node.is_some_and(|n| n.timestamp_ms > cutoff_ms) && commits.contains_key(&head.0)
+        });
 
         let removed = before - self.commits.len();
         if removed > 0 {
@@ -319,6 +358,17 @@ impl DagState {
         }
         out.extend_from_slice(&self.history_floor_ms.to_le_bytes());
         out.extend_from_slice(&self.next_implicit_rowid.to_le_bytes());
+
+        let has = |id: &CommitId| self.commits.contains_key(&id.0);
+        let undone = self.undone.iter().filter(|(r, h)| has(r) && has(h));
+        let undone: Vec<_> = undone.collect();
+        if !undone.is_empty() {
+            out.extend_from_slice(&(undone.len() as u32).to_le_bytes());
+            for (restore, head) in undone {
+                out.extend_from_slice(&restore.0.to_le_bytes());
+                out.extend_from_slice(&head.0.to_le_bytes());
+            }
+        }
         out
     }
 
@@ -438,6 +488,15 @@ impl DagState {
             0
         };
 
+        // Absent if no branch was restored.
+        let mut undone = BTreeMap::new();
+        if pos < src.len() {
+            for _ in 0..read_u32(&mut pos)? {
+                let restore = CommitId(read_u64(&mut pos)?);
+                undone.insert(restore, CommitId(read_u64(&mut pos)?));
+            }
+        }
+
         Ok(Self {
             default_branch,
             next_commit_id,
@@ -448,6 +507,7 @@ impl DagState {
             free_pages,
             history_floor_ms,
             next_implicit_rowid,
+            undone,
         })
     }
 }
@@ -477,6 +537,43 @@ mod tests {
         // Without history_floor_ms or next_implicit_rowid (16 trailing bytes).
         let old = DagState::decode(&bytes[..bytes.len() - 16]).unwrap();
         assert_eq!((old.history_floor_ms, old.free_pages), (0, vec![7, 9]));
+    }
+
+    #[test]
+    fn what_a_restore_undid_stays_until_it_is_too_old() {
+        let mut dag = DagState::initial(0);
+        let commit = |dag: &mut DagState, t| {
+            let head = dag.branches["main"].head;
+            let id = dag.add_commit(Some(head), None, 0, t, String::new());
+            dag.branches.get_mut("main").unwrap().head = id;
+            id
+        };
+        let start = commit(&mut dag, 10);
+        let first = commit(&mut dag, 20);
+        let restored = dag.add_restore("main", start, 30, String::new()).unwrap();
+        let second = commit(&mut dag, 40);
+        // This undoes the first restore too.
+        let again = dag.add_restore("main", first, 50, String::new()).unwrap();
+        assert_eq!(dag.find_lca(again, second).unwrap(), start);
+
+        let bytes = dag.encode();
+        let mut dag = DagState::decode(&bytes).unwrap();
+        assert_eq!(dag.undone.len(), 2);
+        assert_eq!(dag.reachable_commits(&[]).len(), dag.commits.len());
+        let history = |dag: &DagState| {
+            let times = [10, 20, 30, 40, 50];
+            times.map(|t| dag.commit_at("main", t).ok())
+        };
+        let all = [start, first, restored, second, again].map(Some);
+        assert_eq!(history(&dag), all);
+
+        dag.prune_history(35, &[]);
+        assert_eq!(history(&dag), [None, None, None, all[3], all[4]]);
+        assert_eq!(dag.commit_at("main", 35).unwrap(), restored);
+        assert_eq!(dag.undone.len(), 1);
+        dag.prune_history(50, &[]);
+        assert_eq!((dag.undone.len(), dag.commits.len()), (0, 1));
+        assert_eq!(dag.commit_at("main", 50).unwrap(), again);
     }
 
     #[test]

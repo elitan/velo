@@ -199,9 +199,10 @@ fn every_way_to_drop_commits_frees_their_pages() {
             |s, _| s.reset_branch_to_branch("dev", "main").unwrap(),
         ),
         (
-            "snapshot restored",
-            |_, _| {},
+            // The restore itself drops nothing: one can still go back to before it.
+            "branch deleted after a restore",
             |s, _| assert!(s.restore_snapshot("start", "dev").is_ok()),
+            |s, _| s.delete_branch("dev").unwrap(),
         ),
         (
             "snapshot deleted",
@@ -267,6 +268,34 @@ fn every_way_to_drop_commits_frees_their_pages() {
         let metadata = |a: &PageAudit| a.live.abs_diff(audit.live);
         assert!(metadata(&after) <= 2, "{ctx}: {audit:?} {after:?}");
     }
+}
+
+#[test]
+fn what_a_restore_undid_is_dropped_when_it_is_too_old() {
+    let disks = Disks::new(Some(Duration::from_secs(2)));
+    let store = disks.open();
+    load(&store);
+    store.create_snapshot("start", "main").unwrap();
+    disks.commits(&store, "main", 300);
+    let undone_ms = 1_000_300;
+    disks.clock.advance(1);
+    store.restore_snapshot("start", "main").unwrap();
+    let row = |branch: &str| store.get(branch, b"00000").unwrap().unwrap();
+    assert_eq!(row("main"), vec![0; 100]);
+
+    store.vacuum().unwrap();
+    store
+        .create_branch_at_time("undone", "main", undone_ms)
+        .unwrap();
+    assert_ne!(row("undone"), vec![0; 100]);
+    store.delete_branch("undone").unwrap();
+    let before = exact_audit(&store, "young");
+
+    disks.clock.advance(3_000);
+    store.vacuum().unwrap();
+    let after = exact_audit(&store, "old");
+    assert!(after.live < before.live / 2, "{before:?} {after:?}");
+    assert_eq!(row("main"), vec![0; 100]);
 }
 
 #[test]

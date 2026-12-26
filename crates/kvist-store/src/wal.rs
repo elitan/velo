@@ -67,6 +67,13 @@ pub enum WalOp {
         timestamp_ms: u64,
         message: String,
     },
+    /// Give a branch the content that `commit` has, as a new commit on top of its history.
+    RestoreCommit {
+        branch: String,
+        commit: CommitId,
+        timestamp_ms: u64,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +270,18 @@ pub fn encode_wal_op_into(op: &WalOp, out: &mut Vec<u8>) {
             out.extend_from_slice(&timestamp_ms.to_le_bytes());
             encode_str(out, message);
         }
+        WalOp::RestoreCommit {
+            branch,
+            commit,
+            timestamp_ms,
+            message,
+        } => {
+            out.push(11);
+            encode_str(out, branch);
+            out.extend_from_slice(&commit.0.to_le_bytes());
+            out.extend_from_slice(&timestamp_ms.to_le_bytes());
+            encode_str(out, message);
+        }
     }
 }
 
@@ -390,6 +409,12 @@ pub fn decode_wal_op(src: &[u8]) -> Result<WalOp> {
             source: decode_str(src, &mut pos)?,
             create_target: decode_u8(src, &mut pos)? != 0,
             keep_parent: decode_u8(src, &mut pos)? != 0,
+            timestamp_ms: decode_u64(src, &mut pos)?,
+            message: decode_str(src, &mut pos)?,
+        },
+        11 => WalOp::RestoreCommit {
+            branch: decode_str(src, &mut pos)?,
+            commit: CommitId(decode_u64(src, &mut pos)?),
             timestamp_ms: decode_u64(src, &mut pos)?,
             message: decode_str(src, &mut pos)?,
         },
@@ -542,6 +567,13 @@ impl Wal {
                     len,
                     4 + target.len() + 4 + source.len() + 10 + 4 + message.len(),
                 )?;
+            }
+            WalOp::RestoreCommit {
+                branch, message, ..
+            } => {
+                check_len(branch.len())?;
+                check_len(message.len())?;
+                let _ = add(len, 4 + branch.len() + 16 + 4 + message.len())?;
             }
         }
         Ok(())

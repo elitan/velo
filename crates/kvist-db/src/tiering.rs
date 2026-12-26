@@ -74,6 +74,16 @@ pub trait ObjectStore: Send + Sync {
     fn put_object(&self, key: &str, bytes: &[u8]) -> TierResult<()>;
     fn get_object(&self, key: &str) -> TierResult<Vec<u8>>;
     fn exists(&self, key: &str) -> TierResult<bool>;
+
+    /// How many objects [`Self::put_objects`] should get at once.
+    fn batch_size(&self) -> usize {
+        1
+    }
+
+    /// Store several objects. If it fails, some of them may be there, but none is incomplete.
+    fn put_objects(&self, objects: &[(String, Vec<u8>)]) -> TierResult<()> {
+        (objects.iter()).try_for_each(|(key, bytes)| self.put_object(key, bytes))
+    }
 }
 
 /// Waiting times before each further attempt.
@@ -415,27 +425,80 @@ pub(crate) fn remove_stale_tmp_files(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-impl ObjectStore for LocalObjectStore {
-    fn put_object(&self, key: &str, bytes: &[u8]) -> TierResult<()> {
-        let p = self.path_for(key)?;
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = unique_tmp_path(&p, "put");
-        let write_res = (|| -> std::io::Result<()> {
-            let mut f = create_private_file(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
-            drop(f);
-            fs::rename(&tmp, &p)?;
-            sync_parent_dir(&p)?;
+impl LocalObjectStore {
+    /// Files get their names once all of them are on the disk, so after a crash a file with the
+    /// name of an object is complete.
+    fn put_files(&self, objects: &[(&str, &[u8])]) -> TierResult<()> {
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(objects.len());
+        let res = (|| {
+            for (key, bytes) in objects {
+                let path = self.path_for(key)?;
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let tmp = unique_tmp_path(&path, "put");
+                let mut file = create_private_file(&tmp)?;
+                staged.push((tmp, path));
+                file.write_all(bytes)?;
+            }
+            sync_files(staged.iter().map(|(tmp, _)| tmp))?;
+            let mut dirs = BTreeMap::new();
+            for (tmp, path) in &staged {
+                fs::rename(tmp, path)?;
+                dirs.insert(path.parent(), path);
+            }
+            for path in dirs.values() {
+                sync_parent_dir(path)?;
+            }
             Ok(())
         })();
-        if write_res.is_err() {
-            let _ = fs::remove_file(&tmp);
+        if res.is_err() {
+            for (tmp, _) in &staged {
+                let _ = fs::remove_file(tmp);
+            }
         }
-        write_res?;
-        Ok(())
+        res
+    }
+}
+
+/// Wait until the files are on the disk. Opens one at a time, as a process may not have many open.
+fn sync_files<'a>(files: impl Iterator<Item = &'a PathBuf> + Clone) -> std::io::Result<()> {
+    let open = |path: &PathBuf| OpenOptions::new().write(true).open(path);
+    // On macOS, `sync_all` also empties the cache of the disk, which takes long. Once is enough,
+    // after `fsync` has sent all files there.
+    #[cfg(target_os = "macos")]
+    let files = {
+        use std::os::unix::io::AsRawFd;
+        for path in files.clone() {
+            let file = open(path)?;
+            // SAFETY: The descriptor is open for as long as `file` is.
+            if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        files.last().into_iter()
+    };
+    for path in files {
+        open(path)?.sync_all()?;
+    }
+    Ok(())
+}
+
+impl ObjectStore for LocalObjectStore {
+    fn put_object(&self, key: &str, bytes: &[u8]) -> TierResult<()> {
+        self.put_files(&[(key, bytes)])
+    }
+
+    /// Waiting for the disk takes about as long for many files as for one, and a page is small.
+    fn batch_size(&self) -> usize {
+        256
+    }
+
+    fn put_objects(&self, objects: &[(String, Vec<u8>)]) -> TierResult<()> {
+        let files: Vec<(&str, &[u8])> = (objects.iter())
+            .map(|(key, bytes)| (key.as_str(), bytes.as_slice()))
+            .collect();
+        self.put_files(&files)
     }
 
     fn get_object(&self, key: &str) -> TierResult<Vec<u8>> {
@@ -542,13 +605,19 @@ fn push_checkpoint_to_object_store(
     let mut entries = Vec::with_capacity(total_pages as usize);
     let mut seen_keys: HashSet<String> = HashSet::new();
 
+    let batch_size = object_store.batch_size().max(1);
+    let mut batch: Vec<(String, Vec<u8>)> = Vec::new();
     for pid in 0..total_pages {
         let buf = checkpoint.read_page_checked(pid)?;
         let hash = sha256_hex(&buf);
         let obj_key = format!("{db_id}/pages/{}.pg", &hash[..32]);
         if !seen_keys.contains(&obj_key) && !exists(object_store, &obj_key)? {
-            put(object_store, &obj_key, &buf)?;
+            batch.push((obj_key.clone(), buf.to_vec()));
             uploaded += 1;
+            if batch.len() >= batch_size {
+                with_retries(|| object_store.put_objects(&batch))?;
+                batch.clear();
+            }
         } else {
             skipped += 1;
         }
@@ -559,6 +628,9 @@ fn push_checkpoint_to_object_store(
             object_key: obj_key,
         });
     }
+
+    // The manifest refers to all of them, so they have to be there first.
+    with_retries(|| object_store.put_objects(&batch))?;
 
     let manifest = TierManifest {
         db_id: db_id.to_string(),

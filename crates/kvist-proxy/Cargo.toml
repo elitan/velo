@@ -15,6 +15,7 @@ hmac.workspace = true
 rand.workspace = true
 serde.workspace = true
 sha2.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 thiserror.workspace = true
@@ -26,5 +27,6 @@ tracing.workspace = true
 [dev-dependencies]
 libc.workspace = true
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 tokio-postgres.workspace = true
 kvist-db.workspace = true

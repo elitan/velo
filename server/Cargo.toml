@@ -38,5 +38,6 @@ ts-rs.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+futures-util = "0.3"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

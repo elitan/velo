@@ -2,8 +2,8 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::leftovers::{queue_s3_deletes, remove_old_temporary_files};
 use super::procedures::{create_backup_inner, ensure_backup_policy};
-use super::s3::{delete_backup_from_s3, resolve_s3_storage_with_config};
 use super::types::CreateBackupInput;
 use crate::AppState;
 use crate::alerts::{AlertSeverity, send_alert};
@@ -74,6 +74,9 @@ pub async fn run_backup_maintenance(
             Err(err) => tracing::warn!(project = %slug, error = %err, "history vacuum failed"),
         }
     }
+
+    let data_dir = state.kvistdb.data_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || remove_old_temporary_files(&data_dir)).await?;
 
     // Check host disk headroom and alert if low
     if let Err(err) = state.kvistdb.check_disk_headroom() {
@@ -169,24 +172,6 @@ async fn maintain_project(
         }
     }
 
-    let s3_storage = if policy
-        .s3_bucket
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        match resolve_s3_storage_with_config(policy, &state.config, false) {
-            Ok(s) => s,
-            Err(msg) => {
-                if policy.s3_enabled {
-                    tracing::warn!(project = %project.slug, error = %msg, "invalid S3 policy during maintenance");
-                }
-                None
-            }
-        }
-    } else {
-        None
-    };
-
     // 2. Fast local CoW PITR anchor snapshot check
     if policy.pitr_retention_hours > 0
         && policy.snapshot_interval_minutes > 0
@@ -245,21 +230,11 @@ async fn maintain_project(
         .await?
         .rows_affected()
             > 0;
-        tx.commit().await?;
         if !claimed {
             continue;
         }
-        if let (Some(s3), Some(key)) = (&s3_storage, b.s3_key.as_deref())
-            && let Err(err) = delete_backup_from_s3(s3, key).await
-        {
-            tracing::warn!(
-                project = %project.slug,
-                backup_id = %b.id,
-                key = %key,
-                error = %err,
-                "failed deleting expired backup object from S3"
-            );
-        }
+        queue_s3_deletes(&mut tx, policy, Vec::from_iter(b.s3_key)).await?;
+        tx.commit().await?;
         let canonical_vault = state
             .kvistdb
             .backup_vault_dir(&project.id.to_string(), &b.id.to_string());

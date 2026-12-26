@@ -4,14 +4,15 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use kvist_core::BranchLifecycleState;
 use kvist_core::naming::display_name;
 use kvist_db::{KvistDbBranchCreated, sha256_path, verify_backup_sha256};
-use northstack::{Ctx, RpcError, RpcResult, ensure};
+use northstack::{Ctx, RpcError, RpcResult, Storage, ensure};
 use serde_json::json;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
+use super::leftovers::{delete_failed_upload, delete_s3_objects_now, queue_s3_deletes};
 use super::s3::{
-    S3ChecksumMismatchError, backup_s3_key, delete_backup_from_s3, hydrate_backup_from_s3,
-    resolve_s3_storage_with_config, sha256_backup_in_s3, test_s3_connectivity, upload_backup_to_s3,
+    S3ChecksumMismatchError, backup_s3_key, hydrate_backup_from_s3, resolve_s3_storage_with_config,
+    sha256_backup_in_s3, test_s3_connectivity, upload_backup_to_s3,
 };
 use super::types::*;
 use crate::AppState;
@@ -114,6 +115,7 @@ pub async fn update_policy(
         .unwrap_or(current.s3_prefix);
 
     let now = Utc::now();
+    let mut tx = northstack::db::begin(&ctx.state.db).await?;
     let updated = sqlx::query_as!(
         BackupPolicy,
         r#"UPDATE backup_policies
@@ -141,8 +143,10 @@ pub async fn update_policy(
         now,
         input.project_id
     )
-    .fetch_one(&ctx.state.db)
+    .fetch_one(&mut *tx)
     .await?;
+    extend_expiry(&mut tx, &updated).await?;
+    tx.commit().await?;
 
     if let Some(rt) = ctx.realtime() {
         rt.invalidate("backups");
@@ -163,6 +167,34 @@ pub async fn update_policy(
     )
     .await;
     Ok(updated)
+}
+
+/// Keep the backups that exist for as long as the policy says now, if that is longer than before.
+///
+/// Never shorter: the next maintenance would delete backups because of a slip in the settings.
+async fn extend_expiry(tx: &mut sqlx::SqliteConnection, policy: &BackupPolicy) -> sqlx::Result<()> {
+    let expiring = sqlx::query!(
+        r#"SELECT id, created_at, expires_at AS "expires_at!: DateTime<Utc>" FROM backups
+           WHERE project_id = $1 AND status = 'ready' AND expires_at IS NOT NULL"#,
+        policy.project_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let days = policy.backup_retention_days;
+    for backup in expiring {
+        let expires_at = (days > 0).then(|| backup.created_at + ChronoDuration::days(days));
+        if expires_at.is_some_and(|at| at <= backup.expires_at) {
+            continue;
+        }
+        sqlx::query!(
+            r#"UPDATE backups SET expires_at = $1 WHERE id = $2"#,
+            expires_at,
+            backup.id
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(())
 }
 
 pub async fn status(
@@ -375,6 +407,7 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
                 }),
             )
             .await;
+            delete_failed_upload(state, &policy, key).await;
             cleanup_local_backup_artifacts(state, input.project_id, backup_id, &archive_path).await;
             let failed_at = Utc::now();
             let failed_status = BackupStatus::Failed;
@@ -423,15 +456,23 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
 
     let completed_at = Utc::now();
     let verified_at = Some(completed_at);
-    let expires_at = if pinned || policy.backup_retention_days <= 0 {
-        None
-    } else {
-        Some(completed_at + ChronoDuration::days(policy.backup_retention_days))
-    };
     let status = BackupStatus::Ready;
     let error_message: Option<String> = None;
+    let uploaded = s3_key.clone();
 
-    let backup = match sqlx::query_as!(
+    let inserted = async {
+        let mut tx = northstack::db::begin(&state.db).await?;
+        // The settings may have changed since the backup started.
+        let latest = sqlx::query_as!(
+            BackupPolicy,
+            r#"SELECT * FROM backup_policies WHERE project_id = $1"#,
+            input.project_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let days = latest.map_or(policy.backup_retention_days, |p| p.backup_retention_days);
+        let expires_at = (!pinned && days > 0).then(|| completed_at + ChronoDuration::days(days));
+        let backup = sqlx::query_as!(
         Backup,
         r#"INSERT INTO backups
            (id, project_id, branch_id, branch_slug, name, kind, status, storage_backend,
@@ -460,13 +501,17 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
         s3_key,
         verified_at
     )
-    .fetch_one(&state.db)
-    .await
-    {
+    .fetch_one(&mut *tx)
+    .await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(backup)
+    }
+    .await;
+    let backup = match inserted {
         Ok(b) => b,
         Err(err) => {
-            if let (Some(s3), Some(key)) = (&s3_target, s3_key.as_deref()) {
-                let _ = delete_backup_from_s3(s3, key).await;
+            if let Some(key) = uploaded {
+                delete_failed_upload(state, &policy, key).await;
             }
             cleanup_local_backup_artifacts(state, input.project_id, backup_id, &archive_path).await;
             return Err(err.into());
@@ -528,15 +573,19 @@ pub async fn pin(ctx: Ctx<AppState>, input: PinBackupInput) -> RpcResult<Backup>
         Some(existing.created_at + ChronoDuration::days(policy.backup_retention_days))
     };
 
-    let updated = sqlx::query_as!(
-        Backup,
-        r#"UPDATE backups SET pinned = $1, expires_at = $2 WHERE id = $3 RETURNING *"#,
+    sqlx::query!(
+        r#"UPDATE backups SET pinned = $1, expires_at = $2 WHERE id = $3"#,
         input.pinned,
         next_expires,
         input.id
     )
-    .fetch_one(&ctx.state.db)
+    .execute(&ctx.state.db)
     .await?;
+    // Not `RETURNING`: sqlx can't decode a new `NULL` there, so pinning always failed.
+    let updated = sqlx::query_as!(Backup, r#"SELECT * FROM backups WHERE id = $1"#, input.id)
+        .fetch_optional(&ctx.state.db)
+        .await?
+        .ok_or_else(|| RpcError::not_found("backup not found"))?;
 
     if let Some(rt) = ctx.realtime() {
         rt.invalidate("backups");
@@ -563,6 +612,7 @@ async fn delete_inner(
         "backup is pinned — unpin it before deleting"
     );
 
+    let policy = ensure_backup_policy(&ctx.state.db, backup.project_id).await?;
     let mut tx = northstack::db::begin(&ctx.state.db).await?;
     let deleted = sqlx::query!(
         r#"DELETE FROM backups WHERE id = $1 AND pinned = false"#,
@@ -572,21 +622,15 @@ async fn delete_inner(
     .await?
     .rows_affected()
         > 0;
-    tx.commit().await?;
-
     if !deleted {
         return Err(RpcError::conflict(
             "backup is pinned or was already deleted",
         ));
     }
-
-    if let Some(ref key) = backup.s3_key
-        && let Ok(policy) = ensure_backup_policy(&ctx.state.db, backup.project_id).await
-        && let Ok(Some(s3)) = resolve_s3_storage_with_config(&policy, &ctx.state.config, false)
-        && let Err(err) = delete_backup_from_s3(&s3, key).await
-    {
-        tracing::warn!(key, error = %err, "failed deleting backup object from S3");
-    }
+    let s3_keys = Vec::from_iter(backup.s3_key);
+    queue_s3_deletes(&mut tx, &policy, s3_keys.clone()).await?;
+    tx.commit().await?;
+    delete_s3_objects_now(&ctx.state, &policy, s3_keys).await;
 
     let canonical_vault = ctx
         .state
@@ -640,38 +684,30 @@ pub async fn verify(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Verif
     } else {
         None
     };
-    let actual = if let Some(path) = local_path {
-        sha256_path(&path).await.map_err(map_kvist_err)?
-    } else if let Some(ref key) = backup.s3_key {
-        let policy = ensure_backup_policy(&ctx.state.db, backup.project_id).await?;
-        let s3 = resolve_s3_storage_with_config(&policy, &ctx.state.config, false)
-            .map_err(RpcError::bad_request)?
-            .ok_or_else(|| {
-                RpcError::not_found(format!(
-                    "backup archive '{}' not found locally and S3 storage is not configured",
-                    backup.name
-                ))
-            })?;
-        let staging_parent = ctx.state.kvistdb.data_dir().join(".tmp-verify");
-        sha256_backup_in_s3(&s3, key, &staging_parent)
-            .await
-            .map_err(RpcError::internal)?
-            .ok_or_else(|| {
-                RpcError::not_found(format!(
-                    "backup archive '{}' not found on disk or in S3",
-                    backup.name
-                ))
-            })?
-    } else {
-        return Err(RpcError::not_found(format!(
-            "backup archive '{}' not found on disk",
-            backup.name
-        )));
-    };
-    let valid = match backup.sha256.as_deref() {
-        Some(expected) if !expected.is_empty() => actual.eq_ignore_ascii_case(expected),
+    let is_valid = |digest: &str| match backup.sha256.as_deref() {
+        Some(expected) if !expected.is_empty() => digest.eq_ignore_ascii_case(expected),
         _ => true,
     };
+    let local = match local_path {
+        Some(path) => Some(sha256_path(&path).await.map_err(map_kvist_err)?),
+        None => None,
+    };
+    // A recovery takes the copy in S3 if the one here is damaged, so that is the one to check.
+    let actual = match (local, &backup.s3_key) {
+        (Some(digest), _) if is_valid(&digest) => digest,
+        (Some(digest), None) => digest,
+        (local, Some(key)) => match (sha256_in_s3(&ctx.state, &backup, key).await, local) {
+            (Ok(digest), _) | (Err(_), Some(digest)) => digest,
+            (Err(err), None) => return Err(err),
+        },
+        (None, None) => {
+            return Err(RpcError::not_found(format!(
+                "backup archive '{}' not found on disk",
+                backup.name
+            )));
+        }
+    };
+    let valid = is_valid(&actual);
 
     let now = Utc::now();
     if valid {
@@ -693,6 +729,33 @@ pub async fn verify(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Verif
         sha256: actual,
         verified_at: now,
     })
+}
+
+async fn sha256_in_s3(state: &AppState, backup: &Backup, key: &str) -> RpcResult<String> {
+    let s3 = s3_of(state, backup).await?;
+    let staging_parent = state.kvistdb.data_dir().join(".tmp-verify");
+    sha256_backup_in_s3(&s3, key, &staging_parent)
+        .await
+        .map_err(RpcError::internal)?
+        .ok_or_else(|| {
+            RpcError::not_found(format!(
+                "backup archive '{}' not found on disk or in S3",
+                backup.name
+            ))
+        })
+}
+
+/// The S3 storage of a backup that is not on this disk, or not intact.
+async fn s3_of(state: &AppState, backup: &Backup) -> RpcResult<Storage> {
+    let policy = ensure_backup_policy(&state.db, backup.project_id).await?;
+    resolve_s3_storage_with_config(&policy, &state.config, false)
+        .map_err(RpcError::bad_request)?
+        .ok_or_else(|| {
+            RpcError::not_found(format!(
+                "backup archive '{}' not found locally and S3 storage is not configured",
+                backup.name
+            ))
+        })
 }
 
 /// Test off-site S3 / R2 connectivity using the project's saved backup policy + env credentials.
@@ -768,7 +831,7 @@ async fn lock_for(state: &AppState, mode: RecoveryMode, project_id: Uuid) -> Opt
     }
 }
 
-/// The verified archive of a backup on this disk, downloaded from S3 if it is not there.
+/// The verified archive of a backup on this disk, downloaded from S3 if it is missing or damaged.
 async fn local_archive(state: AppState, backup: Backup) -> RpcResult<PathBuf> {
     // Always hydrate into the current `KVIST_DATA_DIR`'s canonical vault path so S3 disaster
     // recovery works seamlessly even when `KVIST_DATA_DIR` or working directory has changed.
@@ -776,80 +839,87 @@ async fn local_archive(state: AppState, backup: Backup) -> RpcResult<PathBuf> {
         .kvistdb
         .backup_vault_dir(&backup.project_id.to_string(), &backup.id.to_string());
     let recorded_path = PathBuf::from(&backup.archive_path);
-    let path = if canonical_vault.exists() {
-        if let Some(ref expected) = backup.sha256 {
-            verify_backup_sha256(&canonical_vault, expected)
+    let local = [canonical_vault.clone(), recorded_path]
+        .into_iter()
+        .find(|path| path.exists());
+    let mut damaged = None;
+    if let Some(path) = local {
+        let verified = match &backup.sha256 {
+            Some(expected) => verify_backup_sha256(&path, expected).await,
+            None => Ok(()),
+        };
+        match verified {
+            Ok(()) => return Ok(path),
+            Err(err) => damaged = Some(map_kvist_err(err)),
+        }
+    }
+    match (&backup.s3_key, damaged) {
+        (Some(key), None) => download_archive(&state, &backup, key, canonical_vault).await,
+        (Some(key), Some(damaged)) => {
+            tracing::warn!(backup = %backup.name, "local backup archive is damaged, trying S3");
+            download_archive(&state, &backup, key, canonical_vault)
                 .await
-                .map_err(map_kvist_err)?;
+                .map_err(|err| {
+                    tracing::warn!(backup = %backup.name, error = %err, "no intact copy in S3");
+                    damaged
+                })
         }
-        canonical_vault
-    } else if recorded_path.exists() {
-        if let Some(ref expected) = backup.sha256 {
-            verify_backup_sha256(&recorded_path, expected)
-                .await
-                .map_err(map_kvist_err)?;
-        }
-        recorded_path
-    } else if let Some(ref key) = backup.s3_key {
-        let policy = ensure_backup_policy(&state.db, backup.project_id).await?;
-        let s3 = resolve_s3_storage_with_config(&policy, &state.config, false)
-            .map_err(RpcError::bad_request)?
-            .ok_or_else(|| {
-                RpcError::not_found(format!(
-                    "backup archive '{}' not found locally and S3 storage is not configured",
-                    backup.name
-                ))
-            })?;
-        let hydrated = hydrate_backup_from_s3(&s3, key, &canonical_vault, backup.sha256.as_deref())
-            .await
-            .map_err(|err| {
-                if let Some(mismatch) = err.downcast_ref::<S3ChecksumMismatchError>() {
-                    RpcError::conflict(mismatch.0.clone())
-                } else {
-                    RpcError::internal(err)
-                }
-            })?;
-        if !hydrated {
-            return Err(RpcError::not_found(format!(
-                "backup archive '{}' not found on disk or in S3 (key '{}')",
-                backup.name, key
-            )));
-        }
-        let canonical_str = canonical_vault.to_string_lossy().to_string();
-        if canonical_str != backup.archive_path {
-            let _ = sqlx::query!(
-                r#"UPDATE backups SET archive_path = $1 WHERE id = $2"#,
-                canonical_str,
-                backup.id
-            )
-            .execute(&state.db)
-            .await;
-        }
-        // Nothing else would remove these files if the project was deleted meanwhile.
-        let project = sqlx::query_scalar!(
-            r#"SELECT id FROM projects WHERE id = $1"#,
-            backup.project_id
-        )
-        .fetch_optional(&state.db)
-        .await?;
-        if project.is_none() {
-            let _ = tokio::fs::remove_dir_all(&canonical_vault).await;
-            return Err(RpcError::not_found("project not found"));
-        }
-        tracing::info!(
-            backup = %backup.name,
-            key = %key,
-            path = %canonical_vault.display(),
-            "hydrated missing local backup archive from S3"
-        );
-        canonical_vault
-    } else {
-        return Err(RpcError::not_found(format!(
+        (None, Some(damaged)) => Err(damaged),
+        (None, None) => Err(RpcError::not_found(format!(
             "backup archive '{}' not found on disk",
             backup.name
+        ))),
+    }
+}
+
+async fn download_archive(
+    state: &AppState,
+    backup: &Backup,
+    key: &str,
+    canonical_vault: PathBuf,
+) -> RpcResult<PathBuf> {
+    let s3 = s3_of(state, backup).await?;
+    let hydrated = hydrate_backup_from_s3(&s3, key, &canonical_vault, backup.sha256.as_deref())
+        .await
+        .map_err(|err| {
+            if let Some(mismatch) = err.downcast_ref::<S3ChecksumMismatchError>() {
+                RpcError::conflict(mismatch.0.clone())
+            } else {
+                RpcError::internal(err)
+            }
+        })?;
+    if !hydrated {
+        return Err(RpcError::not_found(format!(
+            "backup archive '{}' not found on disk or in S3 (key '{}')",
+            backup.name, key
         )));
-    };
-    Ok(path)
+    }
+    let canonical_str = canonical_vault.to_string_lossy().to_string();
+    if canonical_str != backup.archive_path {
+        let _ = sqlx::query!(
+            r#"UPDATE backups SET archive_path = $1 WHERE id = $2"#,
+            canonical_str,
+            backup.id
+        )
+        .execute(&state.db)
+        .await;
+    }
+    // Nothing else would remove these files if the backup or its project was deleted meanwhile.
+    let exists = sqlx::query_as!(Backup, r#"SELECT * FROM backups WHERE id = $1"#, backup.id)
+        .fetch_optional(&state.db)
+        .await?
+        .is_some();
+    if !exists {
+        let _ = tokio::fs::remove_dir_all(&canonical_vault).await;
+        return Err(RpcError::not_found("backup not found"));
+    }
+    tracing::info!(
+        backup = %backup.name,
+        key = %key,
+        path = %canonical_vault.display(),
+        "hydrated local backup archive from S3"
+    );
+    Ok(canonical_vault)
 }
 
 async fn recover_from_backup_inner(

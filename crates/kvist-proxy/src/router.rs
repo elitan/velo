@@ -1,8 +1,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use dashmap::DashMap;
+use dashmap::{DashMap, Entry};
 use kvist_core::BranchLifecycleState;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -35,6 +36,29 @@ impl BranchRuntimeSlot {
     fn route_snapshot(&self) -> BranchRoute {
         self.route.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
+
+    fn touch(&self) {
+        let mut route = self.route.write().unwrap_or_else(|e| e.into_inner());
+        route.last_active_at = Utc::now();
+    }
+}
+
+/// A connection to a branch. It counts until this is dropped, also if the route is replaced.
+pub struct ConnGuard(Option<Arc<BranchRuntimeSlot>>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.0 {
+            // First, or the branch looks idle since its last connection *started*.
+            slot.touch();
+            slot.active_connections.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+pub enum ConnStart {
+    Counted(ConnGuard),
+    LimitReached,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,19 +122,22 @@ impl BranchRouteTable {
         let route_keys = route.route_keys.clone();
         let mut old_keys = Vec::new();
 
-        if let Some(existing) = self.slots.get(&branch_id) {
-            if let Ok(mut w) = existing.route.write() {
-                old_keys = std::mem::replace(&mut *w, route).route_keys;
+        // One step, or two callers could each add a slot, and connections count in the lost one.
+        match self.slots.entry(branch_id.clone()) {
+            Entry::Occupied(existing) => {
+                if let Ok(mut w) = existing.get().route.write() {
+                    old_keys = std::mem::replace(&mut *w, route).route_keys;
+                }
             }
-        } else {
-            let slot = Arc::new(BranchRuntimeSlot {
-                route: std::sync::RwLock::new(route),
-                active_connections: AtomicU32::new(0),
-                total_connections: AtomicU64::new(0),
-                wake_count: AtomicU64::new(0),
-                wake_lock: Arc::new(Mutex::new(())),
-            });
-            self.slots.insert(branch_id.clone(), slot);
+            Entry::Vacant(free) => {
+                free.insert(Arc::new(BranchRuntimeSlot {
+                    route: std::sync::RwLock::new(route),
+                    active_connections: AtomicU32::new(0),
+                    total_connections: AtomicU64::new(0),
+                    wake_count: AtomicU64::new(0),
+                    wake_lock: Arc::new(Mutex::new(())),
+                }));
+            }
         }
 
         self.move_keys(&branch_id, old_keys, route_keys);
@@ -216,39 +243,73 @@ impl BranchRouteTable {
     }
 
     /// Count a new connection, unless the branch has `limit` of them already.
-    pub fn try_conn_start(&self, branch_id: &str, limit: usize) -> bool {
-        if let Some(slot) = self.slots.get(branch_id) {
-            // Checked and counted in one step: connections arrive at the same time.
-            let counted =
-                slot.active_connections
-                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                        ((n as usize) < limit).then_some(n + 1)
-                    });
-            if counted.is_err() {
-                return false;
-            }
-            slot.total_connections.fetch_add(1, Ordering::Relaxed);
+    pub fn try_conn_start(&self, branch_id: &str, limit: usize) -> ConnStart {
+        let Some(slot) = self.slots.get(branch_id).map(|s| Arc::clone(&s)) else {
+            return ConnStart::Counted(ConnGuard(None));
+        };
+        // Checked and counted in one step: connections arrive at the same time.
+        let counted = slot
+            .active_connections
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                ((n as usize) < limit).then_some(n + 1)
+            });
+        if counted.is_err() {
+            return ConnStart::LimitReached;
         }
-        self.touch(branch_id);
-        true
-    }
-
-    pub fn mark_conn_end(&self, branch_id: &str) {
-        if let Some(slot) = self.slots.get(branch_id) {
-            let _ = slot
-                .active_connections
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                    Some(v.saturating_sub(1))
-                });
-        }
-        self.touch(branch_id);
+        slot.total_connections.fetch_add(1, Ordering::Relaxed);
+        slot.touch();
+        ConnStart::Counted(ConnGuard(Some(slot)))
     }
 
     pub fn touch(&self, branch_id: &str) {
-        if let Some(existing) = self.slots.get(branch_id)
-            && let Ok(mut w) = existing.route.write()
-        {
-            w.last_active_at = Utc::now();
+        if let Some(existing) = self.slots.get(branch_id) {
+            existing.touch();
+        }
+    }
+
+    /// Say that a branch is `parked` (frozen or stopped) before it is, if nobody used it for
+    /// `idle_for`. Returns the state it had. The caller holds the wake lock.
+    ///
+    /// A connection counts first and looks at the state second. So either it is seen here, or it
+    /// sees that it has to wait for the wake lock and start the branch again.
+    pub(crate) fn park_if_idle(
+        &self,
+        branch_id: &str,
+        idle_for: Duration,
+        parked: BranchLifecycleState,
+    ) -> Option<BranchLifecycleState> {
+        use BranchLifecycleState::{Frozen, Running};
+        let slot = self.slots.get(branch_id).map(|s| Arc::clone(&s))?;
+        let before = {
+            let mut route = slot.route.write().unwrap_or_else(|e| e.into_inner());
+            let idle = (Utc::now() - route.last_active_at).to_std();
+            let from = route.state;
+            let can_park = from == Running || (from == Frozen && parked != Frozen);
+            if !can_park || !idle.is_ok_and(|idle| idle >= idle_for) {
+                return None;
+            }
+            route.state = parked;
+            from
+        };
+        if slot.active_connections.load(Ordering::SeqCst) > 0 {
+            self.unpark(branch_id, parked, before);
+            return None;
+        }
+        Some(before)
+    }
+
+    /// Undo [`Self::park_if_idle`], unless somebody else changed the state since.
+    pub(crate) fn unpark(
+        &self,
+        branch_id: &str,
+        parked: BranchLifecycleState,
+        before: BranchLifecycleState,
+    ) {
+        if let Some(slot) = self.slots.get(branch_id) {
+            let mut route = slot.route.write().unwrap_or_else(|e| e.into_inner());
+            if route.state == parked {
+                route.state = before;
+            }
         }
     }
 
@@ -330,21 +391,78 @@ mod tests {
         table.upsert(route("1", &["b"]));
         for _ in 0..50 {
             let barrier = std::sync::Barrier::new(4);
-            let started: usize = std::thread::scope(|s| {
+            let started: Vec<ConnGuard> = std::thread::scope(|s| {
                 let burst: Vec<_> = (0..4)
                     .map(|_| {
                         s.spawn(|| {
                             barrier.wait();
-                            (0..5).filter(|_| table.try_conn_start("1", 7)).count()
+                            (0..5).filter_map(|_| start(&table, 7)).collect::<Vec<_>>()
                         })
                     })
                     .collect();
-                burst.into_iter().map(|t| t.join().unwrap()).sum()
+                burst.into_iter().flat_map(|t| t.join().unwrap()).collect()
             });
-            assert_eq!(started, 7);
+            assert_eq!(started.len(), 7);
             assert_eq!(table.active_connections("1"), 7);
-            (0..7).for_each(|_| table.mark_conn_end("1"));
+            drop(started);
         }
         assert_eq!(table.active_connections("1"), 0);
+    }
+    fn start(table: &BranchRouteTable, limit: usize) -> Option<ConnGuard> {
+        match table.try_conn_start("1", limit) {
+            ConnStart::Counted(guard) => Some(guard),
+            ConnStart::LimitReached => None,
+        }
+    }
+
+    #[test]
+    fn adding_a_route_twice_at_once_loses_no_connection() {
+        for _ in 0..200 {
+            let table = BranchRouteTable::new();
+            let barrier = std::sync::Barrier::new(4);
+            let started: Vec<_> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..4)
+                    .map(|_| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            table.upsert(route("1", &["b"]));
+                            start(&table, 9)
+                        })
+                    })
+                    .collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(table.active_connections("1"), 4);
+            drop(started);
+            assert_eq!(table.active_connections("1"), 0);
+        }
+    }
+
+    #[test]
+    fn only_an_idle_branch_is_parked() {
+        use BranchLifecycleState::{Frozen, Running, Stopped};
+        let table = BranchRouteTable::new();
+        table.upsert(route("1", &["b"]));
+        let state = || table.get_by_id("1").unwrap().state;
+        let hour = Duration::from_secs(3600);
+        assert_eq!(table.park_if_idle("1", hour, Stopped), None);
+
+        let used = start(&table, 1).unwrap();
+        assert_eq!(table.park_if_idle("1", Duration::ZERO, Stopped), None);
+        assert_eq!(state(), Running, "as it was");
+        drop(used);
+
+        let zero = Duration::ZERO;
+        assert_eq!(table.park_if_idle("1", zero, Frozen), Some(Running));
+        assert_eq!(table.park_if_idle("1", zero, Frozen), None);
+        assert_eq!(table.park_if_idle("1", zero, Stopped), Some(Frozen));
+        assert_eq!(table.park_if_idle("1", zero, Stopped), None);
+        table.unpark("1", Stopped, Frozen);
+        assert_eq!(state(), Frozen);
+        // Somebody started it in the meantime.
+        table.mark_running("1", None);
+        table.unpark("1", Stopped, Frozen);
+        assert_eq!(state(), Running);
+        assert_eq!(table.park_if_idle("2", zero, Stopped), None);
     }
 }
