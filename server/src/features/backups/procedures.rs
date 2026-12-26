@@ -245,16 +245,10 @@ pub async fn status(
     let oldest_commit_at = ctx
         .state
         .kvistdb
-        .commit_dag(&input.project_id.to_string())
+        .oldest_commit_ms(&input.project_id.to_string())
         .ok()
-        .and_then(|(commits, _)| {
-            commits
-                .into_iter()
-                .filter(|c| c.timestamp_ms > 0)
-                .map(|c| c.timestamp_ms)
-                .min()
-                .and_then(|ms| DateTime::<Utc>::from_timestamp_millis(ms as i64))
-        });
+        .flatten()
+        .and_then(|ms| DateTime::<Utc>::from_timestamp_millis(ms as i64));
 
     let pitr_earliest_at = if pitr_enabled {
         oldest_commit_at.map(|ts| ts.max(policy_floor))

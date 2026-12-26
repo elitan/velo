@@ -181,6 +181,105 @@ fn merge_base_is_the_latest_common_ancestor() {
     assert_eq!(store.get("main", b"k").unwrap().unwrap(), b"newest");
 }
 
+/// Merges in both directions, reset, snapshot restore, branches from the past: the merge base must
+/// be the newest shared commit, also when recovery repeats all of it from the WAL.
+#[test]
+fn merge_bases_follow_every_way_to_move_a_branch_and_survive_recovery() {
+    let clock = Arc::new(SimClock::new(1_000));
+    let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+    let open = || {
+        let config = StoreConfig::default();
+        KvistStore::open_with_io(data.clone(), wal.clone(), clock.clone(), config).unwrap()
+    };
+    let store = open();
+    let put = |branch: &str, key: &str| {
+        clock.advance(10);
+        store.put(branch, key, "1").unwrap()
+    };
+    let merge = |from: &str, to: &str| {
+        let how = MergeStrategy::AbortOnConflict;
+        store.merge_branch(from, to, how).unwrap().new_commit
+    };
+    let base = |a: &str, b: &str| store.merge_base(a, b).unwrap();
+
+    let fork = put("main", "a");
+    store.create_branch("feat", "main").unwrap();
+    let feat = put("feat", "b");
+    let feat_ms = clock.now_ms();
+    let main = put("main", "c");
+    assert_eq!(base("feat", "main"), fork);
+    let into_main = merge("feat", "main");
+    assert_eq!(base("feat", "main"), feat);
+    merge("main", "feat");
+    assert_eq!(base("feat", "main"), into_main);
+    put("feat", "d");
+    put("main", "e");
+    assert_eq!(base("feat", "main"), into_main);
+
+    store
+        .create_branch_at_time("past", "feat", feat_ms)
+        .unwrap();
+    assert_eq!(base("past", "main"), feat);
+    assert_eq!(base("past", "feat"), feat);
+    store.create_snapshot("snap", "main").unwrap();
+    store.reset_branch("main", main).unwrap();
+    assert_eq!(base("feat", "main"), main);
+    assert_eq!(base("past", "main"), fork);
+    put("main", "f");
+    assert_eq!(base("feat", "main"), main);
+    store.restore_snapshot("snap", "main").unwrap();
+    assert_eq!(base("feat", "main"), into_main);
+    merge("past", "main"); // nothing new
+    // An undone merge does not count as merged: merging again brings everything back.
+    store.create_snapshot("unmerged", "main").unwrap();
+    merge("feat", "main");
+    let merged = dump(&store, "main");
+    assert_eq!(base("feat", "main"), store.branch_head("feat").unwrap());
+    store.restore_snapshot("unmerged", "main").unwrap();
+    assert_ne!(dump(&store, "main"), merged);
+    assert_eq!(base("feat", "main"), into_main);
+    let last = merge("feat", "main");
+    assert_eq!(dump(&store, "main"), merged);
+    assert_eq!(base("feat", "main"), store.branch_head("feat").unwrap());
+
+    // A backup restored in place keeps the history; one restored as a new branch has none.
+    let publish = |to: &str, new: bool| {
+        store
+            .publish_branch_root(to, None, "past", new, !new, "restore")
+            .unwrap()
+    };
+    let feat_head = store.branch_head("feat").unwrap();
+    publish("main", false);
+    assert_eq!(base("feat", "main"), feat_head);
+    let last = last.max(publish("restored", true));
+    put("restored", "r");
+    let how = MergeStrategy::SourceWins;
+    for (from, to) in [("restored", "main"), ("main", "restored")] {
+        for res in [
+            store.merge_base(from, to).map(|_| ()),
+            store.merge_branch(from, to, how).map(|_| ()),
+        ] {
+            assert!(matches!(res, Err(StoreError::NoCommonAncestor(..))));
+        }
+    }
+    store.create_branch("child", "restored").unwrap();
+    let restored = put("restored", "s");
+    put("child", "t");
+    merge("restored", "child");
+    assert_eq!(base("child", "restored"), restored);
+
+    let names = ["main", "feat", "past", "restored", "child"];
+    let state = |s: &KvistStore| {
+        let bases = names.map(|a| names.map(|b| s.merge_base(a, b).ok()));
+        (names.map(|b| dump(s, b)), bases)
+    };
+    let before = state(&store);
+    drop(store);
+    let store = open();
+    assert_eq!(state(&store), before);
+    assert!(store.put("past", "g", "1").unwrap() > last);
+}
+
 /// Disk whose `sync` can be made to fail once.
 struct FlakyIo {
     inner: SimIo,

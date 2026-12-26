@@ -306,6 +306,13 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
             }
             // 92..97: CRASH + TORN WRITE + FULL RECOVERY!
             92..97 => {
+                let merge_bases = |store: &KvistStore| -> Vec<_> {
+                    (branch_names.iter())
+                        .flat_map(|a| branch_names.iter().map(move |b| (a, b)))
+                        .map(|(a, b)| store.merge_base(a, b).unwrap())
+                        .collect()
+                };
+                let bases_before = merge_bases(&store);
                 // Inject simulated power loss with torn un-synced writes on BOTH data & WAL!
                 data_io.simulate_crash(&mut rng);
                 wal_io.simulate_crash(&mut rng);
@@ -321,6 +328,18 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
                 report.crashes_survived += 1;
                 if step < AUDIT_ALWAYS || report.crashes_survived.is_multiple_of(20) {
                     audit(&store, &format!("seed={seed} step={step}: post-crash"));
+                }
+                assert_eq!(
+                    bases_before,
+                    merge_bases(&store),
+                    "seed={seed} step={step}: recovery moved a merge base"
+                );
+                // What `DagState::find_lca` relies on.
+                for c in store.latest_commits(usize::MAX) {
+                    assert!(
+                        c.parent.max(c.second_parent) < Some(c.id),
+                        "seed={seed} step={step}: parent is not older: {c:?}"
+                    );
                 }
 
                 // Verify EVERY single committed branch and snapshot survived intact!

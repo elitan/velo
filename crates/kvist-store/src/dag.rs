@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -120,6 +120,10 @@ impl DagState {
         message: String,
     ) -> CommitId {
         let id = CommitId(self.next_commit_id);
+        debug_assert!(
+            parent.max(second_parent) < Some(id),
+            "parents must be older than the commit: find_lca relies on it"
+        );
         self.next_commit_id += 1;
         self.commits.insert(
             id.0,
@@ -156,16 +160,41 @@ impl DagState {
         self.undone.get(&node.id).copied().or(node.parent)
     }
 
-    /// Find the Lowest Common Ancestor (LCA) of two commits in the Commit DAG.
+    /// Find the Lowest Common Ancestor (LCA) of two commits in the Commit DAG: of all commits that
+    /// both descend from, the one with the largest id.
+    ///
+    /// WAL replay repeats merges with this function, so its choice must never change.
     pub fn find_lca(&self, a: CommitId, b: CommitId) -> Result<CommitId> {
-        // Commit ids only grow along parent links, so the largest shared id is a lowest common
-        // ancestor. (Shortest-path would pick ancient commits reached through merge shortcuts.)
-        let anc_a = self.ancestors([a]);
-        self.ancestors([b])
-            .into_iter()
-            .filter(|c| anc_a.contains(c))
-            .max()
+        self.walk_to_lca(a, b)
+            .0
             .ok_or(StoreError::NoCommonAncestor(a.0, b.0))
+    }
+
+    /// The LCA, and how many commits it took to find it.
+    ///
+    /// Commit ids only grow along parent links. So walking both histories together, largest id
+    /// first, sees every descendant of a commit before the commit itself, and the first one
+    /// reached from both sides is the largest shared one. Nothing older than it is looked at.
+    fn walk_to_lca(&self, a: CommitId, b: CommitId) -> (Option<CommitId>, usize) {
+        const BOTH: u8 = 0b11;
+        let mut queue = BinaryHeap::from([(a, 0b01), (b, 0b10)]);
+        let mut visited = 0;
+        while let Some((id, mut from)) = queue.pop() {
+            // A commit is queued once for every child: join them, so that it is visited once.
+            while let Some(&(_, side)) = queue.peek().filter(|(next, _)| *next == id) {
+                from |= side;
+                queue.pop();
+            }
+            visited += 1;
+            if from == BOTH {
+                return (Some(id), visited);
+            }
+            if let Some(node) = self.commits.get(&id.0) {
+                let parents = [node.parent, node.second_parent].into_iter().flatten();
+                queue.extend(parents.map(|p| (p, from)));
+            }
+        }
+        (None, visited)
     }
 
     /// Zero-replay PITR: find the newest commit on `branch`'s lineage with `timestamp_ms <= target_ms`.
@@ -537,6 +566,192 @@ mod tests {
         // Without history_floor_ms or next_implicit_rowid (16 trailing bytes).
         let old = DagState::decode(&bytes[..bytes.len() - 16]).unwrap();
         assert_eq!((old.history_floor_ms, old.free_pages), (0, vec![7, 9]));
+    }
+
+    /// What `find_lca` did before it stopped early: collect both histories, take the largest
+    /// shared id.
+    fn lca_by_full_walk(dag: &DagState, a: CommitId, b: CommitId) -> Option<CommitId> {
+        let of_a = dag.ancestors([a]);
+        let of_b = dag.ancestors([b]);
+        of_a.intersection(&of_b).max().copied()
+    }
+
+    fn assert_same_lca(dag: &DagState, a: CommitId, b: CommitId, what: &str) {
+        let expected = lca_by_full_walk(dag, a, b);
+        for (a, b) in [(a, b), (b, a)] {
+            assert_eq!(dag.find_lca(a, b).ok(), expected, "{what}: {a:?} {b:?}");
+        }
+    }
+
+    fn assert_parents_are_older(dag: &DagState, what: &str) {
+        for c in dag.commits.values() {
+            assert!(c.parent.max(c.second_parent) < Some(c.id), "{what}: {c:?}");
+        }
+    }
+
+    /// Commits, branches from old commits, merges both ways (so also criss-cross), resets,
+    /// restores, deletes, backups without any history, pruning, garbage collection and restarts.
+    #[test]
+    fn lca_is_the_same_as_with_a_full_walk_on_random_histories() {
+        use rand::{Rng, SeedableRng, rngs::StdRng, seq::IteratorRandom};
+        let (mut pairs, mut criss_cross, mut unrelated) = (0, 0, 0);
+        for seed in 0..300 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut dag = DagState::initial(0);
+            let mut names = 0;
+            for t in 1..rng.random_range(20..250) {
+                let what = format!("seed {seed} step {t}");
+                let any_commit = CommitId(*dag.commits.keys().choose(&mut rng).unwrap());
+                let mut pick = || dag.branches.values().choose(&mut rng).unwrap().clone();
+                let (x, y) = (pick(), pick());
+                let new_head = match rng.random_range(0..100) {
+                    0..42 => Some(dag.add_commit(Some(x.head), None, 0, t, String::new())),
+                    42..43 => Some(dag.add_commit(None, None, 0, t, String::new())),
+                    43..45 => {
+                        names += 1;
+                        let name = format!("b{names}");
+                        let branch = BranchInfo {
+                            name: name.clone(),
+                            head: dag.add_commit(None, None, 0, t, String::new()),
+                            ..x.clone()
+                        };
+                        dag.branches.insert(name, branch);
+                        None
+                    }
+                    // Also merges that change nothing, or a branch with itself.
+                    45..75 => Some(dag.add_commit(Some(x.head), Some(y.head), 0, t, String::new())),
+                    75..78 => Some(any_commit),
+                    78..82 => {
+                        let restored = dag.add_restore(&x.name, any_commit, t, String::new());
+                        Some(restored.unwrap())
+                    }
+                    82..92 => {
+                        names += 1;
+                        let name = format!("b{names}");
+                        let branch = BranchInfo {
+                            name: name.clone(),
+                            head: any_commit,
+                            ..x.clone()
+                        };
+                        dag.branches.insert(name, branch);
+                        None
+                    }
+                    92..94 => {
+                        if x.name != "main" {
+                            dag.branches.remove(&x.name);
+                        }
+                        None
+                    }
+                    94..97 => {
+                        let heads: Vec<CommitId> = dag.branches.values().map(|b| b.head).collect();
+                        let bases = |dag: &DagState| -> Vec<Option<CommitId>> {
+                            (heads.iter().flat_map(|a| heads.iter().map(move |b| (a, b))))
+                                .map(|(a, b)| dag.find_lca(*a, *b).ok())
+                                .collect()
+                        };
+                        let before = bases(&dag);
+                        dag.prune_history(rng.random_range(0..=t), &[any_commit]);
+                        assert_eq!(before, bases(&dag), "{what}: pruning moved a merge base");
+                        None
+                    }
+                    97..98 => {
+                        let live = dag.reachable_commits(&[]);
+                        dag.commits.retain(|id, _| live.contains(&CommitId(*id)));
+                        None
+                    }
+                    _ => {
+                        dag = DagState::decode(&dag.encode()).unwrap();
+                        None
+                    }
+                };
+                if let Some(head) = new_head {
+                    dag.branches.get_mut(&x.name).unwrap().head = head;
+                }
+                assert_parents_are_older(&dag, &what);
+                assert_same_lca(&dag, x.head, y.head, &what);
+            }
+
+            let what = format!("seed {seed}");
+            let ids: Vec<CommitId> = dag.commits.keys().map(|id| CommitId(*id)).collect();
+            for _ in 0..100 {
+                let a = *ids.iter().choose(&mut rng).unwrap();
+                let b = *ids.iter().choose(&mut rng).unwrap();
+                assert_same_lca(&dag, a, b, &what);
+                pairs += 1;
+                // Several lowest common ancestors: shared commits no other shared one descends from.
+                let shared = &dag.ancestors([a]) & &dag.ancestors([b]);
+                let older = dag.ancestors(shared.iter().flat_map(|c| {
+                    let node = &dag.commits[&c.0];
+                    [node.parent, node.second_parent].into_iter().flatten()
+                }));
+                criss_cross += usize::from((&shared - &older).len() > 1);
+                unrelated += usize::from(shared.is_empty());
+            }
+            // Dangling parents, which the store never makes.
+            for _ in 0..ids.len() / 5 {
+                let gone = ids.iter().choose(&mut rng).unwrap();
+                dag.commits.remove(&gone.0);
+            }
+            for _ in 0..100 {
+                let a = *ids.iter().choose(&mut rng).unwrap();
+                let b = *ids.iter().choose(&mut rng).unwrap();
+                assert_same_lca(&dag, a, b, &what);
+            }
+        }
+        assert!(criss_cross > pairs / 50, "{criss_cross} of {pairs}");
+        assert!(unrelated > pairs / 50, "{unrelated} of {pairs}");
+    }
+
+    #[test]
+    fn lca_of_criss_cross_merges_is_the_newest_candidate() {
+        let mut dag = DagState::initial(0);
+        let mut commit = |p, q: Option<CommitId>| dag.add_commit(Some(p), q, 0, 1, String::new());
+        let a = commit(CommitId(1), None);
+        let b = commit(CommitId(1), None);
+        let a_with_b = commit(a, Some(b));
+        let b_with_a = commit(b, Some(a));
+        // `a` and `b` are both lowest common ancestors.
+        assert_eq!(dag.find_lca(a_with_b, b_with_a).unwrap(), b);
+        assert_eq!(dag.find_lca(b_with_a, a_with_b).unwrap(), b);
+        assert_eq!(dag.find_lca(a_with_b, a).unwrap(), a);
+        assert_eq!(dag.find_lca(a, a).unwrap(), a);
+    }
+
+    #[test]
+    fn lca_visits_only_commits_since_the_fork() {
+        for history in [10, 1_000, 100_000] {
+            let mut dag = DagState::initial(0);
+            let grow = |dag: &mut DagState, mut head, n| {
+                for _ in 0..n {
+                    head = dag.add_commit(Some(head), None, 0, 1, String::new());
+                }
+                head
+            };
+            let fork = grow(&mut dag, CommitId(1), history);
+            assert_eq!(dag.walk_to_lca(fork, fork), (Some(fork), 1));
+            let main = grow(&mut dag, fork, 5);
+            let agent = grow(&mut dag, fork, 3);
+            assert_eq!(dag.walk_to_lca(main, agent), (Some(fork), 9));
+            // After a merge, only what is newer than the merged commit counts.
+            let merged = dag.add_commit(Some(main), Some(agent), 0, 1, String::new());
+            let main = grow(&mut dag, merged, 2);
+            let next = grow(&mut dag, agent, 2);
+            let (lca, visited) = dag.walk_to_lca(main, next);
+            assert_eq!(lca, Some(agent));
+            assert_eq!(visited, 2 + 2 + 1 + 1);
+        }
+
+        // Every commit has two children and two parents: visiting per path would never end.
+        let mut dag = DagState::initial(0);
+        let (mut a, mut b) = (CommitId(1), CommitId(1));
+        for _ in 0..1_000 {
+            let next = dag.add_commit(Some(a), Some(b), 0, 1, String::new());
+            b = dag.add_commit(Some(b), Some(a), 0, 1, String::new());
+            a = next;
+        }
+        let other = dag.add_commit(Some(CommitId(1)), None, 0, 1, String::new());
+        assert_eq!(dag.walk_to_lca(a, other).0, Some(CommitId(1)));
+        assert!(dag.walk_to_lca(a, other).1 <= dag.commits.len());
     }
 
     #[test]
