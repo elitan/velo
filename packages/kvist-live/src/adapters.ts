@@ -30,6 +30,8 @@ export interface TransactionRunner<TTx> {
   ): Promise<{ result: T; commitId: number | null }>;
   /** Run a standalone raw SQL query (such as `kvist_unregister_read_set`). */
   execRaw(sql: string, params?: unknown[]): Promise<RawQueryRow[]>;
+  /** Size of the connection pool. If it is missing, a page loads one live query at a time. */
+  readonly maxConnections?: number;
   /** Close the connections. Called only on runners the engine got from `connect`. */
   close?(): Promise<void>;
 }
@@ -59,6 +61,17 @@ export interface KyselyLike<TTrx extends KyselyTrxLike = KyselyTrxLike> {
   destroy?(): Promise<void>;
 }
 
+export interface PoolOptions {
+  /** The `max` of the connection pool, so that a page can load live queries in parallel. */
+  maxConnections?: number;
+}
+
+/** The pool size, from a `pg.Pool` or a `postgres` client. */
+function sizeOf(pool: unknown): number | undefined {
+  const max = (pool as { options?: { max?: unknown } } | null | undefined)?.options?.max;
+  return typeof max === "number" ? max : undefined;
+}
+
 function makeCompiledRaw(sql: string, parameters: readonly unknown[] = []): KyselyCompiledRaw {
   return {
     sql,
@@ -71,11 +84,14 @@ function makeCompiledRaw(sql: string, parameters: readonly unknown[] = []): Kyse
 /**
  * First-class adapter for **Kysely** (`Kysely<Database>`).
  * Passes the real typed `Transaction<Database>` directly to every live query handler!
+ * Kysely hides its pool, so pass `{ maxConnections: pool.options.max }` for parallel page loads.
  */
 export function kyselyAdapter<TTrx extends KyselyTrxLike>(
   db: KyselyLike<TTrx>,
+  { maxConnections }: PoolOptions = {},
 ): TransactionRunner<TTrx> {
   return {
+    maxConnections,
     runInTransaction<T>(fn: (ctx: TransactionContext<TTrx>) => Promise<T>): Promise<T> {
       return db.transaction().execute(async (trx) => {
         return fn({
@@ -99,6 +115,8 @@ export function kyselyAdapter<TTrx extends KyselyTrxLike>(
  * Minimal structural type matching **Drizzle ORM** (`drizzle(pool)` with `node-postgres`).
  */
 export interface DrizzleLike<TTx = unknown> {
+  /** The pool or client that Drizzle was made with. */
+  readonly $client?: unknown;
   transaction<T>(callback: (tx: TTx) => Promise<T>): Promise<T>;
   execute(query: unknown): Promise<{ rows: RawQueryRow[] } | RawQueryRow[]>;
 }
@@ -116,11 +134,13 @@ export function drizzleAdapter<TTx extends DrizzleTxLike>(
   db: DrizzleLike<TTx>,
   buildRaw: (sqlText: string, params: unknown[]) => unknown,
   close?: () => Promise<void>,
+  { maxConnections = sizeOf(db.$client) }: PoolOptions = {},
 ): TransactionRunner<TTx> {
   const unwrap = (res: { rows: RawQueryRow[] } | RawQueryRow[]): RawQueryRow[] =>
     Array.isArray(res) ? res : res.rows;
 
   return {
+    maxConnections,
     runInTransaction<T>(fn: (ctx: TransactionContext<TTx>) => Promise<T>): Promise<T> {
       return db.transaction(async (tx) => {
         return fn({
@@ -161,6 +181,7 @@ export function surviveLostConnections(pool: Pool): Pool {
 export function pgPoolAdapter(pool: Pool): TransactionRunner<PoolClient> {
   surviveLostConnections(pool);
   return {
+    maxConnections: sizeOf(pool),
     async runInTransaction<T>(fn: (ctx: TransactionContext<PoolClient>) => Promise<T>): Promise<T> {
       const client = await pool.connect();
       try {
