@@ -13,6 +13,7 @@ use crate::db::{
     Branch, BranchCloneStrategy, BranchEventType, BranchStatus, Project, ProjectWalLevel,
 };
 use crate::errors::map_kvist_err;
+use crate::features::backups::delete_s3_objects;
 use crate::lifecycle::{change_project, finish};
 use crate::ops::{
     build_branch_route, build_connection_info, is_default_project, listed_password,
@@ -557,25 +558,15 @@ async fn delete_project_locked(
 /// Can take long with S3, so nothing else waits for it.
 async fn delete_backup_files(state: &AppState, deleted: &DeletedProject) {
     let project = &deleted.project;
-    let s3_storage = (deleted.backup_policy)
-        .as_ref()
-        .filter(|p| p.s3_bucket.as_deref().is_some_and(|s| !s.trim().is_empty()))
-        .and_then(|p| {
-            crate::features::backups::s3::resolve_s3_storage_with_config(p, &state.config, false)
-                .ok()
-                .flatten()
-        });
-    for (archive_path, s3_key) in &deleted.backups {
-        if let (Some(s3), Some(key)) = (&s3_storage, s3_key.as_deref())
-            && let Err(err) = crate::features::backups::s3::delete_backup_from_s3(s3, key).await
-        {
-            tracing::warn!(
-                project = %project.slug,
-                key = %key,
-                error = %err,
-                "failed deleting S3 backup object during project deletion"
-            );
-        }
+    if let Some(policy) = &deleted.backup_policy {
+        let keys = deleted
+            .backups
+            .iter()
+            .filter_map(|(_, key)| key.clone())
+            .collect();
+        delete_s3_objects(state, policy, keys).await;
+    }
+    for (archive_path, _) in &deleted.backups {
         let _ = tokio::fs::remove_file(archive_path).await;
         let _ = tokio::fs::remove_dir_all(archive_path).await;
     }

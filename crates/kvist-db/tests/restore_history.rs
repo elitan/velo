@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kvist_db::{KvistDbManager, MergeStrategy, Session, StoreConfig};
+use kvist_db::{
+    KvistDbManager, LocalObjectStore, MergeStrategy, ObjectStore, Session, StoreConfig,
+};
 use kvist_store::{KvistStore, SimClock, SimIo, StoreError};
 
 const P: &str = "p";
@@ -215,4 +217,116 @@ fn restoring_another_branch_counts_as_a_merge() {
     drop((session, store));
     let store = KvistStore::open(dir.path(), StoreConfig::default()).unwrap();
     assert_eq!(ids(&store, "main"), "1 2 3");
+}
+
+/// Backups while others write and branch. The snapshot and the archive of one must have the same
+/// content, and that must be one consistent state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_under_load_is_one_state() {
+    const WRITERS: i64 = 3;
+    const BACKUPS: usize = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = KvistDbManager::new(dir.path()).unwrap();
+    mgr.create_root_branch(P, "main").await.unwrap();
+    let store = mgr.get_or_open_store(P).unwrap();
+    run(
+        &store,
+        "main",
+        "CREATE SEQUENCE s;
+         CREATE TABLE t (id INT PRIMARY KEY, n INT NOT NULL);
+         CREATE TABLE moves (id INT PRIMARY KEY DEFAULT nextval('s'), who INT);
+         CREATE INDEX t_n ON t (n);
+         INSERT INTO t SELECT i, 100 FROM generate_series(0, 9) AS i",
+    );
+    std::thread::scope(|scope| {
+        for w in 0..WRITERS {
+            let store = &store;
+            scope.spawn(move || {
+                let mut session = Session::new(store.clone(), "main");
+                for i in 0..150 {
+                    let (from, to) = ((i + w) % 10, (i * 3 + w + 1) % 10);
+                    // Conflicts with the other writers are fine.
+                    let _ = session.execute_sql(&format!(
+                        "BEGIN; UPDATE t SET n = n - 1 WHERE id = {from};
+                         UPDATE t SET n = n + 1 WHERE id = {to};
+                         INSERT INTO moves (who) VALUES ({w}); COMMIT"
+                    ));
+                    let _ = session.execute_sql("ROLLBACK");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+        }
+        scope.spawn(|| {
+            for i in 0..50 {
+                let name = format!("side{i}");
+                store.create_branch(&name, "main").unwrap();
+                run(&store, &name, "DELETE FROM t WHERE id < 5");
+                store.delete_branch(&name).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        for i in 0..BACKUPS {
+            std::thread::sleep(Duration::from_millis(20));
+            mgr.create_backup(P, "main", &format!("b{i}")).unwrap();
+        }
+    });
+
+    let before = store.list_branches().len();
+    for i in 0..BACKUPS {
+        let (id, from_snapshot, from_archive) = (format!("b{i}"), format!("s{i}"), format!("a{i}"));
+        mgr.restore_backup_to_new_branch(P, &id, &from_snapshot, &from_snapshot)
+            .await
+            .unwrap();
+        mgr.delete_snapshot(P, &format!("_bk_{id}")).unwrap();
+        mgr.restore_backup_to_new_branch(P, &id, &from_archive, &from_archive)
+            .await
+            .unwrap();
+        let (diff, _) = store.diff_branches(&from_snapshot, &from_archive).unwrap();
+        assert!(diff.is_empty(), "{id}: {} differences", diff.len());
+
+        let mut session = Session::new(store.clone(), &from_archive);
+        let mut one = |sql: &str| {
+            let rows = session.execute_sql(sql).unwrap();
+            rows[0].rows[0][0].to_pg_text()
+        };
+        assert_eq!(one("SELECT sum(n) FROM t"), "1000", "{id}");
+        assert_eq!(one("SELECT count(*) FROM t"), "10", "{id}");
+        let last: i64 = one("SELECT coalesce(max(id), 0) FROM moves")
+            .parse()
+            .unwrap();
+        let next: i64 = one("SELECT nextval('s')").parse().unwrap();
+        assert!(next > last, "{id}: {next} was used already, up to {last}");
+    }
+    assert_eq!(
+        store.list_branches().len(),
+        before + 2 * BACKUPS,
+        "nothing is left"
+    );
+}
+
+#[test]
+fn a_batch_of_objects_that_fails_leaves_nothing_incomplete() {
+    let dir = tempfile::tempdir().unwrap();
+    let objects = LocalObjectStore::new(dir.path()).unwrap();
+    let batch = |keys: &[&str]| -> Vec<(String, Vec<u8>)> {
+        let object = |key: &&str| (key.to_string(), key.as_bytes().to_vec());
+        keys.iter().map(object).collect()
+    };
+    let files = |sub: &str| match std::fs::read_dir(dir.path().join(sub)) {
+        Ok(entries) => entries.count(),
+        Err(_) => 0,
+    };
+    objects.put_objects(&[]).unwrap();
+    let bad = objects.put_objects(&batch(&["a/1", "a/2", "../3"]));
+    assert!(bad.is_err());
+    assert_eq!(files("a"), 0);
+
+    // The same key twice, and one that is there already.
+    for keys in [["a/1", "b/2", "a/1"], ["a/1", "b/3", "b/2"]] {
+        objects.put_objects(&batch(&keys)).unwrap();
+        for key in keys {
+            assert_eq!(objects.get_object(key).unwrap(), key.as_bytes());
+        }
+    }
+    assert_eq!((files("a"), files("b")), (1, 2));
 }

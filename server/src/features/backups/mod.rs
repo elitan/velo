@@ -2,10 +2,12 @@
 //! and safe recovery (new branch OR atomic in-place restore with automatic pre-restore safety snapshot).
 
 mod jobs;
+mod leftovers;
 mod procedures;
 pub mod s3;
 pub mod types;
 
+pub use leftovers::delete_s3_objects;
 pub use procedures::{check_pitr_window, ensure_backup_policy};
 
 use northstack::{Cron, Jobs, Rpc};
@@ -28,7 +30,9 @@ pub fn rpc() -> Rpc<AppState> {
 }
 
 pub fn jobs() -> Jobs<AppState> {
-    Jobs::new().register(jobs::run_backup_maintenance)
+    Jobs::new()
+        .register(jobs::run_backup_maintenance)
+        .register(leftovers::delete_s3_object)
 }
 
 pub fn cron() -> Cron {
