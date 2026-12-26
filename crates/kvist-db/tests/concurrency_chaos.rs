@@ -331,15 +331,21 @@ fn transfers_keep_the_total() {
             }
         }
         try_run(s, "SAVEPOINT log")?;
+        let mut logged = false;
         for id in [log_id, log_id * 100 + rng.random_range(0..1_000_000)] {
             let sql = format!("INSERT INTO log VALUES ({id}, {src}, {dst}, {n})");
             match try_run(s, &sql) {
                 Err(e) if e == "23505" => try_run(s, "ROLLBACK TO log")?,
                 res => {
                     res?;
+                    logged = true;
                     break;
                 }
             };
+        }
+        if !logged {
+            // Both ids are taken. Without a log line, the money must not move.
+            return Err("23505".into());
         }
         if rng.random_bool(0.1) {
             return Err("changed my mind".into());
