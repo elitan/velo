@@ -566,15 +566,29 @@ pub fn cold_recover_from_object_store(
     {
         let existing_data: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&data_path)?);
         let existing_wal: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&wal_path)?);
-        if let Ok(existing_store) = KvistStore::open_with_io(
+        match KvistStore::open_with_io(
             existing_data,
             existing_wal,
             Arc::new(SystemClock),
             StoreConfig::default(),
-        ) && let Err(e) = existing_store.checkpoint()
-        {
-            let _ = fs::remove_file(&staged_path);
-            return Err(e.into());
+        ) {
+            Ok(existing_store) => {
+                if let Err(e) = existing_store.checkpoint() {
+                    let _ = fs::remove_file(&staged_path);
+                    return Err(e.into());
+                }
+            }
+            Err(
+                kvist_store::StoreError::CorruptPage { .. }
+                | kvist_store::StoreError::CorruptSuperblock { .. }
+                | kvist_store::StoreError::Serialization(_),
+            ) => {
+                // Target database is already corrupt; proceed with cold disaster recovery.
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&staged_path);
+                return Err(e.into());
+            }
         }
     }
 

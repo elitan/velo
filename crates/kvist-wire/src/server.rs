@@ -2418,7 +2418,7 @@ async fn handle_connection(
                 if !q_failed && q_implicit_tx {
                     match commit(&mut session).await {
                         Ok(tag) => {
-                            if tag == "COMMIT" {
+                            if tag == "COMMIT" && session.is_branch_current() {
                                 listener.commit(session.branch());
                             } else {
                                 listener.rollback();
@@ -2935,7 +2935,7 @@ async fn handle_connection(
                     } else {
                         match commit(&mut session).await {
                             Ok(tag) => {
-                                if tag == "COMMIT" {
+                                if tag == "COMMIT" && session.is_branch_current() {
                                     listener.commit(session.branch());
                                 } else {
                                     listener.rollback();

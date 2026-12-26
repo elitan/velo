@@ -298,75 +298,80 @@ impl ReplicationReplica {
         let _dir_lock = kvist_store::DirLock::acquire(&self.local_dir)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-        let data_path_check = self.local_dir.join("kvist.data");
-        let cur_sig = file_sig(&data_path_check);
+        let data_path = self.local_dir.join("kvist.data");
+        let wal_path = self.local_dir.join("kvist.wal");
+        let wal_bak = self.local_dir.join("kvist.wal.sync_bak");
+        let cur_sig = file_sig(&data_path);
         if self.known_file_sig != cur_sig {
             self.known_hashes.clear();
             self.known_file_sig = None;
         }
 
-        let mut stream = TcpStream::connect(self.primary_addr).await?;
-        let mut server_nonce = [0u8; 32];
-        stream.read_exact(&mut server_nonce).await?;
-        let client_nonce: [u8; 32] = rand::random();
-        let mac = handshake_mac(&self.secret, b"replica", &server_nonce, &client_nonce);
-        stream
-            .write_all(&[REPL_MAGIC.as_slice(), &client_nonce, &mac].concat())
-            .await?;
-        let mut proof = [0u8; 32];
-        stream
-            .read_exact(&mut proof)
-            .await
-            .map_err(|_| denied("primary rejected the replication secret"))?;
-        let expected = handshake_mac(&self.secret, b"primary", &server_nonce, &client_nonce);
-        if !mac_matches(&proof, &expected) {
-            return Err(denied("primary does not know the replication secret"));
-        }
-
-        stream.write_u32(self.known_hashes.len() as u32).await?;
-        for (&pid, hash) in &self.known_hashes {
-            stream.write_u64(pid).await?;
-            stream.write_all(hash).await?;
-        }
-        stream.flush().await?;
-
-        let mut magic = [0u8; 4];
-        stream.read_exact(&mut magic).await?;
-        if &magic != REPL_MAGIC {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "bad replication response magic",
-            ));
-        }
-        let generation = stream.read_u64().await?;
-        let total_pages = stream.read_u64().await?;
-        let delta_count = stream.read_u32().await? as usize;
-
-        // Stage the new generation into a private temporary file, streaming received pages
-        // directly to disk (holding only superblock pages in memory until data pages are synced).
+        // Pre-stage a copy of the existing `kvist.data` BEFORE opening the replication stream so
+        // copying a large local file never stalls the primary's response write timeout.
         static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let data_path = self.local_dir.join("kvist.data");
-        let wal_path = self.local_dir.join("kvist.wal");
-        let wal_bak = self.local_dir.join("kvist.wal.sync_bak");
         let staged_path = self.local_dir.join(format!(
             "kvist.data.sync.{}.{}.tmp",
             std::process::id(),
             seq
         ));
-
-        let mut known = self.known_hashes.clone();
         let mut opts = OpenOptions::new();
         opts.create(true).read(true).write(true).truncate(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         let mut file = opts.open(&staged_path)?;
-
-        let stage_res: std::io::Result<()> = async {
-            if data_path.exists() {
+        if data_path.exists()
+            && let Err(e) = (|| -> std::io::Result<()> {
                 let mut existing = File::open(&data_path)?;
                 std::io::copy(&mut existing, &mut file)?;
+                Ok(())
+            })()
+        {
+            drop(file);
+            let _ = fs::remove_file(&staged_path);
+            return Err(e);
+        }
+
+        let mut known = self.known_hashes.clone();
+        let stage_res: std::io::Result<(u64, u64, usize)> = async {
+            let mut stream = TcpStream::connect(self.primary_addr).await?;
+            let mut server_nonce = [0u8; 32];
+            stream.read_exact(&mut server_nonce).await?;
+            let client_nonce: [u8; 32] = rand::random();
+            let mac = handshake_mac(&self.secret, b"replica", &server_nonce, &client_nonce);
+            stream
+                .write_all(&[REPL_MAGIC.as_slice(), &client_nonce, &mac].concat())
+                .await?;
+            let mut proof = [0u8; 32];
+            stream
+                .read_exact(&mut proof)
+                .await
+                .map_err(|_| denied("primary rejected the replication secret"))?;
+            let expected = handshake_mac(&self.secret, b"primary", &server_nonce, &client_nonce);
+            if !mac_matches(&proof, &expected) {
+                return Err(denied("primary does not know the replication secret"));
             }
+
+            stream.write_u32(self.known_hashes.len() as u32).await?;
+            for (&pid, hash) in &self.known_hashes {
+                stream.write_u64(pid).await?;
+                stream.write_all(hash).await?;
+            }
+            stream.flush().await?;
+
+            let mut magic = [0u8; 4];
+            stream.read_exact(&mut magic).await?;
+            if &magic != REPL_MAGIC {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "bad replication response magic",
+                ));
+            }
+            let generation = stream.read_u64().await?;
+            let total_pages = stream.read_u64().await?;
+            let delta_count = stream.read_u32().await? as usize;
+
             file.set_len(total_pages * PAGE_SIZE as u64)?;
 
             let mut deferred_sbs: Vec<(PageId, [u8; PAGE_SIZE])> = Vec::new();
@@ -404,15 +409,18 @@ impl ReplicationReplica {
             }
             file.sync_all()?;
             known.retain(|&pid, _| pid < total_pages);
-            Ok(())
+            Ok((generation, total_pages, delta_count))
         }
         .await;
         drop(file);
 
-        if let Err(e) = stage_res {
-            let _ = fs::remove_file(&staged_path);
-            return Err(e);
-        }
+        let (generation, total_pages, delta_count) = match stage_res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = fs::remove_file(&staged_path);
+                return Err(e);
+            }
+        };
 
         // Park any existing WAL before atomic rename so a crash after rename never replays stale
         // WAL records, while a failed rename restores the prior WAL cleanly.
