@@ -21,8 +21,6 @@ mod interrupt;
 pub mod interval;
 mod key_lookup;
 pub mod lexer;
-#[doc(hidden)]
-pub mod merge;
 pub mod multimodal;
 pub mod numeric;
 pub mod parser;
@@ -43,8 +41,6 @@ pub use executor::{
 };
 pub use interrupt::{ClientWait, Interrupt, SESSION_TERMINATED};
 pub use interval::PgInterval;
-#[doc(hidden)]
-pub use merge::{SqlMergeConflict, SqlMergeReport, preview_sql_merge, sql_three_way_merge};
 pub use numeric::PgNumeric;
 pub use parser::{parse_one, parse_sql};
 pub use types::{DataType, Value};

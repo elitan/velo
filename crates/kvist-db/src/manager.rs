@@ -18,7 +18,7 @@ use kvist_core::{
     BranchLifecycleState, ComputeHandle, KvistError, PhaseTimings, Result, StorageUsage,
 };
 use kvist_sql::SqlError;
-use kvist_store::{CommitId, KvistStore, MergeStrategy, StoreConfig, StoreError, VacuumReport};
+use kvist_store::{CommitId, KvistStore, StoreConfig, StoreError, VacuumReport};
 use kvist_wire::{AuthMode, NotifyHub, PgWireServer, PinnedBranchResolver};
 use tokio::io::DuplexStream;
 use tokio::sync::watch;
@@ -868,8 +868,7 @@ impl KvistDbManager {
         }
     }
 
-    /// Run a live KvistDB benchmark on `project_id` showing real sub-millisecond CoW branching,
-    /// O(delta) diff, 3-way merge, snapshot & rollback, and PG wire query latency!
+    /// Time a CoW branch, an O(delta) diff, a snapshot and a rollback on a project's live store.
     pub async fn run_live_benchmark(&self, project_id: &str) -> Result<Vec<KvistDbBenchStep>> {
         let store = self.get_or_open_store(project_id)?;
         let tag = chrono::Utc::now().timestamp_micros();
@@ -877,7 +876,6 @@ impl KvistDbManager {
         // Also after a failure: nothing else knows about these.
         let _ = store.delete_snapshot(&format!("_bench_snap_{tag}"));
         let _ = store.delete_branch(&format!("_bench_br_{tag}"));
-        let _ = store.delete_branch(&format!("_bench_tgt_{tag}"));
         steps
     }
 
@@ -913,30 +911,6 @@ impl KvistDbManager {
     ) -> Result<Vec<kvist_sql::SqlDiffRow>> {
         let store = self.get_or_open_store(project_id)?;
         kvist_sql::compute_sql_diff(&store, base_branch, head_branch, None).map_err(sql_err)
-    }
-
-    /// Non-destructive preview of a SQL 3-way merge (`schema_merges`, `column_merges`, `conflicts`).
-    pub fn preview_sql_merge(
-        &self,
-        project_id: &str,
-        source_branch: &str,
-        target_branch: &str,
-    ) -> Result<(usize, usize, Vec<kvist_sql::SqlMergeConflict>)> {
-        let store = self.get_or_open_store(project_id)?;
-        kvist_sql::preview_sql_merge(&store, source_branch, target_branch).map_err(sql_err)
-    }
-
-    /// Execute a table-aware SQL 3-way merge (schema + column-level auto-merge + conflict resolution).
-    pub fn sql_merge(
-        &self,
-        project_id: &str,
-        source_branch: &str,
-        target_branch: &str,
-        strategy: MergeStrategy,
-    ) -> Result<kvist_sql::SqlMergeReport> {
-        let store = self.get_or_open_store(project_id)?;
-        kvist_sql::sql_three_way_merge(&store, source_branch, target_branch, strategy)
-            .map_err(sql_err)
     }
 
     pub fn backup_vault_dir(&self, project_id: &str, backup_id: &str) -> PathBuf {
@@ -1274,28 +1248,6 @@ fn benchmark_steps(store: &KvistStore, tag: i64) -> Result<Vec<KvistDbBenchStep>
         detail: format!("Zero-replay pointer swap ({:.1} µs)", rb_ms * 1000.0),
     });
 
-    // 5. 3-Way Merge (preview/apply on throwaway target)
-    let b2 = format!("_bench_tgt_{tag}");
-    store
-        .create_branch(&b2, "main")
-        .map_err(|e| KvistError::Storage(e.to_string()))?;
-    let t4 = Instant::now();
-    let mrep = store
-        .merge_branch(&b1, &b2, MergeStrategy::AbortOnConflict)
-        .map_err(|e| KvistError::Storage(e.to_string()))?;
-    let merge_ms = round4(t4.elapsed().as_secs_f64() * 1000.0);
-    steps.push(KvistDbBenchStep {
-        id: "kvistdb_merge".into(),
-        label: "3-Way DAG Branch Merge".into(),
-        strategy: "kvistdb_3way_merge".into(),
-        duration_ms: merge_ms,
-        detail: format!(
-            "{} changes merged, {} conflicts",
-            mrep.applied,
-            mrep.conflicts.len()
-        ),
-    });
-
     Ok(steps)
 }
 
@@ -1401,14 +1353,11 @@ pub(crate) fn store_err(e: StoreError) -> KvistError {
         StoreError::BeforeHistory { .. }
         | StoreError::HistoryPruned { .. }
         | StoreError::CannotDeleteDefaultBranch(_) => KvistError::InvalidInput(e.to_string()),
-        StoreError::MergeConflict { .. } | StoreError::NoCommonAncestor(..) => {
-            KvistError::Conflict(e.to_string())
-        }
         other => KvistError::Storage(other.to_string()),
     }
 }
 
-/// A diff or merge that fails with a SQL error does so because of the data on the branches.
+/// A diff that fails with a SQL error does so because of the data on the branches.
 fn sql_err(e: SqlError) -> KvistError {
     match e {
         SqlError::Store(e) => store_err(e),
@@ -1545,7 +1494,7 @@ fn restore_branch_from_vault_archive(
     // Stream entries in bounded memory/WAL chunks onto an isolated orphan-root staging branch,
     // then publish the final B+Tree root as ONE single commit on `target_branch_slug`:
     // - New branch: `parent: None` (zero unrelated `main` history, zero partial intermediate commits).
-    // - In-place: `parent: Some(old_head)` (preserves child LCA/merge & pre-restore PITR, atomic under write lock).
+    // - In-place: `parent: Some(old_head)` (preserves child LCA & pre-restore PITR, atomic under write lock).
     let stage_branch = format!(
         "_restore_stage_{}_{}",
         std::process::id(),
