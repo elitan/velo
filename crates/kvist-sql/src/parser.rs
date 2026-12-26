@@ -153,12 +153,12 @@ impl CopyOptions {
                 "COPY null representation cannot use newline or carriage return",
             ));
         }
-        if let Some(default) = &self.default {
-            if default.contains(['\n', '\r']) {
-                return Err(invalid(
-                    "COPY default representation cannot use newline or carriage return",
-                ));
-            }
+        if let Some(default) = &self.default
+            && default.contains(['\n', '\r'])
+        {
+            return Err(invalid(
+                "COPY default representation cannot use newline or carriage return",
+            ));
         }
         if !csv
             && (b"\\.".contains(&delimiter)
