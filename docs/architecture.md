@@ -30,7 +30,7 @@ The proxy hands connections to branches inside the process. Only the proxy liste
 
 These parts of `kvist-db` have no setting in `kvistdb` or the full server. You can use them from Rust:
 
-- **Tiered storage:** push pages to S3 or R2, and open a database that loads them when they are needed. Pages are checked against their checksum, and short outages are retried. The full server uses the same format for its [backups](self-hosting.md#backups-and-restore).
+- **Tiered storage:** push pages to S3 or R2, and open a database that loads them when they are needed. Pages are checked against their checksum, and short outages are retried. The full server writes its [backups](self-hosting.md#backups-and-restore) as one file instead.
 - **Read replicas:** copy pages over TCP. Both sides confirm the data with a shared secret. Upgrade the primary before its replicas.
 - **Change data capture:** read which rows changed, once a commit is on disk. Commits without row changes, such as DDL, send no event.
 

@@ -20,8 +20,8 @@ use uuid::Uuid;
 use crate::db::BackupPolicy;
 use crate::state::KvistRuntimeConfig;
 
-/// Maximum uncompressed bytes accepted when unpacking an S3 tar.gz backup archive (4 GiB).
-const MAX_UNPACKED_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum uncompressed bytes accepted when unpacking an S3 tar.gz backup archive (64 GiB).
+const MAX_UNPACKED_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Maximum number of file entries accepted in a single backup archive.
 const MAX_ARCHIVE_ENTRIES: usize = 500_000;
 
@@ -660,6 +660,30 @@ fn write_octal_field(field: &mut [u8], value: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Eleven octal digits, or for 8 GiB and more the binary form that GNU tar and others use.
+fn write_size_field(field: &mut [u8], size: u64) -> anyhow::Result<()> {
+    if size < 1 << 33 {
+        return write_octal_field(field, size);
+    }
+    field.fill(0);
+    field[0] = 0x80;
+    let start = field.len() - 8;
+    field[start..].copy_from_slice(&size.to_be_bytes());
+    Ok(())
+}
+
+fn parse_size_field(field: &[u8]) -> anyhow::Result<u64> {
+    if field[0] != 0x80 {
+        return parse_octal_field(field);
+    }
+    let (high, low) = field.split_at(field.len() - 8);
+    ensure!(
+        high[1..].iter().all(|&b| b == 0),
+        "tar entry size is too large"
+    );
+    Ok(u64::from_be_bytes(low.try_into()?))
+}
+
 fn build_ustar_header(rel_path: &str, size: u64) -> anyhow::Result<[u8; 512]> {
     let (prefix, name) = split_ustar_path(rel_path)?;
     let mut header = [0u8; 512];
@@ -667,7 +691,7 @@ fn build_ustar_header(rel_path: &str, size: u64) -> anyhow::Result<[u8; 512]> {
     write_octal_field(&mut header[100..108], 0o644)?;
     write_octal_field(&mut header[108..116], 0)?;
     write_octal_field(&mut header[116..124], 0)?;
-    write_octal_field(&mut header[124..136], size)?;
+    write_size_field(&mut header[124..136], size)?;
     write_octal_field(&mut header[136..148], 0)?;
     // Checksum field must be 8 ASCII spaces during calculation.
     header[148..156].fill(b' ');
@@ -841,7 +865,7 @@ pub(crate) fn unpack_tar_gz_to_dir(bytes: &[u8], dest_dir: &Path) -> anyhow::Res
             format!("{prefix}/{name}")
         };
         let typeflag = header[156];
-        let size = parse_octal_field(&header[124..136])?;
+        let size = parse_size_field(&header[124..136])?;
 
         match typeflag {
             b'5' => {
@@ -1051,6 +1075,15 @@ mod tests {
             transfer_limit(super::GRACE, 1 << 30),
             Duration::from_secs(60 + 65_536)
         );
+    }
+
+    #[test]
+    fn tar_header_holds_sizes_beyond_the_octal_limit() {
+        for size in [0, 4096, (1 << 33) - 1, 1 << 33, 40 << 30] {
+            let header = build_ustar_header("data.pack", size).unwrap();
+            verify_tar_checksum(&header).unwrap();
+            assert_eq!(parse_size_field(&header[124..136]).unwrap(), size);
+        }
     }
 
     /// Our own requests must be signed exactly like those of `northstack::Storage`, for the same address.

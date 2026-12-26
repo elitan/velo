@@ -1,7 +1,7 @@
 //! Runs backups as background tasks: at most one per project, and never tied to the request or job
 //! that asked for one. A `backups` row says `running` from before the first write until the end:
 //!
-//! 1. The vault is written, checksummed and uploaded to S3 under a temporary folder name.
+//! 1. The vault is written, checksummed on the way, and uploaded to S3 under a temporary folder name.
 //! 2. The checksum, sizes and S3 key are saved in the row.
 //! 3. The folder is renamed to its final name. From here on the backup is complete.
 //! 4. The row becomes `ready`.

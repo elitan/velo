@@ -9,6 +9,7 @@ pub mod embed;
 mod http;
 pub mod manager;
 pub mod observability;
+pub mod pack;
 pub mod replication;
 pub mod tiering;
 

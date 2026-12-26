@@ -25,7 +25,6 @@ use tokio::sync::watch;
 
 use crate::admin::BranchPasswords;
 use crate::observability::BranchTelemetryMap;
-use crate::tiering::{LocalObjectStore, ObjectStore, TierError, TierResult};
 
 /// Folder name prefix of a backup that is still being written. Only a finished backup is renamed to
 /// its plain id, so a folder with this prefix never holds a usable backup.
@@ -195,18 +194,23 @@ impl KvistDbManager {
     }
 
     pub fn check_disk_headroom(&self) -> Result<()> {
+        self.check_disk_space_for(0)
+    }
+
+    /// Fails if writing `bytes` would leave less free disk space than `KVIST_MIN_FREE_DISK_MB`.
+    fn check_disk_space_for(&self, bytes: u64) -> Result<()> {
         let min_mb: u64 = std::env::var("KVIST_MIN_FREE_DISK_MB")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(100);
         let usage = self.host_disk_usage()?;
         let min_bytes = min_mb.saturating_mul(1024 * 1024);
-        if usage.available_bytes < min_bytes {
+        if usage.available_bytes < min_bytes.saturating_add(bytes) {
             return Err(KvistError::Storage(format!(
                 "low disk space on {}: {} MB free (minimum required: {} MB)",
                 self.root_dir.display(),
                 usage.available_bytes / (1024 * 1024),
-                min_mb
+                min_mb.saturating_add(bytes.div_ceil(1024 * 1024))
             )));
         }
         Ok(())
@@ -971,9 +975,9 @@ impl KvistDbManager {
 
     /// Copy a project's branch into the backup's staging folder. Blocks for as long as that takes.
     ///
-    /// Pins a CoW DAG snapshot (`_bk_<backup_id>`) for instant sub-ms local restore AND exports
-    /// deduplicated 4KB immutable pages. The backup counts only after [`Self::publish_backup`];
-    /// every other outcome must end in [`Self::discard_backup`].
+    /// Pins a CoW DAG snapshot (`_bk_<backup_id>`) for instant sub-ms local restore AND writes the
+    /// whole checkpoint into one pack file ([`crate::pack`]). The backup counts only after
+    /// [`Self::publish_backup`]; every other outcome must end in [`Self::discard_backup`].
     pub fn export_backup(
         &self,
         project_id: &str,
@@ -985,30 +989,28 @@ impl KvistDbManager {
         store
             .create_snapshot(&format!("_bk_{backup_id}"), branch_slug)
             .map_err(store_err)?;
-        store
-            .checkpoint()
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
 
         let staging_dir = self.backup_staging_dir(project_id, backup_id);
-        let bucket = StoppableStore {
-            inner: LocalObjectStore::new(&staging_dir)
-                .map_err(|e| KvistError::Storage(e.to_string()))?,
-            stopped: &|| self.backup_stopped(project_id),
-        };
-        crate::tiering::push_to_object_store(&store, backup_id, &bucket)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
-        let sha256 = crate::client::sha256_path_sync(&staging_dir, &|| {
+        let check = |bytes: u64| {
             if self.backup_stopped(project_id) {
-                return Err(KvistError::Storage(BACKUP_STOPPED.into()));
+                return Err(std::io::Error::other(
+                    "the backup was stopped: the server is shutting down or the project was deleted",
+                ));
+            }
+            if bytes > 0 {
+                self.check_disk_space_for(bytes)
+                    .map_err(std::io::Error::other)?;
             }
             Ok(())
-        })?;
+        };
+        let report = crate::pack::write_pack(&store, backup_id, &staging_dir, &check)
+            .map_err(|e| KvistError::Storage(e.to_string()))?;
 
         let st = store.stats();
         Ok(BackupExport {
-            sha256,
-            logical_bytes: (st.next_page_id * kvist_store::PAGE_SIZE as u64).max(4096),
-            archived_bytes: dir_size(&staging_dir).max(4096),
+            sha256: report.sha256,
+            logical_bytes: report.total_pages * kvist_store::PAGE_SIZE as u64,
+            archived_bytes: dir_size(&staging_dir),
             wal_lsn: format!("0/{:X}", st.wal_lsn.max(1)),
             duration_ms: round4(t0.elapsed().as_secs_f64() * 1000.0),
             staging_dir,
@@ -1317,43 +1319,6 @@ fn benchmark_steps(store: &KvistStore, tag: i64) -> Result<Vec<KvistDbBenchStep>
     Ok(steps)
 }
 
-const BACKUP_STOPPED: &str =
-    "the backup was stopped: the server is shutting down or the project was deleted";
-
-/// Fails every write once `stopped` says so.
-struct StoppableStore<'a> {
-    inner: LocalObjectStore,
-    stopped: &'a (dyn Fn() -> bool + Send + Sync),
-}
-
-impl ObjectStore for StoppableStore<'_> {
-    fn put_object(&self, key: &str, bytes: &[u8]) -> TierResult<()> {
-        if (self.stopped)() {
-            return Err(TierError::Io(std::io::Error::other(BACKUP_STOPPED)));
-        }
-        self.inner.put_object(key, bytes)
-    }
-
-    fn batch_size(&self) -> usize {
-        self.inner.batch_size()
-    }
-
-    fn put_objects(&self, objects: &[(String, Vec<u8>)]) -> TierResult<()> {
-        if (self.stopped)() {
-            return Err(TierError::Io(std::io::Error::other(BACKUP_STOPPED)));
-        }
-        self.inner.put_objects(objects)
-    }
-
-    fn get_object(&self, key: &str) -> TierResult<Vec<u8>> {
-        self.inner.get_object(key)
-    }
-
-    fn exists(&self, key: &str) -> TierResult<bool> {
-        self.inner.exists(key)
-    }
-}
-
 /// Turn the schema rows of a branch diff into a Git-style line diff.
 pub(crate) fn schema_diff_result(
     schema_diffs: Vec<kvist_sql::SqlDiffRow>,
@@ -1478,7 +1443,7 @@ pub fn partial_backup_id(folder: &str) -> Option<&str> {
 }
 
 /// Make created and renamed entries of `dir` survive a power cut.
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     std::fs::File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
@@ -1570,10 +1535,15 @@ fn restore_branch_from_vault_archive(
     }
     let _cleanup = DirCleanup(staging_dir.clone());
 
-    let bucket = crate::tiering::LocalObjectStore::new(archive_path)
-        .map_err(|e| KvistError::Storage(e.to_string()))?;
-    crate::tiering::cold_recover_from_object_store(backup_id, &bucket, &staging_dir)
-        .map_err(|e| KvistError::Storage(format!("archive cold recovery failed: {e}")))?;
+    if crate::pack::is_pack(archive_path) {
+        crate::pack::restore_pack(archive_path, backup_id, &staging_dir)
+    } else {
+        // Older backups have one file per page.
+        crate::tiering::LocalObjectStore::new(archive_path).and_then(|bucket| {
+            crate::tiering::cold_recover_from_object_store(backup_id, &bucket, &staging_dir)
+        })
+    }
+    .map_err(|e| KvistError::Storage(format!("archive cold recovery failed: {e}")))?;
 
     let recovered = KvistStore::open_read_only(&staging_dir, StoreConfig::default())
         .map_err(|e| KvistError::Storage(format!("failed opening recovered backup store: {e}")))?;

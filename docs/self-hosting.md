@@ -199,11 +199,13 @@ Open **Backups & PITR** in the dashboard to change these settings for each proje
 For off-site copies, set `KVIST_S3_ACCESS_KEY_ID` and `KVIST_S3_SECRET_ACCESS_KEY`, enter the endpoint and bucket in the dashboard, and use **Test S3 connection**.
 
 > [!WARNING]
-> Copies to S3 work for up to 500,000 different pages, which is about 2 GB of data and history. If a copy fails, the whole backup fails: the local one is removed too, and an alert is sent. Leave S3 off for larger projects.
+> A copy to S3 is one compressed file. It is built in memory, and S3 takes at most 5 GB at once. If a copy fails, the whole backup fails: the local one is removed too, and an alert is sent. Leave S3 off for larger projects.
 
 Full backups on a schedule and point-in-time restore cover the root branch (`main`), not its child branches.
 
-You can restore a backup or a moment in the past to a new branch, or in place. Restoring in place first takes a snapshot of the current state, and is refused for protected branches. If the local copy of a backup is gone, it is downloaded from S3. If that takes longer than about 20 s, you get an error that says so. The download goes on, so try again a few minutes later. Every page is checked with SHA-256.
+You can restore a backup or a moment in the past to a new branch, or in place. Restoring in place first takes a snapshot of the current state, and is refused for protected branches. If the local copy of a backup is gone, it is downloaded from S3. If that takes longer than about 20 s, you get an error that says so. The download goes on, so try again a few minutes later. The whole backup is checked with SHA-256 before anything is restored.
+
+A backup is one file with all data and history, so it needs as much free disk space as the project's data file. Older versions of Kvist can't restore it. Backups from older versions still work.
 
 Only full backups are copied to S3, so changes since the last one are lost if you lose the disk.
 
@@ -222,7 +224,7 @@ This also happens every day at 03:00 UTC (`BACKUP_SCHEDULE`). Set `BACKUP_S3_BUC
 - **Per-Branch Database Passwords & Proxy TLS:** Every branch (including `main`) gets its own distinct SCRAM-SHA-256 password derived from a `0600` project secret, permanent branch ID, and rotation version. One branch's credentials cannot open another branch or a recreated branch, and rotating a password disconnects open sessions immediately. The embedded proxy also supports `rustls` TLS through `KVIST_PROXY_TLS_CERT`, `KVIST_PROXY_TLS_KEY` and `KVIST_PROXY_REQUIRE_TLS`, and [reloads the certificate](#proxy-tls) without a restart.
   - *Upgrading from earlier versions:* Existing branches automatically receive a `v1` password on upgrade, so passwordless connection strings will be rejected until updated from the dashboard Connect card or `/api/v1/branches/{slug}/connection` (set `KVIST_DB_AUTH_DISABLED=1` only as a temporary local-dev opt-out).
 - **Crash-Safe Durability & Protected-Branch Guardrails:** KvistDB commits through a checksummed WAL with Early-Lock-Release group commit and dual-superblock atomic checkpoints, tested with simulated crashes and disk errors. Protected branches block deletes, resets, in-place restores, and unconfirmed writes from the SQL editor and REST API (but not from database connections), and the **Activity** page shows who changed what.
-- **SHA-256 Verified Backups:** Backups are checked page by page on restore, and can be copied to S3 or Cloudflare R2. See [Backups and restore](#backups-and-restore).
+- **SHA-256 Verified Backups:** Backups are checked before a restore, and can be copied to S3 or Cloudflare R2. See [Backups and restore](#backups-and-restore).
 - **Live Sessions, Query Statistics & Slow Query Log:** Every branch's **Monitoring** tab shows who is connected (and can cancel a query or end a session), the queries that take the most time, and the latest slow and failed ones. String and number values are replaced with `?` before anything is stored, and it all stays in memory: at most 256 queries and 256 log entries per branch, gone after a restart.
 - **Background Backups:** One backup per project runs at a time. `backups.create` answers after two thirds of `REQUEST_TIMEOUT_SECS` (20 s at most): with status `ready`, or `running` if the backup needs longer and goes on in the background. A backup that fails, or that a restart interrupts, is marked `failed` and its partial files are removed.
 - **Observability & Alerting:** Prometheus `/metrics`, deep `/api/v1/health`, and HMAC-SHA256 signed operational alert webhooks (`KVIST_ALERT_WEBHOOK_URL` / `KVIST_ALERT_WEBHOOK_SECRET`).

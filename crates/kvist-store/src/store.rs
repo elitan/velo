@@ -215,15 +215,34 @@ impl CheckpointReader<'_> {
     /// Like `read_page`, but fails if the page is damaged. Unused pages can have any content.
     pub fn read_page_checked(&self, pid: PageId) -> Result<[u8; PAGE_SIZE]> {
         let buf = self.read_page(pid)?;
+        self.check_page(pid, &buf)?;
+        Ok(buf)
+    }
+
+    /// Like `read_page_checked`, for the pages from `first` on that fit into `buf`, a multiple of
+    /// [`PAGE_SIZE`] long.
+    pub fn read_pages_checked(&self, first: PageId, buf: &mut [u8]) -> Result<()> {
+        let n = self.data_io.read_at(first * PAGE_SIZE as u64, buf)?;
+        buf[n..].fill(0);
+        for (pid, page) in (first..).zip(buf.as_chunks_mut::<PAGE_SIZE>().0) {
+            if pid < FIRST_DATA_PAGE {
+                *page = self.read_page(pid)?;
+            }
+            self.check_page(pid, page)?;
+        }
+        Ok(())
+    }
+
+    fn check_page(&self, pid: PageId, buf: &[u8; PAGE_SIZE]) -> Result<()> {
         if pid >= FIRST_DATA_PAGE
             && !self.damage_is_unused.get()
-            && Page::from_bytes(pid, buf).is_err()
+            && Page::from_bytes(pid, *buf).is_err()
         {
             // This takes long, but one time is enough.
             check_live_pages(self.data_io, &self.superblock)?;
             self.damage_is_unused.set(true);
         }
-        Ok(buf)
+        Ok(())
     }
 }
 

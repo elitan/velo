@@ -297,20 +297,18 @@ pub fn disk_usage_for_path(path: &Path) -> Result<DiskUsage> {
 /// Compute lowercase hex SHA-256 digest of a file or directory (hashing all files in sorted order).
 pub async fn sha256_path(path: &Path) -> Result<String> {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || sha256_path_sync(&path, &|| Ok(())))
+    tokio::task::spawn_blocking(move || sha256_path_sync(&path))
         .await
         .map_err(|e| KvistError::Storage(format!("sha256 task failed: {e}")))?
 }
 
-/// `check` runs before every file, and can stop the work with an error.
-pub(crate) fn sha256_path_sync(path: &Path, check: &dyn Fn() -> Result<()>) -> Result<String> {
+fn sha256_path_sync(path: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
     if path.is_dir() {
         let mut files = Vec::new();
         collect_files_sorted(path, path, &mut files)?;
         files.sort_by(|a, b| a.0.cmp(&b.0));
         for (rel, abs) in files {
-            check()?;
             hasher.update(rel.as_bytes());
             hasher.update([0u8]);
             hash_file_into(&abs, &mut hasher)?;
