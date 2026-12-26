@@ -174,6 +174,10 @@ pub async fn create_project_inner(
         // Any name will do, so make it fit: `Über uns` becomes `ber-uns`.
         slug = slug.trim_start_matches(['-', '_']).to_string();
         slug.truncate(63);
+        if slug.is_empty() {
+            // `日本` has nothing to make a slug of.
+            slug = format!("project-{}", &Uuid::new_v4().simple().to_string()[..6]);
+        }
     }
     let slug = normalize_slug(&slug).map_err(map_kvist_err)?;
 

@@ -39,7 +39,7 @@ pub async fn run_backup_maintenance(
         let policy = match ensure_backup_policy(&state.db, project.id).await {
             Ok(policy) => policy,
             Err(err) => {
-                tracing::warn!(project = %project.slug, error = %err, "reading the backup policy failed");
+                report_failure(&state, &project, &err.to_string()).await;
                 continue;
             }
         };
@@ -49,7 +49,7 @@ pub async fn run_backup_maintenance(
             policy.pitr_retention_hours,
         ));
         if let Err(err) = maintain_project(&state, &project, &policy, now).await {
-            tracing::warn!(project = %project.slug, error = %err, "backup maintenance failed");
+            report_failure(&state, &project, &err.to_string()).await;
         }
     }
 
@@ -89,6 +89,21 @@ pub async fn run_backup_maintenance(
 
     state.realtime.invalidate_many(["backups", "snapshots"]);
     Ok(())
+}
+
+async fn report_failure(state: &AppState, project: &Project, error: &str) {
+    tracing::warn!(project = %project.slug, %error, "backup maintenance failed");
+    send_alert(
+        &state.config,
+        AlertSeverity::Critical,
+        "backup.maintenance_failed",
+        &format!(
+            "Backup maintenance failed for project '{}': {error}",
+            project.slug
+        ),
+        json!({ "project": project.slug, "projectId": project.id }),
+    )
+    .await;
 }
 
 /// Steps 1 to 4 of [`run_backup_maintenance`].

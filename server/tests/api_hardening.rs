@@ -335,10 +335,8 @@ async fn recovering_into_a_taken_name_is_a_conflict() {
     let odd = server
         .try_call("backups.recoverFromBackup", input("two\nlines\u{7}"))
         .await;
-    if let Ok(out) = odd {
-        let name = out["branch"]["branch"]["name"].as_str().unwrap();
-        assert!(!name.chars().any(char::is_control), "{name:?}");
-    }
+    let error = format!("{:?}", odd.expect_err("a name with control characters"));
+    assert!(error.contains("BadRequest"), "{error}");
     // The archive gives the same answer once the snapshot in the store is gone.
     let pid = main.project_id.to_string();
     let snapshot = format!("_bk_{}", id.as_str().unwrap());
@@ -373,6 +371,8 @@ async fn a_query_reports_what_its_last_statement_did() {
     );
     let out = run("INSERT INTO t VALUES (4) RETURNING id").await;
     assert_eq!(out["rows"], json!([["4"]]));
+    let out = run("COMMENT ON TABLE t IS 'x'").await;
+    assert_eq!(out["command"], "0 rows affected");
     // The rows of the first statement are not what the last one did.
     let out = run("SELECT * FROM t; DELETE FROM t WHERE id > 2").await;
     assert_eq!(out["command"], "2 rows affected");
@@ -496,10 +496,13 @@ async fn any_project_name_gives_a_usable_slug() {
         let error = server.error("projects.create", input).await;
         assert!(error.starts_with("BadRequest"), "{error}");
     }
-    let error = server
-        .error("projects.create", json!({ "name": "日本" }))
-        .await;
-    assert!(error.starts_with("BadRequest"), "{error}");
+    for _ in 0..2 {
+        let out = server
+            .call("projects.create", json!({ "name": "日本" }))
+            .await;
+        let slug = out["project"]["slug"].as_str().unwrap();
+        assert!(slug.starts_with("project-"), "{slug}");
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -543,4 +546,18 @@ async fn a_broken_project_does_not_stop_the_backups_of_the_others() {
     .await
     .unwrap();
     assert_eq!(anchors, 1);
+}
+
+/// The dashboard offers to run what was refused, so a refusal must be about the protection.
+#[tokio::test]
+async fn a_typo_on_a_protected_branch_is_not_a_protected_write() {
+    let server = Server::start().await;
+    let main = server.project("Alpha").await;
+    let input = |sql: &str| json!({ "branchId": main.id, "sql": sql });
+    let error = server.error("explorer.runSql", input("SELEC 1")).await;
+    assert!(error.starts_with("BadRequest"), "{error}");
+    for sql in ["CREATE TABLE t (id INT)", "SELECT pg_advisory_lock(1)"] {
+        let error = server.error("explorer.runSql", input(sql)).await;
+        assert!(error.starts_with("Forbidden"), "{sql}: {error}");
+    }
 }
