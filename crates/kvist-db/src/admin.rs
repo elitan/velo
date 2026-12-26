@@ -622,10 +622,12 @@ impl AdminServer {
                 let (rd, mut wr) = stream.into_split();
                 let mut line = String::new();
                 let mut rd = tokio::io::BufReader::new(rd.take(MAX_REQUEST_BYTES));
-                if rd.read_line(&mut line).await.is_err() {
-                    return;
-                }
+                let read = rd.read_line(&mut line).await;
                 let reply = match serde_json::from_str::<BranchCommand>(&line) {
+                    _ if read.is_err() => Err("invalid request: not UTF-8 text".into()),
+                    _ if line.len() as u64 >= MAX_REQUEST_BYTES && !line.ends_with('\n') => Err(
+                        format!("invalid request: longer than {MAX_REQUEST_BYTES} bytes"),
+                    ),
                     Ok(cmd) => tokio::task::spawn_blocking(move || this.run(cmd))
                         .await
                         .unwrap_or_else(|e| Err(e.to_string())),

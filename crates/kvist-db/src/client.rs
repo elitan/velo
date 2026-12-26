@@ -4,9 +4,11 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
 use kvist_core::{KvistError, Result, naming::quote_pg_ident, validate_identifier};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -462,22 +464,33 @@ async fn execute_sql_on(
     }
 
     let started = Instant::now();
-    let messages = tokio::time::timeout(timeout, client.simple_query(sql_trimmed))
+    let mut result = tokio::time::timeout(timeout, read_result(client, sql_trimmed))
         .await
         .map_err(|_| KvistError::Postgres(format!("query timed out after {timeout_ms}ms")))?
         .map_err(|e| KvistError::Postgres(format_pg_error(&e)))?;
+    result.duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+    Ok(result)
+}
 
-    let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
-
+/// Run the statements and keep the rows of the last one that returns any. Rows over the limit are
+/// dropped as they arrive, so a huge result does not fill the memory.
+async fn read_result(
+    client: &tokio_postgres::Client,
+    sql: &str,
+) -> std::result::Result<WireQueryResult, tokio_postgres::Error> {
+    // `INSERT … RETURNING` returns rows too, but is not a read.
+    let ends_with_read = kvist_sql::parse_sql(sql)
+        .is_ok_and(|stmts| stmts.last().is_some_and(|stmt| stmt.is_read_only()));
     let mut columns: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
     let mut total_bytes: usize = 0;
     let mut truncated = false;
     let mut command = String::from("OK");
-    let mut affected: Option<usize> = None;
+    let mut affected = 0;
 
-    for msg in messages {
-        match msg {
+    let mut messages = pin!(client.simple_query_raw(sql).await?);
+    while let Some(msg) = messages.next().await {
+        match msg? {
             SimpleQueryMessage::Row(row) => {
                 if rows.len() >= MAX_SQL_ROWS || total_bytes >= MAX_SQL_BYTES {
                     truncated = true;
@@ -493,13 +506,14 @@ async fn execute_sql_on(
                 }
                 rows.push(vals);
             }
+            // The last one is what counts.
             SimpleQueryMessage::CommandComplete(count) => {
-                affected = Some(count as usize);
-                if rows.is_empty() {
-                    command = format!("{count} rows affected");
-                } else {
-                    command = format!("SELECT {count}");
-                }
+                affected = count as usize;
+                command = match count {
+                    _ if ends_with_read => format!("SELECT {count}"),
+                    1 => "1 row affected".into(),
+                    _ => format!("{count} rows affected"),
+                };
             }
             // Each statement that returns rows starts with this. Only the last one's are kept.
             SimpleQueryMessage::RowDescription(desc) => {
@@ -512,19 +526,16 @@ async fn execute_sql_on(
         }
     }
 
-    let row_count = if !rows.is_empty() {
-        rows.len()
-    } else {
-        affected.unwrap_or(0)
-    };
-
     Ok(WireQueryResult {
+        row_count: match columns.is_empty() {
+            true => affected,
+            false => rows.len(),
+        },
         columns,
         rows,
-        row_count,
         truncated,
         command,
-        duration_ms,
+        duration_ms: 0.0,
     })
 }
 
@@ -649,6 +660,18 @@ pub async fn get_table_rows(
         .collect();
 
     if columns.is_empty() {
+        let found = client
+            .query_opt(
+                "SELECT 1 FROM information_schema.tables \
+                 WHERE table_schema = $1 AND table_name = $2",
+                &[&schema, &table],
+            )
+            .await
+            .map_err(|e| KvistError::Postgres(format_pg_error(&e)))?;
+        if found.is_none() {
+            let name = fully_qualified(schema, table);
+            return Err(KvistError::NotFound(format!("table {name} does not exist")));
+        }
         return Ok(TableRowsPage {
             database: database.to_string(),
             schema: schema.to_string(),
@@ -667,7 +690,7 @@ pub async fn get_table_rows(
         .map(|c| format!("{}::text", quote_pg_ident(&c.name)))
         .collect::<Vec<_>>()
         .join(", ");
-    let fq = format!("{}.{}", quote_pg_ident(schema), quote_pg_ident(table));
+    let fq = fully_qualified(schema, table);
     let query = format!("SELECT {select_cols} FROM {fq} LIMIT {limit} OFFSET {offset}");
 
     let data_rows = client
@@ -698,6 +721,10 @@ pub async fn get_table_rows(
         limit,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
     })
+}
+
+fn fully_qualified(schema: &str, table: &str) -> String {
+    format!("{}.{}", quote_pg_ident(schema), quote_pg_ident(table))
 }
 
 pub async fn list_roles(backend: &BranchBackend, password: Option<&str>) -> Result<Vec<RoleInfo>> {

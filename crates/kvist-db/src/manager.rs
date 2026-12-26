@@ -852,110 +852,13 @@ impl KvistDbManager {
     /// O(delta) diff, 3-way merge, snapshot & rollback, and PG wire query latency!
     pub async fn run_live_benchmark(&self, project_id: &str) -> Result<Vec<KvistDbBenchStep>> {
         let store = self.get_or_open_store(project_id)?;
-        let mut steps = Vec::new();
         let tag = chrono::Utc::now().timestamp_micros();
-        let b1 = format!("_bench_br_{tag}");
-        let s1 = format!("_bench_snap_{tag}");
-
-        // 1. O(1) CoW DAG Branch Create
-        let t0 = Instant::now();
-        store
-            .create_branch(&b1, "main")
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
-        let br_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
-        steps.push(KvistDbBenchStep {
-            id: "kvistdb_branch".into(),
-            label: "KvistDB Native CoW Branch".into(),
-            strategy: "kvistdb_cow_dag".into(),
-            duration_ms: br_ms,
-            detail: format!(
-                "O(1) 64-bit DAG pointer ({:.1} µs, 0 KB idle RAM)",
-                br_ms * 1000.0
-            ),
-        });
-
-        // 2. Branch-local SQL write + O(delta) DIFF
-        {
-            let mut sess = kvist_sql::Session::new(store.clone(), &b1);
-            let _ = sess.execute_sql(
-                "CREATE TABLE IF NOT EXISTS _kvist_bench_tmp (id INT PRIMARY KEY, v TEXT);
-                 INSERT INTO _kvist_bench_tmp VALUES (1, 'hello-kvistdb') ON CONFLICT (id) DO UPDATE SET v = 'v2';",
-            );
-        }
-        let t1 = Instant::now();
-        let (diffs, dstats) = store
-            .diff_branches("main", &b1)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
-        let diff_ms = round4(t1.elapsed().as_secs_f64() * 1000.0);
-        steps.push(KvistDbBenchStep {
-            id: "kvistdb_diff".into(),
-            label: "O(delta) Merkle-Lite Branch DIFF".into(),
-            strategy: "kvistdb_merkle_diff".into(),
-            duration_ms: diff_ms,
-            detail: format!(
-                "{} changes ({} pages visited, {} subtrees skipped)",
-                diffs.len(),
-                dstats.pages_visited,
-                dstats.subtrees_skipped
-            ),
-        });
-
-        // 3. O(1) Snapshot Capture
-        let t2 = Instant::now();
-        store
-            .create_snapshot(&s1, &b1)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
-        let snap_ms = round4(t2.elapsed().as_secs_f64() * 1000.0);
-        steps.push(KvistDbBenchStep {
-            id: "kvistdb_snapshot".into(),
-            label: "Zero-Copy DAG Snapshot".into(),
-            strategy: "kvistdb_snapshot".into(),
-            duration_ms: snap_ms,
-            detail: format!("Immutable commit pin ({:.1} µs)", snap_ms * 1000.0),
-        });
-
-        // 4. Instant Snapshot Rollback
-        let t3 = Instant::now();
-        store
-            .restore_snapshot(&s1, &b1)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
-        let rb_ms = round4(t3.elapsed().as_secs_f64() * 1000.0);
-        steps.push(KvistDbBenchStep {
-            id: "kvistdb_rollback".into(),
-            label: "Atomic Snapshot Rollback".into(),
-            strategy: "kvistdb_rollback".into(),
-            duration_ms: rb_ms,
-            detail: format!("Zero-replay pointer swap ({:.1} µs)", rb_ms * 1000.0),
-        });
-
-        // 5. 3-Way Merge (preview/apply on throwaway target)
-        let b2 = format!("_bench_tgt_{tag}");
-        store
-            .create_branch(&b2, "main")
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
-        let t4 = Instant::now();
-        let mrep = store
-            .merge_branch(&b1, &b2, MergeStrategy::AbortOnConflict)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
-        let merge_ms = round4(t4.elapsed().as_secs_f64() * 1000.0);
-        steps.push(KvistDbBenchStep {
-            id: "kvistdb_merge".into(),
-            label: "3-Way DAG Branch Merge".into(),
-            strategy: "kvistdb_3way_merge".into(),
-            duration_ms: merge_ms,
-            detail: format!(
-                "{} changes merged, {} conflicts",
-                mrep.applied,
-                mrep.conflicts.len()
-            ),
-        });
-
-        // Cleanup temporary benchmark branches/snapshots
-        let _ = store.delete_snapshot(&s1);
-        let _ = store.delete_branch(&b1);
-        let _ = store.delete_branch(&b2);
-
-        Ok(steps)
+        let steps = benchmark_steps(&store, tag);
+        // Also after a failure: nothing else knows about these.
+        let _ = store.delete_snapshot(&format!("_bench_snap_{tag}"));
+        let _ = store.delete_branch(&format!("_bench_br_{tag}"));
+        let _ = store.delete_branch(&format!("_bench_tgt_{tag}"));
+        steps
     }
 
     /// Return the full 64-bit Commit DAG and branch heads for a project's KvistDB store.
@@ -1025,7 +928,7 @@ impl KvistDbManager {
         let snap_name = format!("_bk_{backup_id}");
         store
             .create_snapshot(&snap_name, branch_slug)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
+            .map_err(store_err)?;
         let vault_dir = self.backup_vault_dir(project_id, backup_id);
         let export_res = (|| -> Result<()> {
             store
@@ -1095,10 +998,10 @@ impl KvistDbManager {
         let strategy = if store.read_snapshot(&snap_name).is_ok() {
             store
                 .create_branch(new_branch_slug, "main")
-                .map_err(|e| KvistError::Storage(e.to_string()))?;
+                .map_err(store_err)?;
             if let Err(e) = store.restore_snapshot(&snap_name, new_branch_slug) {
                 let _ = store.delete_branch(new_branch_slug);
-                return Err(KvistError::Storage(e.to_string()));
+                return Err(store_err(e));
             }
             "kvistdb_backup_restore"
         } else {
@@ -1162,7 +1065,7 @@ impl KvistDbManager {
         if store.read_snapshot(&snap_name).is_ok() {
             store
                 .restore_snapshot_if_id(&snap_name, target_branch_slug, expected_target_branch_id)
-                .map_err(|e| KvistError::Storage(e.to_string()))?;
+                .map_err(store_err)?;
         } else {
             restore_branch_from_vault_archive(
                 &store,
@@ -1194,6 +1097,108 @@ impl KvistDbManager {
         self.last_vacuum.clear();
         self.stores.clear();
     }
+}
+
+/// The steps of [`KvistDbManager::run_live_benchmark`], on throwaway branches named after `tag`.
+fn benchmark_steps(store: &KvistStore, tag: i64) -> Result<Vec<KvistDbBenchStep>> {
+    let mut steps = Vec::new();
+    let b1 = format!("_bench_br_{tag}");
+    let s1 = format!("_bench_snap_{tag}");
+
+    // 1. O(1) CoW DAG Branch Create
+    let t0 = Instant::now();
+    store
+        .create_branch(&b1, "main")
+        .map_err(|e| KvistError::Storage(e.to_string()))?;
+    let br_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
+    steps.push(KvistDbBenchStep {
+        id: "kvistdb_branch".into(),
+        label: "KvistDB Native CoW Branch".into(),
+        strategy: "kvistdb_cow_dag".into(),
+        duration_ms: br_ms,
+        detail: format!(
+            "O(1) 64-bit DAG pointer ({:.1} µs, 0 KB idle RAM)",
+            br_ms * 1000.0
+        ),
+    });
+
+    // 2. Branch-local SQL write + O(delta) DIFF
+    {
+        let mut sess = kvist_sql::Session::new(store.clone(), &b1);
+        let _ = sess.execute_sql(
+            "CREATE TABLE IF NOT EXISTS _kvist_bench_tmp (id INT PRIMARY KEY, v TEXT);
+             INSERT INTO _kvist_bench_tmp VALUES (1, 'hello-kvistdb') ON CONFLICT (id) DO UPDATE SET v = 'v2';",
+        );
+    }
+    let t1 = Instant::now();
+    let (diffs, dstats) = store
+        .diff_branches("main", &b1)
+        .map_err(|e| KvistError::Storage(e.to_string()))?;
+    let diff_ms = round4(t1.elapsed().as_secs_f64() * 1000.0);
+    steps.push(KvistDbBenchStep {
+        id: "kvistdb_diff".into(),
+        label: "O(delta) Merkle-Lite Branch DIFF".into(),
+        strategy: "kvistdb_merkle_diff".into(),
+        duration_ms: diff_ms,
+        detail: format!(
+            "{} changes ({} pages visited, {} subtrees skipped)",
+            diffs.len(),
+            dstats.pages_visited,
+            dstats.subtrees_skipped
+        ),
+    });
+
+    // 3. O(1) Snapshot Capture
+    let t2 = Instant::now();
+    store
+        .create_snapshot(&s1, &b1)
+        .map_err(|e| KvistError::Storage(e.to_string()))?;
+    let snap_ms = round4(t2.elapsed().as_secs_f64() * 1000.0);
+    steps.push(KvistDbBenchStep {
+        id: "kvistdb_snapshot".into(),
+        label: "Zero-Copy DAG Snapshot".into(),
+        strategy: "kvistdb_snapshot".into(),
+        duration_ms: snap_ms,
+        detail: format!("Immutable commit pin ({:.1} µs)", snap_ms * 1000.0),
+    });
+
+    // 4. Instant Snapshot Rollback
+    let t3 = Instant::now();
+    store
+        .restore_snapshot(&s1, &b1)
+        .map_err(|e| KvistError::Storage(e.to_string()))?;
+    let rb_ms = round4(t3.elapsed().as_secs_f64() * 1000.0);
+    steps.push(KvistDbBenchStep {
+        id: "kvistdb_rollback".into(),
+        label: "Atomic Snapshot Rollback".into(),
+        strategy: "kvistdb_rollback".into(),
+        duration_ms: rb_ms,
+        detail: format!("Zero-replay pointer swap ({:.1} µs)", rb_ms * 1000.0),
+    });
+
+    // 5. 3-Way Merge (preview/apply on throwaway target)
+    let b2 = format!("_bench_tgt_{tag}");
+    store
+        .create_branch(&b2, "main")
+        .map_err(|e| KvistError::Storage(e.to_string()))?;
+    let t4 = Instant::now();
+    let mrep = store
+        .merge_branch(&b1, &b2, MergeStrategy::AbortOnConflict)
+        .map_err(|e| KvistError::Storage(e.to_string()))?;
+    let merge_ms = round4(t4.elapsed().as_secs_f64() * 1000.0);
+    steps.push(KvistDbBenchStep {
+        id: "kvistdb_merge".into(),
+        label: "3-Way DAG Branch Merge".into(),
+        strategy: "kvistdb_3way_merge".into(),
+        duration_ms: merge_ms,
+        detail: format!(
+            "{} changes merged, {} conflicts",
+            mrep.applied,
+            mrep.conflicts.len()
+        ),
+    });
+
+    Ok(steps)
 }
 
 /// Turn the schema part of a branch diff into a Git-style line diff.
@@ -1495,7 +1500,7 @@ fn restore_branch_from_vault_archive(
                 !create_target_branch,
                 format!("restore backup {backup_id} from archive"),
             )
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
+            .map_err(store_err)?;
         let _ = store.checkpoint();
         Ok(())
     })();

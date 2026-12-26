@@ -1,6 +1,8 @@
 //! End-to-end tests of the `kvistdb` binary: branch commands and per-branch passwords.
 
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -469,5 +471,26 @@ fn times_in_the_past() {
     assert_eq!(parse("1970-01-01T00:00:01.234Z"), Some(1_234));
     for bad in ["", "-", "-1", "-1y", "--1s", "-s", "yesterday"] {
         assert_eq!(parse(bad), None, "{bad}");
+    }
+}
+
+/// Whatever arrives on the socket gets an answer, not a closed connection.
+#[test]
+fn bad_requests_get_an_answer() {
+    let srv = Server::start("badreq", &[]);
+    let socket = srv.dir.join("kvistdb.sock");
+    for (request, problem) in [
+        (b"nonsense\n".to_vec(), "invalid request"),
+        (b"\"\xff\"\n".to_vec(), "not UTF-8"),
+        (vec![b'x'; 17 << 10], "longer than"),
+    ] {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        stream.write_all(&request).unwrap();
+        let mut answer = String::new();
+        BufReader::new(stream).read_line(&mut answer).unwrap();
+        assert!(answer.contains(problem), "{problem}: {answer:?}");
     }
 }
