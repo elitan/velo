@@ -217,6 +217,7 @@ impl Session {
             None => Ok(("COMMIT", None)),
             Some(tx) if tx.aborted => {
                 self.restore_tx_settings(tx, true);
+                let _ = self.save_unsaved_sequences(false);
                 Ok(("ROLLBACK", None))
             }
             Some(mut tx) => {
@@ -231,6 +232,7 @@ impl Session {
                     self.channel_actions = channel_actions;
                 } else {
                     self.restore_setting_entries(rollback_settings);
+                    let _ = self.save_unsaved_sequences(false);
                 }
                 r
             }

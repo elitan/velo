@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
+use super::columns::{is_always_generated, update_of_generated};
 use super::select::Bindings;
 use super::*;
 use crate::parser::reject_calls;
@@ -22,12 +23,13 @@ type Relation = (Vec<(Option<String>, String)>, Vec<DataType>);
 pub(super) enum TableExpr<'a> {
     Check,
     Default(&'a ColumnDef),
+    Generated(&'a ColumnDef),
     Index,
     IndexPredicate,
 }
 
 /// Finds the columns of queries without running them.
-struct Describer<'a> {
+pub(super) struct Describer<'a> {
     session: &'a Session,
     /// `WITH` queries by lower-case name.
     ctes: HashMap<String, Vec<ColumnInfo>>,
@@ -85,7 +87,7 @@ fn select_columns(items: &[SelectItem], env: &TypeEnv<'_>) -> Columns {
 }
 
 impl<'a> Describer<'a> {
-    fn new(session: &'a Session, done: Option<&'a CteMap>) -> Self {
+    pub(super) fn new(session: &'a Session, done: Option<&'a CteMap>) -> Self {
         Self {
             session,
             ctes: HashMap::new(),
@@ -98,7 +100,7 @@ impl<'a> Describer<'a> {
         }
     }
 
-    fn nested(&self) -> Self {
+    pub(super) fn nested(&self) -> Self {
         Self {
             session: self.session,
             ctes: self.ctes.clone(),
@@ -139,7 +141,7 @@ impl<'a> Describer<'a> {
         select_columns(items, env)
     }
 
-    fn add_ctes(&mut self, ctes: &[Cte], recursive: bool, parent: Option<&TypeEnv<'_>>) {
+    pub(super) fn add_ctes(&mut self, ctes: &[Cte], recursive: bool, parent: Option<&TypeEnv<'_>>) {
         for cte in ctes {
             self.add_cte(cte, recursive, parent);
         }
@@ -257,7 +259,12 @@ impl<'a> Describer<'a> {
         }
     }
 
-    fn from(&self, from: &[TableFactor], joins: &[Join], parent: Option<&TypeEnv<'_>>) -> Relation {
+    pub(super) fn from(
+        &self,
+        from: &[TableFactor],
+        joins: &[Join],
+        parent: Option<&TypeEnv<'_>>,
+    ) -> Relation {
         let mut relation: Relation = Default::default();
         for tf in from {
             let (names, types) = self.factor(tf, &relation, parent);
@@ -355,8 +362,8 @@ impl<'a> Describer<'a> {
             if let Some(columns) = self.ctes.get(&key) {
                 return columns.clone();
             }
-            if let Some((columns, _)) = self.done.and_then(|d| d.get(&key)) {
-                return columns.clone();
+            if let Some(cte) = self.done.and_then(|d| d.get(&key)) {
+                return cte.columns.clone();
             }
         }
         let info = |c: &ColumnDef| ColumnInfo {
@@ -402,6 +409,9 @@ impl<'a> Describer<'a> {
             }
             let table = resolve_table_in_search_path(&view, schema, name, &search_path)?;
             let Some(table) = table else {
+                if self.session.lookup_sequence(schema, name)?.is_some() {
+                    return Ok((sequence_columns(), None));
+                }
                 self.report(SqlError::undefined_table(name));
                 self.unsure();
                 return Ok((Vec::new(), None));
@@ -1029,12 +1039,25 @@ impl Session {
         let what = match place {
             TableExpr::Check => "check constraints",
             TableExpr::Default(_) => "DEFAULT expressions",
+            TableExpr::Generated(_) => "column generation expressions",
             TableExpr::Index => "index expressions",
             TableExpr::IndexPredicate => "index predicates",
         };
-        if contains_subquery(expr) {
+        if has_real_subquery(expr) {
+            // PostgreSQL names just one of them here.
+            let what = what.trim_end_matches('s');
             return Err(SqlError::feature_not_supported(format!(
                 "cannot use subquery in {what}"
+            )));
+        }
+        if contains_subquery(expr)
+            && matches!(
+                place,
+                TableExpr::Check | TableExpr::Index | TableExpr::IndexPredicate
+            )
+        {
+            return Err(SqlError::feature_not_supported(format!(
+                "cannot use functions that depend on the session in {what}"
             )));
         }
         reject_calls(expr, what)?;
@@ -1060,7 +1083,20 @@ impl Session {
             TableExpr::Check => resolve_condition(&mut expr, &env, "CHECK"),
             TableExpr::IndexPredicate => resolve_condition(&mut expr, &env, "WHERE"),
             TableExpr::Index => resolve(&mut expr, &env).map(drop),
-            TableExpr::Default(col) => resolve_assigned(&mut expr, &env, &col.data_type, &col.name),
+            TableExpr::Default(col) | TableExpr::Generated(col) => {
+                resolve_assigned(&mut expr, &env, &col.data_type, &col.name).map_err(|e| {
+                    if e.sqlstate() != "42804" {
+                        return e;
+                    }
+                    let message = e.to_string();
+                    let what = "but default expression is of type";
+                    SqlError::Pg {
+                        code: "42804",
+                        message: message.replacen("but expression is of type", what, 1),
+                    }
+                    .with_hint("You will need to rewrite or cast the expression.")
+                })
+            }
         }
     }
 
@@ -1166,9 +1202,13 @@ impl Session {
         let mut assignments = assignments.to_vec();
         self.with_types(names, types, ctes, |env| {
             for (name, expr) in &mut assignments {
-                let cidx =
-                    (schema.col_index(name)).ok_or_else(|| SqlError::undefined_column(name))?;
-                resolve_assigned(expr, env, &schema.columns[cidx].data_type, name)?;
+                let cidx = (schema.col_index(name))
+                    .ok_or_else(|| SqlError::undefined_column_of(&schema.name, name))?;
+                let col = &schema.columns[cidx];
+                if is_always_generated(col) && !matches!(expr, Expr::Default) {
+                    return Err(update_of_generated(col));
+                }
+                resolve_assigned(expr, env, &col.data_type, name)?;
             }
             Ok(assignments)
         })

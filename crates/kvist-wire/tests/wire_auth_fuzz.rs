@@ -95,7 +95,10 @@ impl Server {
         c.ask("Q SET lock_timeout = 3000");
         let update = c.ask("Q BEGIN; UPDATE t SET v = v; ROLLBACK");
         assert!(update[1].starts_with("done UPDATE"), "{update:?}");
-        assert_eq!(c.ask("Q SELECT pg_try_advisory_lock(1)")[1], "row t");
+        // Waits, like the update: a client can see the end of its connection just before the server
+        // releases the locks of the session.
+        let lock = c.ask("Q SELECT pg_advisory_lock(1)");
+        assert!(lock[1].starts_with("row"), "{lock:?}");
     }
 }
 

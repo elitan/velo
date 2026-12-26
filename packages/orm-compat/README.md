@@ -19,13 +19,18 @@ Integration tests running real PostgreSQL ORMs, query builders, and migration ru
 - **Prisma (`@prisma/adapter-pg`)** ([`test/prisma.test.ts`](./test/prisma.test.ts)):
   - Exercises Prisma's official `PrismaPg` driver adapter (`executeScript`, `executeRaw`, `queryRaw`, `startTransaction` with `READ COMMITTED` / `REPEATABLE READ`), PostgreSQL OID-to-Prisma `ColumnType` mapping, `_prisma_migrations`, advisory lock `72707369`, and `information_schema` introspection.
   - Note: We intentionally test `@prisma/adapter-pg` directly rather than installing the `prisma` CLI (`@prisma/engines`) so CI stays fast and free of native binary downloads.
+- **postgres.js** ([`test/postgres-js.test.ts`](./test/postgres-js.test.ts)):
+  - Named prepared statements, parameter and result types, `describe()`, cursors, pipelining, transactions, and savepoints
+  - Error fields (`schema_name`, `table_name`, `column_name`, `constraint_name`, `detail`)
+  - Sequences, streaming CSV `COPY`, `ALTER TYPE ... ADD VALUE`, and generated columns
+  - Set `COMPAT_POSTGRES_URL` to run the same tests against an empty PostgreSQL 18 database
 - **Rust `sqlx::migrate!` + `sqlx::PgPool`** (`crates/kvist-db/tests/sqlx_orm_compat.rs`):
   - Runs `sqlx::migrate!` (advisory lock migrations + `_sqlx_migrations`), prepared statements, `Decimal`, `JSONB`, arrays, `UUID`, `TIMESTAMPTZ`, and transactions against a live `kvistdb` binary with per-branch passwords.
 
 ## Running
 
 ```bash
-# TypeScript SDK + Drizzle / Kysely / Prisma compatibility suites
+# TypeScript SDK + Drizzle / Kysely / Prisma / postgres.js compatibility suites
 just test-sdk
 
 # Rust sqlx::migrate! + sqlx::PgPool compatibility suite

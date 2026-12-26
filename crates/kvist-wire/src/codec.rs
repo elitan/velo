@@ -2,7 +2,9 @@
 
 use bytes::{BufMut, BytesMut};
 use kvist_sql::types::{array_dimensions, uneven_array};
-use kvist_sql::{ColumnInfo, DataType, PgInterval, PgNumeric, SqlError, SqlResult, Value};
+use kvist_sql::{
+    ColumnInfo, DataType, ErrorFields, PgInterval, PgNumeric, SqlError, SqlResult, Value,
+};
 use uuid::Uuid;
 
 /// Microseconds between UNIX epoch (1970-01-01) and PostgreSQL epoch (2000-01-01).
@@ -732,13 +734,29 @@ pub fn write_data_row_checked(
 }
 
 pub fn write_copy_in_response(buf: &mut BytesMut, num_cols: usize) {
+    write_copy_response(buf, b'G', num_cols);
+}
+
+pub fn write_copy_out_response(buf: &mut BytesMut, num_cols: usize) {
+    write_copy_response(buf, b'H', num_cols);
+}
+
+pub fn write_copy_data(buf: &mut BytesMut, line: &[u8]) {
+    write_framed(buf, b'd', line);
+}
+
+pub fn write_copy_done(buf: &mut BytesMut) {
+    write_framed(buf, b'c', &[]);
+}
+
+fn write_copy_response(buf: &mut BytesMut, kind: u8, num_cols: usize) {
     let mut p = Vec::with_capacity(3 + num_cols * 2);
     p.push(0u8); // text format
     p.extend_from_slice(&(num_cols as i16).to_be_bytes());
     for _ in 0..num_cols {
         p.extend_from_slice(&0i16.to_be_bytes());
     }
-    write_framed(buf, b'G', &p);
+    write_framed(buf, kind, &p);
 }
 
 /// PostgreSQL Wire Protocol v3 `NotificationResponse` (`'A'`) for `LISTEN`/`NOTIFY`
@@ -754,11 +772,17 @@ pub fn write_notification_response(buf: &mut BytesMut, pid: i32, channel: &str, 
 }
 
 pub fn write_error_response(buf: &mut BytesMut, sqlstate: &str, message: &str) {
-    write_severity_error_response(buf, "ERROR", sqlstate, message);
+    write_severity_error_response(buf, "ERROR", sqlstate, message, None);
 }
 
 pub fn write_fatal_error_response(buf: &mut BytesMut, sqlstate: &str, message: &str) {
-    write_severity_error_response(buf, "FATAL", sqlstate, message);
+    write_severity_error_response(buf, "FATAL", sqlstate, message, None);
+}
+
+/// An `ErrorResponse` with everything that is known about `error`.
+pub fn write_sql_error(buf: &mut BytesMut, error: &SqlError) {
+    let message = error.to_string();
+    write_severity_error_response(buf, "ERROR", error.sqlstate(), &message, error.fields());
 }
 
 fn write_severity_error_response(
@@ -766,20 +790,34 @@ fn write_severity_error_response(
     severity: &str,
     sqlstate: &str,
     message: &str,
+    fields: Option<&ErrorFields>,
 ) {
     let mut p = Vec::with_capacity(32 + message.len());
-    p.push(b'S');
-    p.extend_from_slice(severity.as_bytes());
-    p.push(0);
-    p.push(b'V');
-    p.extend_from_slice(severity.as_bytes());
-    p.push(0);
-    p.push(b'C');
-    p.extend_from_slice(sqlstate.as_bytes());
-    p.push(0);
-    p.push(b'M');
-    p.extend_from_slice(message.as_bytes());
-    p.push(0);
+    let mut field = |kind: u8, value: &str| {
+        p.push(kind);
+        // A zero byte would end the field, and the client would lose track of the rest.
+        p.extend(value.bytes().filter(|&b| b != 0));
+        p.push(0);
+    };
+    field(b'S', severity);
+    field(b'V', severity);
+    field(b'C', sqlstate);
+    field(b'M', message);
+    if let Some(f) = fields {
+        for (kind, value) in [
+            (b'D', &f.detail),
+            (b'H', &f.hint),
+            (b's', &f.schema),
+            (b't', &f.table),
+            (b'c', &f.column),
+            (b'n', &f.constraint),
+            (b'W', &f.context),
+        ] {
+            if let Some(value) = value {
+                field(kind, value);
+            }
+        }
+    }
     p.push(0); // terminator
     write_framed(buf, b'E', &p);
 }

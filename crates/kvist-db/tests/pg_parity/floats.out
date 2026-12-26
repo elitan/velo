@@ -1,0 +1,67 @@
+-- Infinite numbers.
+# select 'inf'::float8, '-inf'::float8, 'Infinity'::float8, '-infinity'::float4, 'nan'::float8;
+float8|float8|float8|float4|float8
+ Infinity|-Infinity|Infinity|-Infinity|NaN
+SELECT 1
+# select 'inf'::float8::text, 'x' || 'inf'::float8, concat('-inf'::float8);
+text|?column?|concat
+ Infinity|xInfinity|-Infinity
+SELECT 1
+# select array['inf'::float8, '-inf'::float8, 'nan'::float8], array['inf'::float8]::text;
+array|array
+ {Infinity,-Infinity,NaN}|{Infinity}
+SELECT 1
+# select '{inf,-Infinity,NaN}'::float8[];
+float8
+ {Infinity,-Infinity,NaN}
+SELECT 1
+# select to_json('inf'::float8), to_jsonb('-inf'::float8);
+to_json|to_jsonb
+ "Infinity"|"-Infinity"
+SELECT 1
+# select 'inf'::numeric, '-inf'::numeric, 'inf'::float8::numeric, 'inf'::numeric::float8;
+numeric|numeric|numeric|float8
+ Infinity|-Infinity|Infinity|Infinity
+SELECT 1
+# create table inf_t(f float8 default 'inf', g float4, a float8[], h float8 generated always as (-f) stored);
+CREATE TABLE
+# insert into inf_t values (default, '-inf', array['inf'::float8, 1]);
+INSERT 0 1
+# insert into inf_t values ('infinity', '+inf', '{-inf}');
+INSERT 0 1
+# select * from inf_t;
+f|g|a|h
+ Infinity|-Infinity|{Infinity,1}|-Infinity
+ Infinity|Infinity|{-Infinity}|-Infinity
+SELECT 2
+# select f::text, g::text, a::text from inf_t;
+f|g|a
+ Infinity|-Infinity|{Infinity,1}
+ Infinity|Infinity|{-Infinity}
+SELECT 2
+# copy inf_t to stdout;
+copy out, 3 columns
+ > Infinity\t-Infinity\t{Infinity,1}\n
+ > Infinity\tInfinity\t{-Infinity}\n
+COPY 2
+# copy inf_t to stdout csv;
+copy out, 3 columns
+ > Infinity,-Infinity,"{Infinity,1}"\n
+ > Infinity,Infinity,{-Infinity}\n
+COPY 2
+# copy inf_t from stdin csv;
+COPY 1
+# select count(*) from inf_t where f = 'Infinity';
+count
+ 2
+SELECT 1
+# select string_agg(f::text, ','), array_agg(g), max(f), min(g), sum(f), avg(f) from inf_t;
+string_agg|array_agg|max|min|sum|avg
+ Infinity,Infinity,-Infinity|{-Infinity,Infinity,Infinity}|Infinity|-Infinity|NaN|NaN
+SELECT 1
+# select 'inf'::float8 - 'inf'::float8, 'inf'::float8 * 0, 1 / 'inf'::float8;
+?column?|?column?|?column?
+ NaN|NaN|0
+SELECT 1
+# select 1e308::float8 * 10;
+ERROR 22003 value out of range: overflow

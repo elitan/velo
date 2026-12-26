@@ -63,7 +63,18 @@ jobs:
       - name: Test installer and Homebrew formula scripts
         run: sh scripts/test-install.sh
 
+      - name: Test that failures are reported
+        run: just test-check
+
       - name: Run northstack CI verification (Rust, web, SDK & ORM compatibility)
         env:
           DATABASE_URL: sqlite:data/ci.db
         run: just ci
+
+      - name: Keep the full output of failed Rust tests
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-test-log
+          path: target/cargo-test.log
+          if-no-files-found: ignore

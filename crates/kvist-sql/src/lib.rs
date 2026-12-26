@@ -6,6 +6,7 @@ pub mod ast;
 pub mod catalog;
 mod commit;
 pub mod compiled;
+pub mod copy;
 mod datetime;
 pub mod error;
 pub mod eval;
@@ -28,9 +29,10 @@ mod typing;
 pub mod vectorized;
 
 pub use catalog::{ColumnInfo, TableSchema, list_tables, load_table};
-pub use error::{SqlError, SqlResult};
+pub use error::{ErrorFields, SqlError, SqlResult};
 pub use executor::{
-    ChannelAction, CompiledFor, PkUpdate, QueryResult, RowLockWait, Session, commit_touches_catalog,
+    ChannelAction, CompiledFor, CopyIn, CopyOut, PkUpdate, QueryResult, RowLockWait, Session,
+    commit_touches_catalog,
 };
 pub use interrupt::{ClientWait, Interrupt, SESSION_TERMINATED};
 pub use interval::PgInterval;
