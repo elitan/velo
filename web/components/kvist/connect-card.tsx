@@ -3,6 +3,7 @@ import { EyeIcon, EyeOffIcon, KeyRoundIcon, RefreshCwIcon } from "lucide-react";
 import type { BranchView } from "northstack";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { envLine, maskPassword } from "@/lib/connect-snippets";
 import { CopyButton } from "./copy-button";
 import { useOpenDialog } from "./dialogs";
 import { Section } from "./section";
@@ -11,27 +12,39 @@ import { TimeAgo } from "./time";
 export function ConnectCard({ view }: { view: BranchView }) {
   const { branch, connection } = view;
   const openDialog = useOpenDialog();
-  const [format, setFormat] = useState("uri");
+  const [format, setFormat] = useState("env");
   const [revealed, setRevealed] = useState(false);
 
   const formats = [
     {
-      id: "uri",
-      label: "URI",
-      value: connection.uri,
-      hint: "Works with any Postgres client. Each branch uses its own SCRAM-SHA-256 password.",
+      id: "env",
+      label: ".env",
+      copyLabel: "DATABASE_URL line",
+      value: envLine(connection.uri),
+      hint: "Works as it is with pg, Kysely, Drizzle, Prisma and other Postgres clients.",
     },
     {
-      id: "neon",
-      label: "Neon options",
-      value: connection.neonUri,
-      hint: "For tools that route with Neon's endpoint option.",
+      id: "uri",
+      label: "URI",
+      copyLabel: "connection URI",
+      value: connection.uri,
+      hint: connection.password
+        ? "For any Postgres client. Each branch has its own SCRAM-SHA-256 password."
+        : "For any Postgres client.",
     },
     {
       id: "psql",
       label: "psql",
+      copyLabel: "psql command",
       value: connection.psqlCommand,
       hint: "Paste into a terminal.",
+    },
+    {
+      id: "neon",
+      label: "Neon options",
+      copyLabel: "Neon connection URI",
+      value: connection.neonUri,
+      hint: "For tools that route with Neon's endpoint option.",
     },
   ];
 
@@ -57,11 +70,8 @@ export function ConnectCard({ view }: { view: BranchView }) {
             </TabsList>
           }
         >
-          {formats.map(({ id, label, value, hint }) => {
-            const displayed =
-              connection.password && !revealed
-                ? value.replace(`:${connection.password}@`, ":••••••••@")
-                : value;
+          {formats.map(({ id, copyLabel, value, hint }) => {
+            const displayed = revealed ? value : maskPassword(value, connection.password);
             return (
               <TabsContent key={id} value={id} className="p-4">
                 <div className="flex flex-wrap items-start gap-2 sm:flex-nowrap">
@@ -82,7 +92,7 @@ export function ConnectCard({ view }: { view: BranchView }) {
                       {revealed ? <EyeOffIcon className="size-4" /> : <EyeIcon className="size-4" />}
                     </Button>
                   ) : null}
-                  <CopyButton value={value} label={label} className="h-9">
+                  <CopyButton value={value} label={copyLabel} className="h-9">
                     Copy
                   </CopyButton>
                 </div>

@@ -6,7 +6,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { BranchListItem, BranchView, Snapshot } from "northstack";
+import type { BranchListItem, BranchView, DagCommitView, Snapshot } from "northstack";
 import { CreateBackupDialog } from "./create-backup-dialog";
 import { CreateBranchDialog } from "./create-branch-dialog";
 import {
@@ -21,7 +21,16 @@ import { RecoverToBranchDialog, RestoreInPlaceDialog } from "./recovery-dialogs"
 import type { RecoverySource } from "./use-recovery";
 
 export type DialogRequest =
-  | { kind: "create-branch"; projectId: string; parentId?: string; snapshot?: Snapshot }
+  | {
+      kind: "create-branch";
+      projectId: string;
+      parentId?: string;
+      snapshot?: Snapshot;
+      /** Copy the parent as it was at this commit. */
+      commit?: DagCommitView;
+      /** Start with a time in the past instead of the latest data. */
+      fromPast?: boolean;
+    }
   | { kind: "reset-branch"; view: BranchListItem }
   | { kind: "delete-branch"; view: BranchListItem }
   | { kind: "rotate-password"; view: BranchListItem }
@@ -84,6 +93,8 @@ function DialogBody({
           projectId={request.projectId}
           parentId={request.parentId}
           snapshot={request.snapshot}
+          commit={request.commit}
+          fromPast={request.fromPast}
           {...props}
         />
       );

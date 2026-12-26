@@ -65,3 +65,23 @@ export function historyOf(commits: DagCommitView[], slug: string): Set<number> {
   }
   return seen;
 }
+
+/** The branches with this commit in their history, as far as the list goes. */
+export function branchesWith(commits: DagCommitView[], id: number): string[] {
+  const slugs = commits.flatMap((c) => c.branchHeads);
+  return slugs.filter((slug) => historyOf(commits, slug).has(id)).sort();
+}
+
+/**
+ * Whether going back to the time of a commit gives exactly that commit. Not when a
+ * later one in the same history was written in the same millisecond.
+ */
+export function isOwnMoment(
+  commits: DagCommitView[],
+  history: Set<number>,
+  commit: DagCommitView,
+): boolean {
+  return !commits.some(
+    (c) => history.has(c.id) && c.id > commit.id && c.timestampMs <= commit.timestampMs,
+  );
+}

@@ -187,11 +187,21 @@ function Recovery({
           <div className="flex min-w-64 flex-1 flex-col gap-2">
             <PitrLegend replays={!isNative && nearest !== undefined} />
             <p className="text-xs text-muted-foreground tabular-nums">
-              {isNative
-                ? "Opens the commit history at that second. There is nothing to replay."
-                : nearest
-                  ? describeReplay(nearest, value)
-                  : null}
+              {isNative ? (
+                <>
+                  Opens the commit history at that second. There is nothing to replay.{" "}
+                  {rootId ? (
+                    <a
+                      href={`/branches/${rootId}?tab=history`}
+                      className="text-foreground underline decoration-foreground/30 underline-offset-4 hover:decoration-foreground"
+                    >
+                      Pick a commit instead
+                    </a>
+                  ) : null}
+                </>
+              ) : nearest ? (
+                describeReplay(nearest, value)
+              ) : null}
             </p>
           </div>
           <div className="flex flex-wrap-reverse items-center gap-2 max-sm:w-full max-sm:[&>*]:w-full">

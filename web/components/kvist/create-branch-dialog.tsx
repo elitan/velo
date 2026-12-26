@@ -5,6 +5,7 @@ import {
   navigate,
   type BranchCloneStrategy,
   type BranchListItem,
+  type DagCommitView,
   type Snapshot,
 } from "northstack";
 import { toast } from "sonner";
@@ -30,12 +31,15 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { describePhases, formatDateTime, formatMs, previewSlug } from "@/lib/format";
 import { refreshUntil } from "@/lib/steady-query";
+import { fromWallInput, toWallInput, zoneName } from "@/lib/timezone";
 import { cn } from "@/lib/utils";
 import { FormError } from "./confirm-dialog";
 import { TTL_PRESETS } from "./expiry-dialog";
+import { Segmented } from "./segmented";
 import { StatusDot } from "./status";
 import { isBranchListed, useProjectBranches } from "./use-active-project";
 import { useIsNativeEngine } from "./use-native-engine";
+import { useTimeZone } from "./use-time-zone";
 
 const STRATEGIES: Array<{
   value: BranchCloneStrategy;
@@ -65,16 +69,26 @@ const STRATEGIES: Array<{
 
 const NO_TTL = "none";
 
+type Source = "latest" | "past";
+const SOURCES: ReadonlyArray<{ value: Source; label: string }> = [
+  { value: "latest", label: "Now" },
+  { value: "past", label: "A point in time" },
+];
+
 export function CreateBranchDialog({
   projectId,
   parentId,
   snapshot,
+  commit,
+  fromPast = false,
   open,
   onOpenChange,
 }: {
   projectId: string;
   parentId?: string;
   snapshot?: Snapshot;
+  commit?: DagCommitView;
+  fromPast?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
@@ -89,6 +103,10 @@ export function CreateBranchDialog({
   const [ttl, setTtl] = useState(NO_TTL);
   const [autoScaleToZero, setAutoScaleToZero] = useState(true);
   const [durable, setDurable] = useState(false);
+  const { zone } = useTimeZone();
+  const [source, setSource] = useState<Source>(fromPast ? "past" : "latest");
+  const [at, setAt] = useState(() => toWallInput(Math.floor(Date.now() / 1000) - 300, zone));
+  const [badTime, setBadTime] = useState(false);
 
   const create = api.branches.create.useMutation({
     onSuccess: async ({ branch, timings }) => {
@@ -96,7 +114,7 @@ export function CreateBranchDialog({
       onOpenChange(false);
       navigate(`/branches/${branch.branch.id}`);
       toast.success(
-        `Created ${branch.branch.slug} in ${formatMs(timings.total_ms)} via ${timings.strategy}`,
+        `Created ${branch.branch.slug} in ${formatMs(timings.total_ms)}`,
         { description: describePhases(timings) },
       );
     },
@@ -104,10 +122,17 @@ export function CreateBranchDialog({
 
   const slug = previewSlug(name);
   const selectedParent = branches.find((b) => b.branch.id === parent);
+  const isPast = isNative && !snapshot && !commit && source === "past";
   const snapshotOwner = branches.find((b) => b.branch.id === snapshot?.branchId);
 
   function submit(event: FormEvent) {
     event.preventDefault();
+    const atSecs = fromWallInput(at, zone);
+    // Also catches a time that can't be read.
+    if (isPast && !(atSecs * 1000 <= Date.now())) {
+      setBadTime(true);
+      return;
+    }
     const options = {
       projectId,
       name: name.trim(),
@@ -122,6 +147,8 @@ export function CreateBranchDialog({
             ...options,
             parentBranchId: parent || undefined,
             strategy: isNative ? undefined : strategy,
+            atCommit: commit?.id,
+            atTimestamp: isPast ? new Date(atSecs * 1000).toISOString() : undefined,
           },
     );
   }
@@ -132,12 +159,18 @@ export function CreateBranchDialog({
         <form onSubmit={submit} className="flex min-w-0 flex-col gap-5">
           <DialogHeader>
             <DialogTitle className="text-base">
-              {snapshot ? "Branch from snapshot" : "Create branch"}
+              {snapshot
+                ? "Branch from snapshot"
+                : commit
+                  ? `Branch from commit #${commit.id}`
+                  : "Create branch"}
             </DialogTitle>
             <DialogDescription>
               {snapshot
                 ? `A new branch with ${snapshotOwner?.branch.slug ?? "the branch"} as it was at ${formatDateTime(snapshot.createdAt)}.`
-                : "A writable copy of the parent. Storage is shared until you change something."}
+                : commit
+                  ? `A new branch with ${selectedParent?.branch.slug ?? "the branch"} as it was at ${formatDateTime(new Date(commit.timestampMs).toISOString())}.`
+                  : "A writable copy of the parent. Storage is shared until you change something."}
             </DialogDescription>
           </DialogHeader>
 
@@ -168,6 +201,13 @@ export function CreateBranchDialog({
                 {isNative ? "instant CoW" : "clean clone ~28 ms"}
               </span>
             </div>
+          ) : commit ? (
+            <div className="flex items-center justify-between gap-4 rounded-md border bg-muted/40 px-3 py-2 font-mono text-xs">
+              <span className="truncate">{commit.message || "Commit"}</span>
+              <span className="whitespace-nowrap text-muted-foreground tabular-nums">
+                #{commit.id}
+              </span>
+            </div>
           ) : (
             <>
               <div className="flex flex-col gap-2">
@@ -186,7 +226,18 @@ export function CreateBranchDialog({
                   </SelectContent>
                 </Select>
               </div>
-              {isNative ? null : (
+              {isNative ? (
+                <SourcePicker
+                  value={source}
+                  onChange={setSource}
+                  at={at}
+                  onAtChange={(next) => {
+                    setBadTime(false);
+                    setAt(next);
+                  }}
+                  zone={zone}
+                />
+              ) : (
                 <StrategyPicker value={strategy} onChange={setStrategy} parent={selectedParent} />
               )}
             </>
@@ -244,7 +295,11 @@ export function CreateBranchDialog({
             </div>
           )}
 
-          <FormError message={create.error?.message} />
+          <FormError
+            message={
+              isPast && badTime ? "Pick a time that isn't in the future." : create.error?.message
+            }
+          />
           <DialogFooter>
             <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
               Cancel
@@ -256,6 +311,52 @@ export function CreateBranchDialog({
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function SourcePicker({
+  value,
+  onChange,
+  at,
+  onAtChange,
+  zone,
+}: {
+  value: Source;
+  onChange: (value: Source) => void;
+  /** As the `datetime-local` input has it, in `zone`. */
+  at: string;
+  onAtChange: (value: string) => void;
+  zone: string;
+}) {
+  return (
+    <div className="flex flex-col gap-2">
+      <span id="branch-source" className="text-sm leading-none font-medium">
+        Data from
+      </span>
+      <Segmented
+        aria-labelledby="branch-source"
+        value={value}
+        options={SOURCES}
+        onChange={onChange}
+      />
+      {value === "past" ? (
+        <>
+          <Input
+            type="datetime-local"
+            step={1}
+            aria-label="Point in time"
+            aria-describedby="branch-at-hint"
+            value={at}
+            onChange={(event) => onAtChange(event.target.value)}
+            className="font-mono"
+            required
+          />
+          <p id="branch-at-hint" className="text-xs text-muted-foreground">
+            In {zoneName(zone)} time. Reaches back as far as the recovery window of this project.
+          </p>
+        </>
+      ) : null}
+    </div>
   );
 }
 

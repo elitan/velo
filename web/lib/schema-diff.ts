@@ -59,6 +59,54 @@ function hunkHeader(lines: DiffLine[], from: number, to: number): string {
   return statement ? `${position} ${statement}` : position;
 }
 
+/** One row of a side-by-side diff. A side is null where only the other one has a line. */
+export type SplitRow = { base: DiffLine | null; target: DiffLine | null };
+
+/** What a line of SQL is about: `users` for `CREATE TABLE users (`, `email` for `email text`. */
+function subject(line: DiffLine): string | undefined {
+  return line.content.match(/^\s*(?:[A-Z]+\s+)*([\w".]+)/)?.[1];
+}
+
+/** Puts removed lines next to the added ones that took their place, matched by name first. */
+export function toSplitRows(lines: DiffLine[]): SplitRow[] {
+  const rows: SplitRow[] = [];
+  let removed: DiffLine[] = [];
+  let added: DiffLine[] = [];
+  function pairUp(base: DiffLine[], target: DiffLine[]) {
+    for (let i = 0; i < Math.max(base.length, target.length); i++) {
+      rows.push({ base: base[i] ?? null, target: target[i] ?? null });
+    }
+  }
+  function flush() {
+    // Lines without a match so far start here.
+    let base = 0;
+    let target = 0;
+    removed.forEach((line, i) => {
+      const name = subject(line);
+      const match =
+        name === undefined ? -1 : added.findIndex((a, j) => j >= target && subject(a) === name);
+      if (match === -1) return;
+      pairUp(removed.slice(base, i), added.slice(target, match));
+      rows.push({ base: line, target: added[match] ?? null });
+      base = i + 1;
+      target = match + 1;
+    });
+    pairUp(removed.slice(base), added.slice(target));
+    removed = [];
+    added = [];
+  }
+  for (const line of lines) {
+    if (line.kind === "removed") removed.push(line);
+    else if (line.kind === "added") added.push(line);
+    else {
+      flush();
+      rows.push({ base: line, target: line });
+    }
+  }
+  flush();
+  return rows;
+}
+
 const PREFIX: Record<string, string> = { added: "+", removed: "-" };
 
 export function linePrefix(line: DiffLine): string {

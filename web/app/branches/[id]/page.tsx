@@ -2,37 +2,24 @@ import { useEffect, useRef } from "react";
 import { api, navigate, type PageProps } from "northstack";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { BranchHeader } from "@/components/kvist/branch-header";
+import { DiffTab } from "@/components/kvist/diff-tab";
 import { EventStream } from "@/components/kvist/events";
-import { GitStudioTab } from "@/components/kvist/git-studio-tab";
+import { HistoryTab } from "@/components/kvist/history-tab";
 import { MonitoringTab } from "@/components/kvist/monitoring-tab";
 import { OverviewTab } from "@/components/kvist/overview-tab";
-import { PanelBoundary, SkeletonRows } from "@/components/kvist/panel-boundary";
 import { RolesTab } from "@/components/kvist/roles-tab";
-import { SchemaDiffTab } from "@/components/kvist/schema-diff-tab";
 import { Page } from "@/components/kvist/section";
 import { SnapshotsTab } from "@/components/kvist/snapshots-tab";
 import { SqlTab } from "@/components/kvist/sql-tab";
 import { TablesTab } from "@/components/kvist/tables-tab";
-
-// Work with the data, compare it, then run it.
-const TABS = [
-  { id: "overview", label: "Overview" },
-  { id: "sql", label: "SQL editor" },
-  { id: "tables", label: "Tables" },
-  { id: "git-studio", label: "Git for Data" },
-  { id: "schema-diff", label: "Schema diff" },
-  { id: "snapshots", label: "Snapshots" },
-  { id: "monitoring", label: "Monitoring" },
-  { id: "roles", label: "Roles & DBs" },
-  { id: "events", label: "Events" },
-];
+import { BRANCH_TABS, branchTab } from "@/lib/branch-tabs";
 
 // Each tab keeps its place, such as the open table, until the page is reloaded.
 const places = new Map<string, string>();
 
 export default function BranchPage({ params, searchParams }: PageProps<{ id: string }>) {
   const view = api.branches.get.useQuery({ id: params.id });
-  const tab = TABS.some((t) => t.id === searchParams.tab) ? searchParams.tab : "overview";
+  const tab = branchTab(searchParams.tab);
   const tabBar = useRef<HTMLDivElement>(null);
 
   useEffect(
@@ -49,7 +36,7 @@ export default function BranchPage({ params, searchParams }: PageProps<{ id: str
 
   function switchTo(next: string) {
     // Ask the URL, not `tab`: the page can still be rendering the last switch.
-    const from = new URLSearchParams(location.search).get("tab") ?? "overview";
+    const from = branchTab(new URLSearchParams(location.search).get("tab"));
     // A click reports twice, once for the press and once for the focus.
     if (next === from) return;
     places.set(`${params.id} ${from}`, location.search);
@@ -70,7 +57,7 @@ export default function BranchPage({ params, searchParams }: PageProps<{ id: str
           className="sticky top-14 z-20 -mx-4 overflow-x-auto border-b bg-background px-4 pb-[5px] sm:-mx-6 sm:px-6 lg:top-0 lg:mx-0 lg:px-0"
         >
           <TabsList variant="line" className="gap-4">
-            {TABS.map(({ id, label }) => (
+            {BRANCH_TABS.map(({ id, label }) => (
               <TabsTrigger key={id} value={id} className="px-0.5">
                 {label}
                 {id === "snapshots" && view.snapshotCount > 0 ? (
@@ -106,16 +93,18 @@ export default function BranchPage({ params, searchParams }: PageProps<{ id: str
             location={{ view: searchParams.view, sort: searchParams.sort }}
           />
         </TabsContent>
-        <TabsContent value="git-studio">
-          <GitStudioTab view={view} location={{ into: searchParams.into }} />
+        <TabsContent value="diff">
+          <DiffTab
+            view={view}
+            location={{
+              // Links from before the two diffs shared a tab say `into`.
+              base: searchParams.base ?? searchParams.into,
+              database: searchParams.database,
+            }}
+          />
         </TabsContent>
-        <TabsContent value="schema-diff">
-          <PanelBoundary fallback={<SkeletonRows rows={6} />}>
-            <SchemaDiffTab
-              view={view}
-              location={{ base: searchParams.base, database: searchParams.database }}
-            />
-          </PanelBoundary>
+        <TabsContent value="history">
+          <HistoryTab view={view} />
         </TabsContent>
         <TabsContent value="roles">
           <RolesTab key={view.branch.id} view={view} />
