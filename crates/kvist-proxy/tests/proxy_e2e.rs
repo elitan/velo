@@ -1207,7 +1207,7 @@ async fn odd_startups_do_not_tell_which_branches_exist() {
     // The server of a branch gets the packet without the name of the branch, but with the address
     // of the client, and takes up to 16 KiB. The port of the client has four or five digits.
     const MAX: usize = 16 * 1024;
-    let added = "kvist.client_addr\0127.0.0.1:50000\0".len() - "@main".len();
+    let added = "kvist.client_addr\x00127.0.0.1:50000\0".len() - "@main".len();
     let empty = startup_packet("postgres@main", &[(b"x", Vec::new())]).len();
     for (len, fits) in [
         (MAX - added - 1, true),
