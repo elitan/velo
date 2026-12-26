@@ -47,6 +47,8 @@ mod describe;
 mod enums;
 mod fast;
 mod levels;
+#[cfg(test)]
+mod savepoint_tests;
 mod select;
 mod sequences;
 mod windows;
@@ -198,10 +200,11 @@ pub enum ChannelAction {
 
 struct Savepoint {
     name: String,
-    overlay: OverlayMap,
+    /// Covers the statements up to the next savepoint, which has its own log.
+    undo: UndoLog,
     staged: usize,
-    /// The row locks held at that time.
-    locks: HashSet<Vec<u8>>,
+    /// Mark in `held_locks`.
+    locks: usize,
     advisory_locks: Vec<(AdvisoryKey, u32)>,
     local_settings: Vec<(String, Option<String>)>,
     rollback_settings_len: usize,
@@ -209,6 +212,58 @@ struct Savepoint {
     track_reads: bool,
     read_only: bool,
     channel_actions: usize,
+}
+
+/// How to get an `OverlayMap` back to what it was at a savepoint.
+#[derive(Default)]
+struct UndoLog {
+    /// Keys it did not have. Bulk loads only write such keys, so these cost no more than a push.
+    added: Vec<Vec<u8>>,
+    /// The first value replaced since. Useless for keys that are also in `added`.
+    replaced: BTreeMap<Vec<u8>, OverlayValue>,
+}
+
+impl UndoLog {
+    fn len(&self) -> usize {
+        self.added.len() + self.replaced.len()
+    }
+
+    /// Add what a statement replaced, in this order.
+    fn record(&mut self, replaced: Vec<(Vec<u8>, Option<OverlayValue>)>) {
+        for (key, old) in replaced {
+            match old {
+                Some(old) => _ = self.replaced.entry(key).or_insert(old),
+                None => self.added.push(key),
+            }
+        }
+    }
+
+    /// Add the log of the next savepoint, which is being released.
+    fn absorb(&mut self, mut newer: UndoLog) {
+        // Move the smaller part: a large log must not make every later release slow.
+        if newer.added.len() > self.added.len() {
+            std::mem::swap(&mut self.added, &mut newer.added);
+        }
+        self.added.append(&mut newer.added);
+        if newer.replaced.len() > self.replaced.len() {
+            for (key, old) in std::mem::take(&mut self.replaced) {
+                newer.replaced.insert(key, old);
+            }
+            self.replaced = newer.replaced;
+        } else {
+            for (key, old) in newer.replaced {
+                self.replaced.entry(key).or_insert(old);
+            }
+        }
+    }
+
+    fn undo(self, overlay: &mut OverlayMap) {
+        overlay.extend(self.replaced);
+        // Last, because some of these were replaced after they had been added.
+        for key in self.added {
+            overlay.remove(&key);
+        }
+    }
 }
 
 impl TxState {
@@ -233,7 +288,7 @@ impl TxState {
             staged: Vec::new(),
             schema_deps: BTreeMap::new(),
             savepoints: Vec::new(),
-            held_locks: LockSet::new(),
+            held_locks: LockSet::default(),
             read_keys: RefCell::default(),
             read_ranges: RefCell::default(),
             full_table_scans: RefCell::default(),
@@ -780,7 +835,7 @@ impl Session {
             in_statement: false,
             statement: RefCell::default(),
             param_types: RefCell::default(),
-            statement_locks: LockSet::new(),
+            statement_locks: LockSet::default(),
             retry: Cell::new(false),
             view_depth: Cell::new(0),
             subquery_cache: RefCell::default(),
@@ -1219,7 +1274,11 @@ impl Session {
         self.interrupt.finish();
         self.subquery_cache.get_mut().clear();
         self.in_subquery_cache.get_mut().clear();
-        *self.statement.get_mut() = StatementState::default();
+        let done = std::mem::take(self.statement.get_mut());
+        if let Some(sp) = self.tx.as_mut().and_then(|tx| tx.savepoints.last_mut()) {
+            // Also after an error: an aborted transaction keeps what the statement wrote so far.
+            sp.undo.record(done.replaced);
+        }
         self.statement_locks.clear();
         if self.tx.is_none() {
             // Without a transaction block, the statement is the transaction.
@@ -1333,7 +1392,7 @@ impl Session {
         // savepoint may still be needed.
         match tx.savepoints.last() {
             Some(sp) => {
-                tx.held_locks.retain(|k, _| sp.locks.contains(k));
+                tx.held_locks.release_since(sp.locks);
                 (self.store).advisory_unlock_xact(self.lock_owner, &sp.advisory_locks);
             }
             None => {
@@ -1581,17 +1640,20 @@ impl Session {
                         .iter()
                         .rposition(|sp| sp.name.eq_ignore_ascii_case(sp_name))
                     {
+                        // Newest first, so that the oldest value of a key wins.
+                        for sp in tx.savepoints[pos..].iter_mut().rev() {
+                            std::mem::take(&mut sp.undo).undo(&mut tx.overlay);
+                        }
                         tx.savepoints.truncate(pos + 1);
                         let sp = &tx.savepoints[pos];
-                        tx.overlay = sp.overlay.clone();
                         tx.staged.truncate(sp.staged);
-                        let locks = sp.locks.clone();
+                        let locks = sp.locks;
                         let saved_as_of = sp.as_of_commit;
                         let saved_track = sp.track_reads;
                         let saved_ro = sp.read_only;
                         let saved_local_settings = sp.local_settings.clone();
                         let rollback_settings_len = sp.rollback_settings_len;
-                        tx.held_locks.retain(|k, _| locks.contains(k));
+                        tx.held_locks.release_since(locks);
                         store.advisory_unlock_xact(owner, &sp.advisory_locks);
                         tx.channel_actions.truncate(sp.channel_actions);
                         as_of_changed = tx.as_of_commit != saved_as_of;
@@ -1623,9 +1685,9 @@ impl Session {
                 let tx = self.transaction_block("SAVEPOINT")?;
                 tx.savepoints.push(Savepoint {
                     name: name.clone(),
-                    overlay: tx.overlay.clone(),
+                    undo: UndoLog::default(),
                     staged: tx.staged.len(),
-                    locks: tx.held_locks.keys().cloned().collect(),
+                    locks: tx.held_locks.mark(),
                     advisory_locks,
                     local_settings: tx.local_settings.clone(),
                     rollback_settings_len: tx.rollback_settings.len(),
@@ -1644,11 +1706,28 @@ impl Session {
                     self.fail_transaction();
                     return Err(no_savepoint(name));
                 };
-                tx.savepoints.truncate(pos);
+                let released = tx.savepoints.split_off(pos);
+                if let Some(outer) = tx.savepoints.last_mut() {
+                    for sp in released {
+                        outer.undo.absorb(sp.undo);
+                    }
+                } else {
+                    tx.held_locks.forget_marks();
+                }
                 Ok(QueryResult::empty("RELEASE"))
             }
             _ => self.run_statement(|s| s.execute_inner(stmt, params)),
         }
+    }
+
+    /// Number of changes that `ROLLBACK TO` or `RELEASE` of this savepoint has to go through.
+    pub fn changes_since_savepoint(&self, name: &str) -> usize {
+        let Some(tx) = &self.tx else { return 0 };
+        let named = |sp: &Savepoint| sp.name.eq_ignore_ascii_case(name);
+        let pos = tx.savepoints.iter().rposition(named);
+        pos.map_or(0, |pos| {
+            tx.savepoints[pos..].iter().map(|sp| sp.undo.len()).sum()
+        })
     }
 
     /// Restore setting entries in reverse chronological order.
@@ -1698,6 +1777,7 @@ impl Session {
         if tx.overlay.is_empty() {
             return self.stage_sequences();
         }
+        tx.savepoints = Vec::new();
         let mut locks = std::mem::take(&mut tx.held_locks);
         let locker = self.locker();
         for ws in &tx.staged {
