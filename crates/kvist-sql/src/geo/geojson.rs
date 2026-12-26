@@ -4,8 +4,8 @@ use serde_json::Value as Json;
 
 use super::wkt::write_number;
 use super::{
-    Coord, EwkbGeometry, GEOJSON_DIGITS, Geometry, GeometryType, MAX_DEPTH, Polygon, WGS84_SRID,
-    check_line, clamp_srid, finite, polygon_from_rings, too_deep, unsupported_dimensions,
+    Coord, EwkbGeometry, GEOJSON_DIGITS, Geometry, GeometryType, Polygon, WGS84_SRID, check_line,
+    clamp_srid, finite, polygon_from_rings, unsupported_dimensions,
 };
 use crate::error::{SqlError, SqlResult};
 
@@ -21,7 +21,7 @@ impl EwkbGeometry {
             .map_err(|e| SqlError::internal(format!("invalid GeoJSON: {e}")))?;
         Ok(Self {
             srid: read_srid(&json).unwrap_or(srid),
-            geom: read_geometry(&json, 1)?,
+            geom: read_geometry(&json)?,
         })
     }
 
@@ -45,10 +45,8 @@ fn read_srid(json: &Json) -> Option<i32> {
     Some(clamp_srid(code.and_then(|c| c.parse().ok()).unwrap_or(0)))
 }
 
-fn read_geometry(json: &Json, depth: usize) -> SqlResult<Geometry> {
-    if depth > MAX_DEPTH {
-        return Err(too_deep());
-    }
+/// `serde_json` limits how deep this can go, to less than what WKB allows.
+fn read_geometry(json: &Json) -> SqlResult<Geometry> {
     let Some(name) = json.get("type").and_then(Json::as_str) else {
         return Err(SqlError::internal("unknown GeoJSON type"));
     };
@@ -60,7 +58,7 @@ fn read_geometry(json: &Json, depth: usize) -> SqlResult<Geometry> {
             .ok_or_else(|| SqlError::internal(format!("Unable to find '{name}' in GeoJSON string")))
     };
     if kind == GeometryType::GeometryCollection {
-        let parts = read_list(member("geometries")?, |g| read_geometry(g, depth + 1))?;
+        let parts = read_list(member("geometries")?, read_geometry)?;
         return Ok(Geometry::GeometryCollection(parts));
     }
     let coordinates = member("coordinates")?;

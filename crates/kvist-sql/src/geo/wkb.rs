@@ -1,8 +1,8 @@
 //! WKB, and EWKB, which adds the SRID.
 
 use super::{
-    Coord, Endian, EwkbGeometry, Geometry, GeometryType, MAX_DEPTH, Polygon, check_line,
-    clamp_srid, finite, polygon_from_rings, too_deep, unsupported_dimensions,
+    Coord, Endian, EwkbGeometry, Geometry, GeometryType, Polygon, check_depth, check_line,
+    clamp_srid, finite, polygon_from_rings, unsupported_dimensions,
 };
 use crate::error::{SqlError, SqlResult};
 
@@ -125,9 +125,6 @@ impl Reader<'_> {
     }
 
     fn geometry(&mut self, depth: usize) -> SqlResult<(i32, Geometry)> {
-        if depth > MAX_DEPTH {
-            return Err(too_deep());
-        }
         self.endian = match self.take()? {
             [0] => Endian::Big,
             [1] => Endian::Little,
@@ -151,6 +148,7 @@ impl Reader<'_> {
                 _ => SqlError::internal(format!("Unknown WKB type ({number})!")),
             });
         };
+        check_depth(kind, depth)?;
         let srid = match code & SRID_FLAG {
             0 => 0,
             _ => clamp_srid(self.u32()? as i32),
@@ -204,9 +202,8 @@ impl Reader<'_> {
         depth: usize,
         part: impl Fn(Geometry) -> Result<T, Geometry>,
     ) -> SqlResult<Vec<T>> {
-        // The smallest part is an empty line. Its byte order can differ from that of the whole.
-        let endian = self.endian;
-        let parts = self.list(9, |r| {
+        // The smallest part is an empty line.
+        self.list(9, |r| {
             part(r.geometry(depth + 1)?.1).map_err(|g| {
                 SqlError::internal(format!(
                     "{} cannot contain {} element",
@@ -214,9 +211,7 @@ impl Reader<'_> {
                     g.geometry_type().name()
                 ))
             })
-        });
-        self.endian = endian;
-        parts
+        })
     }
 }
 

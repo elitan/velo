@@ -69,23 +69,16 @@ static COEFFICIENTS: LazyLock<Coefficients> = LazyLock::new(|| {
     }
 });
 
-/// In meters.
+/// In meters. Longitudes are from -180 to 180, and latitudes from -90 to 90.
 pub(super) fn distance(p1: Coord, p2: Coord) -> f64 {
     // The difference in longitude is `lon12` plus a tiny rest.
     let (mut lon12, mut rest) = two_sum(p2.x, -p1.x);
     if lon12 < 0.0 {
         (lon12, rest) = (-lon12, -rest);
     }
-    while lon12 > 180.0 {
-        let (turned, more) = two_sum(lon12, -360.0);
-        (lon12, rest) = (
-            turned.abs(),
-            if turned < 0.0 {
-                -more - rest
-            } else {
-                more + rest
-            },
-        );
+    if lon12 > 180.0 {
+        let (left, more) = two_sum(360.0, -lon12);
+        (lon12, rest) = (left, more - rest);
     }
     let lam12 = (lon12 + rest).to_radians();
     // What is missing to the opposite meridian.

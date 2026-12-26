@@ -48,6 +48,9 @@ fn normalize(c: Coord) -> Coord {
     }
     // Into -180 to 180.
     let turn = |v: f64| {
+        if v == -360.0 {
+            return 0.0; // Not -0.
+        }
         let v = v % 360.0;
         if v > 180.0 {
             v - 360.0
@@ -134,7 +137,9 @@ struct Vertex {
 }
 
 impl Vertex {
+    /// Accepts what `into_geography` would change too, so that it is not needed before.
     fn new(coord: Coord) -> Self {
+        let coord = normalize(coord);
         let (sin_lon, cos_lon) = coord.x.to_radians().sin_cos();
         let (sin_lat, cos_lat) = coord.y.to_radians().sin_cos();
         Self {
@@ -251,39 +256,114 @@ fn add_polygons(geom: &Geometry, out: &mut Vec<SpherePolygon>) {
     }
 }
 
-/// A polygon on the sphere has two sides. The inside is the one around `center`.
-struct SpherePolygon {
-    rings: Vec<Vec<Vertex>>,
-    center: Vector,
-}
+/// The first ring is the exterior.
+struct SpherePolygon(Vec<Ring>);
 
 impl SpherePolygon {
     fn of(p: &Polygon) -> Option<Self> {
-        let rings: Vec<_> = p.rings().map(|r| vertices(r)).collect();
-        let exterior = rings.first()?;
-        let mut center = [0.0; 3];
-        for (axis, value) in center.iter_mut().enumerate() {
-            let values = exterior.iter().map(|v| v.at[axis]);
-            *value = values.clone().fold(f64::MAX, f64::min) + values.fold(f64::MIN, f64::max);
-        }
-        Some(Self { rings, center })
+        let rings: Vec<_> = p.rings().map(|r| Ring::new(vertices(r))).collect();
+        (!rings.is_empty()).then_some(Self(rings))
     }
 
     fn contains(&self, at: Vector) -> bool {
-        let mut inside = self.rings.iter().map(|ring| goes_around(ring, at));
-        dot(at, self.center) > 0.0 && inside.next() == Some(true) && !inside.any(|hole| hole)
+        let mut inside = self.0.iter().map(|ring| ring.contains(at));
+        inside.next() == Some(true) && !inside.any(|hole| hole)
     }
 }
 
-/// Whether the directions from `at` to the points of the ring make a full turn. They also do if the
-/// ring goes around the opposite point.
-fn goes_around(ring: &[Vertex], at: Vector) -> bool {
-    let turn = |a: Vector, b: Vector| {
-        let sin = dot(at, cross(a, b));
-        sin.atan2(dot(a, b) - dot(at, a) * dot(at, b))
+/// It divides the sphere in two, and the smaller part is the inside.
+struct Ring {
+    vertices: Vec<Vertex>,
+    size: RingSize,
+}
+
+enum RingSize {
+    /// All of it is less than 90 degrees away from this direction, which is not a unit vector.
+    Hemisphere(Vector),
+    Wide {
+        inside_is_left: bool,
+    },
+}
+
+impl Ring {
+    fn new(vertices: Vec<Vertex>) -> Self {
+        let center = [0, 1, 2].map(|axis| {
+            let values = vertices.iter().map(|v| v.at[axis]);
+            values.clone().fold(f64::MAX, f64::min) + values.fold(f64::MIN, f64::max)
+        });
+        let size = if vertices.iter().all(|v| dot(v.at, center) > 0.0) {
+            RingSize::Hemisphere(center)
+        } else {
+            RingSize::Wide {
+                inside_is_left: is_left_smaller(&vertices),
+            }
+        };
+        Self { vertices, size }
+    }
+
+    fn contains(&self, at: Vector) -> bool {
+        match self.size {
+            // Rings that cross themselves are no problem here.
+            RingSize::Hemisphere(center) => dot(at, center) > 0.0 && self.goes_around(at),
+            RingSize::Wide { inside_is_left } => self.is_left(at) == inside_is_left,
+        }
+    }
+
+    /// Whether the directions from `at` to the points of the ring make a full turn. They also do if
+    /// it goes around the opposite point.
+    fn goes_around(&self, at: Vector) -> bool {
+        let turn = |a: Vector, b: Vector| {
+            let sin = dot(at, cross(a, b));
+            sin.atan2(dot(a, b) - dot(at, a) * dot(at, b))
+        };
+        let edges = self.vertices.windows(2);
+        let turns: f64 = edges.map(|w| turn(w[0].at, w[1].at)).sum();
+        turns.abs() > std::f64::consts::PI
+    }
+
+    /// Goes from `at` to the middle of an edge, and counts the other edges on the way. The side from
+    /// which it arrives there tells where the end of the way is.
+    fn is_left(&self, at: Vector) -> bool {
+        let edges = || {
+            self.vertices
+                .windows(2)
+                .map(|w| (w[0].at, w[1].at))
+                .enumerate()
+        };
+        // The edge with the clearest side, so never one that points at `at`.
+        let sides = edges().filter_map(|(i, (a, b))| Some((i, dot(at, normal(a, b)?), a, b)));
+        let clearest = sides.max_by(|x, y| x.1.abs().total_cmp(&y.1.abs()));
+        let Some((target, side, a, b)) = clearest else {
+            return false;
+        };
+        let Some(middle) = unit([a[0] + b[0], a[1] + b[1], a[2] + b[2]]) else {
+            return false;
+        };
+        let way = cross(at, middle);
+        let crossed = edges().filter(|&(i, (a, b))| {
+            let (side_a, side_b) = (dot(way, a), dot(way, b));
+            if i == target || (side_a >= 0.0) == (side_b >= 0.0) {
+                return false;
+            }
+            let crossing = [0, 1, 2].map(|i| a[i] * side_b.abs() + b[i] * side_a.abs());
+            dot(cross(at, crossing), way) > 0.0 && dot(cross(crossing, middle), way) > 0.0
+        });
+        (side > 0.0) == (crossed.count() % 2 == 0)
+    }
+}
+
+/// Whether the part of the sphere on the left of the ring is smaller than that on the right.
+fn is_left_smaller(ring: &[Vertex]) -> bool {
+    // The areas of the triangles from the first point to each edge, by the formula of Eriksson.
+    // Their sum is the area on the left, give or take whole spheres.
+    let first = ring[0].at;
+    let triangle = |a: Vector, b: Vector| {
+        let volume = dot(first, cross(a, b));
+        2.0 * volume.atan2(1.0 + dot(first, a) + dot(a, b) + dot(b, first))
     };
-    let turns: f64 = ring.windows(2).map(|w| turn(w[0].at, w[1].at)).sum();
-    turns.abs() > std::f64::consts::PI
+    let area: f64 = ring.windows(2).map(|w| triangle(w[0].at, w[1].at)).sum();
+    let sphere = 4.0 * std::f64::consts::PI;
+    area - sphere * (area / sphere).round() > 0.0
 }
 
 /// The closest points so far, and the square of the straight distance between them.

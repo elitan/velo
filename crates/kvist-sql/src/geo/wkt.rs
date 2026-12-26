@@ -1,8 +1,8 @@
 //! WKT, and EWKT, which adds the SRID. Also how PostGIS prints coordinates.
 
 use super::{
-    Coord, EwkbGeometry, Geometry, GeometryType, MAX_DEPTH, Polygon, WKT_DIGITS, check_line,
-    clamp_srid, finite, polygon_from_rings, too_deep, unsupported_dimensions,
+    Coord, EwkbGeometry, Geometry, GeometryType, Polygon, WKT_DIGITS, check_depth, check_line,
+    clamp_srid, finite, polygon_from_rings, unsupported_dimensions,
 };
 use crate::error::{SqlError, SqlResult};
 
@@ -19,11 +19,14 @@ const UNSUPPORTED_TYPES: [&str; 8] = [
 ];
 
 impl EwkbGeometry {
-    /// Reads WKT or EWKT.
+    /// Reads WKT or EWKT. As in PostGIS, there can be hexadecimal WKB after the SRID too.
     pub fn from_wkt(text: &str) -> SqlResult<Self> {
         let mut p = Parser { rest: text };
         p.skip_spaces();
         let srid = p.srid()?;
+        if srid != 0 && p.rest.starts_with('0') {
+            return Ok(Self::new(srid, Self::from_hex(p.rest)?.geom));
+        }
         let geom = p.geometry(1)?;
         p.skip_spaces();
         if !p.rest.is_empty() {
@@ -102,9 +105,6 @@ impl Parser<'_> {
     }
 
     fn geometry(&mut self, depth: usize) -> SqlResult<Geometry> {
-        if depth > MAX_DEPTH {
-            return Err(too_deep());
-        }
         let Some(kind) = GeometryType::ALL.into_iter().find(|t| self.eat(t.name())) else {
             if UNSUPPORTED_TYPES.iter().any(|t| self.eat(t)) {
                 return Err(SqlError::feature_not_supported(
@@ -113,6 +113,7 @@ impl Parser<'_> {
             }
             return Err(syntax_error());
         };
+        check_depth(kind, depth)?;
         if self.eat("Z") || self.eat("M") {
             return Err(unsupported_dimensions());
         }

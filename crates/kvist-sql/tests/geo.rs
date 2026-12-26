@@ -47,7 +47,10 @@ fn formats_match_postgis() {
         }
         let srid = if g.srid == 0 { 4326 } else { g.srid };
         let read = EwkbGeometry::from_geojson(&json).unwrap();
-        assert_eq!(read, st_setsrid(g, srid), "{json}");
+        // The empty parts are lost if there is nothing else, as in PostGIS.
+        if !g.geom.is_empty() {
+            assert_eq!(read, st_setsrid(g, srid), "{json}");
+        }
     }
 }
 
@@ -63,6 +66,10 @@ fn wkt_is_read_as_in_postgis() {
         ("POINT(-5.E+2 5.)", ""),
         ("POINT(-5E+2 5.)", "POINT(-500 5)"),
         ("POINTEMPTY", "POINT EMPTY"),
+        (
+            "SRID=4326;0101000000000000000000F03F0000000000000040",
+            "SRID=4326;POINT(1 2)",
+        ),
         ("MULTIPOINT((1 2),3 4,EMPTY)", "MULTIPOINT(1 2,3 4,EMPTY)"),
         ("MULTIPOLYGON(EMPTY)", "MULTIPOLYGON(EMPTY)"),
         ("POINT(1 +5)", ""),
@@ -315,6 +322,7 @@ fn constraints_check_and_adapt_values() {
         (Geometry, &[], "SRID=1;POINT(1 2)", "SRID=1;POINT(1 2)"),
         (Geometry, &["MultiPoint"], "POINT(1 2)", "MULTIPOINT(1 2)"),
         (Geometry, &["MultiPoint"], "POINT EMPTY", "MULTIPOINT EMPTY"),
+        (Geometry, &["Point"], "MULTIPOINT EMPTY", "POINT EMPTY"),
         (
             Geometry,
             &["MULTILINESTRING"],
@@ -411,6 +419,8 @@ fn constraints_check_and_adapt_values() {
             .to_string()
     };
     assert_eq!(show(Geometry, &[]), "geometry");
+    assert_eq!(show(Geography, &[]), "geography");
+    assert_eq!(show(Geography, &["geometry"]), "geography(Geometry,4326)");
     assert_eq!(show(Geometry, &["point"]), "geometry(Point)");
     assert_eq!(
         show(Geometry, &["geometry", "4326"]),
@@ -471,6 +481,49 @@ fn predicates_match_postgis() {
     }
 }
 
+/// Adding WKB levels for the parts of multi-geometries must not make a stored value unreadable.
+#[test]
+fn the_deepest_geometries_can_be_stored() {
+    for (inner, fits) in [
+        ("POINT(1 2)", 198),
+        ("MULTIPOINT(1 2)", 197),
+        ("MULTIPOLYGON(((0 0,1 0,1 1,0 0)))", 197),
+    ] {
+        let nested = |n: usize| "GEOMETRYCOLLECTION(".repeat(n) + inner + &")".repeat(n);
+        let g = geometry(&nested(fits));
+        assert_eq!(EwkbGeometry::decode_bytes(&g.encode_bytes()).unwrap(), g);
+        assert!(EwkbGeometry::parse(&nested(fits + 1)).is_err());
+    }
+}
+
+/// Every edge is as high as the whole polygon, which is hard for an index by height.
+#[test]
+fn many_high_edges_are_fast() {
+    let teeth = 1000;
+    let mut comb = Vec::new();
+    for i in 0..teeth {
+        comb.push(Coord::new(f64::from(i), 1000.0));
+        comb.push(Coord::new(f64::from(i) + 0.5, 1.0));
+    }
+    let width = f64::from(teeth);
+    comb.extend(
+        [(width, 1000.0), (width, 0.0), (0.0, 0.0), (0.0, 1000.0)].map(|(x, y)| Coord::new(x, y)),
+    );
+    let comb = EwkbGeometry::new(
+        0,
+        Geometry::Polygon(Polygon {
+            exterior: comb,
+            holes: vec![],
+        }),
+    );
+    let start = std::time::Instant::now();
+    assert!(st_covers(&comb, &comb).unwrap());
+    assert!(st_contains(&comb, &geometry("LINESTRING(1 0.5,999 0.5)")).unwrap());
+    assert!(!st_covers(&comb, &geometry("LINESTRING(1 500,999 500)")).unwrap());
+    // It takes a fraction of a second without optimization, and minutes if this goes wrong.
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
 /// One float to either side of an edge is not on it, which needs more digits than a float has.
 #[test]
 fn points_next_to_an_edge_are_not_on_it() {
@@ -488,6 +541,9 @@ fn points_next_to_an_edge_are_not_on_it() {
         assert_eq!(covers(x.next_up()), (false, false));
         assert_eq!(covers(x.next_down()), (true, true));
     }
+    // On the line with decimal numbers and with rounding, but these floats are just outside.
+    let decimal = geometry("POLYGON((0.1 0,0.6 0,0.6 0.5,0.1 0))");
+    assert!(!st_covers(&decimal, &geometry("POINT(0.5 0.4)")).unwrap());
 }
 
 #[test]
@@ -556,6 +612,21 @@ fn geography_distances_match_postgis() {
             );
         }
     }
+    // Coordinates out of range that nobody brought back into it before.
+    let origin = geometry("POINT(0 0)");
+    for (text, wanted) in [
+        ("POINT(1000 1000)", "POINT(-80 -80)"),
+        ("POINT(3600000001 0)", "POINT(1 0)"),
+    ] {
+        let distance = st_distance_geography(&geometry(text), &origin).unwrap();
+        assert_eq!(
+            distance,
+            st_distance_geography(&geometry(wanted), &origin).unwrap()
+        );
+    }
+    let far = st_makepoint(1e300, -1e300).unwrap();
+    assert!(st_distance_geography(&far, &origin).unwrap().is_some());
+
     let plane = geometry("SRID=3857;POINT(1 2)");
     assert_eq!(
         error(st_distance_geography(&plane, &plane)),
@@ -572,6 +643,7 @@ fn geography_coordinates_go_around_the_globe() {
         ("POINT(-541 -271)", "POINT(179 89)"),
         ("POINT(0 200)", "POINT(0 -20)"),
         ("POINT(725 -95)", "POINT(5 -85)"),
+        ("POINT(-360 0)", "POINT(0 0)"),
     ] {
         assert_eq!(st_astext(&geography(text)), wanted);
     }
@@ -891,6 +963,22 @@ const PREDICATES: &[(&str, &str, &str)] = &[
 ];
 /// `ST_Distance` of geographies.
 const DISTANCES: &[(&str, &str, Option<f64>)] = &[
+    ("POINT(0 0)", "POINT(179.9 0)", Some(20003008.42150941)),
+    (
+        "POINT(95 0)",
+        "POLYGON((-100 -10,-50 -10,0 -10,50 -10,100 -10,100 10,50 10,0 10,-50 10,-100 10,-100 -10))",
+        Some(0.0),
+    ),
+    (
+        "POINT(61.81252434593037 40.784041820131876)",
+        "POLYGON((-164.1384444251452 38.79409896736671,-127.66323455289071 38.79409896736671,-91.18802468063622 38.79409896736671,-54.71281480838172 38.79409896736671,-18.23760493612724 38.79409896736671,18.23760493612724 38.79409896736671,54.71281480838175 38.79409896736671,91.1880246806362 38.79409896736671,127.66323455289071 38.79409896736671,164.1384444251452 38.79409896736671,164.1384444251452 49.98674704965135,127.66323455289071 49.98674704965135,91.1880246806362 49.98674704965135,54.71281480838175 49.98674704965135,18.23760493612724 49.98674704965135,-18.23760493612724 49.98674704965135,-54.71281480838172 49.98674704965135,-91.18802468063622 49.98674704965135,-127.66323455289071 49.98674704965135,-164.1384444251452 49.98674704965135,-164.1384444251452 38.79409896736671))",
+        Some(0.0),
+    ),
+    (
+        "POINT(-172.86581646969347 -62.167215627239635)",
+        "POLYGON((-55.407213460615175 -53.843473870264816,-27.703606730307587 -53.843473870264816,0.0 -53.843473870264816,27.70360673030759 -53.843473870264816,55.407213460615175 -53.843473870264816,55.407213460615175 -65.5567552076998,27.70360673030759 -65.5567552076998,0.0 -65.5567552076998,-27.703606730307587 -65.5567552076998,-55.407213460615175 -65.5567552076998,-55.407213460615175 -53.843473870264816))",
+        Some(4942177.15859093),
+    ),
     (
         "POINT(18.0686 59.3293)",
         "POINT(11.9746 57.7089)",
@@ -968,6 +1056,13 @@ struct Format {
 }
 /// `geojson` is empty where PostGIS does not support it.
 const FORMATS: &[Format] = &[
+    Format {
+        ewkt: "MULTILINESTRING(EMPTY,EMPTY)",
+        wkt: "MULTILINESTRING(EMPTY,EMPTY)",
+        hex: "010500000002000000010200000000000000010200000000000000",
+        big_endian: "000000000500000002000000000200000000000000000200000000",
+        geojson: "",
+    },
     Format {
         ewkt: "POINT(18.0686 59.3293)",
         wkt: "POINT(18.0686 59.3293)",

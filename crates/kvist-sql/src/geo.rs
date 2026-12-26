@@ -2,10 +2,11 @@
 //!
 //! This follows PostGIS 3.5, including its error texts, with these limits on purpose:
 //! - Only 2D. Z, M, curves, triangles and surfaces are refused instead of flattened.
-//! - Input is checked in every format, and PostGIS does that only for WKT: a line has at least two
-//!   points, a ring is closed and has at least four, and every coordinate is a finite number.
+//! - Every coordinate is a finite number. A line has at least two points, and a ring is closed and has
+//!   at least four, which PostGIS checks only for WKT.
 //! - Bytes after the end of a WKB value are refused.
-//! - Geography is only WGS 84 (SRID 4326).
+//! - Geography is only WGS 84 (SRID 4326). The inside of a ring is always the smaller part of the
+//!   globe. PostGIS sometimes takes the larger one if the ring goes more than half way around.
 //!
 //! Predicates expect valid geometries, as in PostGIS. They never panic for others, but the result
 //! may not mean much. No SQL type or function uses this module yet.
@@ -162,7 +163,7 @@ impl EwkbGeometry {
         }
     }
 
-    /// The input function of `geography`.
+    /// The input function of `geography`. Unlike that of PostGIS, it reads GeoJSON too.
     pub fn parse_geography(text: &str) -> SqlResult<Self> {
         Self::parse(text)?.into_geography()
     }
@@ -237,7 +238,7 @@ pub struct GeometryTypeConstraint {
     pub kind: SpatialKind,
     /// `None` accepts all types.
     pub geometry_type: Option<GeometryType>,
-    /// 0 accepts all SRIDs.
+    /// 0 accepts all SRIDs, which for geography means that there are no modifiers.
     pub srid: i32,
 }
 
@@ -264,8 +265,8 @@ impl GeometryTypeConstraint {
             return Err(invalid_parameter("Too many type modifiers"));
         }
         let srid = match kind {
-            SpatialKind::Geometry => srid,
-            SpatialKind::Geography => geography::check_srid(srid)?,
+            SpatialKind::Geography if !modifiers.is_empty() => geography::check_srid(srid)?,
+            _ => srid,
         };
         Ok(Self {
             kind,
@@ -295,6 +296,9 @@ impl GeometryTypeConstraint {
         let found = value.geom.geometry_type();
         value.geom = match (value.geom, wanted) {
             (geom, _) if found == wanted => geom,
+            (Geometry::MultiPoint(ps), GeometryType::Point) if ps.iter().all(Option::is_none) => {
+                Geometry::Point(None)
+            }
             (Geometry::Point(p), GeometryType::MultiPoint) => {
                 Geometry::MultiPoint(p.map(Some).into_iter().collect())
             }
@@ -558,6 +562,18 @@ fn unknown_type_modifier(name: &str) -> SqlError {
     invalid_parameter(format!("Invalid geometry type modifier: {name}"))
 }
 
+/// `depth` is that of a geometry of this type. The parts of multi-geometries count too, because WKB
+/// nests them. So what one format accepts can be written in every other one.
+fn check_depth(kind: GeometryType, depth: usize) -> SqlResult<()> {
+    let has_parts = kind as u32 >= GeometryType::MultiPoint as u32;
+    if depth + usize::from(has_parts) > MAX_DEPTH {
+        return Err(SqlError::internal(
+            "Geometry has too many chained collections",
+        ));
+    }
+    Ok(())
+}
+
 fn finite(c: Coord) -> SqlResult<Coord> {
     if c.x.is_finite() && c.y.is_finite() {
         Ok(c)
@@ -600,10 +616,6 @@ fn polygon_from_rings(mut rings: Vec<Vec<Coord>>) -> SqlResult<Polygon> {
 
 fn too_few_points() -> SqlError {
     SqlError::internal("geometry requires more points")
-}
-
-fn too_deep() -> SqlError {
-    SqlError::internal("Geometry has too many chained collections")
 }
 
 fn unsupported_dimensions() -> SqlError {

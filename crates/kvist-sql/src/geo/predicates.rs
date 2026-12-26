@@ -2,6 +2,7 @@
 //! exact, and never compute an intersection point. So they agree with each other, where PostGIS
 //! sometimes does not if a point is within a rounding error of an edge.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use super::{BBox, Coord, Edge, Geometry, Polygon};
@@ -148,7 +149,7 @@ fn relate(a: &Geometry, b: &Geometry) -> SqlResult<Option<bool>> {
         if !a_box.contains(&b_box) {
             return Ok(None);
         }
-        let area = EdgeIndex::near(&a_parts.polygons, &b_box);
+        let area = EdgeIndex::of_polygons(&a_parts.polygons);
         let lines = EdgeIndex::new(a_parts.line_edges());
         for edge in b_parts.line_edges() {
             let covered = if a_parts.polygons.is_empty() {
@@ -162,7 +163,7 @@ fn relate(a: &Geometry, b: &Geometry) -> SqlResult<Option<bool>> {
             }
         }
         if !b_parts.polygons.is_empty() {
-            if !area.covers_area(&EdgeIndex::near(&b_parts.polygons, &b_box)) {
+            if !area.covers_area(&EdgeIndex::of_polygons(&b_parts.polygons)) {
                 return Ok(None);
             }
             interiors = true;
@@ -194,79 +195,98 @@ pub(super) fn intersects(a: &Geometry, b: &Geometry) -> bool {
     }
     let near_a = EdgeIndex::new(b.edges().filter(|e| BBox::of_edge(*e).intersects(&a_box)));
     let mut near_b = (a.edges()).filter(|e| BBox::of_edge(*e).intersects(&b_box));
-    near_b.any(|e| near_a.close_to(e).any(|f| edges_intersect(e, f)))
+    near_b.any(|e| near_a.any_close(e, |f| edges_intersect(e, f)))
         || a.starts_in(&b)
         || b.starts_in(&a)
 }
 
-/// Edges of lines or polygons, in horizontal strips to find those at some height.
+/// Edges of lines or polygons, in a binary tree of the boxes around them.
 struct EdgeIndex {
-    /// With the number of the polygon.
-    edges: Vec<(usize, Edge)>,
-    /// The positions in `edges`, in order. An edge is in every strip that it touches.
-    strips: Vec<Vec<usize>>,
-    bottom: f64,
-    strip_height: f64,
+    edges: Vec<IndexedEdge>,
+    /// The children of node `i` are `2 * i` and `2 * i + 1`, and the root is 1. The last half has the
+    /// leaves, each for the next `LEAF_SIZE` edges.
+    nodes: Vec<Option<BBox>>,
 }
 
-/// More would need too much memory for polygons with many high edges.
-const MAX_STRIPS: usize = 256;
+struct IndexedEdge {
+    edge: Edge,
+    polygon: usize,
+    /// The number of the ring in all polygons. Edges with the same one follow each other.
+    ring: usize,
+}
+
+const LEAF_SIZE: usize = 8;
 
 impl EdgeIndex {
     fn new(edges: impl Iterator<Item = Edge>) -> Self {
-        Self::build(edges.map(|e| (0, e)).collect())
+        let indexed = |edge| IndexedEdge {
+            edge,
+            polygon: 0,
+            ring: 0,
+        };
+        Self::build(edges.map(indexed).collect())
     }
 
-    /// The edges of polygons that matter for locations in `bbox`. These are found by going right, so
-    /// everything on the right stays.
-    fn near(polygons: &[&Polygon], bbox: &BBox) -> Self {
-        let edges = polygons
-            .iter()
-            .enumerate()
-            .flat_map(|(i, p)| polygon_edges(p).map(move |e| (i, e)));
-        let near = |(_, e): &(usize, Edge)| {
-            let e = BBox::of_edge(*e);
-            e.min.y <= bbox.max.y && e.max.y >= bbox.min.y && e.max.x >= bbox.min.x
-        };
-        Self::build(edges.filter(near).collect())
+    fn of_polygons(polygons: &[&Polygon]) -> Self {
+        let rings = (polygons.iter().enumerate()).flat_map(|(i, p)| p.rings().map(move |r| (i, r)));
+        let edges = rings.enumerate().flat_map(|(ring, (polygon, path))| {
+            path_edges(path).map(move |edge| IndexedEdge {
+                edge,
+                polygon,
+                ring,
+            })
+        });
+        Self::build(edges.collect())
     }
 
-    fn build(edges: Vec<(usize, Edge)>) -> Self {
-        let boxes = || edges.iter().map(|(_, e)| BBox::of_edge(*e));
-        let bottom = boxes().map(|b| b.min.y).fold(f64::INFINITY, f64::min);
-        let top = boxes().map(|b| b.max.y).fold(f64::NEG_INFINITY, f64::max);
-        let count = edges.len().isqrt().clamp(1, MAX_STRIPS);
-        let mut index = Self {
-            strips: vec![vec![]; count],
-            bottom,
-            strip_height: (top - bottom) / count as f64,
-            edges: vec![],
-        };
-        for (i, (_, edge)) in edges.iter().enumerate() {
-            let strips = index.strips_of(*edge);
-            index.strips[strips].iter_mut().for_each(|s| s.push(i));
+    fn build(edges: Vec<IndexedEdge>) -> Self {
+        let leaves = edges.len().div_ceil(LEAF_SIZE).next_power_of_two();
+        let mut nodes = vec![None; 2 * leaves];
+        for (node, edges) in nodes[leaves..].iter_mut().zip(edges.chunks(LEAF_SIZE)) {
+            let boxes = edges.iter().map(|e| Some(BBox::of_edge(e.edge)));
+            *node = boxes.fold(None, BBox::merge);
         }
-        index.edges = edges;
-        index
+        for i in (1..leaves).rev() {
+            nodes[i] = BBox::merge(nodes[2 * i], nodes[2 * i + 1]);
+        }
+        Self { edges, nodes }
     }
 
-    /// Never decreases when `y` increases. Conversion of a float to an integer saturates, and makes 0
-    /// of NaN, which there is if all are at the same height.
-    fn strip(&self, y: f64) -> usize {
-        (((y - self.bottom) / self.strip_height) as usize).min(self.strips.len() - 1)
+    /// Goes through the tree in the order of the edges. `enter` gets the box and the edges of a node,
+    /// and tells whether to go on below it. Then `visit` gets the edges of leaves, until it is true.
+    fn walk(
+        &self,
+        mut enter: impl FnMut(&BBox, &[IndexedEdge]) -> bool,
+        mut visit: impl FnMut(&IndexedEdge) -> bool,
+    ) -> bool {
+        let leaves = self.nodes.len() / 2;
+        let mut todo = vec![(1, leaves)];
+        while let Some((node, width)) = todo.pop() {
+            let Some(bbox) = &self.nodes[node] else {
+                continue;
+            };
+            let start = (node * width - leaves) * LEAF_SIZE;
+            let end = (start + width * LEAF_SIZE).min(self.edges.len());
+            let edges = &self.edges[start..end];
+            if !enter(bbox, edges) {
+                continue;
+            }
+            if width > 1 {
+                todo.extend([(2 * node + 1, width / 2), (2 * node, width / 2)]);
+            } else if edges.iter().any(&mut visit) {
+                return true;
+            }
+        }
+        false
     }
 
-    fn strips_of(&self, edge: Edge) -> std::ops::RangeInclusive<usize> {
-        let bbox = BBox::of_edge(edge);
-        self.strip(bbox.min.y)..=self.strip(bbox.max.y)
-    }
-
-    /// Contains every edge that touches this one, some more than once.
-    fn close_to(&self, edge: Edge) -> impl Iterator<Item = Edge> {
-        let bbox = BBox::of_edge(edge);
-        (self.strips[self.strips_of(edge)].iter().flatten())
-            .map(|&i| self.edges[i].1)
-            .filter(move |e| BBox::of_edge(*e).intersects(&bbox))
+    /// Whether `found` is true for any of the edges with a box that touches that of `edge`.
+    fn any_close(&self, edge: Edge, mut found: impl FnMut(Edge) -> bool) -> bool {
+        let near = BBox::of_edge(edge);
+        self.walk(
+            |bbox, _| bbox.intersects(&near),
+            |e| BBox::of_edge(e.edge).intersects(&near) && found(e.edge),
+        )
     }
 
     /// Whether a polygon is directly to the left of the start of the edge from `p` to `q`.
@@ -278,35 +298,54 @@ impl EdgeIndex {
         // Whether what is as high as `p` is above that place.
         let level_is_above = q.y < p.y || (q.y == p.y && q.x < p.x);
         let is_above = |c: Coord| c.y > p.y || (c.y == p.y && level_is_above);
-        let mut inside = false;
-        let mut current = 0;
-        for &i in &self.strips[self.strip(p.y)] {
-            let (polygon, (a, b)) = self.edges[i];
-            if polygon != current {
-                if inside {
+        // The polygons that have an odd number so far. The last one is the only one that can change.
+        let odd = RefCell::new(Vec::<usize>::new());
+        let flip = |polygon| {
+            let mut odd = odd.borrow_mut();
+            if odd.pop_if(|last| *last == polygon).is_none() {
+                odd.push(polygon);
+            }
+        };
+        self.walk(
+            |bbox, edges| {
+                if bbox.max.x < p.x || bbox.min.y > p.y || bbox.max.y < p.y {
+                    return false;
+                }
+                let (Some(first), Some(last)) = (edges.first(), edges.last()) else {
+                    return false;
+                };
+                if bbox.min.x <= p.x || first.ring != last.ring {
                     return true;
                 }
-                current = polygon;
-            }
-            if is_above(a) == is_above(b) || (a.x < p.x && b.x < p.x) {
-                continue;
-            }
-            let up = b.y > a.y;
-            let side = match orient(a, b, p) {
-                0 => match orient(a, b, q) {
-                    // The edge goes along `p` and `q`, so if it has the same direction, the place is on
-                    // its left too.
-                    0 if up == (q.y > p.y) => 1,
-                    0 => -1,
+                // All of this part of a ring is on the right, so only its ends matter.
+                if is_above(first.edge.0) != is_above(last.edge.1) {
+                    flip(first.polygon);
+                }
+                false
+            },
+            |e| {
+                let (a, b) = e.edge;
+                if is_above(a) == is_above(b) || (a.x < p.x && b.x < p.x) {
+                    return false;
+                }
+                let up = b.y > a.y;
+                let side = match orient(a, b, p) {
+                    0 => match orient(a, b, q) {
+                        // The edge goes along `p` and `q`, so if it has the same direction, the place
+                        // is on its left too.
+                        0 if up == (q.y > p.y) => 1,
+                        0 => -1,
+                        side => side,
+                    },
                     side => side,
-                },
-                side => side,
-            };
-            if (side > 0) == up {
-                inside = !inside;
-            }
-        }
-        inside
+                };
+                if (side > 0) == up {
+                    flip(e.polygon);
+                }
+                false
+            },
+        );
+        !odd.into_inner().is_empty()
     }
 
     /// `None` if the polygons do not cover it, and otherwise whether some of it is not on a boundary.
@@ -326,14 +365,11 @@ impl EdgeIndex {
     fn covers_area(&self, b: &Self) -> bool {
         let covers_left = |p, q| !b.is_left_of(p, q) || self.is_left_of(p, q);
         let covers_sides = |(p, q): Edge| covers_left(p, q) && covers_left(q, p);
-        let along_b = |(_, e): &(usize, Edge)| {
-            self.covers_edge(*e).is_some()
-                && (self.split(*e)).is_some_and(|pieces| pieces.into_iter().all(covers_sides))
+        let covers_along = |e: &IndexedEdge| {
+            (b.split(e.edge)).is_some_and(|pieces| pieces.into_iter().all(covers_sides))
         };
-        let along_self = |(_, e): &(usize, Edge)| {
-            (b.split(*e)).is_some_and(|pieces| pieces.into_iter().all(covers_sides))
-        };
-        b.edges.iter().all(along_b) && self.edges.iter().all(along_self)
+        b.edges.iter().all(|e| self.covers_edge(e.edge).is_some())
+            && self.edges.iter().all(covers_along)
     }
 
     /// Cuts an edge where these edges touch it or end on it, so that the rest of each piece is either
@@ -345,16 +381,17 @@ impl EdgeIndex {
         }
         let bbox = BBox::of_edge(edge);
         let mut cuts = vec![s, e];
-        for (c, d) in self.close_to(edge) {
+        let crossed = self.any_close(edge, |(c, d)| {
             let (side_c, side_d) = (orient(s, e, c), orient(s, e, d));
             for (end, side) in [(c, side_c), (d, side_d)] {
                 if side == 0 && bbox.contains_coord(end) {
                     cuts.push(end);
                 }
             }
-            if side_c * side_d < 0 && orient(c, d, s) * orient(c, d, e) < 0 {
-                return None;
-            }
+            side_c * side_d < 0 && orient(c, d, s) * orient(c, d, e) < 0
+        });
+        if crossed {
+            return None;
         }
         cuts.sort_unstable_by(|a, b| compare(*a, *b));
         cuts.dedup();
@@ -377,10 +414,13 @@ impl EdgeIndex {
         if s == e {
             return true; // The edges next to it have this point too.
         }
-        let mut along: Vec<_> = (self.close_to(edge))
-            .map(sorted)
-            .filter(|(c, d)| orient(s, e, *c) == 0 && orient(s, e, *d) == 0)
-            .collect();
+        let mut along = Vec::new();
+        self.any_close(edge, |(c, d)| {
+            if orient(s, e, c) == 0 && orient(s, e, d) == 0 {
+                along.push(sorted((c, d)));
+            }
+            false
+        });
         along.sort_unstable_by(|a, b| compare(a.0, b.0));
         let mut covered_to = s;
         for (c, d) in along {
