@@ -462,22 +462,24 @@ impl LocalObjectStore {
 }
 
 /// Wait until the files are on the disk. Opens one at a time, as a process may not have many open.
-fn sync_files<'a>(files: impl Iterator<Item = &'a PathBuf>) -> std::io::Result<()> {
-    let mut files = files.peekable();
-    while let Some(path) = files.next() {
-        let file = OpenOptions::new().write(true).open(path)?;
-        // On macOS, `sync_all` also empties the cache of the disk, which takes long. Once is enough,
-        // after `fsync` has sent all files there.
-        #[cfg(target_os = "macos")]
-        if files.peek().is_some() {
-            use std::os::unix::io::AsRawFd;
+fn sync_files<'a>(files: impl Iterator<Item = &'a PathBuf> + Clone) -> std::io::Result<()> {
+    let open = |path: &PathBuf| OpenOptions::new().write(true).open(path);
+    // On macOS, `sync_all` also empties the cache of the disk, which takes long. Once is enough,
+    // after `fsync` has sent all files there.
+    #[cfg(target_os = "macos")]
+    let files = {
+        use std::os::unix::io::AsRawFd;
+        for path in files.clone() {
+            let file = open(path)?;
             // SAFETY: The descriptor is open for as long as `file` is.
             if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            continue;
         }
-        file.sync_all()?;
+        files.last().into_iter()
+    };
+    for path in files {
+        open(path)?.sync_all()?;
     }
     Ok(())
 }
