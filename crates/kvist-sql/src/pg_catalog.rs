@@ -996,7 +996,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
     }
 
     // pg_catalog.* (also resolvable unqualified like Postgres!)
-    if matches!(sch.as_deref(), None | Some("pg_catalog")) {
+    // Decoding every table of the database is slow, so rule out names of ordinary tables first.
+    if matches!(sch.as_deref(), None | Some("pg_catalog")) && lower.starts_with("pg_") {
         let tables = list_tables(view)?;
         match lower.as_str() {
             "pg_tables" => {

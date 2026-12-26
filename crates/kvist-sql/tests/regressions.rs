@@ -1707,3 +1707,31 @@ fn results_of_unknown_types_can_be_compared() {
         ],
     );
 }
+
+#[test]
+fn tables_named_like_catalog_tables_resolve_as_before() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE pg_own (id INT); INSERT INTO pg_own VALUES (1);
+         CREATE SCHEMA app; CREATE TABLE app.pg_class (id INT); INSERT INTO app.pg_class VALUES (2);
+         CREATE TABLE app.t (id INT); INSERT INTO app.t VALUES (3);
+         CREATE TABLE t (id INT); INSERT INTO t VALUES (4);",
+    );
+    assert_eq!(q(&mut s, "SELECT id FROM pg_own"), "1");
+    assert_eq!(q(&mut s, "SELECT id FROM app.pg_class"), "2");
+    assert_eq!(
+        q(&mut s, "SELECT count(*) FROM PG_Class WHERE relname = 't'"),
+        "2"
+    );
+    let hidden = "WITH pg_class AS (SELECT 5 AS id) SELECT id FROM pg_class";
+    assert_eq!(q(&mut s, hidden), "5");
+    assert_eq!(q(&mut s, "SELECT id FROM t"), "4");
+    run(&mut s, "SET search_path = app, public");
+    assert_eq!(q(&mut s, "SELECT id FROM t"), "3");
+    // Unqualified catalog tables come first.
+    assert_eq!(code(&mut s, "SELECT id FROM pg_class"), "42703");
+    assert_eq!(code(&mut s, "SELECT * FROM pg_catalog.t"), "42P01");
+    assert_eq!(code(&mut s, "SELECT * FROM pg_missing"), "42P01");
+}

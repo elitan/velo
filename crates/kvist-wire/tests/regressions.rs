@@ -1054,3 +1054,80 @@ async fn copy_out_sees_one_snapshot_and_can_be_cancelled() {
     drop(send_untyped(srv.port, 80_877_102, &key).await);
     assert_eq!(c.ready().await, (Some("57014".into()), b'I'));
 }
+
+/// Type OIDs of the parameters, and names and type OIDs of the columns, of a new statement.
+async fn describe(c: &mut Raw, sql: &str) -> (Vec<i32>, Vec<(String, i32)>) {
+    c.send(b'P', format!("\0{sql}\0\0\0").as_bytes()).await;
+    c.send(b'D', b"S\0").await;
+    c.send(b'S', b"").await;
+    let msgs = c.until(b'Z').await;
+    let int = |b: &[u8]| i32::from_be_bytes(b[..4].try_into().unwrap());
+    let params = &msgs.iter().find(|m| m.0 == b't').expect(sql).1;
+    let params = params[2..].chunks(4).map(int).collect();
+    let mut columns = Vec::new();
+    if let Some((_, row)) = msgs.iter().find(|m| m.0 == b'T') {
+        let mut rest = &row[2..];
+        while !rest.is_empty() {
+            let end = rest.iter().position(|b| *b == 0).unwrap();
+            let name = String::from_utf8(rest[..end].to_vec()).unwrap();
+            columns.push((name, int(&rest[end + 7..])));
+            rest = &rest[end + 19..];
+        }
+    }
+    (params, columns)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn statements_do_not_decode_the_tables_they_do_not_use() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    assert_eq!(
+        c.query("CREATE TABLE b (id BIGINT PRIMARY KEY, code TEXT)")
+            .await
+            .0,
+        None
+    );
+    let setup = "INSERT INTO b (id, code) VALUES (1, 'x')";
+    assert_eq!(c.query(setup).await.0, None);
+    // Reading the schema of this table fails, so whatever reads all schemas fails.
+    let mut key = kvist_sql::catalog::db_namespace_prefix("postgres");
+    key.extend(kvist_sql::catalog::table_catalog_key_in_schema(
+        "public", "broken",
+    ));
+    srv.store.put("main", key, b"{}".to_vec()).unwrap();
+    assert_eq!(c.query("SELECT * FROM pg_tables").await.0.unwrap(), "XX000");
+
+    // The client may give the types.
+    c.send(
+        b'P',
+        b"\0SELECT id FROM b WHERE code = $1 AND id = $2\0\0\x02\0\0\x04\x13\0\0\0\0",
+    )
+    .await;
+    c.send(b'D', b"S\0").await;
+    c.send(b'S', b"").await;
+    let msgs = c.until(b'Z').await;
+    let types = &msgs.iter().find(|m| m.0 == b't').unwrap().1;
+    assert_eq!(types[..], *b"\0\x02\0\0\x04\x13\0\0\0\x14");
+
+    let params = b"\0\x01\0\0\0\x01x\0\0";
+    for sql in [
+        "SELECT id FROM b WHERE code = $1",
+        "WITH q AS (SELECT * FROM b) SELECT id FROM q WHERE code = $1",
+        "SELECT id FROM b WHERE EXISTS (SELECT 1 FROM b x WHERE x.code = $1 AND x.id = b.id)",
+    ] {
+        for tx in ["ROLLBACK", "BEGIN"] {
+            c.query(tx).await;
+            let (types, columns) = describe(&mut c, sql).await;
+            assert_eq!(
+                (types, columns),
+                (vec![25], vec![("id".to_string(), 20)]),
+                "{sql}"
+            );
+            c.send(b'B', &[b"\0\0\0\0", &params[..]].concat()).await;
+            c.send(b'E', b"\0\0\0\0\0").await;
+            c.send(b'S', b"").await;
+            let msgs = c.until(b'Z').await;
+            assert!(msgs.iter().any(|m| m.0 == b'D'), "{sql}");
+        }
+    }
+}
