@@ -320,6 +320,39 @@ fn show_regclass(expr: &mut Expr) {
     }
 }
 
+/// The same for what a query returns to the client. Queries inside it keep the numbers, to compare
+/// them with others.
+fn show_regclasses(query: &mut Query) {
+    fn visit(body: &mut SetExpr) {
+        match body {
+            SetExpr::Select(select) => {
+                let items = select.projection.iter_mut().filter_map(|item| match item {
+                    SelectItem::Expr { expr, .. } => Some(expr),
+                    _ => None,
+                });
+                // These have to stay equal to the items they stand for.
+                items
+                    .chain(&mut select.group_by)
+                    .chain(&mut select.distinct_on)
+                    .for_each(show_regclass);
+            }
+            SetExpr::Query(query) => show_regclasses(query),
+            SetExpr::Union { left, right, .. }
+            | SetExpr::Intersect { left, right, .. }
+            | SetExpr::Except { left, right, .. } => {
+                visit(left);
+                visit(right);
+            }
+            SetExpr::Values(_) => {}
+        }
+    }
+    visit(&mut query.body);
+    query
+        .order_by
+        .iter_mut()
+        .for_each(|o| show_regclass(&mut o.expr));
+}
+
 fn binary(left: Expr, op: BinaryOp, right: Expr) -> Expr {
     Expr::Binary {
         left: Box::new(left),
@@ -799,7 +832,9 @@ impl Parser {
             return self.parse_with_statement();
         }
         if self.is_kw("SELECT") || self.is_kw("VALUES") || matches!(self.peek(), Token::LParen) {
-            return Ok(Statement::Query(self.parse_query()?));
+            let mut query = self.parse_query()?;
+            show_regclasses(&mut query);
+            return Ok(Statement::Query(query));
         }
         if self.eat_kw("CREATE") {
             return self.parse_create();
@@ -1112,8 +1147,9 @@ impl Parser {
         if self.eat_kw("DELETE") {
             return Ok(Statement::Delete(self.parse_delete(with, recursive)?));
         }
-        let q = self.parse_query_after_with(with, recursive)?;
-        Ok(Statement::Query(q))
+        let mut query = self.parse_query_after_with(with, recursive)?;
+        show_regclasses(&mut query);
+        Ok(Statement::Query(query))
     }
 
     fn parse_create(&mut self) -> SqlResult<Statement> {

@@ -1,0 +1,56 @@
+-- A regclass is shown as the name of the relation. Tools like Drizzle Kit look for serial columns with it.
+# create table rg(id serial primary key, a int, b bigserial, i int generated always as identity);
+CREATE TABLE
+# create schema rs; create table rs.rt(id int);
+CREATE SCHEMA
+CREATE TABLE
+# select 'rg'::regclass;
+regclass
+ rg
+SELECT 1
+# select 'rs.rt'::regclass as x, 'rg_id_seq'::regclass, 'rg_pkey'::regclass;
+x|regclass|regclass
+ rs.rt|rg_id_seq|rg_pkey
+SELECT 1
+# select null::regclass, 0::regclass, 99999999::regclass;
+regclass|regclass|regclass
+ NULL|-|99999999
+SELECT 1
+# select 'missing'::regclass;
+ERROR 42P01 relation "missing" does not exist
+# select 'rg'::regclass::oid = 'rg'::regclass, 'rg'::regclass::text;
+?column?|text
+ t|rg
+SELECT 1
+# select pg_get_serial_sequence('"public"."rg"', 'id'), pg_get_serial_sequence('"public"."rg"', 'id')::regclass;
+pg_get_serial_sequence|pg_get_serial_sequence
+ public.rg_id_seq|rg_id_seq
+SELECT 1
+# select a.attname, pg_get_serial_sequence('"public"."rg"', a.attname)::regclass as seq_name from pg_attribute a where a.attrelid = 'rg'::regclass and a.attnum > 0 order by a.attnum;
+attname|seq_name
+ id|rg_id_seq
+ a|NULL
+ b|rg_b_seq
+ i|rg_i_seq
+SELECT 4
+# select distinct attrelid::regclass from pg_attribute where attrelid = 'rg'::regclass;
+attrelid
+ rg
+SELECT 1
+# select attrelid::regclass, count(*) from pg_attribute where attrelid = 'rg'::regclass and attnum > 0 group by attrelid::regclass;
+attrelid|count
+ rg|4
+SELECT 1
+# select 'rg'::regclass union all select 'rs.rt'::regclass;
+regclass
+ rg
+ rs.rt
+SELECT 2
+# with t as (select 'rg'::regclass as oid) select relname, c.oid::regclass from pg_class c join t on c.oid = t.oid;
+relname|oid
+ rg|rg
+SELECT 1
+# select relname from pg_class where oid in (select 'rg'::regclass);
+relname
+ rg
+SELECT 1

@@ -8759,7 +8759,10 @@ fn default_expr_name(expr: &Expr) -> String {
                     Some("row") => strong("row"),
                     Some(cast) if cast.starts_with("reg") => (args.first().and_then(find))
                         .filter(|(_, strong)| *strong)
-                        .or_else(|| Some((cast.trim_end_matches("_array").into(), false))),
+                        .or_else(|| {
+                            let cast = cast.trim_end_matches("_array").trim_end_matches("_text");
+                            Some((cast.into(), false))
+                        }),
                     Some(_) => None,
                 }
             }

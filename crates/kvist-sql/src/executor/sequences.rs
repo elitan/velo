@@ -225,6 +225,9 @@ impl Session {
 
     /// The name of a relation with its schema where that is needed, or else the OID.
     pub(super) fn relation_name(&self, oid: i64) -> SqlResult<String> {
+        if oid == 0 {
+            return Ok("-".into());
+        }
         let relations = self.relations()?;
         let found = relations.into_iter().find(|r| r.0 == oid);
         Ok(match found {
