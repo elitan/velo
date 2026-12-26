@@ -685,3 +685,53 @@ fn ctid_in_a_lateral_subquery_is_the_position_in_the_table() {
         assert_eq!(q(&mut s, &sql), "3", "{sql}");
     }
 }
+
+#[test]
+fn a_limit_after_a_join_keeps_the_conditions_on_all_tables() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT); CREATE INDEX t_v ON t (v);
+         CREATE TABLE u (id INT PRIMARY KEY, ok BOOL);
+         INSERT INTO t SELECT i, 100 - i FROM generate_series(1, 50) i;
+         INSERT INTO u SELECT i, i % 10 = 0 FROM generate_series(1, 50) i",
+    );
+    for from in [
+        "t JOIN u ON u.id = t.id",
+        "t LEFT JOIN u ON u.id = t.id",
+        "t CROSS JOIN LATERAL (SELECT * FROM u WHERE u.id = t.id LIMIT 1) u",
+        "(SELECT * FROM t WHERE id > 1 ORDER BY id LIMIT 40) t JOIN u ON u.id = t.id",
+    ] {
+        for (order, id) in [("t.id", "10"), ("t.v", "40")] {
+            let sql = format!(
+                "SELECT t.id FROM {from} WHERE t.id > 2 AND t.id < 45 AND u.ok ORDER BY {order} LIMIT 1"
+            );
+            assert_eq!(q(&mut s, &sql), id, "{sql}");
+        }
+    }
+    let sql = "SELECT t.id FROM t, u WHERE t.id > 2 AND u.id = t.id AND u.ok ORDER BY 1 LIMIT 1";
+    assert_eq!(q(&mut s, sql), "10");
+}
+
+#[test]
+fn names_that_swap_columns_are_resolved_once_in_order_by() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT); CREATE INDEX t_v ON t (v);
+         INSERT INTO t VALUES (1, 30), (2, 10), (3, 20)",
+    );
+    for from in ["t", "t LEFT JOIN t u ON u.id = t.id"] {
+        for (order, row) in [
+            ("id", "10|2"),
+            ("v", "30|1"),
+            ("1", "10|2"),
+            ("2 DESC", "20|3"),
+        ] {
+            let sql = format!("SELECT t.v AS id, t.id AS v FROM {from} ORDER BY {order} LIMIT 1");
+            assert_eq!(q(&mut s, &sql), row, "{sql}");
+        }
+    }
+}
