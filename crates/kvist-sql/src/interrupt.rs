@@ -254,12 +254,13 @@ pub(crate) struct Locker<'a> {
 }
 
 impl Locker<'_> {
-    pub fn lock(&self, key: &[u8]) -> SqlResult<RowLockGuard> {
+    pub fn lock(&self, key: &[u8]) -> SqlResult<Arc<RowLockGuard>> {
         if let Some(guard) = self.try_lock(key) {
             return Ok(guard);
         }
         self.earlier.borrow_mut().clear();
-        (self.store).lock_row(self.branch_id, key, self.owner, self.while_waiting())
+        let guard = (self.store).lock_row(self.branch_id, key, self.owner, self.while_waiting())?;
+        Ok(Arc::new(guard))
     }
 
     pub fn lock_advisory(&self, key: &AdvisoryKey, for_tx: bool) -> SqlResult<()> {
@@ -278,9 +279,12 @@ impl Locker<'_> {
         }
     }
 
-    pub fn try_lock(&self, key: &[u8]) -> Option<RowLockGuard> {
-        (self.earlier.borrow_mut().remove(key))
-            .or_else(|| self.store.try_lock_row(self.branch_id, key, self.owner))
+    pub fn try_lock(&self, key: &[u8]) -> Option<Arc<RowLockGuard>> {
+        let earlier = self.earlier.borrow_mut().remove(key);
+        earlier.or_else(|| {
+            let guard = self.store.try_lock_row(self.branch_id, key, self.owner)?;
+            Some(Arc::new(guard))
+        })
     }
 }
 

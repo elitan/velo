@@ -7,10 +7,12 @@
 use std::cell::RefCell;
 
 use crate::ast::{BinaryOp, Expr, Query, UnaryOp};
+use crate::builtins::is_builtin;
 use crate::error::{SqlError, SqlResult};
 use crate::eval::OuterRow;
 use crate::executor::{for_each_child, for_each_child_mut};
 use crate::geo::{self, SpatialKind};
+use crate::parser::argument_value;
 use crate::tsearch::functions::{operator_type, result_type};
 use crate::types::{DataType, Value};
 
@@ -26,6 +28,39 @@ pub(crate) struct TypeEnv<'a> {
     pub params: &'a RefCell<Vec<Option<DataType>>>,
     /// Types of the columns of a query.
     pub subquery: &'a dyn Fn(&Query, &TypeEnv<'_>) -> Vec<Option<DataType>>,
+    pub functions: &'a dyn UserFunctions,
+}
+
+/// The functions that are not built in.
+pub(crate) trait UserFunctions {
+    /// The type of a call whose arguments have these types, or `None` if there is no such function.
+    fn result_type(
+        &self,
+        name: &str,
+        args: &[Expr],
+        types: &[Option<DataType>],
+    ) -> Option<DataType>;
+
+    /// The types that a call wants for its arguments. Empty if there is no such function.
+    fn argument_types(
+        &self,
+        name: &str,
+        args: &[Expr],
+        types: &[Option<DataType>],
+    ) -> Vec<Option<DataType>>;
+}
+
+/// For places that can only use built-in functions.
+pub(crate) struct NoFunctions;
+
+impl UserFunctions for NoFunctions {
+    fn result_type(&self, _: &str, _: &[Expr], _: &[Option<DataType>]) -> Option<DataType> {
+        None
+    }
+
+    fn argument_types(&self, _: &str, _: &[Expr], _: &[Option<DataType>]) -> Vec<Option<DataType>> {
+        Vec::new()
+    }
 }
 
 impl TypeEnv<'_> {
@@ -80,7 +115,9 @@ impl TypeEnv<'_> {
                 let [.., table, name] = &parts[..] else {
                     return Ok(());
                 };
-                if self.any_column(&|q, n| is(q, table) && n.eq_ignore_ascii_case(name)) {
+                if self.any_column(&|q, n| {
+                    is(q, table) && (name == "*" || n.eq_ignore_ascii_case(name))
+                }) {
                     Ok(())
                 } else if self.any_column(&|q, _| is(q, table)) {
                     Err(SqlError::undefined_column_in(table, name))
@@ -436,6 +473,16 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         },
         "gen_random_uuid" | "uuid_generate_v4" | "uuidv7" | "gen_uuid_v7" => T::Uuid,
         "generate_series" => series_type(args),
+        crate::parser::NAMED_ARG => args.get(1).cloned().flatten()?,
+        crate::parser::VARIADIC_ARG => first?,
+        "jsonb_set" => T::Jsonb,
+        "timezone" => match args.get(1).cloned().flatten() {
+            Some(T::Timestamptz | T::Date) => T::Timestamp,
+            Some(T::Timestamp) => T::Timestamptz,
+            // A string literal is a point in time, too.
+            None => T::Timestamp,
+            _ => return None,
+        },
         "unnest" => match first? {
             T::Array(inner) => *inner,
             t => t,
@@ -486,7 +533,14 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "current_setting"
         | "set_config"
         | "format_type"
-        | "quote_ident" => T::Text,
+        | "quote_ident"
+        | "quote_literal"
+        | "quote_nullable"
+        | "format"
+        | "pg_get_functiondef"
+        | "pg_get_function_arguments"
+        | "pg_get_function_identity_arguments"
+        | "pg_get_function_result" => T::Text,
         _ => {
             return result_type(name)
                 .or_else(|| crate::extensions::result_type(name))
@@ -549,6 +603,9 @@ fn type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<T> {
                 return Some(T::Array(Box::new(kids[0].clone().unwrap_or(T::Text))));
             }
             // The operands after the arguments belong to `FILTER`, `ORDER BY` and `OVER`.
+            if !is_builtin(name) {
+                return (env.functions).result_type(name, args, &kids[..args.len()]);
+            }
             function(&name.to_ascii_lowercase(), &kids[..args.len()])
         }
         Expr::ArrayLiteral(items) if items.is_empty() => None,
@@ -686,6 +743,13 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
         }
         Expr::ArrayLiteral(items) => common(&items.iter().collect::<Vec<_>>()),
         Expr::Subscript { index, .. } => expect_type(index, Some(T::Int4), env),
+        Expr::Function { name, args, .. } if !is_builtin(name) => {
+            let types: Vec<_> = args.iter().map(type_of).collect();
+            let wanted = env.functions.argument_types(name, args, &types);
+            for (arg, t) in args.iter().zip(wanted) {
+                expect_type(argument_value(arg), t, env);
+            }
+        }
         Expr::Function { name, args, .. } => {
             let name = name.to_ascii_lowercase();
             match name.as_str() {

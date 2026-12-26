@@ -4,7 +4,10 @@ use kvist_store::{ReadSnapshot, SequenceState, WriteBatch, next_prefix};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::ast::{ColumnDef, Expr, ForeignKeyAction, IndexMethod, Query, TableConstraint, UnaryOp};
+use crate::ast::{
+    ColumnDef, Expr, ForeignKeyAction, FunctionArg, FunctionOptions, FunctionReturns, FunctionType,
+    IndexMethod, Query, TableConstraint, UnaryOp,
+};
 use crate::error::{SqlError, SqlResult};
 use crate::executor::{enum_call_argument, for_each_child};
 use crate::geo::GeometryTypeConstraint;
@@ -17,6 +20,7 @@ use crate::types::{
 pub const PREFIX_CAT_TABLE: &[u8] = b"\x01cat/tbl/";
 pub const PREFIX_CAT_VIEW: &[u8] = b"\x01cat/view/";
 pub const PREFIX_CAT_ENUM: &[u8] = b"\x01cat/enum/";
+pub const PREFIX_CAT_FUNCTION: &[u8] = b"\x01cat/func/";
 pub const PREFIX_CAT_SCHEMA: &[u8] = b"\x01cat/schema/";
 pub const PREFIX_CAT_DB: &[u8] = b"\x01cat/db/";
 pub const PREFIX_CAT_META: &[u8] = b"\x01cat/meta/";
@@ -203,6 +207,63 @@ pub struct EnumSchema {
     /// How often a label got another name. Transactions that wrote rows with the old one notice.
     #[serde(default)]
     pub renames: u32,
+}
+
+/// A function that was made with `CREATE FUNCTION`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionSchema {
+    pub id: u32,
+    #[serde(default = "default_public_schema")]
+    pub schema: String,
+    pub name: String,
+    #[serde(default)]
+    pub args: Vec<FunctionArg>,
+    pub returns: FunctionReturns,
+    /// `sql` or `plpgsql`
+    pub language: String,
+    pub body: String,
+    #[serde(default)]
+    pub options: FunctionOptions,
+}
+
+impl FunctionSchema {
+    pub fn inputs(&self) -> impl Iterator<Item = &FunctionArg> {
+        self.args.iter().filter(|a| a.is_input())
+    }
+
+    pub fn returns_set(&self) -> bool {
+        matches!(self.returns, FunctionReturns::SetOf(_))
+    }
+
+    pub fn is_trigger(&self) -> bool {
+        self.returns.ty().is("trigger")
+    }
+
+    /// `name(int4, text)`, as in error messages.
+    pub fn signature(&self) -> String {
+        let types: Vec<String> = self.inputs().map(|a| function_type_name(&a.ty)).collect();
+        format!("{}({})", self.name, types.join(", "))
+    }
+
+    /// Functions with the same name differ in the types of their arguments.
+    pub fn key(&self) -> Vec<u8> {
+        let mut key = PREFIX_CAT_FUNCTION.to_vec();
+        let types: Vec<String> = self.inputs().map(|a| function_type_name(&a.ty)).collect();
+        for part in [&self.schema, &self.name, &types.join(",")] {
+            key.extend_from_slice(part.as_bytes());
+            key.push(0);
+        }
+        key
+    }
+}
+
+/// The name of a type in SQL.
+pub fn function_type_name(ty: &FunctionType) -> String {
+    match &ty.name {
+        Some(name) if matches!(ty.data_type, DataType::Array(_)) => format!("{name}[]"),
+        Some(name) => name.clone(),
+        None => ty.data_type.pg_display_name(),
+    }
 }
 
 /// A sequence. Its position is not part of this, as that is not subject to transactions.
@@ -1537,6 +1598,11 @@ pub fn list_enums<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<EnumSchema>> {
     Ok(out)
 }
 
+pub fn list_functions<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<FunctionSchema>> {
+    let entries = view.kv_scan_prefix(PREFIX_CAT_FUNCTION)?;
+    entries.iter().map(|(_, bytes)| from_json(bytes)).collect()
+}
+
 pub fn load_enum_in_schema<V: KvView + ?Sized>(
     view: &V,
     schema: &str,
@@ -2001,6 +2067,9 @@ pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> Strin
         114 => "json".into(),
         700 => "real".into(),
         701 => "double precision".into(),
+        2249 => "record".into(),
+        2278 => "void".into(),
+        2279 => "trigger".into(),
         1000 => "boolean[]".into(),
         1001 => "bytea[]".into(),
         1005 => "smallint[]".into(),

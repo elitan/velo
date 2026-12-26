@@ -359,7 +359,7 @@ pub(super) fn check_unambiguous(expr: &Expr, bindings: &Bindings) -> SqlResult<(
 
 // ---- GROUP BY ----
 
-fn item_name(item: &SelectItem) -> Option<String> {
+pub(super) fn item_name(item: &SelectItem) -> Option<String> {
     match item {
         SelectItem::Expr { expr, alias } => {
             Some((alias.clone()).unwrap_or_else(|| default_expr_name(expr)))

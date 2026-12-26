@@ -195,6 +195,7 @@ impl<'a> UsedNames<'a> {
             } => self.exprs([start, stop].into_iter().chain(step)),
             TableFactor::Unnest {
                 exprs,
+                is_call: _,
                 with_ordinality: _,
                 alias: _,
                 col_aliases: _,

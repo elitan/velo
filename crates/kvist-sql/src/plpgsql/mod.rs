@@ -1,4 +1,5 @@
-//! PL/pgSQL: a parser and an interpreter for functions, triggers and `DO` blocks.
+//! PL/pgSQL: a parser and an interpreter for functions, triggers and `DO` blocks. Functions in
+//! `LANGUAGE sql` run here, too: their statements are those of a body without control flow.
 //!
 //! [`parse_function`] turns the body of a function into a [`Function`], which checks its syntax and
 //! resolves its variables. [`Function::call`] and [`Function::fire`] run it. All SQL in it, down to
@@ -29,5 +30,5 @@ pub use ast::*;
 pub use bind::Sql;
 pub use host::{Budget, Limits, Notice, Params, PlPgSqlHost};
 pub use interpreter::{Returned, TriggerCall, TriggerEvent, TriggerLevel, TriggerTime};
-pub use parser::{parse_do_block, parse_function, parse_type};
+pub use parser::{parse_do_block, parse_function, parse_sql_function, parse_type};
 pub use value::Record;

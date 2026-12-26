@@ -15,6 +15,7 @@ use kvist_store::{
 };
 
 use crate::ast::*;
+use crate::builtins::is_builtin;
 use crate::catalog::*;
 use crate::catalog_lookup::CatalogLookup;
 use crate::columns::{LazyFilter, RowColumnsView, UsedNames};
@@ -34,12 +35,13 @@ use crate::multimodal::{
     trigram_keys,
 };
 use crate::numeric::PgNumeric;
-use crate::parser::parse_sql;
+use crate::parser::{VARIADIC_ARG, argument_value, base_name, call, parse_sql};
 use crate::pg_catalog::resolve_virtual_table;
 use crate::planner::{
     BoundExpr, Planning, ScanPlan, extract_col_for_scan, format_explain_query, gives_text_vector,
     plan_table_scan,
 };
+use crate::plpgsql::Budget;
 use crate::trgm;
 use crate::tsearch;
 use crate::types::{
@@ -61,6 +63,7 @@ mod enums;
 mod extensions;
 mod fast;
 mod first_table;
+mod functions;
 mod joins;
 mod levels;
 #[cfg(test)]
@@ -80,6 +83,7 @@ use describe::{series_name, settle_types, unnest_names, values_types};
 pub(crate) use enums::enum_call_argument;
 use enums::{EnumType, label_position};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
+use functions::{FunctionsCache, Notices};
 use joins::{
     EarlyWhere, JoinKey, Joined, RowIndex, connected, equal_columns, is_constant_cast, keep_rows,
     may_go_first,
@@ -1018,6 +1022,7 @@ struct StatementState {
     before: Option<Arc<OverlayMap>>,
     /// What it added to `schema_deps` of the open transaction.
     new_deps: Vec<Vec<u8>>,
+    before_functions: Option<functions::BeforeFunctions>,
     /// The decoded catalog, and what the statement read it from.
     catalog: Option<(CatalogSource, Arc<CatalogLookup>)>,
 }
@@ -1115,6 +1120,17 @@ pub struct Session {
     /// Position of the row that `insert_rows` is at, for errors of `COPY`.
     inserting: Cell<Option<usize>>,
     interrupt: Arc<Interrupt>,
+    functions_cache: RefCell<FunctionsCache>,
+    /// What is left for the functions of the running statement.
+    function_budget: RefCell<Option<Budget>>,
+    /// The running statement calls a function that may write, so it needs a transaction.
+    function_may_write: Cell<bool>,
+    /// Where the stack was when the running statement began.
+    stack_start: Cell<usize>,
+    /// Another session in the same transaction, for functions that write. See `functions.rs`.
+    fork: RefCell<Option<Box<Session>>>,
+    is_fork: bool,
+    notices: Notices,
 }
 
 /// The rows of an `IN` subquery with one column.
@@ -1225,6 +1241,9 @@ fn pinned_error() -> SqlError {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.is_fork {
+            return;
+        }
         // Nobody is told that this worked, so nobody has to know if it did not.
         let _ = self.save_unsaved_sequences(false);
         self.store.advisory_unlock_xact(self.lock_owner, &[]);
@@ -1305,6 +1324,13 @@ impl Session {
             used_sequences: RefCell::default(),
             inserting: Cell::default(),
             interrupt: Arc::default(),
+            functions_cache: RefCell::default(),
+            function_budget: RefCell::default(),
+            function_may_write: Cell::new(false),
+            stack_start: Cell::new(0),
+            fork: RefCell::default(),
+            is_fork: false,
+            notices: Notices::default(),
         }
     }
 
@@ -1748,11 +1774,17 @@ impl Session {
         let staged = self.tx.as_ref().map_or(0, |tx| tx.staged.len());
         let mut attempt = 0;
         self.read_all_columns.set(false);
+        self.function_may_write.set(false);
+        self.stack_start.set(functions::stack_position());
+        let notices = self.notice_count();
         let res = loop {
             attempt += 1;
             if attempt > 1 {
                 self.undo_statement(staged);
+                self.forget_notices(notices);
             }
+            self.function_budget.take();
+            self.fork.take();
             self.subquery_cache.get_mut().clear();
             self.in_subquery_cache.get_mut().clear();
             self.retry.set(false);
@@ -1765,6 +1797,7 @@ impl Session {
             let res = (self.interrupt.check())
                 .and_then(|()| self.refresh_read_committed())
                 .and_then(|()| f(self));
+            let res = self.end_functions(res);
             self.in_statement = false;
             self.keep_pending_locks(res.is_ok());
             if let Err(SqlError::ColumnNotRead { table_id, column }) = res
@@ -1785,6 +1818,7 @@ impl Session {
         self.interrupt.finish();
         self.subquery_cache.get_mut().clear();
         self.in_subquery_cache.get_mut().clear();
+        self.function_budget.take();
         let done = std::mem::take(self.statement.get_mut());
         if let Some(sp) = self.tx.as_mut().and_then(|tx| tx.savepoints.last_mut()) {
             // Also after an error: an aborted transaction keeps what the statement wrote so far.
@@ -1833,6 +1867,7 @@ impl Session {
     /// Take back what the running statement added to the open transaction, except for row locks.
     /// There were `staged` write sets before it.
     fn undo_statement(&mut self, staged: usize) {
+        self.undo_functions();
         let Some(tx) = &mut self.tx else { return };
         let done = self.statement.get_mut();
         for (key, old) in done.replaced.drain(..).rev() {
@@ -1893,6 +1928,7 @@ impl Session {
         self.statement_locks.contains_key(key)
             || self.pending_locks.borrow().guards.contains_key(key)
             || (self.tx.as_ref()).is_some_and(|tx| tx.held_locks.contains_key(key))
+            || self.fork_holds_lock(key)
     }
 
     /// Hand locks taken by `FOR UPDATE` to the transaction, or to the statement if there is none.
@@ -2053,20 +2089,27 @@ impl Session {
     /// has read when it commits, which `SERIALIZABLE` asks for. A `COPY` can fail after its query
     /// has run, which must undo what that wrote.
     pub fn needs_transaction(&self, stmt: &Statement) -> bool {
-        let query_writes = |q: &Query| q.with.iter().any(|c| !matches!(c.body, CteBody::Query(_)));
-        let writes = match stmt {
+        if self.default_isolation_level() != IsolationLevel::Serializable {
+            // The rest takes time.
+            return match stmt {
+                Statement::CopyToStdout {
+                    source: CopySource::Query(q),
+                    ..
+                } => query_may_write(q),
+                Statement::Explain { analyze, inner } => *analyze && self.needs_transaction(inner),
+                _ => false,
+            };
+        }
+        match stmt {
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => true,
-            Statement::Query(q) => query_writes(q),
+            Statement::Query(q) => query_may_write(q),
             Statement::CopyToStdout {
                 source: CopySource::Query(q),
                 ..
-            } => return query_writes(q),
-            Statement::Explain { analyze, inner } => {
-                return *analyze && self.needs_transaction(inner);
-            }
+            } => query_may_write(q),
+            Statement::Explain { analyze, inner } => *analyze && self.needs_transaction(inner),
             _ => false,
-        };
-        writes && self.default_isolation_level() == IsolationLevel::Serializable
+        }
     }
 
     pub fn in_implicit_transaction(&self) -> bool {
@@ -2416,14 +2459,27 @@ impl Session {
         if self.is_read_only_tx() {
             return Err(read_only_error());
         }
+        self.run_in_own_tx(message, f)
+    }
+
+    /// Run a statement as a transaction. It must check itself whether it may write.
+    fn run_in_own_tx<T>(
+        &mut self,
+        message: &str,
+        f: impl FnOnce(&mut Self) -> SqlResult<T>,
+    ) -> SqlResult<T> {
         let snapshot = self.statement_snapshot()?;
         self.tx = Some(TxState::new(
             IsolationLevel::ReadCommitted,
-            false,
+            self.is_read_only_tx(),
             snapshot,
             false,
         ));
+        // Taken by an attempt to run it without a transaction.
+        let locks = std::mem::take(&mut self.statement_locks);
+        self.earlier_locks.get_mut().extend(locks);
         let res = f(self);
+        let res = self.end_functions(res);
         self.keep_pending_locks(res.is_ok());
         let Some(mut tx) = self.tx.take() else {
             return Err(SqlError::internal("statement lost its transaction"));
@@ -2440,8 +2496,16 @@ impl Session {
         });
         if res.is_err() && self.retry.get() && self.in_statement {
             // Without its place in the queue, the next attempt would lose to everyone waiting.
-            self.earlier_locks.get_mut().extend(tx.held_locks);
+            self.earlier_locks
+                .get_mut()
+                .extend(std::mem::take(&mut tx.held_locks));
         }
+        let (settings, actions) = match res {
+            Ok(_) => (tx.local_settings, tx.channel_actions),
+            Err(_) => (tx.rollback_settings, Vec::new()),
+        };
+        self.restore_setting_entries(settings);
+        self.channel_actions.extend(actions);
         let (out, staged) = res?;
         if let Some(staged) = staged {
             staged.wait()?;
@@ -2480,6 +2544,11 @@ impl Session {
         self.set_ctid_use(statement_uses_ctid(stmt));
 
         self.check_statement(stmt)?;
+        if self.function_may_write.get() && self.tx.is_none() {
+            return self.run_in_own_tx("statement with functions", |s| {
+                s.execute_inner(stmt, params)
+            });
+        }
 
         let res = match stmt {
             Statement::Set {
@@ -2661,6 +2730,12 @@ impl Session {
                 name,
                 variants,
             } => self.exec_create_enum(schema.as_deref(), name, variants),
+            Statement::CreateFunction(create) => self.exec_create_function(create),
+            Statement::DropFunctions {
+                functions,
+                if_exists,
+                cascade,
+            } => self.exec_drop_functions(functions, *if_exists, *cascade),
             Statement::DropType {
                 schema,
                 name,
@@ -2688,6 +2763,10 @@ impl Session {
             | Statement::ReleaseSavepoint(_)
             | Statement::Empty => unreachable!(),
         };
+        if res.is_ok() && !self.pending_settings.get_mut().is_empty() {
+            // Those of functions came earlier.
+            self.end_functions(Ok(()))?;
+        }
         let pending = std::mem::take(&mut *self.pending_settings.borrow_mut());
         if res.is_ok() {
             for (k, v, is_local) in pending {
@@ -2986,6 +3065,7 @@ impl Session {
             return Ok(());
         }
         self.interrupt.check()?;
+        self.end_functions_before(&batch, &effects, db_prefix)?;
         self.keep_pending_locks(true);
         if self.is_as_of_pinned() {
             return Err(pinned_error());
@@ -3288,9 +3368,24 @@ impl Session {
         }
     }
 
+    /// Run a writing statement. Functions in `RETURNING` see what it wrote, so they need a
+    /// transaction.
+    fn run_returning<T>(
+        &mut self,
+        returning: &[SelectItem],
+        f: impl FnOnce(&mut Self) -> SqlResult<T>,
+    ) -> SqlResult<T> {
+        match functions::any_user_call(returning) {
+            true => self.run_atomic_stmt("RETURNING", f),
+            false => f(self),
+        }
+    }
+
     fn exec_insert(&mut self, ins: &InsertStmt, params: &[Value]) -> SqlResult<QueryResult> {
-        self.run_with_ctes(&ins.with, ins.recursive, params, |s, ctes| {
-            s.insert_with_ctes(ins, params, ctes)
+        self.run_returning(&ins.returning, |s| {
+            s.run_with_ctes(&ins.with, ins.recursive, params, |s, ctes| {
+                s.insert_with_ctes(ins, params, ctes)
+            })
         })
     }
 
@@ -3396,6 +3491,8 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<QueryResult> {
+        // The new rows may not collide with those of a function in `VALUES`.
+        self.end_functions_on(schema, &[])?;
         let defaults_only = matches!(ins.source, InsertSource::DefaultValues);
         let mut given = target_cols.iter().enumerate();
         // `OVERRIDING USER VALUE` makes the values of identity columns count as left out.
@@ -3515,6 +3612,48 @@ impl Session {
             return Ok(affected_rows("INSERT 0", affected));
         }
 
+        // Sequences that columns take their values from.
+        let mut sequences: HashMap<usize, Option<SequenceSchema>> = HashMap::new();
+        let mut fill = |s: &Self, ri: usize, raw: Vec<Value>| -> SqlResult<Vec<Value>> {
+            s.interrupt.tick()?;
+            s.inserting.set(Some(ri));
+            if !defaults_only {
+                check_width(target_cols.len(), raw.len())?;
+            }
+            let mut row = vec![Value::Null; schema.columns.len()];
+            let mut provided = vec![false; schema.columns.len()];
+            for (ci, (&cidx, val)) in target_cols.iter().zip(raw).enumerate() {
+                if !ignored[ci] && !default_cells.contains(&(ri, ci)) {
+                    row[cidx] = coerce_column_value(val, &schema.columns[cidx])?;
+                    provided[cidx] = true;
+                }
+            }
+            // Fill defaults and SERIAL/IDENTITY sequences
+            for (cidx, col) in schema.columns.iter().enumerate() {
+                if !provided[cidx] {
+                    let sequence = match sequences.entry(cidx) {
+                        Entry::Occupied(e) => e.into_mut(),
+                        Entry::Vacant(e) => e.insert(s.default_sequence(schema, cidx)?),
+                    };
+                    row[cidx] = match sequence {
+                        Some(seq) => coerce_column_value(Value::Int64(s.next_value(seq)?), col)?,
+                        None => s.default_value(col, params)?,
+                    };
+                }
+            }
+            Ok(row)
+        };
+        let mut input_rows = input_rows;
+        // Functions in defaults come first, so that the rows can't collide with theirs.
+        let is_filled = (schema.columns.iter())
+            .any(|c| (c.default_expr.as_ref()).is_some_and(functions::has_user_call));
+        if is_filled {
+            for (ri, raw) in input_rows.iter_mut().enumerate() {
+                *raw = fill(self, ri, std::mem::take(raw))?;
+            }
+            self.end_functions_on(schema, &[])?;
+        }
+
         let base = self.base_view()?;
         let mut ov = OverlayView::new(&base);
         let mut total_wb =
@@ -3565,38 +3704,13 @@ impl Session {
         let mut written: Vec<Vec<Value>> = Vec::new();
         let mut changes: Vec<ParentChange> = Vec::new();
 
-        // Sequences that columns take their values from.
-        let mut sequences: HashMap<usize, Option<SequenceSchema>> = HashMap::new();
-
         for (ri, raw) in input_rows.into_iter().enumerate() {
             self.interrupt.tick()?;
             self.inserting.set(Some(ri));
-            if !defaults_only {
-                check_width(target_cols.len(), raw.len())?;
-            }
-
-            let mut row = vec![Value::Null; schema.columns.len()];
-            let mut provided = vec![false; schema.columns.len()];
-            for (ci, (&cidx, val)) in target_cols.iter().zip(raw).enumerate() {
-                if !ignored[ci] && !default_cells.contains(&(ri, ci)) {
-                    row[cidx] = coerce_column_value(val, &schema.columns[cidx])?;
-                    provided[cidx] = true;
-                }
-            }
-
-            // Fill defaults and SERIAL/IDENTITY sequences
-            for (cidx, col) in schema.columns.iter().enumerate() {
-                if !provided[cidx] {
-                    let sequence = match sequences.entry(cidx) {
-                        Entry::Occupied(e) => e.into_mut(),
-                        Entry::Vacant(e) => e.insert(self.default_sequence(schema, cidx)?),
-                    };
-                    row[cidx] = match sequence {
-                        Some(seq) => coerce_column_value(Value::Int64(self.next_value(seq)?), col)?,
-                        None => self.default_value(col, params)?,
-                    };
-                }
-            }
+            let mut row = match is_filled {
+                true => raw,
+                false => fill(self, ri, raw)?,
+            };
 
             rules.apply(schema, None, &mut row, &self.branch)?;
             validate_row(schema, &row, params, &self.branch)?;
@@ -3722,6 +3836,13 @@ impl Session {
             params,
             ctes,
         )?;
+        // Functions in `RETURNING` see the rows, unlike the queries in there.
+        let mut unwritten = Some((total_wb, effects));
+        if functions::any_user_call(&ins.returning)
+            && let Some((wb, effects)) = unwritten.take()
+        {
+            self.commit_or_stage(wb, effects)?;
+        }
         let qr = self.returning(
             (&column_bindings(schema, table), &column_types(schema)),
             &returning,
@@ -3731,7 +3852,9 @@ impl Session {
             "INSERT 0",
             affected,
         )?;
-        self.commit_or_stage(total_wb, effects)?;
+        if let Some((wb, effects)) = unwritten {
+            self.commit_or_stage(wb, effects)?;
+        }
         Ok(qr)
     }
 
@@ -3809,6 +3932,7 @@ impl Session {
             || !upd.returning.is_empty()
             || schema.has_row_rules()
             || self.needs_ctid.get()
+            || (upd.assignments.iter()).any(|(_, e)| functions::has_user_call(e))
         {
             return Ok(None);
         }
@@ -4000,8 +4124,10 @@ impl Session {
     }
 
     fn exec_update(&mut self, upd: &UpdateStmt, params: &[Value]) -> SqlResult<QueryResult> {
-        self.run_with_ctes(&upd.with, upd.recursive, params, |s, ctes| {
-            s.update_with_ctes(upd, params, ctes)
+        self.run_returning(&upd.returning, |s| {
+            s.run_with_ctes(&upd.with, upd.recursive, params, |s, ctes| {
+                s.update_with_ctes(upd, params, ctes)
+            })
         })
     }
 
@@ -4024,7 +4150,7 @@ impl Session {
             return Ok(qr);
         }
 
-        let targets = self.scan_targets(
+        let mut targets = self.scan_targets(
             &schema,
             upd.alias.as_deref(),
             (&upd.from, &upd.from_joins),
@@ -4032,11 +4158,7 @@ impl Session {
             params,
             ctes,
         )?;
-
-        let base = self.base_view()?;
-        let mut ov = OverlayView::new(&base);
-        let mut total_wb =
-            WriteBatch::new(&self.branch).with_message(format!("UPDATE {}", schema.name));
+        let rows = std::mem::take(&mut targets.rows);
         let mut affected = 0u64;
         let mut effects = Effects::on(&schema);
         let mut returned_rows = Vec::new();
@@ -4055,19 +4177,47 @@ impl Session {
             ctes,
         )?;
         let assignments = self.resolve_assignments(&assignments, &schema, names, types, ctes)?;
-        let rules = self.row_rules(&schema)?;
-        for (old_rk, mut values) in targets.rows {
-            self.interrupt.tick()?;
+        let new_row = |s: &Self, values: &[Value]| {
+            s.interrupt.tick()?;
             let env = RowEnv {
-                col_names: &targets.names,
-                values: &values,
+                col_names: names,
+                values,
                 types,
                 params,
-                active_branch: &self.branch,
+                active_branch: &s.branch,
                 outer: &[],
             };
             let old_row = &values[..schema.columns.len()];
-            let mut new_row = self.assign(&schema, old_row, &assignments, &env, ctes)?;
+            s.assign(&schema, old_row, &assignments, &env, ctes)
+        };
+        // Functions come first, so that the new rows can't collide with theirs.
+        let has_calls = assignments.iter().any(|(name, e)| match e {
+            Expr::Default => (schema.col_index(name))
+                .and_then(|c| schema.columns[c].default_expr.as_ref())
+                .is_some_and(functions::has_user_call),
+            e => functions::has_user_call(e),
+        });
+        let mut new_rows = match has_calls {
+            true => (rows.iter())
+                .map(|(_, values)| new_row(self, values))
+                .collect::<SqlResult<Vec<_>>>()?
+                .into_iter(),
+            false => Vec::new().into_iter(),
+        };
+        self.end_functions_on(&schema, &rows)?;
+
+        let base = self.base_view()?;
+        let mut ov = OverlayView::new(&base);
+        let mut total_wb =
+            WriteBatch::new(&self.branch).with_message(format!("UPDATE {}", schema.name));
+        let rules = self.row_rules(&schema)?;
+        for (old_rk, mut values) in rows {
+            self.interrupt.tick()?;
+            let mut new_row = match new_rows.next() {
+                Some(row) => row,
+                None => new_row(self, &values)?,
+            };
+            let old_row = &values[..schema.columns.len()];
             rules.apply(&schema, Some(old_row), &mut new_row, &self.branch)?;
             validate_row(&schema, &new_row, params, &self.branch)?;
 
@@ -4112,6 +4262,13 @@ impl Session {
         drop(base);
         let returning =
             self.dml_with_enum_order(&upd.returning[..], &schema, &[table], sources, params, ctes)?;
+        // Functions in `RETURNING` see the rows, unlike the queries in there.
+        let mut unwritten = Some((total_wb, effects));
+        if functions::any_user_call(&upd.returning)
+            && let Some((wb, effects)) = unwritten.take()
+        {
+            self.commit_or_stage(wb, effects)?;
+        }
         let qr = self.returning(
             (&targets.names, &targets.types),
             &returning,
@@ -4121,13 +4278,17 @@ impl Session {
             "UPDATE",
             affected,
         )?;
-        self.commit_or_stage(total_wb, effects)?;
+        if let Some((wb, effects)) = unwritten {
+            self.commit_or_stage(wb, effects)?;
+        }
         Ok(qr)
     }
 
     fn exec_delete(&mut self, del: &DeleteStmt, params: &[Value]) -> SqlResult<QueryResult> {
-        self.run_with_ctes(&del.with, del.recursive, params, |s, ctes| {
-            s.delete_with_ctes(del, params, ctes)
+        self.run_returning(&del.returning, |s| {
+            s.run_with_ctes(&del.with, del.recursive, params, |s, ctes| {
+                s.delete_with_ctes(del, params, ctes)
+            })
         })
     }
 
@@ -4151,6 +4312,7 @@ impl Session {
             params,
             ctes,
         )?;
+        self.end_functions_on(&schema, &targets.rows)?;
 
         let base = self.base_view()?;
         let mut ov = OverlayView::new(&base);
@@ -4200,6 +4362,13 @@ impl Session {
             params,
             ctes,
         )?;
+        // Functions in `RETURNING` see the rows, unlike the queries in there.
+        let mut unwritten = Some((total_wb, effects));
+        if functions::any_user_call(&del.returning)
+            && let Some((wb, effects)) = unwritten.take()
+        {
+            self.commit_or_stage(wb, effects)?;
+        }
         let qr = self.returning(
             (&targets.names, &targets.types),
             &returning,
@@ -4209,7 +4378,9 @@ impl Session {
             "DELETE",
             affected,
         )?;
-        self.commit_or_stage(total_wb, effects)?;
+        if let Some((wb, effects)) = unwritten {
+            self.commit_or_stage(wb, effects)?;
+        }
         Ok(qr)
     }
 
@@ -4890,6 +5061,7 @@ impl Session {
                 }
                 taken.push(key);
             }
+            self.share_locks(&guards);
             self.pending_locks.borrow_mut().guards.extend(guards);
             locked.extend(taken);
             rows.push(row);
@@ -5034,6 +5206,10 @@ impl Session {
     ) -> SqlResult<QueryResult> {
         let outer = self.outer();
         self.interrupt.check()?;
+        if let Some((query, calls)) = functions::take_late_calls(query) {
+            let result = self.exec_query_body(&query, params, ctes)?;
+            return self.run_late_calls(&calls, result, params, ctes);
+        }
         if let Some(locking) = &query.locking {
             return self.exec_locking_query(query, locking, params, ctes);
         }
@@ -6400,6 +6576,20 @@ impl Session {
             }
             TableFactor::Unnest {
                 exprs,
+                is_call: true,
+                with_ordinality,
+                alias,
+                col_aliases,
+                ..
+            } => {
+                let Some(Expr::Function { name, args, .. }) = exprs.first() else {
+                    return Err(SqlError::internal("expected a function call"));
+                };
+                let names = (alias, &col_aliases[..]);
+                self.scan_function(name, args, names, *with_ordinality, params, ctes)
+            }
+            TableFactor::Unnest {
+                exprs,
                 with_ordinality,
                 alias,
                 col_aliases,
@@ -6563,7 +6753,8 @@ impl Session {
                 };
                 if let Some(vs) = view_opt {
                     let depth = self.view_depth.get();
-                    if depth >= MAX_VIEW_DEPTH {
+                    // A few levels can fill the stack of a debug build.
+                    if depth >= MAX_VIEW_DEPTH || self.check_stack().is_err() {
                         return Err(SqlError::Pg {
                             code: "42P17",
                             message: format!("view \"{name}\" is recursive or nested too deeply"),
@@ -7227,6 +7418,9 @@ impl Session {
                 };
                 crate::eval::eval_any_all(*op, *all, lv, rv)
             }
+            Expr::Function { name, args, .. } if !is_builtin(name) => {
+                self.call_function(name, args, env, ctes)
+            }
             Expr::Function { name, args, .. } if name == "__kvist_array_subquery" => {
                 if let Some(Expr::Subquery(sq)) = args.first() {
                     self.exec_array_subquery(sq, env, ctes)
@@ -7453,6 +7647,10 @@ impl Session {
                         | "pg_advisory_unlock_all"
                         | "pg_advisory_xact_lock"
                         | "pg_try_advisory_xact_lock"
+                        | "pg_get_functiondef"
+                        | "pg_get_function_arguments"
+                        | "pg_get_function_identity_arguments"
+                        | "pg_get_function_result"
                 ) =>
             {
                 let lname = name.to_ascii_lowercase();
@@ -7535,8 +7733,14 @@ impl Session {
                         let val = match pending_entry {
                             Some(Some(v)) => v,
                             Some(None) => self.initial_setting(&key).unwrap_or_default(),
-                            None => (self.settings.get(&key).cloned())
-                                .unwrap_or_else(|| fixed_setting(&key).unwrap_or("").into()),
+                            None => {
+                                // A function may have changed it.
+                                let fork = self.fork.borrow();
+                                let settings =
+                                    fork.as_ref().map_or(&self.settings, |f| &f.settings);
+                                (settings.get(&key).cloned())
+                                    .unwrap_or_else(|| fixed_setting(&key).unwrap_or("").into())
+                            }
                         };
                         Ok(Value::Text(val))
                     }
@@ -7601,6 +7805,11 @@ impl Session {
                             .push((key, raw_opt, is_local));
                         Ok(Value::Text(returned))
                     }
+
+                    "pg_get_functiondef"
+                    | "pg_get_function_arguments"
+                    | "pg_get_function_identity_arguments"
+                    | "pg_get_function_result" => self.function_text(&lname, vals.first()),
                     "set_limit" => {
                         let [limit] = &vals[..] else {
                             return Err(crate::extensions::undefined_function(&lname, &vals));
@@ -7693,9 +7902,25 @@ impl Session {
                 Ok(Value::Null)
             }
             Expr::Function { name, args, .. } if args.iter().any(contains_subquery) => {
+                if name.eq_ignore_ascii_case("coalesce") {
+                    // A function that is not needed must not run.
+                    for a in args {
+                        let v = self.eval_expr_full(a, env, ctes)?;
+                        if !v.is_null() {
+                            return Ok(v);
+                        }
+                    }
+                    return Ok(Value::Null);
+                }
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
-                    eval_args.push(Expr::Literal(self.eval_expr_full(a, env, ctes)?));
+                    let v = Expr::Literal(self.eval_expr_full(argument_value(a), env, ctes)?);
+                    eval_args.push(match a {
+                        Expr::Function { name, .. } if name == VARIADIC_ARG => {
+                            call(VARIADIC_ARG, vec![v])
+                        }
+                        _ => v,
+                    });
                 }
                 let rewritten = Expr::Function {
                     name: name.clone(),
@@ -9915,8 +10140,13 @@ fn is_session_function(name: &str) -> bool {
             | "pg_advisory_unlock_all"
             | "pg_advisory_xact_lock"
             | "pg_try_advisory_xact_lock"
+            | "pg_get_functiondef"
+            | "pg_get_function_arguments"
+            | "pg_get_function_identity_arguments"
+            | "pg_get_function_result"
     ) || is_sequence_function(name)
         || is_kvist_session_fn(name)
+        || !is_builtin(name)
 }
 
 /// Unlike `contains_subquery`, this does not count functions that need the session.
@@ -9948,6 +10178,7 @@ fn contains_subquery(expr: &Expr) -> bool {
         Expr::InList { expr, list, .. } => {
             contains_subquery(expr) || list.iter().any(contains_subquery)
         }
+        Expr::ArrayLiteral(items) => items.iter().any(contains_subquery),
         Expr::Case {
             operand,
             when_then,
@@ -9961,6 +10192,12 @@ fn contains_subquery(expr: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether only the catalog can tell that a query does not write, or it surely does.
+fn query_may_write(q: &Query) -> bool {
+    q.with.iter().any(|c| !matches!(c.body, CteBody::Query(_)))
+        || !Statement::Query(q.clone()).is_read_only()
 }
 
 /// Whether evaluating `expr` again for the same row may give another result.
@@ -9991,7 +10228,8 @@ fn contains_volatile(expr: &Expr) -> bool {
                     | "set_limit"
                     | "nextval"
                     | "setval"
-            ) || any(args)
+            ) || !is_builtin(name)
+                || any(args)
         }
         // Rare in conditions, so not worth telling apart.
         _ => true,
@@ -10134,7 +10372,7 @@ fn default_expr_name(expr: &Expr) -> String {
             Expr::Function { name, args, .. } => {
                 let name = name.to_ascii_lowercase();
                 match name.strip_prefix("__kvist_") {
-                    None => strong(&name),
+                    None => strong(base_name(&name)),
                     Some("slice") => find(args.first()?),
                     Some("array_subquery") => strong("array"),
                     Some("row") => strong("row"),
@@ -10241,6 +10479,7 @@ pub fn commit_touches_catalog(store: &KvistStore, node: &kvist_store::CommitNode
         key.starts_with(PREFIX_CAT_TABLE)
             || key.starts_with(PREFIX_CAT_VIEW)
             || key.starts_with(PREFIX_CAT_ENUM)
+            || key.starts_with(PREFIX_CAT_FUNCTION)
             || key.starts_with(PREFIX_CAT_SEQUENCE)
             || key.starts_with(crate::extensions::PREFIX_CAT_EXTENSION)
     })
