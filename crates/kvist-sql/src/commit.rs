@@ -3,7 +3,6 @@
 //! A statement reads one snapshot and produces a `WriteBatch`. Before the batch lands on a newer
 //! branch head, [`WriteSet::still_valid`] checks that nothing it depends on has changed.
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -24,7 +23,69 @@ use crate::types::{Value, decode_row};
 /// Writes of more rows than this take no locks, but still wait for the locks of others.
 const MAX_LOCKS: usize = 1_000;
 
-pub(crate) type LockSet = BTreeMap<Vec<u8>, RowLockGuard>;
+/// Held row locks. After a call to [`LockSet::mark`], it also remembers the order of new ones.
+#[derive(Default)]
+pub(crate) struct LockSet {
+    guards: BTreeMap<Vec<u8>, RowLockGuard>,
+    /// Keys locked since the first mark, oldest first. `None` without marks.
+    log: Option<Vec<Vec<u8>>>,
+}
+
+impl LockSet {
+    pub fn is_empty(&self) -> bool {
+        self.guards.is_empty()
+    }
+
+    pub fn contains_key(&self, key: &[u8]) -> bool {
+        self.guards.contains_key(key)
+    }
+
+    pub fn insert(&mut self, key: Vec<u8>, guard: RowLockGuard) {
+        if let Some(log) = &mut self.log
+            && !self.guards.contains_key(&key)
+        {
+            log.push(key.clone());
+        }
+        self.guards.insert(key, guard);
+    }
+
+    pub fn extend(&mut self, other: LockSet) {
+        for (key, guard) in other.guards {
+            self.insert(key, guard);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A position for [`LockSet::release_since`].
+    pub fn mark(&mut self) -> usize {
+        self.log.get_or_insert_default().len()
+    }
+
+    /// Release every lock taken after `mark`, which stays valid.
+    pub fn release_since(&mut self, mark: usize) {
+        for key in self.log.iter_mut().flat_map(|log| log.drain(mark..)) {
+            self.guards.remove(&key);
+        }
+    }
+
+    /// No mark is needed any more.
+    pub fn forget_marks(&mut self) {
+        self.log = None;
+    }
+
+    #[cfg(test)]
+    pub fn guards(&mut self) -> &mut BTreeMap<Vec<u8>, RowLockGuard> {
+        &mut self.guards
+    }
+
+    #[cfg(test)]
+    pub fn log_len(&self) -> Option<usize> {
+        self.log.as_ref().map(Vec::len)
+    }
+}
 
 /// What a statement relied on besides the keys it writes. Keys are relative to its database.
 #[derive(Default)]
@@ -152,9 +213,9 @@ impl WriteSet {
             false => self.lock_keys(),
         };
         for key in keys {
-            if let Entry::Vacant(e) = held.entry(key) {
-                let guard = locker.lock(e.key())?;
-                e.insert(guard);
+            if !held.contains_key(&key) {
+                let guard = locker.lock(&key)?;
+                held.insert(key, guard);
             }
         }
         Ok(())
