@@ -512,6 +512,37 @@ impl<'a> Grouping<'a> {
         ))
     }
 
+    /// Whether `projection`, which passed `check_output`, may use more columns of a row than those
+    /// in the groups. A subquery may refer to any of them, and so does the name of a table.
+    pub(super) fn may_use_whole_row(&self, projection: &[SelectItem]) -> bool {
+        projection.iter().any(|item| match item {
+            SelectItem::Expr { expr, .. } => self.expr_may_use_whole_row(expr),
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => true,
+        })
+    }
+
+    fn expr_may_use_whole_row(&self, expr: &Expr) -> bool {
+        if is_aggregate_call(expr)
+            || column_of(expr, self.bindings).is_some()
+            || self.groups.contains(&canonical(expr, self.bindings))
+        {
+            return false;
+        }
+        let mut found = matches!(
+            expr,
+            Expr::Identifier(_)
+                | Expr::CompoundIdent(_)
+                | Expr::Wildcard
+                | Expr::Subquery(_)
+                | Expr::Exists { .. }
+                | Expr::InSubquery { .. }
+        );
+        for_each_child(expr, &mut |e| {
+            found = found || self.expr_may_use_whole_row(e)
+        });
+        found
+    }
+
     /// `ORDER BY` only has columns of `projection`, see `OutputPlan`.
     pub(super) fn check_output(&self, projection: &[SelectItem]) -> SqlResult<()> {
         for item in projection {
