@@ -358,6 +358,12 @@ impl PageCache {
         Ok(page)
     }
 
+    /// The page if it is in memory, without counting as a use of it.
+    pub(crate) fn peek(&self, page_id: PageId) -> Option<Arc<Page>> {
+        let shard = self.shard(page_id).read();
+        shard.pages.get(&page_id).map(|e| Arc::clone(&e.page))
+    }
+
     /// Fast 16-byte Merkle-lite subtree hash lookup without cloning `Arc<Page>` on cache hit!
     #[inline]
     pub fn get_subtree_hash(&self, io: &dyn StorageIo, page_id: PageId) -> Result<Hash128> {
