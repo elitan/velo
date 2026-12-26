@@ -10,7 +10,7 @@ use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::db::{ApiKey, ApiKeyRole, Branch};
+use crate::db::{ApiKey, ApiKeyRole, Branch, Project, Snapshot};
 use crate::features::api_keys::authenticate_api_key;
 
 const MIN_PASSWORD_LEN: usize = 8;
@@ -198,9 +198,75 @@ pub async fn authenticate_rest(state: &AppState, headers: &HeaderMap) -> RpcResu
     authenticate_token(&state.db, token).await
 }
 
-/// Record a high-impact control-plane action into `audit_logs`.
+/// The project and branch that an audit log entry is about.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AuditScope {
+    pub project_id: Option<Uuid>,
+    pub branch_id: Option<Uuid>,
+}
+
+impl AuditScope {
+    pub fn project(id: Uuid) -> Self {
+        Self {
+            project_id: Some(id),
+            branch_id: None,
+        }
+    }
+}
+
+impl From<&Project> for AuditScope {
+    fn from(project: &Project) -> Self {
+        Self::project(project.id)
+    }
+}
+
+impl From<&Branch> for AuditScope {
+    fn from(branch: &Branch) -> Self {
+        Self {
+            project_id: Some(branch.project_id),
+            branch_id: Some(branch.id),
+        }
+    }
+}
+
+impl From<&Snapshot> for AuditScope {
+    fn from(snapshot: &Snapshot) -> Self {
+        Self {
+            project_id: Some(snapshot.project_id),
+            branch_id: Some(snapshot.branch_id),
+        }
+    }
+}
+
+/// Record a high-impact action, and show it in open audit logs.
+pub async fn audit(
+    state: &AppState,
+    scope: impl Into<AuditScope>,
+    actor: &str,
+    action: &str,
+    target: &str,
+    detail: Option<&str>,
+) {
+    insert_audit(&state.db, scope.into(), actor, action, target, detail).await;
+    state
+        .realtime
+        .invalidate_many(["system.auditLogs", "system.auditActions"]);
+}
+
+/// Like [`audit`], for actions that belong to no project and happen without an `AppState`.
 pub async fn record_audit(
     db: &SqlitePool,
+    actor: &str,
+    action: &str,
+    target: &str,
+    detail: Option<&str>,
+) {
+    insert_audit(db, AuditScope::default(), actor, action, target, detail).await;
+}
+
+async fn insert_audit(
+    db: &SqlitePool,
+    scope: AuditScope,
     actor: &str,
     action: &str,
     target: &str,
@@ -209,14 +275,16 @@ pub async fn record_audit(
     let id = Uuid::now_v7();
     let now = Utc::now();
     if let Err(err) = sqlx::query!(
-        r#"INSERT INTO audit_logs (id, actor, action, target, detail, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6)"#,
+        r#"INSERT INTO audit_logs (id, actor, action, target, detail, created_at, project_id, branch_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#,
         id,
         actor,
         action,
         target,
         detail,
-        now
+        now,
+        scope.project_id,
+        scope.branch_id
     )
     .execute(db)
     .await

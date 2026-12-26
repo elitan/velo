@@ -203,6 +203,8 @@ pub struct AuditLog {
     pub target: String,
     pub detail: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    pub project_id: Option<uuid::Uuid>,
+    pub branch_id: Option<uuid::Uuid>,
 }
 
 /// Per-project backup schedule, PITR window (0h = off), and long-term retention policy.

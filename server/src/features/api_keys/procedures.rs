@@ -10,7 +10,7 @@ use super::types::*;
 use crate::AppState;
 use crate::db::{ApiKey, ApiKeyRole};
 use crate::errors::map_kvist_err;
-use crate::security::{record_audit, require_auth};
+use crate::security::{AuditScope, audit, require_auth};
 
 pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListApiKeysOutput> {
     require_auth(&ctx).await?;
@@ -85,8 +85,12 @@ pub async fn create(ctx: Ctx<AppState>, input: CreateApiKeyInput) -> RpcResult<C
     .execute(&ctx.state.db)
     .await?;
 
-    record_audit(
-        &ctx.state.db,
+    audit(
+        &ctx.state,
+        AuditScope {
+            project_id: key.project_id,
+            branch_id: None,
+        },
         &actor,
         "api_keys.create",
         &key.name,
@@ -121,8 +125,9 @@ pub async fn revoke(ctx: Ctx<AppState>, input: RevokeApiKeyInput) -> RpcResult<R
         > 0;
 
     if revoked {
-        record_audit(
-            &ctx.state.db,
+        audit(
+            &ctx.state,
+            AuditScope::default(),
             &actor,
             "api_keys.revoke",
             &input.id.to_string(),

@@ -1,5 +1,6 @@
 use kvist_db::{
-    BranchObservability, DatabaseInfo, LogEntry, QueryStatsResult, RoleInfo, SchemaDiffResult,
+    ActiveSession, BranchObservability, DatabaseInfo, LogEntry, QueryStatsResult, RoleInfo,
+    SchemaDiffResult,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -9,6 +10,10 @@ use uuid::Uuid;
 #[serde(rename_all = "camelCase")]
 pub struct BranchObservabilityInput {
     pub branch_id: Uuid,
+    /// Fails with `NOT_FOUND` if the branch belongs to another project.
+    #[serde(default)]
+    #[ts(optional)]
+    pub project_id: Option<Uuid>,
     #[serde(default)]
     #[ts(optional)]
     pub database: Option<String>,
@@ -18,6 +23,10 @@ pub struct BranchObservabilityInput {
 #[serde(rename_all = "camelCase")]
 pub struct QueryStatsInput {
     pub branch_id: Uuid,
+    /// Fails with `NOT_FOUND` if the branch belongs to another project.
+    #[serde(default)]
+    #[ts(optional)]
+    pub project_id: Option<Uuid>,
     #[serde(default)]
     #[ts(optional)]
     pub database: Option<String>,
@@ -29,13 +38,18 @@ pub struct QueryStatsInput {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ResetQueryStatsOutput {
-    pub reset: bool,
+    /// Queries that were forgotten.
+    pub removed: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchLogsInput {
     pub branch_id: Uuid,
+    /// Fails with `NOT_FOUND` if the branch belongs to another project.
+    #[serde(default)]
+    #[ts(optional)]
+    pub project_id: Option<Uuid>,
     #[serde(default)]
     #[ts(optional)]
     pub level: Option<String>,
@@ -50,7 +64,51 @@ pub struct BranchLogsInput {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchLogsOutput {
+    /// Newest first.
     pub entries: Vec<LogEntry>,
+    /// Queries at least this slow are logged. `null` logs only failed ones.
+    pub slow_query_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionsOutput {
+    /// Longest connected first.
+    pub sessions: Vec<ActiveSession>,
+    pub max_connections: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelQueryInput {
+    pub project_id: Uuid,
+    pub branch_id: Uuid,
+    pub pid: i32,
+    /// `ActiveSession.querySeq`: do nothing if the session runs another query by now.
+    #[serde(default)]
+    #[ts(optional)]
+    pub query_seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelQueryOutput {
+    /// `false` if the query was already done.
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminateSessionInput {
+    pub project_id: Uuid,
+    pub branch_id: Uuid,
+    pub pid: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminateSessionOutput {
+    pub terminated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

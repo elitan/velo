@@ -13,6 +13,8 @@
 [macros.table-overrides.'audit_logs']
 'id' = "uuid::Uuid"
 'created_at' = "chrono::DateTime<chrono::Utc>"
+'project_id' = "uuid::Uuid"
+'branch_id' = "uuid::Uuid"
 
 [macros.table-overrides.'backup_policies']
 'project_id' = "uuid::Uuid"

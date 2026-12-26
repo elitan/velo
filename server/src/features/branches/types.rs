@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-use crate::db::{Branch, BranchCloneStrategy, BranchEvent};
+use crate::db::{Branch, BranchCloneStrategy, BranchEvent, BranchEventType};
 use crate::ops::BranchConnectionInfo;
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -141,15 +141,28 @@ pub struct ListEventsInput {
     #[serde(default)]
     #[ts(optional)]
     pub branch_id: Option<Uuid>,
+    /// Only these types. All if empty.
+    #[serde(default)]
+    #[ts(optional)]
+    pub types: Option<Vec<BranchEventType>>,
+    /// Every word has to be in the branch name, type, strategy or detail.
+    #[serde(default)]
+    #[ts(optional)]
+    pub search: Option<String>,
     #[serde(default)]
     #[ts(optional)]
     pub limit: Option<i64>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub offset: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ListEventsOutput {
     pub events: Vec<BranchEvent>,
+    /// Events that match, on all pages.
+    pub total: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

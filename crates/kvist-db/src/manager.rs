@@ -25,6 +25,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::admin::BranchPasswords;
+use crate::observability::BranchTelemetryMap;
 
 struct BranchListener {
     port: u16,
@@ -71,6 +72,8 @@ pub struct KvistDbManager {
     commit_hook: Option<ManagerCommitHook>,
     /// Enforce per-branch SCRAM-SHA-256 passwords on every branch listener (default: true).
     auth_enabled: bool,
+    /// Sessions and query statistics of the branches that were opened.
+    telemetry: BranchTelemetryMap,
 }
 
 impl KvistDbManager {
@@ -87,6 +90,7 @@ impl KvistDbManager {
             last_vacuum: DashMap::new(),
             commit_hook: None,
             auth_enabled: true,
+            telemetry: BranchTelemetryMap::default(),
         })
     }
 
@@ -94,6 +98,16 @@ impl KvistDbManager {
     pub fn with_auth_enabled(mut self, enabled: bool) -> Self {
         self.auth_enabled = enabled;
         self
+    }
+
+    /// Log queries that take at least this long (default: 250 ms). `None` logs only failed ones.
+    pub fn with_slow_query_threshold(mut self, slow: Option<Duration>) -> Self {
+        self.telemetry = BranchTelemetryMap::new(slow);
+        self
+    }
+
+    pub fn telemetry(&self) -> &BranchTelemetryMap {
+        &self.telemetry
     }
 
     pub fn auth_enabled(&self) -> bool {
@@ -142,43 +156,6 @@ impl KvistDbManager {
             )));
         }
         Ok(())
-    }
-
-    /// Collect live KvistDB observability telemetry for a branch directly from its CoW store.
-    pub fn branch_observability(
-        &self,
-        project_id: &str,
-        database: &str,
-        active_connections: i64,
-    ) -> Result<crate::client::BranchObservability> {
-        let store = self.get_or_open_store(project_id)?;
-        let st = store.stats();
-        let total_reads = st.cache_hits + st.cache_misses;
-        let hit_ratio = if total_reads > 0 {
-            (st.cache_hits as f64 / total_reads as f64) * 100.0
-        } else {
-            100.0
-        };
-        Ok(crate::client::BranchObservability {
-            database: database.to_string(),
-            database_size_bytes: (st.next_page_id * kvist_store::PAGE_SIZE as u64) as i64,
-            wal_lsn: format!("0/{:X}", st.wal_lsn.max(1)),
-            in_recovery: false,
-            active_backends: active_connections,
-            idle_backends: 0,
-            waiting_backends: 0,
-            max_connections: 10_000,
-            cache_hit_ratio: (hit_ratio * 100.0).round() / 100.0,
-            xact_commit: st.commits as i64,
-            xact_rollback: 0,
-            tup_fetched: st.cache_hits as i64,
-            tup_inserted: st.commits as i64,
-            tup_updated: 0,
-            tup_deleted: 0,
-            deadlocks: 0,
-            temp_bytes: 0,
-            sessions: Vec::new(),
-        })
     }
 
     /// Compute a Git-style schema diff between two KvistDB branches in O(delta).
@@ -394,7 +371,8 @@ impl KvistDbManager {
         let version_rx = version_tx.subscribe();
         let mut srv = PgWireServer::with_resolver(resolver)
             .with_notify_hub(&hub)
-            .with_session_epoch(version_rx.clone());
+            .with_session_epoch(version_rx.clone())
+            .with_telemetry(self.telemetry.open(project_id, branch_id));
 
         if let Some(pw) = self.get_or_load_passwords(project_id)? {
             let expected_slug = branch_slug.to_string();
@@ -619,6 +597,7 @@ impl KvistDbManager {
             let _ = l.shutdown_tx.send(true);
         }
         self.password_versions.remove(branch_id);
+        self.telemetry.remove_branch(branch_id);
         if branch_slug != "main" {
             let store = self.get_or_open_store(project_id)?;
             let _ = store.delete_branch(branch_slug);
@@ -640,6 +619,7 @@ impl KvistDbManager {
             }
             self.password_versions.remove(&bid);
         }
+        self.telemetry.remove_project(project_id);
         self.passwords.remove(project_id);
         self.notify_hubs.remove(project_id);
         self.last_vacuum.remove(project_id);
@@ -1368,7 +1348,7 @@ pub(crate) fn schema_diff_result(
 }
 
 /// Keep errors the caller can act on apart from storage failures.
-fn store_err(e: StoreError) -> KvistError {
+pub(crate) fn store_err(e: StoreError) -> KvistError {
     match e {
         StoreError::BranchNotFound(_)
         | StoreError::SnapshotNotFound(_)

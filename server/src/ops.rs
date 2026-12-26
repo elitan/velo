@@ -62,6 +62,13 @@ pub fn percent_encode_uri_component(raw: &str) -> String {
     out
 }
 
+/// The words of a search as a JSON array, for `json_each` in a query.
+pub fn search_words(search: Option<&str>) -> String {
+    let lower = search.unwrap_or_default().to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().take(16).collect();
+    serde_json::json!(words).to_string()
+}
+
 pub fn build_connection_info(
     config: &KvistRuntimeConfig,
     project_slug: &str,

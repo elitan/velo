@@ -13,9 +13,9 @@ use crate::errors::map_kvist_err;
 use crate::features::backups::check_pitr_window;
 use crate::ops::{
     build_branch_route, build_connection_info, ensure_branch_running, from_clone_strategy,
-    is_default_project, log_branch_event,
+    is_default_project, log_branch_event, search_words,
 };
-use crate::security::{record_audit, require_auth};
+use crate::security::{audit, require_auth};
 
 pub async fn list(ctx: Ctx<AppState>, input: ListBranchesInput) -> RpcResult<ListBranchesOutput> {
     require_auth(&ctx).await?;
@@ -124,8 +124,9 @@ pub async fn get(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<BranchVi
 pub async fn create(ctx: Ctx<AppState>, input: CreateBranchInput) -> RpcResult<CreateBranchOutput> {
     let actor = require_auth(&ctx).await?;
     let out = create_branch_inner(&ctx.state, input).await?;
-    record_audit(
-        &ctx.state.db,
+    audit(
+        &ctx.state,
+        &out.branch.branch,
         &actor,
         "branches.create",
         &out.branch.branch.slug,
@@ -466,8 +467,9 @@ pub async fn stop(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<BranchV
 pub async fn reset(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<ResetBranchOutput> {
     let actor = require_auth(&ctx).await?;
     let out = reset_branch_inner(&ctx.state, input.id).await?;
-    record_audit(
-        &ctx.state.db,
+    audit(
+        &ctx.state,
+        &out.branch.branch,
         &actor,
         "branches.reset",
         &out.branch.branch.slug,
@@ -638,8 +640,9 @@ pub async fn update_branch_inner(
             Some(at) => format!("expires_at={}", at.to_rfc3339()),
             None => "expires_at=never".into(),
         };
-        record_audit(
-            &state.db,
+        audit(
+            state,
+            &branch,
             actor,
             "branches.update_expiry",
             &branch.slug,
@@ -648,8 +651,9 @@ pub async fn update_branch_inner(
         .await;
     }
     if patch.protected.is_some() {
-        record_audit(
-            &state.db,
+        audit(
+            state,
+            &branch,
             actor,
             "branches.set_protected",
             &branch.slug,
@@ -685,8 +689,9 @@ pub async fn set_durable(
     .execute(&ctx.state.db)
     .await?;
 
-    record_audit(
-        &ctx.state.db,
+    audit(
+        &ctx.state,
+        &branch,
         &actor,
         "branches.set_durable",
         &branch.slug,
@@ -761,8 +766,9 @@ pub async fn rotate_branch_password_inner(
         )
         .await;
 
-        record_audit(
-            &task_state.db,
+        audit(
+            &task_state,
+            &updated,
             &actor_owned,
             "branches.rotate_password",
             &updated.slug,
@@ -785,13 +791,20 @@ pub async fn rotate_branch_password_inner(
 
 pub async fn delete(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<DeleteBranchOutput> {
     let actor = require_auth(&ctx).await?;
-    let slug = sqlx::query_scalar!(r#"SELECT slug FROM branches WHERE id = $1"#, input.id)
+    let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, input.id)
         .fetch_optional(&ctx.state.db)
-        .await?
-        .unwrap_or_else(|| input.id.to_string());
+        .await?;
     let deleted = delete_branch_inner(&ctx.state, input.id).await?;
-    if deleted {
-        record_audit(&ctx.state.db, &actor, "branches.delete", &slug, None).await;
+    if let Some(branch) = branch.filter(|_| deleted) {
+        audit(
+            &ctx.state,
+            &branch,
+            &actor,
+            "branches.delete",
+            &branch.slug,
+            None,
+        )
+        .await;
     }
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["branches", "projects", "snapshots", "system"]);
@@ -889,38 +902,45 @@ pub async fn delete_branch_if(
 pub async fn events(ctx: Ctx<AppState>, input: ListEventsInput) -> RpcResult<ListEventsOutput> {
     require_auth(&ctx).await?;
     let limit = input.limit.unwrap_or(30).clamp(1, 200);
-    let events = match (input.project_id, input.branch_id) {
-        (_, Some(bid)) => {
-            sqlx::query_as!(
-                BranchEvent,
-                r#"SELECT * FROM branch_events WHERE branch_id = $1 ORDER BY created_at DESC LIMIT $2"#,
-                bid,
-                limit
-            )
-            .fetch_all(&ctx.state.db)
-            .await?
-        }
-        (Some(pid), None) => {
-            sqlx::query_as!(
-                BranchEvent,
-                r#"SELECT * FROM branch_events WHERE project_id = $1 ORDER BY created_at DESC LIMIT $2"#,
-                pid,
-                limit
-            )
-            .fetch_all(&ctx.state.db)
-            .await?
-        }
-        (None, None) => {
-            sqlx::query_as!(
-                BranchEvent,
-                r#"SELECT * FROM branch_events ORDER BY created_at DESC LIMIT $1"#,
-                limit
-            )
-            .fetch_all(&ctx.state.db)
-            .await?
-        }
-    };
-    Ok(ListEventsOutput { events })
+    let offset = input.offset.unwrap_or(0).max(0);
+    let types = input
+        .types
+        .filter(|t| !t.is_empty())
+        .map(|t| serde_json::json!(t).to_string());
+    let words = search_words(input.search.as_deref());
+    let events = sqlx::query_as!(
+        BranchEvent,
+        r#"SELECT * FROM branch_events
+           WHERE ($1 IS NULL OR project_id = $1) AND ($2 IS NULL OR branch_id = $2)
+             AND ($3 IS NULL OR event_type IN (SELECT value FROM json_each($3)))
+             AND NOT EXISTS (SELECT 1 FROM json_each($4) AS word
+                             WHERE instr(lower(concat_ws(' ', branch_slug, replace(event_type, '_', ' '),
+                                                         replace(strategy, '_', ' '), detail)), word.value) = 0)
+           ORDER BY created_at DESC, id DESC LIMIT $5 OFFSET $6"#,
+        input.project_id,
+        input.branch_id,
+        types,
+        words,
+        limit,
+        offset
+    )
+    .fetch_all(&ctx.state.db)
+    .await?;
+    let total = sqlx::query_scalar!(
+        r#"SELECT COUNT(*) AS "n!: i64" FROM branch_events
+           WHERE ($1 IS NULL OR project_id = $1) AND ($2 IS NULL OR branch_id = $2)
+             AND ($3 IS NULL OR event_type IN (SELECT value FROM json_each($3)))
+             AND NOT EXISTS (SELECT 1 FROM json_each($4) AS word
+                             WHERE instr(lower(concat_ws(' ', branch_slug, replace(event_type, '_', ' '),
+                                                         replace(strategy, '_', ' '), detail)), word.value) = 0)"#,
+        input.project_id,
+        input.branch_id,
+        types,
+        words
+    )
+    .fetch_one(&ctx.state.db)
+    .await?;
+    Ok(ListEventsOutput { events, total })
 }
 
 pub async fn get_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<BranchView> {
@@ -1134,8 +1154,9 @@ pub async fn merge_branch_inner(
     )
     .await;
 
-    record_audit(
-        &state.db,
+    audit(
+        state,
+        tgt,
         actor,
         "branches.merge",
         &tgt.slug,

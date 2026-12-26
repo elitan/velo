@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use kvist_core::{KvistError, Result, naming::quote_pg_ident, validate_identifier};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +17,9 @@ use ts_rs::TS;
 pub const MAX_SQL_ROWS: usize = 5_000;
 /// Maximum approximate UTF-8 byte payload returned from a single SQL Editor query (10 MiB).
 pub const MAX_SQL_BYTES: usize = 10 * 1024 * 1024;
+
+/// `application_name` of the connections that Kvist itself opens for its dashboard and API.
+pub const DASHBOARD_APP: &str = "kvist-dashboard";
 
 /// Output of an arbitrary SQL query executed over PG wire against a KvistDB branch.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -76,69 +80,114 @@ pub struct OrphanGcReport {
     pub reclaimed_bytes: u64,
 }
 
+/// A client connected to a branch right now.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveSession {
     pub pid: i32,
     pub username: String,
     pub database: String,
+    /// `active`, `idle`, `idle in transaction` or `idle in transaction (aborted)`.
     pub state: String,
     pub application_name: String,
+    pub client_addr: Option<String>,
+    /// The running query, or the last one. Values are replaced with `?`.
     pub query: String,
+    /// Number of the query within its session. Pass it on to cancel this query and no later one.
+    pub query_seq: i64,
+    pub waiting_for_lock: bool,
+    pub connected_at: DateTime<Utc>,
+    pub query_started_at: Option<DateTime<Utc>>,
+    /// Time in the current state.
     pub duration_ms: f64,
+    /// Age of the open transaction.
+    pub transaction_ms: Option<f64>,
 }
 
+/// Counters start when this process first opens the branch, and storage is shared by all
+/// branches of a project.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchObservability {
     pub database: String,
     pub database_size_bytes: i64,
+    pub free_bytes: i64,
+    pub wal_bytes: i64,
     pub wal_lsn: String,
+    /// Commits in this branch's history. Stops counting at `MAX_COUNTED_COMMITS`.
+    pub commit_count: i64,
+    pub head_commit: i64,
+    pub last_commit_at: Option<DateTime<Utc>>,
     pub in_recovery: bool,
     pub active_backends: i64,
     pub idle_backends: i64,
+    pub idle_in_transaction_backends: i64,
     pub waiting_backends: i64,
     pub max_connections: i64,
-    pub cache_hit_ratio: f64,
+    /// In percent. `null` until the project's storage was read.
+    pub cache_hit_ratio: Option<f64>,
+    /// Start of the counters below. `null` if the branch was not opened yet.
+    pub counters_since: Option<DateTime<Utc>>,
     pub xact_commit: i64,
     pub xact_rollback: i64,
     pub tup_fetched: i64,
     pub tup_inserted: i64,
     pub tup_updated: i64,
     pub tup_deleted: i64,
+    pub errors: i64,
+    pub conflicts: i64,
     pub deadlocks: i64,
     pub temp_bytes: i64,
     pub sessions: Vec<ActiveSession>,
 }
 
+/// All runs of a query, whatever its values were.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryStatRow {
+    pub id: String,
+    /// Values are replaced with `?`.
     pub query: String,
+    pub database: String,
     pub calls: i64,
+    pub errors: i64,
+    pub rows: i64,
     pub total_exec_time_ms: f64,
     pub mean_exec_time_ms: f64,
+    pub p95_exec_time_ms: f64,
     pub max_exec_time_ms: f64,
-    pub rows: i64,
-    pub shared_blks_hit: i64,
-    pub shared_blks_read: i64,
+    pub last_seen_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryStatsResult {
-    pub enabled: bool,
+    /// `null` if the branch was not opened yet.
+    pub since: Option<DateTime<Utc>>,
+    /// Rarely used queries that were dropped to bound memory.
+    pub evicted: i64,
     pub queries: Vec<QueryStatRow>,
 }
 
+/// A slow or failed query.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct LogEntry {
-    pub line_number: usize,
-    pub timestamp: Option<String>,
+    pub id: i64,
+    pub timestamp: DateTime<Utc>,
+    /// `SLOW` or `ERROR`.
     pub level: String,
     pub message: String,
-    pub raw: String,
+    pub sqlstate: Option<String>,
+    pub duration_ms: f64,
+    /// Values are replaced with `?`.
+    pub query: String,
+    /// `QueryStatRow::id`
+    pub query_id: String,
+    pub database: String,
+    pub username: String,
+    pub application_name: String,
+    pub pid: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -324,6 +373,7 @@ pub async fn connect_local(
     cfg.host("127.0.0.1")
         .port(port)
         .user("postgres")
+        .application_name(DASHBOARD_APP)
         .dbname(database);
     if let Some(pw) = password {
         cfg.password(pw);

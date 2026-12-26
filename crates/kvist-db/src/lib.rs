@@ -8,18 +8,19 @@ pub mod client;
 pub mod embed;
 mod http;
 pub mod manager;
+pub mod observability;
 pub mod replication;
 pub mod tiering;
 
 pub use cdc::{CdcEvent, CdcHub, CdcOp, poll_cdc_changes};
 pub use client::{
-    ActiveSession, BranchObservability, DatabaseInfo, DiffLine, DiskUsage, LogEntry, MAX_SQL_BYTES,
-    MAX_SQL_ROWS, OrphanGcReport, QueryStatRow, QueryStatsResult, RoleInfo, SchemaColumn,
-    SchemaDiffResult, TableInfo, TableRowsPage, WireQueryResult, check_syntax, connect_local,
-    create_database, create_role, delete_database, delete_role, disk_usage_for_path, execute_sql,
-    execute_sql_at_commit, execute_sql_url, get_table_rows, is_mutating_sql, list_databases,
-    list_databases_detailed, list_roles, list_schemas, list_tables, reset_role_password,
-    sha256_path, verify_backup_sha256,
+    ActiveSession, BranchObservability, DASHBOARD_APP, DatabaseInfo, DiffLine, DiskUsage, LogEntry,
+    MAX_SQL_BYTES, MAX_SQL_ROWS, OrphanGcReport, QueryStatRow, QueryStatsResult, RoleInfo,
+    SchemaColumn, SchemaDiffResult, TableInfo, TableRowsPage, WireQueryResult, check_syntax,
+    connect_local, create_database, create_role, delete_database, delete_role, disk_usage_for_path,
+    execute_sql, execute_sql_at_commit, execute_sql_url, get_table_rows, is_mutating_sql,
+    list_databases, list_databases_detailed, list_roles, list_schemas, list_tables,
+    reset_role_password, sha256_path, verify_backup_sha256,
 };
 pub use embed::KvistDb;
 pub use kvist_sql::{
@@ -29,6 +30,8 @@ pub use kvist_sql::{
 pub use kvist_store::{
     BranchInfo, CommitId, DiffEntry, MergeStrategy, PAGE_SIZE, SnapshotInfo, StoreConfig,
 };
+pub use kvist_wire::redact_sql;
+pub use kvist_wire::telemetry::{CancelOutcome, MAX_LOG_ENTRIES, MAX_STATEMENTS};
 pub use manager::{KvistDbBenchStep, KvistDbBranchCreated, KvistDbManager};
 pub use replication::{ReplicaSyncReport, ReplicationPrimary, ReplicationReplica};
 pub use tiering::{

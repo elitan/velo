@@ -102,7 +102,7 @@ export default function BranchPage({ params, searchParams }: PageProps<{ id: str
         <TabsContent value="monitoring">
           <MonitoringTab
             view={view}
-            location={{ view: searchParams.view, database: searchParams.database }}
+            location={{ view: searchParams.view, sort: searchParams.sort }}
           />
         </TabsContent>
         <TabsContent value="git-studio">

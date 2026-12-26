@@ -57,6 +57,7 @@ async fn main() -> anyhow::Result<()> {
                 let kdb = Arc::new(
                     KvistDbManager::new(&data_dir)?
                         .with_auth_enabled(!runtime_cfg.db_auth_disabled)
+                        .with_slow_query_threshold(runtime_cfg.slow_query_threshold())
                         .with_commit_hook(move |project_id, branch, cid| {
                             rt_hook.invalidate("explorer");
                             rt_hook.publish(

@@ -995,6 +995,11 @@ impl Session {
         Arc::clone(&self.interrupt)
     }
 
+    /// Has an admin asked for the end of this session?
+    pub fn is_terminated(&self) -> bool {
+        self.interrupt.is_terminated()
+    }
+
     fn locker(&self) -> Locker<'_> {
         Locker {
             store: &self.store,

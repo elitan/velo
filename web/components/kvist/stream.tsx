@@ -262,36 +262,6 @@ export function Kbd({ children, className }: { children: ReactNode; className?: 
   );
 }
 
-/** A small on/off button for toolbar settings like wrapping or live tail. */
-export function ToggleChip({
-  pressed,
-  onPressedChange,
-  children,
-  title,
-}: {
-  pressed: boolean;
-  onPressedChange: (next: boolean) => void;
-  children: ReactNode;
-  title?: string;
-}) {
-  return (
-    <button
-      type="button"
-      aria-pressed={pressed}
-      title={title}
-      onClick={() => onPressedChange(!pressed)}
-      className={cn(
-        "inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [&_svg]:size-3.5",
-        pressed
-          ? "border-live/40 bg-live/10 text-foreground"
-          : "bg-background text-muted-foreground hover:bg-accent hover:text-foreground dark:border-input dark:bg-input/30",
-      )}
-    >
-      {children}
-    </button>
-  );
-}
-
 /** Wraps every case-insensitive match of the search words in `<mark>`. */
 export function Highlight({ text, query }: { text: string; query: string }) {
   const words = query

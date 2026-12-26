@@ -2177,6 +2177,19 @@ impl KvistStore {
         Ok(out)
     }
 
+    /// Number of commits in the history of `branch`, and the newest one. Counts up to `limit`.
+    pub fn commit_count(&self, branch: &str, limit: usize) -> Result<(usize, CommitNode)> {
+        let dag = self.shared.dag.read();
+        let head = dag.commit(dag.branch(branch)?.head)?;
+        let mut count = 1;
+        let mut cur = head.parent;
+        while let Some(cid) = cur.filter(|_| count < limit) {
+            cur = dag.commit(cid)?.parent;
+            count += 1;
+        }
+        Ok((count, head.clone()))
+    }
+
     /// Id of `branch`, or `None` if it does not exist. Ids are never reused.
     pub fn branch_id(&self, branch: &str) -> Option<u64> {
         let dag = self.shared.dag.read();

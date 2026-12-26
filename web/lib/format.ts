@@ -148,8 +148,3 @@ export function previewSlug(name: string): string {
 export function shortPgVersion(raw: string): string {
   return raw.match(/\d+(?:\.\d+)*/)?.[0] ?? raw;
 }
-
-/** Postgres records `CREATE ROLE … PASSWORD '…'` word for word. Never show that part. */
-export function hidePasswords(sql: string): string {
-  return sql.replace(/(\bPASSWORD\s+)E?'(?:[^']|'')*(?:'|$)/gi, "$1'••••••'");
-}

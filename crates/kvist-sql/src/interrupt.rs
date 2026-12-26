@@ -12,12 +12,22 @@ use crate::error::{SqlError, SqlResult};
 /// Rows processed between two looks at the clock.
 const CHECK_EVERY: u32 = 1_024;
 
+/// Waiting statements look at their lock every `LOCK_POLL`; this leaves room for a busy machine.
+const LOCK_WAIT_FRESH_MS: u64 = 250;
+
+/// Same text as PostgreSQL's `pg_terminate_backend`.
+pub const SESSION_TERMINATED: &str = "terminating connection due to administrator command";
+
 /// Stops the running statement of a session from another thread.
 #[derive(Default)]
 pub struct Interrupt {
     /// A statement is running. Guards against a late cancel hitting the next statement.
     running: Mutex<bool>,
     cancelled: AtomicBool,
+    /// The whole session has to end. Never cleared.
+    terminated: AtomicBool,
+    /// When the statement last found its lock taken: milliseconds since `epoch()`, 0 = never.
+    lock_wait_seen: AtomicU64,
     /// Milliseconds since `epoch()`, 0 = none.
     deadline: AtomicU64,
     /// Milliseconds, 0 = wait forever.
@@ -34,12 +44,29 @@ fn now_ms() -> u64 {
 }
 
 impl Interrupt {
-    /// Cancel the running statement, if any.
-    pub fn cancel(&self) {
+    /// Cancel the running statement. Returns `false` if there is none.
+    pub fn cancel(&self) -> bool {
         let running = self.running.lock().unwrap();
         if *running {
             self.cancelled.store(true, Ordering::Relaxed);
         }
+        *running
+    }
+
+    /// Stop the running statement and make every later one fail. The connection's owner ends the
+    /// session once it sees `is_terminated`.
+    pub fn terminate(&self) {
+        self.terminated.store(true, Ordering::Release);
+    }
+
+    pub fn is_terminated(&self) -> bool {
+        self.terminated.load(Ordering::Acquire)
+    }
+
+    /// Is the running statement waiting for another session's lock?
+    pub fn is_waiting_for_lock(&self) -> bool {
+        let seen = self.lock_wait_seen.load(Ordering::Relaxed);
+        seen != 0 && now_ms().saturating_sub(seen) <= LOCK_WAIT_FRESH_MS
     }
 
     pub(crate) fn start(&self, statement_timeout: u64, lock_timeout: u64) {
@@ -57,6 +84,7 @@ impl Interrupt {
         *running = false;
         self.cancelled.store(false, Ordering::Relaxed);
         self.deadline.store(0, Ordering::Relaxed);
+        self.lock_wait_seen.store(0, Ordering::Relaxed);
     }
 
     /// Fails if the running statement has to stop.
@@ -67,6 +95,12 @@ impl Interrupt {
                 message: format!("canceling statement due to {why}"),
             })
         };
+        if self.is_terminated() {
+            return Err(SqlError::Pg {
+                code: "57P01",
+                message: SESSION_TERMINATED.into(),
+            });
+        }
         if self.cancelled.load(Ordering::Relaxed) {
             return stop("user request");
         }
@@ -100,6 +134,8 @@ impl Interrupt {
 
     pub(crate) fn check_waiting(&self, since: Instant) -> SqlResult<()> {
         self.check()?;
+        self.lock_wait_seen
+            .store(now_ms().max(1), Ordering::Relaxed);
         let timeout = match self.lock_timeout.load(Ordering::Relaxed) {
             0 => return Ok(()),
             ms => Duration::from_millis(ms),

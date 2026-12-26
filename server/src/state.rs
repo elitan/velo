@@ -1,6 +1,7 @@
 use std::net::{AddrParseError, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use kvist_db::KvistDbManager;
 use kvist_proxy::{BranchRouteTable, ProxyTlsConfig};
@@ -73,6 +74,9 @@ pub struct KvistRuntimeConfig {
     /// When unset, falls back to `proxy_port`.
     pub proxy_public_port: Option<u16>,
     pub idle_timeout_secs: u64,
+    /// Log queries that take at least this many milliseconds (`KVIST_SLOW_QUERY_MS`, default 250;
+    /// `-1` logs only failed queries).
+    pub slow_query_ms: i64,
     pub proxy_max_connections: usize,
     pub proxy_max_connections_per_branch: usize,
     pub proxy_tls_cert: Option<PathBuf>,
@@ -105,6 +109,13 @@ pub struct KvistRuntimeConfig {
 }
 
 impl KvistRuntimeConfig {
+    /// `None` logs only failed queries.
+    pub fn slow_query_threshold(&self) -> Option<Duration> {
+        u64::try_from(self.slow_query_ms)
+            .ok()
+            .map(Duration::from_millis)
+    }
+
     /// Load production-safe defaults from environment variables (used by the `app` binary).
     pub fn from_env() -> Self {
         Self {
@@ -113,6 +124,7 @@ impl KvistRuntimeConfig {
             proxy_public_host: env_non_empty("KVIST_PROXY_PUBLIC_HOST"),
             proxy_public_port: env_port("KVIST_PROXY_PUBLIC_PORT"),
             idle_timeout_secs: env_parsed("KVIST_IDLE_TIMEOUT_SECS").unwrap_or(0),
+            slow_query_ms: env_parsed("KVIST_SLOW_QUERY_MS").unwrap_or(250),
             proxy_max_connections: env_parsed("KVIST_PROXY_MAX_CONNECTIONS").unwrap_or(1024),
             proxy_max_connections_per_branch: env_parsed("KVIST_PROXY_MAX_CONNECTIONS_PER_BRANCH")
                 .unwrap_or(256),

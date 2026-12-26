@@ -62,7 +62,12 @@ async fn kvistdb_observability_schema_diff_roles_databases_and_protection() {
         .await
         .unwrap();
     assert!(metrics.database_size_bytes > 0);
-    assert!(metrics.cache_hit_ratio >= 0.0);
+    assert!(
+        metrics
+            .cache_hit_ratio
+            .is_none_or(|r| (0.0..=100.0).contains(&r))
+    );
+    assert!(metrics.commit_count > 0 && metrics.last_commit_at.is_some());
     assert!(!metrics.wal_lsn.is_empty());
 
     let _: RunSqlOutput = client
