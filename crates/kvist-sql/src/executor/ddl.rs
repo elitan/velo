@@ -184,12 +184,15 @@ impl Session {
         enums.retain(|e| e.schema.eq_ignore_ascii_case(&name));
         let mut sequences = self.with_view(|v| list_sequences(v))?;
         sequences.retain(|s| s.schema.eq_ignore_ascii_case(&name));
+        let mut functions = self.with_view(|v| list_functions(v))?;
+        functions.retain(|f| f.schema.eq_ignore_ascii_case(&name));
         let mut extensions = self.with_view(|v| list_extensions(v))?;
         extensions.retain(|e| e.schema.eq_ignore_ascii_case(&name));
         let is_empty = tables.is_empty()
             && views.is_empty()
             && enums.is_empty()
             && sequences.is_empty()
+            && functions.is_empty()
             && extensions.is_empty();
         if !cascade && !is_empty {
             return Err(SqlError::Pg {
@@ -201,6 +204,9 @@ impl Session {
         }
         let message = format!("DROP SCHEMA {name}");
         self.run_atomic_stmt(&message, |sess| {
+            for f in &functions {
+                sess.drop_function(f, true)?;
+            }
             for e in extensions {
                 sess.drop_extension(e, true)?;
             }
@@ -352,7 +358,11 @@ impl Session {
         Ok(())
     }
 
-    fn lookup_enum(&self, schema: Option<&str>, name: &str) -> SqlResult<Option<EnumSchema>> {
+    pub(super) fn lookup_enum(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+    ) -> SqlResult<Option<EnumSchema>> {
         self.with_view(|v| {
             for s in self.schemas_of(schema) {
                 if let Some(found) = load_enum_in_schema(v, &s, name)? {
@@ -2035,7 +2045,7 @@ fn trigram_keys(schema: &TableSchema, idx: &IndexSchema) -> Vec<u8> {
     let is_unknown = |i: usize| {
         idx.expressions
             .get(i)
-            .is_some_and(|e| eval_on_row(schema, e, &empty).is_err_and(|e| e.sqlstate() == "0A000"))
+            .is_some_and(|e| eval_on_row(schema, e, &empty).is_err_and(|e| e.sqlstate() == "42883"))
     };
     (idx.operator_classes.iter().enumerate())
         .filter(|(i, class)| is_trigram_class(class) && !is_unknown(*i))

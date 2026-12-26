@@ -43,6 +43,13 @@ fn estimate_rows<V: KvView + ?Sized>(view: &V, table_id: u32) -> f64 {
         .unwrap_or(0) as f64
 }
 
+mod functions;
+
+pub(crate) use functions::function_oid;
+
+/// The `oid` of `LANGUAGE plpgsql`.
+const PLPGSQL_OID: i64 = 13_573;
+
 pub struct VirtualTable {
     pub columns: Vec<ColumnInfo>,
     pub rows: Vec<Vec<Value>>,
@@ -98,7 +105,7 @@ const GEOGRAPHY_OID: i64 = 499_002;
 
 /// The built-in types: OID, name, length, category, element type and array type. The array types
 /// follow from these.
-const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 32] = [
+const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 35] = [
     (16, "bool", 1, "B", 0, 1000),
     (17, "bytea", -1, "U", 0, 1001),
     (18, "char", 1, "S", 0, 1002),
@@ -124,6 +131,9 @@ const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 32] = [
     (1700, "numeric", -1, "N", 0, 1231),
     (2205, "regclass", 4, "N", 0, 2210),
     (2206, "regtype", 4, "N", 0, 2211),
+    (2249, "record", -1, "P", 0, 2287),
+    (2278, "void", 4, "P", 0, 0),
+    (2279, "trigger", 4, "P", 0, 0),
     (2950, "uuid", 16, "U", 0, 2951),
     (3614, "tsvector", -1, "U", 0, 3643),
     (3615, "tsquery", -1, "U", 0, 3645),
@@ -526,8 +536,10 @@ impl<'a> TypeRow<'a> {
     }
 
     fn array_of(element: &TypeRow<'_>, name: &'a str) -> Self {
+        let is_pseudo = element.kind == "p";
         Self {
-            category: "A",
+            kind: if is_pseudo { "p" } else { "b" },
+            category: if is_pseudo { "P" } else { "A" },
             element: element.oid,
             collation: element.collation,
             ..Self::new(element.array, name)
@@ -1795,6 +1807,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                 for (oid, name, length, category, element, array) in BASE_TYPES {
                     let ty = TypeRow {
                         length,
+                        kind: if category == "P" { "p" } else { "b" },
                         category,
                         element,
                         array,
@@ -1802,7 +1815,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         ..TypeRow::new(oid, name)
                     };
                     let schema = type_schema(&DataType::from_pg_oid(oid as i32));
-                    add(schema_oid(view, schema), Some(format!("_{name}")), ty);
+                    let array_name = (array != 0).then(|| format!("_{name}"));
+                    add(schema_oid(view, schema), array_name, ty);
                 }
                 let extensions = list_extensions(view)?;
                 let vector = extensions.iter().find(|e| e.name == "vector");
@@ -2579,6 +2593,13 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     ],
                     rows: vec![
                         vec![
+                            Value::Int64(PLPGSQL_OID),
+                            Value::Text("plpgsql".into()),
+                            Value::Int64(10),
+                            Value::Bool(true),
+                            Value::Bool(true),
+                        ],
+                        vec![
                             Value::Int64(12),
                             Value::Text("internal".into()),
                             Value::Int64(10),
@@ -2594,6 +2615,9 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         ],
                     ],
                 }));
+            }
+            "pg_proc" => {
+                return functions::pg_proc(view).map(Some);
             }
             name => {
                 return Ok(empty_catalog(name).map(|columns| VirtualTable {
@@ -2728,17 +2752,6 @@ fn empty_catalog(name: &str) -> Option<Vec<ColumnInfo>> {
             col("polroles", DataType::Array(Box::new(DataType::Int4))),
             col("polqual", DataType::Text),
             col("polwithcheck", DataType::Text),
-        ],
-        "pg_proc" => vec![
-            col("oid", DataType::Int4),
-            col("proname", DataType::Text),
-            col("pronamespace", DataType::Int4),
-            col("proowner", DataType::Int4),
-            col("prolang", DataType::Int4),
-            col("prokind", DataType::Text),
-            col("prorettype", DataType::Int4),
-            col("proargtypes", DataType::Array(Box::new(DataType::Int4))),
-            col("prosrc", DataType::Text),
         ],
         "pg_publication" => vec![
             col("oid", DataType::Int4),

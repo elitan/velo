@@ -3,6 +3,7 @@
 //! and multi-modal JSONB + BM25 FTS + HNSW Vector engines.
 
 pub mod ast;
+mod builtins;
 pub mod catalog;
 mod catalog_lookup;
 mod columns;
@@ -21,6 +22,7 @@ pub mod extensions;
 mod foreign_keys;
 pub mod format;
 pub mod geo;
+mod helpers;
 mod interrupt;
 pub mod interval;
 mod key_lookup;
@@ -32,6 +34,7 @@ pub mod pg_catalog;
 pub mod planner;
 pub mod plpgsql;
 mod regex;
+mod time_zone;
 pub mod trgm;
 pub mod tsearch;
 pub mod types;

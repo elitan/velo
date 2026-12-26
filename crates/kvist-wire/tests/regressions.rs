@@ -1651,6 +1651,52 @@ async fn a_copy_that_fails_undoes_what_its_query_wrote() {
     }
 }
 
+#[tokio::test]
+async fn functions_can_send_notices() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    let create = "CREATE FUNCTION talk(n int) RETURNS int LANGUAGE plpgsql AS $$
+         BEGIN RAISE NOTICE 'hello %', n; RETURN 1 / n; END $$";
+    assert_eq!(c.query(create).await, (None, b'I'));
+    // Also of a statement that fails.
+    for (n, end) in [(1, b'C'), (0, b'E')] {
+        c.send(b'Q', format!("SELECT talk({n})\0").as_bytes()).await;
+        let msgs = c.until(b'Z').await;
+        let kinds: Vec<u8> = msgs.iter().map(|m| m.0).collect();
+        let notice = kinds.iter().position(|k| *k == b'N').unwrap();
+        assert_eq!(kinds[notice + 1], end, "{kinds:?}");
+        let body = String::from_utf8_lossy(&msgs[notice].1).into_owned();
+        assert!(body.contains("SNOTICE\0") && body.contains(&format!("Mhello {n}\0")));
+    }
+    // With the extended protocol, before the rows. The same goes for `NOTIFY`.
+    let mut listener = Raw::connect(srv.port).await;
+    assert_eq!(listener.query("LISTEN ch").await.0, None);
+    let create = "CREATE FUNCTION tell() RETURNS int LANGUAGE plpgsql AS $$
+         BEGIN RAISE NOTICE 'told'; NOTIFY ch, 'x'; RETURN 1; END $$";
+    assert_eq!(c.query(create).await, (None, b'I'));
+    c.send(b'P', b"\0SELECT tell()\0\0\0").await;
+    c.send(b'B', b"\0\0\0\0\0\0\0\0").await;
+    c.send(b'E', b"\0\0\0\0\0").await;
+    c.send(b'S', b"").await;
+    let kinds: Vec<u8> = c.until(b'Z').await.iter().map(|m| m.0).collect();
+    assert_eq!(kinds, b"12NDCZ");
+    let msgs = listener.until(b'A').await;
+    assert!(msgs.last().unwrap().1.ends_with(b"ch\0x\0"));
+    // A function that writes can stand in the way of nothing else that the client sends at once.
+    let sql = "CREATE TABLE t (id int);
+         CREATE FUNCTION add() RETURNS void LANGUAGE sql AS 'INSERT INTO t VALUES (1)';
+         SELECT add(); SELECT add()";
+    assert_eq!(c.query(sql).await, (None, b'I'));
+    let mut s = Session::new(srv.store.clone(), "main");
+    let rows = s
+        .execute_sql("SELECT count(*) FROM t")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [[Value::Int64(2)]]);
+}
+
 /// Lock row 2, run `sql`, and hang up while it runs. The lock has to be free soon after that.
 async fn hang_up_during<S: AsyncRead + AsyncWrite + Unpin>(
     srv: &Server,

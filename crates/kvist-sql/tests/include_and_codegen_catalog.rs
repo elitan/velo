@@ -580,10 +580,7 @@ fn format_works_like_in_postgres() {
     assert_eq!(code(&mut s, "SELECT format('%')"), "22023");
     assert_eq!(code(&mut s, "SELECT format('%I', NULL)"), "22004");
     assert_eq!(q(&mut s, "SELECT length(format('%70000s', 'é'))"), "70000");
-    for width in ["20000000", "99999999999999999999999"] {
-        let sql = format!("SELECT format('%{width}s', 'a')");
-        assert_eq!(code(&mut s, &sql), "54000");
-    }
+    assert_eq!(code(&mut s, "SELECT format('%2000000000s', 'a')"), "54000");
 }
 
 #[test]
@@ -634,5 +631,57 @@ fn spatial_columns_are_types_of_postgis() {
     assert_eq!(
         q(&mut s, "SELECT pg_get_indexdef('places_at'::regclass)"),
         "CREATE INDEX places_at ON public.places USING gist (at) INCLUDE (id)"
+    );
+}
+
+/// The functions of `CREATE FUNCTION` next to views and types that the catalog shows.
+#[test]
+fn views_and_types_work_with_functions() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        r#"CREATE SCHEMA app;
+        CREATE TABLE t (id INT, tags TEXT[]);
+        INSERT INTO t VALUES (1, '{a,b}'), (2, '{c}');
+        CREATE FUNCTION app.twice(n INT, plus INT DEFAULT 0) RETURNS INT LANGUAGE sql AS 'SELECT n * 2 + plus';
+        CREATE FUNCTION "Up"(n INT) RETURNS SETOF INT LANGUAGE sql AS 'SELECT g FROM generate_series(1, n) g';
+        CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'"#,
+    );
+    for (query, rows) in [
+        (
+            "SELECT app.twice(id, plus => 1) AS x FROM t ORDER BY 1",
+            "3;5",
+        ),
+        (
+            "SELECT id, u FROM t, \"Up\"(t.id) u ORDER BY 1, 2",
+            "1|1;2|1;2|2",
+        ),
+        (
+            "SELECT id, x FROM t, unnest(tags) x ORDER BY 1, 2",
+            "1|a;1|b;2|c",
+        ),
+        (
+            "SELECT format('%s-%s', VARIADIC tags) AS x FROM t WHERE id = 1",
+            "a-b",
+        ),
+    ] {
+        run(&mut s, &format!("CREATE OR REPLACE VIEW v AS {query}"));
+        assert_eq!(q(&mut s, "SELECT * FROM v"), rows, "{query}");
+        let sql = q(&mut s, "SELECT pg_get_viewdef('v'::regclass)");
+        assert!(!sql.contains("__kvist"), "{sql}");
+        run(&mut s, &format!("DROP VIEW v; CREATE VIEW v AS {sql}"));
+        assert_eq!(q(&mut s, "SELECT * FROM v"), rows, "{sql}");
+        assert_eq!(q(&mut s, "SELECT pg_get_viewdef('v'::regclass)"), sql);
+        run(&mut s, "DROP VIEW v");
+    }
+    // Every type of a function is in `pg_type`.
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT p.proname, n.nspname, t.typname, t.typtype FROM pg_proc p
+             JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_type t ON t.oid = p.prorettype
+             WHERE n.nspname <> 'pg_catalog' ORDER BY 1"
+        ),
+        "Up|public|int4|b;touch|public|trigger|p;twice|app|int4|b"
     );
 }

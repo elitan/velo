@@ -415,9 +415,9 @@ async fn errors_have_the_line_and_say_what_was_kept() {
             "is the file complete?",
         ),
         (
-            "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 1; $$;",
+            "CREATE TRIGGER a BEFORE INSERT ON t EXECUTE FUNCTION f();",
             1,
-            "CREATE FUNCTION: ",
+            "CREATE TRIGGER: ",
         ),
         ("\n\\i other.sql\n", 2, "psql command"),
         (

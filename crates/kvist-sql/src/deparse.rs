@@ -5,8 +5,10 @@ use crate::ast::{
     Cte, CteBody, Expr, FrameBound, FrameExclusion, Join, JoinType, LockWaitPolicy, OrderByExpr,
     Query, RowLockMode, SelectItem, SelectStmt, SetExpr, TableFactor, WindowSpec,
 };
+use crate::builtins::is_builtin;
 use crate::catalog::format_expr_sql;
 use crate::eval::pg_quote_ident;
+use crate::parser::{NAMED_ARG, VARIADIC_ARG};
 use crate::types::Value;
 
 fn list<T>(items: &[T], separator: &str, format: impl Fn(&T) -> String) -> String {
@@ -199,14 +201,15 @@ fn format_table(table: &TableFactor) -> String {
         }
         TableFactor::Unnest {
             exprs,
-            is_call,
+            is_call: _,
+            without_unnest,
             with_ordinality,
             alias,
             col_aliases,
             lateral,
         } => {
             let mut sql = match exprs.as_slice() {
-                [call] if *is_call => format_expr_sql(call),
+                [call] if *without_unnest => format_expr_sql(call),
                 exprs => format!("unnest({})", list(exprs, ", ", format_expr_sql)),
             };
             if *with_ordinality {
@@ -331,6 +334,11 @@ pub(crate) fn format_call(
         return sql;
     }
     let distinct = if distinct { "DISTINCT " } else { "" };
+    let name = match name.split_once('.') {
+        _ if is_builtin(name) => name.to_string(),
+        Some((schema, name)) => relation_name(Some(schema), name),
+        None => pg_quote_ident(name),
+    };
     let mut sql = format!("{name}({distinct}{}", list(args, ", ", format_expr_sql));
     if !order_by.is_empty() {
         sql.push_str(&format!(" ORDER BY {}", format_order_by(order_by)));
@@ -375,6 +383,10 @@ fn format_syntax(name: &str, args: &[Expr]) -> Option<String> {
         ("__kvist_array_subquery", [Expr::Subquery(query)]) => {
             Some(format!("ARRAY{}", subquery(query)))
         }
+        (NAMED_ARG, [Expr::Literal(Value::Text(name)), value]) => {
+            Some(format!("{} => {}", pg_quote_ident(name), sql(value)))
+        }
+        (VARIADIC_ARG, [array]) => Some(format!("VARIADIC {}", sql(array))),
         ("__kvist_row", items) => Some(format!("ROW({})", list(items, ", ", sql))),
         ("extract", [Expr::Literal(Value::Text(field)), from]) => {
             Some(format!("EXTRACT({field} FROM {})", sql(from)))

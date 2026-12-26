@@ -9,7 +9,7 @@ use crate::eval::pg_quote_ident;
 use crate::pg_catalog::table_oid;
 
 /// What a session remembers of the sequences it used.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct UsedSequences {
     /// The last value by sequence, for `currval`.
     values: HashMap<u32, i64>,

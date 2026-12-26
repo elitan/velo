@@ -13,6 +13,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use super::interpreter::returns_rows;
 use super::lexer::{Tok, Token, no_parameter};
 use crate::ast::{
     BinaryOp, Cte, CteBody, DeleteStmt, Expr, FrameBound, InsertSource, InsertStmt, Join,
@@ -21,7 +22,7 @@ use crate::ast::{
 };
 use crate::catalog::ColumnInfo;
 use crate::error::{SqlError, SqlResult};
-use crate::parser::parse_one;
+use crate::parser::{base_name, parse_one};
 use crate::types::Value;
 
 /// How the parser writes `ROW(...)` and `(a, b)`.
@@ -192,6 +193,16 @@ impl Sql {
             conflicts: binder.conflicts,
             late,
         })
+    }
+}
+
+impl Sql {
+    /// Whether it is a query, or a command with `RETURNING`.
+    pub(super) fn gives_rows(&self) -> bool {
+        match &self.bound.plan {
+            Plan::Statement(stmt) => returns_rows(stmt),
+            _ => true,
+        }
     }
 }
 
@@ -962,6 +973,26 @@ impl<'a> Binder<'a> {
                 }
             }
             TableFactor::Unnest {
+                exprs,
+                is_call: true,
+                alias,
+                col_aliases,
+                ..
+            } => {
+                // The host knows its columns by this name.
+                let columns = match exprs.first() {
+                    Some(Expr::Function { name, .. }) => {
+                        vec![Column::AllOf(None, format!("{name}()"))]
+                    }
+                    _ => Vec::new(),
+                };
+                let columns = (alias.iter().cloned().map(Column::Named)).chain(columns);
+                Source {
+                    alias: alias.clone(),
+                    columns: renamed(columns.collect(), col_aliases),
+                }
+            }
+            TableFactor::Unnest {
                 alias,
                 col_aliases,
                 with_ordinality,
@@ -1057,7 +1088,7 @@ fn column_name(e: &Expr) -> Option<&str> {
     match e {
         Expr::Identifier(name) => Some(name),
         Expr::CompoundIdent(parts) => parts.last().map(String::as_str),
-        Expr::Function { name, .. } => Some(name),
+        Expr::Function { name, .. } => Some(base_name(name)),
         Expr::Cast { expr, .. } => column_name(expr),
         _ => None,
     }

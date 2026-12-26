@@ -77,6 +77,25 @@ Notifications stay on their own branch.
 
 For live queries in React, see the [TypeScript SDK](../packages/README.md).
 
+## Functions
+
+`CREATE FUNCTION` works with `LANGUAGE sql` and `LANGUAGE plpgsql`. Functions are part of a branch, like tables.
+
+```sql
+CREATE FUNCTION greeting(u users) RETURNS TEXT LANGUAGE sql STABLE
+AS $$ SELECT format('Hello, %s!', u.name) $$;
+
+CREATE FUNCTION greetings(size INT DEFAULT 10) RETURNS TABLE (id INT, message TEXT)
+LANGUAGE plpgsql AS $$
+BEGIN
+  RETURN QUERY SELECT u.id, greeting(u) FROM users u ORDER BY u.name LIMIT size;
+END $$;
+
+SELECT * FROM greetings(5);
+```
+
+Overloads, default and named arguments, `OUT`, `VARIADIC`, `STRICT` and `SETOF` work. `SECURITY DEFINER` changes nothing, as every connection to a branch can do everything on it. A function can return `TRIGGER`, but `CREATE TRIGGER` is missing.
+
 ## Extensions
 
 `CREATE EXTENSION` and `DROP EXTENSION` work for the extensions below, and `pg_extension` lists them. All of it is built in, so it also works without `CREATE EXTENSION`. A `VERSION` is stored as you give it, but changes nothing.

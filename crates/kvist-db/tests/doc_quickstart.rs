@@ -315,7 +315,18 @@ fn documented_mcp_tools_exist() {
 fn statements(sql: &str) -> Vec<String> {
     let lines = sql.lines().map(|l| l.split("--").next().unwrap().trim());
     let sql = lines.collect::<Vec<_>>().join(" ");
-    let parts = sql.split(';').map(|s| s.trim().to_string());
+    // The body of a function between `$$` has its own semicolons.
+    let mut parts = vec![String::new()];
+    for (i, text) in sql.split("$$").enumerate() {
+        if i % 2 == 1 {
+            parts.last_mut().unwrap().push_str(&format!("$${text}$$"));
+            continue;
+        }
+        let mut pieces = text.split(';');
+        parts.last_mut().unwrap().push_str(pieces.next().unwrap());
+        parts.extend(pieces.map(String::from));
+    }
+    let parts = parts.into_iter().map(|s| s.trim().to_string());
     parts.filter(|s| !s.is_empty()).collect()
 }
 
@@ -392,7 +403,7 @@ async fn known_gaps_are_still_gaps() {
         .unwrap();
     for sql in [
         "CREATE EXTENSION hstore",
-        "CREATE FUNCTION f() RETURNS INT LANGUAGE sql AS 'SELECT 1'",
+        "CREATE TRIGGER a BEFORE INSERT ON t EXECUTE FUNCTION f()",
         "CREATE DOMAIN d AS INT",
         "CREATE TABLE c AS SELECT * FROM t",
         "CREATE TEMP TABLE c (id INT)",
@@ -404,7 +415,6 @@ async fn known_gaps_are_still_gaps() {
         "DECLARE c CURSOR FOR SELECT 1",
         "SELECT * FROM t NATURAL JOIN t u",
         "SELECT v, COUNT(*) FROM t GROUP BY ROLLUP (v)",
-        "SELECT now() AT TIME ZONE 'UTC'",
         "CREATE TABLE c (at TIME)",
         "CREATE TABLE c (ip INET)",
         "CREATE INDEX i ON t USING hash (v)",
