@@ -487,9 +487,11 @@ fn branches_never_see_the_pages_of_others() {
                 }
                 15 | 16 => {
                     store.vacuum().unwrap();
+                    audit(&store, &ctx);
                 }
                 17 => {
                     store.gc_pages(true).unwrap();
+                    audit(&store, &ctx);
                 }
                 18 => {
                     drop(store);
