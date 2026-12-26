@@ -23,6 +23,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use super::downloads::Downloads;
 use super::leftovers::{delete_s3_objects_now, queue_failed_upload};
 use super::procedures::ensure_backup_policy;
 use super::s3::{backup_s3_key, resolve_s3_config, upload_backup_to_s3};
@@ -46,6 +47,7 @@ pub struct BackupRuns {
     copying: ProjectLocks,
     scheduled: Arc<Mutex<()>>,
     scheduled_uploads: Semaphore,
+    pub(super) downloads: Downloads,
 }
 
 impl Default for BackupRuns {
@@ -55,6 +57,7 @@ impl Default for BackupRuns {
             copying: ProjectLocks::default(),
             scheduled: Arc::default(),
             scheduled_uploads: Semaphore::new(SCHEDULED_UPLOADS),
+            downloads: Downloads::default(),
         }
     }
 }
@@ -136,7 +139,7 @@ pub(super) async fn start_backup(
         .ok_or_else(|| RpcError::not_found("project has no root branch"))?,
     };
     let s3 = if policy.s3_enabled {
-        Some(resolve_s3_config(&policy, &state.config).map_err(RpcError::bad_request)?)
+        Some(resolve_s3_config(&policy, &state.config, true).map_err(RpcError::bad_request)?)
     } else {
         None
     };

@@ -13,6 +13,7 @@ use flate2::write::GzEncoder;
 use hmac::{Hmac, KeyInit, Mac};
 use kvist_db::{sha256_path, verify_backup_sha256};
 use northstack::{S3Config, Storage};
+use reqwest::Method;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -92,16 +93,18 @@ pub fn resolve_s3_storage_with_config(
     )
 }
 
-/// The bucket and credentials for new backups of a project with S3 replication turned on.
+/// The bucket and credentials of a project. `require_enabled` only changes the message for a missing
+/// bucket: it is `true` for new backups, and `false` for backups that are already in S3.
 pub fn resolve_s3_config(
     policy: &BackupPolicy,
     config: &KvistRuntimeConfig,
+    require_enabled: bool,
 ) -> Result<S3Config, String> {
     s3_config_with_credentials(
         policy,
         config.s3_access_key_id.as_deref(),
         config.s3_secret_access_key.as_deref(),
-        true,
+        require_enabled,
     )
 }
 
@@ -196,8 +199,14 @@ pub fn wal_s3_key(project_id: Uuid, segment_name: &str) -> String {
     format!("{project_id}/wal/{segment_name}")
 }
 
-/// Slowest upload that is still allowed, in bytes per second (128 kbit/s).
-const MIN_UPLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
+/// Slowest upload or download that is still allowed, in bytes per second (128 kbit/s).
+const MIN_BYTES_PER_SEC: u64 = 16 * 1024;
+/// What every upload or download gets on top of that.
+const GRACE: Duration = Duration::from_secs(60);
+
+fn transfer_limit(grace: Duration, bytes: u64) -> Duration {
+    grace + Duration::from_secs(bytes / MIN_BYTES_PER_SEC)
+}
 
 /// Upload a local backup vault directory (packed as a deterministic `.tar.gz`) or regular file to S3.
 pub async fn upload_backup_to_s3(
@@ -228,24 +237,11 @@ pub async fn upload_backup_to_s3(
 /// Like `northstack::Storage::put`, which gives up after 60 s: too short for a large backup on a slow
 /// line. This one allows time in proportion to the size.
 async fn put_object(s3: &S3Config, key: &str, bytes: Vec<u8>, sha256: &str) -> anyhow::Result<()> {
-    // A presigned URL has the exact address `Storage` uses for this key. Only the path is needed.
-    let mut url = Storage::s3(s3.clone())
-        .presign_get(key, Duration::from_secs(1))?
-        .context("S3 storage has no URL")?
-        .parse::<reqwest::Url>()?;
-    url.set_query(None);
-    let amz_date = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-    let authorization = sign_put(s3, &url, &amz_date, sha256)?;
-
-    let timeout = Duration::from_secs(60 + bytes.len() as u64 / MIN_UPLOAD_BYTES_PER_SEC);
-    let res = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
-        .timeout(timeout)
-        .build()?
-        .put(url)
-        .header("x-amz-date", amz_date)
-        .header("x-amz-content-sha256", sha256)
-        .header(reqwest::header::AUTHORIZATION, authorization)
+        .timeout(transfer_limit(GRACE, bytes.len() as u64))
+        .build()?;
+    let res = signed_request(&client, s3, Method::PUT, key, sha256)?
         .header(reqwest::header::CONTENT_TYPE, "application/gzip")
         .body(bytes)
         .send()
@@ -258,9 +254,60 @@ async fn put_object(s3: &S3Config, key: &str, bytes: Vec<u8>, sha256: &str) -> a
     Ok(())
 }
 
-/// The AWS Signature V4 `Authorization` header of a `PUT` without query parameters.
-fn sign_put(
+/// Like `northstack::Storage::get`, which gives up after 60 s: a backup that took longer to upload
+/// could never be restored. This one allows time in proportion to the size, and `grace` for every wait
+/// without any data.
+async fn get_object(s3: &S3Config, key: &str, grace: Duration) -> anyhow::Result<Option<Vec<u8>>> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(grace)
+        .build()?;
+    let no_body = hex::encode(Sha256::digest(b""));
+    let res = signed_request(&client, s3, Method::GET, key, &no_body)?
+        .send()
+        .await?;
+    let status = res.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        let body = res.text().await.unwrap_or_default();
+        bail!("S3 GET failed ({status}): {body}");
+    }
+    let limit = transfer_limit(grace, res.content_length().unwrap_or(0));
+    let bytes = tokio::time::timeout(limit, res.bytes())
+        .await
+        .with_context(|| format!("the download took more than {} s", limit.as_secs()))??;
+    Ok(Some(bytes.into()))
+}
+
+/// A request for an object, signed for a body with this SHA-256.
+fn signed_request(
+    client: &reqwest::Client,
     s3: &S3Config,
+    method: Method,
+    key: &str,
+    sha256: &str,
+) -> anyhow::Result<reqwest::RequestBuilder> {
+    // A presigned URL has the exact address `Storage` uses for this key. Only the path is needed.
+    let mut url = Storage::s3(s3.clone())
+        .presign_get(key, Duration::from_secs(1))?
+        .context("S3 storage has no URL")?
+        .parse::<reqwest::Url>()?;
+    url.set_query(None);
+    let amz_date = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let authorization = authorization(s3, &method, &url, &amz_date, sha256)?;
+    Ok(client
+        .request(method, url)
+        .header("x-amz-date", amz_date)
+        .header("x-amz-content-sha256", sha256)
+        .header(reqwest::header::AUTHORIZATION, authorization))
+}
+
+/// The AWS Signature V4 `Authorization` header of a request without query parameters.
+fn authorization(
+    s3: &S3Config,
+    method: &Method,
     url: &reqwest::Url,
     amz_date: &str,
     sha256: &str,
@@ -274,7 +321,7 @@ fn sign_put(
     };
     let signed_headers = "host;x-amz-content-sha256;x-amz-date";
     let request = format!(
-        "PUT\n{}\n\nhost:{host}\nx-amz-content-sha256:{sha256}\nx-amz-date:{amz_date}\n\n{signed_headers}\n{sha256}",
+        "{method}\n{}\n\nhost:{host}\nx-amz-content-sha256:{sha256}\nx-amz-date:{amz_date}\n\n{signed_headers}\n{sha256}",
         url.path()
     );
     let day = &amz_date[..8];
@@ -303,11 +350,11 @@ fn hmac(key: &[u8], data: &str) -> Vec<u8> {
 /// Download a backup archive from S3 to `local_path` atomically. Returns `Ok(true)` if downloaded,
 /// or `Ok(false)` if the object does not exist in S3.
 pub async fn download_backup_from_s3(
-    storage: &Storage,
+    s3: &S3Config,
     key: &str,
     local_path: &Path,
 ) -> anyhow::Result<bool> {
-    hydrate_backup_from_s3(storage, key, local_path, None).await
+    hydrate_backup_from_s3(s3, key, local_path, None).await
 }
 
 /// Error returned when a backup downloaded from S3 fails its recorded SHA-256 checksum.
@@ -329,13 +376,12 @@ impl std::error::Error for S3ChecksumMismatchError {}
 /// `local_path` that does not have the digest is replaced.
 /// Returns `Ok(false)` when the object does not exist in S3.
 pub async fn hydrate_backup_from_s3(
-    storage: &Storage,
+    s3: &S3Config,
     key: &str,
     local_path: &Path,
     expected_sha256: Option<&str>,
 ) -> anyhow::Result<bool> {
-    let Some(obj) = storage
-        .get(key)
+    let Some(bytes) = get_object(s3, key, GRACE)
         .await
         .with_context(|| format!("downloading backup archive from S3 key {key}"))?
     else {
@@ -354,7 +400,7 @@ pub async fn hydrate_backup_from_s3(
     let nonce = Uuid::now_v7();
     let staging = parent.join(format!(".{base_name}.s3tmp-{nonce}"));
 
-    let unpack_result = stage_downloaded_payload(obj.bytes, &staging).await;
+    let unpack_result = stage_downloaded_payload(bytes, &staging).await;
     if let Err(err) = unpack_result {
         cleanup_path(&staging).await;
         return Err(err);
@@ -400,12 +446,11 @@ pub async fn hydrate_backup_from_s3(
 /// Download a backup from S3 into an ephemeral staging directory, compute its SHA-256 checksum,
 /// and delete the temporary copy. Returns `Ok(None)` if the object does not exist in S3.
 pub async fn sha256_backup_in_s3(
-    storage: &Storage,
+    s3: &S3Config,
     key: &str,
     staging_parent: &Path,
 ) -> anyhow::Result<Option<String>> {
-    let Some(obj) = storage
-        .get(key)
+    let Some(bytes) = get_object(s3, key, GRACE)
         .await
         .with_context(|| format!("downloading backup archive from S3 key {key}"))?
     else {
@@ -415,7 +460,7 @@ pub async fn sha256_backup_in_s3(
     tokio::fs::create_dir_all(staging_parent).await?;
     let staging = staging_parent.join(format!(".verify-{}.s3tmp", Uuid::now_v7()));
     let res = async {
-        stage_downloaded_payload(obj.bytes, &staging).await?;
+        stage_downloaded_payload(bytes, &staging).await?;
         let digest = sha256_path(&staging)
             .await
             .map_err(|e| anyhow::anyhow!("computing SHA-256 of S3 backup: {e}"))?;
@@ -956,17 +1001,72 @@ mod tests {
         );
     }
 
-    /// Our own `PUT` must sign exactly like `northstack::Storage`, and use the same address.
+    /// The first 300 ms play the part of the 60 s in production.
     #[tokio::test]
-    async fn upload_signature_matches_northstack() {
-        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, axum::http::HeaderMap, Vec<u8>)>>>;
-        let seen = Seen::default();
+    async fn slow_downloads_get_the_time_they_need() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const GRACE: Duration = Duration::from_millis(300);
+
+        // Sends `chunks` parts of `size` bytes, one every 100 ms, and then nothing more.
+        let download = async |status: &'static str, length: usize, size: usize, chunks: usize| {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let _ = conn.read(&mut [0; 4096]).await;
+                let head = format!("HTTP/1.1 {status}\r\ncontent-length: {length}\r\n\r\n");
+                let _ = conn.write_all(head.as_bytes()).await;
+                for _ in 0..chunks {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let _ = conn.write_all(&vec![7; size]).await;
+                }
+                std::future::pending::<()>().await;
+            });
+            let s3 = S3Config {
+                endpoint,
+                bucket: "b".into(),
+                region: "auto".into(),
+                access_key_id: "key".into(),
+                secret_access_key: "secret".into(),
+                prefix: String::new(),
+            };
+            let get = get_object(&s3, "k", GRACE);
+            tokio::time::timeout(Duration::from_secs(10), get)
+                .await
+                .expect("an answer")
+        };
+
+        // 48 KiB in 800 ms: more than the 300 ms, but enough for its size.
+        let slow = download("200 OK", 48 * 1024, 6 * 1024, 8).await.unwrap();
+        assert_eq!(slow, Some(vec![7; 48 * 1024]));
+        assert_eq!(download("404 Not Found", 0, 0, 0).await.unwrap(), None);
+        for (what, res) in [
+            ("nothing more comes", download("200 OK", 1000, 100, 1).await),
+            ("too slow", download("200 OK", 1000, 1, 100).await),
+            ("refused", download("403 Forbidden", 0, 0, 0).await),
+        ] {
+            res.expect_err(what);
+        }
+        assert_eq!(
+            transfer_limit(super::GRACE, 1 << 30),
+            Duration::from_secs(60 + 65_536)
+        );
+    }
+
+    /// Our own requests must be signed exactly like those of `northstack::Storage`, for the same address.
+    #[tokio::test]
+    async fn signatures_match_northstack() {
+        type Request = (Method, String, axum::http::HeaderMap, Vec<u8>);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Request>::new()));
         let log = seen.clone();
         let app = axum::Router::new().fallback(
-            move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+            move |method: Method,
+                  uri: axum::http::Uri,
+                  headers: axum::http::HeaderMap,
+                  body: axum::body::Bytes| {
                 log.lock()
                     .unwrap()
-                    .push((uri.to_string(), headers, body.to_vec()));
+                    .push((method, uri.to_string(), headers, body.to_vec()));
                 async { "" }
             },
         );
@@ -986,26 +1086,35 @@ mod tests {
         upload_backup_to_s3(&s3, file.path(), "p/archives/b.tar.gz", || false)
             .await
             .unwrap();
-        Storage::s3(s3.clone())
+        get_object(&s3, "p/archives/b.tar.gz", GRACE).await.unwrap();
+        let northstack = Storage::s3(s3.clone());
+        northstack
             .put("p/archives/b.tar.gz", b"payload", "application/gzip")
             .await
             .unwrap();
+        northstack.get("p/archives/b.tar.gz").await.unwrap();
 
         let seen = seen.lock().unwrap();
-        let [ours, theirs] = &seen[..] else {
-            panic!("expected two requests")
+        let [our_put, our_get, put, get] = &seen[..] else {
+            panic!("expected four requests")
         };
-        assert_eq!((&ours.0, &ours.2), (&theirs.0, &theirs.2));
-        for (uri, headers, _) in [ours, theirs] {
-            let header = |name: &str| headers[name].to_str().unwrap();
-            let url = format!("{}{uri}", s3.endpoint.trim_end_matches('/'));
-            let expected = sign_put(
-                &s3,
-                &url.parse().unwrap(),
-                header("x-amz-date"),
-                header("x-amz-content-sha256"),
+        for (ours, theirs) in [(our_put, put), (our_get, get)] {
+            assert_eq!(
+                (&ours.0, &ours.1, &ours.3),
+                (&theirs.0, &theirs.1, &theirs.3)
             );
-            assert_eq!(header("authorization"), expected.unwrap());
+            for (method, uri, headers, _) in [ours, theirs] {
+                let header = |name: &str| headers[name].to_str().unwrap();
+                let url = format!("{}{uri}", s3.endpoint.trim_end_matches('/'));
+                let expected = authorization(
+                    &s3,
+                    method,
+                    &url.parse().unwrap(),
+                    header("x-amz-date"),
+                    header("x-amz-content-sha256"),
+                );
+                assert_eq!(header("authorization"), expected.unwrap());
+            }
         }
     }
 }

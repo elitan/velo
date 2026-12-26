@@ -3,16 +3,17 @@ use std::path::PathBuf;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use kvist_core::BranchLifecycleState;
 use kvist_db::{KvistDbBranchCreated, sha256_path, verify_backup_sha256};
-use northstack::{Ctx, RpcError, RpcResult, Storage, ensure};
+use northstack::{Ctx, RpcError, RpcResult, S3Config, ensure};
 use serde_json::json;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
+use super::downloads::download;
 use super::leftovers::{delete_s3_objects_now, queue_s3_deletes};
 use super::run::create_backup_inner;
 use super::s3::{
-    S3ChecksumMismatchError, hydrate_backup_from_s3, resolve_s3_storage_with_config,
-    sha256_backup_in_s3, test_s3_connectivity,
+    S3ChecksumMismatchError, hydrate_backup_from_s3, resolve_s3_config,
+    resolve_s3_storage_with_config, sha256_backup_in_s3, test_s3_connectivity,
 };
 use super::types::*;
 use crate::AppState;
@@ -445,49 +446,65 @@ pub async fn verify(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Verif
     } else {
         None
     };
-    let is_valid = |digest: &str| match backup.sha256.as_deref() {
-        Some(expected) if !expected.is_empty() => digest.eq_ignore_ascii_case(expected),
-        _ => true,
-    };
     let local = match local_path {
         Some(path) => Some(sha256_path(&path).await.map_err(map_kvist_err)?),
         None => None,
     };
     // A recovery takes the copy in S3 if the one here is damaged, so that is the one to check.
-    let actual = match (local, &backup.s3_key) {
-        (Some(digest), _) if is_valid(&digest) => digest,
-        (Some(digest), None) => digest,
-        (local, Some(key)) => match (sha256_in_s3(&ctx.state, &backup, key).await, local) {
-            (Ok(digest), _) | (Err(_), Some(digest)) => digest,
-            (Err(err), None) => return Err(err),
-        },
-        (None, None) => {
-            return Err(RpcError::not_found(format!(
-                "backup archive '{}' not found on disk",
-                backup.name
-            )));
+    match (backup.s3_key.clone(), local) {
+        (_, Some(digest)) if has_digest(&backup, &digest) => {
+            record_check(&ctx.state, &backup, digest).await
         }
-    };
-    let valid = is_valid(&actual);
+        (Some(key), local) => {
+            let (state, checked) = (ctx.state.clone(), backup.clone());
+            let check = async move {
+                let digest = sha256_in_s3(&state, &checked, &key).await?;
+                record_check(&state, &checked, digest).await
+            };
+            let done = download(&ctx.state, backup.id, check, |out| {
+                (!out.valid).then_some("the copy in S3 is damaged")
+            });
+            match (done.await?, local) {
+                (Err(_), Some(digest)) => record_check(&ctx.state, &backup, digest).await,
+                (done, _) => done,
+            }
+        }
+        (None, Some(digest)) => record_check(&ctx.state, &backup, digest).await,
+        (None, None) => Err(RpcError::not_found(format!(
+            "backup archive '{}' not found on disk",
+            backup.name
+        ))),
+    }
+}
 
+fn has_digest(backup: &Backup, digest: &str) -> bool {
+    match backup.sha256.as_deref() {
+        Some(expected) if !expected.is_empty() => digest.eq_ignore_ascii_case(expected),
+        _ => true,
+    }
+}
+
+async fn record_check(
+    state: &AppState,
+    backup: &Backup,
+    digest: String,
+) -> RpcResult<VerifyBackupOutput> {
+    let valid = has_digest(backup, &digest);
     let now = Utc::now();
     if valid {
         sqlx::query!(
             r#"UPDATE backups SET sha256 = COALESCE(sha256, $1), verified_at = $2 WHERE id = $3"#,
-            actual,
+            digest,
             now,
             backup.id
         )
-        .execute(&ctx.state.db)
+        .execute(&state.db)
         .await?;
     }
-
-    if let Some(rt) = ctx.realtime() {
-        rt.invalidate("backups");
-    }
+    state.realtime.invalidate("backups");
     Ok(VerifyBackupOutput {
         valid,
-        sha256: actual,
+        sha256: digest,
         verified_at: now,
     })
 }
@@ -507,16 +524,9 @@ async fn sha256_in_s3(state: &AppState, backup: &Backup, key: &str) -> RpcResult
 }
 
 /// The S3 storage of a backup that is not on this disk, or not intact.
-async fn s3_of(state: &AppState, backup: &Backup) -> RpcResult<Storage> {
+async fn s3_of(state: &AppState, backup: &Backup) -> RpcResult<S3Config> {
     let policy = ensure_backup_policy(&state.db, backup.project_id).await?;
-    resolve_s3_storage_with_config(&policy, &state.config, false)
-        .map_err(RpcError::bad_request)?
-        .ok_or_else(|| {
-            RpcError::not_found(format!(
-                "backup archive '{}' not found locally and S3 storage is not configured",
-                backup.name
-            ))
-        })
+    resolve_s3_config(&policy, &state.config, false).map_err(RpcError::bad_request)
 }
 
 /// Test off-site S3 / R2 connectivity using the project's saved backup policy + env credentials.
@@ -577,7 +587,7 @@ pub async fn recover_from_backup(
         "backup is not ready for recovery"
     );
     // A download goes on if the caller gives up, for the next try. Nothing is restored then.
-    let archive_path = finish(local_archive(ctx.state.clone(), backup.clone())).await?;
+    let archive_path = local_archive(&ctx.state, &backup).await?;
     let lock = lock_for(&ctx.state, input.mode, backup.project_id).await;
     let work = recover_from_backup_inner(ctx, input, actor, backup, archive_path, lock);
     finish(work).await
@@ -593,52 +603,65 @@ async fn lock_for(state: &AppState, mode: RecoveryMode, project_id: Uuid) -> Opt
 }
 
 /// The verified archive of a backup on this disk, downloaded from S3 if it is missing or damaged.
-async fn local_archive(state: AppState, backup: Backup) -> RpcResult<PathBuf> {
+async fn local_archive(state: &AppState, backup: &Backup) -> RpcResult<PathBuf> {
+    let damaged = match intact_archive(state, backup).await {
+        Ok(Some(path)) => return Ok(path),
+        Ok(None) => None,
+        Err(err) => Some(err),
+    };
+    let Some(key) = backup.s3_key.clone() else {
+        return Err(damaged.unwrap_or_else(|| {
+            RpcError::not_found(format!(
+                "backup archive '{}' not found on disk",
+                backup.name
+            ))
+        }));
+    };
+    if damaged.is_some() {
+        tracing::warn!(backup = %backup.name, "local backup archive is damaged, trying S3");
+    }
+    let (owned, wanted) = (state.clone(), backup.clone());
+    let work = async move {
+        // An earlier request may have downloaded it while this one waited for its turn.
+        if let Ok(Some(path)) = intact_archive(&owned, &wanted).await {
+            return Ok(path);
+        }
+        download_archive(&owned, &wanted, &key).await
+    };
+    let downloaded = download(state, backup.id, work, |_| None).await?;
+    downloaded.map_err(|err| match damaged {
+        Some(damaged) => {
+            tracing::warn!(backup = %backup.name, error = %err, "no intact copy in S3");
+            damaged
+        }
+        None => err,
+    })
+}
+
+/// The archive of a backup on this disk, if there is one. An error if it is damaged.
+async fn intact_archive(state: &AppState, backup: &Backup) -> RpcResult<Option<PathBuf>> {
+    let canonical_vault = state
+        .kvistdb
+        .backup_vault_dir(&backup.project_id.to_string(), &backup.id.to_string());
+    let Some(path) = [canonical_vault, PathBuf::from(&backup.archive_path)]
+        .into_iter()
+        .find(|path| path.exists())
+    else {
+        return Ok(None);
+    };
+    if let Some(expected) = &backup.sha256 {
+        let verified = verify_backup_sha256(&path, expected).await;
+        verified.map_err(map_kvist_err)?;
+    }
+    Ok(Some(path))
+}
+
+async fn download_archive(state: &AppState, backup: &Backup, key: &str) -> RpcResult<PathBuf> {
     // Always hydrate into the current `KVIST_DATA_DIR`'s canonical vault path so S3 disaster
     // recovery works seamlessly even when `KVIST_DATA_DIR` or working directory has changed.
     let canonical_vault = state
         .kvistdb
         .backup_vault_dir(&backup.project_id.to_string(), &backup.id.to_string());
-    let recorded_path = PathBuf::from(&backup.archive_path);
-    let local = [canonical_vault.clone(), recorded_path]
-        .into_iter()
-        .find(|path| path.exists());
-    let mut damaged = None;
-    if let Some(path) = local {
-        let verified = match &backup.sha256 {
-            Some(expected) => verify_backup_sha256(&path, expected).await,
-            None => Ok(()),
-        };
-        match verified {
-            Ok(()) => return Ok(path),
-            Err(err) => damaged = Some(map_kvist_err(err)),
-        }
-    }
-    match (&backup.s3_key, damaged) {
-        (Some(key), None) => download_archive(&state, &backup, key, canonical_vault).await,
-        (Some(key), Some(damaged)) => {
-            tracing::warn!(backup = %backup.name, "local backup archive is damaged, trying S3");
-            download_archive(&state, &backup, key, canonical_vault)
-                .await
-                .map_err(|err| {
-                    tracing::warn!(backup = %backup.name, error = %err, "no intact copy in S3");
-                    damaged
-                })
-        }
-        (None, Some(damaged)) => Err(damaged),
-        (None, None) => Err(RpcError::not_found(format!(
-            "backup archive '{}' not found on disk",
-            backup.name
-        ))),
-    }
-}
-
-async fn download_archive(
-    state: &AppState,
-    backup: &Backup,
-    key: &str,
-    canonical_vault: PathBuf,
-) -> RpcResult<PathBuf> {
     let s3 = s3_of(state, backup).await?;
     let hydrated = hydrate_backup_from_s3(&s3, key, &canonical_vault, backup.sha256.as_deref())
         .await

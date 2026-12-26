@@ -203,7 +203,7 @@ For off-site copies, set `KVIST_S3_ACCESS_KEY_ID` and `KVIST_S3_SECRET_ACCESS_KE
 
 Full backups on a schedule and point-in-time restore cover the root branch (`main`), not its child branches.
 
-You can restore a backup or a moment in the past to a new branch, or in place. Restoring in place first takes a snapshot of the current state, and is refused for protected branches. If the local copy of a backup is gone, it is downloaded from S3. Every page is checked with SHA-256.
+You can restore a backup or a moment in the past to a new branch, or in place. Restoring in place first takes a snapshot of the current state, and is refused for protected branches. If the local copy of a backup is gone, it is downloaded from S3. If that takes longer than about 20 s, you get an error that says so. The download goes on, so try again a few minutes later. Every page is checked with SHA-256.
 
 Only full backups are copied to S3, so changes since the last one are lost if you lose the disk.
 

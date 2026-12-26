@@ -1,6 +1,7 @@
 //! Backups vault, configurable Continuous PITR (0h to X days), long-term retention (months/years/forever),
 //! and safe recovery (new branch OR atomic in-place restore with automatic pre-restore safety snapshot).
 
+mod downloads;
 mod jobs;
 mod leftovers;
 mod procedures;
