@@ -36,7 +36,7 @@ pub use kvist_wire::telemetry::{CancelOutcome, MAX_LOG_ENTRIES, MAX_STATEMENTS};
 pub use kvist_wire::{redact_sql, server_runtime};
 pub use manager::{
     BackupExport, BranchBackend, KvistDbBenchStep, KvistDbBranchCreated, KvistDbManager,
-    partial_backup_id,
+    check_disk_space, partial_backup_id,
 };
 pub use replication::{ReplicaSyncReport, ReplicationPrimary, ReplicationReplica};
 pub use tiering::{

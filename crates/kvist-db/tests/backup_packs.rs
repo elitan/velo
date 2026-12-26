@@ -149,12 +149,47 @@ fn a_pack_is_one_consistent_snapshot_under_writes() {
     assert!(calls.get() > 3, "the test needs several chunks");
     assert_eq!(calls.get(), 1 + report.total_pages.div_ceil(256));
 
-    let store = restore_pack(&dir.join("bk"), "b", &dir.join("target")).unwrap();
+    let (pack, target) = (dir.join("bk"), dir.join("target"));
+    let store = restore_pack(&pack, "b", &target, &|_| Ok(())).unwrap();
     let res = Session::new(store, "main")
         .execute_sql("SELECT count(*), sum(n), min(n), max(n) FROM a")
         .unwrap();
     let expected = [60000, 6_000_000, 100, 100].map(Value::Int64);
     assert_eq!(res[0].rows, [expected]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_restore_needs_room_and_an_empty_folder() {
+    let dir = temp_dir("room");
+    let db = KvistDb::open(dir.join("src")).unwrap();
+    db.execute("CREATE TABLE a (id INT PRIMARY KEY)").unwrap();
+    let pack = dir.join("bk");
+    let report = write_pack(db.store(), "b", &pack, &|_| Ok(())).unwrap();
+    let size = report.total_pages * PAGE_SIZE as u64;
+    let room = |free: u64| {
+        move |bytes: u64| match bytes <= free {
+            true => Ok(()),
+            false => Err(std::io::Error::other("disk full")),
+        }
+    };
+
+    let target = dir.join("target");
+    let err = restore_pack(&pack, "b", &target, &room(size - 1));
+    assert!(err.err().unwrap().to_string().contains("disk full"));
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+
+    for name in ["kvist.data", "kvist.wal"] {
+        std::fs::write(target.join(name), "other").unwrap();
+        let err = restore_pack(&pack, "b", &target, &room(size))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(std::fs::read(target.join(name)).unwrap(), b"other");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
+        std::fs::remove_file(target.join(name)).unwrap();
+    }
+    restore_pack(&pack, "b", &target, &room(size)).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

@@ -11,7 +11,7 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use hmac::{Hmac, KeyInit, Mac};
-use kvist_db::{sha256_path, verify_backup_sha256};
+use kvist_db::{check_disk_space, sha256_path, verify_backup_sha256};
 use northstack::{S3Config, Storage};
 use reqwest::Method;
 use sha2::{Digest, Sha256};
@@ -475,10 +475,15 @@ async fn stage_downloaded_payload(bytes: Vec<u8>, staging: &Path) -> anyhow::Res
     let is_tar_gz = is_tar_gz_archive(&bytes);
     if is_tar_gz {
         let dest = staging.to_path_buf();
-        tokio::task::spawn_blocking(move || unpack_tar_gz_to_dir(&bytes, &dest))
+        let room = {
+            let dest = dest.clone();
+            move |size| -> anyhow::Result<()> { Ok(check_disk_space(&dest, size)?) }
+        };
+        tokio::task::spawn_blocking(move || unpack_tar_gz_to_dir(&bytes, &dest, &room))
             .await
             .context("unpacking S3 backup archive task failed")??;
     } else {
+        check_disk_space(staging, bytes.len() as u64)?;
         tokio::fs::write(staging, &bytes).await?;
     }
     Ok(())
@@ -803,7 +808,13 @@ fn verify_tar_checksum(header: &[u8; 512]) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn unpack_tar_gz_to_dir(bytes: &[u8], dest_dir: &Path) -> anyhow::Result<()> {
+/// `room` gets the size of every file before it is written. An error from it stops the unpacking: the
+/// live databases are on the same disk.
+fn unpack_tar_gz_to_dir(
+    bytes: &[u8],
+    dest_dir: &Path,
+    room: &dyn Fn(u64) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     std::fs::create_dir_all(dest_dir)?;
     let mut decoder = GzDecoder::new(bytes);
     let mut total_bytes = 0u64;
@@ -888,6 +899,7 @@ pub(crate) fn unpack_tar_gz_to_dir(bytes: &[u8], dest_dir: &Path) -> anyhow::Res
                     total_bytes <= MAX_UNPACKED_ARCHIVE_BYTES,
                     "S3 backup archive exceeds maximum unpacked size"
                 );
+                room(size)?;
 
                 let out_path = dest_dir.join(&rel_path);
                 if let Some(parent) = out_path.parent() {
@@ -926,6 +938,10 @@ pub(crate) fn unpack_tar_gz_to_dir(bytes: &[u8], dest_dir: &Path) -> anyhow::Res
 mod tests {
     use super::*;
 
+    fn unpack(bytes: &[u8], dest_dir: &Path) -> anyhow::Result<()> {
+        unpack_tar_gz_to_dir(bytes, dest_dir, &|_| Ok(()))
+    }
+
     #[test]
     fn tar_gz_roundtrip_and_path_traversal_rejection() {
         let src = tempfile::tempdir().unwrap();
@@ -938,7 +954,7 @@ mod tests {
         assert!(is_tar_gz_archive(&archive));
 
         let dst = tempfile::tempdir().unwrap();
-        unpack_tar_gz_to_dir(&archive, dst.path()).unwrap();
+        unpack(&archive, dst.path()).unwrap();
 
         assert_eq!(
             std::fs::read(dst.path().join("bk-123/manifest.json")).unwrap(),
@@ -966,7 +982,7 @@ mod tests {
         let evil_bytes = gz.finish().unwrap();
 
         let evil_dst = tempfile::tempdir().unwrap();
-        assert!(unpack_tar_gz_to_dir(&evil_bytes, evil_dst.path()).is_err());
+        assert!(unpack(&evil_bytes, evil_dst.path()).is_err());
     }
 
     #[test]
@@ -986,7 +1002,7 @@ mod tests {
 
         let archive = pack_dir_to_tar_gz(src.path(), &|| false).unwrap();
         let dst = tempfile::tempdir().unwrap();
-        unpack_tar_gz_to_dir(&archive, dst.path()).unwrap();
+        unpack(&archive, dst.path()).unwrap();
         assert_eq!(
             std::fs::read(dst.path().join(&deep_rel)).unwrap(),
             b"long-path-payload"
@@ -999,7 +1015,7 @@ mod tests {
         corrupt_crc[last] ^= 0xFF;
         let corrupt_dst = tempfile::tempdir().unwrap();
         assert!(
-            unpack_tar_gz_to_dir(&corrupt_crc, corrupt_dst.path()).is_err(),
+            unpack(&corrupt_crc, corrupt_dst.path()).is_err(),
             "corrupted gzip CRC32 trailer must fail unpack"
         );
 
@@ -1020,7 +1036,7 @@ mod tests {
         let bad_dir_bytes = gz.finish().unwrap();
         let bad_dir_dst = tempfile::tempdir().unwrap();
         assert!(
-            unpack_tar_gz_to_dir(&bad_dir_bytes, bad_dir_dst.path()).is_err(),
+            unpack(&bad_dir_bytes, bad_dir_dst.path()).is_err(),
             "directory entry with non-zero size must fail unpack"
         );
     }
@@ -1075,6 +1091,23 @@ mod tests {
             transfer_limit(super::GRACE, 1 << 30),
             Duration::from_secs(60 + 65_536)
         );
+    }
+
+    #[test]
+    fn unpacking_stops_before_a_file_that_does_not_fit() {
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("a"), [1; 1000]).unwrap();
+        std::fs::write(src.path().join("b"), [2; 5000]).unwrap();
+        let archive = pack_dir_to_tar_gz(src.path(), &|| false).unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let room = |size: u64| {
+            ensure!(size <= 4000, "disk full");
+            Ok(())
+        };
+        let err = unpack_tar_gz_to_dir(&archive, dst.path(), &room).unwrap_err();
+        assert_eq!(err.to_string(), "disk full");
+        assert!(dst.path().join("a").exists());
+        assert!(!dst.path().join("b").exists());
     }
 
     #[test]

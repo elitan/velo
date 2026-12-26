@@ -467,6 +467,45 @@ async fn bad_downloads_change_nothing() {
     check_restored(&srv, &main, "in place").await;
 }
 
+#[tokio::test]
+async fn a_large_backup_comes_back_from_s3_as_it_was() {
+    let (srv, main, s3) = setup().await;
+    let db = main.connect().await;
+    let table =
+        "CREATE TABLE big (id INT PRIMARY KEY, n INT, v TEXT); CREATE INDEX big_n ON big (n)";
+    db.batch_execute(table).await.unwrap();
+    for part in 0..20 {
+        let text = format!("{part}-").repeat(400);
+        let (from, to) = (part * 1000 + 1, (part + 1) * 1000);
+        let fill = format!(
+            "INSERT INTO big SELECT i, 50000 - i, i || '{text}' || i
+             FROM generate_series({from}, {to}) AS i"
+        );
+        db.batch_execute(&fill).await.unwrap();
+    }
+    let all = async || {
+        let sql = "SELECT id, n, v FROM big ORDER BY id";
+        let rows = main.connect().await.query(sql, &[]).await.unwrap();
+        let rows = rows.into_iter().map(|r| (r.get(0), r.get(1), r.get(2)));
+        rows.collect::<Vec<(i32, i32, String)>>()
+    };
+    let before = all().await;
+    assert_eq!(before.len(), 20_000);
+    let id = backup(&srv, &main).await;
+    let pack = vault(&srv, &main, &id).join("data.pack");
+    assert!(std::fs::metadata(pack).unwrap().len() > 20_000_000);
+
+    let change = "DELETE FROM big WHERE id % 3 = 0; UPDATE big SET v = 'x' WHERE id % 3 = 1";
+    db.batch_execute(change).await.unwrap();
+    lose_local_copy(&srv, &main, &id);
+    let input = json!({ "backupId": id, "mode": "restore_in_place" });
+    srv.call("backups.recoverFromBackup", input).await;
+    assert_eq!(s3.with(|b| b.downloads), 1);
+    assert!(all().await == before, "the restored rows differ");
+    let found = text(&srv, &main, "SELECT id FROM big WHERE n = 47000").await;
+    assert_eq!(found, "3000");
+}
+
 /// The answer comes in time, and the next request gets what the first one started.
 #[tokio::test]
 async fn a_long_download_goes_on_in_the_background() {

@@ -102,7 +102,15 @@ pub fn write_pack(
 
 /// Copy a pack into a new database folder and open it. Nothing is opened unless the whole pack has
 /// the size and checksum that its manifest promises.
-pub fn restore_pack(dir: &Path, backup_id: &str, target_dir: &Path) -> TierResult<KvistStore> {
+///
+/// Fails if `target_dir` already has a database. `check` gets the size in bytes before anything is
+/// written, and an error from it stops the restore.
+pub fn restore_pack(
+    dir: &Path,
+    backup_id: &str,
+    target_dir: &Path,
+    check: &dyn Fn(u64) -> std::io::Result<()>,
+) -> TierResult<KvistStore> {
     let bad = |reason: String| TierError::Manifest(format!("damaged backup: {reason}"));
     let manifest: PackManifest = serde_json::from_slice(&std::fs::read(dir.join(MANIFEST_FILE))?)
         .map_err(|e| bad(e.to_string()))?;
@@ -128,11 +136,14 @@ pub fn restore_pack(dir: &Path, backup_id: &str, target_dir: &Path) -> TierResul
     }
 
     std::fs::create_dir_all(target_dir)?;
-    // A WAL left over from an earlier database here must not be replayed onto the restored pages.
-    match std::fs::remove_file(target_dir.join("kvist.wal")) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
+    for name in ["kvist.data", "kvist.wal"] {
+        let path = target_dir.join(name);
+        if path.try_exists()? {
+            let taken = format!("{} already exists", path.display());
+            return Err(std::io::Error::new(ErrorKind::AlreadyExists, taken).into());
+        }
     }
+    check(size)?;
     let mut hasher = Sha256::new();
     hasher.update(DATA_FILE.as_bytes());
     hasher.update([0]);

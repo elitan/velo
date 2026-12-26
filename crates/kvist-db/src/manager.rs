@@ -194,26 +194,7 @@ impl KvistDbManager {
     }
 
     pub fn check_disk_headroom(&self) -> Result<()> {
-        self.check_disk_space_for(0)
-    }
-
-    /// Fails if writing `bytes` would leave less free disk space than `KVIST_MIN_FREE_DISK_MB`.
-    fn check_disk_space_for(&self, bytes: u64) -> Result<()> {
-        let min_mb: u64 = std::env::var("KVIST_MIN_FREE_DISK_MB")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(100);
-        let usage = self.host_disk_usage()?;
-        let min_bytes = min_mb.saturating_mul(1024 * 1024);
-        if usage.available_bytes < min_bytes.saturating_add(bytes) {
-            return Err(KvistError::Storage(format!(
-                "low disk space on {}: {} MB free (minimum required: {} MB)",
-                self.root_dir.display(),
-                usage.available_bytes / (1024 * 1024),
-                min_mb.saturating_add(bytes.div_ceil(1024 * 1024))
-            )));
-        }
-        Ok(())
+        check_disk_space(&self.root_dir, 0)
     }
 
     /// Compute a Git-style schema diff between two KvistDB branches. Reads no table rows.
@@ -998,8 +979,7 @@ impl KvistDbManager {
                 ));
             }
             if bytes > 0 {
-                self.check_disk_space_for(bytes)
-                    .map_err(std::io::Error::other)?;
+                check_disk_space(&self.root_dir, bytes).map_err(std::io::Error::other)?;
             }
             Ok(())
         };
@@ -1536,7 +1516,8 @@ fn restore_branch_from_vault_archive(
     let _cleanup = DirCleanup(staging_dir.clone());
 
     if crate::pack::is_pack(archive_path) {
-        crate::pack::restore_pack(archive_path, backup_id, &staging_dir)
+        let check = |bytes| check_disk_space(root_dir, bytes).map_err(std::io::Error::other);
+        crate::pack::restore_pack(archive_path, backup_id, &staging_dir, &check)
     } else {
         // Older backups have one file per page.
         crate::tiering::LocalObjectStore::new(archive_path).and_then(|bucket| {
@@ -1605,6 +1586,7 @@ fn restore_branch_from_vault_archive(
                     && (chunk_entries >= MAX_CHUNK_ENTRIES
                         || chunk_bytes.saturating_add(entry_bytes) > MAX_CHUNK_BYTES)
                 {
+                    check_disk_space(root_dir, MAX_CHUNK_BYTES as u64)?;
                     store
                         .commit(batch)
                         .map_err(|e| KvistError::Storage(e.to_string()))?;
@@ -1643,6 +1625,26 @@ fn restore_branch_from_vault_archive(
 
     let _ = store.delete_branch(&stage_branch);
     apply_res
+}
+
+/// Fails if writing `bytes` below `path` would leave less free disk space than
+/// `KVIST_MIN_FREE_DISK_MB`.
+pub fn check_disk_space(path: &Path, bytes: u64) -> Result<()> {
+    let min_mb: u64 = std::env::var("KVIST_MIN_FREE_DISK_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let usage = crate::client::disk_usage_for_path(path)?;
+    let min_bytes = min_mb.saturating_mul(1024 * 1024);
+    if usage.available_bytes < min_bytes.saturating_add(bytes) {
+        return Err(KvistError::Storage(format!(
+            "low disk space on {}: {} MB free (minimum required: {} MB)",
+            path.display(),
+            usage.available_bytes / (1024 * 1024),
+            min_mb.saturating_add(bytes.div_ceil(1024 * 1024))
+        )));
+    }
+    Ok(())
 }
 
 fn round4(v: f64) -> f64 {
