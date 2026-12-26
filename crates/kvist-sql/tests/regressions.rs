@@ -1294,7 +1294,8 @@ fn round2_review_sql_regressions() {
         "2|10|2"
     );
 
-    // 4. Schema-qualified enum column type resolves even when schema is not in search_path.
+    // 4. Schema-qualified enum column type resolves even when schema is not in search_path,
+    //    and reports USER-DEFINED + enum OID in information_schema.columns & pg_attribute.
     run(
         &mut s,
         "CREATE SCHEMA auth;
@@ -1303,4 +1304,30 @@ fn round2_review_sql_regressions() {
          INSERT INTO accounts VALUES (1, 'admin');",
     );
     assert_eq!(q(&mut s, "SELECT r FROM accounts WHERE id = 1"), "admin");
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT data_type, udt_schema, udt_name FROM information_schema.columns WHERE table_name = 'accounts' AND column_name = 'r'"
+        ),
+        "USER-DEFINED|auth|role"
+    );
+
+    // 5. Rolling back SET kvist.as_of_commit / kvist.track_reads restores session state.
+    let head_cid = st.branch_head("main").unwrap().0;
+    run(
+        &mut s,
+        &format!("BEGIN; SET kvist.as_of_commit = {head_cid}; ROLLBACK;"),
+    );
+    run(&mut s, "INSERT INTO ro_t VALUES (3);");
+    assert_eq!(q(&mut s, "SELECT count(*) FROM ro_t"), "3");
+
+    // 6. Failed ROLLBACK TO missing savepoint returns 3B001 and aborts the transaction.
+    run(&mut s, "BEGIN; INSERT INTO ro_t VALUES (4);");
+    assert_eq!(
+        code(&mut s, "ROLLBACK TO SAVEPOINT does_not_exist"),
+        "3B001"
+    );
+    assert_eq!(code(&mut s, "INSERT INTO ro_t VALUES (5)"), "25P02");
+    run(&mut s, "ROLLBACK;");
+    assert_eq!(q(&mut s, "SELECT count(*) FROM ro_t"), "3");
 }

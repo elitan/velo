@@ -537,7 +537,16 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
         state = await shared.inFlight;
       } else {
         const evalCommit = pinnedCommit ?? snapshotCommit;
-        const p = this.evaluateShared(shared, evalCommit, pinnedCommit === null);
+        // Disable per-subscription stale retry when evaluating at an explicit `snapshotCommit`
+        // (e.g. `rebindAllSubscriptions`) so every query in the batch reflects the exact same commit.
+        const allowStaleRetry = snapshotCommit === null;
+        const p = this.evaluateSharedInner(
+          shared,
+          evalCommit,
+          pinnedCommit === null,
+          0,
+          allowStaleRetry,
+        ).then((r) => r.state);
         shared.inFlight = p;
         try {
           state = await p;

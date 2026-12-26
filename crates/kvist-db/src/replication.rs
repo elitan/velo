@@ -274,21 +274,18 @@ impl ReplicationReplica {
         let total_pages = stream.read_u64().await?;
         let delta_count = stream.read_u32().await? as usize;
 
-        // Receive everything first: losing the connection must not damage the local copy.
-        let mut delta = Vec::with_capacity(delta_count.min(65_536));
-        for _ in 0..delta_count {
-            let pid = stream.read_u64().await?;
-            let mut page = [0u8; PAGE_SIZE];
-            stream.read_exact(&mut page).await?;
-            delta.push((pid, page));
-        }
+        // Acquire an exclusive directory lock for the duration of the file installation so we
+        // never replace an active writer's inode, then release it once `open_read_only` opens.
+        let _dir_lock = kvist_store::DirLock::acquire(&self.local_dir)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-        // Stage the new generation into a private temporary file so:
-        // 1. A crash mid-write never corrupts the existing `kvist.data` or its dual superblocks.
-        // 2. Cloned `KvistStore` handles keep reading their previous inode untouched.
+        // Stage the new generation into a private temporary file, streaming received pages
+        // directly to disk (holding only superblock pages in memory until data pages are synced).
         static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let data_path = self.local_dir.join("kvist.data");
+        let wal_path = self.local_dir.join("kvist.wal");
+        let wal_bak = self.local_dir.join("kvist.wal.sync_bak");
         let staged_path = self.local_dir.join(format!(
             "kvist.data.sync.{}.{}.tmp",
             std::process::id(),
@@ -296,40 +293,41 @@ impl ReplicationReplica {
         ));
 
         let mut known = self.known_hashes.clone();
-        let stage_res: std::io::Result<()> = (|| {
-            let mut opts = OpenOptions::new();
-            opts.create(true).read(true).write(true).truncate(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-            let mut file = opts.open(&staged_path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut file = opts.open(&staged_path)?;
 
+        let stage_res: std::io::Result<()> = async {
             if data_path.exists() {
                 let mut existing = File::open(&data_path)?;
                 std::io::copy(&mut existing, &mut file)?;
             }
             file.set_len(total_pages * PAGE_SIZE as u64)?;
 
-            // Write data pages first, then the primary's active superblock page(s).
-            // Because we stage into a brand-new file and install via atomic rename, zero any
-            // inactive superblock slot that wasn't updated so a restored/lower-generation primary
-            // can never lose superblock selection to a stale higher-generation inactive slot.
-            let (superblocks, data): (Vec<&(PageId, _)>, Vec<_>) =
-                delta.iter().partition(|d| d.0 < FIRST_DATA_PAGE);
-            let updated_sb_pids: Vec<PageId> = superblocks
-                .iter()
-                .filter(|(_, p)| !p.iter().all(|&b| b == 0))
-                .map(|(pid, _)| *pid)
-                .collect();
-            for pages in [data, superblocks] {
-                for (pid, page) in pages {
-                    if *pid < FIRST_DATA_PAGE && page.iter().all(|&b| b == 0) {
-                        continue;
+            let mut deferred_sbs: Vec<(PageId, [u8; PAGE_SIZE])> = Vec::new();
+            let mut page = [0u8; PAGE_SIZE];
+            for _ in 0..delta_count {
+                let pid = stream.read_u64().await?;
+                stream.read_exact(&mut page).await?;
+                if pid < FIRST_DATA_PAGE {
+                    if !page.iter().all(|&b| b == 0) {
+                        deferred_sbs.push((pid, page));
                     }
+                } else {
                     file.seek(SeekFrom::Start(pid * PAGE_SIZE as u64))?;
-                    file.write_all(page)?;
-                    known.insert(*pid, Sha256::digest(page).into());
+                    file.write_all(&page)?;
+                    known.insert(pid, Sha256::digest(page).into());
                 }
-                file.sync_all()?;
+            }
+            file.sync_all()?;
+
+            let updated_sb_pids: Vec<PageId> = deferred_sbs.iter().map(|(pid, _)| *pid).collect();
+            for (pid, sb_page) in deferred_sbs {
+                file.seek(SeekFrom::Start(pid * PAGE_SIZE as u64))?;
+                file.write_all(&sb_page)?;
+                known.insert(pid, Sha256::digest(sb_page).into());
             }
             if !updated_sb_pids.is_empty() {
                 let zero_page = [0u8; PAGE_SIZE];
@@ -340,29 +338,53 @@ impl ReplicationReplica {
                         known.remove(&slot);
                     }
                 }
-                file.sync_all()?;
             }
+            file.sync_all()?;
             known.retain(|&pid, _| pid < total_pages);
             Ok(())
-        })();
+        }
+        .await;
+        drop(file);
 
         if let Err(e) = stage_res {
             let _ = fs::remove_file(&staged_path);
             return Err(e);
         }
 
-        // Atomically install the synced generation and remove any stale local WAL.
+        // Park any existing WAL before atomic rename so a crash after rename never replays stale
+        // WAL records, while a failed rename restores the prior WAL cleanly.
+        let parked_wal = match fs::rename(&wal_path, &wal_bak) {
+            Ok(()) => {
+                #[cfg(unix)]
+                if let Ok(dir) = File::open(&self.local_dir) {
+                    let _ = dir.sync_all();
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                let _ = fs::remove_file(&staged_path);
+                return Err(e);
+            }
+        };
+
         if let Err(e) = fs::rename(&staged_path, &data_path) {
             let _ = fs::remove_file(&staged_path);
+            if parked_wal {
+                let _ = fs::rename(&wal_bak, &wal_path);
+            }
             return Err(e);
-        }
-        match fs::remove_file(self.local_dir.join("kvist.wal")) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
         }
         #[cfg(unix)]
         if let Ok(dir) = File::open(&self.local_dir) {
             let _ = dir.sync_all();
+        }
+        if parked_wal {
+            let _ = fs::remove_file(&wal_bak);
+            #[cfg(unix)]
+            if let Ok(dir) = File::open(&self.local_dir) {
+                let _ = dir.sync_all();
+            }
         }
 
         // Open fresh read-only KvistStore pointing at the newly replicated inode!

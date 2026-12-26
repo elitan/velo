@@ -556,22 +556,35 @@ pub fn cold_recover_from_object_store(
         return Err(e);
     }
 
-    // Remove any stale WAL and fsync the directory BEFORE swapping in `kvist.data` so a crash
-    // between operations can never replay an unrelated old WAL onto the recovered data file.
-    match fs::remove_file(&wal_path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+    // Park any existing WAL aside before swapping `kvist.data`:
+    // - If `rename(staged_path, data_path)` fails, we restore the original WAL intact.
+    // - If we crash after `rename`, `KvistStore::open` will never replay `kvist.wal.recover_bak`.
+    let wal_bak = target_dir.join("kvist.wal.recover_bak");
+    let parked_wal = match fs::rename(&wal_path, &wal_bak) {
+        Ok(()) => {
+            sync_parent_dir(&data_path)?;
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
             let _ = fs::remove_file(&staged_path);
             return Err(e.into());
         }
-        _ => {}
-    }
-    sync_parent_dir(&data_path)?;
+    };
 
     if let Err(e) = fs::rename(&staged_path, &data_path) {
         let _ = fs::remove_file(&staged_path);
+        if parked_wal {
+            let _ = fs::rename(&wal_bak, &wal_path);
+            let _ = sync_parent_dir(&data_path);
+        }
         return Err(e.into());
     }
     sync_parent_dir(&data_path)?;
+    if parked_wal {
+        let _ = fs::remove_file(&wal_bak);
+        let _ = sync_parent_dir(&data_path);
+    }
 
     let data_io: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&data_path)?);
     let wal_io: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&wal_path)?);
@@ -590,6 +603,8 @@ pub fn cold_recover_from_object_store(
 struct TieredLocalMeta {
     db_id: String,
     generation: u64,
+    #[serde(default)]
+    manifest_sha256: String,
     logical_len: u64,
     materialized: Vec<PageId>,
     #[serde(default)]
@@ -607,7 +622,8 @@ pub struct TieredStorageIo {
     local: OsFileIo,
     meta_path: PathBuf,
     db_id: String,
-    generation: u64,
+    generation: AtomicU64,
+    manifest_sha256: RwLock<String>,
     remote: Arc<dyn ObjectStore>,
     manifest_map: HashMap<PageId, TieredPageEntry>,
     materialized: RwLock<HashSet<PageId>>,
@@ -616,6 +632,7 @@ pub struct TieredStorageIo {
     page_locks: Box<[Mutex<()>; PAGE_LOCK_STRIPES]>,
     logical_len: AtomicU64,
     local_dirty: std::sync::atomic::AtomicBool,
+    write_epoch: AtomicU64,
     local_hits: AtomicU64,
     remote_faults: AtomicU64,
 }
@@ -634,6 +651,18 @@ impl TieredStorageIo {
         remote: Arc<dyn ObjectStore>,
         manifest: TierManifest,
     ) -> TierResult<Self> {
+        let manifest_sha = serde_json::to_vec_pretty(&manifest)
+            .map(|b| sha256_hex(&b))
+            .map_err(|e| TierError::Manifest(e.to_string()))?;
+        Self::open_lazy_with_digest(local_cache_file, remote, manifest, manifest_sha)
+    }
+
+    fn open_lazy_with_digest(
+        local_cache_file: &Path,
+        remote: Arc<dyn ObjectStore>,
+        manifest: TierManifest,
+        manifest_sha256: String,
+    ) -> TierResult<Self> {
         if let Some(parent) = local_cache_file.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -641,8 +670,8 @@ impl TieredStorageIo {
         let wal_path = local_cache_file.with_file_name("kvist.wal");
         let manifest_bytes = manifest.total_pages * PAGE_SIZE as u64;
 
-        // Distinguish missing vs corrupt metadata, and refuse to silently discard unpublished
-        // local commits if the remote generation has changed.
+        // Distinguish missing vs corrupt metadata, refuse to wipe an existing non-tiered DB
+        // lacking `.meta`, and refuse to discard unpublished dirty local writes on mismatch.
         let existing_meta: Option<TieredLocalMeta> = match fs::read(&meta_path) {
             Ok(bytes) => {
                 let parsed: TieredLocalMeta = serde_json::from_slice(&bytes).map_err(|e| {
@@ -654,16 +683,23 @@ impl TieredStorageIo {
             Err(e) => return Err(e.into()),
         };
 
+        let has_nonempty_wal = fs::metadata(&wal_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        let has_nonempty_data = fs::metadata(local_cache_file)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+
         let matching_meta = match existing_meta {
             Some(meta)
-                if meta.db_id == manifest.db_id && meta.generation == manifest.generation =>
+                if meta.db_id == manifest.db_id
+                    && meta.generation == manifest.generation
+                    && !meta.manifest_sha256.is_empty()
+                    && meta.manifest_sha256.eq_ignore_ascii_case(&manifest_sha256) =>
             {
                 Some(meta)
             }
             Some(meta) => {
-                let has_nonempty_wal = fs::metadata(&wal_path)
-                    .map(|m| m.len() > 0)
-                    .unwrap_or(false);
                 if meta.local_dirty || has_nonempty_wal {
                     return Err(TierError::Manifest(format!(
                         "tiered cache for '{}' gen {} has unpublished local writes; push or clear cache before opening '{}' gen {}",
@@ -672,7 +708,15 @@ impl TieredStorageIo {
                 }
                 None
             }
-            None => None,
+            None => {
+                if has_nonempty_data || has_nonempty_wal {
+                    return Err(TierError::Manifest(
+                        "target cache directory contains existing database files without tiered cache metadata"
+                            .into(),
+                    ));
+                }
+                None
+            }
         };
 
         let (reused_cache, initial_mat, logical_bytes, initial_dirty) = if let Some(meta) =
@@ -711,13 +755,15 @@ impl TieredStorageIo {
             local,
             meta_path,
             db_id: manifest.db_id,
-            generation: manifest.generation,
+            generation: AtomicU64::new(manifest.generation),
+            manifest_sha256: RwLock::new(manifest_sha256),
             remote,
             manifest_map,
             materialized: RwLock::new(initial_mat),
             page_locks,
             logical_len: AtomicU64::new(logical_bytes),
             local_dirty: std::sync::atomic::AtomicBool::new(initial_dirty),
+            write_epoch: AtomicU64::new(0),
             local_hits: AtomicU64::new(0),
             remote_faults: AtomicU64::new(0),
         };
@@ -728,6 +774,32 @@ impl TieredStorageIo {
         Ok(io)
     }
 
+    /// Monotonic counter incremented on every local write/truncate, used with [`Self::mark_pushed`].
+    pub fn write_epoch(&self) -> u64 {
+        self.write_epoch.load(Ordering::Acquire)
+    }
+
+    /// Record that a checkpoint was pushed to remote object storage, advancing the local cache's
+    /// tracked generation/manifest digest and clearing `local_dirty` if no newer local writes landed.
+    pub fn mark_pushed(
+        &self,
+        new_generation: u64,
+        new_manifest_sha256: &str,
+        before_epoch: u64,
+    ) -> TierResult<()> {
+        let materialized: Vec<PageId> = self.materialized.read().unwrap().iter().copied().collect();
+        let logical_len = self.logical_len.load(Ordering::Acquire);
+        self.generation.store(new_generation, Ordering::Release);
+        *self.manifest_sha256.write().unwrap() = new_manifest_sha256.to_string();
+        let still_clean = self.write_epoch.load(Ordering::Acquire) == before_epoch;
+        if still_clean {
+            self.local_dirty.store(false, Ordering::Release);
+        }
+        let dirty = self.local_dirty.load(Ordering::Acquire);
+        self.persist_meta_snapshot(materialized, logical_len, dirty)
+            .map_err(|e| TierError::Io(std::io::Error::other(e.to_string())))
+    }
+
     fn persist_meta_snapshot(
         &self,
         materialized: Vec<PageId>,
@@ -736,7 +808,8 @@ impl TieredStorageIo {
     ) -> kvist_store::Result<()> {
         let meta = TieredLocalMeta {
             db_id: self.db_id.clone(),
-            generation: self.generation,
+            generation: self.generation.load(Ordering::Acquire),
+            manifest_sha256: self.manifest_sha256.read().unwrap().clone(),
             logical_len,
             materialized,
             local_dirty,
@@ -842,6 +915,7 @@ impl StorageIo for TieredStorageIo {
         }
         let end = offset + buf.len() as u64;
         self.logical_len.fetch_max(end, Ordering::Release);
+        self.write_epoch.fetch_add(1, Ordering::AcqRel);
         self.local_dirty.store(true, Ordering::Release);
         Ok(())
     }
@@ -863,6 +937,7 @@ impl StorageIo for TieredStorageIo {
     fn truncate(&self, len: u64) -> kvist_store::Result<()> {
         self.local.truncate(len)?;
         self.logical_len.store(len, Ordering::Release);
+        self.write_epoch.fetch_add(1, Ordering::AcqRel);
         self.local_dirty.store(true, Ordering::Release);
         Ok(())
     }
@@ -874,6 +949,7 @@ fn open_lazy_from_manifest(
     cache_dir: &Path,
 ) -> TierResult<(KvistStore, Arc<TieredStorageIo>)> {
     let manifest_bytes = object_store.get_object(manifest_key)?;
+    let manifest_sha = sha256_hex(&manifest_bytes);
     // Verify integrity when pulling a content-addressed manifest (`.../manifests/<64-hex>.json`).
     if let Some(stem) = manifest_key
         .rsplit('/')
@@ -881,7 +957,7 @@ fn open_lazy_from_manifest(
         .and_then(|name| name.strip_suffix(".json"))
         && stem.len() == 64
         && stem.bytes().all(|b| b.is_ascii_hexdigit())
-        && !sha256_hex(&manifest_bytes).eq_ignore_ascii_case(stem)
+        && !manifest_sha.eq_ignore_ascii_case(stem)
     {
         return Err(TierError::Manifest(format!(
             "manifest '{manifest_key}' failed SHA-256 verification"
@@ -892,10 +968,11 @@ fn open_lazy_from_manifest(
 
     fs::create_dir_all(cache_dir)?;
     let dir_lock = DirLock::acquire(cache_dir)?;
-    let data_io = Arc::new(TieredStorageIo::open_lazy(
+    let data_io = Arc::new(TieredStorageIo::open_lazy_with_digest(
         &cache_dir.join("kvist.data"),
         object_store,
         manifest,
+        manifest_sha,
     )?);
     let wal_io = Arc::new(OsFileIo::open(cache_dir.join("kvist.wal"))?);
     let store = KvistStore::open_with_io_and_lock(

@@ -819,6 +819,45 @@ impl StoreShared {
                 self.catalog_version.fetch_add(1, Ordering::Release);
                 Ok(Some(cid))
             }
+            WalOp::PublishBranchRoot {
+                target,
+                source,
+                create_target,
+                keep_parent,
+                timestamp_ms,
+                message,
+            } => {
+                let src_head = dag.branch(source)?.head;
+                let src_root = dag.commit(src_head)?.root_page;
+                let cid = if *create_target {
+                    if dag.branches.contains_key(target) {
+                        return Err(StoreError::BranchAlreadyExists(target.clone()));
+                    }
+                    let cid = dag.add_commit(None, None, src_root, *timestamp_ms, message.clone());
+                    let id = dag.next_branch_id;
+                    dag.next_branch_id += 1;
+                    dag.branches.insert(
+                        target.clone(),
+                        BranchInfo {
+                            name: target.clone(),
+                            head: cid,
+                            created_at_ms: *timestamp_ms,
+                            id,
+                        },
+                    );
+                    cid
+                } else {
+                    let old_head = dag.branch(target)?.head;
+                    let parent = if *keep_parent { Some(old_head) } else { None };
+                    let cid =
+                        dag.add_commit(parent, None, src_root, *timestamp_ms, message.clone());
+                    dag.branches.get_mut(target).unwrap().head = cid;
+                    cid
+                };
+                ws.superblock.commit_seq = cid.0;
+                self.catalog_version.fetch_add(1, Ordering::Release);
+                Ok(Some(cid))
+            }
         };
         if res.is_ok() {
             self.sync_main_root(&dag);
@@ -1261,6 +1300,11 @@ impl WriteBatch {
             idx.insert(k, i);
         }
         self.lookup_index = Some(idx);
+    }
+
+    /// Returns `true` when the O(1) lookup index is active on this batch.
+    pub fn has_lookup_index(&self) -> bool {
+        self.lookup_index.is_some()
     }
 
     /// O(1) lookup of the latest staged mutation for `key` when `enable_lookup_index()` is active.
@@ -2136,6 +2180,7 @@ impl KvistStore {
     /// Atomically delete `name` only if its immutable branch ID matches `expected_branch_id`
     /// (when `Some`), preventing concurrent delete+recreate races from deleting a replacement.
     pub fn delete_branch_if_id(&self, name: &str, expected_branch_id: Option<u64>) -> Result<()> {
+        let shared = &self.shared;
         let staged = self.stage(
             WalOp::DeleteBranch {
                 name: name.to_string(),
@@ -2150,16 +2195,58 @@ impl KvistStore {
                 }
                 Ok(())
             },
-            || {},
+            || {
+                // Prune locks & reactive registrations while `write_state` is still held so a
+                // concurrent `create_branch` with the same slug cannot have its new state wiped.
+                shared.advisory_locks.prune_branch(name);
+                shared.reactive.remove_branch(name);
+            },
         )?;
         staged.wait()?;
-        self.shared.advisory_locks.prune_branch(name);
-        self.shared.reactive.remove_branch(name);
         let listeners = self.shared.branch_delete_listeners.read().clone();
         for cb in &listeners {
             cb(name);
         }
         Ok(())
+    }
+
+    /// Atomically publish `source`'s final B+Tree root as ONE single commit on `target`.
+    /// When `create_target` is false and `keep_parent` is true, preserves `target`'s prior head
+    /// as the commit parent so child-branch LCA/merge and pre-restore PITR remain intact.
+    pub fn publish_branch_root(
+        &self,
+        target: &str,
+        expected_target_id: Option<u64>,
+        source: &str,
+        create_target: bool,
+        keep_parent: bool,
+        message: impl Into<String>,
+    ) -> Result<CommitId> {
+        let ts = self.shared.clock.now_ms();
+        let staged = self.stage(
+            WalOp::PublishBranchRoot {
+                target: target.to_string(),
+                source: source.to_string(),
+                create_target,
+                keep_parent,
+                timestamp_ms: ts,
+                message: message.into(),
+            },
+            |_op| {
+                if !create_target && let Some(exp) = expected_target_id {
+                    let dag = self.shared.dag.read();
+                    let info = dag.branch(target)?;
+                    if info.id != exp {
+                        return Err(StoreError::BranchNotFound(target.to_string()));
+                    }
+                }
+                Ok(())
+            },
+            || {},
+        )?;
+        let cid = staged.commit;
+        staged.wait()?;
+        Ok(cid.unwrap())
     }
 
     pub fn reset_branch(&self, name: &str, to_commit: CommitId) -> Result<()> {

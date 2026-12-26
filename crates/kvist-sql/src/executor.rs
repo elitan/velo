@@ -1213,9 +1213,11 @@ impl Session {
                         undo_settings = tx.rollback_settings.split_off(rollback_settings_len);
                         tx.aborted = false;
                     } else {
-                        return Err(SqlError::invalid_tx_state(format!(
-                            "savepoint \"{sp_name}\" does not exist"
-                        )));
+                        tx.aborted = true;
+                        return Err(SqlError::Pg {
+                            code: "3B001",
+                            message: format!("savepoint \"{sp_name}\" does not exist"),
+                        });
                     }
                 }
                 self.restore_setting_entries(undo_settings);
@@ -1275,6 +1277,20 @@ impl Session {
         for (name, old) in entries.into_iter().rev() {
             if name == "search_path" {
                 self.schema_cache.get_mut().1.clear();
+            } else if name == "kvist.as_of_commit" {
+                self.as_of_commit = old
+                    .as_deref()
+                    .and_then(|v| parse_as_of_commit_setting(v.trim().trim_matches('\'')).ok())
+                    .flatten();
+            } else if name == "kvist.track_reads" {
+                let on = old
+                    .as_deref()
+                    .and_then(|v| parse_bool_setting(v.trim().trim_matches('\'')).ok())
+                    .unwrap_or(false);
+                self.track_reads = on;
+                if !on {
+                    *self.last_read_set.borrow_mut() = None;
+                }
             }
             match old {
                 Some(v) => self.settings.insert(name, v),
@@ -7374,6 +7390,17 @@ fn scan_table_candidates(
             }
             let q = eval_expr(&query_expr, &env)?.to_pg_text();
             let hits = fts_bm25_search(view, schema.id, index_id, &q, k)?;
+            if hits.len() < k {
+                // Fall back to exact scan when fewer than `k` rows match the inverted index
+                // so `ORDER BY bm25_score(...) DESC LIMIT k` still returns zero-score rows.
+                *was_full_scan = true;
+                let raw = view.kv_scan_prefix(&row_prefix(schema.id))?;
+                let mut out = Vec::with_capacity(raw.len());
+                for (rk, rv) in raw {
+                    out.push((rk, decode_row(&rv)?));
+                }
+                return Ok(out);
+            }
             let mut out = Vec::with_capacity(hits.len());
             for (rk, _) in hits {
                 if let Some(rv) = view.kv_get(&rk)? {

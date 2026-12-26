@@ -59,6 +59,14 @@ pub enum WalOp {
         timestamp_ms: u64,
         message: String,
     },
+    PublishBranchRoot {
+        target: String,
+        source: String,
+        create_target: bool,
+        keep_parent: bool,
+        timestamp_ms: u64,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +247,22 @@ pub fn encode_wal_op_into(op: &WalOp, out: &mut Vec<u8>) {
                 }
             }
         }
+        WalOp::PublishBranchRoot {
+            target,
+            source,
+            create_target,
+            keep_parent,
+            timestamp_ms,
+            message,
+        } => {
+            out.push(10);
+            encode_str(out, target);
+            encode_str(out, source);
+            out.push(u8::from(*create_target));
+            out.push(u8::from(*keep_parent));
+            out.extend_from_slice(&timestamp_ms.to_le_bytes());
+            encode_str(out, message);
+        }
     }
 }
 
@@ -361,6 +385,14 @@ pub fn decode_wal_op(src: &[u8]) -> Result<WalOp> {
                 message,
             }
         }
+        10 => WalOp::PublishBranchRoot {
+            target: decode_str(src, &mut pos)?,
+            source: decode_str(src, &mut pos)?,
+            create_target: decode_u8(src, &mut pos)? != 0,
+            keep_parent: decode_u8(src, &mut pos)? != 0,
+            timestamp_ms: decode_u64(src, &mut pos)?,
+            message: decode_str(src, &mut pos)?,
+        },
         other => {
             return Err(StoreError::Serialization(format!(
                 "unknown WalOp tag {other}"
@@ -491,6 +523,20 @@ impl Wal {
                 check_len(source.len())?;
                 check_len(target.len())?;
                 let _ = add(len, 4 + source.len() + 4 + target.len() + 9)?;
+            }
+            WalOp::PublishBranchRoot {
+                target,
+                source,
+                message,
+                ..
+            } => {
+                check_len(target.len())?;
+                check_len(source.len())?;
+                check_len(message.len())?;
+                let _ = add(
+                    len,
+                    4 + target.len() + 4 + source.len() + 10 + 4 + message.len(),
+                )?;
             }
         }
         Ok(())

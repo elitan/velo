@@ -295,6 +295,24 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
         .fetch_all(&state.db)
         .await?;
 
+        let known_slugs: std::collections::HashSet<String> =
+            branches.iter().map(|b| b.slug.clone()).collect();
+        if let Ok(store) = state.kvistdb.get_or_open_store(&project.id.to_string()) {
+            for sb in store.list_branches() {
+                let is_temp =
+                    sb.name.starts_with("_restore_stage_") || sb.name.starts_with("_pitr_tmp_");
+                let is_orphan = sb.name != "main" && !known_slugs.contains(&sb.name);
+                if is_temp || is_orphan {
+                    tracing::warn!(
+                        project = %project.slug,
+                        branch = %sb.name,
+                        "pruning orphaned KvistDB store branch on startup"
+                    );
+                    let _ = store.delete_branch_if_id(&sb.name, Some(sb.id));
+                }
+            }
+        }
+
         for mut branch in branches {
             let expected_store_id = branch.store_branch_id.and_then(|v| u64::try_from(v).ok());
             match state

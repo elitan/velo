@@ -45,10 +45,20 @@ const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 const MAX_AUTH_MESSAGE_LEN: usize = 64 * 1024;
 /// Maximum concurrent client connections per `PgWireServer` instance (prevents task/FD exhaustion).
 const DEFAULT_MAX_CONNECTIONS: usize = 1024;
-/// Flush `COPY ... FROM STDIN` lines in bounded 2 MiB chunks and cap single-line length at 16 MiB
-/// so arbitrarily large dumps stream with bounded memory.
+/// Flush `COPY ... FROM STDIN` lines in 2 MiB chunks, cap single-line length at 16 MiB, and
+/// enforce a default 256 MiB total staged limit (overridable via `KVIST_MAX_COPY_BYTES`) so
+/// one client cannot exhaust process memory across projects.
 const COPY_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COPY_LINE_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_COPY_BYTES: usize = 256 * 1024 * 1024;
+
+fn max_copy_bytes() -> usize {
+    std::env::var("KVIST_MAX_COPY_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_COPY_BYTES)
+}
 
 static NEXT_BACKEND_PID: AtomicI32 = AtomicI32::new(1000);
 
@@ -1894,6 +1904,17 @@ async fn copy_in(
             b'd' => {
                 let frame = &read_buf[start..end];
                 total_bytes = total_bytes.saturating_add(frame.len());
+                let max_bytes = max_copy_bytes();
+                if total_bytes > max_bytes {
+                    copy_err.get_or_insert_with(|| SqlError::Pg {
+                        code: "54000",
+                        message: format!(
+                            "COPY from stdin payload exceeds maximum size of {max_bytes} bytes (set KVIST_MAX_COPY_BYTES to raise)"
+                        ),
+                    });
+                    pending.clear();
+                    continue;
+                }
                 if copy_err.is_some() || saw_eod {
                     continue;
                 }
@@ -2742,9 +2763,17 @@ async fn handle_connection(
                 };
 
                 let ps = Arc::clone(&portal.ps);
-                // Always run idle Extended Query Executes inside an implicit transaction until
-                // Sync ('S'), independent of TCP packet boundaries, so both pipelined Executes
-                // and post-Execute binary encoding errors roll back atomically just like Postgres.
+                // For pipelined Extended Queries (not immediately followed by Sync 'S') or
+                // mutating queries requesting binary output (where post-Execute binary encoding
+                // could fail), open an implicit transaction until Sync ('S'). Plain single
+                // Execute+Sync stays on the autocommit path so READ COMMITTED retries (40001),
+                // session `track_reads`, and prepared PK lookup fast paths keep working.
+                let next_is_sync = read_pos < read_buf.len() && read_buf[read_pos] == b'S';
+                let binary_mutating = portal.result_formats.contains(&1)
+                    && matches!(
+                        &ps.stmt,
+                        Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
+                    );
                 let stmt_forbids_tx = matches!(
                     &ps.stmt,
                     Statement::Begin { .. }
@@ -2755,7 +2784,11 @@ async fn handle_connection(
                         | Statement::DropDatabase { .. }
                         | Statement::Empty
                 );
-                if !stmt_forbids_tx && session.tx_status_byte() == b'I' && !implicit_tx {
+                if (!next_is_sync || binary_mutating)
+                    && !stmt_forbids_tx
+                    && session.tx_status_byte() == b'I'
+                    && !implicit_tx
+                {
                     if let Err(e) = session.execute_stmt(
                         &Statement::Begin {
                             isolation: None,

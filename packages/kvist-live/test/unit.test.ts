@@ -244,6 +244,8 @@ describe("@kvist/live unit tests", () => {
       );
 
       await sess.handleRawMessage("{not valid json");
+      await sess.handleRawMessage("null");
+      await sess.handleRawMessage("42");
       await sess.handleRawMessage(JSON.stringify({ type: "set_time_travel", commitId: 1 }));
       await sess.handleRawMessage(JSON.stringify({ type: "set_branch", branch: "dev" }));
       await sess.handleRawMessage(JSON.stringify({ type: "get_dev_state" }));
@@ -253,12 +255,14 @@ describe("@kvist/live unit tests", () => {
 
       expect(sent.map((m) => m.message)).toEqual([
         "Invalid JSON message",
+        "Invalid JSON message",
+        "Invalid JSON message",
         "DevTools time-travel is disabled",
         "DevTools branch switching is disabled",
         "DevTools is disabled",
         "DevTools fork is disabled",
       ]);
-      expect(sent[4]?.requestId).toBe("req_1");
+      expect(sent[6]?.requestId).toBe("req_1");
 
       await sess.close();
       await engine.close();

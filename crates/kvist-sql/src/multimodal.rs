@@ -709,8 +709,11 @@ struct BatchOverlayView<'a, V: KvView + ?Sized> {
 
 impl<V: KvView + ?Sized> KvView for BatchOverlayView<'_, V> {
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
-        if let Some(entry) = self.batch.get_indexed(key) {
-            return Ok(entry.map(|v| v.to_vec()));
+        if self.batch.has_lookup_index() {
+            if let Some(entry) = self.batch.get_indexed(key) {
+                return Ok(entry.map(|v| v.to_vec()));
+            }
+            return self.base.kv_get(key);
         }
         // Fallback when lookup index is not active
         for op in self.batch.ops().iter().rev() {

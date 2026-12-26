@@ -469,6 +469,23 @@ pub async fn delete(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Delet
         "backup is pinned — unpin it before deleting"
     );
 
+    let mut tx = northstack::db::begin(&ctx.state.db).await?;
+    let deleted = sqlx::query!(
+        r#"DELETE FROM backups WHERE id = $1 AND pinned = false"#,
+        backup.id
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    tx.commit().await?;
+
+    if !deleted {
+        return Err(RpcError::conflict(
+            "backup is pinned or was already deleted",
+        ));
+    }
+
     if let Some(ref key) = backup.s3_key
         && let Ok(policy) = ensure_backup_policy(&ctx.state.db, backup.project_id).await
         && let Ok(Some(s3)) = resolve_s3_storage(&policy)
@@ -483,11 +500,6 @@ pub async fn delete(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Delet
         &backup.project_id.to_string(),
         &format!("_bk_{}", backup.id),
     );
-    let deleted = sqlx::query!(r#"DELETE FROM backups WHERE id = $1"#, backup.id)
-        .execute(&ctx.state.db)
-        .await?
-        .rows_affected()
-        > 0;
 
     if deleted {
         record_audit(&ctx.state.db, &actor, "backups.delete", &backup.name, None).await;
@@ -695,6 +707,7 @@ pub async fn recover_from_backup(
             let archive_owned = archive_path.clone();
             let source_slug_owned = backup.branch_slug.clone();
             let target_slug_owned = target.slug.clone();
+            let expected_store_bid = target.store_branch_id.and_then(|v| u64::try_from(v).ok());
             let restore_ms = tokio::task::spawn_blocking(move || {
                 kvistdb.restore_backup_in_place_from_archive(
                     &project_id_str,
@@ -702,6 +715,7 @@ pub async fn recover_from_backup(
                     &archive_owned,
                     &source_slug_owned,
                     &target_slug_owned,
+                    expected_store_bid,
                 )
             })
             .await
