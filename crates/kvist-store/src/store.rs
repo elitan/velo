@@ -1794,12 +1794,13 @@ impl WriteBatch {
     /// need the writer lock.
     ///
     /// The result is only the same if the branch has the same values as `base` for all keys that
-    /// were left out. `is_checked` says for which keys the caller makes sure of that.
-    pub fn net_changes(
+    /// were left out. `is_checked` says for which keys the caller makes sure of that. If it fails,
+    /// so does this.
+    pub fn net_changes<E: From<StoreError>>(
         mut self,
         base: &ReadSnapshot,
-        is_checked: impl Fn(&[u8]) -> bool,
-    ) -> Result<Self> {
+        mut is_checked: impl FnMut(&[u8]) -> std::result::Result<bool, E>,
+    ) -> std::result::Result<Self, E> {
         self.lookup_index = None;
         // The sort is stable, so the last write of a key stays the last.
         self.ops.sort_by(|a, b| a.key().cmp(b.key()));
@@ -1810,10 +1811,9 @@ impl WriteBatch {
             }
             same
         });
-        let mut res = Ok(());
-        self.ops.retain(|op| {
-            if res.is_err() || !is_checked(op.key()) {
-                return true;
+        let mut changes_nothing = |op: &KvOp| {
+            if !is_checked(op.key())? {
+                return Ok(false);
             }
             let (key, new) = match op {
                 KvOp::Put { key, value } => (key, Some(value)),
@@ -1821,13 +1821,19 @@ impl WriteBatch {
             };
             let is_same = |old: &[u8]| new.is_some_and(|new| new == old);
             let (io, cache) = (&*base.shared.data_io, &base.shared.cache);
-            match btree_get_with(io, cache, base.root_page, key, is_same) {
-                Ok(same) => !same.unwrap_or(new.is_none()),
-                Err(e) => {
-                    res = Err(e);
-                    true
-                }
-            }
+            let same = btree_get_with(io, cache, base.root_page, key, is_same)?;
+            Ok(same.unwrap_or(new.is_none()))
+        };
+        let mut res = Ok(());
+        self.ops.retain(|op| {
+            res.is_err()
+                || changes_nothing(op).map_or_else(
+                    |e| {
+                        res = Err(e);
+                        true
+                    },
+                    |nothing| !nothing,
+                )
         });
         res.map(|()| self)
     }

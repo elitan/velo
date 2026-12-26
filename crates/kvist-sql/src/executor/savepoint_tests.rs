@@ -7,7 +7,7 @@ use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
 
 use super::*;
 
-fn store() -> KvistStore {
+pub(super) fn store() -> KvistStore {
     KvistStore::open_with_io(
         Arc::new(SimIo::new()),
         Arc::new(SimIo::new()),
@@ -23,12 +23,12 @@ fn sess(st: &KvistStore, setup: &str) -> Session {
     s
 }
 
-fn run(s: &mut Session, sql: &str) {
+pub(super) fn run(s: &mut Session, sql: &str) {
     s.execute_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
 /// `COPY`, with a part of its input per line after the first.
-fn copy(s: &mut Session, sql: &str, input: &str) -> SqlResult<u64> {
+pub(super) fn copy(s: &mut Session, sql: &str, input: &str) -> SqlResult<u64> {
     let mut copy = s.begin_copy_in(&stmt(sql))?;
     let mut rows = 0;
     for line in input.lines() {
@@ -624,11 +624,11 @@ impl Reference {
 }
 
 /// The state, and a commit to pin.
-struct Rng(u64, u64);
+pub(super) struct Rng(pub u64, pub u64);
 
 impl Rng {
     /// A number below `n` (splitmix64).
-    fn below(&mut self, n: u64) -> u64 {
+    pub fn below(&mut self, n: u64) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -636,7 +636,7 @@ impl Rng {
         (z ^ (z >> 31)) % n
     }
 
-    fn statement(&mut self) -> String {
+    pub fn statement(&mut self) -> String {
         let (a, b, c) = (self.below(12), self.below(12), self.below(5));
         match self.below(32) {
             0..=2 => format!("INSERT INTO t (id, u, k) VALUES ({a}, {b}, {c})"),

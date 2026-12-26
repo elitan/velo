@@ -130,7 +130,8 @@ fn net_changes_have_the_same_effect_as_the_whole_batch() {
         let before = store.read_branch("net").unwrap();
         // The keys 0 to 9 are not checked by the caller.
         let checked = |k: &[u8]| k[7] >= 10;
-        let net = net.net_changes(&before, checked).unwrap();
+        let net = net.net_changes(&before, |k| Ok::<_, StoreError>(checked(k)));
+        let net = net.unwrap();
         assert!(net.ops().is_sorted_by(|a, b| a.key() < b.key()));
         for op in net.ops() {
             let old = before.get(op.key()).unwrap();

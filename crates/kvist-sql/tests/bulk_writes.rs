@@ -53,6 +53,45 @@ fn updates_write_only_what_they_change() {
     }
 }
 
+/// The snapshot of a transaction may move on after its writes.
+#[test]
+fn transactions_write_only_what_they_change_after_commits_of_others() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(
+        &mut a,
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT UNIQUE, c INT); CREATE TABLE other (id INT);
+         INSERT INTO t SELECT g, g, 0 FROM generate_series(1, 2000) g;
+         BEGIN; UPDATE t SET c = 1",
+    );
+    run(&mut b, "INSERT INTO other VALUES (1)");
+    let events = events(&st);
+    run(&mut a, "SELECT 1; COMMIT");
+    assert_eq!(events.lock().unwrap()[0].written_keys.len(), 2000);
+    assert_eq!(q(&mut b, "SELECT sum(c) FROM t"), "2000");
+}
+
+/// Looking up a single key would cost more than writing it.
+#[test]
+fn single_writes_are_never_left_out() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1)",
+    );
+    let events = events(&st);
+    for sql in [
+        "UPDATE t SET v = v WHERE id = 1",
+        "BEGIN; UPDATE t SET v = v WHERE id = 1; COMMIT",
+        "WITH x AS (UPDATE t SET v = v RETURNING id) SELECT * FROM x",
+    ] {
+        run(&mut s, sql);
+        let ev = events.lock().unwrap().pop().unwrap();
+        assert_eq!(ev.written_keys.len(), 1, "{sql}");
+    }
+}
+
 #[test]
 fn live_queries_notice_changes_of_columns_that_are_not_indexed() {
     let st = store();

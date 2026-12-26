@@ -15,13 +15,19 @@ use crate::catalog::{
     encode_row_key, encode_u64, is_counter_key, list_tables, row_key_table_id, strip_db_namespace,
 };
 use crate::error::SqlResult;
-use crate::interrupt::Locker;
+use crate::interrupt::{Interrupt, Locker};
 use crate::multimodal::update_fts_stats;
 use crate::types::{Value, decode_row};
 
 /// Row locks only avoid needless retries and aborts; correctness comes from `still_valid`.
 /// Writes of more rows than this take no locks, but still wait for the locks of others.
 const MAX_LOCKS: usize = 1_000;
+
+#[cfg(test)]
+thread_local! {
+    /// Makes `WriteSet::net_changes` do nothing, to compare the results.
+    pub(crate) static KEEP_WHOLE_BATCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Held row locks. After a call to [`LockSet::mark`], it also remembers the order of new ones.
 #[derive(Default)]
@@ -106,6 +112,8 @@ pub(crate) struct Effects {
     pub children: Vec<ChildRef>,
     /// Ids of tables that lost keys: no new foreign keys may reference them.
     pub rekeyed: Vec<u32>,
+    /// All rows are new, so every write changes something.
+    pub only_new_rows: bool,
 }
 
 impl Effects {
@@ -155,6 +163,7 @@ pub(crate) struct WriteSet {
     parents: BTreeSet<Vec<u8>>,
     children: Vec<ChildRef>,
     rekeyed: Vec<u32>,
+    only_new_rows: bool,
 }
 
 impl WriteSet {
@@ -192,6 +201,7 @@ impl WriteSet {
             parents: scope(effects.parents),
             children: effects.children,
             rekeyed: effects.rekeyed,
+            only_new_rows: effects.only_new_rows,
         }
     }
 
@@ -207,19 +217,30 @@ impl WriteSet {
             parents: BTreeSet::new(),
             children: Vec::new(),
             rekeyed: Vec::new(),
+            only_new_rows: true,
         }
     }
 
     /// The part of `batch` that changes something. The keys of the rest stay in this write set:
     /// they must not have changed on the branch either. (Index entries follow from their row.)
-    pub fn net_changes(&self, batch: WriteBatch) -> SqlResult<WriteBatch> {
-        // Counters are never checked, but merged.
-        let is_checked = |k: &[u8]| !is_counter_key(strip_db_namespace(k));
-        Ok(batch.net_changes(&self.snapshot, is_checked)?)
+    pub fn net_changes(&self, batch: WriteBatch, interrupt: &Interrupt) -> SqlResult<WriteBatch> {
+        #[cfg(test)]
+        if KEEP_WHOLE_BATCHES.get() {
+            return Ok(batch);
+        }
+        batch.net_changes(&self.snapshot, |key| {
+            interrupt.tick()?;
+            // Counters are never checked, but merged.
+            Ok(!self.only_new_rows && !is_counter_key(strip_db_namespace(key)))
+        })
     }
 
-    pub fn is_based_on(&self, snapshot: &ReadSnapshot) -> bool {
-        self.snapshot.commit_id() == snapshot.commit_id()
+    pub fn has_only_new_rows(&self) -> bool {
+        self.only_new_rows
+    }
+
+    pub fn has_same_base(&self, other: &Self) -> bool {
+        self.snapshot.commit_id() == other.snapshot.commit_id()
     }
 
     /// Lock everything this write set touches, in key order. Locks already in `held` are kept.
