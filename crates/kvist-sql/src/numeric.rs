@@ -1138,6 +1138,32 @@ impl PgNumeric {
             }
         }
     }
+
+    /// The number of a key that [`Self::encode_sort_key`] made. It shows all of its digits.
+    pub(crate) fn from_sort_key(key: &[u8]) -> Option<Self> {
+        let (&tag, rest) = key.split_first()?;
+        let neg = match tag {
+            0x00 => return Some(Self::neg_inf()),
+            0x20 => return Some(Self::zero()),
+            0x40 => return Some(Self::pos_inf()),
+            0x50 => return Some(Self::nan()),
+            0x10 => true,
+            0x30 => false,
+            _ => return None,
+        };
+        let parts = rest.as_chunks::<2>().0.iter();
+        let mut parts = parts.map(|p| u16::from_be_bytes(*p) ^ if neg { 0xFFFF } else { 0 });
+        let weight = (parts.next()? ^ 0x8000) as i16;
+        let digits: Vec<u16> = parts.map_while(|d| d.checked_sub(1)).collect();
+        let decimals = (digits.len() as i32 - 1 - i32::from(weight)) * 4;
+        Some(Self {
+            neg,
+            digits,
+            weight,
+            dscale: decimals.clamp(0, i32::from(u16::MAX)) as u16,
+            special: NumericSpecial::Normal,
+        })
+    }
 }
 
 impl PartialEq for PgNumeric {

@@ -948,8 +948,13 @@ pub fn sequence_state_id(key: &[u8]) -> Option<u32> {
     rest.first_chunk().map(|id| u32::from_be_bytes(*id))
 }
 
+/// Length of a [`row_prefix`].
+pub(crate) const ROW_PREFIX_LEN: usize = 5;
+/// Length of an [`index_prefix`].
+pub(crate) const INDEX_PREFIX_LEN: usize = 9;
+
 pub fn row_prefix(table_id: u32) -> Vec<u8> {
-    let mut k = Vec::with_capacity(5);
+    let mut k = Vec::with_capacity(ROW_PREFIX_LEN);
     k.push(PREFIX_ROW);
     k.extend_from_slice(&table_id.to_be_bytes());
     k
@@ -978,7 +983,7 @@ pub fn encode_implicit_row_key(table_id: u32, rowid: u64) -> Vec<u8> {
 }
 
 pub fn index_prefix(table_id: u32, index_id: u32) -> Vec<u8> {
-    let mut k = Vec::with_capacity(9);
+    let mut k = Vec::with_capacity(INDEX_PREFIX_LEN);
     k.push(PREFIX_IDX);
     k.extend_from_slice(&table_id.to_be_bytes());
     k.extend_from_slice(&index_id.to_be_bytes());

@@ -9,6 +9,7 @@
 
 use super::select::for_each_child;
 use super::*;
+use crate::old_keys;
 use crate::planner::{build_range_bounds, collect_predicates};
 use crate::types::sort_key_value_len;
 
@@ -582,37 +583,18 @@ impl Walk<'_> {
     }
 }
 
-/// Are there keys that are not where the values of a column belong? Older versions had other keys
-/// for `-0.0` than for `0.0`, and for every kind of NaN. The first one stored `NUMERIC` as floats
-/// and `INTERVAL` as text, and later ones may have added real ones to the same index. `column` is
-/// the key up to the column.
-pub(super) fn has_odd_keys(view: &dyn KvView, column: &[u8], dt: &DataType) -> SqlResult<bool> {
-    // Both ends included.
-    const ODD_FLOATS: [(u64, u64); 4] = [
-        (0, 0x000F_FFFF_FFFF_FFFE),
-        (0x7FFF_FFFF_FFFF_FFFF, 0x7FFF_FFFF_FFFF_FFFF),
-        (0xFFF0_0000_0000_0001, 0xFFF7_FFFF_FFFF_FFFF),
-        (0xFFF8_0000_0000_0001, u64::MAX),
-    ];
-    // What `encode_sort_key` starts with.
+/// Are there keys that are not where the values of a column belong? See [`crate::old_keys`].
+/// `column` is the key up to the column.
+fn has_odd_keys(view: &dyn KvView, column: &[u8], dt: &DataType) -> SqlResult<bool> {
     let tag = match dt {
-        DataType::Float4 | DataType::Float8 => 0x03_u8,
-        DataType::Text => 0x04,
-        DataType::Numeric => 0x0A,
-        DataType::Interval => 0x0B,
+        DataType::Float4 | DataType::Float8 => old_keys::FLOAT,
+        DataType::Text => old_keys::TEXT,
+        DataType::Numeric => old_keys::NUMERIC,
+        DataType::Interval => old_keys::INTERVAL,
         _ => return Ok(false),
     };
-    let key = |rest: &[u8]| [column, rest].concat();
-    let mut odd = vec![
-        (key(&[]), Some(key(&[tag]))),
-        (key(&[tag + 1]), Some(key(&[0xFF]))),
-    ];
-    if is_float(dt) {
-        let float = |bits: u64| key(&[&[tag][..], &bits.to_be_bytes()].concat());
-        odd.extend(ODD_FLOATS.map(|(from, to)| (float(from), next_prefix(&float(to)))));
-    }
-    for (from, to) in odd {
-        if !(view.kv_range_limit(Some(&from), to.as_deref(), Some(1))?).is_empty() {
+    for (from, to) in old_keys::odd_ranges(column, tag) {
+        if !(view.kv_range_limit(Some(&from), Some(&to), Some(1))?).is_empty() {
             return Ok(true);
         }
     }

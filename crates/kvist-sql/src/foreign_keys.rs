@@ -15,6 +15,7 @@ use crate::executor::{
     OverlayView, compute_generated, copy_ops, delete_all_indexes, replace_row, validate_row,
 };
 use crate::interrupt::Interrupt;
+use crate::old_keys::{is_other_type, odd_keys};
 use crate::types::Value;
 
 /// Child tables larger than this many looked-up keys are scanned once instead.
@@ -119,23 +120,63 @@ fn has_prefix(view: &dyn KvView, prefix: &[u8]) -> SqlResult<bool> {
         .is_empty())
 }
 
-/// Does a row with `cols = vals` exist?
-fn key_exists(
+/// The key and the row of a key that starts with a row prefix, or of an entry of a B-Tree index.
+fn row_of(
+    view: &dyn KvView,
+    table: &TableSchema,
+    (key, value): (&[u8], &[u8]),
+) -> SqlResult<Option<(Vec<u8>, Row)>> {
+    if key.first() == Some(&PREFIX_ROW) {
+        return Ok(Some((key.to_vec(), table.decode_row(value)?)));
+    }
+    let index = u32::from_be_bytes(key[5..9].try_into().unwrap_or_default());
+    let Some(idx) = table.indexes.iter().find(|i| i.id == index) else {
+        return Ok(None);
+    };
+    let rk = index_entry_row_key(key, idx.key_len())?.to_vec();
+    let row = (view.kv_get(&rk)?.map(|raw| table.decode_row(&raw))).transpose()?;
+    Ok(row.map(|row| (rk, row)))
+}
+
+/// Entries with odd keys that could be for the same values, see [`crate::old_keys`].
+fn odd_next_to(view: &dyn KvView, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    let start = match prefix.first() {
+        Some(&PREFIX_ROW) => ROW_PREFIX_LEN,
+        _ => INDEX_PREFIX_LEN,
+    };
+    odd_keys(view, prefix, start)
+}
+
+fn has_values(row: &[Value], cols: &[usize], vals: &[Value]) -> bool {
+    cols.iter().zip(vals).all(|(&c, v)| row[c] == *v)
+}
+
+/// The key of a row with `cols = vals`, or what the key or that of an index entry starts with.
+/// Empty if no key starts with these columns. `None` if there is no such row.
+fn find_key(
     view: &dyn KvView,
     table: &TableSchema,
     cols: &[usize],
     vals: &[Value],
-) -> SqlResult<bool> {
+) -> SqlResult<Option<Vec<u8>>> {
     if let Some(prefix) = lookup_prefix(table, cols, vals) {
-        return has_prefix(view, &prefix);
+        if has_prefix(view, &prefix)? {
+            return Ok(Some(prefix));
+        }
+        for (key, value) in odd_next_to(view, &prefix)? {
+            let row = row_of(view, table, (&key, &value))?;
+            if row.is_some_and(|(_, row)| has_values(&row, cols, vals)) {
+                return Ok(Some(key));
+            }
+        }
+        return Ok(None);
     }
     for (_, raw) in view.kv_scan_prefix(&row_prefix(table.id))? {
-        let row = table.decode_row(&raw)?;
-        if cols.iter().zip(vals).all(|(&c, v)| row[c] == *v) {
-            return Ok(true);
+        if has_values(&table.decode_row(&raw)?, cols, vals) {
+            return Ok(Some(Vec::new()));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Values of `row` in `cols`, or `None` if any is `NULL` (such a key references nothing).
@@ -170,7 +211,11 @@ pub(crate) fn check_references<'a>(
             if !seen.insert(encode_row_key(0, &vals)) && is_exact {
                 continue;
             }
-            if !is_exact || !key_exists(view, &parent, &ref_cols, &vals)? {
+            let found = match is_exact {
+                true => find_key(view, &parent, &ref_cols, &vals)?,
+                false => None,
+            };
+            let Some(found) = found else {
                 let constraint = fk.constraint_name(&schema.name);
                 let key = describe_key(schema, &fk.columns, row, false);
                 return Err(SqlError::foreign_key_violation(
@@ -182,11 +227,11 @@ pub(crate) fn check_references<'a>(
                     schema,
                     &constraint,
                 ));
-            }
+            };
             // The parent must not be deleted before this commits.
             effects
                 .parents
-                .extend(lookup_prefix(&parent, &ref_cols, &vals));
+                .extend(Some(found).filter(|k| !k.is_empty()));
         }
         effects.catalog.push(parent.catalog_key());
     }
@@ -209,19 +254,15 @@ fn referencing_rows<V>(
         if let Some(prefixes) = prefixes {
             for (enc, prefix) in prefixes {
                 for (k, v) in view.kv_scan_prefix(&prefix)? {
-                    if k.first() == Some(&PREFIX_ROW) {
-                        out.push((k, child.decode_row(&v)?, enc.clone()));
-                        continue;
-                    }
-                    // `prefix` came from the primary key or one of the B-Tree indexes.
-                    let index = u32::from_be_bytes(k[5..9].try_into().unwrap_or_default());
-                    let Some(idx) = child.indexes.iter().find(|i| i.id == index) else {
-                        continue;
-                    };
-                    let rk = index_entry_row_key(&k, idx.key_len())?.to_vec();
-                    if let Some(raw) = view.kv_get(&rk)? {
-                        out.push((rk, child.decode_row(&raw)?, enc.clone()));
-                    }
+                    let row = row_of(view, child, (&k, &v))?;
+                    out.extend(row.map(|(rk, row)| (rk, row, enc.clone())));
+                }
+                for (k, v) in odd_next_to(view, &prefix)? {
+                    let row = row_of(view, child, (&k, &v))?;
+                    let row = row.filter(|(rk, row)| {
+                        has_values(row, cols, &keys[enc].0) && out.iter().all(|(k, ..)| k != rk)
+                    });
+                    out.extend(row.map(|(rk, row)| (rk, row, enc.clone())));
                 }
             }
             return Ok(out);
@@ -230,10 +271,15 @@ fn referencing_rows<V>(
     for (rk, raw) in view.kv_scan_prefix(&row_prefix(child.id))? {
         let row = child.decode_row(&raw)?;
         if let Some(vals) = key_of(&row, cols) {
-            let enc = encode_row_key(0, &vals);
-            if keys.contains_key(&enc) {
-                out.push((rk, row, enc));
-            }
+            let is_odd = (vals.iter().zip(cols))
+                .any(|(v, &c)| is_other_type(v, &child.columns[c].data_type));
+            let enc = match is_odd {
+                false => Some(encode_row_key(0, &vals)).filter(|enc| keys.contains_key(enc)),
+                true => (keys.iter())
+                    .find(|(_, (key, _))| *key == vals)
+                    .map(|(enc, _)| enc.clone()),
+            };
+            out.extend(enc.map(|enc| (rk, row, enc)));
         }
     }
     Ok(out)
@@ -531,7 +577,7 @@ fn check_no_action(view: &dyn KvView, keys: Vec<NoAction>) -> SqlResult<()> {
             let vals = (old.iter().zip(&ref_cols))
                 .map(|(v, &c)| v.cast_to(&parent.columns[c].data_type))
                 .collect::<SqlResult<Row>>()?;
-            if !key_exists(view, &parent, &ref_cols, &vals)? {
+            if find_key(view, &parent, &ref_cols, &vals)?.is_none() {
                 gone.insert(enc, (old, new));
             }
         }
