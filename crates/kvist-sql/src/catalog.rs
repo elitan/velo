@@ -848,9 +848,15 @@ pub trait KvView {
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         Ok(self.kv_range(start, end)?.len() as u64)
     }
-    /// Roughly how many entries `[start, end)` holds, from a few pages. Only for choosing a plan: this is
-    /// never a tracked read.
+    /// Roughly how many entries `[start, end)` holds, from a few pages, without what
+    /// [`Self::kv_pending_writes`] counts. Only for choosing a plan: this is never a tracked read.
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64>;
+
+    /// How many keys in `[start, end)` have uncommitted writes. Stops at `far`, and returns how many
+    /// there are in all of the store then. Like `kv_rough_size`, this is only for choosing a plan.
+    fn kv_pending_writes(&self, _: Option<&[u8]>, _: Option<&[u8]>, _far: usize) -> usize {
+        0
+    }
 }
 
 impl KvView for ReadSnapshot {
@@ -993,6 +999,14 @@ impl<V: KvView + ?Sized> KvView for DbScopedView<'_, V> {
         }
         let (s, e) = self.scope_range(start, end);
         self.inner.kv_rough_size(Some(&s), e.as_deref())
+    }
+
+    fn kv_pending_writes(&self, start: Option<&[u8]>, end: Option<&[u8]>, far: usize) -> usize {
+        if self.prefix.is_empty() {
+            return self.inner.kv_pending_writes(start, end, far);
+        }
+        let (s, e) = self.scope_range(start, end);
+        self.inner.kv_pending_writes(Some(&s), e.as_deref(), far)
     }
 }
 

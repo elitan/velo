@@ -190,3 +190,61 @@ SELECT id FROM lists WHERE id IN ('1', 'x')
 => {"error":"22P02"}
 SELECT id FROM lists WHERE id IN ('2', '3') ORDER BY 1
 => {"affected":2,"names":["id"],"rows":[["2"],["3"]],"types":[23]}
+
+-- Lists among many rows that the transaction has not committed yet.
+CREATE TABLE staged (id INT PRIMARY KEY, g INT, t TEXT)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX staged_g ON staged (g)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE staged_pairs (a INT, b INT, t TEXT, PRIMARY KEY (a, b))
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO staged SELECT i, i % 500, 't' || i FROM generate_series(1, 5000) i
+=> {"affected":5000,"names":[],"rows":[],"types":[]}
+INSERT INTO staged_pairs SELECT i % 5, i, 't' || i FROM generate_series(1, 1000) i
+=> {"affected":1000,"names":[],"rows":[],"types":[]}
+BEGIN
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO staged SELECT 10000 + i, 1000 + i / 300, 's' || i FROM generate_series(0, 5999) i
+=> {"affected":6000,"names":[],"rows":[],"types":[]}
+INSERT INTO staged_pairs SELECT 10 + i / 300, i, 's' || i FROM generate_series(0, 5999) i
+=> {"affected":6000,"names":[],"rows":[],"types":[]}
+SELECT count(*), sum(id), min(t), max(t) FROM staged WHERE g IN (1001, 1002)
+=> {"affected":1,"names":["count","sum","min","max"],"rows":[["600","6359700","s300","s899"]],"types":[20,20,25,25]}
+SELECT count(*), sum(id) FROM staged WHERE g = ANY('{1003,7,NULL}')
+=> {"affected":1,"names":["count","sum"],"rows":[["310","3337420"]],"types":[20,20]}
+SELECT count(*), sum(b) FROM staged_pairs WHERE a IN (11, 12)
+=> {"affected":1,"names":["count","sum"],"rows":[["600","359700"]],"types":[20,20]}
+SELECT a, b, t FROM staged_pairs WHERE a = 12 AND b IN (600, 601, 5) ORDER BY b
+=> {"affected":2,"names":["a","b","t"],"rows":[["12","600","s600"],["12","601","s601"]],"types":[23,23,25]}
+UPDATE staged SET g = 1002 WHERE g IN (1003, 7)
+=> {"affected":310,"names":[],"rows":[],"types":[]}
+UPDATE staged SET t = 'changed' WHERE g = ANY('{1001,8}')
+=> {"affected":310,"names":[],"rows":[],"types":[]}
+DELETE FROM staged WHERE g IN (1002, 1004, 9) AND id % 3 = 0
+=> {"affected":307,"names":[],"rows":[],"types":[]}
+SAVEPOINT p
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+DELETE FROM staged WHERE g IN (1005, 1006)
+=> {"affected":600,"names":[],"rows":[],"types":[]}
+SELECT count(*) FROM staged WHERE g IN (1005, 1006)
+=> {"affected":1,"names":["count"],"rows":[["0"]],"types":[20]}
+ROLLBACK TO p
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO staged VALUES (10602, 1004, 'again') ON CONFLICT (id) DO UPDATE SET g = 1006, t = 'again'
+=> {"affected":1,"names":[],"rows":[],"types":[]}
+SELECT g, count(*), sum(id), min(t), max(t) FROM staged WHERE g IN (1001, 1002, 1003) GROUP BY g ORDER BY g
+=> {"affected":2,"names":["g","count","sum","min","max"],"rows":[["1001","300","3134850","changed","changed"],["1002","407","4376149","s1000","t7"]],"types":[23,20,20,25,25]}
+SELECT g, count(*), sum(id), min(t), max(t) FROM staged WHERE g IN (1004, 1005, 1006, 7, 8, 9) GROUP BY g ORDER BY g
+=> {"affected":5,"names":["g","count","sum","min","max"],"rows":[["8","10","22580","changed","changed"],["9","6","13554","t1009","t509"],["1004","201","2280402","again","s1498"],["1005","300","3494850","s1500","s1799"],["1006","300","3584850","s1800","s2099"]],"types":[23,20,20,25,25]}
+DELETE FROM staged_pairs WHERE a IN (11, 12) AND b % 2 = 0
+=> {"affected":300,"names":[],"rows":[],"types":[]}
+UPDATE staged_pairs SET a = 14 WHERE a IN (1, 15)
+=> {"affected":500,"names":[],"rows":[],"types":[]}
+SELECT a, count(*), sum(b) FROM staged_pairs WHERE a IN (1, 11, 12, 14, 15) GROUP BY a ORDER BY a
+=> {"affected":3,"names":["a","count","sum"],"rows":[["11","150","67500"],["12","150","112500"],["14","800","999400"]],"types":[23,20,20]}
+ROLLBACK
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT count(*), sum(id) FROM staged WHERE g IN (1001, 1002, 7, 8, 9)
+=> {"affected":1,"names":["count","sum"],"rows":[["30","67740"]],"types":[20,20]}
+SELECT count(*), sum(b) FROM staged_pairs WHERE a IN (1, 11, 14)
+=> {"affected":1,"names":["count","sum"],"rows":[["200","99700"]],"types":[20,20]}

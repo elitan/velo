@@ -8,7 +8,9 @@ use std::collections::{BTreeSet, HashMap};
 use kvist_store::next_prefix;
 
 use crate::ast::{BinaryOp, Expr, IndexMethod};
-use crate::catalog::{TableSchema, encode_index_lookup_prefix, index_prefix, row_prefix};
+use crate::catalog::{
+    IndexSchema, KvView, TableSchema, encode_index_lookup_prefix, index_prefix, row_prefix,
+};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::{any_all_items, eval_expr};
 use crate::executor::{index_range, key_bound};
@@ -23,6 +25,8 @@ pub(crate) const FEW_LOOKUPS: u64 = 16;
 /// Limit for combinations of several values of one column with several of another, for the memory
 /// they take. One value does not add any, however long the other list is.
 const MAX_COMBINATIONS: usize = 100_000;
+/// Usually, no more pending writes than this are counted in a range.
+pub(crate) const FEW_PENDING_WRITES: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct KeyLookup {
@@ -51,6 +55,18 @@ impl KeyLookup {
     }
 }
 
+/// Roughly how many entries `[start, end)` holds, or more if it has at least `far` pending writes.
+pub(crate) fn rough_size(
+    view: &dyn KvView,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    far: usize,
+) -> SqlResult<u64> {
+    Ok(view.kv_rough_size(start, end)? + view.kv_pending_writes(start, end, far) as u64)
+}
+
+type Candidate<'a> = (Option<&'a IndexSchema>, &'a Vec<usize>, usize);
+
 /// The cheapest key for the conditions in `filter`. `None` if `other` is cheaper.
 pub fn find_key_lookup(
     planning: &Planning<'_>,
@@ -70,7 +86,7 @@ pub fn find_key_lookup(
     });
     let keys = [(None, &schema.primary_key)].into_iter();
     let keys = keys.chain(indexes.map(|i| (Some(i), &i.columns)));
-    let mut candidates = keys
+    let candidates: Vec<Candidate> = keys
         .map(|(index, cols)| {
             let known = cols.iter().take_while(|c| conditions.contains_key(c));
             (index, cols, known.count())
@@ -90,29 +106,87 @@ pub fn find_key_lookup(
             // Not what `other` does already.
             *known > 1 || *known == 1 && !(is_other && conditions[&cols[0]].iter().any(is_eq))
         })
-        .peekable();
-    if candidates.peek().is_none() {
+        .collect();
+    if candidates.is_empty() {
         return Ok(None);
     }
 
+    let mut values = HashMap::new();
+    let mut find = |count_all| {
+        let values = &mut values;
+        cheapest_key(
+            planning,
+            schema,
+            &conditions,
+            &candidates,
+            other,
+            values,
+            count_all,
+        )
+    };
+    let found = find(false)?;
+    let stops_early = matches!(
+        other,
+        ScanPlan::SeqScan {
+            limit_pushdown: Some(_),
+            ..
+        } | ScanPlan::IndexRangeScan {
+            limit_pushdown: Some(_),
+            ..
+        }
+    );
+    if found.is_some() || stops_early {
+        return Ok(found);
+    }
+    let start = row_prefix(schema.id);
+    let end = next_prefix(&start);
+    let few = FEW_PENDING_WRITES;
+    if planning
+        .view
+        .kv_pending_writes(Some(&start), end.as_deref(), few)
+        < few
+    {
+        return Ok(None);
+    }
+    // Keys with many pending writes looked more expensive than they are. `other` reads all it finds,
+    // so counting that first costs little.
+    find(true)
+}
+
+/// The cheapest of `candidates`. `None` if `other` is cheaper. `values` keeps the key encodings of the
+/// known values by column. `count_all`: as many pending writes as it takes to compare the costs.
+fn cheapest_key(
+    planning: &Planning<'_>,
+    schema: &TableSchema,
+    conditions: &HashMap<usize, Vec<&Expr>>,
+    candidates: &[Candidate<'_>],
+    other: &ScanPlan,
+    values: &mut HashMap<usize, Option<Vec<Vec<u8>>>>,
+    count_all: bool,
+) -> SqlResult<Option<KeyLookup>> {
     let is_scan = matches!(other, ScanPlan::SeqScan { .. });
     // If this fails, `other` reports why.
-    let mut limit = estimate_cost(planning, schema, other).unwrap_or(0);
+    let mut limit = estimate_cost(planning, schema, other, count_all).unwrap_or(0);
     if is_scan {
         limit = limit.max(FEW_LOOKUPS);
     }
     let limit = limit.min(planning.max_lookup_cost);
-    let mut values: HashMap<usize, Option<Vec<Vec<u8>>>> = HashMap::new();
     let mut best: Option<KeyLookup> = None;
-    for (index, cols, known) in candidates {
+    for &(index, cols, known) in candidates {
         // Use the first `matched` columns, if that is cheaper than what is known so far.
         let mut consider = |keys: Vec<Vec<u8>>, matched: usize| {
             let max = best.as_ref().map_or(Some(limit), |b| b.cost.checked_sub(1));
             let whole_row_key = index.is_none() && matched == cols.len();
             if matched > 0
                 && let Some(max) = max
-                && let Some(cost) =
-                    lookup_cost(planning, &keys, index.is_none(), whole_row_key, max)?
+                && let Some(cost) = lookup_cost(
+                    planning,
+                    &keys,
+                    index.is_none(),
+                    whole_row_key,
+                    max,
+                    count_all,
+                )?
             {
                 best = Some(KeyLookup {
                     table: schema.name.clone(),
@@ -182,6 +256,7 @@ fn lookup_cost(
     primary_key: bool,
     whole_row_key: bool,
     max: u64,
+    count_all: bool,
 ) -> SqlResult<Option<u64>> {
     // An index entry only leads to the row.
     let (per_key, rows_per_lookup) = if primary_key {
@@ -197,7 +272,15 @@ fn lookup_cost(
             }
             planning.interrupt.tick()?;
             let end = next_prefix(key);
-            let rows = planning.view.kv_rough_size(Some(key), end.as_deref());
+            let far = if count_all {
+                // This many are too expensive.
+                (max - cost)
+                    .saturating_add(1)
+                    .saturating_mul(rows_per_lookup) as usize
+            } else {
+                FEW_PENDING_WRITES
+            };
+            let rows = rough_size(planning.view, Some(key), end.as_deref(), far);
             cost = cost.saturating_add(rows.unwrap_or(u64::MAX) / rows_per_lookup);
         }
     }
@@ -205,7 +288,12 @@ fn lookup_cost(
 }
 
 /// What `plan` costs, as a number of rows found by their key.
-fn estimate_cost(planning: &Planning<'_>, schema: &TableSchema, plan: &ScanPlan) -> SqlResult<u64> {
+fn estimate_cost(
+    planning: &Planning<'_>,
+    schema: &TableSchema,
+    plan: &ScanPlan,
+    count_all: bool,
+) -> SqlResult<u64> {
     let env = planning.env;
     let prefix_range = |p: Vec<u8>| {
         let end = next_prefix(&p);
@@ -238,7 +326,12 @@ fn estimate_cost(planning: &Planning<'_>, schema: &TableSchema, plan: &ScanPlan)
         // Unknown.
         _ => return Ok(FEW_LOOKUPS),
     };
-    let rows = (planning.view).kv_rough_size(start.as_deref(), end.as_deref())?;
+    let far = if count_all {
+        usize::MAX
+    } else {
+        FEW_PENDING_WRITES
+    };
+    let rows = rough_size(planning.view, start.as_deref(), end.as_deref(), far)?;
     Ok(rows / rows_per_lookup + 1)
 }
 
@@ -438,7 +531,7 @@ mod tests {
     use super::*;
     use crate::Session;
     use crate::ast::{SetExpr, Statement};
-    use crate::catalog::{KvView, load_table};
+    use crate::catalog::load_table;
     use crate::eval::RowEnv;
     use crate::executor::scan_table_candidates;
     use crate::interrupt::Interrupt;
