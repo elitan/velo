@@ -178,8 +178,13 @@ impl Session {
     /// For `pg_get_serial_sequence`.
     pub(super) fn serial_sequence(&self, table: &str, column: &str) -> SqlResult<Value> {
         let (schema, name) = parse_object_name(table)?;
-        let table = (self.resolve_table_cached(schema.as_deref(), &name)?)
-            .ok_or_else(|| SqlError::undefined_table(&name))?;
+        let Some(table) = self.resolve_table_cached(schema.as_deref(), &name)? else {
+            // Views have no sequences, but tools also ask for theirs.
+            return match self.find_view(schema.as_deref(), &name)? {
+                Some(_) => Ok(Value::Null),
+                None => Err(SqlError::undefined_table(&name)),
+            };
+        };
         let Some(c) = table.col_index(column) else {
             return Err(SqlError::undefined_column_of(&table.name, column));
         };
@@ -189,6 +194,17 @@ impl Session {
             Ok(sequence.map(SequenceSchema::qualified_name))
         })?;
         Ok(name.map_or(Value::Null, Value::Text))
+    }
+
+    /// For `pg_get_viewdef`, which takes an OID or a name.
+    pub(super) fn viewdef(&self, view: Option<&Value>) -> SqlResult<Value> {
+        let oid = match view {
+            None | Some(Value::Null) => return Ok(Value::Null),
+            Some(Value::Text(name)) => self.relation_oid(name)?,
+            Some(oid) => oid.as_i64()?.unwrap_or(0),
+        };
+        let definition = self.with_catalog(|c, v| c.viewdef(v, oid))?;
+        Ok(definition.map_or(Value::Null, Value::Text))
     }
 
     /// For `::regclass`: tables, indexes, views and sequences.
@@ -214,6 +230,9 @@ impl Session {
             ("pg_rewrite", 2618),
             ("pg_trigger", 2620),
             ("pg_extension", 3079),
+            ("pg_collation", 3456),
+            ("pg_event_trigger", 3466),
+            ("pg_publication", 6104),
         ];
         if schema.as_deref().is_none_or(|s| s == "pg_catalog")
             && let Some((_, oid)) = catalog.iter().find(|(n, _)| *n == name)

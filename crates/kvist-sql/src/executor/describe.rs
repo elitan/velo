@@ -61,6 +61,31 @@ fn known(columns: Columns) -> Vec<ColumnInfo> {
     columns.into_iter().map(known).collect()
 }
 
+/// A column that can be `NULL` and has nothing else to it.
+fn plain_column(data_type: DataType) -> ColumnDef {
+    ColumnDef {
+        name: String::new(),
+        data_type,
+        nullable: true,
+        primary_key: false,
+        unique: false,
+        auto_increment: false,
+        default_expr: None,
+        check_expr: None,
+        references: None,
+        numeric_precision: None,
+        numeric_scale: None,
+        type_display: None,
+        char_max_length: None,
+        generated_expr: None,
+        identity: None,
+        sequence_options: None,
+    }
+}
+
+/// Columns of a query that may be columns of a table, with the name they have in the query.
+type Sources = Vec<(String, Option<ColumnDef>)>;
+
 fn calls_function(expr: &Expr) -> bool {
     let mut found = matches!(expr, Expr::Function { .. });
     for_each_child(expr, &mut |e| found = found || calls_function(e));
@@ -391,7 +416,9 @@ impl<'a> Describer<'a> {
                 prefix: &self.session.db_prefix,
             };
             let database = &self.session.database;
-            if let Some(table) = resolve_virtual_table(&view, root, schema, name, database)? {
+            if let Some(table) =
+                resolve_virtual_table(&view, root, schema, name, database, &|_| Vec::new())?
+            {
                 // Clients also ask for catalog columns that only PostgreSQL has.
                 self.unsure();
                 let mut cache = self.session.virtual_columns.borrow_mut();
@@ -428,6 +455,133 @@ impl<'a> Describer<'a> {
             Ok((columns, None)) => columns,
             Err(_) => self.unsure(),
         }
+    }
+
+    /// For each output column of a query, the column of a table that it shows unchanged. Enums and the
+    /// limits of types are only known from there.
+    fn source_columns(&self, query: &Query) -> Vec<Option<ColumnDef>> {
+        self.sources(query).into_iter().map(|(_, c)| c).collect()
+    }
+
+    fn sources(&self, query: &Query) -> Sources {
+        let select = match &query.body {
+            // A `WITH` query can have the name of a table.
+            _ if !query.with.is_empty() || self.depth > MAX_VIEW_DEPTH => return Vec::new(),
+            SetExpr::Select(select) => select,
+            SetExpr::Query(query) => return self.nested().sources(query),
+            _ => return Vec::new(),
+        };
+        let mut tables: Vec<(Option<&str>, Sources)> = Vec::new();
+        for factor in select
+            .from
+            .iter()
+            .chain(select.joins.iter().map(|j| &j.right))
+        {
+            tables.push(self.factor_sources(factor));
+        }
+        let find = |table: Option<&str>, name: &str| {
+            let is_named = |t: &&(Option<&str>, Sources)| match (table, t.0) {
+                (None, _) => true,
+                (Some(table), Some(alias)) => alias.eq_ignore_ascii_case(table),
+                (Some(_), None) => false,
+            };
+            (tables.iter().filter(is_named))
+                .flat_map(|(_, columns)| columns)
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .and_then(|(_, column)| column.clone())
+        };
+        let merges = select.joins.iter().any(|j| !j.using.is_empty());
+        let mut out = Sources::new();
+        for item in &select.projection {
+            match item {
+                // Its columns are in another order.
+                SelectItem::Wildcard if merges => return Vec::new(),
+                SelectItem::Wildcard => {
+                    out.extend(
+                        tables
+                            .iter()
+                            .flat_map(|(_, columns)| columns.iter().cloned()),
+                    );
+                }
+                SelectItem::QualifiedWildcard(table) => {
+                    let named = tables.iter().filter(|(alias, _)| {
+                        alias.is_some_and(|alias| alias.eq_ignore_ascii_case(table))
+                    });
+                    out.extend(named.flat_map(|(_, columns)| columns.iter().cloned()));
+                }
+                SelectItem::Expr { expr, alias } => {
+                    let column = match expr {
+                        Expr::Identifier(name) => find(None, name),
+                        Expr::CompoundIdent(parts) => match &parts[..] {
+                            [.., table, name] => find(Some(table), name),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
+                    out.push((name, column));
+                }
+            }
+        }
+        out
+    }
+
+    /// The name of a table in `FROM`, and its columns.
+    fn factor_sources<'t>(&self, factor: &'t TableFactor) -> (Option<&'t str>, Sources) {
+        match factor {
+            TableFactor::Table {
+                schema,
+                name,
+                alias,
+                as_of: None,
+            } => {
+                let schema = schema.as_deref();
+                let columns = match self.session.resolve_table_cached(schema, name) {
+                    Ok(Some(table)) => (table.columns.iter())
+                        .map(|c| {
+                            let column = ColumnDef {
+                                type_display: c.type_display.clone(),
+                                numeric_precision: c.numeric_precision,
+                                numeric_scale: c.numeric_scale,
+                                char_max_length: c.char_max_length,
+                                ..plain_column(c.data_type.clone())
+                            };
+                            (c.name.clone(), Some(column))
+                        })
+                        .collect(),
+                    _ => match self.session.find_view(schema, name) {
+                        Ok(Some(view)) => {
+                            let types = self.nested().sources(&view.query);
+                            match types.is_empty() {
+                                true => self.unknown_sources(factor),
+                                false => types,
+                            }
+                        }
+                        _ => self.unknown_sources(factor),
+                    },
+                };
+                (Some(alias.as_deref().unwrap_or(name)), columns)
+            }
+            TableFactor::Subquery {
+                query,
+                alias: Some(alias),
+                col_aliases,
+                ..
+            } if col_aliases.is_empty() => {
+                let columns = self.nested().sources(query);
+                match columns.is_empty() {
+                    true => (Some(alias), self.unknown_sources(factor)),
+                    false => (Some(alias), columns),
+                }
+            }
+            _ => (None, self.unknown_sources(factor)),
+        }
+    }
+
+    /// The names of columns that are not followed to a table.
+    fn unknown_sources(&self, factor: &TableFactor) -> Sources {
+        let (names, _) = self.factor(factor, &Relation::default(), None);
+        names.into_iter().map(|(_, name)| (name, None)).collect()
     }
 
     /// The columns of `RETURNING`, which can also name those of the joined tables.
@@ -1027,6 +1181,42 @@ impl Session {
         describer.visit_query(q, None, &[]);
         let first = describer.problems.take().first;
         first.map_or(Ok(()), Err)
+    }
+
+    /// The columns of a view, as `pg_attribute` shows them.
+    pub(super) fn view_columns(&self, query: &Query) -> Vec<ColumnDef> {
+        let params = RefCell::default();
+        let mut describer = Describer::new(self, None);
+        describer.params = &params;
+        let columns = known(describer.query(query, None));
+        let sources = describer.source_columns(query);
+        // They can differ for queries that `source_columns` does not follow.
+        let mut sources = (sources.len() == columns.len()).then_some(sources);
+        (columns.into_iter().enumerate())
+            .map(|(i, column)| {
+                let source = sources.as_mut().and_then(|s| s[i].take());
+                let source = source.filter(|s| s.data_type == column.data_type);
+                ColumnDef {
+                    name: column.name,
+                    ..source.unwrap_or_else(|| plain_column(column.data_type))
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn find_view(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+    ) -> SqlResult<Option<ViewSchema>> {
+        self.with_view(|v| {
+            for s in self.schemas_of(schema) {
+                if let Some(view) = load_view_in_schema(v, &s, name)? {
+                    return Ok(Some(view));
+                }
+            }
+            Ok(None)
+        })
     }
 
     /// Check an expression that becomes part of a table, before rows need it. Returns the type of

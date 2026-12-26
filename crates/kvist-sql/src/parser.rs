@@ -580,16 +580,25 @@ fn join_group(first: TableFactor, joins: Vec<Join>) -> TableFactor {
 }
 
 fn select_all(first: TableFactor, joins: Vec<Join>) -> Query {
+    simple_select(vec![SelectItem::Wildcard], vec![first], joins, None)
+}
+
+fn simple_select(
+    projection: Vec<SelectItem>,
+    from: Vec<TableFactor>,
+    joins: Vec<Join>,
+    where_clause: Option<Expr>,
+) -> Query {
     Query {
         with: Vec::new(),
         recursive: false,
         body: SetExpr::Select(Box::new(SelectStmt {
             distinct: false,
             distinct_on: Vec::new(),
-            projection: vec![SelectItem::Wildcard],
-            from: vec![first],
+            projection,
+            from,
             joins,
-            where_clause: None,
+            where_clause,
             group_by: Vec::new(),
             having: None,
         })),
@@ -599,6 +608,83 @@ fn select_all(first: TableFactor, joins: Vec<Join>) -> Query {
         locking: None,
         id: QueryId::default(),
     }
+}
+
+/// Functions in `FROM` may use the columns of tables before them without `LATERAL`.
+fn imply_lateral(first: &TableFactor, joins: &mut [Join]) {
+    for i in 0..joins.len() {
+        let (before, rest) = joins.split_at_mut(i);
+        let join = &mut rest[0];
+        let on_the_right = matches!(join.join_type, JoinType::Right | JoinType::Full);
+        if on_the_right || !join.using.is_empty() {
+            continue;
+        }
+        // Columns of an outer query do not need it, and joins are faster without.
+        let mut uses_columns = false;
+        let mut look = |expr: &Expr| {
+            for_each_column(expr, &mut |table, _| {
+                uses_columns |= table.is_none_or(|t| {
+                    may_be_named(first, t) || before.iter().any(|j| may_be_named(&j.right, t))
+                });
+            });
+        };
+        match &mut join.right {
+            TableFactor::GenerateSeries {
+                start,
+                stop,
+                step,
+                lateral,
+                ..
+            } => {
+                look(start);
+                look(stop);
+                step.iter().for_each(&mut look);
+                *lateral |= uses_columns;
+            }
+            TableFactor::Unnest { exprs, lateral, .. } => {
+                exprs.iter().for_each(&mut look);
+                *lateral |= uses_columns;
+            }
+            TableFactor::Table { .. } | TableFactor::Subquery { .. } => {}
+        }
+    }
+}
+
+/// The columns of functions in `FROM` that never return rows: Kvist has no privileges and partitions.
+fn empty_set_columns(function: &str) -> Option<&'static [(&'static str, DataType)]> {
+    match function {
+        "aclexplode" => Some(&[
+            ("grantor", DataType::Int4),
+            ("grantee", DataType::Int4),
+            ("privilege_type", DataType::Text),
+            ("is_grantable", DataType::Bool),
+        ]),
+        "pg_partition_tree" => Some(&[
+            ("relid", DataType::Int4),
+            ("parentrelid", DataType::Int4),
+            ("isleaf", DataType::Bool),
+            ("level", DataType::Int4),
+        ]),
+        _ => None,
+    }
+}
+
+/// `SELECT NULL::type AS name, ... WHERE FALSE`
+fn select_no_rows(columns: &[(&str, DataType)]) -> Query {
+    let projection = (columns.iter())
+        .map(|(name, data_type)| SelectItem::Expr {
+            expr: Expr::Cast {
+                expr: Box::new(Expr::Literal(Value::Null)),
+                data_type: data_type.clone(),
+                numeric_precision: None,
+                numeric_scale: None,
+                type_name: None,
+            },
+            alias: Some((*name).into()),
+        })
+        .collect();
+    let never = Expr::Literal(Value::Bool(false));
+    simple_select(projection, Vec::new(), Vec::new(), Some(never))
 }
 
 impl Parser {
@@ -1287,18 +1373,24 @@ impl Parser {
             if method != IndexMethod::Gin || operator_classes.iter().all(String::is_empty) {
                 operator_classes.clear();
             }
-            // Consume optional INCLUDE (...) or WITH (...) parameters
-            while self.eat_kw("INCLUDE") || self.eat_kw("WITH") {
-                if self.eat(&Token::LParen) {
-                    let mut depth = 1;
-                    while depth > 0 && !self.at_eof() {
-                        match self.next() {
-                            Token::LParen => depth += 1,
-                            Token::RParen => depth -= 1,
-                            _ => {}
-                        }
-                    }
-                }
+            let mut include = self.parse_include()?;
+            // These are `gin` indexes here, which cannot have any.
+            if access_method.as_deref() == Some("gist") {
+                include.clear();
+            }
+            if !include.is_empty() && method != IndexMethod::BTree {
+                let name = access_method.as_deref().unwrap_or(match method {
+                    IndexMethod::Gin => "gin",
+                    IndexMethod::Bm25 => "bm25",
+                    _ => "hnsw",
+                });
+                return Err(SqlError::feature_not_supported(format!(
+                    "access method \"{name}\" does not support included columns"
+                )));
+            }
+            // Storage parameters
+            if self.eat_kw("WITH") {
+                self.skip_type_modifiers();
             }
             if self.eat_kw("TABLESPACE") {
                 let _ = self.parse_ident();
@@ -1314,6 +1406,7 @@ impl Parser {
                 table,
                 columns,
                 expressions,
+                include,
                 where_clause,
                 unique,
                 if_not_exists,
@@ -1486,16 +1579,16 @@ impl Parser {
         };
         if self.eat_kw("PRIMARY") {
             self.expect_kw("KEY")?;
-            let cols = self.parse_ident_list()?;
             Ok(TableConstraint::PrimaryKey {
                 name,
-                columns: cols,
+                columns: self.parse_ident_list()?,
+                include: self.parse_include()?,
             })
         } else if self.eat_kw("UNIQUE") {
-            let cols = self.parse_ident_list()?;
             Ok(TableConstraint::Unique {
                 name,
-                columns: cols,
+                columns: self.parse_ident_list()?,
+                include: self.parse_include()?,
             })
         } else if self.eat_kw("FOREIGN") {
             self.expect_kw("KEY")?;
@@ -1620,6 +1713,7 @@ impl Parser {
                     name => constraints.push(TableConstraint::PrimaryKey {
                         name,
                         columns: vec![col.name.clone()],
+                        include: Vec::new(),
                     }),
                 }
             } else if self.eat_kw("UNIQUE") {
@@ -1628,6 +1722,7 @@ impl Parser {
                     name => constraints.push(TableConstraint::Unique {
                         name,
                         columns: vec![col.name.clone()],
+                        include: Vec::new(),
                     }),
                 }
             } else if self.eat_kw("DEFAULT") {
@@ -1873,12 +1968,12 @@ impl Parser {
                 }
                 DataType::Vector(dim)
             }
-            "oid" | "regclass" | "regtype" | "regnamespace" => DataType::Int4,
-            other => {
+            "oid" | "regclass" | "regtype" | "regnamespace" | "regproc" => DataType::Int4,
+            _ => {
                 self.skip_type_modifiers();
                 type_display = Some(match type_schema {
-                    Some(schema) => format!("{}.{}", schema.to_ascii_lowercase(), other),
-                    None => other.to_string(),
+                    Some(schema) => format!("{}.{base_ident}", schema.to_ascii_lowercase()),
+                    None => base_ident.clone(),
                 });
                 DataType::Text
             }
@@ -1944,6 +2039,29 @@ impl Parser {
         } else {
             Ok(false)
         }
+    }
+
+    /// `[INCLUDE (column, ...)]`
+    fn parse_include(&mut self) -> SqlResult<Vec<String>> {
+        if !self.eat_kw("INCLUDE") {
+            return Ok(Vec::new());
+        }
+        self.expect(&Token::LParen)?;
+        let mut columns = Vec::new();
+        loop {
+            let is_call = matches!(self.peek_at(1), Token::LParen);
+            if is_call || matches!(self.peek(), Token::LParen) {
+                return Err(SqlError::feature_not_supported(
+                    "expressions are not supported in included columns",
+                ));
+            }
+            columns.push(self.parse_ident()?);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(columns)
     }
 
     fn parse_ident_list(&mut self) -> SqlResult<Vec<String>> {
@@ -3429,6 +3547,7 @@ impl Parser {
             };
             return Ok(TableFactor::Unnest {
                 exprs,
+                is_call: false,
                 with_ordinality,
                 alias,
                 col_aliases,
@@ -3459,7 +3578,16 @@ impl Parser {
             } else {
                 Vec::new()
             };
+            if let Some(columns) = empty_set_columns(&name) {
+                return Ok(TableFactor::Subquery {
+                    query: Box::new(select_no_rows(columns)),
+                    alias: alias.or(Some(name)),
+                    col_aliases,
+                    lateral,
+                });
+            }
             return Ok(TableFactor::Unnest {
+                is_call: true,
                 exprs: vec![Expr::Function {
                     name,
                     args,
@@ -3529,7 +3657,10 @@ impl Parser {
                 matches!(j.join_type, JoinType::Right | JoinType::Full) || !j.using.is_empty()
             });
             let (right, rest) = match is_group {
-                true => (join_group(table, own), Vec::new()),
+                true => {
+                    imply_lateral(&table, &mut own);
+                    (join_group(table, own), Vec::new())
+                }
                 false => (table, own),
             };
             joins.push(Join {
@@ -3540,6 +3671,7 @@ impl Parser {
             });
             joins.extend(rest);
         }
+        imply_lateral(&first, &mut joins);
         Ok((first, joins))
     }
 

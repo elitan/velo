@@ -1134,6 +1134,17 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }
             Ok(Value::Text(out))
         }
+        "format" => {
+            let values = args
+                .iter()
+                .map(|a| eval_expr(a, env))
+                .collect::<SqlResult<Vec<_>>>()?;
+            format_text(&values)
+        }
+        "quote_literal" | "quote_nullable" => {
+            let value = eval_arg(args, 0, env)?;
+            Ok(quote_value(&value, fname == "quote_nullable"))
+        }
         "concat_ws" => {
             let sep = eval_arg(args, 0, env)?;
             if sep.is_null() {
@@ -1372,7 +1383,12 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }
             Ok(Value::Text(pg_quote_ident(&v.to_pg_text())))
         }
-        "obj_description" | "col_description" | "shobj_description" => Ok(Value::Null),
+        "obj_description" => {
+            let oid = eval_arg(args, 0, env)?;
+            let catalog = args.get(1).map_or(Ok(Value::Null), |c| eval_expr(c, env))?;
+            object_comment(&oid, &catalog)
+        }
+        "col_description" | "shobj_description" => Ok(Value::Null),
         "format_type" => {
             let type_oid = eval_arg(args, 0, env)?.as_i64()?.unwrap_or(25) as i32;
             let typmod = if args.len() >= 2 {
@@ -1407,7 +1423,12 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             let v = eval_arg(args, 0, env)?;
             Ok(v)
         }
-        "pg_get_triggerdef" | "pg_get_statisticsobjdef_columns" => Ok(Value::Null),
+        // Kvist has no triggers, rules, partitions and privileges.
+        "pg_get_triggerdef"
+        | "pg_get_statisticsobjdef_columns"
+        | "pg_get_ruledef"
+        | "pg_get_partkeydef"
+        | "acldefault" => Ok(Value::Null),
         "pg_relation_is_publishable" => Ok(Value::Bool(false)),
         "array_upper" | "array_lower" | "array_length" => {
             let v = eval_arg(args, 0, env)?;
@@ -2027,6 +2048,121 @@ fn like_escape(pattern: &str, escape: &str) -> SqlResult<String> {
 }
 
 /// Quote a PostgreSQL identifier when it contains uppercase/special characters or is a reserved keyword.
+/// Only extensions have comments: `COMMENT ON` stores nothing.
+#[inline(never)]
+fn object_comment(oid: &Value, catalog: &Value) -> SqlResult<Value> {
+    let oid = oid.as_i64()?;
+    let extension = (crate::extensions::AVAILABLE.iter())
+        .find(|e| Some(e.oid) == oid)
+        .filter(|_| matches!(catalog, Value::Text(c) if c == "pg_extension"));
+    Ok(extension.map_or(Value::Null, |e| Value::Text(e.comment.into())))
+}
+
+#[inline(never)]
+fn quote_value(value: &Value, or_null: bool) -> Value {
+    match value.is_null() && !or_null {
+        true => Value::Null,
+        false => Value::Text(quote_nullable(value)),
+    }
+}
+
+fn quote_nullable(value: &Value) -> String {
+    if value.is_null() {
+        return "NULL".into();
+    }
+    let text = value.to_pg_text().replace('\'', "''");
+    match text.contains('\\') {
+        true => format!("E'{}'", text.replace('\\', "\\\\")),
+        false => format!("'{text}'"),
+    }
+}
+
+/// `format(text, ...)` with `%s`, `%I`, `%L` and `%%`, positions as in `%2$s`, and widths.
+#[inline(never)]
+fn format_text(args: &[Value]) -> SqlResult<Value> {
+    // As for `varchar(n)`. PostgreSQL ends at its limit of 1 GB.
+    const MAX_WIDTH: usize = 10_485_760;
+    let error = |message: &str| SqlError::Pg {
+        code: "22023",
+        message: message.into(),
+    };
+    let Some(Value::Text(template)) = args.first() else {
+        return Ok(Value::Null);
+    };
+    let mut out = String::new();
+    let mut rest = template.as_str();
+    let mut next = 1;
+    while let Some((text, spec)) = rest.split_once('%') {
+        out.push_str(text);
+        if let Some(after) = spec.strip_prefix('%') {
+            out.push('%');
+            rest = after;
+            continue;
+        }
+        let (mut number, mut spec) = leading_number(spec);
+        if let (Some(position), Some(after)) = (number, spec.strip_prefix('$')) {
+            if position == 0 {
+                return Err(error(
+                    "format specifies argument 0, but arguments are numbered from 1",
+                ));
+            }
+            next = position;
+            (number, spec) = (None, after);
+        }
+        let mut left = false;
+        while let Some(after) = spec.strip_prefix('-').filter(|_| number.is_none()) {
+            (left, spec) = (true, after);
+        }
+        if number.is_none() {
+            (number, spec) = leading_number(spec);
+        }
+        let Some(kind) = spec.chars().next() else {
+            return Err(error("unterminated format() type specifier"));
+        };
+        if !matches!(kind, 's' | 'I' | 'L') {
+            return Err(error(&format!(
+                "unrecognized format() type specifier \"{kind}\""
+            )));
+        }
+        let value = (args.get(next)).ok_or_else(|| error("too few arguments for format()"))?;
+        next += 1;
+        let text = match kind {
+            'L' => quote_nullable(value),
+            'I' if value.is_null() => {
+                return Err(SqlError::Pg {
+                    code: "22004",
+                    message: "null values cannot be formatted as an SQL identifier".into(),
+                });
+            }
+            'I' => pg_quote_ident(&value.to_pg_text()),
+            _ if value.is_null() => String::new(),
+            _ => value.to_pg_text(),
+        };
+        let width = number.unwrap_or(0);
+        if width > MAX_WIDTH {
+            return Err(SqlError::Pg {
+                code: "54000",
+                message: format!("the width in format() cannot exceed {MAX_WIDTH}"),
+            });
+        }
+        let padding = " ".repeat(width.saturating_sub(text.chars().count()));
+        match left {
+            true => out.extend([&*text, &*padding]),
+            false => out.extend([&*padding, &*text]),
+        }
+        rest = &spec[1..];
+    }
+    out.push_str(rest);
+    Ok(Value::Text(out))
+}
+
+/// The number that a text starts with, and the rest.
+fn leading_number(text: &str) -> (Option<usize>, &str) {
+    let end = (text.find(|c: char| !c.is_ascii_digit())).unwrap_or(text.len());
+    let number = (end > 0).then(|| text[..end].parse().unwrap_or(usize::MAX));
+    (number, &text[end..])
+}
+
 pub(crate) fn pg_quote_ident(s: &str) -> String {
     let simple = !s.is_empty()
         && s.bytes().enumerate().all(|(i, b)| {
@@ -2168,6 +2304,14 @@ pub(crate) fn is_pg_zero_based_vector_expr(expr: Option<&Expr>) -> bool {
 
 /// `a + b` for `(a + b)`, but `(a) + (b)` stays as it is.
 fn without_outer_parens(sql: String) -> String {
+    match has_outer_parens(&sql) {
+        true => sql[1..sql.len() - 1].to_string(),
+        false => sql,
+    }
+}
+
+/// Whether one pair of parentheses goes around all of it.
+pub(crate) fn has_outer_parens(sql: &str) -> bool {
     let mut depth = 0;
     let mut quote = None;
     for (i, c) in sql.char_indices() {
@@ -2180,13 +2324,10 @@ fn without_outer_parens(sql: String) -> String {
             _ => {}
         }
         if depth == 0 && i + 1 < sql.len() {
-            return sql;
+            return false;
         }
     }
-    match sql.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-        Some(inner) => inner.to_string(),
-        None => sql,
-    }
+    sql.starts_with('(') && sql.ends_with(')')
 }
 
 /// The position of a label, or the other way around. Arrays keep their form.

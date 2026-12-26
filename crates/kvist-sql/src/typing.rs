@@ -434,6 +434,12 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         "string_to_array" | "current_schemas" => T::Array(Box::new(T::Text)),
         "string_agg"
         | "concat"
+        | "format"
+        | "quote_literal"
+        | "quote_nullable"
+        | "acldefault"
+        | "pg_get_ruledef"
+        | "pg_get_partkeydef"
         | "concat_ws"
         | "lower"
         | "upper"
@@ -461,6 +467,12 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "current_setting"
         | "set_config"
         | "format_type"
+        | "pg_get_indexdef"
+        | "pg_get_constraintdef"
+        | "pg_get_viewdef"
+        | "pg_get_expr"
+        | "obj_description"
+        | "col_description"
         | "quote_ident" => T::Text,
         _ => return result_type(name).or_else(|| crate::extensions::result_type(name)),
     })

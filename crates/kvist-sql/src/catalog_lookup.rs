@@ -1,16 +1,19 @@
 //! Catalog lookups by oid or name for SQL functions that run once per row.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
+use crate::ast::ColumnDef;
 use crate::catalog::{
-    EnumSchema, KvView, SequenceSchema, TableSchema, format_expr_sql, list_enums, list_sequences,
+    EnumSchema, KvView, SequenceSchema, TableSchema, ViewSchema, list_enums, list_sequences,
     list_tables, list_views,
 };
+use crate::deparse::format_view_sql;
 use crate::error::SqlResult;
+use crate::eval::pg_quote_ident;
 use crate::pg_catalog::{
-    format_index_def, format_pk_index_def, pk_index_oid, resolve_all_constraints, sec_index_oid,
-    table_oid, view_oid,
+    format_index_def, format_index_expr, format_pk_index_def, pk_index_oid,
+    resolve_all_constraints, sec_index_oid, table_oid, view_oid,
 };
 
 /// The decoded catalog behind `pg_get_indexdef`, `regclass` and similar functions, which are called
@@ -21,6 +24,9 @@ pub(crate) struct CatalogLookup {
     relations: OnceLock<Relations>,
     sequences: OnceLock<Vec<SequenceSchema>>,
     enums: OnceLock<Vec<EnumSchema>>,
+    views: OnceLock<Vec<ViewSchema>>,
+    /// By schema and name of the view.
+    view_columns: Mutex<HashMap<(String, String), Vec<ColumnDef>>>,
     constraint_defs: OnceLock<HashMap<i64, String>>,
 }
 
@@ -83,6 +89,36 @@ impl CatalogLookup {
         Ok(get_or_load(&self.sequences, || list_sequences(view))?)
     }
 
+    fn views(&self, view: &dyn KvView) -> SqlResult<&[ViewSchema]> {
+        Ok(get_or_load(&self.views, || list_views(view))?)
+    }
+
+    /// The columns of a view, which take a look at its whole query to find.
+    pub(crate) fn view_columns(
+        &self,
+        view: &ViewSchema,
+        find: impl FnOnce() -> Vec<ColumnDef>,
+    ) -> Vec<ColumnDef> {
+        let known = || (self.view_columns.lock()).unwrap_or_else(PoisonError::into_inner);
+        let key = (view.schema.clone(), view.name.clone());
+        if let Some(columns) = known().get(&key) {
+            return columns.clone();
+        }
+        let columns = find();
+        known().insert(key, columns.clone());
+        columns
+    }
+
+    /// Look up `pg_get_viewdef(oid)`.
+    pub(crate) fn viewdef(&self, view: &dyn KvView, oid: i64) -> SqlResult<Option<String>> {
+        // The position of a view gives its oid.
+        let Ok(position) = usize::try_from(oid - view_oid(0)) else {
+            return Ok(None);
+        };
+        let found = self.views(view)?.get(position);
+        Ok(found.map(|v| format_view_sql(&v.query)))
+    }
+
     fn relations(&self, view: &dyn KvView) -> SqlResult<&Relations> {
         get_or_load(&self.relations, || {
             let mut all = Relations::default();
@@ -96,7 +132,7 @@ impl CatalogLookup {
                     all.add(sec_index_oid(t.id, i.id), &t.schema, &i.name);
                 }
             }
-            for (i, v) in list_views(view)?.iter().enumerate() {
+            for (i, v) in self.views(view)?.iter().enumerate() {
                 all.add(view_oid(i), &v.schema, &v.name);
             }
             for s in self.sequences(view)? {
@@ -159,16 +195,21 @@ impl CatalogLookup {
             return Ok(None);
         };
         let t = &all.tables[ti];
-        let column = |ci: &usize| t.columns.get(*ci).map(|c| c.name.clone());
+        let column = |ci: &usize| t.columns.get(*ci).map(|c| pg_quote_ident(&c.name));
+        let included = |pos: usize, key: usize, include: &[String]| {
+            include
+                .get(pos.checked_sub(key)?)
+                .map(|c| pg_quote_ident(c))
+        };
         let pos = colno.map(|n| n.saturating_sub(1));
         Ok(match (ii.map(|ii| &t.indexes[ii]), pos) {
             (None, None) => Some(format_pk_index_def(t)),
-            (None, Some(pos)) => t.primary_key.get(pos).and_then(column),
+            (None, Some(pos)) => (t.primary_key.get(pos).and_then(column))
+                .or_else(|| included(pos, t.primary_key.len(), &t.pk_include)),
             (Some(idx), None) => Some(format_index_def(t, idx)),
-            (Some(idx), Some(pos)) if !idx.expressions.is_empty() => {
-                idx.expressions.get(pos).map(format_expr_sql)
-            }
-            (Some(idx), Some(pos)) => idx.columns.get(pos).and_then(column),
+            (Some(idx), Some(pos)) => (idx.expressions.get(pos).map(format_index_expr))
+                .or_else(|| idx.columns.get(pos).and_then(column))
+                .or_else(|| included(pos, idx.key_len(), &idx.include_columns)),
         })
     }
 

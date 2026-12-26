@@ -254,7 +254,6 @@ async fn imports_a_real_dump() {
         .collect();
     let expected = [
         "ALTER ... OWNER TO",
-        "CREATE EXTENSION",
         "COMMENT ON EXTENSION",
         "ALTER DEFAULT PRIVILEGES",
     ];
@@ -262,6 +261,10 @@ async fn imports_a_real_dump() {
 
     for (sql, expected) in [
         ("SELECT count(*) FROM billing.orders", &["20"][..]),
+        (
+            "SELECT extname FROM pg_extension ORDER BY 1",
+            &["pgcrypto", "plpgsql"],
+        ),
         ("SELECT sum(dbl)::text FROM billing.orders", &["420.00"]),
         (
             "SELECT name FROM users ORDER BY id",
@@ -333,6 +336,47 @@ async fn imports_a_real_dump() {
     let args = ["import", DUMP, "--strict", "--branch", "strict"];
     let e = failed(&project.run(&repo, &args));
     assert!(e.contains("pg_dump.sql:5: "), "{e}");
+}
+
+/// Such dumps have extensions that Kvist does not know, and can leave out the schema of the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imports_the_extensions_of_a_hosted_database() {
+    let project = Project::new("import-extensions");
+    let script = project.files.path().join("dump.sql");
+    let sql = r#"BEGIN;
+CREATE EXTENSION IF NOT EXISTS "pg_stat_statements" WITH SCHEMA "extensions";
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA "extensions";
+CREATE EXTENSION IF NOT EXISTS vector;
+COMMENT ON EXTENSION vector IS 'x';
+CREATE TABLE docs (id INT PRIMARY KEY, v VECTOR(3), t TEXT);
+CREATE UNIQUE INDEX docs_t ON docs USING btree (t) INCLUDE (id);
+COMMIT;
+"#;
+    std::fs::write(&script, sql).unwrap();
+    let script = script.to_str().unwrap();
+    let done = project.json(
+        project.files.path(),
+        &["import", script, "--branch", "main"],
+    );
+    assert_eq!(done["warnings"].as_array().unwrap().len(), 2, "{done}");
+    let url = project.server.branch(&["url", "main"]);
+    for (sql, expected) in [
+        (
+            "SELECT extname || ' ' || nspname FROM pg_extension e
+             JOIN pg_namespace n ON n.oid = e.extnamespace ORDER BY 1",
+            &[
+                "plpgsql pg_catalog",
+                "uuid-ossp extensions",
+                "vector public",
+            ][..],
+        ),
+        (
+            "SELECT pg_get_indexdef('docs_t'::regclass)",
+            &["CREATE UNIQUE INDEX docs_t ON public.docs USING btree (t) INCLUDE (id)"],
+        ),
+    ] {
+        assert_eq!(rows(&url, sql).await, expected, "{sql}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

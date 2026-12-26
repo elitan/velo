@@ -234,7 +234,7 @@ fn catalog_functions_follow_the_search_path() {
     // A view hides the tables of later schemas.
     run(&mut s, "SET search_path = three, one");
     assert_eq!(q(&mut s, names), "three.x;three.x;one.x;x");
-    assert_eq!(code(&mut s, serial), "42P01");
+    assert_eq!(q(&mut s, serial), "NULL;NULL");
 }
 
 /// Only the first row of these reads the catalog, and that must be enough for a live query.

@@ -2,17 +2,20 @@
 //! `psql` (`\d`, `\d+`, `\dt`, `\di`, `\dn`, `\l`, `\dv`), `tokio-postgres`, `sqlx`,
 //! Prisma, Drizzle, and Kysely introspect KvistDB seamlessly.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use kvist_store::{SequenceState, next_prefix};
 
-use crate::ast::{ForeignKeyAction, Identity};
+use crate::ast::{ColumnDef, Expr, ForeignKeyAction, Identity};
 use crate::catalog::{
-    ColumnInfo, KvView, SequenceSchema, TableSchema, encode_numeric_typmod, format_expr_sql,
-    is_trigram_class, list_databases, list_enums, list_schemas, list_sequences, list_tables,
-    list_views, row_prefix, schema_oid,
+    ColumnInfo, EnumSchema, KvView, SequenceSchema, TableSchema, ViewSchema, collect_column_names,
+    encode_numeric_typmod, format_expr_sql, is_trigram_class, list_databases, list_enums,
+    list_schemas, list_sequences, list_tables, list_views, row_prefix, schema_oid,
 };
+use crate::deparse::{format_view_sql, quoted_list, relation_name};
 use crate::error::SqlResult;
+use crate::eval::{has_outer_parens, pg_quote_ident};
 use crate::executor::for_each_sequence_name;
 use crate::extensions::{self, list_extensions};
 use crate::types::{DataType, Value};
@@ -59,7 +62,12 @@ pub fn pk_index_oid(table_id: u32) -> i64 {
 /// Deterministic OID for a secondary/unique index on a table.
 #[inline]
 pub fn sec_index_oid(table_id: u32, index_id: u32) -> i64 {
-    32768 + (table_id as i64) * 100 + index_id as i64
+    match index_id {
+        // Those of `CREATE TABLE` count from 1 in every table.
+        0..100 => 32768 + i64::from(table_id) * 100 + i64::from(index_id),
+        // Others are unique in the database, but would run into those of the next tables.
+        _ => 1_000_000_000 + i64::from(index_id),
+    }
 }
 
 /// Deterministic OID for a view (`24576 + idx`).
@@ -72,6 +80,118 @@ pub fn view_oid(idx: usize) -> i64 {
 #[inline]
 pub fn enum_type_oid(idx: usize) -> i64 {
     500_000 + idx as i64
+}
+
+/// Deterministic OID for the array type of a user enum.
+#[inline]
+pub fn enum_array_type_oid(idx: usize) -> i64 {
+    700_000 + idx as i64
+}
+
+/// `vector` and `vector[]`, which come with an extension.
+pub(crate) const VECTOR_OID: i64 = 14_130;
+pub(crate) const VECTOR_ARRAY_OID: i64 = 14_131;
+
+/// The built-in types: OID, name, length, category, element type and array type. The array types
+/// follow from these.
+const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 30] = [
+    (16, "bool", 1, "B", 0, 1000),
+    (17, "bytea", -1, "U", 0, 1001),
+    (18, "char", 1, "S", 0, 1002),
+    (19, "name", 64, "S", 18, 1003),
+    (20, "int8", 8, "N", 0, 1016),
+    (21, "int2", 2, "N", 0, 1005),
+    (22, "int2vector", -1, "A", 21, 1006),
+    (23, "int4", 4, "N", 0, 1007),
+    (25, "text", -1, "S", 0, 1009),
+    (26, "oid", 4, "N", 0, 1028),
+    (30, "oidvector", -1, "A", 26, 1013),
+    (114, "json", -1, "U", 0, 199),
+    (700, "float4", 4, "N", 0, 1021),
+    (701, "float8", 8, "N", 0, 1022),
+    (1042, "bpchar", -1, "S", 0, 1014),
+    (1043, "varchar", -1, "S", 0, 1015),
+    (1082, "date", 4, "D", 0, 1182),
+    (1083, "time", 8, "D", 0, 1183),
+    (1114, "timestamp", 8, "D", 0, 1115),
+    (1184, "timestamptz", 8, "D", 0, 1185),
+    (1186, "interval", 16, "T", 0, 1187),
+    (1266, "timetz", 12, "D", 0, 1270),
+    (1700, "numeric", -1, "N", 0, 1231),
+    (2205, "regclass", 4, "N", 0, 2210),
+    (2206, "regtype", 4, "N", 0, 2211),
+    (2950, "uuid", 16, "U", 0, 2951),
+    (3614, "tsvector", -1, "U", 0, 3643),
+    (3615, "tsquery", -1, "U", 0, 3645),
+    (3802, "jsonb", -1, "U", 0, 3807),
+    (4089, "regnamespace", 4, "N", 0, 4090),
+];
+
+/// The position of the enum that a column has as its type. A name without a schema is in `public`.
+fn enum_of_column(c: &ColumnDef, enums: &[EnumSchema]) -> Option<usize> {
+    let display = c.type_display.as_deref()?;
+    let (schema, name) = display.split_once('.').unwrap_or(("public", display));
+    enums
+        .iter()
+        .position(|e| e.schema.eq_ignore_ascii_case(schema) && e.name.eq_ignore_ascii_case(name))
+}
+
+/// `atttypid` and `atttypmod` of a column.
+fn column_type(c: &ColumnDef, enums: &[EnumSchema]) -> (i64, i64) {
+    let (is_array, item) = match &c.data_type {
+        DataType::Array(item) => (true, &**item),
+        scalar => (false, scalar),
+    };
+    let pick = |scalar: i64, array: i64| if is_array { array } else { scalar };
+    if let Some(i) = enum_of_column(c, enums) {
+        return (pick(enum_type_oid(i), enum_array_type_oid(i)), -1);
+    }
+    match (item, c.char_max_length) {
+        (DataType::Text, Some(n)) => (pick(1043, 1015), i64::from(n) + 4),
+        (DataType::Vector(size), _) => {
+            let typmod = if *size == 0 { -1 } else { *size as i64 };
+            (pick(VECTOR_OID, VECTOR_ARRAY_OID), typmod)
+        }
+        (DataType::Numeric, _) => {
+            let typmod = encode_numeric_typmod(c.numeric_precision, c.numeric_scale);
+            (c.data_type.pg_oid().into(), typmod.into())
+        }
+        _ => (c.data_type.pg_oid().into(), -1),
+    }
+}
+
+/// The columns of a view. Those that show a column of a table as it is have its full type.
+pub type ViewColumns<'a> = &'a dyn Fn(&ViewSchema) -> Vec<ColumnDef>;
+
+/// A table or view with its columns.
+struct Relation<'a> {
+    oid: i64,
+    schema: &'a str,
+    name: &'a str,
+    columns: Cow<'a, [ColumnDef]>,
+    table: Option<&'a TableSchema>,
+}
+
+fn relations_with_columns<'a>(
+    tables: &'a [TableSchema],
+    views: &'a [ViewSchema],
+    view_columns: ViewColumns<'_>,
+) -> Vec<Relation<'a>> {
+    let tables = tables.iter().map(|t| Relation {
+        oid: table_oid(t.id),
+        schema: &t.schema,
+        name: &t.name,
+        columns: Cow::Borrowed(&t.columns),
+        table: Some(t),
+    });
+    let views = views.iter().enumerate().map(|(i, v)| Relation {
+        oid: view_oid(i),
+        schema: &v.schema,
+        name: &v.name,
+        columns: Cow::Owned(view_columns(v)),
+        table: None,
+    });
+    tables.chain(views).collect()
 }
 
 /// Standard PostgreSQL default btree `pg_opclass.oid` for a column's data type.
@@ -171,36 +291,298 @@ fn extension_schema<V: KvView + ?Sized>(
     Ok(is_used.then(|| "public".into()))
 }
 
+/// An index of a table. The primary key has one too, which is not in `TableSchema::indexes`.
+struct TableIndex<'a> {
+    table: &'a TableSchema,
+    oid: i64,
+    name: String,
+    /// `None` for the primary key.
+    index: Option<&'a crate::catalog::IndexSchema>,
+}
+
+fn indexes_of(table: &TableSchema) -> impl Iterator<Item = TableIndex<'_>> {
+    let primary = (!table.primary_key.is_empty()).then(|| TableIndex {
+        table,
+        oid: pk_index_oid(table.id),
+        name: table.primary_key_constraint_name(),
+        index: None,
+    });
+    let others = table.indexes.iter().map(move |idx| TableIndex {
+        table,
+        oid: sec_index_oid(table.id, idx.id),
+        name: idx.name.clone(),
+        index: Some(idx),
+    });
+    primary.into_iter().chain(others)
+}
+
+impl TableIndex<'_> {
+    /// The columns of the key by position, `None` for expressions.
+    fn key(&self) -> Vec<Option<usize>> {
+        match self.index {
+            Some(idx) if idx.is_expression_index() => (idx.expressions.iter())
+                .map(|e| match e {
+                    Expr::Identifier(name) => self.table.col_index(name),
+                    _ => None,
+                })
+                .collect(),
+            Some(idx) => idx.columns.iter().copied().map(Some).collect(),
+            None => self.table.primary_key.iter().copied().map(Some).collect(),
+        }
+    }
+
+    fn include(&self) -> &[String] {
+        (self.index).map_or(&self.table.pk_include, |idx| &idx.include_columns)
+    }
+
+    fn definition(&self) -> String {
+        match self.index {
+            Some(idx) => format_index_def(self.table, idx),
+            None => format_pk_index_def(self.table),
+        }
+    }
+
+    /// The row of `pg_index`.
+    fn catalog_row(&self) -> Vec<Value> {
+        let (t, key) = (self.table, self.key());
+        let class = |(i, c): (usize, &Option<usize>)| {
+            let special = self.index.and_then(|idx| extension_class_oid(idx, i));
+            let data_type = c.map_or(&DataType::Text, |c| &t.columns[c].data_type);
+            Value::Int64(special.unwrap_or_else(|| default_btree_opclass_oid(data_type)))
+        };
+        let included = self.include().iter().map(|name| t.col_index(name));
+        let attnums = (key.iter().copied().chain(included))
+            .map(|c| Value::Int64(c.map_or(0, |c| c as i64 + 1)))
+            .collect::<Vec<_>>();
+        let expressions: Vec<String> = (self.index.iter().flat_map(|idx| &idx.expressions))
+            .filter(|e| !matches!(e, Expr::Identifier(_)))
+            .map(format_expr_sql)
+            .collect();
+        let predicate = self.index.and_then(|idx| idx.where_clause.as_ref());
+        let zeros = || Value::Array(vec![Value::Int64(0); key.len()]);
+        vec![
+            Value::Int64(self.oid),
+            Value::Int64(table_oid(t.id)),
+            Value::Int64(attnums.len() as i64),
+            Value::Int64(key.len() as i64),
+            Value::Bool(self.index.is_none_or(|idx| idx.unique)),
+            Value::Bool(false),
+            Value::Bool(self.index.is_none()),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Array(attnums),
+            // These are only about the key.
+            zeros(),
+            Value::Array(key.iter().enumerate().map(class).collect()),
+            zeros(),
+            match expressions.is_empty() {
+                true => Value::Null,
+                false => Value::Text(expressions.join(", ")),
+            },
+            predicate.map_or(Value::Null, |p| Value::Text(format_expr_sql(p))),
+        ]
+    }
+}
+
+/// What differs between the rows of `pg_class`.
+struct ClassRow<'a> {
+    oid: i64,
+    name: &'a str,
+    namespace: i64,
+    kind: &'static str,
+    /// The type of its rows in `pg_type`.
+    row_type: i64,
+    access_method: i64,
+    row_estimate: f64,
+    columns: usize,
+    checks: usize,
+    has_index: bool,
+    has_triggers: bool,
+}
+
+impl<'a> ClassRow<'a> {
+    fn new(oid: i64, name: &'a str, namespace: i64, kind: &'static str) -> Self {
+        Self {
+            oid,
+            name,
+            namespace,
+            kind,
+            row_type: 0,
+            access_method: 0,
+            row_estimate: 0.0,
+            columns: 0,
+            checks: 0,
+            has_index: false,
+            has_triggers: false,
+        }
+    }
+
+    fn into_row(self) -> Vec<Value> {
+        let is_table = self.kind == "r";
+        let is_view = self.kind == "v";
+        vec![
+            Value::Int64(self.oid),
+            Value::Text(self.name.to_string()),
+            Value::Int64(self.namespace),
+            Value::Int64(self.row_type),
+            Value::Int64(0),
+            Value::Int64(10),
+            Value::Int64(self.access_method),
+            Value::Int64(if is_view { 0 } else { self.oid }),
+            Value::Int64(0),
+            Value::Int64(if is_view { 0 } else { 1 }),
+            Value::Float64(self.row_estimate),
+            Value::Int64(0),
+            Value::Int64(0),
+            Value::Bool(self.has_index),
+            Value::Bool(false),
+            Value::Text("p".into()),
+            Value::Text(self.kind.into()),
+            Value::Int64(self.columns as i64),
+            Value::Int64(self.checks as i64),
+            // The query of a view is a rule.
+            Value::Bool(is_view),
+            Value::Bool(self.has_triggers),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Text(if is_table { "d" } else { "n" }.into()),
+            Value::Bool(false),
+            Value::Int64(0),
+            Value::Int64(is_table.into()),
+            Value::Int64(is_table.into()),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]
+    }
+}
+
+/// What differs between the rows of `pg_type`.
+struct TypeRow<'a> {
+    oid: i64,
+    name: &'a str,
+    length: i64,
+    kind: &'static str,
+    category: &'static str,
+    element: i64,
+    array: i64,
+    collation: i64,
+    /// The table or view whose rows have this type.
+    relation: i64,
+}
+
+impl<'a> TypeRow<'a> {
+    fn new(oid: i64, name: &'a str) -> Self {
+        Self {
+            oid,
+            name,
+            length: -1,
+            kind: "b",
+            category: "U",
+            element: 0,
+            array: 0,
+            collation: 0,
+            relation: 0,
+        }
+    }
+
+    fn array_of(element: &TypeRow<'_>, name: &'a str) -> Self {
+        Self {
+            category: "A",
+            element: element.oid,
+            collation: element.collation,
+            ..Self::new(element.array, name)
+        }
+    }
+
+    fn into_row(self, namespace: i64) -> Vec<Value> {
+        vec![
+            Value::Int64(self.oid),
+            Value::Text(self.name.to_string()),
+            Value::Int64(namespace),
+            Value::Int64(self.length),
+            Value::Text(self.kind.into()),
+            Value::Text(self.category.into()),
+            Value::Text(",".into()),
+            Value::Int64(self.element),
+            Value::Int64(self.array),
+            Value::Int64(0),
+            Value::Int64(-1),
+            Value::Bool(false),
+            Value::Null,
+            Value::Int64(self.collation),
+            Value::Bool(true),
+            Value::Int64(0),
+            Value::Int64(10),
+            Value::Int64(self.relation),
+            Value::Null,
+        ]
+    }
+}
+
+/// `(a, b)`, for the columns at these positions.
+fn column_list(t: &TableSchema, columns: &[usize]) -> String {
+    let names: Vec<&str> = (columns.iter())
+        .filter_map(|&c| t.columns.get(c).map(|c| c.name.as_str()))
+        .collect();
+    format!("({})", quoted_list(&names))
+}
+
+fn include_clause(columns: &[String]) -> String {
+    match columns {
+        [] => String::new(),
+        columns => format!(" INCLUDE ({})", quoted_list(columns)),
+    }
+}
+
 /// Build standard `CREATE [UNIQUE] INDEX ...` definition for `pg_get_indexdef(oid)` / `pg_indexes`.
+/// All but calls of functions need parentheses in `CREATE INDEX`.
+pub(crate) fn format_index_expr(expr: &Expr) -> String {
+    let sql = format_expr_sql(expr);
+    let is_call = matches!(expr, Expr::Function { name, .. } if !name.starts_with("__kvist_"));
+    match is_call || matches!(expr, Expr::Identifier(_)) || has_outer_parens(&sql) {
+        true => sql,
+        false => format!("({sql})"),
+    }
+}
+
 pub fn format_index_def(t: &TableSchema, idx: &crate::catalog::IndexSchema) -> String {
     let unique = if idx.unique { "UNIQUE " } else { "" };
-    let method = idx.method_name();
-    let items: Vec<String> = if !idx.expressions.is_empty() {
-        idx.expressions.iter().map(format_expr_sql).collect()
+    let mut items: Vec<String> = if idx.is_expression_index() {
+        idx.expressions.iter().map(format_index_expr).collect()
     } else {
-        idx.columns
-            .iter()
-            .filter_map(|&ci| t.columns.get(ci).map(|c| c.name.clone()))
-            .map(|name| match (idx.method, idx.metric) {
-                (crate::ast::IndexMethod::Hnsw, metric) if metric != Default::default() => {
-                    format!("{name} {}", metric.operator_class())
-                }
-                _ => name,
-            })
+        (idx.columns.iter())
+            .filter_map(|&c| t.columns.get(c).map(|c| pg_quote_ident(&c.name)))
             .collect()
     };
-    let items: Vec<String> = (items.into_iter().enumerate())
-        .map(|(i, item)| match idx.operator_classes.get(i) {
-            Some(class) if !is_default_class(class) => format!("{item} {class}"),
-            _ => item,
-        })
-        .collect();
+    for (i, item) in items.iter_mut().enumerate() {
+        let class = match idx.operator_classes.get(i) {
+            Some(class) if !is_default_class(class) => class,
+            _ if idx.method == crate::ast::IndexMethod::Hnsw
+                && idx.metric != Default::default() =>
+            {
+                idx.metric.operator_class()
+            }
+            _ => continue,
+        };
+        item.push_str(&format!(" {class}"));
+    }
     let mut def = format!(
-        "CREATE {unique}INDEX {} ON {}.{} USING {method} ({})",
-        idx.name,
-        t.schema,
-        t.name,
-        items.join(", ")
+        "CREATE {unique}INDEX {} ON {}.{} USING {} ({}){}",
+        pg_quote_ident(&idx.name),
+        pg_quote_ident(&t.schema),
+        pg_quote_ident(&t.name),
+        idx.method_name(),
+        items.join(", "),
+        include_clause(&idx.include_columns)
     );
     if let Some(pred) = &idx.where_clause {
         def.push_str(&format!(" WHERE {}", format_expr_sql(pred)));
@@ -209,18 +591,47 @@ pub fn format_index_def(t: &TableSchema, idx: &crate::catalog::IndexSchema) -> S
 }
 
 pub fn format_pk_index_def(t: &TableSchema) -> String {
-    let cols: Vec<&str> = t
-        .primary_key
-        .iter()
-        .filter_map(|&ci| t.columns.get(ci).map(|c| c.name.as_str()))
-        .collect();
     format!(
-        "CREATE UNIQUE INDEX {} ON {}.{} USING btree ({})",
-        t.primary_key_constraint_name(),
-        t.schema,
-        t.name,
-        cols.join(", ")
+        "CREATE UNIQUE INDEX {} ON {}.{} USING btree {}{}",
+        pg_quote_ident(&t.primary_key_constraint_name()),
+        pg_quote_ident(&t.schema),
+        pg_quote_ident(&t.name),
+        column_list(t, &t.primary_key),
+        include_clause(&t.pk_include)
     )
+}
+
+/// The unique index that a foreign key relies on.
+struct ReferencedIndex {
+    oid: i64,
+    name: String,
+    columns: Vec<usize>,
+}
+
+/// The unique index over `columns` of `t`, in any order.
+fn referenced_index(t: &TableSchema, columns: &[usize]) -> Option<ReferencedIndex> {
+    let same =
+        |key: &[usize]| key.len() == columns.len() && columns.iter().all(|c| key.contains(c));
+    indexes_of(t)
+        .find(|i| match i.index {
+            Some(idx) => idx.is_unique_key() && same(&idx.columns),
+            None => same(&t.primary_key),
+        })
+        .map(|i| ReferencedIndex {
+            columns: i.key().into_iter().flatten().collect(),
+            oid: i.oid,
+            name: i.name,
+        })
+}
+
+/// The columns that a foreign key references, by position.
+fn referenced_positions(fk: &crate::catalog::ForeignKeyConstraint, t: &TableSchema) -> Vec<usize> {
+    match fk.ref_columns.is_empty() {
+        true => t.primary_key.clone(),
+        false => (fk.ref_columns.iter())
+            .filter_map(|c| t.col_index(c))
+            .collect(),
+    }
 }
 
 /// Enumerate all constraints in deterministic OID order (shared by `pg_constraint` and `pg_get_constraintdef`).
@@ -234,112 +645,78 @@ pub struct ResolvedConstraint {
     pub confrelid: i64,
     pub confupdtype: String,
     pub confdeltype: String,
+    pub confmatchtype: String,
     pub conkey: Vec<i64>,
     pub confkey: Vec<i64>,
     pub conbin: Option<String>,
     pub definition: String,
 }
 
+fn attnums(columns: &[usize]) -> Vec<i64> {
+    columns.iter().map(|&c| c as i64 + 1).collect()
+}
+
 pub fn resolve_all_constraints<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<ResolvedConstraint>> {
     let tables = list_tables(view)?;
     let mut out = Vec::new();
-    let mut oid = 50000i64;
     let by_name = tables_by_name(&tables);
 
     for t in &tables {
         let toid = table_oid(t.id);
         let nsp = schema_oid(view, &t.schema);
 
+        // The OIDs follow from the order, below.
+        let new = |conname: String, contype: &str, definition: String| ResolvedConstraint {
+            oid: 0,
+            conname,
+            connamespace: nsp,
+            contype: contype.into(),
+            conrelid: toid,
+            conindid: 0,
+            confrelid: 0,
+            confupdtype: " ".into(),
+            confdeltype: " ".into(),
+            confmatchtype: " ".into(),
+            conkey: Vec::new(),
+            confkey: Vec::new(),
+            conbin: None,
+            definition,
+        };
+
         if !t.primary_key.is_empty() {
-            let cols: Vec<&str> = t
-                .primary_key
-                .iter()
-                .filter_map(|&ci| t.columns.get(ci).map(|c| c.name.as_str()))
-                .collect();
-            let conkey: Vec<i64> = t.primary_key.iter().map(|&ci| (ci + 1) as i64).collect();
+            let include = include_clause(&t.pk_include);
+            let def = format!("PRIMARY KEY {}{include}", column_list(t, &t.primary_key));
             out.push(ResolvedConstraint {
-                oid,
-                conname: t.primary_key_constraint_name(),
-                connamespace: nsp,
-                contype: "p".into(),
-                conrelid: toid,
                 conindid: pk_index_oid(t.id),
-                confrelid: 0,
-                confupdtype: " ".into(),
-                confdeltype: " ".into(),
-                conkey,
-                confkey: Vec::new(),
-                conbin: None,
-                definition: format!("PRIMARY KEY ({})", cols.join(", ")),
+                conkey: attnums(&t.primary_key),
+                ..new(t.primary_key_constraint_name(), "p", def)
             });
-            oid += 1;
         }
 
         for (ui, ucols) in t.unique_constraints.iter().enumerate() {
             let uname = t.unique_constraint_name(ui);
-            let cols: Vec<&str> = ucols
-                .iter()
-                .filter_map(|&ci| t.columns.get(ci).map(|c| c.name.as_str()))
-                .collect();
-            let conkey: Vec<i64> = ucols.iter().map(|&ci| (ci + 1) as i64).collect();
-            let conindid = t
-                .indexes
-                .iter()
-                .find(|idx| idx.unique && idx.name.eq_ignore_ascii_case(&uname))
-                .map(|idx| sec_index_oid(t.id, idx.id))
-                .unwrap_or(0);
+            let index =
+                (t.indexes.iter()).find(|idx| idx.unique && idx.name.eq_ignore_ascii_case(&uname));
+            let include = index.map_or(String::new(), |idx| include_clause(&idx.include_columns));
+            let def = format!("UNIQUE {}{include}", column_list(t, ucols));
             out.push(ResolvedConstraint {
-                oid,
-                conname: uname,
-                connamespace: nsp,
-                contype: "u".into(),
-                conrelid: toid,
-                conindid,
-                confrelid: 0,
-                confupdtype: " ".into(),
-                confdeltype: " ".into(),
-                conkey,
-                confkey: Vec::new(),
-                conbin: None,
-                definition: format!("UNIQUE ({})", cols.join(", ")),
+                conindid: index.map_or(0, |idx| sec_index_oid(t.id, idx.id)),
+                conkey: attnums(ucols),
+                ..new(uname, "u", def)
             });
-            oid += 1;
         }
 
         for fk in &t.foreign_keys {
-            let cols: Vec<&str> = fk
-                .columns
-                .iter()
-                .filter_map(|&ci| t.columns.get(ci).map(|c| c.name.as_str()))
-                .collect();
-            let conkey: Vec<i64> = fk.columns.iter().map(|&ci| (ci + 1) as i64).collect();
-            let ref_tbl = by_name.get(&table_key(&fk.ref_schema, &fk.ref_table));
-            let confrelid = ref_tbl.map(|rt| table_oid(rt.id)).unwrap_or(0);
-            let (confkey, ref_col_names): (Vec<i64>, Vec<String>) = if let Some(rt) = ref_tbl {
-                if fk.ref_columns.is_empty() {
-                    let ks = rt.primary_key.iter().map(|&ci| (ci + 1) as i64).collect();
-                    let ns = rt
-                        .primary_key
-                        .iter()
-                        .filter_map(|&ci| rt.columns.get(ci).map(|c| c.name.clone()))
-                        .collect();
-                    (ks, ns)
-                } else {
-                    let ks = fk
-                        .ref_columns
-                        .iter()
-                        .filter_map(|rc| rt.col_index(rc).map(|ci| (ci + 1) as i64))
-                        .collect();
-                    (ks, fk.ref_columns.clone())
-                }
-            } else {
-                (Vec::new(), fk.ref_columns.clone())
-            };
+            let parent = by_name.get(&table_key(&fk.ref_schema, &fk.ref_table));
+            let key = parent.map_or(Vec::new(), |rt| referenced_positions(fk, rt));
             let mut def = format!(
-                "FOREIGN KEY ({}) REFERENCES {}({})",
-                cols.join(", "),
-                fk.ref_table,
-                ref_col_names.join(", ")
+                "FOREIGN KEY {} REFERENCES {}{}",
+                column_list(t, &fk.columns),
+                relation_name(Some(&fk.ref_schema), &fk.ref_table),
+                match parent {
+                    Some(rt) => column_list(rt, &key),
+                    None => format!("({})", quoted_list(&fk.ref_columns)),
+                }
             );
             if let Some(u) = fk_action_sql(fk.on_update) {
                 def.push_str(&format!(" ON UPDATE {u}"));
@@ -347,49 +724,37 @@ pub fn resolve_all_constraints<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<Re
             if let Some(d) = fk_action_sql(fk.on_delete) {
                 def.push_str(&format!(" ON DELETE {d}"));
             }
-            let fk_name = fk
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("{}_{}_fkey", t.name, fk.ref_table));
+            let index = parent.and_then(|rt| referenced_index(rt, &key));
             out.push(ResolvedConstraint {
-                oid,
-                conname: fk_name,
-                connamespace: nsp,
-                contype: "f".into(),
-                conrelid: toid,
-                conindid: 0,
-                confrelid,
+                conindid: index.map_or(0, |index| index.oid),
+                confrelid: parent.map_or(0, |rt| table_oid(rt.id)),
                 confupdtype: fk_action_code(fk.on_update).into(),
                 confdeltype: fk_action_code(fk.on_delete).into(),
-                conkey,
-                confkey,
-                conbin: None,
-                definition: def,
+                confmatchtype: "s".into(),
+                conkey: attnums(&fk.columns),
+                confkey: attnums(&key),
+                ..new(fk.constraint_name(&t.name), "f", def)
             });
-            oid += 1;
         }
 
         for (ci, chk) in t.check_constraints.iter().enumerate() {
             let expr_sql = format_expr_sql(chk);
+            let mut used = BTreeSet::new();
+            collect_column_names(chk, &mut used);
+            let mut columns: Vec<usize> = used.iter().filter_map(|c| t.col_index(c)).collect();
+            columns.sort_unstable();
+            let def = format!("CHECK ({expr_sql})");
             out.push(ResolvedConstraint {
-                oid,
-                conname: t.check_constraint_name(ci),
-                connamespace: nsp,
-                contype: "c".into(),
-                conrelid: toid,
-                conindid: 0,
-                confrelid: 0,
-                confupdtype: " ".into(),
-                confdeltype: " ".into(),
-                conkey: Vec::new(),
-                confkey: Vec::new(),
-                conbin: Some(expr_sql.clone()),
-                definition: format!("CHECK ({expr_sql})"),
+                conkey: attnums(&columns),
+                conbin: Some(expr_sql),
+                ..new(t.check_constraint_name(ci), "c", def)
             });
-            oid += 1;
         }
     }
 
+    for (oid, c) in (50_000..).zip(&mut out) {
+        c.oid = oid;
+    }
     Ok(out)
 }
 
@@ -442,6 +807,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
     schema: Option<&str>,
     name: &str,
     active_database: &str,
+    view_columns: ViewColumns<'_>,
 ) -> SqlResult<Option<VirtualTable>> {
     let lower = name.to_ascii_lowercase();
     let sch = schema.map(|s| s.to_ascii_lowercase());
@@ -457,6 +823,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("table_schema", DataType::Text),
                     col("table_name", DataType::Text),
                     col("table_type", DataType::Text),
+                    col("is_insertable_into", DataType::Text),
+                    col("is_typed", DataType::Text),
                 ];
                 let mut rows: Vec<Vec<Value>> = tables
                     .iter()
@@ -466,6 +834,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Text(t.schema.clone()),
                             Value::Text(t.name.clone()),
                             Value::Text("BASE TABLE".into()),
+                            Value::Text("YES".into()),
+                            Value::Text("NO".into()),
                         ]
                     })
                     .collect();
@@ -475,6 +845,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         Value::Text(v.schema.clone()),
                         Value::Text(v.name.clone()),
                         Value::Text("VIEW".into()),
+                        Value::Text("NO".into()),
+                        Value::Text("NO".into()),
                     ]);
                 }
                 return Ok(Some(VirtualTable {
@@ -488,6 +860,9 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("table_schema", DataType::Text),
                     col("table_name", DataType::Text),
                     col("view_definition", DataType::Text),
+                    col("check_option", DataType::Text),
+                    col("is_updatable", DataType::Text),
+                    col("is_insertable_into", DataType::Text),
                 ];
                 let rows = views
                     .iter()
@@ -496,7 +871,10 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Text(active_database.to_string()),
                             Value::Text(v.schema.clone()),
                             Value::Text(v.name.clone()),
-                            Value::Text(String::new()),
+                            Value::Text(format_view_sql(&v.query)),
+                            Value::Text("NONE".into()),
+                            Value::Text("NO".into()),
+                            Value::Text("NO".into()),
                         ]
                     })
                     .collect();
@@ -538,12 +916,15 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                 let sequences = list_sequences(view)?;
                 let enums = list_enums(view)?;
                 let mut rows = Vec::new();
-                for t in &tables {
-                    for (i, c) in t.columns.iter().enumerate() {
-                        let sql = col_default_sql(t, i).map_or(Value::Null, Value::Text);
+                for relation in relations_with_columns(&tables, &views, view_columns) {
+                    let table = relation.table;
+                    for (i, c) in relation.columns.iter().enumerate() {
+                        let sql = table.and_then(|t| col_default_sql(t, i));
+                        let sql = sql.map_or(Value::Null, Value::Text);
                         let is_owned = |s: &&SequenceSchema| {
                             (s.owner.as_ref()).is_some_and(|(id, name)| {
-                                *id == t.id && c.name.eq_ignore_ascii_case(name)
+                                table.is_some_and(|t| t.id == *id)
+                                    && c.name.eq_ignore_ascii_case(name)
                             })
                         };
                         let sequence = (c.identity).and_then(|_| sequences.iter().find(is_owned));
@@ -569,58 +950,52 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         };
                         let [num_prec, num_radix, num_scale] = [prec, radix, scale]
                             .map(|n| n.map_or(Value::Null, |n| Value::Int64(i64::from(n))));
-                        let dt_prec = if matches!(
-                            c.data_type,
-                            DataType::Timestamp | DataType::Timestamptz | DataType::Interval
-                        ) {
-                            Value::Int64(6)
-                        } else {
-                            Value::Null
+                        let dt_prec = match c.data_type {
+                            DataType::Timestamp | DataType::Timestamptz | DataType::Interval => {
+                                Value::Int64(6)
+                            }
+                            DataType::Date => Value::Int64(0),
+                            _ => Value::Null,
                         };
-                        let matched_enum = c.type_display.as_deref().and_then(|td| {
-                            enums
-                                .iter()
-                                .find(|e| match_enum_type_display(&e.schema, &e.name, td))
-                        });
-                        let (info_data_type, udt_schema, udt_name) =
-                            if matches!(c.data_type, DataType::Array(_)) {
-                                if let Some(en) = matched_enum {
-                                    (
-                                        "ARRAY".to_string(),
-                                        en.schema.clone(),
-                                        format!("_{}", en.name),
-                                    )
-                                } else {
-                                    (
-                                        "ARRAY".to_string(),
-                                        "pg_catalog".to_string(),
-                                        c.data_type.pg_name(),
-                                    )
-                                }
-                            } else if let Some(en) = matched_enum {
-                                (
-                                    "USER-DEFINED".to_string(),
-                                    en.schema.clone(),
-                                    en.name.clone(),
-                                )
-                            } else {
-                                (
-                                    c.data_type.pg_display_name(),
-                                    "pg_catalog".to_string(),
-                                    c.data_type.pg_name(),
-                                )
-                            };
+                        let matched_enum = enum_of_column(c, &enums).map(|i| &enums[i]);
+                        let is_array = matches!(c.data_type, DataType::Array(_));
+                        // Like PostgreSQL, for the text itself but not for arrays.
+                        let length = match (&c.data_type, matched_enum) {
+                            (DataType::Text, None) => c.char_max_length,
+                            _ => None,
+                        };
+                        let octets = match (&c.data_type, matched_enum, length) {
+                            (DataType::Text, None, Some(n)) => Value::Int64(i64::from(n) * 4),
+                            (DataType::Text, None, None) => Value::Int64(1 << 30),
+                            _ => Value::Null,
+                        };
+                        let built_in = || match (column_type(c, &enums).0, &c.data_type) {
+                            (1043, _) => ("character varying".to_string(), "varchar".to_string()),
+                            (1015, _) => ("ARRAY".into(), "_varchar".into()),
+                            (_, DataType::Array(_)) => ("ARRAY".into(), c.data_type.pg_name()),
+                            (_, ty) => (ty.pg_display_name(), ty.pg_name()),
+                        };
+                        let (info_data_type, udt_schema, udt_name) = match matched_enum {
+                            Some(e) if is_array => {
+                                ("ARRAY".into(), e.schema.clone(), format!("_{}", e.name))
+                            }
+                            Some(e) => ("USER-DEFINED".into(), e.schema.clone(), e.name.clone()),
+                            None => {
+                                let (data_type, udt_name) = built_in();
+                                (data_type, "pg_catalog".into(), udt_name)
+                            }
+                        };
                         rows.push(vec![
                             Value::Text(active_database.to_string()),
-                            Value::Text(t.schema.clone()),
-                            Value::Text(t.name.clone()),
+                            Value::Text(relation.schema.to_string()),
+                            Value::Text(relation.name.to_string()),
                             Value::Text(c.name.clone()),
                             Value::Int64((i + 1) as i64),
                             default,
                             Value::Text(if c.nullable { "YES" } else { "NO" }.into()),
                             Value::Text(info_data_type),
-                            Value::Null,
-                            Value::Null,
+                            length.map_or(Value::Null, |n| Value::Int64(n.into())),
+                            octets,
                             num_prec,
                             num_radix,
                             num_scale,
@@ -653,7 +1028,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                                 .into(),
                             ),
                             generated,
-                            Value::Text("YES".into()),
+                            Value::Text(if table.is_some() { "YES" } else { "NO" }.into()),
                         ]);
                     }
                 }
@@ -708,57 +1083,39 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("table_schema", DataType::Text),
                     col("table_name", DataType::Text),
                     col("constraint_type", DataType::Text),
+                    col("is_deferrable", DataType::Text),
+                    col("initially_deferred", DataType::Text),
+                    col("enforced", DataType::Text),
                 ];
                 let mut rows = Vec::new();
                 for t in &tables {
-                    if !t.primary_key.is_empty() {
-                        rows.push(vec![
-                            Value::Text(active_database.to_string()),
-                            Value::Text(t.schema.clone()),
-                            Value::Text(t.primary_key_constraint_name()),
-                            Value::Text(active_database.to_string()),
-                            Value::Text(t.schema.clone()),
-                            Value::Text(t.name.clone()),
-                            Value::Text("PRIMARY KEY".into()),
-                        ]);
-                    }
-                    for (ui, _) in t.unique_constraints.iter().enumerate() {
-                        rows.push(vec![
-                            Value::Text(active_database.to_string()),
-                            Value::Text(t.schema.clone()),
-                            Value::Text(t.unique_constraint_name(ui)),
-                            Value::Text(active_database.to_string()),
-                            Value::Text(t.schema.clone()),
-                            Value::Text(t.name.clone()),
-                            Value::Text("UNIQUE".into()),
-                        ]);
-                    }
-                    for fk in &t.foreign_keys {
-                        let fk_name = fk
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| format!("{}_{}_fkey", t.name, fk.ref_table));
-                        rows.push(vec![
-                            Value::Text(active_database.to_string()),
-                            Value::Text(t.schema.clone()),
-                            Value::Text(fk_name),
-                            Value::Text(active_database.to_string()),
-                            Value::Text(t.schema.clone()),
-                            Value::Text(t.name.clone()),
-                            Value::Text("FOREIGN KEY".into()),
-                        ]);
-                    }
-                    for (ci, _) in t.check_constraints.iter().enumerate() {
-                        rows.push(vec![
-                            Value::Text(active_database.to_string()),
-                            Value::Text(t.schema.clone()),
-                            Value::Text(t.check_constraint_name(ci)),
-                            Value::Text(active_database.to_string()),
-                            Value::Text(t.schema.clone()),
-                            Value::Text(t.name.clone()),
-                            Value::Text("CHECK".into()),
-                        ]);
-                    }
+                    let primary = (!t.primary_key.is_empty())
+                        .then(|| (t.primary_key_constraint_name(), "PRIMARY KEY"));
+                    let unique = (0..t.unique_constraints.len())
+                        .map(|i| (t.unique_constraint_name(i), "UNIQUE"));
+                    let foreign = (t.foreign_keys.iter())
+                        .map(|fk| (fk.constraint_name(&t.name), "FOREIGN KEY"));
+                    let checks = (0..t.check_constraints.len())
+                        .map(|i| (t.check_constraint_name(i), "CHECK"));
+                    let all = (primary.into_iter())
+                        .chain(unique)
+                        .chain(foreign)
+                        .chain(checks);
+                    rows.extend(all.map(|(name, kind)| {
+                        let row = [
+                            active_database,
+                            &t.schema,
+                            &name,
+                            active_database,
+                            &t.schema,
+                            &t.name,
+                            kind,
+                            "NO",
+                            "NO",
+                            "YES",
+                        ];
+                        row.map(|v| Value::Text(v.to_string())).to_vec()
+                    }));
                 }
                 return Ok(Some(VirtualTable {
                     columns: cols,
@@ -775,59 +1132,45 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("table_name", DataType::Text),
                     col("column_name", DataType::Text),
                     col("ordinal_position", DataType::Int4),
+                    col("position_in_unique_constraint", DataType::Int4),
                 ];
+                let by_name = tables_by_name(&tables);
                 let mut rows = Vec::new();
                 for t in &tables {
-                    for (pos, &ci) in t.primary_key.iter().enumerate() {
-                        if let Some(c) = t.columns.get(ci) {
+                    let mut add = |name: &str, key: &[usize], positions: &[Value]| {
+                        for (i, c) in key.iter().enumerate() {
+                            let Some(c) = t.columns.get(*c) else { continue };
                             rows.push(vec![
                                 Value::Text(active_database.to_string()),
                                 Value::Text(t.schema.clone()),
-                                Value::Text(t.primary_key_constraint_name()),
+                                Value::Text(name.to_string()),
                                 Value::Text(active_database.to_string()),
                                 Value::Text(t.schema.clone()),
                                 Value::Text(t.name.clone()),
                                 Value::Text(c.name.clone()),
-                                Value::Int64((pos + 1) as i64),
+                                Value::Int64(i as i64 + 1),
+                                positions.get(i).cloned().unwrap_or(Value::Null),
                             ]);
                         }
-                    }
-                    for (ui, ucols) in t.unique_constraints.iter().enumerate() {
-                        let uname = t.unique_constraint_name(ui);
-                        for (pos, &ci) in ucols.iter().enumerate() {
-                            if let Some(c) = t.columns.get(ci) {
-                                rows.push(vec![
-                                    Value::Text(active_database.to_string()),
-                                    Value::Text(t.schema.clone()),
-                                    Value::Text(uname.clone()),
-                                    Value::Text(active_database.to_string()),
-                                    Value::Text(t.schema.clone()),
-                                    Value::Text(t.name.clone()),
-                                    Value::Text(c.name.clone()),
-                                    Value::Int64((pos + 1) as i64),
-                                ]);
-                            }
-                        }
+                    };
+                    add(&t.primary_key_constraint_name(), &t.primary_key, &[]);
+                    for (i, key) in t.unique_constraints.iter().enumerate() {
+                        add(&t.unique_constraint_name(i), key, &[]);
                     }
                     for fk in &t.foreign_keys {
-                        let fk_name = fk
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| format!("{}_{}_fkey", t.name, fk.ref_table));
-                        for (pos, &ci) in fk.columns.iter().enumerate() {
-                            if let Some(c) = t.columns.get(ci) {
-                                rows.push(vec![
-                                    Value::Text(active_database.to_string()),
-                                    Value::Text(t.schema.clone()),
-                                    Value::Text(fk_name.clone()),
-                                    Value::Text(active_database.to_string()),
-                                    Value::Text(t.schema.clone()),
-                                    Value::Text(t.name.clone()),
-                                    Value::Text(c.name.clone()),
-                                    Value::Int64((pos + 1) as i64),
-                                ]);
-                            }
-                        }
+                        let parent = by_name.get(&table_key(&fk.ref_schema, &fk.ref_table));
+                        let positions = parent.map_or(Vec::new(), |rt| {
+                            let key = referenced_positions(fk, rt);
+                            let index = referenced_index(rt, &key);
+                            let order = index.map_or(key.clone(), |i| i.columns);
+                            let position = |c: &usize| order.iter().position(|o| o == c);
+                            (key.iter())
+                                .map(|c| {
+                                    position(c).map_or(Value::Null, |i| Value::Int64(i as i64 + 1))
+                                })
+                                .collect()
+                        });
+                        add(&fk.constraint_name(&t.name), &fk.columns, &positions);
                     }
                 }
                 return Ok(Some(VirtualTable {
@@ -878,10 +1221,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         }
                     }
                     for fk in &t.foreign_keys {
-                        let fk_name = fk
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| format!("{}_{}_fkey", t.name, fk.ref_table));
+                        let fk_name = fk.constraint_name(&t.name);
                         let ref_schema = if fk.ref_schema.is_empty() {
                             t.schema.clone()
                         } else {
@@ -930,19 +1270,20 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("update_rule", DataType::Text),
                     col("delete_rule", DataType::Text),
                 ];
+                let by_name = tables_by_name(&tables);
                 let mut rows = Vec::new();
                 for t in &tables {
                     for fk in &t.foreign_keys {
-                        let fk_name = fk
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| format!("{}_{}_fkey", t.name, fk.ref_table));
+                        let parent = by_name.get(&table_key(&fk.ref_schema, &fk.ref_table));
+                        let index = parent
+                            .and_then(|rt| referenced_index(rt, &referenced_positions(fk, rt)));
+                        let fk_name = fk.constraint_name(&t.name);
                         rows.push(vec![
                             Value::Text(active_database.to_string()),
                             Value::Text(t.schema.clone()),
                             Value::Text(fk_name),
                             Value::Text(fk.ref_schema.clone()),
-                            Value::Text(format!("{}_pkey", fk.ref_table)),
+                            index.map_or(Value::Null, |i| Value::Text(i.name)),
                             Value::Text(fk_action_sql(fk.on_update).unwrap_or("NO ACTION").into()),
                             Value::Text(fk_action_sql(fk.on_delete).unwrap_or("NO ACTION").into()),
                         ]);
@@ -1189,190 +1530,55 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     .map(|fk| table_key(&fk.ref_schema, &fk.ref_table))
                     .collect();
                 for t in &tables {
-                    let toid = table_oid(t.id);
-                    let nsp = schema_oid(view, &t.schema);
-                    let row_est = estimate_rows(view, t.id);
-                    let has_fk_triggers = !t.foreign_keys.is_empty()
-                        || fk_targets.contains(&table_key(&t.schema, &t.name));
-                    rows.push(vec![
-                        Value::Int64(toid),
-                        Value::Text(t.name.clone()),
-                        Value::Int64(nsp),
-                        Value::Int64(toid),
-                        Value::Int64(0),
-                        Value::Int64(10),
-                        Value::Int64(2),
-                        Value::Int64(toid),
-                        Value::Int64(0),
-                        Value::Int64(1),
-                        Value::Float64(row_est),
-                        Value::Int64(0),
-                        Value::Int64(0),
-                        Value::Bool(!t.indexes.is_empty() || !t.primary_key.is_empty()),
-                        Value::Bool(false),
-                        Value::Text("p".into()),
-                        Value::Text("r".into()),
-                        Value::Int64(t.columns.len() as i64),
-                        Value::Int64(t.check_constraints.len() as i64),
-                        Value::Bool(false),
-                        Value::Bool(has_fk_triggers),
-                        Value::Bool(false),
-                        Value::Bool(false),
-                        Value::Bool(false),
-                        Value::Bool(true),
-                        Value::Text("d".into()),
-                        Value::Bool(false),
-                        Value::Int64(0),
-                        Value::Int64(1),
-                        Value::Int64(1),
-                        Value::Null,
-                        Value::Null,
-                        Value::Null,
-                    ]);
-                    // Primary key index entry in pg_class
-                    if !t.primary_key.is_empty() {
-                        let pioid = pk_index_oid(t.id);
-                        rows.push(vec![
-                            Value::Int64(pioid),
-                            Value::Text(t.primary_key_constraint_name()),
-                            Value::Int64(nsp),
-                            Value::Int64(0),
-                            Value::Int64(0),
-                            Value::Int64(10),
-                            Value::Int64(403),
-                            Value::Int64(pioid),
-                            Value::Int64(0),
-                            Value::Int64(1),
-                            Value::Float64(row_est),
-                            Value::Int64(0),
-                            Value::Int64(0),
-                            Value::Bool(false),
-                            Value::Bool(false),
-                            Value::Text("p".into()),
-                            Value::Text("i".into()),
-                            Value::Int64(t.primary_key.len() as i64),
-                            Value::Int64(0),
-                            Value::Bool(false),
-                            Value::Bool(false),
-                            Value::Bool(false),
-                            Value::Bool(false),
-                            Value::Bool(false),
-                            Value::Bool(true),
-                            Value::Text("n".into()),
-                            Value::Bool(false),
-                            Value::Int64(0),
-                            Value::Int64(0),
-                            Value::Int64(0),
-                            Value::Null,
-                            Value::Null,
-                            Value::Null,
-                        ]);
-                    }
-                    // Secondary / unique / partial / expression indexes
-                    for idx in &t.indexes {
-                        let ioid = sec_index_oid(t.id, idx.id);
-                        let am_oid = access_method_oid(idx);
-                        let natts = if !idx.expressions.is_empty() {
-                            idx.expressions.len()
-                        } else {
-                            idx.columns.len()
-                        };
-                        rows.push(vec![
-                            Value::Int64(ioid),
-                            Value::Text(idx.name.clone()),
-                            Value::Int64(nsp),
-                            Value::Int64(0),
-                            Value::Int64(0),
-                            Value::Int64(10),
-                            Value::Int64(am_oid),
-                            Value::Int64(ioid),
-                            Value::Int64(0),
-                            Value::Int64(1),
-                            Value::Float64(row_est),
-                            Value::Int64(0),
-                            Value::Int64(0),
-                            Value::Bool(false),
-                            Value::Bool(false),
-                            Value::Text("p".into()),
-                            Value::Text("i".into()),
-                            Value::Int64(natts as i64),
-                            Value::Int64(0),
-                            Value::Bool(false),
-                            Value::Bool(false),
-                            Value::Bool(false),
-                            Value::Bool(false),
-                            Value::Bool(false),
-                            Value::Bool(true),
-                            Value::Text("n".into()),
-                            Value::Bool(false),
-                            Value::Int64(0),
-                            Value::Int64(0),
-                            Value::Int64(0),
-                            Value::Null,
-                            Value::Null,
-                            Value::Null,
-                        ]);
+                    let namespace = schema_oid(view, &t.schema);
+                    let row_estimate = estimate_rows(view, t.id);
+                    rows.push(
+                        ClassRow {
+                            row_type: table_oid(t.id),
+                            access_method: 2,
+                            row_estimate,
+                            columns: t.columns.len(),
+                            checks: t.check_constraints.len(),
+                            has_index: !t.indexes.is_empty() || !t.primary_key.is_empty(),
+                            has_triggers: !t.foreign_keys.is_empty()
+                                || fk_targets.contains(&table_key(&t.schema, &t.name)),
+                            ..ClassRow::new(table_oid(t.id), &t.name, namespace, "r")
+                        }
+                        .into_row(),
+                    );
+                    for index in indexes_of(t) {
+                        rows.push(
+                            ClassRow {
+                                access_method: index.index.map_or(403, access_method_oid),
+                                row_estimate,
+                                columns: index.key().len() + index.include().len(),
+                                ..ClassRow::new(index.oid, &index.name, namespace, "i")
+                            }
+                            .into_row(),
+                        );
                     }
                 }
                 for seq in list_sequences(view)? {
-                    let oid = Value::Int64(table_oid(seq.id));
-                    let nsp = Value::Int64(schema_oid(view, &seq.schema));
-                    let row = (cols.iter()).map(|c| match c.name.as_str() {
-                        "oid" | "relfilenode" => oid.clone(),
-                        "relname" => Value::Text(seq.name.clone()),
-                        "relnamespace" => nsp.clone(),
-                        "relkind" => Value::Text("S".into()),
-                        "relowner" => Value::Int64(10),
-                        "relpages" => Value::Int64(1),
-                        "relnatts" => Value::Int64(3),
-                        "reltuples" => Value::Float64(1.0),
-                        "relpersistence" => Value::Text("p".into()),
-                        "relreplident" => Value::Text("n".into()),
-                        "relispopulated" => Value::Bool(true),
-                        "relacl" | "reloptions" | "relpartbound" => Value::Null,
-                        _ if c.data_type == DataType::Bool => Value::Bool(false),
-                        _ => Value::Int64(0),
-                    });
-                    rows.push(row.collect());
+                    let namespace = schema_oid(view, &seq.schema);
+                    rows.push(
+                        ClassRow {
+                            row_estimate: 1.0,
+                            columns: 3,
+                            ..ClassRow::new(table_oid(seq.id), &seq.name, namespace, "S")
+                        }
+                        .into_row(),
+                    );
                 }
-                for (vi, v) in list_views(view)?.iter().enumerate() {
-                    let void = view_oid(vi);
-                    let nsp = schema_oid(view, &v.schema);
-                    rows.push(vec![
-                        Value::Int64(void),
-                        Value::Text(v.name.clone()),
-                        Value::Int64(nsp),
-                        Value::Int64(void),
-                        Value::Int64(0),
-                        Value::Int64(10),
-                        Value::Int64(0),
-                        Value::Int64(0),
-                        Value::Int64(0),
-                        Value::Int64(0),
-                        Value::Float64(0.0),
-                        Value::Int64(0),
-                        Value::Int64(0),
-                        Value::Bool(false),
-                        Value::Bool(false),
-                        Value::Text("p".into()),
-                        Value::Text("v".into()),
-                        Value::Int64(0),
-                        Value::Int64(0),
-                        Value::Bool(false),
-                        Value::Bool(false),
-                        Value::Bool(false),
-                        Value::Bool(false),
-                        Value::Bool(false),
-                        Value::Bool(true),
-                        Value::Text("n".into()),
-                        Value::Bool(false),
-                        Value::Int64(0),
-                        Value::Int64(0),
-                        Value::Int64(0),
-                        Value::Null,
-                        Value::Null,
-                        Value::Null,
-                    ]);
+                for (i, v) in list_views(view)?.iter().enumerate() {
+                    let namespace = schema_oid(view, &v.schema);
+                    rows.push(
+                        ClassRow {
+                            row_type: view_oid(i),
+                            columns: view_columns(v).len(),
+                            ..ClassRow::new(view_oid(i), &v.name, namespace, "v")
+                        }
+                        .into_row(),
+                    );
                 }
                 return Ok(Some(VirtualTable {
                     columns: cols,
@@ -1400,49 +1606,42 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("attcollation", DataType::Int4),
                     col("attstorage", DataType::Text),
                     col("attcompression", DataType::Text),
+                    col("attacl", DataType::Array(Box::new(DataType::Text))),
+                    col("attoptions", DataType::Array(Box::new(DataType::Text))),
                 ];
+                let views = list_views(view)?;
                 let enums = list_enums(view)?;
                 let mut rows = Vec::new();
-                for t in &tables {
-                    let toid = table_oid(t.id);
-                    for (i, c) in t.columns.iter().enumerate() {
-                        let typid = if let Some(td) = &c.type_display {
-                            enums
-                                .iter()
-                                .position(|e| match_enum_type_display(&e.schema, &e.name, td))
-                                .map(enum_type_oid)
-                                .unwrap_or(c.data_type.pg_oid() as i64)
-                        } else {
-                            c.data_type.pg_oid() as i64
-                        };
-                        let typmod = if c.data_type == DataType::Numeric {
-                            encode_numeric_typmod(c.numeric_precision, c.numeric_scale)
-                        } else {
-                            -1
-                        };
+                for relation in relations_with_columns(&tables, &views, view_columns) {
+                    for (i, c) in relation.columns.iter().enumerate() {
+                        let (typid, typmod) = column_type(c, &enums);
+                        let is_enum = enum_of_column(c, &enums).is_some();
                         let ndims = if matches!(c.data_type, DataType::Array(_)) {
                             1
                         } else {
                             0
                         };
-                        // Text, but not the enum types that are stored as text.
-                        let is_text = c.data_type == DataType::Text
-                            && typid == i64::from(c.data_type.pg_oid());
+                        // Enum types are stored as text, but are not text.
+                        let is_text = !is_enum
+                            && match &c.data_type {
+                                DataType::Array(item) => **item == DataType::Text,
+                                ty => *ty == DataType::Text,
+                            };
                         let collation = if is_text { 100 } else { 0 };
-                        let storage = if c.data_type.pg_type_size() < 0 {
-                            "x"
-                        } else {
-                            "p"
+                        let size = match is_enum && ndims == 0 {
+                            true => 4,
+                            false => c.data_type.pg_type_size(),
                         };
+                        let storage = if size < 0 { "x" } else { "p" };
                         rows.push(vec![
-                            Value::Int64(toid),
+                            Value::Int64(relation.oid),
                             Value::Text(c.name.clone()),
                             Value::Int64(typid),
                             Value::Int64(-1),
-                            Value::Int64(c.data_type.pg_type_size() as i64),
+                            Value::Int64(size.into()),
                             Value::Int64((i + 1) as i64),
                             Value::Int64(ndims),
-                            Value::Int64(typmod as i64),
+                            Value::Int64(typmod),
                             Value::Bool(!c.nullable),
                             Value::Bool(
                                 (c.default_expr.is_some() && c.identity.is_none())
@@ -1462,6 +1661,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Int64(collation),
                             Value::Text(storage.into()),
                             Value::Text(String::new()),
+                            Value::Null,
+                            Value::Null,
                         ]);
                     }
                 }
@@ -1522,151 +1723,9 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("indexprs", DataType::Text),
                     col("indpred", DataType::Text),
                 ];
-                let mut rows = Vec::new();
-                for t in &tables {
-                    let toid = table_oid(t.id);
-                    if !t.primary_key.is_empty() {
-                        let pioid = pk_index_oid(t.id);
-                        let n = t.primary_key.len();
-                        let indkey = t
-                            .primary_key
-                            .iter()
-                            .map(|&ci| Value::Int64((ci + 1) as i64))
-                            .collect();
-                        let indclass = t
-                            .primary_key
-                            .iter()
-                            .map(|&ci| {
-                                let dt = t
-                                    .columns
-                                    .get(ci)
-                                    .map(|c| &c.data_type)
-                                    .unwrap_or(&DataType::Text);
-                                Value::Int64(default_btree_opclass_oid(dt))
-                            })
-                            .collect();
-                        rows.push(vec![
-                            Value::Int64(pioid),
-                            Value::Int64(toid),
-                            Value::Int64(n as i64),
-                            Value::Int64(n as i64),
-                            Value::Bool(true),
-                            Value::Bool(false),
-                            Value::Bool(true),
-                            Value::Bool(false),
-                            Value::Bool(true),
-                            Value::Bool(false),
-                            Value::Bool(true),
-                            Value::Bool(false),
-                            Value::Bool(true),
-                            Value::Bool(true),
-                            Value::Bool(false),
-                            Value::Array(indkey),
-                            Value::Array(vec![Value::Int64(0); n]),
-                            Value::Array(indclass),
-                            Value::Array(vec![Value::Int64(0); n]),
-                            Value::Null,
-                            Value::Null,
-                        ]);
-                    }
-                    for idx in &t.indexes {
-                        let ioid = sec_index_oid(t.id, idx.id);
-                        let is_expr = !idx.expressions.is_empty();
-                        let n = if is_expr {
-                            idx.expressions.len()
-                        } else {
-                            idx.columns.len()
-                        };
-                        let indkey: Vec<Value> = if is_expr {
-                            idx.expressions
-                                .iter()
-                                .map(|e| match e {
-                                    crate::ast::Expr::Identifier(cname) => Value::Int64(
-                                        t.col_index(cname).map(|ci| (ci + 1) as i64).unwrap_or(0),
-                                    ),
-                                    _ => Value::Int64(0),
-                                })
-                                .collect()
-                        } else {
-                            idx.columns
-                                .iter()
-                                .map(|&ci| Value::Int64((ci + 1) as i64))
-                                .collect()
-                        };
-                        let indexprs = if is_expr {
-                            Value::Text(
-                                idx.expressions
-                                    .iter()
-                                    .map(format_expr_sql)
-                                    .collect::<Vec<_>>()
-                                    .join(", "),
-                            )
-                        } else {
-                            Value::Null
-                        };
-                        let indpred = idx
-                            .where_clause
-                            .as_ref()
-                            .map(|w| Value::Text(format_expr_sql(w)))
-                            .unwrap_or(Value::Null);
-                        let mut indclass: Vec<Value> = if is_expr {
-                            idx.expressions
-                                .iter()
-                                .map(|e| match e {
-                                    crate::ast::Expr::Identifier(cname) => {
-                                        let dt = t
-                                            .col_index(cname)
-                                            .and_then(|ci| t.columns.get(ci))
-                                            .map(|c| &c.data_type)
-                                            .unwrap_or(&DataType::Text);
-                                        Value::Int64(default_btree_opclass_oid(dt))
-                                    }
-                                    _ => Value::Int64(default_btree_opclass_oid(&DataType::Text)),
-                                })
-                                .collect()
-                        } else {
-                            idx.columns
-                                .iter()
-                                .map(|&ci| {
-                                    let dt = t
-                                        .columns
-                                        .get(ci)
-                                        .map(|c| &c.data_type)
-                                        .unwrap_or(&DataType::Text);
-                                    Value::Int64(default_btree_opclass_oid(dt))
-                                })
-                                .collect()
-                        };
-                        for (i, class) in indclass.iter_mut().enumerate() {
-                            if let Some(oid) = extension_class_oid(idx, i) {
-                                *class = Value::Int64(oid);
-                            }
-                        }
-                        rows.push(vec![
-                            Value::Int64(ioid),
-                            Value::Int64(toid),
-                            Value::Int64(n as i64),
-                            Value::Int64(n as i64),
-                            Value::Bool(idx.unique),
-                            Value::Bool(false),
-                            Value::Bool(false),
-                            Value::Bool(false),
-                            Value::Bool(true),
-                            Value::Bool(false),
-                            Value::Bool(true),
-                            Value::Bool(false),
-                            Value::Bool(true),
-                            Value::Bool(true),
-                            Value::Bool(false),
-                            Value::Array(indkey),
-                            Value::Array(vec![Value::Int64(0); n]),
-                            Value::Array(indclass),
-                            Value::Array(vec![Value::Int64(0); n]),
-                            indexprs,
-                            indpred,
-                        ]);
-                    }
-                }
+                let rows = (tables.iter().flat_map(indexes_of))
+                    .map(|index| index.catalog_row())
+                    .collect();
                 return Ok(Some(VirtualTable {
                     columns: cols,
                     rows,
@@ -1690,93 +1749,64 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("typcollation", DataType::Int4),
                     col("typisdefined", DataType::Bool),
                     col("typndims", DataType::Int4),
+                    col("typowner", DataType::Int4),
+                    col("typrelid", DataType::Int4),
+                    col("typacl", DataType::Array(Box::new(DataType::Text))),
                 ];
-                // (oid, name, len, cat, elem, array)
-                let types: [(i64, &str, i64, &str, i64, i64); 38] = [
-                    (16, "bool", 1, "B", 0, 1000),
-                    (17, "bytea", -1, "U", 0, 1001),
-                    (18, "char", 1, "S", 0, 1002),
-                    (19, "name", 64, "S", 18, 1003),
-                    (20, "int8", 8, "N", 0, 1016),
-                    (21, "int2", 2, "N", 0, 1005),
-                    (22, "int2vector", -1, "A", 21, 1006),
-                    (23, "int4", 4, "N", 0, 1007),
-                    (25, "text", -1, "S", 0, 1009),
-                    (26, "oid", 4, "N", 0, 1028),
-                    (30, "oidvector", -1, "A", 26, 1013),
-                    (114, "json", -1, "U", 0, 199),
-                    (700, "float4", 4, "N", 0, 1021),
-                    (701, "float8", 8, "N", 0, 1022),
-                    (1000, "_bool", -1, "A", 16, 0),
-                    (1001, "_bytea", -1, "A", 17, 0),
-                    (1005, "_int2", -1, "A", 21, 0),
-                    (1007, "_int4", -1, "A", 23, 0),
-                    (1009, "_text", -1, "A", 25, 0),
-                    (1015, "_varchar", -1, "A", 1043, 0),
-                    (1016, "_int8", -1, "A", 20, 0),
-                    (1021, "_float4", -1, "A", 700, 0),
-                    (1022, "_float8", -1, "A", 701, 0),
-                    (1042, "bpchar", -1, "S", 0, 1014),
-                    (1043, "varchar", -1, "S", 0, 1015),
-                    (1082, "date", 4, "D", 0, 1182),
-                    (1114, "timestamp", 8, "D", 0, 1115),
-                    (1184, "timestamptz", 8, "D", 0, 1185),
-                    (1186, "interval", 16, "T", 0, 1187),
-                    (1187, "_interval", -1, "A", 1186, 0),
-                    (1231, "_numeric", -1, "A", 1700, 0),
-                    (1700, "numeric", -1, "N", 0, 1231),
-                    (2950, "uuid", 16, "U", 0, 2951),
-                    (3614, "tsvector", -1, "U", 0, 3643),
-                    (3615, "tsquery", -1, "U", 0, 3645),
-                    (3643, "_tsvector", -1, "A", 3614, 0),
-                    (3645, "_tsquery", -1, "A", 3615, 0),
-                    (3802, "jsonb", -1, "U", 0, 3807),
-                ];
-                let mut rows: Vec<Vec<Value>> = types
-                    .into_iter()
-                    .map(|(oid, name, len, cat, elem, arr)| {
-                        vec![
-                            Value::Int64(oid),
-                            Value::Text(name.into()),
-                            Value::Int64(11),
-                            Value::Int64(len),
-                            Value::Text("b".into()),
-                            Value::Text(cat.into()),
-                            Value::Text(",".into()),
-                            Value::Int64(elem),
-                            Value::Int64(arr),
-                            Value::Int64(0),
-                            Value::Int64(-1),
-                            Value::Bool(false),
-                            Value::Null,
-                            Value::Int64(if cat == "S" { 100 } else { 0 }),
-                            Value::Bool(true),
-                            Value::Int64(if cat == "A" { 1 } else { 0 }),
-                        ]
-                    })
-                    .collect();
-                for (ei, e) in list_enums(view)?.iter().enumerate() {
-                    let eoid = enum_type_oid(ei);
-                    let nsp = schema_oid(view, &e.schema);
-                    rows.push(vec![
-                        Value::Int64(eoid),
-                        Value::Text(e.name.clone()),
-                        Value::Int64(nsp),
-                        Value::Int64(4),
-                        Value::Text("e".into()),
-                        Value::Text("E".into()),
-                        Value::Text(",".into()),
-                        Value::Int64(0),
-                        Value::Int64(0),
-                        Value::Int64(0),
-                        Value::Int64(-1),
-                        Value::Bool(false),
-                        Value::Null,
-                        Value::Int64(0),
-                        Value::Bool(true),
-                        Value::Int64(0),
-                    ]);
+                let mut types = Vec::new();
+                let mut add = |namespace: i64, array_name: Option<String>, ty: TypeRow<'_>| {
+                    if let Some(name) = array_name {
+                        types.push(TypeRow::array_of(&ty, &name).into_row(namespace));
+                    }
+                    types.push(ty.into_row(namespace));
+                };
+                for (oid, name, length, category, element, array) in BASE_TYPES {
+                    let ty = TypeRow {
+                        length,
+                        category,
+                        element,
+                        array,
+                        collation: if category == "S" { 100 } else { 0 },
+                        ..TypeRow::new(oid, name)
+                    };
+                    add(11, Some(format!("_{name}")), ty);
                 }
+                let extensions = list_extensions(view)?;
+                let vector = extensions.iter().find(|e| e.name == "vector");
+                // The type also works without the extension.
+                let vector_schema = vector.map_or("public", |e| &e.schema);
+                let ty = TypeRow {
+                    category: "U",
+                    array: VECTOR_ARRAY_OID,
+                    ..TypeRow::new(VECTOR_OID, "vector")
+                };
+                add(schema_oid(view, vector_schema), Some("_vector".into()), ty);
+                for (i, e) in list_enums(view)?.iter().enumerate() {
+                    let ty = TypeRow {
+                        length: 4,
+                        kind: "e",
+                        category: "E",
+                        array: enum_array_type_oid(i),
+                        ..TypeRow::new(enum_type_oid(i), &e.name)
+                    };
+                    let array_name = Some(format!("_{}", e.name));
+                    add(schema_oid(view, &e.schema), array_name, ty);
+                }
+                // The rows of tables and views.
+                let views = list_views(view)?;
+                let of_tables = tables.iter().map(|t| (table_oid(t.id), &t.schema, &t.name));
+                let of_views =
+                    (views.iter().enumerate()).map(|(i, v)| (view_oid(i), &v.schema, &v.name));
+                for (oid, schema, name) in of_tables.chain(of_views) {
+                    let ty = TypeRow {
+                        kind: "c",
+                        category: "C",
+                        relation: oid,
+                        ..TypeRow::new(oid, name)
+                    };
+                    add(schema_oid(view, schema), None, ty);
+                }
+                let rows = types;
                 return Ok(Some(VirtualTable {
                     columns: cols,
                     rows,
@@ -1948,15 +1978,29 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("oid", DataType::Int4),
                     col("collname", DataType::Text),
                     col("collnamespace", DataType::Int4),
+                    col("collowner", DataType::Int4),
+                    col("collprovider", DataType::Text),
+                    col("collisdeterministic", DataType::Bool),
+                    col("collencoding", DataType::Int4),
+                    col("collcollate", DataType::Text),
+                    col("collctype", DataType::Text),
                 ];
-                let rows = vec![
-                    vec![
-                        Value::Int64(100),
-                        Value::Text("default".into()),
-                        Value::Int64(11),
-                    ],
-                    vec![Value::Int64(950), Value::Text("C".into()), Value::Int64(11)],
-                ];
+                let rows = [(100, "default", "d", None), (950, "C", "c", Some("C"))]
+                    .map(|(oid, name, provider, locale)| {
+                        let locale = locale.map_or(Value::Null, |l| Value::Text(l.into()));
+                        vec![
+                            Value::Int64(oid),
+                            Value::Text(name.into()),
+                            Value::Int64(11),
+                            Value::Int64(10),
+                            Value::Text(provider.into()),
+                            Value::Bool(true),
+                            Value::Int64(-1),
+                            locale.clone(),
+                            locale,
+                        ]
+                    })
+                    .into();
                 return Ok(Some(VirtualTable {
                     columns: cols,
                     rows,
@@ -2057,25 +2101,15 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("indexdef", DataType::Text),
                 ];
                 let mut rows = Vec::new();
-                for t in &tables {
-                    if !t.primary_key.is_empty() {
-                        rows.push(vec![
-                            Value::Text(t.schema.clone()),
-                            Value::Text(t.name.clone()),
-                            Value::Text(t.primary_key_constraint_name()),
-                            Value::Null,
-                            Value::Text(format_pk_index_def(t)),
-                        ]);
-                    }
-                    for idx in &t.indexes {
-                        rows.push(vec![
-                            Value::Text(t.schema.clone()),
-                            Value::Text(t.name.clone()),
-                            Value::Text(idx.name.clone()),
-                            Value::Null,
-                            Value::Text(format_index_def(t, idx)),
-                        ]);
-                    }
+                for index in tables.iter().flat_map(indexes_of) {
+                    let definition = index.definition();
+                    rows.push(vec![
+                        Value::Text(index.table.schema.clone()),
+                        Value::Text(index.table.name.clone()),
+                        Value::Text(index.name),
+                        Value::Null,
+                        Value::Text(definition),
+                    ]);
                 }
                 return Ok(Some(VirtualTable {
                     columns: cols,
@@ -2097,7 +2131,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Text(v.schema),
                             Value::Text(v.name),
                             Value::Text("postgres".into()),
-                            Value::Text(String::new()),
+                            Value::Text(format_view_sql(&v.query)),
                         ]
                     })
                     .collect();
@@ -2149,7 +2183,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Int64(c.confrelid),
                             Value::Text(c.confupdtype),
                             Value::Text(c.confdeltype),
-                            Value::Text("s".into()),
+                            Value::Text(c.confmatchtype),
                             Value::Bool(true),
                             Value::Int64(0),
                             Value::Bool(false),
@@ -2194,75 +2228,6 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     rows,
                 }));
             }
-            // Empty standard catalog tables frequently LEFT JOINed by psql \d, Prisma, Drizzle, sqlx
-            "pg_shdescription" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("objoid", DataType::Int4),
-                        col("classoid", DataType::Int4),
-                        col("description", DataType::Text),
-                    ],
-                    rows: Vec::new(),
-                }));
-            }
-            "pg_inherits" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("inhrelid", DataType::Int4),
-                        col("inhparent", DataType::Int4),
-                        col("inhseqno", DataType::Int4),
-                        col("inhdetachpending", DataType::Bool),
-                    ],
-                    rows: Vec::new(),
-                }));
-            }
-            "pg_trigger" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("oid", DataType::Int4),
-                        col("tgrelid", DataType::Int4),
-                        col("tgparentid", DataType::Int4),
-                        col("tgname", DataType::Text),
-                        col("tgfoid", DataType::Int4),
-                        col("tgtype", DataType::Int2),
-                        col("tgenabled", DataType::Text),
-                        col("tgisinternal", DataType::Bool),
-                        col("tgconstrrelid", DataType::Int4),
-                        col("tgconstraint", DataType::Int4),
-                    ],
-                    rows: Vec::new(),
-                }));
-            }
-            "pg_policy" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("oid", DataType::Int4),
-                        col("polname", DataType::Text),
-                        col("polrelid", DataType::Int4),
-                        col("polcmd", DataType::Text),
-                        col("polpermissive", DataType::Bool),
-                        col("polroles", DataType::Array(Box::new(DataType::Int4))),
-                        col("polqual", DataType::Text),
-                        col("polwithcheck", DataType::Text),
-                    ],
-                    rows: Vec::new(),
-                }));
-            }
-            "pg_policies" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("schemaname", DataType::Text),
-                        col("tablename", DataType::Text),
-                        col("policyname", DataType::Text),
-                        col("permissive", DataType::Text),
-                        col("roles", DataType::Array(Box::new(DataType::Text))),
-                        col("cmd", DataType::Text),
-                        col("qual", DataType::Text),
-                        col("with_check", DataType::Text),
-                    ],
-                    rows: Vec::new(),
-                }));
-            }
             "pg_stat_user_indexes" | "pg_stat_all_indexes" => {
                 let cols = vec![
                     col("relid", DataType::Int4),
@@ -2275,47 +2240,21 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("idx_tup_fetch", DataType::Int8),
                 ];
                 let mut rows = Vec::new();
-                for t in &tables {
-                    let toid = table_oid(t.id);
-                    if !t.primary_key.is_empty() {
-                        rows.push(vec![
-                            Value::Int64(toid),
-                            Value::Int64(pk_index_oid(t.id)),
-                            Value::Text(t.schema.clone()),
-                            Value::Text(t.name.clone()),
-                            Value::Text(t.primary_key_constraint_name()),
-                            Value::Int64(0),
-                            Value::Int64(0),
-                            Value::Int64(0),
-                        ]);
-                    }
-                    for idx in &t.indexes {
-                        rows.push(vec![
-                            Value::Int64(toid),
-                            Value::Int64(sec_index_oid(t.id, idx.id)),
-                            Value::Text(t.schema.clone()),
-                            Value::Text(t.name.clone()),
-                            Value::Text(idx.name.clone()),
-                            Value::Int64(0),
-                            Value::Int64(0),
-                            Value::Int64(0),
-                        ]);
-                    }
+                for index in tables.iter().flat_map(indexes_of) {
+                    rows.push(vec![
+                        Value::Int64(table_oid(index.table.id)),
+                        Value::Int64(index.oid),
+                        Value::Text(index.table.schema.clone()),
+                        Value::Text(index.table.name.clone()),
+                        Value::Text(index.name),
+                        Value::Int64(0),
+                        Value::Int64(0),
+                        Value::Int64(0),
+                    ]);
                 }
                 return Ok(Some(VirtualTable {
                     columns: cols,
                     rows,
-                }));
-            }
-            "pg_rules" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("schemaname", DataType::Text),
-                        col("tablename", DataType::Text),
-                        col("rulename", DataType::Text),
-                        col("definition", DataType::Text),
-                    ],
-                    rows: Vec::new(),
                 }));
             }
             "pg_opclass" => {
@@ -2386,29 +2325,6 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     rows,
                 }));
             }
-            "pg_opfamily" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("oid", DataType::Int4),
-                        col("opfmethod", DataType::Int4),
-                        col("opfname", DataType::Text),
-                        col("opfnamespace", DataType::Int4),
-                        col("opfowner", DataType::Int4),
-                    ],
-                    rows: Vec::new(),
-                }));
-            }
-            "pg_matviews" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("schemaname", DataType::Text),
-                        col("matviewname", DataType::Text),
-                        col("matviewowner", DataType::Text),
-                        col("definition", DataType::Text),
-                    ],
-                    rows: Vec::new(),
-                }));
-            }
             "pg_available_extensions" => {
                 let installed = list_extensions(view)?;
                 let rows = (extensions::AVAILABLE.iter())
@@ -2427,6 +2343,40 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         col("name", DataType::Text),
                         col("default_version", DataType::Text),
                         col("installed_version", DataType::Text),
+                        col("comment", DataType::Text),
+                    ],
+                    rows,
+                }));
+            }
+            "pg_available_extension_versions" => {
+                let installed = list_extensions(view)?;
+                let rows = (extensions::AVAILABLE.iter())
+                    .map(|e| {
+                        let is_installed =
+                            (installed.iter()).any(|i| i.name == e.name && i.version == e.version);
+                        vec![
+                            Value::Text(e.name.into()),
+                            Value::Text(e.version.into()),
+                            Value::Bool(is_installed),
+                            Value::Bool(false),
+                            Value::Bool(true),
+                            Value::Bool(e.relocatable),
+                            e.schema.map_or(Value::Null, |s| Value::Text(s.into())),
+                            Value::Null,
+                            Value::Text(e.comment.into()),
+                        ]
+                    })
+                    .collect();
+                return Ok(Some(VirtualTable {
+                    columns: vec![
+                        col("name", DataType::Text),
+                        col("version", DataType::Text),
+                        col("installed", DataType::Bool),
+                        col("superuser", DataType::Bool),
+                        col("trusted", DataType::Bool),
+                        col("relocatable", DataType::Bool),
+                        col("schema", DataType::Text),
+                        col("requires", DataType::Array(Box::new(DataType::Text))),
                         col("comment", DataType::Text),
                     ],
                     rows,
@@ -2483,6 +2433,20 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Text(if is_identity { "i" } else { "a" }.into()),
                         ]);
                     }
+                }
+                // The only type that an extension has in `pg_type`.
+                if let Some(vector) = extensions::find("vector")
+                    && list_extensions(view)?.iter().any(|e| e.name == vector.name)
+                {
+                    rows.push(vec![
+                        Value::Int64(1247),
+                        Value::Int64(VECTOR_OID),
+                        Value::Int64(0),
+                        Value::Int64(3079),
+                        Value::Int64(vector.oid),
+                        Value::Int64(0),
+                        Value::Text("e".into()),
+                    ]);
                 }
                 return Ok(Some(VirtualTable {
                     columns: vec![
@@ -2587,127 +2551,234 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     ],
                 }));
             }
-            "pg_proc" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("oid", DataType::Int4),
-                        col("proname", DataType::Text),
-                        col("pronamespace", DataType::Int4),
-                        col("proowner", DataType::Int4),
-                        col("prolang", DataType::Int4),
-                        col("prokind", DataType::Text),
-                        col("prorettype", DataType::Int4),
-                        col("proargtypes", DataType::Array(Box::new(DataType::Int4))),
-                        col("prosrc", DataType::Text),
-                    ],
+            name => {
+                return Ok(empty_catalog(name).map(|columns| VirtualTable {
+                    columns,
                     rows: Vec::new(),
                 }));
             }
-            "pg_statistic_ext" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("oid", DataType::Int4),
-                        col("stxrelid", DataType::Int4),
-                        col("stxname", DataType::Text),
-                        col("stxnamespace", DataType::Int4),
-                        col("stxkeys", DataType::Array(Box::new(DataType::Int2))),
-                        col("stxkind", DataType::Array(Box::new(DataType::Text))),
-                    ],
-                    rows: Vec::new(),
-                }));
-            }
-            "pg_publication" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("oid", DataType::Int4),
-                        col("pubname", DataType::Text),
-                        col("pubowner", DataType::Int4),
-                        col("puballtables", DataType::Bool),
-                        col("pubinsert", DataType::Bool),
-                        col("pubupdate", DataType::Bool),
-                        col("pubdelete", DataType::Bool),
-                        col("pubtruncate", DataType::Bool),
-                        col("pubviaroot", DataType::Bool),
-                    ],
-                    rows: Vec::new(),
-                }));
-            }
-            "pg_publication_rel" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("oid", DataType::Int4),
-                        col("prpubid", DataType::Int4),
-                        col("prrelid", DataType::Int4),
-                        col("prqual", DataType::Text),
-                        col("prattrs", DataType::Array(Box::new(DataType::Int2))),
-                    ],
-                    rows: Vec::new(),
-                }));
-            }
-            "pg_publication_namespace" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("oid", DataType::Int4),
-                        col("pnpubid", DataType::Int4),
-                        col("pnnspid", DataType::Int4),
-                    ],
-                    rows: Vec::new(),
-                }));
-            }
-            "pg_rewrite" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("oid", DataType::Int4),
-                        col("rulename", DataType::Text),
-                        col("ev_class", DataType::Int4),
-                        col("ev_type", DataType::Text),
-                        col("ev_enabled", DataType::Text),
-                        col("is_instead", DataType::Bool),
-                    ],
-                    rows: Vec::new(),
-                }));
-            }
-            "pg_publication_tables" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("pubname", DataType::Text),
-                        col("schemaname", DataType::Text),
-                        col("tablename", DataType::Text),
-                    ],
-                    rows: Vec::new(),
-                }));
-            }
-            "pg_locks" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("locktype", DataType::Text),
-                        col("database", DataType::Int4),
-                        col("relation", DataType::Int4),
-                        col("pid", DataType::Int4),
-                        col("mode", DataType::Text),
-                        col("granted", DataType::Bool),
-                    ],
-                    rows: Vec::new(),
-                }));
-            }
-            _ => {}
         }
     }
 
     Ok(None)
 }
 
+/// The catalogs of what Kvist does not have. Tools still join them.
+fn empty_catalog(name: &str) -> Option<Vec<ColumnInfo>> {
+    Some(match name {
+        "pg_aggregate" => vec![
+            col("aggfnoid", DataType::Int4),
+            col("aggkind", DataType::Text),
+            col("aggnumdirectargs", DataType::Int2),
+            col("aggtransfn", DataType::Int4),
+            col("aggfinalfn", DataType::Int4),
+            col("aggcombinefn", DataType::Int4),
+            col("aggserialfn", DataType::Int4),
+            col("aggdeserialfn", DataType::Int4),
+            col("aggmtransfn", DataType::Int4),
+            col("aggminvtransfn", DataType::Int4),
+            col("aggmfinalfn", DataType::Int4),
+            col("aggfinalextra", DataType::Bool),
+            col("aggmfinalextra", DataType::Bool),
+            col("aggfinalmodify", DataType::Text),
+            col("aggmfinalmodify", DataType::Text),
+            col("aggsortop", DataType::Int4),
+            col("aggtranstype", DataType::Int4),
+            col("aggtransspace", DataType::Int4),
+            col("aggmtranstype", DataType::Int4),
+            col("aggmtransspace", DataType::Int4),
+            col("agginitval", DataType::Text),
+            col("aggminitval", DataType::Text),
+        ],
+        "pg_auth_members" => vec![
+            col("oid", DataType::Int4),
+            col("roleid", DataType::Int4),
+            col("member", DataType::Int4),
+            col("grantor", DataType::Int4),
+            col("admin_option", DataType::Bool),
+            col("inherit_option", DataType::Bool),
+            col("set_option", DataType::Bool),
+        ],
+        "pg_db_role_setting" => vec![
+            col("setdatabase", DataType::Int4),
+            col("setrole", DataType::Int4),
+            col("setconfig", DataType::Array(Box::new(DataType::Text))),
+        ],
+        "pg_default_acl" => vec![
+            col("oid", DataType::Int4),
+            col("defaclrole", DataType::Int4),
+            col("defaclnamespace", DataType::Int4),
+            col("defaclobjtype", DataType::Text),
+            col("defaclacl", DataType::Array(Box::new(DataType::Text))),
+        ],
+        "pg_event_trigger" => vec![
+            col("oid", DataType::Int4),
+            col("evtname", DataType::Text),
+            col("evtevent", DataType::Text),
+            col("evtowner", DataType::Int4),
+            col("evtfoid", DataType::Int4),
+            col("evtenabled", DataType::Text),
+            col("evttags", DataType::Array(Box::new(DataType::Text))),
+        ],
+        "pg_inherits" => vec![
+            col("inhrelid", DataType::Int4),
+            col("inhparent", DataType::Int4),
+            col("inhseqno", DataType::Int4),
+            col("inhdetachpending", DataType::Bool),
+        ],
+        "pg_init_privs" => vec![
+            col("objoid", DataType::Int4),
+            col("classoid", DataType::Int4),
+            col("objsubid", DataType::Int4),
+            col("privtype", DataType::Text),
+            col("initprivs", DataType::Array(Box::new(DataType::Text))),
+        ],
+        "pg_locks" => vec![
+            col("locktype", DataType::Text),
+            col("database", DataType::Int4),
+            col("relation", DataType::Int4),
+            col("pid", DataType::Int4),
+            col("mode", DataType::Text),
+            col("granted", DataType::Bool),
+        ],
+        "pg_matviews" => vec![
+            col("schemaname", DataType::Text),
+            col("matviewname", DataType::Text),
+            col("matviewowner", DataType::Text),
+            col("definition", DataType::Text),
+        ],
+        "pg_operator" => vec![
+            col("oid", DataType::Int4),
+            col("oprname", DataType::Text),
+            col("oprnamespace", DataType::Int4),
+            col("oprowner", DataType::Int4),
+            col("oprkind", DataType::Text),
+            col("oprleft", DataType::Int4),
+            col("oprright", DataType::Int4),
+            col("oprresult", DataType::Int4),
+            col("oprcode", DataType::Int4),
+        ],
+        "pg_opfamily" => vec![
+            col("oid", DataType::Int4),
+            col("opfmethod", DataType::Int4),
+            col("opfname", DataType::Text),
+            col("opfnamespace", DataType::Int4),
+            col("opfowner", DataType::Int4),
+        ],
+        "pg_policies" => vec![
+            col("schemaname", DataType::Text),
+            col("tablename", DataType::Text),
+            col("policyname", DataType::Text),
+            col("permissive", DataType::Text),
+            col("roles", DataType::Array(Box::new(DataType::Text))),
+            col("cmd", DataType::Text),
+            col("qual", DataType::Text),
+            col("with_check", DataType::Text),
+        ],
+        "pg_policy" => vec![
+            col("oid", DataType::Int4),
+            col("polname", DataType::Text),
+            col("polrelid", DataType::Int4),
+            col("polcmd", DataType::Text),
+            col("polpermissive", DataType::Bool),
+            col("polroles", DataType::Array(Box::new(DataType::Int4))),
+            col("polqual", DataType::Text),
+            col("polwithcheck", DataType::Text),
+        ],
+        "pg_proc" => vec![
+            col("oid", DataType::Int4),
+            col("proname", DataType::Text),
+            col("pronamespace", DataType::Int4),
+            col("proowner", DataType::Int4),
+            col("prolang", DataType::Int4),
+            col("prokind", DataType::Text),
+            col("prorettype", DataType::Int4),
+            col("proargtypes", DataType::Array(Box::new(DataType::Int4))),
+            col("prosrc", DataType::Text),
+        ],
+        "pg_publication" => vec![
+            col("oid", DataType::Int4),
+            col("pubname", DataType::Text),
+            col("pubowner", DataType::Int4),
+            col("puballtables", DataType::Bool),
+            col("pubinsert", DataType::Bool),
+            col("pubupdate", DataType::Bool),
+            col("pubdelete", DataType::Bool),
+            col("pubtruncate", DataType::Bool),
+            col("pubviaroot", DataType::Bool),
+        ],
+        "pg_publication_namespace" => vec![
+            col("oid", DataType::Int4),
+            col("pnpubid", DataType::Int4),
+            col("pnnspid", DataType::Int4),
+        ],
+        "pg_publication_rel" => vec![
+            col("oid", DataType::Int4),
+            col("prpubid", DataType::Int4),
+            col("prrelid", DataType::Int4),
+            col("prqual", DataType::Text),
+            col("prattrs", DataType::Array(Box::new(DataType::Int2))),
+        ],
+        "pg_publication_tables" => vec![
+            col("pubname", DataType::Text),
+            col("schemaname", DataType::Text),
+            col("tablename", DataType::Text),
+        ],
+        "pg_range" => vec![
+            col("rngtypid", DataType::Int4),
+            col("rngsubtype", DataType::Int4),
+            col("rngmultitypid", DataType::Int4),
+            col("rngcollation", DataType::Int4),
+            col("rngsubopc", DataType::Int4),
+            col("rngcanonical", DataType::Int4),
+            col("rngsubdiff", DataType::Int4),
+        ],
+        "pg_rewrite" => vec![
+            col("oid", DataType::Int4),
+            col("rulename", DataType::Text),
+            col("ev_class", DataType::Int4),
+            col("ev_type", DataType::Text),
+            col("ev_enabled", DataType::Text),
+            col("is_instead", DataType::Bool),
+        ],
+        "pg_rules" => vec![
+            col("schemaname", DataType::Text),
+            col("tablename", DataType::Text),
+            col("rulename", DataType::Text),
+            col("definition", DataType::Text),
+        ],
+        "pg_shdescription" => vec![
+            col("objoid", DataType::Int4),
+            col("classoid", DataType::Int4),
+            col("description", DataType::Text),
+        ],
+        "pg_statistic_ext" => vec![
+            col("oid", DataType::Int4),
+            col("stxrelid", DataType::Int4),
+            col("stxname", DataType::Text),
+            col("stxnamespace", DataType::Int4),
+            col("stxkeys", DataType::Array(Box::new(DataType::Int2))),
+            col("stxkind", DataType::Array(Box::new(DataType::Text))),
+        ],
+        "pg_trigger" => vec![
+            col("oid", DataType::Int4),
+            col("tgrelid", DataType::Int4),
+            col("tgparentid", DataType::Int4),
+            col("tgname", DataType::Text),
+            col("tgfoid", DataType::Int4),
+            col("tgtype", DataType::Int2),
+            col("tgenabled", DataType::Text),
+            col("tgisinternal", DataType::Bool),
+            col("tgconstrrelid", DataType::Int4),
+            col("tgconstraint", DataType::Int4),
+        ],
+        _ => return None,
+    })
+}
+
 fn col(name: &str, data_type: DataType) -> ColumnInfo {
     ColumnInfo {
         name: name.to_string(),
         data_type,
-    }
-}
-
-fn match_enum_type_display(schema: &str, name: &str, td: &str) -> bool {
-    if let Some((s, n)) = td.split_once('.') {
-        schema.eq_ignore_ascii_case(s) && name.eq_ignore_ascii_case(n)
-    } else {
-        name.eq_ignore_ascii_case(td)
     }
 }

@@ -6462,6 +6462,10 @@ impl Session {
                     schema.as_deref(),
                     name,
                     &self.database,
+                    &|view| match (&time_snap, self.catalog()) {
+                        (None, Ok(c)) => c.view_columns(view, || self.view_columns(&view.query)),
+                        _ => self.view_columns(&view.query),
+                    },
                 )? {
                     let names = vt
                         .columns
@@ -7242,7 +7246,10 @@ impl Session {
                             if let Some(pos) =
                                 enums.iter().position(|e| e.name.eq_ignore_ascii_case(base))
                             {
-                                crate::pg_catalog::enum_type_oid(pos)
+                                match is_arr {
+                                    true => crate::pg_catalog::enum_array_type_oid(pos),
+                                    false => crate::pg_catalog::enum_type_oid(pos),
+                                }
                             } else {
                                 return Err(SqlError::Pg {
                                     code: "42704",
@@ -7335,6 +7342,7 @@ impl Session {
                     name.to_ascii_lowercase().as_str(),
                     "pg_get_indexdef"
                         | "pg_get_constraintdef"
+                        | "pg_get_viewdef"
                         | "pg_get_serial_sequence"
                         | "format_type"
                         | "current_database"
@@ -7389,6 +7397,7 @@ impl Session {
                         let def = self.with_catalog(|c, v| c.constraintdef(v, oid))?;
                         Ok(def.map(Value::Text).unwrap_or(Value::Null))
                     }
+                    "pg_get_viewdef" => self.viewdef(vals.first()),
                     "format_type" => {
                         let toid = vals
                             .first()
@@ -9797,6 +9806,7 @@ fn is_session_function(name: &str) -> bool {
             | "__kvist_array_subquery"
             | "pg_get_indexdef"
             | "pg_get_constraintdef"
+            | "pg_get_viewdef"
             | "pg_get_serial_sequence"
             | "format_type"
             | "current_database"
