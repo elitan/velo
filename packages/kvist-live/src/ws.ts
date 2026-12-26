@@ -16,6 +16,7 @@ import {
   type KvistLiveEngine,
   type LiveSubscriber,
 } from "./engine";
+import { encodeMessage } from "./frames";
 import type {
   ClientToServerMessage,
   LiveQueryPatch,
@@ -74,7 +75,7 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
   private send(msg: ServerToClientMessage): void {
     if (this.closed) return;
     try {
-      this.socket.send(JSON.stringify(msg));
+      this.socket.send(encodeMessage(msg));
     } catch {
       // socket closed
     }
