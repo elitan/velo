@@ -12,8 +12,9 @@ use crate::errors::map_kvist_err;
 use crate::features::backups::check_pitr_window;
 use crate::lifecycle::{change_branch, change_project};
 use crate::ops::{
-    build_branch_route, build_connection_info, ensure_branch_running, from_clone_strategy,
-    is_default_project, listed_password, log_branch_event, pause_branch, search_words,
+    build_branch_route, build_connection_info, check_expiry, ensure_branch_running,
+    from_clone_strategy, is_default_project, listed_password, log_branch_event, pause_branch,
+    search_words,
 };
 use crate::security::{audit, require_auth};
 
@@ -601,10 +602,7 @@ async fn update_branch_locked(
             !branch.is_root || expires_at.is_none(),
             "cannot set expiry on root branch"
         );
-        ensure!(
-            expires_at.is_none_or(|at| at > now),
-            "the expiry time must be in the future"
-        );
+        check_expiry(expires_at, now)?;
     }
     let expires_at = patch.expires_at.unwrap_or(branch.expires_at);
     let protected = patch.protected.unwrap_or(branch.protected);

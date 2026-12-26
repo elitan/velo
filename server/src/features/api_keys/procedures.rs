@@ -1,7 +1,7 @@
 use chrono::Utc;
 use kvist_core::naming::display_name;
 use kvist_core::normalize_slug;
-use northstack::{Ctx, RpcError, RpcResult, ensure};
+use northstack::{Ctx, RpcError, RpcResult};
 use rand::Rng;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -11,6 +11,7 @@ use super::types::*;
 use crate::AppState;
 use crate::db::{ApiKey, ApiKeyRole};
 use crate::errors::map_kvist_err;
+use crate::ops::check_expiry;
 use crate::security::{AuditScope, audit, require_auth};
 
 pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListApiKeysOutput> {
@@ -48,10 +49,7 @@ pub async fn create(ctx: Ctx<AppState>, input: CreateApiKeyInput) -> RpcResult<C
     let token = format!("kvist_{hex_secret}");
     let prefix = format!("kvist_{}", &hex_secret[..8]);
     let now = Utc::now();
-    ensure!(
-        input.expires_at.is_none_or(|at| at > now),
-        "the expiry time must be in the future"
-    );
+    check_expiry(input.expires_at, now)?;
 
     let key = ApiKey {
         id: Uuid::now_v7(),

@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use kvist_core::BranchLifecycleState;
 use kvist_core::naming::display_name;
-use kvist_core::{BranchLifecycleState, normalize_slug};
 use kvist_db::{KvistDbBranchCreated, sha256_path, verify_backup_sha256};
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use serde_json::json;
@@ -21,7 +21,7 @@ use crate::db::{
     BranchEventType, BranchStatus, Project,
 };
 use crate::errors::map_kvist_err;
-use crate::features::branches::list_branches_inner;
+use crate::features::branches::{branch_slug, list_branches_inner};
 use crate::features::snapshots::create_snapshot_locked;
 use crate::lifecycle::{ProjectLock, change_project, finish};
 use crate::ops::{build_branch_route, ensure_branch_running, is_default_project, log_branch_event};
@@ -880,11 +880,7 @@ async fn recover_from_backup_inner(
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("recover-{}", Utc::now().format("%m%d-%H%M%S")));
-            let slug = normalize_slug(&raw_name.to_ascii_lowercase().replace(
-                |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
-                "-",
-            ))
-            .map_err(map_kvist_err)?;
+            let slug = branch_slug(&raw_name)?;
 
             let branch_id = Uuid::now_v7();
             let created = ctx
@@ -1081,11 +1077,7 @@ async fn recover_pitr_inner(
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| format!("pitr-{}", input.target_time.format("%m%d-%H%M%S")));
-            let slug = normalize_slug(&raw_name.to_ascii_lowercase().replace(
-                |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
-                "-",
-            ))
-            .map_err(map_kvist_err)?;
+            let slug = branch_slug(&raw_name)?;
             let branch_id = Uuid::now_v7();
             let created = ctx
                 .state
