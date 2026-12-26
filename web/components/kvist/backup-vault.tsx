@@ -193,7 +193,7 @@ function BackupRow({
   const age = formatAge(ageSecs);
   const isReady = backup.status === "ready";
   const isRestoring = restores.some((r) => r.status === "running");
-  const source = { kind: "backup", backup, restores } as const;
+  const source = { kind: "backup", backup } as const;
 
   const pin = api.backups.pin.useMutation({
     onSuccess: (next) => {
@@ -260,7 +260,7 @@ function BackupRow({
           <span className="xl:hidden">, {KIND_LABELS[backup.kind].toLowerCase()}</span>
           <span className="sm:hidden">, {age}</span>
         </p>
-        {restores.map((restore) => (
+        {latestPerBranch(restores).map((restore) => (
           <RestoreLine key={restore.id} restore={restore} />
         ))}
       </TableCell>
@@ -379,6 +379,13 @@ function BackupRow({
   );
 }
 
+/** Without the older restores to the same branch. The list is newest first. */
+function latestPerBranch(restores: BackupRestore[]): BackupRestore[] {
+  return restores.filter(
+    (r, at) => restores.findIndex((other) => other.branchSlug === r.branchSlug) === at,
+  );
+}
+
 /** A restore that took longer than the dialog stayed open. */
 function RestoreLine({ restore }: { restore: BackupRestore }) {
   const { status, branchSlug, error } = restore;
@@ -387,7 +394,7 @@ function RestoreLine({ restore }: { restore: BackupRestore }) {
       ? `Restoring ${branchSlug}…`
       : status === "done"
         ? `Restored ${branchSlug}`
-        : `Could not restore ${branchSlug}: ${error ?? "unknown error"}`;
+        : `Restore of ${branchSlug} failed: ${error ?? "unknown error"}`;
   return (
     <p
       role="status"

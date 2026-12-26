@@ -512,13 +512,12 @@ async fn a_large_backup_comes_back_from_s3_as_it_was() {
     assert_eq!(found, "3000");
 }
 
-/// Ask again for as long as the answer is that it still goes on.
+/// Verify again for as long as the answer is that it still goes on.
 async fn at_the_end(srv: &Server, rpc: &str, input: &Value) -> Result<Value, String> {
     within(60, "a long call", async {
         loop {
             match srv.try_call(rpc, input.clone()).await {
                 Err(err) if err.message.contains("still being checked") => {}
-                Ok(out) if out["status"] == "running" => {}
                 res => return res.map_err(|err| err.message),
             }
         }
@@ -555,15 +554,26 @@ async fn a_long_download_goes_on_in_the_background() {
 
     let input = json!({ "backupId": id, "mode": "restore_in_place" });
     let go_on = hold();
+    let mut started = Value::Null;
     for _ in 0..2 {
         let restore = srv.call("backups.recoverFromBackup", input.clone());
         let out = within(10, "an answer", restore).await;
         assert_eq!(out["status"], "running", "{out}");
+        started = out["restore"]["id"].clone();
         assert_eq!(text(&srv, &main, "SELECT count(*) FROM t").await, "0");
     }
     go_on.notify_one();
-    let restored = at_the_end(&srv, "backups.recoverFromBackup", &input).await;
-    restored.unwrap();
+    within(60, "a restore", async {
+        loop {
+            let input = json!({ "id": started });
+            let now = srv.call("backups.getRestore", input).await;
+            match now["status"].as_str() {
+                Some("running") => tokio::time::sleep(Duration::from_millis(20)).await,
+                status => return assert_eq!(status, Some("done"), "{now}"),
+            }
+        }
+    })
+    .await;
     check_restored(&srv, &main, "after a long download").await;
     assert_eq!(s3.with(|b| b.downloads), 1);
 

@@ -4,6 +4,6 @@ import type { BackupRestore } from "./BackupRestore";
 
 export type ListBackupsOutput = { backups: Array<Backup>, 
 /**
- * The restores that run, and those that ended without telling anybody. Newest first.
+ * The restores that were answered with "running", until an hour after their end. Newest first.
  */
 restores: Array<BackupRestore>, };

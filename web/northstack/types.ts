@@ -110,6 +110,7 @@ export type { ResetBranchOutput } from "./types/ResetBranchOutput";
 export type { ResetPasswordInput } from "./types/ResetPasswordInput";
 export type { ResetQueryStatsOutput } from "./types/ResetQueryStatsOutput";
 export type { ResetRolePasswordInput } from "./types/ResetRolePasswordInput";
+export type { RestoreIdInput } from "./types/RestoreIdInput";
 export type { RestoreStatus } from "./types/RestoreStatus";
 export type { RevokeApiKeyInput } from "./types/RevokeApiKeyInput";
 export type { RevokeApiKeyOutput } from "./types/RevokeApiKeyOutput";

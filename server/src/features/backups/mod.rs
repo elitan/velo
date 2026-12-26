@@ -24,6 +24,7 @@ pub fn rpc() -> Rpc<AppState> {
         .query("backups.getPolicy", procedures::get_policy)
         .query("backups.status", procedures::status)
         .query("backups.list", procedures::list)
+        .query("backups.getRestore", procedures::get_restore)
         .mutation("backups.updatePolicy", procedures::update_policy)
         .mutation("backups.create", procedures::create)
         .mutation("backups.pin", procedures::pin)

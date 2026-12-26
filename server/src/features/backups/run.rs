@@ -77,6 +77,11 @@ impl BackupRuns {
             .is_some_and(|slot| slot.try_lock().is_err())
     }
 
+    /// Whether a backup is checked, restored or deleted right now.
+    pub fn is_in_use(&self, backup_id: Uuid) -> bool {
+        self.uses.contains(backup_id)
+    }
+
     pub(super) fn is_copying(&self, project_id: Uuid) -> bool {
         self.copying.is_used(project_id)
     }

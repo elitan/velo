@@ -1,5 +1,12 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { api, navigate, type Backup, type BackupRestore, type RecoveryOutput } from "northstack";
+import {
+  api,
+  isRpcError,
+  navigate,
+  type Backup,
+  type BackupRestore,
+  type RecoveryOutput,
+} from "northstack";
 import { toast } from "sonner";
 import { describePhases, formatDateTime, formatMs } from "@/lib/format";
 import { refreshUntil } from "@/lib/steady-query";
@@ -9,8 +16,7 @@ import { currentTimeZone } from "./use-time-zone";
 /** What to recover: a moment in the PITR window, or one stored backup. */
 export type RecoverySource =
   | { kind: "pitr"; projectId: string; targetTime: string; commitId?: number }
-  /** `restores` are the ones of this backup that the vault shows. */
-  | { kind: "backup"; backup: Backup; restores: BackupRestore[] };
+  | { kind: "backup"; backup: Backup };
 
 /** The moment the recovered data comes from. */
 export function sourceTime(source: RecoverySource): string {
@@ -65,14 +71,50 @@ function toastRestored(source: RecoverySource, output: RecoveryOutput) {
   );
 }
 
-function toastGoesOn({ branchSlug, mode }: BackupRestore) {
-  toast.info(`Still restoring ${branchSlug}`, {
-    duration: 15_000,
+const POLL_MS = 3_000;
+
+/** Tell how a restore ends that takes longer than the dialog stays open. Asking never starts one. */
+async function followRestore({ id, branchSlug, mode }: BackupRestore) {
+  const toastId = toast.loading(`Still restoring ${branchSlug}`, {
     description:
       mode === "restore_in_place"
-        ? "It goes on in the background, and the branch keeps its data until then. The backup vault shows when it's done."
-        : "It goes on in the background. The backup vault shows when it's done.",
+        ? "It goes on in the background, and the branch keeps its data until then."
+        : "It goes on in the background.",
   });
+  // The last toast stays until it's closed: nobody may be looking when a long restore ends.
+  const ended = { id: toastId, duration: Infinity, closeButton: true };
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+    let restore: BackupRestore;
+    try {
+      restore = await api.backups.getRestore.call({ id });
+    } catch (error) {
+      // Without an answer from the server, it may still go on.
+      if (!isRpcError(error) || error.status >= 500) continue;
+      toast.warning(`Nobody knows how the restore of ${branchSlug} ended`, {
+        ...ended,
+        description: error.message,
+      });
+      return;
+    }
+    if (restore.status === "running") continue;
+    if (restore.status === "failed") {
+      toast.error(`Restore of ${branchSlug} failed`, {
+        ...ended,
+        description: restore.error ?? undefined,
+      });
+      return;
+    }
+    const { branchId, safetySnapshotName } = restore;
+    toast.success(`Restored ${branchSlug}`, {
+      ...ended,
+      description: safetySnapshotName
+        ? `The previous state is saved as ${safetySnapshotName}.`
+        : undefined,
+      action: { label: "Open", onClick: () => navigate(`/branches/${branchId}`) },
+    });
+    return;
+  }
 }
 
 /** One call for both kinds of source, so the dialogs don't care which they have. */
@@ -95,7 +137,7 @@ export function useRecovery(source: RecoverySource, onDone: () => void) {
     onSuccess: (output, input) => {
       if (output.status === "done") return onSuccess(output, input);
       onDone();
-      toastGoesOn(output.restore);
+      void followRestore(output.restore);
     },
   });
 
@@ -108,9 +150,7 @@ export function useRecovery(source: RecoverySource, onDone: () => void) {
       const { projectId, targetTime } = source;
       pitr.mutate({ projectId, targetTime, ...options });
     } else {
-      // Whoever clicks again has seen how the last one ended, and wants a new one.
-      const seen = source.restores.filter((r) => r.status !== "running").map((r) => r.id);
-      backup.mutate({ backupId: source.backup.id, seen, ...options });
+      backup.mutate({ backupId: source.backup.id, ...options });
     }
   }
 

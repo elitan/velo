@@ -171,20 +171,43 @@ fn as_new(backup: &str, name: &str) -> Value {
     json!({ "backupId": backup, "mode": "new_branch", "newBranchName": name })
 }
 
-/// Ask until the answer is not that the restore goes on.
-async fn until_done(srv: &Server, input: &Value) -> Result<Value, String> {
+/// Start a restore. Returns its id.
+async fn start(srv: &Server, input: &Value) -> Value {
+    let mut out = srv.call(RESTORE, input.clone()).await;
+    assert_eq!(out["status"], "running", "{out}");
+    out["restore"]["id"].take()
+}
+
+/// Ask how a restore goes, without starting one.
+async fn ask(srv: &Server, id: &Value) -> Value {
+    srv.call("backups.getRestore", json!({ "id": id })).await
+}
+
+/// Ask until a restore has ended.
+async fn end_of(srv: &Server, id: &Value) -> Value {
     within(60, "a restore", async {
         loop {
-            match srv.try_call(RESTORE, input.clone()).await {
-                Ok(out) if out["status"] == "running" => {}
-                res => return res.map_err(|err| err.message),
+            let restore = ask(srv, id).await;
+            if restore["status"] != "running" {
+                return restore;
             }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
 }
 
-/// Wait until no restore runs. Returns those in the list.
+/// Restore, for as long as it takes. Returns the id of the branch.
+async fn restore(srv: &Server, input: &Value) -> Uuid {
+    let out = srv.call(RESTORE, input.clone()).await;
+    let branch = match out["status"].as_str() {
+        Some("running") => end_of(srv, &out["restore"]["id"]).await["branchId"].take(),
+        _ => out["branch"]["branch"]["id"].clone(),
+    };
+    branch.as_str().unwrap().parse().unwrap()
+}
+
+/// Wait until no restore in the list runs. Returns the list.
 async fn ended(srv: &Server, of: &Target) -> Vec<Value> {
     within(30, "the end of all restores", async {
         loop {
@@ -233,18 +256,15 @@ async fn a_long_restore_is_answered_in_time_and_runs_once() {
     run(&srv, main.id, "INSERT INTO t VALUES (3)").await;
     assert_eq!(count(&srv, main.id).await, "3");
     held.end(&srv, check, GOOD).await;
-    let after = ended(&srv, &main).await;
-    assert_eq!(after.len(), 1);
-    assert_eq!(after[0]["status"], "done", "{after:?}");
-    assert!(after[0]["finishedAt"].is_string());
+    let done = end_of(&srv, &first["restore"]["id"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(done["branchId"], json!(main.id));
+    assert!(done["finishedAt"].is_string());
     assert_eq!(count(&srv, main.id).await, "1");
-
-    let done = until_done(&srv, &in_place(&id)).await.unwrap();
-    assert_eq!(done["branch"]["branch"]["id"], json!(main.id));
     let snapshots = safety_snapshots(&srv, &main).await;
     assert_eq!(snapshots.len(), 1, "it ran once");
     assert_eq!(done["safetySnapshotName"], snapshots[0]["name"]);
-    assert!(ended(&srv, &main).await.is_empty(), "somebody got the end");
+    assert_eq!(ended(&srv, &main).await, [done]);
     let input = json!({ "branchId": main.id, "snapshotId": snapshots[0]["id"] });
     srv.call("snapshots.rollback", input).await;
     assert_eq!(count(&srv, main.id).await, "3");
@@ -259,27 +279,23 @@ async fn a_wrong_checksum_after_the_answer_restores_nothing() {
     run(&srv, main.id, "INSERT INTO t VALUES (2)").await;
     for input in [in_place(&id), as_new(&id, "back")] {
         let held = Held::new(&srv, &main, &id).await;
-        let first = srv.call(RESTORE, input.clone()).await;
-        assert_eq!(first["status"], "running");
+        let id = start(&srv, &input).await;
         let check = held.reached().await;
         held.end(&srv, check, BAD).await;
 
-        let after = ended(&srv, &main).await;
-        assert_eq!(after[0]["status"], "failed", "{after:?}");
-        let reason = after[0]["error"].as_str().unwrap();
+        let after = end_of(&srv, &id).await;
+        assert_eq!(after["status"], "failed", "{after}");
+        let reason = after["error"].as_str().unwrap();
         assert!(reason.contains("checksum mismatch"), "{reason}");
+        assert_eq!(after["safetySnapshotName"], Value::Null);
         assert_eq!(count(&srv, main.id).await, "2");
         assert!(safety_snapshots(&srv, &main).await.is_empty());
         srv.settle("a failed restore").await;
+        assert_eq!(ask(&srv, &id).await, after, "for all who ask");
 
-        let err = srv.error(RESTORE, input.clone()).await;
-        assert!(err.contains("the last restore of this backup"), "{err}");
-        assert!(err.contains("checksum mismatch"), "{err}");
-        assert!(ended(&srv, &main).await.is_empty());
         // The real archive is back.
-        let out = until_done(&srv, &input).await.unwrap();
-        let restored = out["branch"]["branch"]["id"].as_str().unwrap();
-        assert_eq!(count(&srv, restored.parse().unwrap()).await, "1");
+        let restored = restore(&srv, &input).await;
+        assert_eq!(count(&srv, restored).await, "1");
         if input["mode"] == "restore_in_place" {
             let snapshot = &safety_snapshots(&srv, &main).await[0]["id"];
             let input = json!({ "branchId": main.id, "snapshotId": snapshot });
@@ -288,6 +304,88 @@ async fn a_wrong_checksum_after_the_answer_restores_nothing() {
                 .await;
         }
     }
+}
+
+/// Two clients started the same restore. Whoever asks later must not lose what was written since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asking_never_starts_a_restore() {
+    let (srv, main) = setup(SHORT).await;
+    let id = backup(&srv, &main).await;
+    let held = Held::new(&srv, &main, &id).await;
+    let one = start(&srv, &in_place(&id)).await;
+    let two = start(&srv, &in_place(&id)).await;
+    let check = held.reached().await;
+    held.end(&srv, check, GOOD).await;
+    assert_eq!(end_of(&srv, &one).await["status"], "done");
+    run(&srv, main.id, "INSERT INTO t VALUES (2)").await;
+    for _ in 0..3 {
+        assert_eq!(ask(&srv, &two).await["status"], "done");
+    }
+    assert!(
+        ended(&srv, &main)
+            .await
+            .iter()
+            .all(|r| r["status"] == "done")
+    );
+    assert_eq!(count(&srv, main.id).await, "2");
+
+    // A server that was restarted doesn't know.
+    let input = json!({ "id": Uuid::now_v7() });
+    let err = srv.error("backups.getRestore", input).await;
+    assert!(err.contains("NotFound: unknown restore"), "{err}");
+    assert!(err.contains("Look at the branch"), "{err}");
+    assert_eq!(safety_snapshots(&srv, &main).await.len(), 1);
+
+    // A new call is a new restore.
+    restore(&srv, &in_place(&id)).await;
+    assert_eq!(count(&srv, main.id).await, "1");
+    assert_eq!(safety_snapshots(&srv, &main).await.len(), 2);
+}
+
+/// The branch is replaced already, and then SQLite can't write it down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_after_the_swap_says_so() {
+    for wait in [SHORT, Duration::from_secs(20)] {
+        let (srv, main) = setup(wait).await;
+        let id = backup(&srv, &main).await;
+        run(&srv, main.id, "INSERT INTO t VALUES (2)").await;
+        let run_sql = async |sql: &'static str| sqlx::query(sql).execute(&*srv.db).await.unwrap();
+        run_sql(
+            "CREATE TRIGGER no_updates BEFORE UPDATE ON branches BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .await;
+        let error = if wait == SHORT {
+            let held = Held::new(&srv, &main, &id).await;
+            let restore = start(&srv, &in_place(&id)).await;
+            let check = held.reached().await;
+            held.end(&srv, check, GOOD).await;
+            let after = end_of(&srv, &restore).await;
+            assert_eq!(after["status"], "failed", "{after}");
+            assert!(after["safetySnapshotName"].is_string());
+            after["error"].as_str().unwrap().to_string()
+        } else {
+            srv.error(RESTORE, in_place(&id)).await
+        };
+        run_sql("DROP TRIGGER no_updates").await;
+        assert_eq!(count(&srv, main.id).await, "1");
+        assert!(error.contains("has the data of the backup now"), "{error}");
+        let snapshot = &safety_snapshots(&srv, &main).await[0]["name"];
+        assert!(error.contains(snapshot.as_str().unwrap()), "{error}");
+    }
+}
+
+/// Before the caller was told, the end may be that nothing happens. So nobody else sees it either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_is_listed_when_its_caller_is_told() {
+    let (srv, main) = setup(Duration::from_secs(20)).await;
+    let id = backup(&srv, &main).await;
+    let held = Held::new(&srv, &main, &id).await;
+    let call = srv.try_call(RESTORE, in_place(&id));
+    let answer = tokio::time::timeout(Duration::from_millis(100), call).await;
+    assert!(answer.is_err(), "{answer:?}");
+    let check = held.reached().await;
+    assert_eq!(vault_list(&srv, &main).await["restores"], json!([]));
+    held.end(&srv, check, GOOD).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -299,16 +397,16 @@ async fn one_restore_at_a_time_writes_to_a_branch() {
         (as_new(&one, "back"), as_new(&two, "Back")),
     ] {
         let held = Held::new(&srv, &main, &one).await;
-        srv.call(RESTORE, first.clone()).await;
+        let id = start(&srv, &first).await;
         let check = held.reached().await;
         let err = srv.error(RESTORE, second).await;
         assert!(err.contains("already being restored"), "{err}");
         // Other branches do not have to wait.
         let other = format!("other-{}", first["mode"].as_str().unwrap().len());
         let input = as_new(&two, &other);
-        until_done(&srv, &input).await.unwrap();
+        restore(&srv, &input).await;
         held.end(&srv, check, GOOD).await;
-        until_done(&srv, &first).await.unwrap();
+        assert_eq!(end_of(&srv, &id).await["status"], "done");
         srv.settle("two restores").await;
     }
 }
@@ -376,6 +474,29 @@ async fn a_long_check_keeps_its_result_for_the_next_call() {
     }
 }
 
+/// A branch in the store that SQLite does not know may hold data that somebody wants back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_never_takes_the_name_of_a_forgotten_branch() {
+    let (srv, main) = setup(Duration::from_secs(20)).await;
+    let id = backup(&srv, &main).await;
+    let pid = main.project_id.to_string();
+    let kvistdb = &srv.state.kvistdb;
+    let store = kvistdb.get_or_open_store(&pid).unwrap();
+    let head = store.branch_head("main").unwrap();
+    store.create_branch_at_commit("foo", head, 0).unwrap();
+    let old = store.branch_id("foo");
+    let vault = kvistdb.backup_vault_dir(&pid, &id);
+    // As if the process ended while this ran.
+    let prepared = kvistdb.prepare_restore(&pid, &id, &vault, "main", Some("foo"));
+    let refused = prepared.map(std::mem::forget);
+    server::ops::reconcile_on_startup(&srv.state).await.unwrap();
+    assert_eq!(store.branch_id("foo"), old, "it is still there");
+    assert!(refused.unwrap_err().to_string().contains("already exists"));
+    let err = srv.error(RESTORE, as_new(&id, "foo")).await;
+    assert!(err.starts_with("Conflict"), "{err}");
+    assert_eq!(store.list_branches().len(), 2, "main and foo");
+}
+
 /// Whoever hung up was not told that it goes on, and goes on writing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restore_in_place_that_nobody_waits_for_changes_nothing() {
@@ -400,7 +521,12 @@ async fn a_restore_in_place_that_nobody_waits_for_changes_nothing() {
             held.end(&srv, check, GOOD).await;
         };
         tokio::join!(again, end);
-        assert!(ended(&srv, &main).await.is_empty());
+        within(20, "the end of the restore", async {
+            while srv.state.backups.is_in_use(id.parse().unwrap()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         let left = if is_back { "1" } else { "2" };
         assert_eq!(count(&srv, main.id).await, left);
         let taken = safety_snapshots(&srv, &main).await.len();
@@ -424,34 +550,6 @@ async fn protecting_a_branch_stops_a_restore_that_runs() {
     assert!(reason.contains("protected"), "{reason}");
     assert_eq!(count(&srv, main.id).await, "2");
     assert!(safety_snapshots(&srv, &main).await.is_empty());
-}
-
-/// A result that somebody has seen, or that no longer exists, does not answer a new wish.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_new_restore_is_not_answered_with_an_old_one() {
-    let (srv, main) = setup(SHORT).await;
-    let id = backup(&srv, &main).await;
-    for mut input in [in_place(&id), as_new(&id, "back")] {
-        let is_new = input["mode"] == "new_branch";
-        let held = Held::new(&srv, &main, &id).await;
-        srv.call(RESTORE, input.clone()).await;
-        let check = held.reached().await;
-        held.end(&srv, check, GOOD).await;
-        let old = ended(&srv, &main).await.remove(0);
-        assert_eq!(old["status"], "done");
-        let branch: Uuid = old["branchId"].as_str().unwrap().parse().unwrap();
-        run(&srv, branch, "INSERT INTO t VALUES (2)").await;
-        if is_new {
-            srv.call("branches.delete", json!({ "id": branch })).await;
-        } else {
-            input["seen"] = json!([old["id"]]);
-        }
-        let out = until_done(&srv, &input).await.unwrap();
-        let restored = &out["branch"]["branch"]["id"];
-        assert_eq!(*restored != old["branchId"], is_new);
-        let restored = restored.as_str().unwrap().parse().unwrap();
-        assert_eq!(count(&srv, restored).await, "1");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -487,8 +585,7 @@ async fn the_next_start_removes_half_a_restore() {
         if !has_snapshot {
             kvistdb.delete_snapshot(&pid, &format!("_bk_{id}")).unwrap();
         }
-        // "dev" exists already, so its restore never got further than this.
-        for (slug, is_published) in [("half", false), ("half", true), ("dev", false)] {
+        for (slug, is_published) in [("half", false), ("half", true)] {
             let prepared = kvistdb
                 .prepare_restore(&pid, &id, &vault, "main", Some(slug))
                 .unwrap();

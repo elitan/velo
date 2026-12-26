@@ -1,11 +1,9 @@
 //! Work on a backup that can take longer than a request: checking it, and restoring it.
 //!
 //! It runs in a task of its own. A caller waits for the result for a while, and is then told that
-//! the work goes on. The same call again joins the work, or gets its result if it is done. The
-//! result stays until a caller got it, for [`KEEP`] at most.
+//! the work goes on. The result stays for [`KEEP`] then, for all who ask.
 
 use std::collections::HashMap;
-use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -17,20 +15,34 @@ use uuid::Uuid;
 
 use crate::lifecycle::spawn_work;
 
-/// How long the result of work waits for a caller.
+/// How long the result of work is kept.
 const KEEP: Duration = Duration::from_secs(3600);
 
-/// The work that runs, and the results that nobody got yet. `I` says what a job is about.
+/// How many results are kept. The oldest one goes first.
+const MAX_RESULTS: usize = 200;
+
+/// The work that runs, and the latest results. `K` says which work excludes each other, and `I`
+/// what a job is about.
 pub(super) struct LongWork<K, I, T>(Arc<Mutex<Jobs<K, I, T>>>);
 
-type Jobs<K, I, T> = HashMap<K, Entry<I, T>>;
+/// In the order in which they started.
+type Jobs<K, I, T> = Vec<Entry<K, I, T>>;
 
-struct Entry<I, T> {
+struct Entry<K, I, T> {
+    key: K,
     job: Arc<Job<I, T>>,
     /// How many requests wait for the result.
     callers: usize,
     /// Somebody was told that the work goes on.
     promised: bool,
+    /// Somebody got the result.
+    delivered: bool,
+}
+
+impl<K, I, T> Entry<K, I, T> {
+    fn is_running(&self) -> bool {
+        self.job.result.borrow().is_none()
+    }
 }
 
 pub(super) struct Job<I, T> {
@@ -67,42 +79,60 @@ impl<K, I, T> Clone for LongWork<K, I, T> {
 
 impl<K, I, T> LongWork<K, I, T>
 where
-    K: Clone + Eq + Hash + Send + 'static,
+    K: Clone + PartialEq + Send + 'static,
     I: Send + Sync + 'static,
     T: Clone + Send + Sync + 'static,
 {
     fn jobs(&self) -> MutexGuard<'_, Jobs<K, I, T>> {
         let mut jobs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        jobs.retain(|_, entry| {
-            let finished = entry.job.result.borrow();
-            finished
-                .as_ref()
-                .is_none_or(|f| f.kept_since.elapsed() < KEEP)
+        let ended = |e: &Entry<K, I, T>| e.job.result.borrow().as_ref().map(|f| f.kept_since);
+        let mut ends: Vec<Instant> = jobs.iter().filter_map(ended).collect();
+        ends.sort_unstable_by(|a, b| b.cmp(a));
+        let too_old = ends.get(MAX_RESULTS).copied();
+        jobs.retain(|e| {
+            ended(e).is_none_or(|at| at.elapsed() < KEEP && too_old.is_none_or(|old| at > old))
         });
         jobs
     }
 
-    /// All jobs, with their results.
-    pub fn list(&self) -> Vec<Arc<Job<I, T>>> {
-        self.jobs().values().map(|e| Arc::clone(&e.job)).collect()
+    /// The jobs that somebody was told about. Newest first.
+    pub fn promised(&self) -> Vec<Arc<Job<I, T>>> {
+        let jobs = self.jobs();
+        let promised = jobs.iter().rev().filter(|e| e.promised);
+        promised.map(|e| Arc::clone(&e.job)).collect()
     }
 
-    /// Wait for the job with this key, if there is one.
+    pub fn get(&self, id: Uuid) -> Option<Arc<Job<I, T>>> {
+        let jobs = self.jobs();
+        let found = jobs.iter().find(|e| e.job.id == id);
+        found.map(|e| Arc::clone(&e.job))
+    }
+
+    /// Wait for the running job with this key, if there is one.
     pub fn join(&self, key: &K) -> Option<Caller<K, I, T>> {
-        self.join_in(&mut self.jobs(), key)
+        self.join_where(&mut self.jobs(), |e| e.key == *key && e.is_running())
     }
 
-    fn join_in(&self, jobs: &mut Jobs<K, I, T>, key: &K) -> Option<Caller<K, I, T>> {
-        let entry = jobs.get_mut(key)?;
+    /// Like [`Self::join`], but also gets a result that nobody got yet.
+    pub fn join_or_result(&self, key: &K) -> Option<Caller<K, I, T>> {
+        let is_open = |e: &Entry<K, I, T>| e.is_running() || !e.delivered;
+        self.join_where(&mut self.jobs(), |e| e.key == *key && is_open(e))
+    }
+
+    fn join_where(
+        &self,
+        jobs: &mut Jobs<K, I, T>,
+        wanted: impl Fn(&Entry<K, I, T>) -> bool,
+    ) -> Option<Caller<K, I, T>> {
+        let entry = jobs.iter_mut().rev().find(|e| wanted(e))?;
         entry.callers += 1;
         Some(Caller {
             all: self.clone(),
-            key: key.clone(),
             job: Arc::clone(&entry.job),
         })
     }
 
-    /// Start `work`, or join the job with the same key. Fails while a job runs whose key is one that
+    /// Start `work`, or join the running job with the same key. Fails while a job runs whose key is one that
     /// `excludes` it. `on_end` runs when the result is there.
     pub fn start<F>(
         &self,
@@ -116,11 +146,10 @@ where
         F: Future<Output = RpcResult<T>> + Send + 'static,
     {
         let mut jobs = self.jobs();
-        if let Some(caller) = self.join_in(&mut jobs, key) {
+        if let Some(caller) = self.join_where(&mut jobs, |e| e.key == *key && e.is_running()) {
             return Ok(caller);
         }
-        let mut others = jobs.iter().filter(|(other, _)| excludes(other));
-        if let Some((_, other)) = others.find(|(_, e)| e.job.result.borrow().is_none()) {
+        if let Some(other) = (jobs.iter()).find(|e| excludes(&e.key) && e.is_running()) {
             return Err(Arc::clone(&other.job));
         }
         let job = Arc::new(Job {
@@ -129,12 +158,13 @@ where
             started_at: Utc::now(),
             result: watch::Sender::new(None),
         });
-        let entry = Entry {
+        jobs.push(Entry {
+            key: key.clone(),
             job: Arc::clone(&job),
             callers: 1,
             promised: false,
-        };
-        jobs.insert(key.clone(), entry);
+            delivered: false,
+        });
         let work = work(Arc::clone(&job));
         let running = Arc::clone(&job);
         spawn_work(async move {
@@ -152,7 +182,6 @@ where
         });
         Ok(Caller {
             all: self.clone(),
-            key: key.clone(),
             job,
         })
     }
@@ -161,32 +190,25 @@ where
     pub fn give_up(&self, job: &Job<I, T>) -> bool {
         let mut jobs = self.jobs();
         let before = jobs.len();
-        jobs.retain(|_, e| e.job.id != job.id || e.callers > 0 || e.promised);
+        jobs.retain(|e| e.job.id != job.id || e.callers > 0 || e.promised);
         jobs.len() < before
-    }
-
-    /// Forget the result of a job.
-    pub fn forget(&self, id: Uuid) {
-        self.jobs()
-            .retain(|_, e| e.job.id != id || e.job.result.borrow().is_none());
     }
 }
 
 /// A request that waits for a job.
 pub(super) struct Caller<K, I, T>
 where
-    K: Clone + Eq + Hash + Send + 'static,
+    K: Clone + PartialEq + Send + 'static,
     I: Send + Sync + 'static,
     T: Clone + Send + Sync + 'static,
 {
     all: LongWork<K, I, T>,
-    key: K,
     pub job: Arc<Job<I, T>>,
 }
 
 impl<K, I, T> Caller<K, I, T>
 where
-    K: Clone + Eq + Hash + Send + 'static,
+    K: Clone + PartialEq + Send + 'static,
     I: Send + Sync + 'static,
     T: Clone + Send + Sync + 'static,
 {
@@ -197,13 +219,15 @@ where
         let _ = timeout_at(deadline, result.wait_for(Option::is_some)).await;
         let mut jobs = self.all.jobs();
         let finished = self.job.finished();
-        let entry = jobs.get_mut(&self.key).filter(|e| e.job.id == self.job.id);
-        match (&finished, entry) {
-            (Some(_), Some(_)) => {
-                jobs.remove(&self.key);
+        if let Some(at) = jobs.iter().position(|e| e.job.id == self.job.id) {
+            match finished {
+                None => jobs[at].promised = true,
+                Some(_) if jobs[at].promised => jobs[at].delivered = true,
+                // Nobody else knows about it.
+                Some(_) => {
+                    jobs.remove(at);
+                }
             }
-            (None, Some(entry)) => entry.promised = true,
-            _ => {}
         }
         drop(jobs);
         finished.map(|f| f.result)
@@ -212,13 +236,13 @@ where
 
 impl<K, I, T> Drop for Caller<K, I, T>
 where
-    K: Clone + Eq + Hash + Send + 'static,
+    K: Clone + PartialEq + Send + 'static,
     I: Send + Sync + 'static,
     T: Clone + Send + Sync + 'static,
 {
     fn drop(&mut self) {
         let mut jobs = self.all.jobs();
-        if let Some(entry) = jobs.get_mut(&self.key).filter(|e| e.job.id == self.job.id) {
+        if let Some(entry) = jobs.iter_mut().find(|e| e.job.id == self.job.id) {
             entry.callers -= 1;
         }
     }
@@ -249,6 +273,10 @@ impl BackupUses {
             uses: self.clone(),
             id,
         }
+    }
+
+    pub fn contains(&self, id: Uuid) -> bool {
+        self.get().contains_key(&id)
     }
 
     /// To check or restore a backup.
@@ -309,31 +337,61 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_result_is_kept_until_somebody_got_it() {
+    async fn a_result_is_kept_for_all_who_ask() {
         let all = Work::default();
         let (first, end) = start(&all, "a");
+        let id = first.job.id;
         assert!(first.wait(soon()).await.is_none());
         let second = all.join(&"a").unwrap();
         end.send(7).unwrap();
         assert_eq!(second.wait(soon()).await.unwrap().unwrap(), 7);
-        assert!(all.join(&"a").is_none(), "it was delivered");
+        for _ in 0..2 {
+            let result = all.get(id).unwrap().finished().unwrap().result;
+            assert_eq!(result.unwrap(), 7);
+        }
+        assert!(all.join(&"a").is_none(), "it does not run");
+        assert!(all.join_or_result(&"a").is_none(), "somebody got it");
 
         // An error is a result too, and so is a panic.
         let (caller, end) = start(&all, "a");
         assert!(caller.wait(soon()).await.is_none());
         drop(end);
         tokio::time::sleep(KEEP / 2).await;
-        assert!(all.join(&"a").unwrap().wait(soon()).await.unwrap().is_err());
+        let caller = all.join_or_result(&"a").unwrap();
+        assert!(caller.wait(soon()).await.unwrap().is_err());
         let panics = |_| std::future::poll_fn(|_| -> Poll<RpcResult<u32>> { panic!("on purpose") });
         let caller = all.start(&"a", |_| false, (), panics, || ()).ok().unwrap();
         assert!(caller.wait(soon()).await.unwrap().is_err());
 
-        // But not forever.
-        let (caller, end) = start(&all, "a");
-        assert!(caller.wait(soon()).await.is_none());
-        end.send(1).unwrap();
+        // But not forever, and only if somebody was told about it.
+        assert_eq!(all.jobs().len(), 2);
         tokio::time::sleep(KEEP + Duration::from_secs(1)).await;
-        assert!(all.list().is_empty());
+        assert!(all.jobs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn there_is_a_limit_on_results_but_not_on_running_work() {
+        let all = Work::default();
+        let (old, end_old) = start(&all, "runs");
+        let mut ids = Vec::new();
+        for _ in 0..MAX_RESULTS + 5 {
+            let (caller, end) = start(&all, "a");
+            let job = Arc::clone(&caller.job);
+            ids.push(job.id);
+            assert!(caller.wait(Instant::now()).await.is_none());
+            end.send(1).unwrap();
+            let mut result = job.result.subscribe();
+            result.wait_for(Option::is_some).await.unwrap();
+        }
+        assert_eq!(all.jobs().len(), MAX_RESULTS + 1);
+        assert!(all.get(ids[4]).is_none() && all.get(ids[5]).is_some());
+        // The work that started first ends last.
+        let id = old.job.id;
+        assert!(old.wait(Instant::now()).await.is_none());
+        end_old.send(1).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(all.get(id).unwrap().finished().is_some());
+        assert!(all.get(ids[5]).is_none() && all.get(ids[6]).is_some());
     }
 
     #[tokio::test(start_paused = true)]
@@ -347,9 +405,11 @@ mod tests {
         assert!(!all.give_up(&job), "somebody waits again");
         assert!(again.wait(soon()).await.is_none());
         assert!(!all.give_up(&job), "it was promised");
+        assert_eq!(all.promised().len(), 1);
 
         let (caller, _end) = start(&all, "b");
         let job = Arc::clone(&caller.job);
+        assert_eq!(all.promised().len(), 1, "nobody was told about this one");
         drop(caller);
         assert!(all.give_up(&job));
         assert!(all.join(&"b").is_none());
@@ -361,8 +421,6 @@ mod tests {
         let (caller, end) = start(&all, "a");
         let other = |_| async { Ok(2) };
         assert!(all.start(&"b", |k| *k == "a", (), other, || ()).is_err());
-        all.forget(caller.job.id);
-        assert!(all.join(&"a").is_some(), "it still runs");
         assert!(caller.wait(soon()).await.is_none());
         end.send(1).unwrap();
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -370,15 +428,12 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         let seen = all.clone();
         let on_end = move || {
-            let all_ended = seen.list().iter().all(|job| job.finished().is_some());
+            let all_ended = seen.jobs().iter().all(|e| e.job.finished().is_some());
             tx.send(all_ended).unwrap();
         };
         let started = all.start(&"b", |k| *k == "a", (), other, on_end);
         assert!(started.is_ok());
         assert!(rx.await.unwrap());
-        let id = all.join(&"a").unwrap().job.id;
-        all.forget(id);
-        assert!(all.join(&"a").is_none());
     }
 
     #[test]

@@ -1072,7 +1072,7 @@ impl KvistDbManager {
     ///
     /// It uses the snapshot `_bk_<backup_id>` if the store still has it, and `archive_path` if not.
     /// Stops with an error if [`Self::backup_stopped`]. `new_branch` is the name of the branch that
-    /// it will become, if that is a new one.
+    /// it will become, if that is a new one. The store must not have it yet.
     pub fn prepare_restore(
         &self,
         project_id: &str,
@@ -1083,6 +1083,12 @@ impl KvistDbManager {
     ) -> Result<PreparedRestore> {
         let started = Instant::now();
         let store = self.get_or_open_store(project_id)?;
+        // Only then can the next start know that a branch with this name came from this restore.
+        if let Some(slug) = new_branch.filter(|slug| store.branch_id(slug).is_some()) {
+            return Err(KvistError::AlreadyExists(format!(
+                "branch '{slug}' already exists in the store"
+            )));
+        }
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()

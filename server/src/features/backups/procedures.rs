@@ -12,7 +12,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::leftovers::{delete_s3_objects_now, queue_s3_deletes};
-use super::restore::state_of_restores;
+use super::restore::{restore_by_id, state_of_restores};
 use super::run::create_backup_inner;
 use super::s3::{
     S3ChecksumMismatchError, hydrate_backup_from_s3, resolve_s3_config,
@@ -440,7 +440,7 @@ pub async fn verify(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Verif
         "backup is still running — wait until it is done before verifying it"
     );
     let checks = &state.backups.checks;
-    let caller = match checks.join(&backup.id) {
+    let caller = match checks.join_or_result(&backup.id) {
         Some(caller) => caller,
         None => {
             let using = state.backups.uses.read(backup.id)?;
@@ -497,6 +497,12 @@ async fn check_backup(state: &AppState, backup: &Backup) -> RpcResult<VerifyBack
             backup.name
         ))),
     }
+}
+
+/// How a restore goes that was answered with "running". Never starts one.
+pub async fn get_restore(ctx: Ctx<AppState>, input: RestoreIdInput) -> RpcResult<BackupRestore> {
+    require_auth(&ctx).await?;
+    restore_by_id(&ctx.state, input.id)
 }
 
 pub(super) async fn load_backup(state: &AppState, id: Uuid) -> RpcResult<Backup> {

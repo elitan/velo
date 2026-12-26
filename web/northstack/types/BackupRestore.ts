@@ -15,6 +15,10 @@ branchSlug: string,
  */
 branchId: string | null, startedAt: string, finishedAt: string | null, 
 /**
- * Why it failed. Nothing was changed then.
+ * The state of the branch right before a restore in place.
+ */
+safetySnapshotName: string | null, 
+/**
+ * Why it failed. Nothing was changed then, unless this says so.
  */
 error: string | null, };

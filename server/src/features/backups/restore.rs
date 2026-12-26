@@ -8,7 +8,7 @@
 //! If the process ends before that, the next start removes the hidden branch.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::Utc;
 use kvist_core::{BranchLifecycleState, ComputeHandle, PhaseTimings};
@@ -18,7 +18,7 @@ use serde_json::json;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::long_work::{Job, LongWork};
+use super::long_work::{Caller, Job, LongWork};
 use super::procedures::{
     capture_pre_restore_snapshot, ensure_unprotected, finalize_in_place_restore,
     finalize_new_recovered_branch, load_backup, local_archive, resolve_target_branch,
@@ -31,14 +31,14 @@ use crate::AppState;
 use crate::alerts::{AlertSeverity, send_alert};
 use crate::db::{Backup, BackupStatus, Branch, Project};
 use crate::errors::map_kvist_err;
-use crate::features::branches::{branch_slug, list_branches_inner};
+use crate::features::branches::branch_slug;
 use crate::lifecycle::load_branch;
 use crate::ops::ensure_branch_running;
 use crate::security::audit;
 use crate::security::require_auth;
 
 /// What a restore writes to. Only one restore at a time may write to the same.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq)]
 enum Target {
     Branch(Uuid),
     /// A project, and the name of a branch in it that does not exist yet.
@@ -48,7 +48,7 @@ enum Target {
 }
 
 /// The same backup to the same target is the same restore.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Key {
     target: Target,
     backup_id: Uuid,
@@ -64,6 +64,8 @@ pub(super) struct Restore {
     /// The slug of the branch to restore, or of the new one.
     slug: String,
     to: Destination,
+    /// Set when a restore in place has replaced the branch: the name of the safety snapshot.
+    replaced: OnceLock<String>,
 }
 
 enum Destination {
@@ -79,14 +81,37 @@ impl Restore {
             Destination::New(_) => RecoveryMode::NewBranch,
         }
     }
+
+    /// What the caller gets to see of an error.
+    fn failure(&self, err: &RpcError) -> String {
+        match self.replaced.get() {
+            None => err.message.clone(),
+            Some(snapshot) => format!(
+                "'{}' has the data of the backup now, but a step after that failed: {}. The state \
+                 before the restore is in the snapshot '{snapshot}'",
+                self.slug,
+                err.message.trim_end_matches('.')
+            ),
+        }
+    }
 }
 
-/// The restores of a project that run, or whose end nobody was told.
+/// The restores of a project that were answered with "running".
 pub(super) fn state_of_restores(state: &AppState, project_id: Uuid) -> Vec<BackupRestore> {
-    let mut jobs = state.backups.restores.list();
+    let mut jobs = state.backups.restores.promised();
     jobs.retain(|job| job.about.backup.project_id == project_id);
-    jobs.sort_by_key(|job| std::cmp::Reverse(job.id));
     jobs.iter().map(|job| describe(job)).collect()
+}
+
+/// A restore that runs or has ended. An error if nobody knows any more how it ended.
+pub(super) fn restore_by_id(state: &AppState, id: Uuid) -> RpcResult<BackupRestore> {
+    let job = state.backups.restores.get(id).ok_or_else(|| {
+        RpcError::not_found(
+            "unknown restore: it ended more than an hour ago, or the server was restarted since. \
+             Look at the branch before you restore again, because it may be restored already",
+        )
+    })?;
+    Ok(describe(&job))
 }
 
 fn describe(job: &RestoreJob) -> BackupRestore {
@@ -94,7 +119,7 @@ fn describe(job: &RestoreJob) -> BackupRestore {
     let (status, branch_id, error) = match finished.as_ref().map(|f| &f.result) {
         None => (RestoreStatus::Running, None, None),
         Some(Ok(out)) => (RestoreStatus::Done, Some(out.branch.branch.id), None),
-        Some(Err(err)) => (RestoreStatus::Failed, None, Some(err.message.clone())),
+        Some(Err(err)) => (RestoreStatus::Failed, None, Some(job.about.failure(err))),
     };
     let target = match job.about.to {
         Destination::InPlace(id) => Some(id),
@@ -109,6 +134,7 @@ fn describe(job: &RestoreJob) -> BackupRestore {
         branch_id: branch_id.or(target),
         started_at: job.started_at,
         finished_at: finished.map(|f| f.at),
+        safety_snapshot_name: job.about.replaced.get().cloned(),
         error,
     }
 }
@@ -133,36 +159,8 @@ pub async fn recover_from_backup(
         backup_id: input.backup_id,
     };
     let restores = &state.backups.restores;
-    for id in input.seen.unwrap_or_default() {
-        let of_this_backup = |job: &Arc<RestoreJob>| job.about.backup.id == key.backup_id;
-        if (restores.list().iter()).any(|job| job.id == id && of_this_backup(job)) {
-            restores.forget(id);
-        }
-    }
-
     if let Some(caller) = restores.join(&key) {
-        let job = Arc::clone(&caller.job);
-        let late = job.finished().is_some();
-        let answer = caller.wait(deadline).await;
-        // Either it is promised now, or its result is gone from the list.
-        state.realtime.invalidate("backups");
-        match answer {
-            None => return Ok(goes_on(&job)),
-            Some(Err(err)) if late => {
-                let reason = format!(
-                    "the last restore of this backup failed: {}. Try again to start a new one",
-                    err.message.trim_end_matches('.')
-                );
-                return Err(RpcError::new(err.code, reason));
-            }
-            Some(Err(err)) => return Err(err),
-            Some(Ok(mut out)) => {
-                if refresh(state, &mut out).await? {
-                    return Ok(RecoverFromBackupOutput::Done(Box::new(out)));
-                }
-                // Somebody deleted the restored branch already, so this is a new wish.
-            }
-        }
+        return answer(state, caller, deadline).await;
     }
 
     check_target(state, &restore).await?;
@@ -173,7 +171,8 @@ pub async fn recover_from_backup(
         let res = run(&owned, &job).await;
         drop(using);
         if let Err(err) = &res {
-            tracing::warn!(backup = %job.about.backup.name, error = %err, "a restore failed");
+            let reason = job.about.failure(err);
+            tracing::warn!(backup = %job.about.backup.name, reason, "a restore failed");
         }
         res
     };
@@ -188,30 +187,25 @@ pub async fn recover_from_backup(
             other.about.slug, other.about.backup.name
         ))
     })?;
+    answer(state, caller, deadline).await
+}
+
+async fn answer(
+    state: &AppState,
+    caller: Caller<Key, Restore, RecoveryOutput>,
+    deadline: Instant,
+) -> RpcResult<RecoverFromBackupOutput> {
     let job = Arc::clone(&caller.job);
-    let answer = caller.wait(deadline).await;
-    state.realtime.invalidate("backups");
-    match answer {
-        None => Ok(goes_on(&job)),
-        Some(res) => res.map(|out| RecoverFromBackupOutput::Done(Box::new(out))),
+    match caller.wait(deadline).await {
+        None => {
+            state.realtime.invalidate("backups");
+            Ok(RecoverFromBackupOutput::Running {
+                restore: describe(&job),
+            })
+        }
+        Some(Ok(out)) => Ok(RecoverFromBackupOutput::Done(Box::new(out))),
+        Some(Err(err)) => Err(RpcError::new(err.code, job.about.failure(&err))),
     }
-}
-
-fn goes_on(job: &RestoreJob) -> RecoverFromBackupOutput {
-    RecoverFromBackupOutput::Running {
-        restore: describe(job),
-    }
-}
-
-/// Load the branch as it is now. Returns false if it is gone.
-async fn refresh(state: &AppState, out: &mut RecoveryOutput) -> RpcResult<bool> {
-    let branch = &out.branch.branch;
-    let mut views = list_branches_inner(state, Some(branch.project_id)).await?;
-    let Some(at) = views.iter().position(|v| v.branch.id == branch.id) else {
-        return Ok(false);
-    };
-    out.branch = views.swap_remove(at);
-    Ok(true)
 }
 
 async fn plan(
@@ -247,6 +241,7 @@ async fn plan(
         actor,
         slug,
         to,
+        replaced: OnceLock::new(),
     };
     Ok((target, restore))
 }
@@ -350,6 +345,7 @@ async fn run(state: &AppState, job: &RestoreJob) -> RpcResult<RecoveryOutput> {
                 move |db| db.publish_restore_in_place(&prepared, &slug, store_id)
             })
             .await?;
+            let _ = restore.replaced.set(snapshot.clone());
             ensure_branch_running(state, target.id)
                 .await
                 .map_err(map_kvist_err)?;

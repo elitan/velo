@@ -20,7 +20,7 @@ use uuid::Uuid;
 use server::db::{Backup, BackupStatus};
 use server::features::backups::reconcile_interrupted_backups;
 use server::features::backups::types::{
-    CreateBackupOutput, ListBackupsOutput, RecoverFromBackupOutput,
+    BackupRestore, CreateBackupOutput, ListBackupsOutput, RecoverFromBackupOutput, RestoreStatus,
 };
 use server::features::explorer::types::RunSqlOutput;
 use server::features::projects::types::CreateProjectOutput;
@@ -305,19 +305,25 @@ async fn long_backup_answers_running_then_finishes_and_blocks_a_second_one() {
 
     env.sql("DELETE FROM t").await;
     let input = json!({ "backupId": first.id, "mode": "new_branch", "newBranchName": "back" });
-    let restored = loop {
-        let rpc = "backups.recoverFromBackup";
-        match env.client.call(rpc, &input).await.unwrap() {
-            // A slow machine needs longer than `backup_wait`.
-            RecoverFromBackupOutput::Running { .. } => {}
-            RecoverFromBackupOutput::Done(restored) => break restored,
-        }
+    let rpc = "backups.recoverFromBackup";
+    let branch = match env.client.call(rpc, &input).await.unwrap() {
+        RecoverFromBackupOutput::Done(restored) => restored.branch.branch.id,
+        // A slow machine needs longer than `backup_wait`.
+        RecoverFromBackupOutput::Running { restore } => loop {
+            let input = json!({ "id": restore.id });
+            let now: BackupRestore = env.client.call("backups.getRestore", &input).await.unwrap();
+            match now.status {
+                RestoreStatus::Running => tokio::time::sleep(Duration::from_millis(20)).await,
+                RestoreStatus::Done => break now.branch_id.unwrap(),
+                RestoreStatus::Failed => panic!("{now:?}"),
+            }
+        },
     };
     let rows: RunSqlOutput = env
         .client
         .call(
             "explorer.runSql",
-            &json!({ "branchId": restored.branch.branch.id, "sql": "SELECT count(*) FROM t" }),
+            &json!({ "branchId": branch, "sql": "SELECT count(*) FROM t" }),
         )
         .await
         .unwrap();

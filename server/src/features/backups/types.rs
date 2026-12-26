@@ -92,7 +92,7 @@ pub struct VerifyBackupOutput {
 #[serde(rename_all = "camelCase")]
 pub struct ListBackupsOutput {
     pub backups: Vec<Backup>,
-    /// The restores that run, and those that ended without telling anybody. Newest first.
+    /// The restores that were answered with "running", until an hour after their end. Newest first.
     pub restores: Vec<BackupRestore>,
 }
 
@@ -118,7 +118,9 @@ pub struct BackupRestore {
     pub branch_id: Option<Uuid>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
-    /// Why it failed. Nothing was changed then.
+    /// The state of the branch right before a restore in place.
+    pub safety_snapshot_name: Option<String>,
+    /// Why it failed. Nothing was changed then, unless this says so.
     pub error: Option<String>,
 }
 
@@ -178,19 +180,21 @@ pub struct RecoverFromBackupInput {
     #[serde(default)]
     #[ts(optional)]
     pub target_branch_id: Option<Uuid>,
-    /// Ended restores from `backups.list` that the caller knows about. Without this, a call for the
-    /// same backup and branch gets the result of the last one instead of starting a new one.
-    #[serde(default)]
-    #[ts(optional)]
-    pub seen: Option<Vec<Uuid>>,
+}
+
+/// A restore that was answered with "running".
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreIdInput {
+    pub id: Uuid,
 }
 
 /// The answer to `backups.recoverFromBackup`.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum RecoverFromBackupOutput {
-    /// It takes longer than a request and goes on in the background. The same call again joins it,
-    /// or gets the result. `backups.list` has both too.
+    /// It takes longer than a request and goes on in the background. Ask `backups.getRestore` how it
+    /// ends. The same call again joins it only while it runs, and starts a new one after that.
     Running {
         restore: BackupRestore,
     },
