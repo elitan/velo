@@ -92,6 +92,36 @@ pub struct VerifyBackupOutput {
 #[serde(rename_all = "camelCase")]
 pub struct ListBackupsOutput {
     pub backups: Vec<Backup>,
+    /// The restores that were answered with "running", until an hour after their end. Newest first.
+    pub restores: Vec<BackupRestore>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreStatus {
+    Running,
+    Done,
+    Failed,
+}
+
+/// A restore from a backup in the background.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRestore {
+    pub id: Uuid,
+    pub backup_id: Uuid,
+    pub status: RestoreStatus,
+    pub mode: RecoveryMode,
+    /// The branch that is restored, or the new one.
+    pub branch_slug: String,
+    /// Not there for a new branch that isn't done.
+    pub branch_id: Option<Uuid>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    /// The state of the branch right before a restore in place.
+    pub safety_snapshot_name: Option<String>,
+    /// Why it failed. Nothing was changed then, unless this says so.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -150,6 +180,25 @@ pub struct RecoverFromBackupInput {
     #[serde(default)]
     #[ts(optional)]
     pub target_branch_id: Option<Uuid>,
+}
+
+/// A restore that was answered with "running".
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreIdInput {
+    pub id: Uuid,
+}
+
+/// The answer to `backups.recoverFromBackup`.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RecoverFromBackupOutput {
+    /// It takes longer than a request and goes on in the background. Ask `backups.getRestore` how it
+    /// ends. The same call again joins it only while it runs, and starts a new one after that.
+    Running {
+        restore: BackupRestore,
+    },
+    Done(Box<RecoveryOutput>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

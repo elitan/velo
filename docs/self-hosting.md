@@ -202,7 +202,26 @@ For off-site copies, set `KVIST_S3_ACCESS_KEY_ID` and `KVIST_S3_SECRET_ACCESS_KE
 
 Full backups on a schedule and point-in-time restore cover the root branch (`main`), not its child branches.
 
-You can restore a backup or a moment in the past to a new branch, or in place. Restoring in place first takes a snapshot of the current state, and is refused for protected branches. If the local copy of a backup is gone, it is downloaded from S3. If that takes longer than about 20 s, you get an error that says so. The download goes on, so try again a few minutes later. The whole backup is checked with SHA-256 before anything is restored.
+You can restore a backup or a moment in the past to a new branch, or in place. Restoring in place first takes a snapshot of the current state, and is refused for protected branches. If the local copy of a backup is gone, it is downloaded from S3. The whole backup is checked with SHA-256 before anything is restored.
+
+A restore that takes longer than about 20 s goes on in the background. The dashboard shows how it ends. If you use the API in a script, note that this answer also has HTTP status 200, so check `status` in the body. The key needs full access:
+
+```bash
+rpc() { curl -sS "http://localhost:3000/rpc/$1" -H "Authorization: Bearer $KVIST_API_KEY" -H 'content-type: application/json' -d "$2"; }
+
+out=$(rpc backups.recoverFromBackup '{"backupId":"<id>","mode":"restore_in_place"}')
+# "done", or "running" with an id to ask for. An error has no status.
+status=$(jq -r .status <<<"$out"); id=$(jq -r .restore.id <<<"$out")
+while [ "$status" = running ]; do
+  sleep 5
+  out=$(rpc backups.getRestore "{\"id\":\"$id\"}"); status=$(jq -r .status <<<"$out")
+done
+[ "$status" = done ] || echo "check the branch: $(jq -r '.error // .message' <<<"$out")"
+```
+
+Ask with `backups.getRestore`, which never starts a restore. Calling `backups.recoverFromBackup` again after the end restores the backup once more. The result is kept for an hour, but not across a restart of the server. After that the answer is `unknown restore`: look at the branch before you start again.
+
+A backup can't be deleted while it is restored. If the server stops before the end, the branch usually keeps its old data, and a new branch is not there.
 
 A backup is one file with all data and history, so it needs as much free disk space as the project's data file. Older versions of Kvist can't restore it. Backups from older versions still work.
 

@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Datelike, Utc};
 use kvist_core::{BranchLifecycleState, KvistError, Result};
-use kvist_db::BranchBackend;
+use kvist_db::{BranchBackend, interrupted_restore};
 use kvist_proxy::BranchRoute;
 use northstack::{RpcResult, ensure};
 use serde::{Deserialize, Serialize};
@@ -410,11 +410,32 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
         let known_slugs: std::collections::HashSet<String> =
             branches.iter().map(|b| b.slug.clone()).collect();
         if let Ok(store) = state.kvistdb.get_or_open_store(&project.id.to_string()) {
-            for sb in store.list_branches() {
+            let in_store = store.list_branches();
+            // A restore adds the new branch to the store first. Without its row nobody can use it,
+            // and it would block its name.
+            let half_restored: Vec<&str> = in_store
+                .iter()
+                .filter_map(|b| interrupted_restore(&b.name))
+                .filter(|slug| !known_slugs.contains(*slug) && *slug != "main")
+                .collect();
+            for sb in &in_store {
+                if half_restored.contains(&sb.name.as_str()) {
+                    tracing::warn!(
+                        project = %project.slug,
+                        branch = %sb.name,
+                        "removing the new branch of an interrupted restore on startup"
+                    );
+                    let _ = store.delete_branch_if_id(&sb.name, Some(sb.id));
+                }
+            }
+            for sb in &in_store {
+                if half_restored.contains(&sb.name.as_str()) {
+                    continue;
+                }
                 // Only auto-delete reserved internal staging prefixes (user slugs cannot start with `_`).
                 // Never auto-delete user branches missing from SQLite in case SQLite WAL lost recent rows
                 // or `app.db` was restored from an older backup; log them for operator visibility instead.
-                if sb.name.starts_with("_restore_stage_") || sb.name.starts_with("_pitr_tmp_") {
+                if interrupted_restore(&sb.name).is_some() || sb.name.starts_with("_pitr_tmp_") {
                     tracing::warn!(
                         project = %project.slug,
                         branch = %sb.name,

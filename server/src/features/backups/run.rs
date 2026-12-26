@@ -23,11 +23,12 @@ use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use super::downloads::Downloads;
 use super::leftovers::{delete_s3_objects_now, queue_failed_upload};
+use super::long_work::{BackupUses, LongWork};
 use super::procedures::ensure_backup_policy;
+use super::restore::Restores;
 use super::s3::{backup_s3_key, resolve_s3_config, upload_backup_to_s3};
-use super::types::CreateBackupInput;
+use super::types::{CreateBackupInput, VerifyBackupOutput};
 use crate::AppState;
 use crate::alerts::{AlertSeverity, send_alert};
 use crate::db::{
@@ -47,7 +48,11 @@ pub struct BackupRuns {
     copying: ProjectLocks,
     scheduled: Arc<Mutex<()>>,
     scheduled_uploads: Semaphore,
-    pub(super) downloads: Downloads,
+    /// One download per backup at a time.
+    pub(super) downloading: ProjectLocks,
+    pub(super) checks: LongWork<Uuid, (), VerifyBackupOutput>,
+    pub(super) restores: Restores,
+    pub(super) uses: BackupUses,
 }
 
 impl Default for BackupRuns {
@@ -57,7 +62,10 @@ impl Default for BackupRuns {
             copying: ProjectLocks::default(),
             scheduled: Arc::default(),
             scheduled_uploads: Semaphore::new(SCHEDULED_UPLOADS),
-            downloads: Downloads::default(),
+            downloading: ProjectLocks::default(),
+            checks: LongWork::default(),
+            restores: LongWork::default(),
+            uses: BackupUses::default(),
         }
     }
 }
@@ -67,6 +75,11 @@ impl BackupRuns {
         self.projects
             .get(&project_id)
             .is_some_and(|slot| slot.try_lock().is_err())
+    }
+
+    /// Whether a backup is checked, restored or deleted right now.
+    pub fn is_in_use(&self, backup_id: Uuid) -> bool {
+        self.uses.contains(backup_id)
     }
 
     pub(super) fn is_copying(&self, project_id: Uuid) -> bool {

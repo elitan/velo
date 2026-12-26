@@ -202,6 +202,10 @@ async fn maintain_project(
     .await?;
 
     for b in expired {
+        // One that is checked or restored right now goes with a later run.
+        let Ok(_deleting) = state.backups.uses.delete(b.id) else {
+            continue;
+        };
         // Atomically claim the still-expired unpinned row in SQLite FIRST so a concurrent
         // `pin` or retention extension can never be followed by deletion of its archive/S3/snapshot.
         let mut tx = northstack::db::begin(&state.db).await?;

@@ -146,6 +146,10 @@ async fn run(runtime_cfg: KvistRuntimeConfig) -> anyhow::Result<()> {
         )
         .await;
     }
+    // A long restore or backup stops now. Nothing of it is visible yet, and the next start cleans up.
+    if let Some(kdb) = kvistdb_for_shutdown.lock().await.as_ref() {
+        kdb.stop_long_work();
+    }
     server::lifecycle::wait_for_work(Duration::from_secs(runtime_cfg.shutdown_drain_secs)).await;
     if let Some(kdb) = kvistdb_for_shutdown.lock().await.take() {
         kdb.shutdown_all().await;

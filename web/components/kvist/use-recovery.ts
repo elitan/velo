@@ -1,5 +1,12 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { api, navigate, type Backup, type RecoveryOutput } from "northstack";
+import {
+  api,
+  isRpcError,
+  navigate,
+  type Backup,
+  type BackupRestore,
+  type RecoveryOutput,
+} from "northstack";
 import { toast } from "sonner";
 import { describePhases, formatDateTime, formatMs } from "@/lib/format";
 import { refreshUntil } from "@/lib/steady-query";
@@ -64,6 +71,52 @@ function toastRestored(source: RecoverySource, output: RecoveryOutput) {
   );
 }
 
+const POLL_MS = 3_000;
+
+/** Tell how a restore ends that takes longer than the dialog stays open. Asking never starts one. */
+async function followRestore({ id, branchSlug, mode }: BackupRestore) {
+  const toastId = toast.loading(`Still restoring ${branchSlug}`, {
+    description:
+      mode === "restore_in_place"
+        ? "It goes on in the background, and the branch keeps its data until then."
+        : "It goes on in the background.",
+  });
+  // The last toast stays until it's closed: nobody may be looking when a long restore ends.
+  const ended = { id: toastId, duration: Infinity, closeButton: true };
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+    let restore: BackupRestore;
+    try {
+      restore = await api.backups.getRestore.call({ id });
+    } catch (error) {
+      // Without an answer from the server, it may still go on.
+      if (!isRpcError(error) || error.status >= 500) continue;
+      toast.warning(`Nobody knows how the restore of ${branchSlug} ended`, {
+        ...ended,
+        description: error.message,
+      });
+      return;
+    }
+    if (restore.status === "running") continue;
+    if (restore.status === "failed") {
+      toast.error(`Restore of ${branchSlug} failed`, {
+        ...ended,
+        description: restore.error ?? undefined,
+      });
+      return;
+    }
+    const { branchId, safetySnapshotName } = restore;
+    toast.success(`Restored ${branchSlug}`, {
+      ...ended,
+      description: safetySnapshotName
+        ? `The previous state is saved as ${safetySnapshotName}.`
+        : undefined,
+      action: { label: "Open", onClick: () => navigate(`/branches/${branchId}`) },
+    });
+    return;
+  }
+}
+
 /** One call for both kinds of source, so the dialogs don't care which they have. */
 export function useRecovery(source: RecoverySource, onDone: () => void) {
   const client = useQueryClient();
@@ -80,7 +133,13 @@ export function useRecovery(source: RecoverySource, onDone: () => void) {
     toastRecovered(output);
   }
   const pitr = api.backups.recoverPitr.useMutation({ onSuccess });
-  const backup = api.backups.recoverFromBackup.useMutation({ onSuccess });
+  const backup = api.backups.recoverFromBackup.useMutation({
+    onSuccess: (output, input) => {
+      if (output.status === "done") return onSuccess(output, input);
+      onDone();
+      void followRestore(output.restore);
+    },
+  });
 
   function run(
     options:
@@ -104,5 +163,5 @@ function explainFailure(source: RecoverySource, error: { status: number; message
   if (error.status !== 408) return error.message;
   return source.kind === "pitr"
     ? "Recovery timed out, and no branch was changed. This happens when nothing was written after the time you picked. Try an earlier time, or use a backup from the vault."
-    : "Recovery timed out, and no branch was changed. Try again, or use another backup.";
+    : "The server did not answer in time. The backup vault shows whether the restore goes on.";
 }

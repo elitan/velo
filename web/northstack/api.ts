@@ -22,6 +22,7 @@ export const api = {
     create: mutation("backups.create"),
     delete: mutation("backups.delete"),
     getPolicy: query("backups.getPolicy"),
+    getRestore: query("backups.getRestore"),
     list: query("backups.list"),
     pin: mutation("backups.pin"),
     recoverFromBackup: mutation("backups.recoverFromBackup"),
