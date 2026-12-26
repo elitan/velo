@@ -510,7 +510,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
 
     const cleanupBinding = async () => {
       const cur = this.sharedSubs.get(dedupKey);
-      if (!cur) return;
+      if (!cur || cur !== shared) return;
       cur.bindings.delete(bindingKey);
       if (cur.bindings.size === 0) {
         this.sharedSubs.delete(dedupKey);
@@ -807,13 +807,20 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     }
 
     if (staleFollowUp.subs.length > 0 && staleFollowUp.headCommit > commitId && !this.closed) {
-      await this.reevaluateAndFanOut(
-        state,
-        staleFollowUp.headCommit,
-        Date.now(),
-        staleFollowUp.subs,
-        false,
+      // Re-evaluate ALL live subscriptions on this branch at `staleFollowUp.headCommit` so we
+      // never advance a client's global commit watermark before sibling queries catch up!
+      const allLiveOnBranch = [...this.sharedSubs.values()].filter(
+        (s) => s.branch === state.name && s.pinnedCommit === null && s.bindings.size > 0,
       );
+      if (allLiveOnBranch.length > 0) {
+        await this.reevaluateAndFanOut(
+          state,
+          staleFollowUp.headCommit,
+          Date.now(),
+          allLiveOnBranch,
+          false,
+        );
+      }
     }
   }
 
@@ -908,8 +915,11 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       }
     });
 
-    // If last subscriber unsubscribed while this evaluation was in flight, clean up KvistDB ReadSet!
-    if (registerReadSet && !this.sharedSubs.has(shared.dedupKey)) {
+    // Compare subscription object identity (not just dedupKey) so an obsolete evaluation
+    // completing after unsubscribe+resubscribe still unregisters its old `kvistSubId` and
+    // never overwrites the replacement subscription's dependency tags!
+    const isCurrentShared = this.sharedSubs.get(shared.dedupKey) === shared;
+    if (registerReadSet && !isCurrentShared) {
       void runner
         .execRaw("SELECT kvist_unregister_read_set($1)", [shared.kvistSubId])
         .catch(() => {});
@@ -944,15 +954,17 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       }
     }
 
-    // Update non-DB dependency tags
-    this.clearTagsFor(shared.dedupKey);
-    for (const t of tags) {
-      let set = this.tagIndex.get(t);
-      if (!set) {
-        set = new Set();
-        this.tagIndex.set(t, set);
+    // Update non-DB dependency tags only if this shared instance is still the active one.
+    if (isCurrentShared) {
+      this.clearTagsFor(shared.dedupKey);
+      for (const t of tags) {
+        let set = this.tagIndex.get(t);
+        if (!set) {
+          set = new Set();
+          this.tagIndex.set(t, set);
+        }
+        set.add(shared.dedupKey);
       }
-      set.add(shared.dedupKey);
     }
 
     const hash = hashValue(status === "ok" ? { ok: data } : { err: error });

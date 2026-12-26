@@ -691,19 +691,24 @@ impl StoreShared {
                 if dag.branches.contains_key(name) {
                     return Err(StoreError::BranchAlreadyExists(name.clone()));
                 }
-                let _ = dag.commit(*from_commit)?;
+                let head = if *from_commit == CommitId(0) {
+                    dag.add_commit(None, None, 0, *timestamp_ms, "orphan root".into())
+                } else {
+                    let _ = dag.commit(*from_commit)?;
+                    *from_commit
+                };
                 let id = dag.next_branch_id;
                 dag.next_branch_id += 1;
                 dag.branches.insert(
                     name.clone(),
                     BranchInfo {
                         name: name.clone(),
-                        head: *from_commit,
+                        head,
                         created_at_ms: *timestamp_ms,
                         id,
                     },
                 );
-                Ok(Some(*from_commit))
+                Ok(Some(head))
             }
             WalOp::DeleteBranch { name } => {
                 if name == &dag.default_branch {
@@ -1225,6 +1230,9 @@ pub struct WriteBatch {
     branch_id: Option<u64>,
     second_parent: Option<CommitId>,
     ops: Vec<KvOp>,
+    /// Optional O(1) key->index overlay enabled on demand (e.g. HNSW bulk mutations)
+    /// to avoid O(N^2) scans and duplicate full-vector rewrites in the same batch.
+    lookup_index: Option<HashMap<Vec<u8>, usize>>,
     message: String,
 }
 
@@ -1235,7 +1243,32 @@ impl WriteBatch {
             branch_id: None,
             second_parent: None,
             ops: Vec::new(),
+            lookup_index: None,
             message: String::new(),
+        }
+    }
+
+    /// Enable an O(1) key lookup & in-place deduplication index on this batch.
+    pub fn enable_lookup_index(&mut self) {
+        if self.lookup_index.is_some() {
+            return;
+        }
+        let mut idx = HashMap::with_capacity(self.ops.len());
+        for (i, op) in self.ops.iter().enumerate() {
+            let k = match op {
+                KvOp::Put { key, .. } | KvOp::Delete { key } => key.clone(),
+            };
+            idx.insert(k, i);
+        }
+        self.lookup_index = Some(idx);
+    }
+
+    /// O(1) lookup of the latest staged mutation for `key` when `enable_lookup_index()` is active.
+    pub fn get_indexed(&self, key: &[u8]) -> Option<Option<&[u8]>> {
+        let idx = *self.lookup_index.as_ref()?.get(key)?;
+        match &self.ops[idx] {
+            KvOp::Put { value, .. } => Some(Some(value.as_slice())),
+            KvOp::Delete { .. } => Some(None),
         }
     }
 
@@ -1259,6 +1292,7 @@ impl WriteBatch {
         if prefix.is_empty() {
             return self;
         }
+        self.lookup_index = None;
         for op in &mut self.ops {
             let key = match op {
                 KvOp::Put { key, .. } | KvOp::Delete { key } => key,
@@ -1272,15 +1306,31 @@ impl WriteBatch {
     }
 
     pub fn put(&mut self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> &mut Self {
-        self.ops.push(KvOp::Put {
-            key: key.into(),
-            value: value.into(),
-        });
+        let key = key.into();
+        let value = value.into();
+        if let Some(ref mut idx) = self.lookup_index {
+            if let Some(&pos) = idx.get(&key) {
+                self.ops[pos] = KvOp::Put { key, value };
+                return self;
+            }
+            let pos = self.ops.len();
+            idx.insert(key.clone(), pos);
+        }
+        self.ops.push(KvOp::Put { key, value });
         self
     }
 
     pub fn delete(&mut self, key: impl Into<Vec<u8>>) -> &mut Self {
-        self.ops.push(KvOp::Delete { key: key.into() });
+        let key = key.into();
+        if let Some(ref mut idx) = self.lookup_index {
+            if let Some(&pos) = idx.get(&key) {
+                self.ops[pos] = KvOp::Delete { key };
+                return self;
+            }
+            let pos = self.ops.len();
+            idx.insert(key.clone(), pos);
+        }
+        self.ops.push(KvOp::Delete { key });
         self
     }
 
@@ -1322,6 +1372,17 @@ impl KvistStore {
         config: StoreConfig,
     ) -> Result<Self> {
         Self::open_locked(data_io, wal_io, clock, config, None, false)
+    }
+
+    /// Open a store with custom I/O backends while holding an exclusive [`DirLock`].
+    pub fn open_with_io_and_lock(
+        data_io: Arc<dyn StorageIo>,
+        wal_io: Arc<dyn StorageIo>,
+        clock: Arc<dyn Clock>,
+        config: StoreConfig,
+        dir_lock: Arc<DirLock>,
+    ) -> Result<Self> {
+        Self::open_locked(data_io, wal_io, clock, config, Some(dir_lock), false)
     }
 
     /// Open an existing database directory in read-only mode without taking the exclusive writer
@@ -1370,7 +1431,7 @@ impl KvistStore {
                 (sb, dag, 0)
             };
 
-        let (wal_records, wal_offset) = Wal::recover(&*wal_io)?;
+        let (wal_records, wal_offset) = Wal::recover_mode(&*wal_io, !read_only)?;
         let max_wal_lsn = wal_records
             .last()
             .map(|r| r.lsn)
@@ -1475,7 +1536,9 @@ impl KvistStore {
                         }
                     }
                     shared.apply_op_locked(&mut guard, &rec.op, false)?;
-                    shared.writeback.throttle();
+                    if !read_only {
+                        shared.writeback.throttle();
+                    }
                 }
             }
             if is_brand_new && !read_only {
@@ -2067,9 +2130,29 @@ impl KvistStore {
     }
 
     pub fn delete_branch(&self, name: &str) -> Result<()> {
-        self.execute_wal_op(WalOp::DeleteBranch {
-            name: name.to_string(),
-        })?;
+        self.delete_branch_if_id(name, None)
+    }
+
+    /// Atomically delete `name` only if its immutable branch ID matches `expected_branch_id`
+    /// (when `Some`), preventing concurrent delete+recreate races from deleting a replacement.
+    pub fn delete_branch_if_id(&self, name: &str, expected_branch_id: Option<u64>) -> Result<()> {
+        let staged = self.stage(
+            WalOp::DeleteBranch {
+                name: name.to_string(),
+            },
+            |_op| {
+                if let Some(exp) = expected_branch_id {
+                    let dag = self.shared.dag.read();
+                    let info = dag.branch(name)?;
+                    if info.id != exp {
+                        return Err(StoreError::BranchNotFound(name.to_string()));
+                    }
+                }
+                Ok(())
+            },
+            || {},
+        )?;
+        staged.wait()?;
         self.shared.advisory_locks.prune_branch(name);
         self.shared.reactive.remove_branch(name);
         let listeners = self.shared.branch_delete_listeners.read().clone();

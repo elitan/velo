@@ -45,9 +45,10 @@ const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 const MAX_AUTH_MESSAGE_LEN: usize = 64 * 1024;
 /// Maximum concurrent client connections per `PgWireServer` instance (prevents task/FD exhaustion).
 const DEFAULT_MAX_CONNECTIONS: usize = 1024;
-/// Flush `COPY ... FROM STDIN` lines in bounded 2 MiB chunks and cap total payload at 128 MiB.
+/// Flush `COPY ... FROM STDIN` lines in bounded 2 MiB chunks and cap single-line length at 16 MiB
+/// so arbitrarily large dumps stream with bounded memory.
 const COPY_CHUNK_BYTES: usize = 2 * 1024 * 1024;
-const MAX_COPY_BYTES: usize = 128 * 1024 * 1024;
+const MAX_COPY_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 static NEXT_BACKEND_PID: AtomicI32 = AtomicI32::new(1000);
 
@@ -1595,7 +1596,18 @@ async fn run_simple(
         write_command_complete(out, &format!("UPDATE {n}"));
         return Ok(());
     }
-    let qr = run_statement(session, stmt, &[]).await?;
+    let qr = match run_statement(session, stmt, &[]).await {
+        Ok(qr) => qr,
+        Err(e) => {
+            if matches!(
+                stmt,
+                Statement::Commit | Statement::Rollback { to_savepoint: None }
+            ) {
+                listener.rollback();
+            }
+            return Err(e);
+        }
+    };
     sync_listener_tx_stmt(listener, session, stmt, &qr.command_tag);
     if !qr.columns.is_empty() || !qr.rows.is_empty() || qr.command_tag.starts_with("SELECT") {
         write_row_description(out, &qr.columns, &[0]);
@@ -1687,7 +1699,18 @@ async fn run_portal(
     }
     let formats = portal.result_formats.clone();
     let params = portal.params();
-    let qr = run_statement(session, &ps.stmt, &params).await?;
+    let qr = match run_statement(session, &ps.stmt, &params).await {
+        Ok(qr) => qr,
+        Err(e) => {
+            if matches!(
+                ps.stmt,
+                Statement::Commit | Statement::Rollback { to_savepoint: None }
+            ) {
+                listener.rollback();
+            }
+            return Err(e);
+        }
+    };
     sync_listener_tx_stmt(listener, session, &ps.stmt, &qr.command_tag);
     // Binary values are encoded as the types that Describe promised.
     let described = (formats.contains(&1))
@@ -1871,29 +1894,28 @@ async fn copy_in(
             b'd' => {
                 let frame = &read_buf[start..end];
                 total_bytes = total_bytes.saturating_add(frame.len());
-                if total_bytes > MAX_COPY_BYTES {
-                    copy_err.get_or_insert_with(|| SqlError::Pg {
-                        code: "54000",
-                        message: format!(
-                            "COPY from stdin payload exceeds maximum size of {MAX_COPY_BYTES} bytes"
-                        ),
-                    });
-                    continue;
-                }
                 if copy_err.is_some() || saw_eod {
                     continue;
                 }
                 pending.extend_from_slice(frame);
-                if pending.len() >= COPY_CHUNK_BYTES
-                    && let Some(last_nl) = pending.iter().rposition(|&b| b == b'\n')
-                {
-                    let split = last_nl + 1;
-                    if let Err(e) =
-                        flush_chunk(session, &pending[..split], &mut total_copied, &mut saw_eod)
-                    {
-                        copy_err = Some(e);
+                if pending.len() >= COPY_CHUNK_BYTES {
+                    if let Some(last_nl) = pending.iter().rposition(|&b| b == b'\n') {
+                        let split = last_nl + 1;
+                        if let Err(e) =
+                            flush_chunk(session, &pending[..split], &mut total_copied, &mut saw_eod)
+                        {
+                            copy_err = Some(e);
+                        }
+                        pending.drain(..split);
+                    } else if pending.len() > MAX_COPY_LINE_BYTES {
+                        copy_err = Some(SqlError::Pg {
+                            code: "54000",
+                            message: format!(
+                                "COPY from stdin line exceeds maximum length of {MAX_COPY_LINE_BYTES} bytes"
+                            ),
+                        });
+                        pending.clear();
                     }
-                    pending.drain(..split);
                 }
             }
             b'c' => break,
@@ -2232,43 +2254,10 @@ async fn handle_connection(
                     }
                 };
                 // PostgreSQL runs a multi-statement Simple Query message inside an implicit
-                // transaction block when not already inside a transaction (unless a statement
-                // like VACUUM / CREATE DATABASE / DROP DATABASE forbids transaction blocks).
-                let non_empty_count = stmts
-                    .iter()
-                    .filter(|s| !matches!(s, Statement::Empty))
-                    .count();
-                let first_non_empty = stmts.iter().find(|s| !matches!(s, Statement::Empty));
-                let can_wrap_implicit = non_empty_count > 1
-                    && session.tx_status_byte() == b'I'
-                    && !matches!(first_non_empty, Some(Statement::Begin { .. }))
-                    && !stmts.iter().any(|s| {
-                        matches!(
-                            s,
-                            Statement::Vacuum
-                                | Statement::CreateDatabase { .. }
-                                | Statement::DropDatabase { .. }
-                        )
-                    });
+                // transaction block per segment (re-evaluated after explicit COMMIT/ROLLBACK).
                 let mut q_implicit_tx = false;
-                if can_wrap_implicit {
-                    if let Err(e) = session.execute_stmt(
-                        &Statement::Begin {
-                            isolation: None,
-                            read_only: None,
-                        },
-                        &[],
-                    ) {
-                        write_error_response(&mut out, e.sqlstate(), &e.to_string());
-                        write_ready_for_query(&mut out, session.tx_status_byte());
-                        stream.write_all(&out).await?;
-                        out.clear();
-                        continue;
-                    }
-                    q_implicit_tx = true;
-                }
                 let mut q_failed = false;
-                for stmt in &stmts {
+                for (stmt_idx, stmt) in stmts.iter().enumerate() {
                     if let Some(reason) =
                         current_revocation_reason(&session, &shutdown_rx, &epoch_rx, login_epoch)
                     {
@@ -2282,13 +2271,39 @@ async fn handle_connection(
                         let _ = stream.write_all(&out).await;
                         return Ok(());
                     }
+                    if !q_implicit_tx && session.tx_status_byte() == b'I' {
+                        let remaining_non_empty = stmts[stmt_idx..]
+                            .iter()
+                            .filter(|s| !matches!(s, Statement::Empty))
+                            .count();
+                        if remaining_non_empty > 1
+                            && !matches!(
+                                stmt,
+                                Statement::Empty
+                                    | Statement::Begin { .. }
+                                    | Statement::Commit
+                                    | Statement::Rollback { .. }
+                            )
+                        {
+                            if let Err(e) = session.execute_stmt(
+                                &Statement::Begin {
+                                    isolation: None,
+                                    read_only: None,
+                                },
+                                &[],
+                            ) {
+                                q_failed = true;
+                                write_error_response(&mut out, e.sqlstate(), &e.to_string());
+                                break;
+                            }
+                            q_implicit_tx = true;
+                        }
+                    }
                     if q_implicit_tx {
                         match stmt {
-                            Statement::Begin { .. } => {
-                                // Explicit BEGIN promotes the implicit block to an explicit tx.
-                                q_implicit_tx = false;
-                            }
-                            Statement::Commit | Statement::Rollback { to_savepoint: None } => {
+                            Statement::Begin { .. }
+                            | Statement::Commit
+                            | Statement::Rollback { to_savepoint: None } => {
                                 q_implicit_tx = false;
                             }
                             _ => {}
@@ -2727,10 +2742,9 @@ async fn handle_connection(
                 };
 
                 let ps = Arc::clone(&portal.ps);
-                // If this Execute is part of a multi-message pipeline (not immediately followed
-                // by Sync 'S' in the buffer), open an implicit transaction so the pipeline commits
-                // or rolls back atomically on Sync, matching PostgreSQL.
-                let next_is_sync = read_pos < read_buf.len() && read_buf[read_pos] == b'S';
+                // Always run idle Extended Query Executes inside an implicit transaction until
+                // Sync ('S'), independent of TCP packet boundaries, so both pipelined Executes
+                // and post-Execute binary encoding errors roll back atomically just like Postgres.
                 let stmt_forbids_tx = matches!(
                     &ps.stmt,
                     Statement::Begin { .. }
@@ -2741,11 +2755,7 @@ async fn handle_connection(
                         | Statement::DropDatabase { .. }
                         | Statement::Empty
                 );
-                if !next_is_sync
-                    && !stmt_forbids_tx
-                    && session.tx_status_byte() == b'I'
-                    && !implicit_tx
-                {
+                if !stmt_forbids_tx && session.tx_status_byte() == b'I' && !implicit_tx {
                     if let Err(e) = session.execute_stmt(
                         &Statement::Begin {
                             isolation: None,
@@ -3058,7 +3068,10 @@ fn read_i32(buf: &[u8], pos: &mut usize) -> Result<i32, SqlError> {
     Ok(v)
 }
 
-type ScopedCol = (Option<String>, String, DataType);
+/// `(qualifier, column_name, data_type, hidden_in_star)`
+/// Right-hand `USING (col)` columns are marked `hidden_in_star = true` so unqualified `SELECT *`
+/// emits the merged column once while `b.*` and `b.id` still resolve cleanly.
+type ScopedCol = (Option<String>, String, DataType, bool);
 
 fn collect_select_scoped_cols(
     session: &Session,
@@ -3084,7 +3097,7 @@ fn collect_select_scoped_cols(
                 && let Some(cc) = cte_schemas.get(&name.to_ascii_lowercase())
             {
                 for c in cc {
-                    tbl_cols.push((qual.clone(), c.name.clone(), c.data_type.clone()));
+                    tbl_cols.push((qual.clone(), c.name.clone(), c.data_type.clone(), false));
                 }
             } else if let Ok(Some(vt)) = kvist_sql::pg_catalog::resolve_virtual_table(
                 &scoped,
@@ -3094,11 +3107,11 @@ fn collect_select_scoped_cols(
                 session.database(),
             ) {
                 for c in vt.columns {
-                    tbl_cols.push((qual.clone(), c.name, c.data_type));
+                    tbl_cols.push((qual.clone(), c.name, c.data_type, false));
                 }
             } else if let Ok(Some(t)) = session.resolve_table_cached(schema.as_deref(), name) {
                 for c in &t.columns {
-                    tbl_cols.push((qual.clone(), c.name.clone(), c.data_type.clone()));
+                    tbl_cols.push((qual.clone(), c.name.clone(), c.data_type.clone(), false));
                 }
             }
         }
@@ -3112,7 +3125,7 @@ fn collect_select_scoped_cols(
             let scols = describe_query_columns(session, snap, sq);
             for (i, c) in scols.into_iter().enumerate() {
                 let cname = col_aliases.get(i).cloned().unwrap_or(c.name);
-                tbl_cols.push((qual.clone(), cname, c.data_type));
+                tbl_cols.push((qual.clone(), cname, c.data_type, false));
             }
         }
         TableFactor::GenerateSeries { start, alias, .. } => {
@@ -3124,7 +3137,7 @@ fn collect_select_scoped_cols(
                 _ => DataType::Int8,
             };
             let cname = alias.clone().unwrap_or_else(|| "generate_series".into());
-            tbl_cols.push((alias.clone(), cname, out_dt));
+            tbl_cols.push((alias.clone(), cname, out_dt, false));
         }
         TableFactor::Unnest {
             exprs,
@@ -3145,14 +3158,14 @@ fn collect_select_scoped_cols(
                     DataType::Array(inner) => *inner,
                     other => other,
                 };
-                tbl_cols.push((alias.clone(), cname, elem_dt));
+                tbl_cols.push((alias.clone(), cname, elem_dt, false));
             }
             if *with_ordinality {
                 let cname = col_aliases
                     .get(exprs.len())
                     .cloned()
                     .unwrap_or_else(|| "ordinality".into());
-                tbl_cols.push((alias.clone(), cname, DataType::Int8));
+                tbl_cols.push((alias.clone(), cname, DataType::Int8, false));
             }
         }
     };
@@ -3162,13 +3175,14 @@ fn collect_select_scoped_cols(
     for j in &sel.joins {
         let left = tbl_cols.len();
         push_factor(&j.right, &mut tbl_cols);
-        // Columns merged by `USING` come first, and only once.
+        // Columns merged by `USING` come first for unqualified `*`; keep the right-hand
+        // column hidden from `*` so `b.*` and `b.id` still resolve accurately.
         for (i, name) in j.using.iter().enumerate() {
-            let named = |c: &ScopedCol| c.1.eq_ignore_ascii_case(name);
+            let named = |c: &ScopedCol| !c.3 && c.1.eq_ignore_ascii_case(name);
             if let Some(l) = tbl_cols[..left].iter().position(named)
                 && let Some(r) = tbl_cols[left..].iter().position(named)
             {
-                tbl_cols.remove(left + r);
+                tbl_cols[left + r].3 = true;
                 let col = tbl_cols.remove(l);
                 tbl_cols.insert(i, col);
             }
@@ -3247,7 +3261,7 @@ fn describe_statement_columns(session: &Session, stmt: &Statement) -> Vec<Column
                 let cols: Vec<ScopedCol> = t
                     .columns
                     .iter()
-                    .map(|c| (qual.clone(), c.name.clone(), c.data_type.clone()))
+                    .map(|c| (qual.clone(), c.name.clone(), c.data_type.clone(), false))
                     .collect();
                 resolve_projection_schema(session, &snap, &ins.returning, &cols)
             } else {
@@ -3260,7 +3274,7 @@ fn describe_statement_columns(session: &Session, stmt: &Statement) -> Vec<Column
                 let cols: Vec<ScopedCol> = t
                     .columns
                     .iter()
-                    .map(|c| (qual.clone(), c.name.clone(), c.data_type.clone()))
+                    .map(|c| (qual.clone(), c.name.clone(), c.data_type.clone(), false))
                     .collect();
                 resolve_projection_schema(session, &snap, &upd.returning, &cols)
             } else {
@@ -3273,7 +3287,7 @@ fn describe_statement_columns(session: &Session, stmt: &Statement) -> Vec<Column
                 let cols: Vec<ScopedCol> = t
                     .columns
                     .iter()
-                    .map(|c| (qual.clone(), c.name.clone(), c.data_type.clone()))
+                    .map(|c| (qual.clone(), c.name.clone(), c.data_type.clone(), false))
                     .collect();
                 resolve_projection_schema(session, &snap, &del.returning, &cols)
             } else {
@@ -3296,20 +3310,20 @@ fn lookup_scoped_col_type(expr: &Expr, tbl_cols: &[ScopedCol]) -> Option<DataTyp
     match expr {
         Expr::Identifier(c) => tbl_cols
             .iter()
-            .find(|(_, n, _)| n.eq_ignore_ascii_case(c))
-            .map(|(_, _, d)| d.clone()),
+            .find(|(_, n, _, _)| n.eq_ignore_ascii_case(c))
+            .map(|(_, _, d, _)| d.clone()),
         Expr::CompoundIdent(parts) => match parts.as_slice() {
             [c] => tbl_cols
                 .iter()
-                .find(|(_, n, _)| n.eq_ignore_ascii_case(c))
-                .map(|(_, _, d)| d.clone()),
+                .find(|(_, n, _, _)| n.eq_ignore_ascii_case(c))
+                .map(|(_, _, d, _)| d.clone()),
             [.., qual, col] => tbl_cols
                 .iter()
-                .find(|(q, n, _)| {
+                .find(|(q, n, _, _)| {
                     q.as_deref().is_some_and(|qn| qn.eq_ignore_ascii_case(qual))
                         && n.eq_ignore_ascii_case(col)
                 })
-                .map(|(_, _, d)| d.clone()),
+                .map(|(_, _, d, _)| d.clone()),
             _ => None,
         },
         _ => None,
@@ -3378,6 +3392,19 @@ fn infer_describe_type(
                     | (DataType::Interval, DataType::Timestamp | DataType::Timestamptz, _) => {
                         DataType::Timestamptz
                     }
+                    (DataType::Date, DataType::Date, kvist_sql::ast::BinaryOp::Sub) => {
+                        DataType::Int4
+                    }
+                    (
+                        DataType::Date,
+                        DataType::Int2 | DataType::Int4 | DataType::Int8,
+                        kvist_sql::ast::BinaryOp::Add | kvist_sql::ast::BinaryOp::Sub,
+                    )
+                    | (
+                        DataType::Int2 | DataType::Int4 | DataType::Int8,
+                        DataType::Date,
+                        kvist_sql::ast::BinaryOp::Add,
+                    ) => DataType::Date,
                     (DataType::Date, DataType::Interval, _)
                     | (DataType::Interval, DataType::Date, _) => DataType::Timestamptz,
                     (DataType::Interval, _, _) | (_, DataType::Interval, _) => DataType::Interval,
@@ -3575,16 +3602,18 @@ fn resolve_projection_schema(
     for (i, item) in items.iter().enumerate() {
         match item {
             SelectItem::Wildcard => {
-                for (_, name, dt) in tbl_cols {
-                    out.push(ColumnInfo {
-                        name: name.clone(),
-                        data_type: dt.clone(),
-                    });
+                for (_, name, dt, hidden) in tbl_cols {
+                    if !*hidden {
+                        out.push(ColumnInfo {
+                            name: name.clone(),
+                            data_type: dt.clone(),
+                        });
+                    }
                 }
             }
             SelectItem::QualifiedWildcard(qual) => {
                 let mut matched_any = false;
-                for (q, name, dt) in tbl_cols {
+                for (q, name, dt, _) in tbl_cols {
                     if q.as_deref().is_some_and(|qn| qn.eq_ignore_ascii_case(qual)) {
                         matched_any = true;
                         out.push(ColumnInfo {
@@ -3594,11 +3623,13 @@ fn resolve_projection_schema(
                     }
                 }
                 if !matched_any {
-                    for (_, name, dt) in tbl_cols {
-                        out.push(ColumnInfo {
-                            name: name.clone(),
-                            data_type: dt.clone(),
-                        });
+                    for (_, name, dt, hidden) in tbl_cols {
+                        if !*hidden {
+                            out.push(ColumnInfo {
+                                name: name.clone(),
+                                data_type: dt.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -3632,7 +3663,7 @@ fn table_scoped_cols(t: &TableSchema, alias: Option<&str>) -> Vec<ScopedCol> {
     let qual = Some(alias.unwrap_or(&t.name).to_string());
     t.columns
         .iter()
-        .map(|c| (qual.clone(), c.name.clone(), c.data_type.clone()))
+        .map(|c| (qual.clone(), c.name.clone(), c.data_type.clone(), false))
         .collect()
 }
 
@@ -3684,6 +3715,8 @@ fn fill_inferred_param_oids(session: &Session, stmt: &Statement, oids: &mut [i32
                         where_clause,
                     } = &oc.action
                 {
+                    let mut conflict_cols = scoped_cols.clone();
+                    conflict_cols.extend(table_scoped_cols(&t, Some("excluded")));
                     for (cname, expr) in assignments {
                         if let Expr::Param(p) = expr
                             && let Some(cidx) = t.col_index(cname)
@@ -3696,14 +3729,21 @@ fn fill_inferred_param_oids(session: &Session, stmt: &Statement, oids: &mut [i32
                                 session,
                                 &snap,
                                 expr,
-                                &scoped_cols,
+                                &conflict_cols,
                                 &empty_ctes,
                                 oids,
                             );
                         }
                     }
                     if let Some(w) = where_clause {
-                        infer_where_param_oids(session, &snap, w, &scoped_cols, &empty_ctes, oids);
+                        infer_where_param_oids(
+                            session,
+                            &snap,
+                            w,
+                            &conflict_cols,
+                            &empty_ctes,
+                            oids,
+                        );
                     }
                 }
             }
@@ -3811,7 +3851,43 @@ fn infer_query_param_oids(
             ctes.insert(cte.name.to_ascii_lowercase(), cols);
         }
     }
-    infer_set_expr_param_oids(session, snap, &q.body, &ctes, oids);
+    infer_set_expr_param_oids(session, snap, &q.body, &[], &ctes, oids);
+    if let Some(Expr::Param(p)) = &q.limit
+        && let Some(slot) = oids.get_mut(p.saturating_sub(1))
+        && *slot == 0
+    {
+        *slot = 20;
+    }
+    if let Some(Expr::Param(p)) = &q.offset
+        && let Some(slot) = oids.get_mut(p.saturating_sub(1))
+        && *slot == 0
+    {
+        *slot = 20;
+    }
+}
+
+fn infer_query_param_oids_with_outer(
+    session: &Session,
+    snap: &kvist_store::ReadSnapshot,
+    q: &kvist_sql::ast::Query,
+    outer_cols: &[ScopedCol],
+    outer_ctes: &HashMap<String, Vec<ColumnInfo>>,
+    oids: &mut [i32],
+) {
+    let mut ctes = outer_ctes.clone();
+    for cte in &q.with {
+        if let kvist_sql::ast::CteBody::Query(cq) = &cte.body {
+            infer_query_param_oids_with_outer(session, snap, cq, outer_cols, &ctes, oids);
+            let mut cols = describe_query_columns(session, snap, cq);
+            for (i, cn) in cte.columns.iter().enumerate() {
+                if let Some(c) = cols.get_mut(i) {
+                    c.name = cn.clone();
+                }
+            }
+            ctes.insert(cte.name.to_ascii_lowercase(), cols);
+        }
+    }
+    infer_set_expr_param_oids(session, snap, &q.body, outer_cols, &ctes, oids);
     if let Some(Expr::Param(p)) = &q.limit
         && let Some(slot) = oids.get_mut(p.saturating_sub(1))
         && *slot == 0
@@ -3830,12 +3906,14 @@ fn infer_set_expr_param_oids(
     session: &Session,
     snap: &kvist_store::ReadSnapshot,
     se: &SetExpr,
+    outer_cols: &[ScopedCol],
     ctes: &HashMap<String, Vec<ColumnInfo>>,
     oids: &mut [i32],
 ) {
     match se {
         SetExpr::Select(sel) => {
-            let scoped_cols = collect_select_scoped_cols(session, snap, sel, ctes);
+            let mut scoped_cols = collect_select_scoped_cols(session, snap, sel, ctes);
+            scoped_cols.extend_from_slice(outer_cols);
             for item in &sel.projection {
                 if let SelectItem::Expr { expr, .. } = item {
                     infer_where_param_oids(session, snap, expr, &scoped_cols, ctes, oids);
@@ -3858,18 +3936,18 @@ fn infer_set_expr_param_oids(
             }
         }
         SetExpr::Query(inner) => {
-            infer_query_param_oids(session, snap, inner, ctes, oids);
+            infer_query_param_oids_with_outer(session, snap, inner, outer_cols, ctes, oids);
         }
         SetExpr::Union { left, right, .. }
         | SetExpr::Intersect { left, right, .. }
         | SetExpr::Except { left, right, .. } => {
-            infer_set_expr_param_oids(session, snap, left, ctes, oids);
-            infer_set_expr_param_oids(session, snap, right, ctes, oids);
+            infer_set_expr_param_oids(session, snap, left, outer_cols, ctes, oids);
+            infer_set_expr_param_oids(session, snap, right, outer_cols, ctes, oids);
         }
         SetExpr::Values(rows) => {
             for r in rows {
                 for e in r {
-                    infer_where_param_oids(session, snap, e, &[], ctes, oids);
+                    infer_where_param_oids(session, snap, e, outer_cols, ctes, oids);
                 }
             }
         }
@@ -4015,11 +4093,11 @@ fn infer_where_param_oids(
             }
         }
         Expr::Subquery(sq) | Expr::Exists { subquery: sq, .. } => {
-            infer_query_param_oids(session, snap, sq, ctes, oids);
+            infer_query_param_oids_with_outer(session, snap, sq, scoped_cols, ctes, oids);
         }
         Expr::InSubquery { expr, subquery, .. } => {
             infer_where_param_oids(session, snap, expr, scoped_cols, ctes, oids);
-            infer_query_param_oids(session, snap, subquery, ctes, oids);
+            infer_query_param_oids_with_outer(session, snap, subquery, scoped_cols, ctes, oids);
         }
         Expr::Case {
             operand,

@@ -634,3 +634,56 @@ async fn connection_limit_returns_53300() {
         "expected SQLSTATE 53300, got {err_body:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn simple_query_restarts_implicit_tx_after_commit() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    assert_eq!(c.query("CREATE TABLE t (id INT PRIMARY KEY)").await.0, None);
+    let (err, status) = c
+        .query("BEGIN; COMMIT; INSERT INTO t VALUES (1); SELECT 1/0;")
+        .await;
+    assert_eq!(err.as_deref(), Some("22012"));
+    assert_eq!(status, b'I');
+    assert_eq!(count(&srv.store), "Int64(0)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_commit_does_not_leak_pending_notify() {
+    let srv = start().await;
+    let (mut listener, mut a, mut b) = (
+        Raw::connect(srv.port).await,
+        Raw::connect(srv.port).await,
+        Raw::connect(srv.port).await,
+    );
+    assert_eq!(
+        a.query("CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 0);")
+            .await
+            .0,
+        None
+    );
+    assert_eq!(listener.query("LISTEN ch").await.0, None);
+
+    assert_eq!(
+        a.query("BEGIN ISOLATION LEVEL SERIALIZABLE; UPDATE t SET v = 1 WHERE id = 1;")
+            .await
+            .0,
+        None
+    );
+    assert_eq!(
+        b.query("BEGIN ISOLATION LEVEL SERIALIZABLE; UPDATE t SET v = 2 WHERE id = 1; NOTIFY ch, 'failed_tx';")
+            .await
+            .0,
+        None
+    );
+    assert_eq!(a.query("COMMIT;").await.0, None);
+    // b's COMMIT fails with 40001; its pending NOTIFY must be discarded!
+    assert_eq!(b.query("COMMIT;").await.0.as_deref(), Some("40001"));
+    // A subsequent unrelated COMMIT on b must NOT emit 'failed_tx'.
+    assert_eq!(b.query("BEGIN; SELECT 1; COMMIT;").await.0, None);
+
+    listener.send(b'Q', b"SELECT 1\0").await;
+    let msgs = listener.until(b'Z').await;
+    let notifies = msgs.iter().filter(|m| m.0 == b'A').count();
+    assert_eq!(notifies, 0, "failed COMMIT leaked pending NOTIFY");
+}

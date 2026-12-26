@@ -141,7 +141,7 @@ struct Savepoint {
     staged: usize,
     /// The row locks held at that time.
     locks: HashSet<Vec<u8>>,
-    local_settings_len: usize,
+    local_settings: Vec<(String, Option<String>)>,
     rollback_settings_len: usize,
     as_of_commit: Option<Option<CommitId>>,
     track_reads: bool,
@@ -1202,14 +1202,14 @@ impl Session {
                         let saved_as_of = sp.as_of_commit;
                         let saved_track = sp.track_reads;
                         let saved_ro = sp.read_only;
-                        let local_settings_len = sp.local_settings_len;
+                        let saved_local_settings = sp.local_settings.clone();
                         let rollback_settings_len = sp.rollback_settings_len;
                         tx.held_locks.retain(|k, _| locks.contains(k));
                         as_of_changed = tx.as_of_commit != saved_as_of;
                         tx.as_of_commit = saved_as_of;
                         tx.track_reads = saved_track;
                         tx.read_only = saved_ro;
-                        tx.local_settings.truncate(local_settings_len);
+                        tx.local_settings = saved_local_settings;
                         undo_settings = tx.rollback_settings.split_off(rollback_settings_len);
                         tx.aborted = false;
                     } else {
@@ -1240,7 +1240,7 @@ impl Session {
                     overlay: tx.overlay.clone(),
                     staged: tx.staged.len(),
                     locks: tx.held_locks.keys().cloned().collect(),
-                    local_settings_len: tx.local_settings.len(),
+                    local_settings: tx.local_settings.clone(),
                     rollback_settings_len: tx.rollback_settings.len(),
                     as_of_commit: tx.as_of_commit,
                     track_reads: tx.track_reads,
@@ -1674,17 +1674,35 @@ impl Session {
                 // `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL ..., READ ONLY/WRITE`
                 let lower_val = clean.to_ascii_lowercase();
                 if let Some(iso) = parse_isolation_level(&lower_val) {
-                    self.settings.insert(
-                        "default_transaction_isolation".into(),
-                        isolation_name(iso).into(),
-                    );
+                    let key = "default_transaction_isolation".to_string();
+                    let old = self
+                        .settings
+                        .insert(key.clone(), isolation_name(iso).into());
+                    if let Some(tx) = self.tx.as_mut() {
+                        tx.rollback_settings.push((key.clone(), old.clone()));
+                        if is_local {
+                            tx.local_settings.push((key, old));
+                        } else {
+                            tx.local_settings.retain(|(n, _)| *n != key);
+                        }
+                    }
                 }
-                if lower_val.contains("read only") {
-                    self.settings
-                        .insert("default_transaction_read_only".into(), "on".into());
-                } else if lower_val.contains("read write") {
-                    self.settings
-                        .insert("default_transaction_read_only".into(), "off".into());
+                if lower_val.contains("read only") || lower_val.contains("read write") {
+                    let key = "default_transaction_read_only".to_string();
+                    let val = if lower_val.contains("read only") {
+                        "on"
+                    } else {
+                        "off"
+                    };
+                    let old = self.settings.insert(key.clone(), val.into());
+                    if let Some(tx) = self.tx.as_mut() {
+                        tx.rollback_settings.push((key.clone(), old.clone()));
+                        if is_local {
+                            tx.local_settings.push((key, old));
+                        } else {
+                            tx.local_settings.retain(|(n, _)| *n != key);
+                        }
+                    }
                 }
                 return Ok(QueryResult::empty("SET"));
             }
@@ -1772,6 +1790,8 @@ impl Session {
                         isolation_name(iso).into(),
                     );
                     if let Some(tx) = self.tx.as_mut() {
+                        tx.rollback_settings
+                            .push(("default_transaction_isolation".into(), old.clone()));
                         if is_local {
                             tx.local_settings
                                 .push(("default_transaction_isolation".into(), old));
@@ -1791,6 +1811,8 @@ impl Session {
                         if ro { "on" } else { "off" }.into(),
                     );
                     if let Some(tx) = self.tx.as_mut() {
+                        tx.rollback_settings
+                            .push(("default_transaction_read_only".into(), old.clone()));
                         if is_local {
                             tx.local_settings
                                 .push(("default_transaction_read_only".into(), old));
@@ -7680,9 +7702,19 @@ fn resolve_scan_order_by(order_by: &[OrderByExpr], projection: &[SelectItem]) ->
                     .unwrap_or_else(|| ob.expr.clone()),
                 Expr::Literal(Value::Int64(pos)) if *pos >= 1 => {
                     let idx = (*pos - 1) as usize;
-                    match projection.get(idx) {
-                        Some(SelectItem::Expr { expr, .. }) => expr.clone(),
-                        _ => ob.expr.clone(),
+                    let has_wildcard_before = projection.iter().take(idx + 1).any(|item| {
+                        matches!(
+                            item,
+                            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
+                        )
+                    });
+                    if has_wildcard_before {
+                        ob.expr.clone()
+                    } else {
+                        match projection.get(idx) {
+                            Some(SelectItem::Expr { expr, .. }) => expr.clone(),
+                            _ => ob.expr.clone(),
+                        }
                     }
                 }
                 _ => ob.expr.clone(),

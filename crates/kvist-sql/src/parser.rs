@@ -960,8 +960,10 @@ impl Parser {
 
     fn parse_data_type_detailed(&mut self) -> SqlResult<ParsedDataType> {
         let mut base_ident = self.parse_ident()?;
-        // Support schema-qualified type names like `pg_catalog.regclass` or `public.role_enum`
+        let mut type_schema: Option<String> = None;
+        // Support schema-qualified type names like `pg_catalog.regclass` or `auth.role_enum`
         if self.eat(&Token::Dot) {
+            type_schema = Some(base_ident);
             base_ident = self.parse_ident()?;
         }
         let base_lower = base_ident.to_ascii_lowercase();
@@ -1064,7 +1066,10 @@ impl Parser {
             "oid" | "regclass" | "regtype" | "regnamespace" => DataType::Int4,
             other => {
                 self.skip_type_modifiers();
-                type_display = Some(other.to_string());
+                type_display = Some(match type_schema {
+                    Some(schema) => format!("{}.{}", schema.to_ascii_lowercase(), other),
+                    None => other.to_string(),
+                });
                 DataType::Text
             }
         };

@@ -580,6 +580,12 @@ impl Wal {
     /// Scan all valid records from offset 0, stopping cleanly at any torn/corrupt tail.
     /// Returns `(valid_records, valid_end_offset)`.
     pub fn recover(io: &dyn StorageIo) -> Result<(Vec<WalRecord>, u64)> {
+        Self::recover_mode(io, true)
+    }
+
+    /// Scan all valid records from offset 0, stopping cleanly at any torn/corrupt tail.
+    /// When `truncate_tail` is false (read-only open), leaves trailing bytes untouched.
+    pub fn recover_mode(io: &dyn StorageIo, truncate_tail: bool) -> Result<(Vec<WalRecord>, u64)> {
         let total_len = io.len()?;
         let mut records = Vec::new();
         let mut off = 0u64;
@@ -620,7 +626,7 @@ impl Wal {
         }
 
         // Truncate any torn bytes beyond the last valid record so future appends stay aligned.
-        if off < total_len {
+        if truncate_tail && off < total_len {
             io.truncate(off)?;
             io.sync()?;
         }

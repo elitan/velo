@@ -364,3 +364,39 @@ async fn backup_archive_disaster_recovery_when_live_snapshot_is_missing() {
     mgr.shutdown_all().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cold_recovery_and_lazy_open_respect_dir_lock() {
+    let root = temp_dir("tier-lock");
+    let (src, bucket_dir, target, cache) = (
+        root.join("src"),
+        root.join("bucket"),
+        root.join("target"),
+        root.join("cache"),
+    );
+    let db = KvistDb::open(&src).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)")
+        .unwrap();
+    let bucket = LocalObjectStore::new(&bucket_dir).unwrap();
+    push_to_object_store(db.store(), "db", &bucket).unwrap();
+
+    // Cold recovery into an already-open target dir must fail with Locked and preserve data!
+    let live = KvistDb::open(&target).unwrap();
+    live.execute("CREATE TABLE live_only (id INT PRIMARY KEY); INSERT INTO live_only VALUES (7)")
+        .unwrap();
+    assert!(cold_recover_from_object_store("db", &bucket, &target).is_err());
+    assert_eq!(
+        live.execute("SELECT id FROM live_only").unwrap()[0].rows,
+        vec![vec![Value::Int64(7)]]
+    );
+    drop(live);
+
+    // Lazy open must also hold exclusive DirLock so a second lazy open on same cache fails!
+    let bucket_arc: Arc<dyn ObjectStore> = Arc::new(LocalObjectStore::new(&bucket_dir).unwrap());
+    let (lazy1, _io1) =
+        kvist_db::open_lazy_from_object_store("db", Arc::clone(&bucket_arc), &cache).unwrap();
+    assert!(kvist_db::open_lazy_from_object_store("db", Arc::clone(&bucket_arc), &cache).is_err());
+    drop(lazy1);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}

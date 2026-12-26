@@ -269,15 +269,19 @@ impl Session {
         let Some(ref td) = col.type_display else {
             return Ok(());
         };
-        let sp = self.search_path();
-        let exists = self.with_view(|v| {
-            for s in &sp {
-                if load_enum_in_schema(v, s, td)?.is_some() {
-                    return Ok(true);
+        let exists = if let Some((schema, name)) = td.split_once('.') {
+            self.with_view(|v| Ok(load_enum_in_schema(v, schema, name)?.is_some()))?
+        } else {
+            let sp = self.search_path();
+            self.with_view(|v| {
+                for s in &sp {
+                    if load_enum_in_schema(v, s, td)?.is_some() {
+                        return Ok(true);
+                    }
                 }
-            }
-            Ok(false)
-        })?;
+                Ok(false)
+            })?
+        };
         if !exists {
             return Err(SqlError::Pg {
                 code: "42704",

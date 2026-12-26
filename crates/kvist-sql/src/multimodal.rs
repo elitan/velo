@@ -709,7 +709,10 @@ struct BatchOverlayView<'a, V: KvView + ?Sized> {
 
 impl<V: KvView + ?Sized> KvView for BatchOverlayView<'_, V> {
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
-        // Scan batch in reverse so latest mutation in this WriteBatch wins
+        if let Some(entry) = self.batch.get_indexed(key) {
+            return Ok(entry.map(|v| v.to_vec()));
+        }
+        // Fallback when lookup index is not active
         for op in self.batch.ops().iter().rev() {
             match op {
                 kvist_store::wal::KvOp::Put { key: k, value: v } if k.as_slice() == key => {
@@ -748,6 +751,7 @@ pub fn hnsw_insert<V: KvView + ?Sized>(
     const M: usize = 16;
     const EF_CONSTRUCTION: usize = 64;
 
+    batch.enable_lookup_index();
     let mut meta = {
         let ov = BatchOverlayView { base: view, batch };
         load_hnsw_meta(&ov, table_id, index_id)?
@@ -881,6 +885,7 @@ pub fn hnsw_delete<V: KvView + ?Sized>(
     index_id: u32,
     row_key: &[u8],
 ) -> SqlResult<()> {
+    batch.enable_lookup_index();
     let old_node = {
         let ov = BatchOverlayView { base: view, batch };
         load_hnsw_node(&ov, table_id, index_id, row_key)?

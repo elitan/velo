@@ -13,6 +13,7 @@ use crate::error::{SqlError, SqlResult};
 const MAX_PARSE_DEPTH: usize = 64;
 const MAX_NFA_STATES: usize = 16_384;
 const MAX_REPEAT: usize = 1_000;
+const MAX_PATTERN_LEN: usize = 4_096;
 
 fn bad_regex(msg: impl Into<String>) -> SqlError {
     SqlError::Pg {
@@ -193,9 +194,14 @@ impl<'a> Parser<'a> {
 
     fn parse_quantified(&mut self) -> SqlResult<Ast> {
         let mut atom = self.parse_atom()?;
+        let mut quantified = false;
         loop {
             match self.peek() {
                 Some('*') => {
+                    if quantified {
+                        return Err(bad_regex("quantifier operand invalid"));
+                    }
+                    quantified = true;
                     self.next();
                     if self.peek() == Some('?') {
                         self.next();
@@ -207,6 +213,10 @@ impl<'a> Parser<'a> {
                     };
                 }
                 Some('+') => {
+                    if quantified {
+                        return Err(bad_regex("quantifier operand invalid"));
+                    }
+                    quantified = true;
                     self.next();
                     if self.peek() == Some('?') {
                         self.next();
@@ -218,6 +228,10 @@ impl<'a> Parser<'a> {
                     };
                 }
                 Some('?') => {
+                    if quantified {
+                        return Err(bad_regex("quantifier operand invalid"));
+                    }
+                    quantified = true;
                     self.next();
                     if self.peek() == Some('?') {
                         self.next();
@@ -229,6 +243,10 @@ impl<'a> Parser<'a> {
                     };
                 }
                 Some('{') => {
+                    if quantified {
+                        return Err(bad_regex("quantifier operand invalid"));
+                    }
+                    quantified = true;
                     let (min, max) = self.parse_brace_quantifier()?;
                     if self.peek() == Some('?') {
                         self.next();
@@ -612,6 +630,9 @@ fn compile_pattern(pattern: &str) -> SqlResult<Nfa> {
 
 /// Evaluate a PostgreSQL POSIX regex match (`~` / `~*`). Unanchored unless `^` / `$` are present.
 pub(crate) fn pg_regex_match(text: &str, pattern: &str, case_insensitive: bool) -> SqlResult<bool> {
+    if pattern.len() > MAX_PATTERN_LEN {
+        return Err(bad_regex("regular expression too long"));
+    }
     let nfa = compile_pattern(pattern)?;
     let chars: Vec<char> = text.chars().collect();
     let n_states = nfa.states.len();

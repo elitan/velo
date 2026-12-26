@@ -323,44 +323,46 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
     let sha256 = Some(sha256_path(&archive_path).await.map_err(map_kvist_err)?);
     let archive_path_str = archive_path.to_string_lossy().to_string();
 
-    let (storage, s3_key) = if policy.s3_enabled {
-        let s3 = match resolve_s3_storage(&policy) {
-            Ok(Some(s3)) => s3,
-            Ok(None) => {
-                let _ = tokio::fs::remove_dir_all(&archive_path).await;
-                let _ = state
-                    .kvistdb
-                    .delete_snapshot(&input.project_id.to_string(), &format!("_bk_{backup_id}"));
-                return Err(RpcError::bad_request(
-                    "S3 off-site backup is enabled but storage could not be resolved",
-                ));
+    let (storage, s3_key, error_message) = if policy.s3_enabled {
+        match resolve_s3_storage(&policy) {
+            Ok(Some(s3)) => {
+                let key = backup_s3_key(input.project_id, backup_id);
+                match upload_backup_dir_to_s3(&s3, &archive_path, &key).await {
+                    Ok(uploaded_bytes) => {
+                        compressed_bytes = uploaded_bytes.max(compressed_bytes);
+                        (BackupStorage::S3, Some(key), None)
+                    }
+                    Err(err) => {
+                        // Retain the verified local backup vault & CoW snapshot so an S3 outage
+                        // never destroys a good local backup; record the failure + fire an alert.
+                        let msg =
+                            format!("S3 off-site upload failed (local backup retained): {err}");
+                        tracing::warn!(backup_id = %backup_id, error = %err, "{msg}");
+                        send_alert(
+                            &state.config,
+                            AlertSeverity::Warning,
+                            "backup.s3_upload_failed",
+                            &msg,
+                            json!({
+                                "projectId": input.project_id,
+                                "backupId": backup_id,
+                                "backupName": name,
+                            }),
+                        )
+                        .await;
+                        (BackupStorage::Local, None, Some(msg))
+                    }
+                }
             }
+            Ok(None) => (BackupStorage::Local, None, None),
             Err(msg) => {
-                let _ = tokio::fs::remove_dir_all(&archive_path).await;
-                let _ = state
-                    .kvistdb
-                    .delete_snapshot(&input.project_id.to_string(), &format!("_bk_{backup_id}"));
-                return Err(RpcError::bad_request(msg));
-            }
-        };
-        let key = backup_s3_key(input.project_id, backup_id);
-        match upload_backup_dir_to_s3(&s3, &archive_path, &key).await {
-            Ok(uploaded_bytes) => {
-                compressed_bytes = uploaded_bytes.max(compressed_bytes);
-                (BackupStorage::S3, Some(key))
-            }
-            Err(err) => {
-                let _ = tokio::fs::remove_dir_all(&archive_path).await;
-                let _ = state
-                    .kvistdb
-                    .delete_snapshot(&input.project_id.to_string(), &format!("_bk_{backup_id}"));
-                return Err(RpcError::internal(format!(
-                    "S3 off-site backup upload failed: {err}"
-                )));
+                let full_msg = format!("S3 off-site upload skipped (local backup retained): {msg}");
+                tracing::warn!(backup_id = %backup_id, "{full_msg}");
+                (BackupStorage::Local, None, Some(full_msg))
             }
         }
     } else {
-        (BackupStorage::Local, None)
+        (BackupStorage::Local, None, None)
     };
 
     let completed_at = Utc::now();
@@ -381,7 +383,7 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
            (id, project_id, branch_id, branch_slug, name, kind, status, storage_backend,
             archive_path, logical_bytes, compressed_bytes, wal_lsn, duration_ms, pinned,
             error_message, expires_at, created_at, sha256, s3_key, verified_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, $15, $16, $17, $18, $19)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
            RETURNING *"#,
         backup_id,
         input.project_id,
@@ -397,6 +399,7 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
         wal_lsn_opt,
         duration_ms,
         pinned,
+        error_message,
         expires_at,
         completed_at,
         sha256,

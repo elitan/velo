@@ -99,12 +99,12 @@ fn private_file(path: &Path) -> io::Result<File> {
 /// Exclusive claim on a database directory, held against both other processes and duplicate opens
 /// within this process (which would otherwise run independent DAGs, page allocators, and WAL
 /// offsets against the same files).
-pub(crate) struct DirLock {
+pub struct DirLock {
     _file: File,
 }
 
 impl DirLock {
-    pub(crate) fn acquire(dir: &Path) -> Result<Arc<Self>> {
+    pub fn acquire(dir: &Path) -> Result<Arc<Self>> {
         static HELD: Mutex<BTreeMap<PathBuf, Weak<DirLock>>> = Mutex::new(BTreeMap::new());
         let dir = dir.canonicalize()?;
         let mut held = HELD.lock().unwrap();

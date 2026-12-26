@@ -24,10 +24,8 @@ use crate::tiering::hmac_sha256;
 const REPL_MAGIC: &[u8; 4] = b"KREP";
 /// A peer that does not finish the handshake in time is dropped.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Post-handshake read timeout to prevent Slowloris connections on the primary.
+/// Post-handshake idle read timeout to prevent Slowloris connections on the primary.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Upper bound on `known_count` sent by a replica (64 GiB of 4KB pages).
-const MAX_KNOWN_PAGES: usize = 16_777_216;
 
 /// Proof of knowing the shared secret, bound to both nonces and to who is speaking.
 fn handshake_mac(secret: &str, role: &[u8], server: &[u8; 32], client: &[u8; 32]) -> [u8; 32] {
@@ -143,27 +141,28 @@ async fn handle_replica_conn(
         .await?;
 
     // Request format: [4B known_count] { [8B page_id] [32B sha256] }*
+    // Use per-read idle timeouts with buffered I/O and derive the entry cap from the live store
+    // size so multi-hundred-GiB replicas can sync incrementally without hitting a fixed ceiling.
     let max_allowed = (store.stats().next_page_id as usize)
-        .saturating_add(65_536)
-        .min(MAX_KNOWN_PAGES);
-    let known = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let known_count = stream.read_u32().await? as usize;
-        if known_count > max_allowed {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("replica known_count {known_count} exceeds limit {max_allowed}"),
-            ));
-        }
-        let mut known: HashMap<PageId, [u8; 32]> = HashMap::with_capacity(known_count.min(65_536));
-        for _ in 0..known_count {
-            let pid = stream.read_u64().await?;
-            let mut hash = [0u8; 32];
-            stream.read_exact(&mut hash).await?;
-            known.insert(pid, hash);
-        }
-        Ok(known)
-    })
-    .await??;
+        .saturating_add(1_048_576)
+        .max(16_777_216);
+    let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, &mut stream);
+    let known_count = tokio::time::timeout(REQUEST_TIMEOUT, reader.read_u32()).await?? as usize;
+    if known_count > max_allowed {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("replica known_count {known_count} exceeds limit {max_allowed}"),
+        ));
+    }
+    let mut known: HashMap<PageId, [u8; 32]> = HashMap::with_capacity(known_count.min(65_536));
+    let mut entry_buf = [0u8; 40];
+    for _ in 0..known_count {
+        tokio::time::timeout(REQUEST_TIMEOUT, reader.read_exact(&mut entry_buf)).await??;
+        let pid = u64::from_be_bytes(entry_buf[0..8].try_into().unwrap());
+        let hash: [u8; 32] = entry_buf[8..40].try_into().unwrap();
+        known.insert(pid, hash);
+    }
+    drop(reader);
 
     let (generation, total_pages, delta_pages) =
         tokio::task::spawn_blocking(move || read_delta(&store, &known)).await??;
@@ -310,9 +309,17 @@ impl ReplicationReplica {
             }
             file.set_len(total_pages * PAGE_SIZE as u64)?;
 
-            // Write data pages first, then active superblock page(s). Never zero an inactive slot.
+            // Write data pages first, then the primary's active superblock page(s).
+            // Because we stage into a brand-new file and install via atomic rename, zero any
+            // inactive superblock slot that wasn't updated so a restored/lower-generation primary
+            // can never lose superblock selection to a stale higher-generation inactive slot.
             let (superblocks, data): (Vec<&(PageId, _)>, Vec<_>) =
                 delta.iter().partition(|d| d.0 < FIRST_DATA_PAGE);
+            let updated_sb_pids: Vec<PageId> = superblocks
+                .iter()
+                .filter(|(_, p)| !p.iter().all(|&b| b == 0))
+                .map(|(pid, _)| *pid)
+                .collect();
             for pages in [data, superblocks] {
                 for (pid, page) in pages {
                     if *pid < FIRST_DATA_PAGE && page.iter().all(|&b| b == 0) {
@@ -321,6 +328,17 @@ impl ReplicationReplica {
                     file.seek(SeekFrom::Start(pid * PAGE_SIZE as u64))?;
                     file.write_all(page)?;
                     known.insert(*pid, Sha256::digest(page).into());
+                }
+                file.sync_all()?;
+            }
+            if !updated_sb_pids.is_empty() {
+                let zero_page = [0u8; PAGE_SIZE];
+                for slot in 0..FIRST_DATA_PAGE {
+                    if !updated_sb_pids.contains(&slot) {
+                        file.seek(SeekFrom::Start(slot * PAGE_SIZE as u64))?;
+                        file.write_all(&zero_page)?;
+                        known.remove(&slot);
+                    }
                 }
                 file.sync_all()?;
             }

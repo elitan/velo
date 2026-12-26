@@ -782,3 +782,65 @@ fn advisory_locks_are_branch_isolated_and_pruned_on_delete() {
     // After branch delete + recreate, previous session's lock on `feat` must be gone!
     assert!(store.try_advisory_lock(3, "feat", "postgres", false, 42));
 }
+
+#[test]
+fn open_read_only_handles_preallocated_wal_tail() {
+    let dir = std::env::temp_dir().join(format!("kvist-store-ro-wal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = KvistStore::open(
+        &dir,
+        StoreConfig {
+            auto_checkpoint_wal_bytes: 0,
+            ..StoreConfig::default()
+        },
+    )
+    .unwrap();
+    store.put("main", "hello", "world").unwrap();
+    drop(store);
+
+    // Append trailing zero bytes to simulate preallocated/torn WAL tail.
+    let wal_path = dir.join("kvist.wal");
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&wal_path)
+        .unwrap();
+    use std::io::Write;
+    f.write_all(&[0u8; 4096]).unwrap();
+    drop(f);
+
+    let ro = KvistStore::open_read_only(&dir, StoreConfig::default()).unwrap();
+    assert_eq!(
+        ro.get("main", b"hello").unwrap().as_deref(),
+        Some(&b"world"[..])
+    );
+    drop(ro);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn delete_branch_if_id_protects_recreated_branch() {
+    let store = mem();
+    store.create_branch("ephemeral", "main").unwrap();
+    let old_id = store
+        .list_branches()
+        .into_iter()
+        .find(|b| b.name == "ephemeral")
+        .unwrap()
+        .id;
+    store
+        .delete_branch_if_id("ephemeral", Some(old_id))
+        .unwrap();
+    store.create_branch("ephemeral", "main").unwrap();
+    store.put("ephemeral", "k", "new").unwrap();
+
+    // A stale delete using the old branch ID must NOT delete the recreated branch.
+    assert!(
+        store
+            .delete_branch_if_id("ephemeral", Some(old_id))
+            .is_err()
+    );
+    assert_eq!(
+        store.get("ephemeral", b"k").unwrap().as_deref(),
+        Some(&b"new"[..])
+    );
+}

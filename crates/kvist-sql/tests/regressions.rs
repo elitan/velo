@@ -1258,3 +1258,49 @@ fn round1_review_sql_correctness_regressions() {
         "1"
     );
 }
+
+#[test]
+fn round2_review_sql_regressions() {
+    let st = store();
+    let mut s = sess(&st);
+
+    // 1. Stacked regex quantifiers and oversized patterns return 2201B without stack overflow.
+    assert_eq!(code(&mut s, "SELECT 'a' ~ 'a**'"), "2201B");
+    let long_pat = format!("SELECT 'a' ~ 'a{}'", "*".repeat(5000));
+    assert_eq!(code(&mut s, &long_pat), "2201B");
+
+    // 2. Rolled-back transaction default settings must not leak out of ROLLBACK.
+    run(&mut s, "CREATE TABLE ro_t (id INT PRIMARY KEY);");
+    run(
+        &mut s,
+        "BEGIN; SET LOCAL default_transaction_read_only = on; ROLLBACK;",
+    );
+    run(&mut s, "INSERT INTO ro_t VALUES (1);");
+    run(
+        &mut s,
+        "BEGIN; SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY; ROLLBACK;",
+    );
+    run(&mut s, "INSERT INTO ro_t VALUES (2);");
+    assert_eq!(q(&mut s, "SELECT count(*) FROM ro_t"), "2");
+
+    // 3. Positional ORDER BY with leading wildcard must not push LIMIT onto wrong column.
+    run(
+        &mut s,
+        "CREATE TABLE wc_t (id INT PRIMARY KEY, v INT);
+         INSERT INTO wc_t VALUES (1, 30), (2, 10), (3, 20);",
+    );
+    assert_eq!(
+        q(&mut s, "SELECT *, id FROM wc_t ORDER BY 2 LIMIT 1"),
+        "2|10|2"
+    );
+
+    // 4. Schema-qualified enum column type resolves even when schema is not in search_path.
+    run(
+        &mut s,
+        "CREATE SCHEMA auth;
+         CREATE TYPE auth.role AS ENUM ('admin', 'member');
+         CREATE TABLE accounts (id INT PRIMARY KEY, r auth.role);
+         INSERT INTO accounts VALUES (1, 'admin');",
+    );
+    assert_eq!(q(&mut s, "SELECT r FROM accounts WHERE id = 1"), "admin");
+}

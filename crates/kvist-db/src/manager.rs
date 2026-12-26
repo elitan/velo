@@ -687,13 +687,24 @@ impl KvistDbManager {
         branch_id: &str,
         branch_slug: &str,
     ) -> Result<()> {
+        self.delete_branch_checked(project_id, branch_id, branch_slug, None)
+            .await
+    }
+
+    pub async fn delete_branch_checked(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        branch_slug: &str,
+        expected_store_branch_id: Option<u64>,
+    ) -> Result<()> {
         if let Some((_, l)) = self.listeners.remove(branch_id) {
             let _ = l.shutdown_tx.send(true);
         }
         self.password_versions.remove(branch_id);
         if branch_slug != "main" {
             let store = self.get_or_open_store(project_id)?;
-            match store.delete_branch(branch_slug) {
+            match store.delete_branch_if_id(branch_slug, expected_store_branch_id) {
                 Ok(()) | Err(kvist_store::StoreError::BranchNotFound(_)) => {}
                 Err(e) => return Err(KvistError::Storage(e.to_string())),
             }
@@ -1321,51 +1332,73 @@ fn restore_branch_from_vault_archive(
     let snap = recovered
         .read_snapshot(&snap_name)
         .or_else(|_| recovered.read_branch(source_branch_slug))
-        .or_else(|_| recovered.read_branch("main"))
-        .map_err(|e| KvistError::Storage(format!("failed reading recovered backup state: {e}")))?;
+        .map_err(|e| {
+            KvistError::Storage(format!(
+                "backup archive does not contain snapshot '{snap_name}' or branch '{source_branch_slug}': {e}"
+            ))
+        })?;
     let recovered_entries = snap
         .scan_prefix(&[])
         .map_err(|e| KvistError::Storage(format!("failed scanning recovered backup state: {e}")))?;
     drop(snap);
     drop(recovered);
 
-    if create_target_branch {
-        store
-            .create_branch(target_branch_slug, "main")
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
-    }
+    // Build the restored state on an isolated staging branch rooted at CommitId(0) so:
+    // 1. New recovered branches never expose unrelated `main` history via time-travel.
+    // 2. Large restores (>4 GiB) commit in bounded chunks without hitting WAL record limits.
+    // 3. In-place restore atomically swaps the target branch pointer under the store write lock,
+    //    eliminating any concurrent-write mixing race.
+    let stage_branch = format!(
+        "_restore_stage_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    store
+        .create_branch_at_commit(&stage_branch, kvist_store::CommitId(0), now_ms)
+        .map_err(|e| KvistError::Storage(e.to_string()))?;
 
     let apply_res = (|| -> Result<()> {
-        let existing_keys: Vec<Vec<u8>> = store
-            .read_branch(target_branch_slug)
-            .map_err(|e| KvistError::Storage(e.to_string()))?
-            .scan_prefix(&[])
-            .map_err(|e| KvistError::Storage(e.to_string()))?
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-
-        let mut batch = kvist_store::WriteBatch::new(target_branch_slug)
-            .with_message(format!("restore backup {backup_id} from archive"));
-        for k in existing_keys {
-            batch.delete(k);
+        const CHUNK_ENTRIES: usize = 50_000;
+        if recovered_entries.is_empty() {
+            // Ensure at least one commit exists on the staging branch.
+            let batch = kvist_store::WriteBatch::new(&stage_branch)
+                .with_message(format!("restore backup {backup_id} from archive"));
+            store
+                .commit(batch)
+                .map_err(|e| KvistError::Storage(e.to_string()))?;
+        } else {
+            for chunk in recovered_entries.chunks(CHUNK_ENTRIES) {
+                let mut batch = kvist_store::WriteBatch::new(&stage_branch)
+                    .with_message(format!("restore backup {backup_id} from archive"));
+                for (k, v) in chunk {
+                    batch.put(k.clone(), v.clone());
+                }
+                store
+                    .commit(batch)
+                    .map_err(|e| KvistError::Storage(e.to_string()))?;
+            }
         }
-        for (k, v) in recovered_entries {
-            batch.put(k, v);
+        if create_target_branch {
+            store
+                .create_branch(target_branch_slug, &stage_branch)
+                .map_err(|e| KvistError::Storage(e.to_string()))?;
+        } else {
+            store
+                .reset_branch_to_branch(target_branch_slug, &stage_branch)
+                .map_err(|e| KvistError::Storage(e.to_string()))?;
         }
-        store
-            .commit(batch)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
         Ok(())
     })();
 
-    if let Err(err) = apply_res {
-        if create_target_branch {
-            let _ = store.delete_branch(target_branch_slug);
-        }
-        return Err(err);
-    }
-    Ok(())
+    let _ = store.delete_branch(&stage_branch);
+    apply_res
 }
 
 fn round4(v: f64) -> f64 {
