@@ -5,6 +5,7 @@ use crate::ast::{
     BinaryOp, ColumnDef, Expr, ForeignKeyAction, IndexMethod, Query, TableConstraint, UnaryOp,
 };
 use crate::error::{SqlError, SqlResult};
+use crate::multimodal::VectorMetric;
 use crate::types::{DataType, Value, encode_sort_key, sort_key_value_len};
 
 pub const PREFIX_CAT_TABLE: &[u8] = b"\x01cat/tbl/";
@@ -67,6 +68,9 @@ pub struct IndexSchema {
     pub expressions: Vec<Expr>,
     #[serde(default)]
     pub where_clause: Option<Expr>,
+    /// Distance an HNSW index is built for. Indexes from before this field are all L2.
+    #[serde(default, skip_serializing_if = "VectorMetric::is_default")]
+    pub metric: VectorMetric,
 }
 
 impl IndexSchema {
@@ -220,6 +224,7 @@ impl TableSchema {
                 method: IndexMethod::BTree,
                 expressions: Vec::new(),
                 where_clause: None,
+                metric: VectorMetric::default(),
             });
         }
 
@@ -982,6 +987,11 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             Value::Numeric(n) => n.to_pg_text(),
             Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
             Value::Interval(iv) => format!("'{}'::interval", iv.to_pg_text()),
+            Value::TsVector(_) | Value::TsQuery(_) => format!(
+                "'{}'::{}",
+                v.to_pg_text().replace('\'', "''"),
+                v.data_type().pg_name()
+            ),
             other => format!("'{}'", other.to_pg_text().replace('\'', "''")),
         },
         Expr::Param(n) => format!("${n}"),
@@ -1031,6 +1041,8 @@ pub fn format_expr_sql(expr: &Expr) -> String {
                 BinaryOp::JsonKeyAll => "?&",
                 BinaryOp::VecL2 => "<->",
                 BinaryOp::VecCosine => "<=>",
+                BinaryOp::VecIp => "<#>",
+                BinaryOp::TsMatch => "@@",
             };
             format!(
                 "({} {} {})",

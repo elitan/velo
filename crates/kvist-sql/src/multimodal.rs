@@ -6,13 +6,21 @@
 //! Because every GIN posting list, BM25 term, and HNSW edge lives in `kvist-store`,
 //! all JSONB, BM25, and HNSW indexes branch, time-travel, diff, and merge in <2 µs!
 
+mod hnsw;
+
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use kvist_store::WriteBatch;
+use kvist_store::wal::KvOp;
+use kvist_store::{WriteBatch, next_prefix};
+use serde::{Deserialize, Serialize};
 
-use crate::catalog::{KvView, PREFIX_FTS, PREFIX_VEC};
+pub use hnsw::*;
+
+use crate::ast::BinaryOp;
+use crate::catalog::{KvView, PREFIX_FTS, split_db_namespace};
 use crate::error::{SqlError, SqlResult};
+use crate::tsearch::{self, TsQuery, TsVector};
 use crate::types::Value;
 
 pub const PREFIX_GIN: u8 = 0x06;
@@ -179,6 +187,117 @@ pub fn gin_search_contains<V: KvView + ?Sized>(
     Ok(Some(out))
 }
 
+/// Longest part of a word that index keys hold. Words that only differ after it share postings.
+const MAX_INDEXED_WORD: usize = 512;
+
+fn indexed_part(word: &str) -> &str {
+    &word[..word.floor_char_boundary(MAX_INDEXED_WORD)]
+}
+
+pub fn gin_insert_lexemes(
+    batch: &mut WriteBatch,
+    table_id: u32,
+    index_id: u32,
+    row_key: &[u8],
+    vector: &TsVector,
+) {
+    for lexeme in vector.lexemes() {
+        let word = indexed_part(&lexeme.word);
+        batch.put(
+            gin_posting_key(table_id, index_id, word, row_key),
+            Vec::new(),
+        );
+    }
+}
+
+pub fn gin_delete_lexemes(
+    batch: &mut WriteBatch,
+    table_id: u32,
+    index_id: u32,
+    row_key: &[u8],
+    vector: &TsVector,
+) {
+    for lexeme in vector.lexemes() {
+        let word = indexed_part(&lexeme.word);
+        batch.delete(gin_posting_key(table_id, index_id, word, row_key));
+    }
+}
+
+/// Keys of all rows that may match a text search query, in order. Positions and weights are not
+/// indexed, so the rows must be checked again. `None` means that any row may match.
+pub fn gin_search_tsquery<V: KvView + ?Sized>(
+    view: &V,
+    table_id: u32,
+    index_id: u32,
+    query: &TsQuery,
+) -> SqlResult<Option<Vec<Vec<u8>>>> {
+    let Some(root) = query.root() else {
+        return Ok(Some(Vec::new()));
+    };
+    let prefix = gin_index_prefix(table_id, index_id);
+    let candidates = tsquery_candidates(view, &prefix, root)?;
+    Ok(candidates.map(|keys| keys.into_iter().collect()))
+}
+
+fn tsquery_candidates<V: KvView + ?Sized>(
+    view: &V,
+    index_prefix: &[u8],
+    node: &tsearch::Node,
+) -> SqlResult<Option<BTreeSet<Vec<u8>>>> {
+    let all_of = |nodes: &mut dyn Iterator<Item = &tsearch::Node>| -> SqlResult<_> {
+        let mut found: Option<BTreeSet<Vec<u8>>> = None;
+        for node in nodes {
+            if let Some(keys) = tsquery_candidates(view, index_prefix, node)? {
+                found = Some(match found {
+                    None => keys,
+                    Some(found) => found.intersection(&keys).cloned().collect(),
+                });
+                if found.as_ref().is_some_and(BTreeSet::is_empty) {
+                    break;
+                }
+            }
+        }
+        Ok(found)
+    };
+    match node {
+        tsearch::Node::Term(term) => {
+            let mut prefix = [index_prefix, indexed_part(&term.word).as_bytes()].concat();
+            if !term.prefix {
+                prefix.push(0x00);
+            }
+            // The row key follows the zero byte that ends the word.
+            let row_key = |key: &[u8]| {
+                let word = &key[index_prefix.len()..];
+                let end = word.iter().position(|b| *b == 0x00)?;
+                Some(word[end + 1..].to_vec())
+            };
+            let postings = view.kv_scan_prefix(&prefix)?;
+            Ok(Some(
+                postings
+                    .iter()
+                    .filter_map(|(key, _)| row_key(key))
+                    .collect(),
+            ))
+        }
+        tsearch::Node::Not(_) => Ok(None),
+        tsearch::Node::And(nodes) => all_of(&mut nodes.iter()),
+        tsearch::Node::Phrase(first, rest) => {
+            // `!a <-> b` still needs `b`.
+            all_of(&mut std::iter::once(&**first).chain(rest.iter().map(|(_, node)| node)))
+        }
+        tsearch::Node::Or(nodes) => {
+            let mut found = BTreeSet::new();
+            for node in nodes {
+                match tsquery_candidates(view, index_prefix, node)? {
+                    Some(keys) => found.extend(keys),
+                    None => return Ok(None),
+                }
+            }
+            Ok(Some(found))
+        }
+    }
+}
+
 // ============================================================================
 // 2. CoW BM25 Full-Text Search Inverted Index
 // ============================================================================
@@ -238,21 +357,150 @@ fn fts_doclen_key(table_id: u32, index_id: u32, row_key: &[u8]) -> Vec<u8> {
     k
 }
 
-fn fts_doclen_prefix(table_id: u32, index_id: u32) -> Vec<u8> {
-    let mut k = Vec::with_capacity(10);
-    k.push(PREFIX_FTS);
-    k.extend_from_slice(&table_id.to_be_bytes());
-    k.extend_from_slice(&index_id.to_be_bytes());
-    k.push(b'D');
-    k
-}
-
 pub fn fts_index_prefix(table_id: u32, index_id: u32) -> Vec<u8> {
     let mut k = Vec::with_capacity(9);
     k.push(PREFIX_FTS);
     k.extend_from_slice(&table_id.to_be_bytes());
     k.extend_from_slice(&index_id.to_be_bytes());
     k
+}
+
+/// Corpus totals BM25 needs. Kept in one entry per index, which every commit brings up to date.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FtsStats {
+    pub docs: u64,
+    pub total_len: u64,
+}
+
+impl FtsStats {
+    fn encode(self) -> Vec<u8> {
+        [self.docs.to_le_bytes(), self.total_len.to_le_bytes()].concat()
+    }
+
+    fn decode(raw: &[u8]) -> SqlResult<Self> {
+        let ([docs, total_len], []) = raw.as_chunks::<8>() else {
+            return Err(SqlError::internal("corrupt full-text index totals"));
+        };
+        Ok(Self {
+            docs: u64::from_le_bytes(*docs),
+            total_len: u64::from_le_bytes(*total_len),
+        })
+    }
+
+    /// Reads the totals of the index whose keys start with `index_prefix`.
+    fn load<V: KvView + ?Sized>(view: &V, index_prefix: &[u8]) -> SqlResult<Self> {
+        if let Some(raw) = view.kv_get(&[index_prefix, b"S"].concat())? {
+            return Self::decode(&raw);
+        }
+        // Empty, or written before totals were kept. The next change to the index adds them.
+        let mut stats = Self::default();
+        for (_, raw) in view.kv_scan_prefix(&[index_prefix, b"D"].concat())? {
+            stats.docs += 1;
+            stats.total_len += doc_len(&raw)?;
+        }
+        Ok(stats)
+    }
+}
+
+/// Totals of a BM25 index.
+pub fn fts_stats<V: KvView + ?Sized>(
+    view: &V,
+    table_id: u32,
+    index_id: u32,
+) -> SqlResult<FtsStats> {
+    FtsStats::load(view, &fts_index_prefix(table_id, index_id))
+}
+
+fn doc_len(raw: &[u8]) -> SqlResult<u64> {
+    let raw = (raw.first_chunk())
+        .ok_or_else(|| SqlError::internal("corrupt full-text document length"))?;
+    Ok(u64::from(u32::from_le_bytes(*raw)))
+}
+
+/// The index a full-text key belongs to, as a key prefix, and the kind of entry it is. Keys
+/// include the database prefix.
+fn split_fts_key(key: &[u8]) -> Option<(&[u8], u8)> {
+    let (database, rest) = split_db_namespace(key);
+    let kind = *rest.get(9)?;
+    (rest[0] == PREFIX_FTS).then(|| (&key[..database.len() + 9], kind))
+}
+
+/// The prefix of the document lengths that the totals in `key` sum up, if `key` holds totals.
+pub(crate) fn fts_docs_of_totals(key: &[u8]) -> Option<Vec<u8>> {
+    match split_fts_key(key)? {
+        (index, b'S') if key.len() == index.len() + 1 => Some([index, b"D"].concat()),
+        _ => None,
+    }
+}
+
+/// The totals in `key`, after `changes` to the document lengths of the index.
+pub(crate) fn add_fts_changes<'a, V: KvView + ?Sized>(
+    view: &V,
+    key: &[u8],
+    changes: impl Iterator<Item = (&'a Vec<u8>, &'a Option<Vec<u8>>)>,
+) -> SqlResult<Option<Vec<u8>>> {
+    let mut changes = changes.peekable();
+    if changes.peek().is_none() {
+        return view.kv_get(key);
+    }
+    let mut stats = FtsStats::load(view, &key[..key.len() - 1])?;
+    // Nothing to look up while an index is being filled for the first time.
+    let was_empty = stats == FtsStats::default();
+    for (doc, new) in changes {
+        let old = if was_empty { None } else { view.kv_get(doc)? };
+        if let Some(old) = old {
+            stats.docs = stats.docs.saturating_sub(1);
+            stats.total_len = stats.total_len.saturating_sub(doc_len(&old)?);
+        }
+        if let Some(new) = new {
+            stats.docs += 1;
+            stats.total_len += doc_len(new)?;
+        }
+    }
+    Ok((stats.docs > 0).then(|| stats.encode()))
+}
+
+/// Brings the totals of every BM25 index that `ops` changes up to date, starting from what `view`
+/// holds. The keys in both include the database prefix.
+///
+/// The totals follow from the document lengths in `ops`, so writers that commit one after the
+/// other all count, and nothing has to be undone after a rollback.
+pub(crate) fn update_fts_stats<V: KvView + ?Sized>(view: &V, ops: &mut Vec<KvOp>) -> SqlResult<()> {
+    // The changed document lengths of each index, by the key of its totals.
+    let mut indexes: BTreeMap<Vec<u8>, BTreeMap<_, _>> = BTreeMap::new();
+    for op in ops.iter() {
+        let (key, value) = match op {
+            KvOp::Put { key, value } => (key, Some(value)),
+            KvOp::Delete { key } => (key, None),
+        };
+        if let Some((index, b'D')) = split_fts_key(key) {
+            let totals = [index, b"S"].concat();
+            let docs = indexes.entry(totals).or_default();
+            docs.insert(key.clone(), value.cloned());
+        }
+    }
+    ops.retain(|op| match op {
+        KvOp::Put { key, .. } | KvOp::Delete { key } => fts_docs_of_totals(key).is_none(),
+    });
+    for (key, docs) in indexes {
+        ops.push(match add_fts_changes(view, &key, docs.iter())? {
+            Some(value) => KvOp::Put { key, value },
+            None => KvOp::Delete { key },
+        });
+    }
+    Ok(())
+}
+
+/// How often each term occurs in `text`, and the number of terms.
+fn count_terms(text: &str) -> (HashMap<String, u32>, u32) {
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    let mut len = 0;
+    for mut term in tokenize_fts(text) {
+        term.truncate(indexed_part(&term).len());
+        *counts.entry(term).or_insert(0) += 1;
+        len += 1;
+    }
+    (counts, len)
 }
 
 pub fn fts_insert_doc(
@@ -262,17 +510,12 @@ pub fn fts_insert_doc(
     row_key: &[u8],
     text: &str,
 ) {
-    let tokens = tokenize_fts(text);
-    let doc_len = tokens.len() as u32;
+    let (counts, len) = count_terms(text);
     batch.put(
         fts_doclen_key(table_id, index_id, row_key),
-        doc_len.to_le_bytes().to_vec(),
+        len.to_le_bytes().to_vec(),
     );
-    let mut tf: HashMap<String, u32> = HashMap::new();
-    for t in tokens {
-        *tf.entry(t).or_insert(0) += 1;
-    }
-    for (term, count) in tf {
+    for (term, count) in counts {
         batch.put(
             fts_posting_key(table_id, index_id, &term, row_key),
             count.to_le_bytes().to_vec(),
@@ -288,12 +531,13 @@ pub fn fts_delete_doc(
     old_text: &str,
 ) {
     batch.delete(fts_doclen_key(table_id, index_id, row_key));
-    let terms: HashSet<String> = tokenize_fts(old_text).into_iter().collect();
-    for term in terms {
-        batch.delete(fts_posting_key(table_id, index_id, &term, row_key));
+    for term in count_terms(old_text).0.keys() {
+        batch.delete(fts_posting_key(table_id, index_id, term, row_key));
     }
 }
 
+/// The `limit` best matches for `query`, best first. Reads the postings of its terms and the
+/// lengths of the documents in them, whatever the size of the index.
 pub fn fts_bm25_search<V: KvView + ?Sized>(
     view: &V,
     table_id: u32,
@@ -301,55 +545,51 @@ pub fn fts_bm25_search<V: KvView + ?Sized>(
     query: &str,
     limit: usize,
 ) -> SqlResult<Vec<(Vec<u8>, f64)>> {
-    let q_terms: HashSet<String> = tokenize_fts(query).into_iter().collect();
-    if q_terms.is_empty() {
+    const K1: f64 = 1.5;
+    const B: f64 = 0.75;
+
+    let terms: BTreeSet<String> = count_terms(query).0.into_keys().collect();
+    if terms.is_empty() {
         return Ok(Vec::new());
     }
-
-    let doc_entries = view.kv_scan_prefix(&fts_doclen_prefix(table_id, index_id))?;
-    let total_docs = doc_entries.len() as f64;
-    if total_docs == 0.0 {
+    let mut postings = Vec::new();
+    for term in terms {
+        let prefix = fts_term_prefix(table_id, index_id, &term);
+        let entries = view.kv_scan_prefix(&prefix)?;
+        if !entries.is_empty() {
+            postings.push((prefix.len(), entries));
+        }
+    }
+    if postings.is_empty() {
         return Ok(Vec::new());
     }
+    let stats = fts_stats(view, table_id, index_id)?;
+    let docs = stats.docs as f64;
+    let avg_len = (stats.total_len as f64 / docs.max(1.0)).max(1.0);
 
-    let prefix_len = 10;
-    let mut doc_lens: HashMap<Vec<u8>, f64> = HashMap::with_capacity(doc_entries.len());
-    let mut sum_len = 0.0f64;
-    for (k, v) in doc_entries {
-        if k.len() > prefix_len && v.len() >= 4 {
-            let dl = u32::from_le_bytes(v[0..4].try_into().unwrap()) as f64;
-            sum_len += dl;
-            doc_lens.insert(k[prefix_len..].to_vec(), dl);
-        }
-    }
-    let avgdl = (sum_len / total_docs).max(1.0);
-    let k1 = 1.5f64;
-    let b = 0.75f64;
-
-    let mut scores: HashMap<Vec<u8>, f64> = HashMap::new();
-    for term in q_terms {
-        let pref = fts_term_prefix(table_id, index_id, &term);
-        let postings = view.kv_scan_prefix(&pref)?;
-        let df = postings.len() as f64;
-        if df == 0.0 {
-            continue;
-        }
-        let idf = ((total_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
-        for (pk, pv) in postings {
-            if pk.len() <= pref.len() || pv.len() < 4 {
-                continue;
+    // Length and score of each document. The length is `None` for a leftover posting.
+    let mut scores: BTreeMap<Vec<u8>, (Option<f64>, f64)> = BTreeMap::new();
+    for (prefix_len, entries) in postings {
+        let df = (entries.len() as f64).min(docs);
+        let idf = ((docs - df + 0.5) / (df + 0.5) + 1.0).ln();
+        for (key, count) in entries {
+            let row_key = &key[prefix_len..];
+            if !scores.contains_key(row_key) {
+                let raw = view.kv_get(&fts_doclen_key(table_id, index_id, row_key))?;
+                let len = raw.map(|raw| doc_len(&raw)).transpose()?;
+                scores.insert(row_key.to_vec(), (len.map(|len| len as f64), 0.0));
             }
-            let rk = pk[pref.len()..].to_vec();
-            let tf = u32::from_le_bytes(pv[0..4].try_into().unwrap()) as f64;
-            let dl = *doc_lens.get(&rk).unwrap_or(&avgdl);
-            let denom = tf + k1 * (1.0 - b + b * (dl / avgdl));
-            let s = idf * (tf * (k1 + 1.0)) / denom;
-            *scores.entry(rk).or_insert(0.0) += s;
+            if let Some((Some(len), score)) = scores.get_mut(row_key) {
+                let tf = doc_len(&count)? as f64;
+                *score += idf * (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * (*len / avg_len)));
+            }
         }
     }
-
-    let mut ranked: Vec<(Vec<u8>, f64)> = scores.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+    let mut ranked: Vec<(Vec<u8>, f64)> = (scores.into_iter())
+        .filter_map(|(key, (len, score))| len.map(|_| (key, score)))
+        .collect();
+    // Stable, so equal scores stay in row key order.
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
     ranked.truncate(limit);
     Ok(ranked)
 }
@@ -384,10 +624,65 @@ pub fn inline_bm25_score(doc: &str, query: &str) -> f64 {
 // 3. SIMD Binary CoW HNSW Vector Index (ARM NEON / 4-way unrolled SIMD!)
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How vectors are compared. An HNSW index is built for one of these and can only answer queries
+/// that use the same.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VectorMetric {
+    /// Euclidean distance, `<->`.
+    #[default]
     L2,
+    /// One minus the cosine of the angle, `<=>`.
     Cosine,
+    /// Negative inner product, `<#>`.
+    InnerProduct,
+}
+
+impl VectorMetric {
+    pub fn from_operator(op: BinaryOp) -> Option<Self> {
+        match op {
+            BinaryOp::VecL2 => Some(Self::L2),
+            BinaryOp::VecCosine => Some(Self::Cosine),
+            BinaryOp::VecIp => Some(Self::InnerProduct),
+            _ => None,
+        }
+    }
+
+    /// The metric of a pgvector operator class.
+    pub fn from_operator_class(name: &str) -> SqlResult<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "vector_l2_ops" => Ok(Self::L2),
+            "vector_cosine_ops" => Ok(Self::Cosine),
+            "vector_ip_ops" => Ok(Self::InnerProduct),
+            _ => Err(SqlError::Pg {
+                code: "42704",
+                message: format!(
+                    "operator class \"{name}\" does not exist for access method \"hnsw\""
+                ),
+            }),
+        }
+    }
+
+    pub fn operator_class(self) -> &'static str {
+        match self {
+            Self::L2 => "vector_l2_ops",
+            Self::Cosine => "vector_cosine_ops",
+            Self::InnerProduct => "vector_ip_ops",
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn tag(self) -> u8 {
+        self as u8
+    }
+
+    fn from_tag(tag: u8) -> Option<Self> {
+        [Self::L2, Self::Cosine, Self::InnerProduct]
+            .into_iter()
+            .find(|m| m.tag() == tag)
+    }
 }
 
 #[inline]
@@ -402,7 +697,38 @@ pub fn vector_distance(a: &[f32], b: &[f32], metric: VectorMetric) -> SqlResult<
     match metric {
         VectorMetric::L2 => Ok(simd_l2_sq(a, b).sqrt()),
         VectorMetric::Cosine => Ok(simd_cosine_dist(a, b)),
+        VectorMetric::InnerProduct => Ok(0.0 - simd_dot(a, b)),
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn simd_dot(a: &[f32], b: &[f32]) -> f64 {
+    use std::arch::aarch64::*;
+    let chunks = a.len() / 4;
+    // SAFETY: `chunks * 4 <= a.len()`, and the caller checked that `a` and `b` are equally long.
+    let mut sum = unsafe {
+        let mut acc = vdupq_n_f32(0.0);
+        for i in 0..chunks {
+            let va = vld1q_f32(a.as_ptr().add(i * 4));
+            let vb = vld1q_f32(b.as_ptr().add(i * 4));
+            acc = vfmaq_f32(acc, va, vb);
+        }
+        f64::from(vaddvq_f32(acc))
+    };
+    for i in (chunks * 4)..a.len() {
+        sum += f64::from(a[i]) * f64::from(b[i]);
+    }
+    sum
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn simd_dot(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| f64::from(x) * f64::from(y))
+        .sum()
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -517,191 +843,7 @@ fn simd_cosine_dist(a: &[f32], b: &[f32]) -> f64 {
     }
 }
 
-#[derive(Debug, Clone)]
-struct HnswNode {
-    vector: Vec<f32>,
-    layers: Vec<Vec<Vec<u8>>>,
-}
-
-impl HnswNode {
-    /// Compact binary encoding (~10x smaller and ~30x faster than JSON!).
-    fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + self.vector.len() * 4 + 64);
-        out.extend_from_slice(&(self.vector.len() as u16).to_le_bytes());
-        for &v in &self.vector {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out.push(self.layers.len() as u8);
-        for layer in &self.layers {
-            out.extend_from_slice(&(layer.len() as u16).to_le_bytes());
-            for nbr in layer {
-                out.extend_from_slice(&(nbr.len() as u16).to_le_bytes());
-                out.extend_from_slice(nbr);
-            }
-        }
-        out
-    }
-
-    fn decode(src: &[u8]) -> SqlResult<Self> {
-        let mut pos = 0usize;
-        let take = |pos: &mut usize, n: usize| -> SqlResult<&[u8]> {
-            if *pos + n > src.len() {
-                return Err(SqlError::internal("truncated binary HNSW node"));
-            }
-            let s = &src[*pos..*pos + n];
-            *pos += n;
-            Ok(s)
-        };
-        let dim = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
-        let mut vector = Vec::with_capacity(dim);
-        for _ in 0..dim {
-            vector.push(f32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()));
-        }
-        let n_layers = take(&mut pos, 1)?[0] as usize;
-        let mut layers = Vec::with_capacity(n_layers);
-        for _ in 0..n_layers {
-            let n_nbrs = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
-            let mut layer = Vec::with_capacity(n_nbrs);
-            for _ in 0..n_nbrs {
-                let klen = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
-                layer.push(take(&mut pos, klen)?.to_vec());
-            }
-            layers.push(layer);
-        }
-        Ok(Self { vector, layers })
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-struct HnswMeta {
-    entry_point: Option<Vec<u8>>,
-    max_layer: usize,
-    node_count: usize,
-}
-
-impl HnswMeta {
-    fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32);
-        out.extend_from_slice(&(self.max_layer as u32).to_le_bytes());
-        out.extend_from_slice(&(self.node_count as u64).to_le_bytes());
-        match &self.entry_point {
-            None => out.extend_from_slice(&0u16.to_le_bytes()),
-            Some(ep) => {
-                out.extend_from_slice(&(ep.len() as u16).to_le_bytes());
-                out.extend_from_slice(ep);
-            }
-        }
-        out
-    }
-
-    fn decode(src: &[u8]) -> SqlResult<Self> {
-        if src.len() < 14 {
-            return Err(SqlError::internal("truncated binary HNSW meta"));
-        }
-        let max_layer = u32::from_le_bytes(src[0..4].try_into().unwrap()) as usize;
-        let node_count = u64::from_le_bytes(src[4..12].try_into().unwrap()) as usize;
-        let ep_len = u16::from_le_bytes(src[12..14].try_into().unwrap()) as usize;
-        let entry_point = if ep_len == 0 {
-            None
-        } else if 14 + ep_len <= src.len() {
-            Some(src[14..14 + ep_len].to_vec())
-        } else {
-            return Err(SqlError::internal("truncated HNSW entry point"));
-        };
-        Ok(Self {
-            entry_point,
-            max_layer,
-            node_count,
-        })
-    }
-}
-
-pub fn hnsw_index_prefix(table_id: u32, index_id: u32) -> Vec<u8> {
-    let mut k = Vec::with_capacity(9);
-    k.push(PREFIX_VEC);
-    k.extend_from_slice(&table_id.to_be_bytes());
-    k.extend_from_slice(&index_id.to_be_bytes());
-    k
-}
-
-fn hnsw_meta_key(table_id: u32, index_id: u32) -> Vec<u8> {
-    let mut k = hnsw_index_prefix(table_id, index_id);
-    k.push(b'M');
-    k
-}
-
-fn hnsw_node_key(table_id: u32, index_id: u32, row_key: &[u8]) -> Vec<u8> {
-    let mut k = hnsw_index_prefix(table_id, index_id);
-    k.push(b'N');
-    k.extend_from_slice(row_key);
-    k
-}
-
-#[derive(Clone)]
-struct ScoredKey {
-    dist: f64,
-    key: Vec<u8>,
-}
-
-impl PartialEq for ScoredKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.dist == other.dist && self.key == other.key
-    }
-}
-impl Eq for ScoredKey {}
-
-impl PartialOrd for ScoredKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ScoredKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .dist
-            .partial_cmp(&self.dist)
-            .unwrap_or(Ordering::Equal)
-    }
-}
-
-fn deterministic_layer(row_key: &[u8]) -> usize {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in row_key {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x1000_0000_01b3);
-    }
-    let u = ((h >> 11) as f64) / ((1u64 << 53) as f64);
-    let clamped = u.clamp(1e-9, 1.0 - 1e-9);
-    let ml = 1.0 / (16.0f64).ln();
-    ((-clamped.ln() * ml).floor() as usize).min(4)
-}
-
-fn load_hnsw_meta<V: KvView + ?Sized>(
-    view: &V,
-    table_id: u32,
-    index_id: u32,
-) -> SqlResult<HnswMeta> {
-    if let Some(b) = view.kv_get(&hnsw_meta_key(table_id, index_id))? {
-        HnswMeta::decode(&b)
-    } else {
-        Ok(HnswMeta::default())
-    }
-}
-
-fn load_hnsw_node<V: KvView + ?Sized>(
-    view: &V,
-    table_id: u32,
-    index_id: u32,
-    row_key: &[u8],
-) -> SqlResult<Option<HnswNode>> {
-    if let Some(b) = view.kv_get(&hnsw_node_key(table_id, index_id, row_key))? {
-        Ok(Some(HnswNode::decode(&b)?))
-    } else {
-        Ok(None)
-    }
-}
-
+/// A view with the operations of an unfinished batch on top.
 struct BatchOverlayView<'a, V: KvView + ?Sized> {
     base: &'a V,
     batch: &'a WriteBatch,
@@ -718,10 +860,10 @@ impl<V: KvView + ?Sized> KvView for BatchOverlayView<'_, V> {
         // Fallback when lookup index is not active
         for op in self.batch.ops().iter().rev() {
             match op {
-                kvist_store::wal::KvOp::Put { key: k, value: v } if k.as_slice() == key => {
+                KvOp::Put { key: k, value: v } if k.as_slice() == key => {
                     return Ok(Some(v.clone()));
                 }
-                kvist_store::wal::KvOp::Delete { key: k } if k.as_slice() == key => {
+                KvOp::Delete { key: k } if k.as_slice() == key => {
                     return Ok(None);
                 }
                 _ => {}
@@ -731,7 +873,12 @@ impl<V: KvView + ?Sized> KvView for BatchOverlayView<'_, V> {
     }
 
     fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.base.kv_scan_prefix(prefix)
+        let end = next_prefix(prefix);
+        self.overlay(
+            self.base.kv_scan_prefix(prefix)?,
+            Some(prefix),
+            end.as_deref(),
+        )
     }
 
     fn kv_range(
@@ -739,393 +886,39 @@ impl<V: KvView + ?Sized> KvView for BatchOverlayView<'_, V> {
         start: Option<&[u8]>,
         end: Option<&[u8]>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.base.kv_range(start, end)
+        self.overlay(self.base.kv_range(start, end)?, start, end)
     }
 }
 
-pub fn hnsw_insert<V: KvView + ?Sized>(
-    view: &V,
-    batch: &mut WriteBatch,
-    table_id: u32,
-    index_id: u32,
-    row_key: &[u8],
-    vector: &[f32],
-) -> SqlResult<()> {
-    const M: usize = 16;
-    const EF_CONSTRUCTION: usize = 64;
-
-    batch.enable_lookup_index();
-    let mut meta = {
-        let ov = BatchOverlayView { base: view, batch };
-        load_hnsw_meta(&ov, table_id, index_id)?
-    };
-    let level = deterministic_layer(row_key);
-    let mut new_node = HnswNode {
-        vector: vector.to_vec(),
-        layers: vec![Vec::new(); level + 1],
-    };
-
-    if let Some(mut ep) = meta.entry_point.clone() {
-        {
-            let ov = BatchOverlayView { base: view, batch };
-            for lc in (level + 1..=meta.max_layer).rev() {
-                ep = greedy_search_layer(&ov, table_id, index_id, vector, &ep, lc)?;
-            }
+impl<V: KvView + ?Sized> BatchOverlayView<'_, V> {
+    /// Applies the batch to entries that were read from below it.
+    fn overlay(
+        &self,
+        below: Vec<(Vec<u8>, Vec<u8>)>,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut ops = (self.batch.ops().iter())
+            .map(|op| match op {
+                KvOp::Put { key, value } => (key, Some(value)),
+                KvOp::Delete { key } => (key, None),
+            })
+            .filter(|(key, _)| {
+                start.is_none_or(|s| key.as_slice() >= s) && end.is_none_or(|e| key.as_slice() < e)
+            })
+            .peekable();
+        if ops.peek().is_none() {
+            return Ok(below);
         }
-
-        let top = level.min(meta.max_layer);
-        for lc in (0..=top).rev() {
-            let candidates = {
-                let ov = BatchOverlayView { base: view, batch };
-                search_layer(
-                    &ov,
-                    table_id,
-                    index_id,
-                    vector,
-                    &ep,
-                    EF_CONSTRUCTION,
-                    lc,
-                    VectorMetric::L2,
-                )?
+        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = below.into_iter().collect();
+        for (key, value) in ops {
+            match value {
+                Some(value) => merged.insert(key.clone(), value.clone()),
+                None => merged.remove(key),
             };
-            if let Some(best) = candidates.first() {
-                ep = best.0.clone();
-            }
-            let max_conn = if lc == 0 { M * 2 } else { M };
-            let mut updates: Vec<(Vec<u8>, HnswNode)> = Vec::new();
-            {
-                let ov = BatchOverlayView { base: view, batch };
-                for (nbr_key, _) in candidates.into_iter().take(max_conn) {
-                    if nbr_key == row_key {
-                        continue;
-                    }
-                    new_node.layers[lc].push(nbr_key.clone());
-                    if let Some(mut nbr) = load_hnsw_node(&ov, table_id, index_id, &nbr_key)?
-                        && lc < nbr.layers.len()
-                        && !nbr.layers[lc].iter().any(|k| k == row_key)
-                    {
-                        nbr.layers[lc].push(row_key.to_vec());
-                        if nbr.layers[lc].len() > max_conn {
-                            // Distance-based pruning: keep the `max_conn` closest neighbors to `nbr`!
-                            let mut scored: Vec<(Vec<u8>, f64)> =
-                                Vec::with_capacity(nbr.layers[lc].len());
-                            for k in &nbr.layers[lc] {
-                                let d = if k.as_slice() == row_key {
-                                    vector_distance(&nbr.vector, vector, VectorMetric::L2)?
-                                } else if let Some(kn) = load_hnsw_node(&ov, table_id, index_id, k)?
-                                {
-                                    vector_distance(&nbr.vector, &kn.vector, VectorMetric::L2)?
-                                } else {
-                                    f64::INFINITY
-                                };
-                                scored.push((k.clone(), d));
-                            }
-                            scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-                            scored.truncate(max_conn);
-                            nbr.layers[lc] = scored.into_iter().map(|(k, _)| k).collect();
-                        }
-                        updates.push((nbr_key, nbr));
-                    }
-                }
-            }
-            for (nbr_key, nbr) in updates {
-                batch.put(hnsw_node_key(table_id, index_id, &nbr_key), nbr.encode());
-            }
         }
-        if level > meta.max_layer {
-            meta.entry_point = Some(row_key.to_vec());
-            meta.max_layer = level;
-        }
-    } else {
-        meta.entry_point = Some(row_key.to_vec());
-        meta.max_layer = level;
+        Ok(merged.into_iter().collect())
     }
-
-    meta.node_count += 1;
-    batch.put(
-        hnsw_node_key(table_id, index_id, row_key),
-        new_node.encode(),
-    );
-    batch.put(hnsw_meta_key(table_id, index_id), meta.encode());
-    Ok(())
-}
-
-fn hnsw_nodes_prefix(table_id: u32, index_id: u32) -> Vec<u8> {
-    let mut k = hnsw_index_prefix(table_id, index_id);
-    k.push(b'N');
-    k
-}
-
-fn hnsw_exact_fallback<V: KvView + ?Sized>(
-    view: &V,
-    table_id: u32,
-    index_id: u32,
-    query: &[f32],
-    k: usize,
-    metric: VectorMetric,
-) -> SqlResult<Vec<(Vec<u8>, f64)>> {
-    let pref = hnsw_nodes_prefix(table_id, index_id);
-    let entries = view.kv_scan_prefix(&pref)?;
-    let mut scored = Vec::with_capacity(entries.len());
-    for (raw_key, raw_val) in entries {
-        if raw_key.len() <= pref.len() {
-            continue;
-        }
-        let rk = raw_key[pref.len()..].to_vec();
-        let node = HnswNode::decode(&raw_val)?;
-        let d = vector_distance(query, &node.vector, metric)?;
-        scored.push((rk, d));
-    }
-    scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-    scored.truncate(k);
-    Ok(scored)
-}
-
-pub fn hnsw_delete<V: KvView + ?Sized>(
-    view: &V,
-    batch: &mut WriteBatch,
-    table_id: u32,
-    index_id: u32,
-    row_key: &[u8],
-) -> SqlResult<()> {
-    batch.enable_lookup_index();
-    let old_node = {
-        let ov = BatchOverlayView { base: view, batch };
-        load_hnsw_node(&ov, table_id, index_id, row_key)?
-    };
-    let mut meta = {
-        let ov = BatchOverlayView { base: view, batch };
-        load_hnsw_meta(&ov, table_id, index_id)?
-    };
-
-    // Unlink `row_key` from every neighbor's adjacency list on each layer, and reconnect peers on
-    // layer 0 when a neighbor loses its only link so deletes do not strand live components.
-    if let Some(ref node) = old_node {
-        let mut updates: HashMap<Vec<u8>, HnswNode> = HashMap::new();
-        {
-            let ov = BatchOverlayView { base: view, batch };
-            for (lc, nbrs) in node.layers.iter().enumerate() {
-                for nbr_key in nbrs {
-                    if nbr_key.as_slice() == row_key {
-                        continue;
-                    }
-                    let entry = if let Some(existing) = updates.get_mut(nbr_key) {
-                        Some(existing)
-                    } else if let Some(loaded) = load_hnsw_node(&ov, table_id, index_id, nbr_key)? {
-                        updates.insert(nbr_key.clone(), loaded);
-                        updates.get_mut(nbr_key)
-                    } else {
-                        None
-                    };
-                    if let Some(nbr) = entry
-                        && lc < nbr.layers.len()
-                    {
-                        nbr.layers[lc].retain(|k| k.as_slice() != row_key);
-                        // Reconnect layer-0 peers so removing a bridge node keeps reachability.
-                        if lc == 0 && nbr.layers[0].len() < 32 {
-                            for peer in nbrs {
-                                if peer != nbr_key
-                                    && peer.as_slice() != row_key
-                                    && !nbr.layers[0].contains(peer)
-                                    && nbr.layers[0].len() < 32
-                                {
-                                    nbr.layers[0].push(peer.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        for (nbr_key, nbr) in updates {
-            batch.put(hnsw_node_key(table_id, index_id, &nbr_key), nbr.encode());
-        }
-    }
-
-    batch.delete(hnsw_node_key(table_id, index_id, row_key));
-    meta.node_count = meta.node_count.saturating_sub(1);
-
-    if meta.entry_point.as_deref() == Some(row_key) {
-        let ov = BatchOverlayView { base: view, batch };
-        // Prefer a live neighbor from the highest layer; if all neighbors were deleted, scan
-        // remaining live nodes to find the highest-layer live entry point.
-        let mut replacement: Option<(Vec<u8>, usize)> = None;
-        if let Some(ref node) = old_node {
-            'nbr_search: for nbrs in node.layers.iter().rev() {
-                for nbr_key in nbrs {
-                    if nbr_key.as_slice() == row_key {
-                        continue;
-                    }
-                    if let Some(live) = load_hnsw_node(&ov, table_id, index_id, nbr_key)? {
-                        let lvl = live.layers.len().saturating_sub(1);
-                        replacement = Some((nbr_key.clone(), lvl));
-                        break 'nbr_search;
-                    }
-                }
-            }
-        }
-        if replacement.is_none() && meta.node_count > 0 {
-            let pref = hnsw_nodes_prefix(table_id, index_id);
-            let mut best: Option<(Vec<u8>, usize)> = None;
-            for (raw_key, _) in view.kv_scan_prefix(&pref)? {
-                if raw_key.len() <= pref.len() {
-                    continue;
-                }
-                let rk = &raw_key[pref.len()..];
-                if rk == row_key {
-                    continue;
-                }
-                if let Some(live) = load_hnsw_node(&ov, table_id, index_id, rk)? {
-                    let lvl = live.layers.len().saturating_sub(1);
-                    if best.as_ref().is_none_or(|(_, bl)| lvl > *bl) {
-                        best = Some((rk.to_vec(), lvl));
-                    }
-                }
-            }
-            replacement = best;
-        }
-        match replacement {
-            Some((ep, lvl)) => {
-                meta.entry_point = Some(ep);
-                meta.max_layer = lvl;
-            }
-            None => {
-                meta.entry_point = None;
-                meta.max_layer = 0;
-            }
-        }
-    }
-
-    batch.put(hnsw_meta_key(table_id, index_id), meta.encode());
-    Ok(())
-}
-
-pub fn hnsw_search<V: KvView + ?Sized>(
-    view: &V,
-    table_id: u32,
-    index_id: u32,
-    query: &[f32],
-    k: usize,
-    metric: VectorMetric,
-) -> SqlResult<Vec<(Vec<u8>, f64)>> {
-    let meta = load_hnsw_meta(view, table_id, index_id)?;
-    let Some(mut ep) = meta.entry_point else {
-        return hnsw_exact_fallback(view, table_id, index_id, query, k, metric);
-    };
-    if load_hnsw_node(view, table_id, index_id, &ep)?.is_none() {
-        return hnsw_exact_fallback(view, table_id, index_id, query, k, metric);
-    }
-    for lc in (1..=meta.max_layer).rev() {
-        ep = greedy_search_layer(view, table_id, index_id, query, &ep, lc)?;
-    }
-    let ef = (k * 8).max(64);
-    let mut res = search_layer(view, table_id, index_id, query, &ep, ef, 0, metric)?;
-    // If deletions disconnected the graph and left us with fewer than `min(k, node_count)` hits,
-    // fall back to scanning live index nodes so live vectors are never silently missed.
-    if res.len() < k.min(meta.node_count) {
-        return hnsw_exact_fallback(view, table_id, index_id, query, k, metric);
-    }
-    res.truncate(k);
-    Ok(res)
-}
-
-fn greedy_search_layer<V: KvView + ?Sized>(
-    view: &V,
-    table_id: u32,
-    index_id: u32,
-    query: &[f32],
-    start: &[u8],
-    layer: usize,
-) -> SqlResult<Vec<u8>> {
-    let mut cur_key = start.to_vec();
-    let Some(mut cur_node) = load_hnsw_node(view, table_id, index_id, &cur_key)? else {
-        return Ok(cur_key);
-    };
-    let mut cur_dist = vector_distance(query, &cur_node.vector, VectorMetric::L2)?;
-
-    loop {
-        let mut improved = false;
-        if let Some(nbrs) = cur_node.layers.get(layer) {
-            for nbr_key in nbrs {
-                if let Some(nbr) = load_hnsw_node(view, table_id, index_id, nbr_key)? {
-                    let d = vector_distance(query, &nbr.vector, VectorMetric::L2)?;
-                    if d < cur_dist {
-                        cur_dist = d;
-                        cur_key = nbr_key.clone();
-                        cur_node = nbr;
-                        improved = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if !improved {
-            break;
-        }
-    }
-    Ok(cur_key)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn search_layer<V: KvView + ?Sized>(
-    view: &V,
-    table_id: u32,
-    index_id: u32,
-    query: &[f32],
-    entry: &[u8],
-    ef: usize,
-    layer: usize,
-    metric: VectorMetric,
-) -> SqlResult<Vec<(Vec<u8>, f64)>> {
-    let mut visited: HashSet<Vec<u8>> = HashSet::new();
-    let mut candidates: BinaryHeap<ScoredKey> = BinaryHeap::new();
-    let mut results: Vec<(Vec<u8>, f64)> = Vec::new();
-
-    if let Some(ep_node) = load_hnsw_node(view, table_id, index_id, entry)? {
-        let d = vector_distance(query, &ep_node.vector, metric)?;
-        visited.insert(entry.to_vec());
-        candidates.push(ScoredKey {
-            dist: d,
-            key: entry.to_vec(),
-        });
-        results.push((entry.to_vec(), d));
-    }
-
-    while let Some(curr) = candidates.pop() {
-        let worst_res = results
-            .iter()
-            .map(|r| r.1)
-            .fold(f64::NEG_INFINITY, f64::max);
-        if results.len() >= ef && curr.dist > worst_res {
-            break;
-        }
-        if let Some(node) = load_hnsw_node(view, table_id, index_id, &curr.key)?
-            && let Some(nbrs) = node.layers.get(layer)
-        {
-            for nbr_key in nbrs {
-                if !visited.insert(nbr_key.clone()) {
-                    continue;
-                }
-                if let Some(nbr) = load_hnsw_node(view, table_id, index_id, nbr_key)? {
-                    let d = vector_distance(query, &nbr.vector, metric)?;
-                    if results.len() < ef || d < worst_res {
-                        candidates.push(ScoredKey {
-                            dist: d,
-                            key: nbr_key.clone(),
-                        });
-                        results.push((nbr_key.clone(), d));
-                        results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-                        if results.len() > ef {
-                            results.pop();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
-    Ok(results)
 }
 
 // ============================================================================

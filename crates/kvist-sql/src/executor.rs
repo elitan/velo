@@ -20,9 +20,10 @@ use crate::foreign_keys::{ParentChange, apply_parent_changes, check_references};
 use crate::interrupt::{Interrupt, Locker, parse_duration_ms};
 use crate::interval::{MICROS_PER_DAY, PgInterval};
 use crate::multimodal::{
-    fts_bm25_search, fts_delete_doc, fts_index_prefix, fts_insert_doc, gin_delete_doc,
-    gin_index_prefix, gin_insert_doc, gin_search_contains, hnsw_delete, hnsw_index_prefix,
-    hnsw_insert, hnsw_search,
+    HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
+    fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes, gin_index_prefix,
+    gin_insert_doc, gin_insert_lexemes, gin_search_contains, gin_search_tsquery, hnsw_delete,
+    hnsw_index_prefix, hnsw_insert, hnsw_search_width,
 };
 use crate::numeric::PgNumeric;
 use crate::parser::parse_sql;
@@ -30,6 +31,7 @@ use crate::pg_catalog::resolve_virtual_table;
 use crate::planner::{
     BoundExpr, ScanPlan, extract_col_for_scan, format_explain_query, plan_table_scan,
 };
+use crate::tsearch;
 use crate::types::{
     DataType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_row,
     encode_sort_key, parse_as_of_timestamp_ms,
@@ -252,6 +254,12 @@ impl KvView for TxState {
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
         if self.track_reads || self.tracks_reads_of(key) {
             self.read_keys.borrow_mut().insert(key.to_vec());
+        }
+        if let Some(docs) = fts_docs_of_totals(key) {
+            // Totals are only written on commit. Count what this transaction changed so far.
+            let end = next_prefix(&docs);
+            let changes = overlay_range(&self.overlay, Some(&docs), end.as_deref());
+            return add_fts_changes(&*self.snapshot, key, changes);
         }
         if let Some(ov) = self.overlay.get(key) {
             return Ok(ov.clone());
@@ -536,6 +544,7 @@ fn default_setting(name: &str) -> Option<&'static str> {
         "search_path" => "public",
         "default_transaction_isolation" => "read committed",
         "default_transaction_read_only" => "off",
+        "default_text_search_config" => "pg_catalog.english",
         _ => return None,
     })
 }
@@ -601,6 +610,7 @@ impl Session {
             "search_path",
             "default_transaction_isolation",
             "default_transaction_read_only",
+            "default_text_search_config",
         ]
         .into_iter()
         .filter_map(|n| Some((n.to_string(), default_setting(n)?.to_string())))
@@ -1885,6 +1895,7 @@ impl Session {
             "statement_timeout" | "lock_timeout" => {
                 parse_duration_ms(&lower, clean)?;
             }
+            "default_text_search_config" => tsearch::Config::check_default(clean)?,
             _ => {}
         }
         if lower == "search_path" {
@@ -5329,13 +5340,23 @@ impl Session {
                     }
                 });
                 let effective_where = substituted_where.as_ref().or(where_clause);
+                let bound_order_by: Option<Vec<OrderByExpr>> = {
+                    let outer = self.outer_scope.borrow();
+                    (!outer.is_empty()).then(|| {
+                        let bind = |o: &OrderByExpr| OrderByExpr {
+                            expr: bind_outer_refs(&o.expr, &tbl, alias.as_deref(), &outer),
+                            ..o.clone()
+                        };
+                        order_by.iter().map(bind).collect()
+                    })
+                };
                 let mut was_full_scan = false;
                 let scanned = scan_table_candidates(
                     &scoped_view,
                     &tbl,
                     alias.as_deref(),
                     effective_where,
-                    order_by,
+                    bound_order_by.as_deref().unwrap_or(order_by),
                     limit_hint,
                     params,
                     &self.branch,
@@ -6036,6 +6057,9 @@ impl Session {
                             match key.as_str() {
                                 "statement_timeout" | "lock_timeout" => {
                                     parse_duration_ms(&key, raw.trim())?;
+                                }
+                                "default_text_search_config" => {
+                                    tsearch::Config::check_default(raw.trim())?;
                                 }
                                 "kvist.as_of_commit" => {
                                     let target = parse_as_of_commit_setting(raw.trim())?;
@@ -7342,6 +7366,32 @@ fn scan_table_candidates(
                 Ok(out)
             }
         }
+        ScanPlan::GinTextScan {
+            index_id,
+            query_expr,
+            ..
+        } => {
+            let Value::TsQuery(query) =
+                eval_expr(&query_expr, &env)?.cast_to(&DataType::TsQuery)?
+            else {
+                return Ok(Vec::new());
+            };
+            match gin_search_tsquery(view, schema.id, index_id, &query)? {
+                Some(row_keys) => {
+                    let mut out = Vec::with_capacity(row_keys.len());
+                    for rk in row_keys {
+                        if let Some(rv) = view.kv_get(&rk)? {
+                            out.push((rk, decode_row(&rv)?));
+                        }
+                    }
+                    Ok(out)
+                }
+                None => {
+                    *was_full_scan = true;
+                    all_rows(view, schema)
+                }
+            }
+        }
         ScanPlan::HnswVectorScan {
             index_id,
             query_expr,
@@ -7349,29 +7399,35 @@ fn scan_table_candidates(
             k,
             ..
         } => {
-            if where_clause.is_some() {
-                // Selective WHERE predicates can eliminate all top-K ANN candidates; scan all
-                // table rows so WHERE + exact distance ORDER BY LIMIT never misses live matches.
-                *was_full_scan = true;
-                let raw = view.kv_scan_prefix(&row_prefix(schema.id))?;
-                let mut out = Vec::with_capacity(raw.len());
-                for (rk, rv) in raw {
-                    out.push((rk, decode_row(&rv)?));
-                }
-                return Ok(out);
-            }
-            let qv = eval_expr(&query_expr, &env)?.cast_to(&DataType::Vector(0))?;
-            let Value::Vector(vec) = qv else {
-                return Ok(Vec::new());
-            };
-            let hits = hnsw_search(view, schema.id, index_id, &vec, k, metric)?;
-            let mut out = Vec::with_capacity(hits.len());
-            for (rk, _) in hits {
-                if let Some(rv) = view.kv_get(&rk)? {
-                    out.push((rk, decode_row(&rv)?));
+            // No row is near NULL, so then they all come in any order.
+            let query = eval_expr(&query_expr, &env)?.cast_to(&DataType::Vector(0))?;
+            if let Value::Vector(query) = query {
+                let nearest = NearestRows {
+                    view,
+                    schema,
+                    alias,
+                    filter: where_clause,
+                    params,
+                    branch,
+                    k,
+                    has_tie_breaker: order_by.len() > 1,
+                };
+                if let Some(rows) = nearest.find(index_id, &query, metric)? {
+                    return Ok(rows);
                 }
             }
-            Ok(out)
+            // Compare every row that the conditions allow, which another index may help to find.
+            scan_table_candidates(
+                view,
+                schema,
+                alias,
+                where_clause,
+                &[],
+                None,
+                params,
+                branch,
+                was_full_scan,
+            )
         }
         ScanPlan::Bm25FtsScan {
             index_id,
@@ -7420,6 +7476,119 @@ fn scan_table_candidates(
             }
             Ok(out)
         }
+    }
+}
+
+fn all_rows(view: &dyn KvView, schema: &TableSchema) -> SqlResult<KeyedRows> {
+    view.kv_scan_prefix(&row_prefix(schema.id))?
+        .into_iter()
+        .map(|(rk, rv)| Ok((rk, decode_row(&rv)?)))
+        .collect()
+}
+
+/// Rows with their keys.
+type KeyedRows = Vec<(Vec<u8>, Vec<Value>)>;
+
+/// A search for the rows that `ORDER BY column <-> query LIMIT k` returns.
+struct NearestRows<'a> {
+    view: &'a dyn KvView,
+    schema: &'a TableSchema,
+    alias: Option<&'a str>,
+    filter: Option<&'a Expr>,
+    params: &'a [Value],
+    branch: &'a str,
+    k: usize,
+    /// Whether another sort key decides between rows at the same distance.
+    has_tie_breaker: bool,
+}
+
+impl NearestRows<'_> {
+    /// Looks further and further around `query` until `k` rows pass the filter. `None` means
+    /// that comparing all rows is needed, or cheaper.
+    fn find(
+        &self,
+        index_id: u32,
+        query: &[f32],
+        metric: VectorMetric,
+    ) -> SqlResult<Option<KeyedRows>> {
+        /// Following the graph costs more per vector than a scan, so stop at this share of all.
+        const MAX_SHARE: usize = 4;
+
+        if (self.filter).is_some_and(|f| contains_subquery(f) || contains_volatile(f)) {
+            return Ok(None);
+        }
+        // One more row shows whether the last place is contested.
+        let wanted = self.k.saturating_add(usize::from(self.has_tie_breaker));
+        let names = column_bindings(self.schema, self.alias.unwrap_or(&self.schema.name));
+        let mut search = HnswSearch::new(self.view, self.schema.id, index_id, query, metric)?;
+        // Rows that were looked at, `None` for those that do not pass.
+        let mut checked: HashMap<Vec<u8>, Option<Vec<Value>>> = HashMap::new();
+        let mut width = hnsw_search_width(wanted);
+        loop {
+            let mut pool = search.nearest(width)?;
+            let is_complete = pool.len() >= search.len();
+            if self.filter.is_some() && !is_complete {
+                // The search is less thorough towards the edge of the pool.
+                pool.truncate(pool.len().div_ceil(2));
+            }
+            let mut found: Vec<(Vec<u8>, f64)> = Vec::new();
+            for (key, distance) in pool {
+                if found.len() == wanted {
+                    break;
+                }
+                if !checked.contains_key(&key) {
+                    let raw = self.view.kv_get(&key)?;
+                    let row = raw.map(|raw| decode_row(&raw)).transpose()?;
+                    let passes = match &row {
+                        // Let the full scan raise errors, as it may not get to this row.
+                        Some(row) => match self.passes(&names, row) {
+                            Ok(passes) => passes,
+                            Err(_) => return Ok(None),
+                        },
+                        None => false,
+                    };
+                    checked.insert(key.clone(), row.filter(|_| passes));
+                }
+                if checked[&key].is_some() {
+                    found.push((key, distance));
+                }
+            }
+            if found.len() == wanted {
+                if self.has_tie_breaker && found[self.k - 1].1 == found[self.k].1 {
+                    return Ok(None);
+                }
+                found.truncate(self.k);
+                return Ok(Some(
+                    found
+                        .into_iter()
+                        .filter_map(|(key, _)| {
+                            let row = checked.remove(&key)??;
+                            Some((key, row))
+                        })
+                        .collect(),
+                ));
+            }
+            // Expect as many matches further out as so far, and look at half as much again.
+            let needed = width.saturating_mul(wanted) / found.len().max(1);
+            width = (needed.saturating_add(needed / 2)).max(width.saturating_mul(2));
+            // Rows without a vector are not in the index, but come last in the result.
+            if is_complete || width > search.len() / MAX_SHARE {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn passes(&self, names: &[(Option<String>, String)], row: &[Value]) -> SqlResult<bool> {
+        let Some(filter) = self.filter else {
+            return Ok(true);
+        };
+        let env = RowEnv {
+            col_names: names,
+            values: row,
+            params: self.params,
+            active_branch: self.branch,
+        };
+        Ok(eval_expr(filter, &env)?.as_bool()? == Some(true))
     }
 }
 
@@ -8017,7 +8186,9 @@ pub(crate) fn insert_single_index_entry(
             wb.put(ik, Vec::new());
         }
         IndexMethod::Gin => {
-            if let Some(&cidx) = idx.columns.first()
+            if let Some(Value::TsVector(v)) = eval_index_values(schema, idx, row)?.first() {
+                gin_insert_lexemes(wb, table_id, idx.id, row_key, v);
+            } else if let Some(&cidx) = idx.columns.first()
                 && !row[cidx].is_null()
                 && let Value::Jsonb(j) = row[cidx].cast_to(&DataType::Jsonb)?
             {
@@ -8035,7 +8206,7 @@ pub(crate) fn insert_single_index_entry(
             if let Some(&cidx) = idx.columns.first()
                 && let Value::Vector(vec) = &row[cidx]
             {
-                hnsw_insert(view, wb, table_id, idx.id, row_key, vec)?;
+                hnsw_insert(view, wb, (table_id, idx.id), idx.metric, row_key, vec)?;
             }
         }
     }
@@ -8060,7 +8231,9 @@ pub(crate) fn delete_all_indexes(
                 wb.delete(ik);
             }
             IndexMethod::Gin => {
-                if let Some(&cidx) = idx.columns.first()
+                if let Some(Value::TsVector(v)) = eval_index_values(schema, idx, old_row)?.first() {
+                    gin_delete_lexemes(wb, schema.id, idx.id, row_key, v);
+                } else if let Some(&cidx) = idx.columns.first()
                     && !old_row[cidx].is_null()
                     && let Ok(Value::Jsonb(j)) = old_row[cidx].cast_to(&DataType::Jsonb)
                 {
@@ -8257,6 +8430,39 @@ fn contains_subquery(expr: &Expr) -> bool {
     }
 }
 
+/// Whether evaluating `expr` again for the same row may give another result.
+fn contains_volatile(expr: &Expr) -> bool {
+    let any = |exprs: &[Expr]| exprs.iter().any(contains_volatile);
+    match expr {
+        Expr::Literal(_) | Expr::Param(_) | Expr::Identifier(_) | Expr::CompoundIdent(_) => false,
+        Expr::Binary { left, right, .. } => contains_volatile(left) || contains_volatile(right),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => {
+            contains_volatile(expr)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => contains_volatile(expr) || contains_volatile(low) || contains_volatile(high),
+        Expr::InList { expr, list, .. } => contains_volatile(expr) || any(list),
+        Expr::AnyAll { expr, right, .. } => contains_volatile(expr) || contains_volatile(right),
+        Expr::ArrayLiteral(items) => any(items),
+        Expr::Function { name, args, .. } => {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "random"
+                    | "gen_random_uuid"
+                    | "uuid_generate_v4"
+                    | "uuidv7"
+                    | "gen_uuid_v7"
+                    | "clock_timestamp"
+                    | "nextval"
+                    | "setval"
+            ) || any(args)
+        }
+        // Rare in conditions, so not worth telling apart.
+        _ => true,
+    }
+}
+
 fn make_agg_state(ae: &Expr, env: &RowEnv<'_>) -> AggState {
     if let Expr::Function {
         name,
@@ -8436,6 +8642,11 @@ fn infer_expr_type(
 ) -> DataType {
     match expr {
         Expr::Cast { data_type, .. } => return data_type.clone(),
+        Expr::Function { name, .. } => {
+            if let Some(dt) = tsearch::functions::result_type(&name.to_ascii_lowercase()) {
+                return dt;
+            }
+        }
         Expr::Literal(Value::Int64(n)) => {
             return if i32::try_from(*n).is_ok() {
                 DataType::Int4

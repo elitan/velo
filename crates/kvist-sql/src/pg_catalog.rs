@@ -101,6 +101,12 @@ pub fn format_index_def(t: &TableSchema, idx: &crate::catalog::IndexSchema) -> S
         idx.columns
             .iter()
             .filter_map(|&ci| t.columns.get(ci).map(|c| c.name.clone()))
+            .map(|name| match (idx.method, idx.metric) {
+                (crate::ast::IndexMethod::Hnsw, metric) if metric != Default::default() => {
+                    format!("{name} {}", metric.operator_class())
+                }
+                _ => name,
+            })
             .collect()
     };
     let mut def = format!(
@@ -1606,7 +1612,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("typndims", DataType::Int4),
                 ];
                 // (oid, name, len, cat, elem, array)
-                let types: [(i64, &str, i64, &str, i64, i64); 34] = [
+                let types: [(i64, &str, i64, &str, i64, i64); 38] = [
                     (16, "bool", 1, "B", 0, 1000),
                     (17, "bytea", -1, "U", 0, 1001),
                     (18, "char", 1, "S", 0, 1002),
@@ -1640,6 +1646,10 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     (1231, "_numeric", -1, "A", 1700, 0),
                     (1700, "numeric", -1, "N", 0, 1231),
                     (2950, "uuid", 16, "U", 0, 2951),
+                    (3614, "tsvector", -1, "U", 0, 3643),
+                    (3615, "tsquery", -1, "U", 0, 3645),
+                    (3643, "_tsvector", -1, "A", 3614, 0),
+                    (3645, "_tsquery", -1, "A", 3615, 0),
                     (3802, "jsonb", -1, "U", 0, 3807),
                 ];
                 let mut rows: Vec<Vec<Value>> = types

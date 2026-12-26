@@ -12,6 +12,7 @@ use std::time::Duration;
 use kvist_db::KvistDb;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio_postgres::types::{FromSql, Type};
 use tokio_postgres::{NoTls, SimpleQueryMessage};
 
 struct TempPostgres {
@@ -292,6 +293,8 @@ async fn differential_oracle_against_real_postgresql() {
         run_text_rows(&pg_client, check_q).await
     );
 
+    compare_text_search(&pg_client, &vdb_client).await;
+
     println!(
         "POSTGRES DIFFERENTIAL ORACLE PASSED: {} curated queries + 60 randomized fuzz queries + ON DELETE CASCADE matched PostgreSQL 100% row-for-row!",
         queries.len()
@@ -299,4 +302,89 @@ async fn differential_oracle_against_real_postgresql() {
 
     let _ = tx.send(true);
     let _ = srv_handle.await;
+}
+
+/// Any value, as sent in the binary format.
+#[derive(Debug, PartialEq)]
+struct RawValue(Vec<u8>);
+
+impl<'a> FromSql<'a> for RawValue {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(raw.to_vec()))
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+}
+
+/// Tells values apart, but not `1e-20` from `0.00000000000000000001`.
+fn numbers_or_text(rows: Vec<Vec<Option<String>>>) -> Vec<Vec<Option<Result<f64, String>>>> {
+    let value = |text: String| text.parse().map_err(|_| text);
+    let row = |row: Vec<Option<String>>| row.into_iter().map(|v| v.map(value)).collect();
+    rows.into_iter().map(row).collect()
+}
+
+/// Runs the same text searches on both servers.
+async fn compare_text_search(pg: &tokio_postgres::Client, kvist: &tokio_postgres::Client) {
+    let setup = "
+        CREATE TABLE posts (id INT PRIMARY KEY, body TEXT, tsv TSVECTOR);
+        INSERT INTO posts (id, body) VALUES
+            (1, 'The quick brown foxes jumped over the lazy dog'),
+            (2, 'A dog-friendly cafe, see https://cafe.example.com/menu for the menu'),
+            (3, 'Foxes and dogs are running, running and running!'),
+            (4, 'PostgreSQL 18.1 has text search; it''s fast'),
+            (5, NULL);
+        UPDATE posts SET tsv = setweight(to_tsvector('english', body), 'B') WHERE id < 5;
+        CREATE INDEX posts_tsv ON posts USING gin (tsv);
+        CREATE INDEX posts_body ON posts USING gin (to_tsvector('english', body));
+    ";
+    pg.batch_execute(setup).await.expect("pg setup");
+    kvist.batch_execute(setup).await.expect("kvist setup");
+
+    let mut queries = vec![
+        "SELECT id, tsv, length(tsv), strip(tsv) FROM posts ORDER BY id".to_string(),
+        "SELECT id, to_tsvector('simple', body) FROM posts ORDER BY id".to_string(),
+        "SELECT p.id, ts_rank(p.tsv, q) FROM posts p, plainto_tsquery('english', 'fox dog') q
+         WHERE p.tsv @@ q ORDER BY 2 DESC, 1"
+            .to_string(),
+    ];
+    let searches = [
+        "to_tsquery('english', 'foxes & !cafe')",
+        "to_tsquery('english', 'fox:* | (menu & cafe.example.com)')",
+        "to_tsquery('english', 'fast:B & search:AB')",
+        "to_tsquery('english', 'run <-> run')",
+        "to_tsquery('english', 'fox <2> run')",
+        "to_tsquery('english', '!dog')",
+        "to_tsquery('english', 'the')",
+        "plainto_tsquery('english', 'The lazy dogs')",
+        "phraseto_tsquery('english', 'foxes and dogs')",
+        "websearch_to_tsquery('english', '\"text search\" or cafe -menu')",
+        "websearch_to_tsquery('english', 'dog -\"lazy dog\" (')",
+        "'fox & dog'::tsquery",
+    ];
+    for search in searches {
+        queries.push(format!("SELECT {search}, numnode({search})"));
+        for document in ["tsv", "to_tsvector('english', body)"] {
+            queries.push(format!(
+                "SELECT id, ts_rank({document}, {search}), ts_rank({document}, {search}, 37),
+                        ts_rank_cd({document}, {search}), ts_rank_cd({document}, {search}, 26)
+                 FROM posts WHERE {document} @@ {search} ORDER BY id"
+            ));
+        }
+    }
+    for sql in &queries {
+        let ours = numbers_or_text(run_text_rows(kvist, sql).await);
+        let theirs = numbers_or_text(run_text_rows(pg, sql).await);
+        assert_eq!(ours, theirs, "text search differs:\n{sql}");
+    }
+
+    let sql = "SELECT tsv, to_tsquery('english', 'a | (fox:*A <-> !dogs) & cat:BC'), tsv @@ 'fox'
+        FROM posts WHERE id = 1";
+    let ours = kvist.query_one(sql, &[]).await.expect("kvist binary");
+    let theirs = pg.query_one(sql, &[]).await.expect("pg binary");
+    for i in 0..3 {
+        assert_eq!(ours.columns()[i].type_(), theirs.columns()[i].type_());
+        assert_eq!(ours.get::<_, RawValue>(i), theirs.get::<_, RawValue>(i));
+    }
 }

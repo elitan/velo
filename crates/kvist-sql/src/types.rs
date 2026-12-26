@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::error::{SqlError, SqlResult};
 use crate::interval::PgInterval;
 use crate::numeric::PgNumeric;
+use crate::tsearch::{TsQuery, TsVector};
 
 /// PostgreSQL-compatible SQL data types (80/20 + JSONB + Vector + exact Numeric + Interval).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -28,6 +29,8 @@ pub enum DataType {
     Interval,
     Jsonb,
     Vector(usize),
+    TsVector,
+    TsQuery,
     Array(Box<DataType>),
 }
 
@@ -50,6 +53,8 @@ impl DataType {
             Self::Numeric => 1700,
             Self::Uuid => 2950,
             Self::Jsonb => 3802,
+            Self::TsVector => 3614,
+            Self::TsQuery => 3615,
             Self::Vector(_) => 25, // Transmitted as PG text `[0.1,0.2,...]` for zero-driver-setup compatibility
             Self::Array(inner) => match inner.as_ref() {
                 Self::Bool => 1000,
@@ -67,6 +72,8 @@ impl DataType {
                 Self::Numeric => 1231,
                 Self::Uuid => 2951,
                 Self::Jsonb => 3807,
+                Self::TsVector => 3643,
+                Self::TsQuery => 3645,
                 _ => 1009,
             },
         }
@@ -100,6 +107,8 @@ impl DataType {
             Self::Timestamptz => "timestamptz".into(),
             Self::Interval => "interval".into(),
             Self::Jsonb => "jsonb".into(),
+            Self::TsVector => "tsvector".into(),
+            Self::TsQuery => "tsquery".into(),
             Self::Vector(d) => format!("vector({d})"),
             Self::Array(inner) => format!("_{}", inner.pg_name()),
         }
@@ -122,6 +131,8 @@ impl DataType {
             Self::Timestamptz => "timestamp with time zone".into(),
             Self::Interval => "interval".into(),
             Self::Jsonb => "jsonb".into(),
+            Self::TsVector => "tsvector".into(),
+            Self::TsQuery => "tsquery".into(),
             Self::Vector(d) => format!("vector({d})"),
             Self::Array(inner) => format!("{}[]", inner.pg_display_name()),
         }
@@ -143,6 +154,8 @@ impl DataType {
             1700 => Self::Numeric,
             2950 => Self::Uuid,
             3802 | 114 => Self::Jsonb,
+            3614 => Self::TsVector,
+            3615 => Self::TsQuery,
             1000 => Self::Array(Box::new(Self::Bool)),
             1001 => Self::Array(Box::new(Self::Bytea)),
             1005 => Self::Array(Box::new(Self::Int2)),
@@ -157,6 +170,8 @@ impl DataType {
             1187 => Self::Array(Box::new(Self::Interval)),
             1231 => Self::Array(Box::new(Self::Numeric)),
             2951 => Self::Array(Box::new(Self::Uuid)),
+            3643 => Self::Array(Box::new(Self::TsVector)),
+            3645 => Self::Array(Box::new(Self::TsQuery)),
             3807 => Self::Array(Box::new(Self::Jsonb)),
             _ => Self::Text,
         }
@@ -181,6 +196,8 @@ pub enum Value {
     Interval(PgInterval),
     Jsonb(serde_json::Value),
     Vector(Vec<f32>),
+    TsVector(TsVector),
+    TsQuery(Box<TsQuery>),
     Array(Vec<Value>),
 }
 
@@ -204,6 +221,8 @@ impl Value {
             Self::Interval(_) => DataType::Interval,
             Self::Jsonb(_) => DataType::Jsonb,
             Self::Vector(v) => DataType::Vector(v.len()),
+            Self::TsVector(_) => DataType::TsVector,
+            Self::TsQuery(_) => DataType::TsQuery,
             Self::Array(items) => {
                 let inner = items
                     .iter()
@@ -410,6 +429,7 @@ impl Value {
                         for it in items {
                             out.push(it.as_f64()?.unwrap_or(0.0) as f32);
                         }
+                        check_vector_finite(&out)?;
                         out
                     }
                     _ => return Err(SqlError::invalid_value("cannot cast to vector")),
@@ -422,6 +442,16 @@ impl Value {
                 }
                 Ok(Self::Vector(vec))
             }
+            DataType::TsVector => match self {
+                Self::TsVector(v) => Ok(Self::TsVector(v.clone())),
+                Self::Text(s) => TsVector::parse(s).map(Self::TsVector),
+                _ => Err(self.cannot_cast(target)),
+            },
+            DataType::TsQuery => match self {
+                Self::TsQuery(q) => Ok(Self::TsQuery(q.clone())),
+                Self::Text(s) => TsQuery::parse(s).map(|q| Self::TsQuery(Box::new(q))),
+                _ => Err(self.cannot_cast(target)),
+            },
             DataType::Array(inner) => match self {
                 Self::Array(items) => {
                     let mut out = Vec::with_capacity(items.len());
@@ -439,6 +469,17 @@ impl Value {
                 Self::Text(s) => parse_pg_array_text(s, inner),
                 _ => Ok(Self::Array(vec![self.cast_to(inner)?])),
             },
+        }
+    }
+
+    fn cannot_cast(&self, target: &DataType) -> SqlError {
+        SqlError::Pg {
+            code: "42846",
+            message: format!(
+                "cannot cast type {} to {}",
+                self.data_type().pg_display_name(),
+                target.pg_display_name()
+            ),
         }
     }
 
@@ -479,6 +520,8 @@ impl Value {
                 let parts: Vec<String> = v.iter().map(|x| format!("{x}")).collect();
                 format!("[{}]", parts.join(","))
             }
+            Self::TsVector(v) => v.to_string(),
+            Self::TsQuery(q) => q.to_string(),
             Self::Array(items) => {
                 let parts: Vec<String> = items
                     .iter()
@@ -523,6 +566,8 @@ impl Value {
                 let d_us = (*d as i64).saturating_mul(crate::interval::MICROS_PER_DAY);
                 Some(us.cmp(&d_us))
             }
+            (Self::TsVector(a), Self::TsVector(b)) => Some(a.cmp(b)),
+            (Self::TsQuery(a), Self::TsQuery(b)) => Some(a.cmp(b)),
             (Self::Jsonb(a), Self::Jsonb(b)) => Some(a.to_string().cmp(&b.to_string())),
             (Self::Text(a), b) => b.cmp_literal(a).map(Ordering::reverse),
             (a, Self::Text(b)) => a.cmp_literal(b),
@@ -547,7 +592,9 @@ impl Value {
             | Self::Uuid(_)
             | Self::Date(_)
             | Self::Timestamp(_)
-            | Self::Interval(_) => text().cast_to(&self.data_type()),
+            | Self::Interval(_)
+            | Self::TsVector(_)
+            | Self::TsQuery(_) => text().cast_to(&self.data_type()),
             _ => Ok(text()),
         };
         match parsed {
@@ -854,14 +901,14 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
             *pos += 4;
             Ok(())
         } // Date
-        4 | 5 | 9 | 12 => {
+        4 | 5 | 9 | 12 | 14 | 15 => {
             if *pos + 4 > src.len() {
                 return Err(SqlError::internal("truncated varlen"));
             }
             let len = u32::from_le_bytes(src[*pos..*pos + 4].try_into().unwrap()) as usize;
             *pos += 4 + len;
             Ok(())
-        } // Text | Bytea | Jsonb | Numeric
+        } // Text | Bytea | Jsonb | Numeric | TsVector | TsQuery
         10 => {
             if *pos + 4 > src.len() {
                 return Err(SqlError::internal("truncated vector"));
@@ -960,6 +1007,20 @@ fn encode_value(v: &Value, out: &mut Vec<u8>) {
             out.push(13);
             out.extend_from_slice(&iv.to_pg_binary());
         }
+        Value::TsVector(v) => {
+            out.push(14);
+            let at = out.len();
+            out.extend_from_slice(&[0; 4]);
+            v.encode(out);
+            let len = (out.len() - at - 4) as u32;
+            out[at..at + 4].copy_from_slice(&len.to_le_bytes());
+        }
+        Value::TsQuery(q) => {
+            out.push(15);
+            let s = q.to_string();
+            out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
     }
 }
 
@@ -1039,6 +1100,18 @@ fn decode_value(src: &[u8], pos: &mut usize) -> SqlResult<Value> {
             let b = take(pos, 16)?;
             Ok(Value::Interval(PgInterval::from_pg_binary(b)?))
         }
+        14 => {
+            let len = u32::from_le_bytes(take(pos, 4)?.try_into().unwrap()) as usize;
+            TsVector::decode(take(pos, len)?)
+                .map(Value::TsVector)
+                .ok_or_else(|| SqlError::internal("corrupt tsvector value"))
+        }
+        15 => {
+            let len = u32::from_le_bytes(take(pos, 4)?.try_into().unwrap()) as usize;
+            let s = std::str::from_utf8(take(pos, len)?)
+                .map_err(|e| SqlError::internal(e.to_string()))?;
+            Ok(Value::TsQuery(Box::new(TsQuery::parse(s)?)))
+        }
         other => Err(SqlError::internal(format!("unknown value tag {other}"))),
     }
 }
@@ -1101,7 +1174,21 @@ pub fn parse_vector_text(s: &str) -> SqlResult<Vec<f32>> {
         })?;
         out.push(v);
     }
+    check_vector_finite(&out)?;
     Ok(out)
+}
+
+/// Distances to `NaN` or infinite components have no order, so vectors may not contain them.
+fn check_vector_finite(components: &[f32]) -> SqlResult<()> {
+    let name = match components.iter().find(|x| !x.is_finite()) {
+        None => return Ok(()),
+        Some(x) if x.is_nan() => "NaN",
+        Some(_) => "infinite value",
+    };
+    Err(SqlError::Pg {
+        code: "22023",
+        message: format!("{name} not allowed in vector"),
+    })
 }
 
 fn quote_array_item(item: String) -> String {

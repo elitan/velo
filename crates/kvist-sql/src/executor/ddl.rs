@@ -685,6 +685,7 @@ impl Session {
                 method: IndexMethod::BTree,
                 expressions: Vec::new(),
                 where_clause: None,
+                metric: VectorMetric::default(),
             };
             self.build_index(wb, schema, idx, rows)?;
             schema.unique_constraints.push(columns);
@@ -1139,15 +1140,24 @@ impl Session {
         if ci.if_not_exists && self.relation_exists(&schema.schema, &name)? {
             return Ok(QueryResult::empty("CREATE INDEX"));
         }
+        let columns = column_positions(&schema.columns, &ci.columns)?;
+        if ci.method == IndexMethod::Bm25
+            && (columns.iter()).any(|&c| schema.columns[c].data_type == DataType::TsVector)
+        {
+            return Err(SqlError::feature_not_supported(
+                "bm25 indexes cover text columns; use a gin index for tsvector",
+            ));
+        }
         let mut wb = WriteBatch::new(&self.branch).with_message(format!("CREATE INDEX {name}"));
         let idx = IndexSchema {
             id: self.alloc_object_id(&mut wb, schema.next_index_id())?,
             name,
-            columns: column_positions(&schema.columns, &ci.columns)?,
+            columns,
             unique: ci.unique,
             method: ci.method,
             expressions: ci.expressions.clone(),
             where_clause: ci.where_clause.clone(),
+            metric: ci.metric,
         };
         let rows = self.table_rows(&schema)?;
         self.build_index(&mut wb, &mut schema, idx, &rows)?;

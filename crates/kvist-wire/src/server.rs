@@ -3433,15 +3433,26 @@ fn infer_describe_type(
             | kvist_sql::ast::BinaryOp::RegexNotIMatch
             | kvist_sql::ast::BinaryOp::JsonContains
             | kvist_sql::ast::BinaryOp::ContainedBy
-            | kvist_sql::ast::BinaryOp::ArrayOverlap
             | kvist_sql::ast::BinaryOp::JsonKeyExists
             | kvist_sql::ast::BinaryOp::JsonKeyAny
             | kvist_sql::ast::BinaryOp::JsonKeyAll => DataType::Bool,
             kvist_sql::ast::BinaryOp::JsonGet | kvist_sql::ast::BinaryOp::JsonPath => {
                 DataType::Jsonb
             }
-            kvist_sql::ast::BinaryOp::VecL2 | kvist_sql::ast::BinaryOp::VecCosine => {
+            kvist_sql::ast::BinaryOp::VecCosine | kvist_sql::ast::BinaryOp::VecIp => {
                 DataType::Float8
+            }
+            kvist_sql::ast::BinaryOp::Concat
+            | kvist_sql::ast::BinaryOp::ArrayOverlap
+            | kvist_sql::ast::BinaryOp::VecL2
+            | kvist_sql::ast::BinaryOp::TsMatch => {
+                let lt = infer_describe_type(session, snap, left, tbl_cols);
+                let rt = infer_describe_type(session, snap, right, tbl_cols);
+                kvist_sql::tsearch::functions::operator_type(*op, &lt, &rt).unwrap_or(match op {
+                    kvist_sql::ast::BinaryOp::ArrayOverlap => DataType::Bool,
+                    kvist_sql::ast::BinaryOp::VecL2 => DataType::Float8,
+                    _ => DataType::Text,
+                })
             }
             kvist_sql::ast::BinaryOp::BitAnd | kvist_sql::ast::BinaryOp::BitOr => DataType::Int8,
             kvist_sql::ast::BinaryOp::Add
@@ -3523,6 +3534,12 @@ fn infer_describe_type(
                 DataType::Array(inner) => *inner,
                 other => other,
             }
+        }
+        Expr::Function { name, .. }
+            if kvist_sql::tsearch::functions::result_type(&name.to_ascii_lowercase()).is_some() =>
+        {
+            kvist_sql::tsearch::functions::result_type(&name.to_ascii_lowercase())
+                .unwrap_or(DataType::Text)
         }
         Expr::Function { name, args, .. } => match name.to_ascii_lowercase().as_str() {
             "count"

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::multimodal::VectorMetric;
 use crate::types::{DataType, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -323,6 +324,8 @@ pub struct CreateIndexStmt {
     pub unique: bool,
     pub if_not_exists: bool,
     pub method: IndexMethod,
+    /// Distance an HNSW index is built for.
+    pub metric: VectorMetric,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -583,6 +586,8 @@ pub enum BinaryOp {
     JsonKeyAll,     // ?&
     VecL2,          // <->
     VecCosine,      // <=>
+    VecIp,          // <#>
+    TsMatch,        // @@
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -22,7 +22,7 @@ use crate::executor::{
     insert_all_indexes, insert_single_index_entry, unique_prefix, validate_row,
 };
 use crate::foreign_keys::missing_references;
-use crate::multimodal::PREFIX_GIN;
+use crate::multimodal::{PREFIX_GIN, update_fts_stats};
 use crate::types::{DataType, Value, decode_row, encode_row};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -505,9 +505,9 @@ pub fn sql_three_way_merge(
         let moved = Cell::new(false);
         let res = store.commit_validated(
             batch,
-            |head, _| {
+            |head, ops| {
                 if head.commit_id() == plan.target_head {
-                    return Ok(());
+                    return update_fts_stats(head, ops);
                 }
                 moved.set(true);
                 Err(SqlError::serialization_failure())
@@ -739,7 +739,25 @@ fn plan_database(
                 || owns_catalog_key(&tables[id], key)
         })
     };
-    let key_level = raw_conflicts.is_empty() && logical.is_empty() && contested.is_empty();
+    // Vector graphs and full-text totals describe an index as a whole. If both sides changed one,
+    // neither version fits the merged rows, even if no single entry conflicts.
+    let changed_indexes = |diffs: &[DiffEntry]| -> BTreeSet<(u8, u32, u32)> {
+        (diffs.iter().map(diff_key))
+            .filter(|key| matches!(key.first(), Some(&(PREFIX_VEC | PREFIX_FTS))))
+            .filter_map(|key| {
+                let index_id = u32::from_be_bytes(*key.get(5..)?.first_chunk()?);
+                Some((key[0], data_key_table(key)?, index_id))
+            })
+            .collect()
+    };
+    let by_source = changed_indexes(&diff_src);
+    let changed_twice: Vec<_> = (changed_indexes(&diff_tgt).into_iter())
+        .filter(|index| by_source.contains(index))
+        .collect();
+    let key_level = raw_conflicts.is_empty()
+        && logical.is_empty()
+        && contested.is_empty()
+        && changed_twice.is_empty();
     *all_key_level &= key_level;
     let mut batch = WriteBatch::new("");
     // Each branch is consistent by itself, so only a real merge of two sides can break anything.
@@ -797,7 +815,12 @@ fn plan_database(
     apply(&mut ov, &mut batch, step);
 
     // 2. Inspect & resolve each key-level conflict
-    let mut rebuild: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut rebuild: BTreeSet<(u32, u32)> = (changed_twice.into_iter())
+        .filter(|(kind, tid, _)| {
+            *kind == PREFIX_VEC && !logical.contains(tid) && !contested.contains(tid)
+        })
+        .map(|(_, tid, iid)| (tid, iid))
+        .collect();
     for c in raw_conflicts {
         if is_logical(&c.key) || is_contested(&c.key) {
             continue;

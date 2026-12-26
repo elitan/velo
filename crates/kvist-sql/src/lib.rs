@@ -20,6 +20,7 @@ pub mod parser;
 pub mod pg_catalog;
 pub mod planner;
 mod regex_engine;
+pub mod tsearch;
 pub mod types;
 pub mod vectorized;
 

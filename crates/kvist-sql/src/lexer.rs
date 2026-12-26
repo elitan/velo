@@ -33,6 +33,9 @@ pub enum Token {
     QuestionAmp,     // ?&
     VecL2,           // <->
     VecCosine,       // <=>
+    VecIp,           // <#>
+    AtAt,            // @@
+    BangBang,        // !!
     Concat,          // ||
     Plus,
     Minus,
@@ -325,6 +328,11 @@ pub fn tokenize(input: &str) -> SqlResult<Vec<Token>> {
             i += 3;
             continue;
         }
+        if let Some((b'<', b'#', b'>')) = three {
+            tokens.push(Token::VecIp);
+            i += 3;
+            continue;
+        }
 
         match two {
             Some((b'~', b'*')) => {
@@ -349,6 +357,16 @@ pub fn tokenize(input: &str) -> SqlResult<Vec<Token>> {
             }
             Some((b'@', b'>')) => {
                 tokens.push(Token::AtGt);
+                i += 2;
+                continue;
+            }
+            Some((b'@', b'@')) => {
+                tokens.push(Token::AtAt);
+                i += 2;
+                continue;
+            }
+            Some((b'!', b'!')) => {
+                tokens.push(Token::BangBang);
                 i += 2;
                 continue;
             }
