@@ -25,7 +25,7 @@ use crate::locks::{LOCK_POLL, LockKey, RowLockFuture, RowLockGuard, RowLockTable
 use crate::page::{PAGE_SIZE, Page, PageId};
 use crate::reactive::{CommitEvent, ReactiveRegistry};
 use crate::superblock::{FIRST_DATA_PAGE, Superblock};
-use crate::wal::{KvOp, Wal, WalOp};
+use crate::wal::{KvOp, Wal, WalOp, WalReader};
 use crate::writeback::Writeback;
 
 #[derive(Debug, Clone)]
@@ -69,8 +69,10 @@ pub struct StoreStats {
 pub struct VacuumReport {
     /// Commits dropped from the history.
     pub commits_removed: usize,
-    /// Pages that can be reused. The data file itself does not shrink.
+    /// Pages that nothing used any more.
     pub pages_freed: usize,
+    /// Unused pages that were cut off the end of the data file. The others get reused.
+    pub pages_truncated: usize,
 }
 
 fn retention_ms(keep: Option<Duration>) -> u64 {
@@ -927,7 +929,7 @@ impl StoreShared {
         ws.superblock = next_sb;
         ws.current_meta_page = meta_page;
 
-        // 3. Truncate WAL now that all records up to `wal_checkpoint_lsn` are durable in data file.
+        // 3. Start the WAL over now that all records up to `wal_checkpoint_lsn` are durable in data file.
         self.flusher.reset(&mut ws.wal)
     }
 
@@ -963,6 +965,7 @@ impl StoreShared {
             let free: HashSet<PageId> = ws.free_pages.iter().copied().collect();
             (roots, free, ws.superblock.next_page_id, removed)
         };
+        let mut old_meta = roots.last().copied().into_iter().collect::<Vec<_>>();
 
         let mut reachable: HashSet<PageId> = HashSet::new();
         for r in roots {
@@ -974,6 +977,8 @@ impl StoreShared {
             .collect();
 
         let mut ws = self.write_state.lock();
+        old_meta.push(ws.current_meta_page);
+        let mut pages_truncated = 0;
         // Checkpoint BEFORE adding `garbage` into `free_pages` so dual-superblock atomicity holds!
         self.checkpoint_locked(&mut ws)?;
         if !garbage.is_empty() {
@@ -985,12 +990,56 @@ impl StoreShared {
             }
             self.cache.bump_gc_epoch();
             ws.free_pages.extend(&garbage);
+            // Pages are taken from the end. Reuse the first ones in the file, so that the end of
+            // the file becomes unused over time.
+            ws.free_pages.sort_unstable_by(|a, b| b.cmp(a));
+            old_meta.push(ws.current_meta_page);
             self.checkpoint_locked(&mut ws)?;
+            pages_truncated = self.shrink_data_file(&mut ws, &old_meta)?;
         }
         Ok(VacuumReport {
             commits_removed,
             pages_freed: garbage.len(),
+            pages_truncated,
         })
+    }
+
+    /// Cut unused pages off the end of the data file. Returns how many.
+    ///
+    /// Call this right after a checkpoint, without letting go of `write_state`. `old_meta` are
+    /// the metadata of earlier checkpoints, which nothing but older superblocks refers to.
+    fn shrink_data_file(&self, ws: &mut WriteState, old_meta: &[PageId]) -> Result<usize> {
+        let mut retired = HashSet::new();
+        for &root in old_meta.iter().filter(|&&p| p != ws.current_meta_page) {
+            collect_reachable_pages(&*self.data_io, &self.cache, root, &mut retired)?;
+        }
+        let mut free = ws.free_pages.clone();
+        free.extend(&retired);
+        free.sort_unstable_by(|a, b| b.cmp(a));
+        free.dedup();
+        let end = ws.superblock.next_page_id;
+        let unused = (free.iter().zip((0..end).rev()))
+            .take_while(|(free, last)| *free == last)
+            .count();
+        if unused > 0 {
+            for &pid in &retired {
+                self.cache.remove(pid);
+            }
+            free.drain(..unused);
+            ws.free_pages = free;
+            ws.superblock.next_page_id = end - unused as u64;
+            // The superblock must be durable before the file shrinks. After this, neither of the
+            // two refers to the pages: the other one is from the checkpoint before.
+            self.checkpoint_locked(ws)?;
+        }
+        // Also longer if we crashed right here the last time.
+        let len = ws.superblock.next_page_id * PAGE_SIZE as u64;
+        if self.data_io.len()? > len {
+            let _file = self.writeback.pause()?;
+            let res = (self.data_io.truncate(len)).and_then(|()| self.data_io.sync());
+            self.poison_on_err(res)?;
+        }
+        Ok(unused)
     }
 }
 
@@ -1486,15 +1535,6 @@ impl KvistStore {
                 (sb, dag, 0)
             };
 
-        let (wal_records, wal_offset) = Wal::recover_mode(&*wal_io, !read_only)?;
-        let max_wal_lsn = wal_records
-            .last()
-            .map(|r| r.lsn)
-            .unwrap_or(superblock.wal_checkpoint_lsn)
-            .max(superblock.wal_checkpoint_lsn);
-        let wal = Wal::new(max_wal_lsn + 1, wal_offset);
-
-        let is_brand_new = superblock.generation == 0 && wal_records.is_empty();
         if superblock.next_page_id < FIRST_DATA_PAGE {
             superblock.next_page_id = FIRST_DATA_PAGE;
         }
@@ -1508,11 +1548,11 @@ impl KvistStore {
 
         let ckpt_lsn = superblock.wal_checkpoint_lsn;
         let flusher = Flusher::new(Arc::clone(&wal_io));
-        flusher.mark_synced(max_wal_lsn);
         let ws = WriteState {
             free_pages: std::mem::take(&mut dag.free_pages),
             superblock,
-            wal,
+            // Set after replaying it.
+            wal: Wal::new(ckpt_lsn + 1, 0),
             next_tx_id: 1,
             current_meta_page,
         };
@@ -1563,7 +1603,8 @@ impl KvistStore {
         let mut max_wal_rowid = 0u64;
         {
             let mut guard = shared.write_state.lock();
-            for rec in wal_records {
+            let mut reader = WalReader::new(&*shared.wal_io, ckpt_lsn)?;
+            while let Some(rec) = reader.next_record()? {
                 if rec.lsn > ckpt_lsn {
                     // Track any implicit rowid keys replayed from WAL so a crash before
                     // checkpoint cannot hand out a duplicate rowid on restart (even with a
@@ -1596,6 +1637,9 @@ impl KvistStore {
                     }
                 }
             }
+            let is_brand_new = guard.superblock.generation == 0 && reader.last_lsn().is_none();
+            guard.wal = reader.into_wal(read_only)?;
+            shared.flusher.mark_synced(guard.wal.current_lsn());
             if is_brand_new && !read_only {
                 shared.checkpoint_locked(&mut guard)?;
             }

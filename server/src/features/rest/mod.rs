@@ -764,7 +764,7 @@ async fn get_roles(
 ) -> RestResult {
     let (_, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
     let ep = ensure_branch_running(&state, branch.id).await?;
-    let roles = kvist_db::list_roles(ep.port, ep.password.as_deref()).await?;
+    let roles = kvist_db::list_roles(&ep.backend, ep.password.as_deref()).await?;
     Ok(Json(json!({ "roles": roles })).into_response())
 }
 
@@ -775,6 +775,6 @@ async fn get_databases(
 ) -> RestResult {
     let (_, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
     let ep = ensure_branch_running(&state, branch.id).await?;
-    let databases = kvist_db::list_databases_detailed(ep.port, ep.password.as_deref()).await?;
+    let databases = kvist_db::list_databases_detailed(&ep.backend, ep.password.as_deref()).await?;
     Ok(Json(json!({ "databases": databases })).into_response())
 }

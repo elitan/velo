@@ -2,6 +2,7 @@
 
 use chrono::Utc;
 use kvist_core::{BranchLifecycleState, KvistError, Result};
+use kvist_db::BranchBackend;
 use kvist_proxy::BranchRoute;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -43,9 +44,9 @@ impl BranchConnectionInfo {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BranchEndpoint {
-    pub port: u16,
+    pub backend: BranchBackend,
     pub password: Option<String>,
 }
 
@@ -152,7 +153,6 @@ pub fn build_branch_route(
         project_slug: project.slug.clone(),
         branch_slug: branch.slug.clone(),
         route_keys,
-        backend_port: branch.backend_port.unwrap_or(0) as u16,
         state: to_lifecycle_state(branch.status),
         is_root: branch.is_root,
         auto_scale_to_zero: branch.auto_scale_to_zero && !branch.is_root,
@@ -171,7 +171,7 @@ pub async fn is_default_project(db: &SqlitePool, project_id: Uuid) -> bool {
         .unwrap_or(false)
 }
 
-/// Ensure a KvistDB branch has an active wire listener and return its loopback port + password.
+/// Ensure a KvistDB branch is running, and return what it takes to connect to it.
 pub async fn ensure_branch_running(state: &AppState, branch_id: Uuid) -> Result<BranchEndpoint> {
     let bid = branch_id.to_string();
     let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, branch_id)
@@ -185,35 +185,35 @@ pub async fn ensure_branch_running(state: &AppState, branch_id: Uuid) -> Result<
     let expected_store_id = branch.store_branch_id.and_then(|v| u64::try_from(v).ok());
     let already_running = state.kvistdb.get_handle(&bid).is_some();
 
-    let (port, wake_ms) = state
-        .kvistdb
-        .ensure_branch_port(&pid, &bid, &branch.slug, pw_version, expected_store_id)
-        .await?;
+    let (backend, wake_ms) = state.kvistdb.ensure_branch_running(
+        &pid,
+        &bid,
+        &branch.slug,
+        pw_version,
+        expected_store_id,
+    )?;
     if !already_running {
-        mark_branch_running(state, branch_id, port, Some(wake_ms)).await?;
+        mark_branch_running(state, branch_id, Some(wake_ms)).await?;
     }
     let password = state
         .kvistdb
         .branch_password(&pid, &branch.slug, pw_version)?;
-    Ok(BranchEndpoint { port, password })
+    Ok(BranchEndpoint { backend, password })
 }
 
 async fn mark_branch_running(
     state: &AppState,
     branch_id: Uuid,
-    port: u16,
     wake_ms: Option<f64>,
 ) -> Result<()> {
     let now = Utc::now();
     let status = BranchStatus::Running;
-    let port_i64 = i64::from(port);
     sqlx::query!(
         r#"UPDATE branches
-           SET status = $1, backend_port = $2, last_wake_ms = COALESCE($3, last_wake_ms),
-               last_active_at = $4, updated_at = $4
-           WHERE id = $5"#,
+           SET status = $1, last_wake_ms = COALESCE($2, last_wake_ms),
+               last_active_at = $3, updated_at = $3
+           WHERE id = $4"#,
         status,
-        port_i64,
         wake_ms,
         now,
         branch_id
@@ -222,12 +222,7 @@ async fn mark_branch_running(
     .await
     .map_err(|e| KvistError::Runtime(format!("db error updating branch state: {e}")))?;
 
-    state.routes.update_backend(
-        &branch_id.to_string(),
-        port,
-        BranchLifecycleState::Running,
-        wake_ms,
-    );
+    state.routes.mark_running(&branch_id.to_string(), wake_ms);
 
     if let Some(ms) = wake_ms
         && let Ok(Some(b)) = sqlx::query!(
@@ -245,7 +240,7 @@ async fn mark_branch_running(
             BranchEventType::ColdWoken,
             Some("kvistdb_instant_wake"),
             Some(ms),
-            Some(&format!("Bound KvistDB branch listener in {ms:.3}ms")),
+            Some(&format!("Started KvistDB branch in {ms:.3}ms")),
         )
         .await;
     }
@@ -341,18 +336,14 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
 
         for mut branch in branches {
             let expected_store_id = branch.store_branch_id.and_then(|v| u64::try_from(v).ok());
-            match state
-                .kvistdb
-                .ensure_branch_port(
-                    &project.id.to_string(),
-                    &branch.id.to_string(),
-                    &branch.slug,
-                    branch.password_version.max(1) as u64,
-                    expected_store_id,
-                )
-                .await
-            {
-                Ok((port, wake_ms)) => {
+            match state.kvistdb.ensure_branch_running(
+                &project.id.to_string(),
+                &branch.id.to_string(),
+                &branch.slug,
+                branch.password_version.max(1) as u64,
+                expected_store_id,
+            ) {
+                Ok((_, wake_ms)) => {
                     let store_bid = branch.store_branch_id.or_else(|| {
                         state
                             .kvistdb
@@ -363,17 +354,14 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
                     });
                     branch.store_branch_id = store_bid;
                     branch.status = BranchStatus::Running;
-                    branch.backend_port = Some(i64::from(port));
                     let status = BranchStatus::Running;
-                    let port_i64 = i64::from(port);
                     let now = Utc::now();
                     let _ = sqlx::query!(
                         r#"UPDATE branches
-                           SET status = $1, backend_port = $2, last_wake_ms = $3,
-                               store_branch_id = COALESCE(store_branch_id, $4), updated_at = $5
-                           WHERE id = $6"#,
+                           SET status = $1, backend_port = NULL, last_wake_ms = $2,
+                               store_branch_id = COALESCE(store_branch_id, $3), updated_at = $4
+                           WHERE id = $5"#,
                         status,
-                        port_i64,
                         wake_ms,
                         store_bid,
                         now,

@@ -21,9 +21,9 @@ use kvist_sql::{
     Session, SqlError, SqlResult, TableSchema, Value, list_tables, parse_one,
 };
 use kvist_store::{CommitEvent, KvistStore, LOCK_POLL};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
@@ -47,6 +47,8 @@ const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 const MAX_AUTH_MESSAGE_LEN: usize = 64 * 1024;
 /// Maximum concurrent client connections per `PgWireServer` instance (prevents task/FD exhaustion).
 const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+/// How much either side of a connection within the process can send before the other one reads it.
+const LOCAL_BUFFER_BYTES: usize = 64 * 1024;
 /// Flush `COPY ... FROM STDIN` lines in 2 MiB chunks, cap single-line length at 16 MiB, and
 /// enforce a default 256 MiB total staged limit (overridable via `KVIST_MAX_COPY_BYTES`) so
 /// one client cannot exhaust process memory across projects.
@@ -133,8 +135,9 @@ impl StoreResolver for PinnedBranchResolver {
     }
 }
 
-/// Plaintext or `rustls` TLS 1.3 connection stream.
+/// Plaintext or `rustls` TLS 1.3 connection stream, or one from within this process.
 enum WireStream {
+    Local(DuplexStream),
     Plain(TcpStream),
     Tls(Box<tokio_rustls::server::TlsStream<TcpStream>>),
 }
@@ -146,6 +149,7 @@ impl AsyncRead for WireStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
+            WireStream::Local(s) => Pin::new(s).poll_read(cx, buf),
             WireStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
             WireStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
         }
@@ -159,6 +163,7 @@ impl AsyncWrite for WireStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
+            WireStream::Local(s) => Pin::new(s).poll_write(cx, buf),
             WireStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
             WireStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
         }
@@ -166,6 +171,7 @@ impl AsyncWrite for WireStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
+            WireStream::Local(s) => Pin::new(s).poll_flush(cx),
             WireStream::Plain(s) => Pin::new(s).poll_flush(cx),
             WireStream::Tls(s) => Pin::new(s).poll_flush(cx),
         }
@@ -173,6 +179,7 @@ impl AsyncWrite for WireStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
+            WireStream::Local(s) => Pin::new(s).poll_shutdown(cx),
             WireStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
             WireStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
         }
@@ -350,7 +357,7 @@ pub struct PgWireServer {
     auth: AuthMode,
     tls: Option<TlsAcceptor>,
     login_timeout: Duration,
-    max_connections: usize,
+    permits: Arc<Semaphore>,
     hub: NotifyHub,
     session_epoch: Option<watch::Receiver<u64>>,
     telemetry: Option<Arc<BranchTelemetry>>,
@@ -358,6 +365,10 @@ pub struct PgWireServer {
 
 /// Same as PostgreSQL's default `authentication_timeout`.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a session may take to end itself once its branch is stopped or its password changed. It
+/// can't while it waits for a client that does not read, and would keep its locks for ever.
+const REVOKED_GRACE: Duration = Duration::from_secs(2);
 
 /// Running sessions by the key that lets a client cancel their statements.
 static CANCEL_KEYS: LazyLock<Mutex<CancelKeys>> = LazyLock::new(Mutex::default);
@@ -393,7 +404,7 @@ impl PgWireServer {
             auth: AuthMode::Trust,
             tls: None,
             login_timeout: LOGIN_TIMEOUT,
-            max_connections: DEFAULT_MAX_CONNECTIONS,
+            permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             hub,
             session_epoch: None,
             telemetry: None,
@@ -407,7 +418,7 @@ impl PgWireServer {
             auth: AuthMode::Trust,
             tls: None,
             login_timeout: LOGIN_TIMEOUT,
-            max_connections: DEFAULT_MAX_CONNECTIONS,
+            permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             hub,
             session_epoch: None,
             telemetry: None,
@@ -447,7 +458,7 @@ impl PgWireServer {
 
     /// Maximum concurrent connections accepted by this server.
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
-        self.max_connections = max_connections.max(1);
+        self.permits = Arc::new(Semaphore::new(max_connections.max(1)));
         self
     }
 
@@ -478,7 +489,6 @@ impl PgWireServer {
         listener: TcpListener,
         shutdown: &mut watch::Receiver<bool>,
     ) -> std::io::Result<()> {
-        let permits = Arc::new(Semaphore::new(self.max_connections));
         loop {
             tokio::select! {
                 changed = shutdown.changed() => {
@@ -497,42 +507,88 @@ impl PgWireServer {
                             continue;
                         }
                     };
-                    let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                        let mut err = BytesMut::new();
-                        write_error_response(&mut err, "53300", "sorry, too many clients already");
-                        let _ = stream.write_all(&err).await;
+                    let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+                        let _ = stream.write_all(&too_many_clients()).await;
                         continue;
                     };
                     let _ = stream.set_nodelay(true);
-                    let resolver = Arc::clone(&self.resolver);
-                    let auth = self.auth.clone();
-                    let tls = self.tls.clone();
-                    let login_timeout = self.login_timeout;
-                    let hub = self.hub.clone();
-                    let shutdown_rx = shutdown.clone();
-                    let epoch_rx = self.session_epoch.clone();
-                    let telemetry = self.telemetry.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let login = log_in(stream, resolver, auth, tls, epoch_rx.clone());
-                        let res = match tokio::time::timeout(login_timeout, login).await {
-                            Ok(Ok(Some(client))) => {
-                                handle_connection(client, hub, shutdown_rx, epoch_rx, telemetry)
-                                    .await
-                            }
-                            Ok(Ok(None)) => Ok(()),
-                            Ok(Err(e)) => Err(e),
-                            Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
-                        };
-                        if let Err(e) = res {
-                            debug!(%peer, error = %e, "pgwire connection closed");
-                        }
-                    });
+                    self.spawn_session(
+                        WireStream::Plain(stream),
+                        Some(peer),
+                        permit,
+                        shutdown.clone(),
+                    );
                 }
             }
         }
         Ok(())
     }
+
+    /// Connect to this server from within the process, without a socket in between. Returns the
+    /// client's end. The session ends when `shutdown` changes, like those of `serve_listener`.
+    ///
+    /// Must be called on a Tokio runtime.
+    pub fn connect(&self, shutdown: watch::Receiver<bool>) -> DuplexStream {
+        let (client, mut server) = tokio::io::duplex(LOCAL_BUFFER_BYTES);
+        match Arc::clone(&self.permits).try_acquire_owned() {
+            Ok(permit) => self.spawn_session(WireStream::Local(server), None, permit, shutdown),
+            Err(_) => {
+                tokio::spawn(async move {
+                    // Let the client send its startup packet first. It does not expect to fail.
+                    let _ = server.read(&mut [0u8; 1024]).await;
+                    let _ = server.write_all(&too_many_clients()).await;
+                });
+            }
+        }
+        client
+    }
+
+    fn spawn_session(
+        &self,
+        stream: WireStream,
+        peer: Option<SocketAddr>,
+        permit: OwnedSemaphorePermit,
+        shutdown_rx: watch::Receiver<bool>,
+    ) {
+        let resolver = Arc::clone(&self.resolver);
+        let auth = self.auth.clone();
+        let tls = self.tls.clone();
+        let login_timeout = self.login_timeout;
+        let hub = self.hub.clone();
+        let epoch_rx = self.session_epoch.clone();
+        let telemetry = self.telemetry.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let login = log_in(stream, peer, resolver, auth, tls, epoch_rx.clone());
+            let res = match tokio::time::timeout(login_timeout, login).await {
+                Ok(Ok(Some(client))) => {
+                    let (mut stopped, mut epoch) = (shutdown_rx.clone(), epoch_rx.clone());
+                    let login_epoch = client.login_epoch;
+                    let overdue = async {
+                        wait_session_revoked(&mut stopped, &mut epoch, login_epoch).await;
+                        tokio::time::sleep(REVOKED_GRACE).await;
+                    };
+                    tokio::select! {
+                        biased;
+                        res = handle_connection(client, hub, shutdown_rx, epoch_rx, telemetry) => res,
+                        () = overdue => Err(std::io::ErrorKind::TimedOut.into()),
+                    }
+                }
+                Ok(Ok(None)) => Ok(()),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+            };
+            if let Err(e) = res {
+                debug!(?peer, error = %e, "pgwire connection closed");
+            }
+        });
+    }
+}
+
+fn too_many_clients() -> BytesMut {
+    let mut err = BytesMut::new();
+    write_error_response(&mut err, "53300", "sorry, too many clients already");
+    err
 }
 
 /// What a statement was compiled for: table ids and columns depend on the schema version, the
@@ -1442,13 +1498,16 @@ struct Client {
 
 /// Startup and authentication. `None` if the client was turned away or only sent a cancel request.
 async fn log_in(
-    tcp: TcpStream,
+    stream: WireStream,
+    peer: Option<SocketAddr>,
     resolver: Arc<dyn StoreResolver>,
     auth: AuthMode,
     tls: Option<TlsAcceptor>,
     mut epoch_rx: Option<watch::Receiver<u64>>,
 ) -> std::io::Result<Option<Client>> {
-    let peer = tcp.peer_addr().ok();
+    // Only the proxy on this machine may speak for someone else.
+    let may_be_proxy =
+        matches!(stream, WireStream::Local(_)) || peer.is_some_and(|p| p.ip().is_loopback());
     let Some(Startup {
         mut stream,
         database,
@@ -1456,13 +1515,12 @@ async fn log_in(
         route: route_token,
         settings,
         proxied_for,
-    }) = read_startup(tcp, tls).await?
+    }) = read_startup(stream, tls).await?
     else {
         return Ok(None);
     };
-    // Only the proxy on this machine may speak for someone else.
     let addr = proxied_for
-        .filter(|_| peer.is_some_and(|p| p.ip().is_loopback()))
+        .filter(|_| may_be_proxy)
         .or_else(|| peer.map(|p| p.to_string()));
 
     let mut out = BytesMut::with_capacity(4096);
@@ -3125,10 +3183,9 @@ const STARTUP_SETTINGS: [&str; 3] = ["statement_timeout", "lock_timeout", "appli
 pub const CLIENT_ADDR_PARAM: &str = "kvist.client_addr";
 
 async fn read_startup(
-    tcp: TcpStream,
+    mut stream: WireStream,
     tls: Option<TlsAcceptor>,
 ) -> std::io::Result<Option<Startup>> {
-    let mut stream = WireStream::Plain(tcp);
     for _ in 0..4 {
         let mut len_buf = [0u8; 4];
         match stream.read_exact(&mut len_buf).await {
@@ -3154,7 +3211,7 @@ async fn read_startup(
                             stream = WireStream::Tls(Box::new(tls_stream));
                             continue;
                         }
-                        WireStream::Tls(_) => return Ok(None),
+                        WireStream::Tls(_) | WireStream::Local(_) => return Ok(None),
                     }
                 } else {
                     stream.write_all(b"N").await?;

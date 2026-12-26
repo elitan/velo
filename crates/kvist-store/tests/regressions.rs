@@ -400,7 +400,10 @@ fn vacuum_bounds_file_growth_and_keeps_what_it_promises() {
         ));
         sizes.push(store.stats().next_page_id);
     }
-    assert!(sizes[5] <= sizes[1] + sizes[1] / 10, "{sizes:?}");
+    // Up and down, as some rounds end with more unused pages at the end of the file than others.
+    let peak = |sizes: &[u64]| *sizes.iter().max().unwrap();
+    let (early, late) = (peak(&sizes[1..3]), peak(&sizes[3..]));
+    assert!(late <= early + early / 10, "{sizes:?}");
 
     // The fork point survived, so the branch still merges cleanly.
     assert_eq!(store.merge_base("dev", "main").unwrap(), pinned_id);

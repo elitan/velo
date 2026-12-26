@@ -24,6 +24,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+libc.workspace = true
 tempfile = "3"
 tokio-postgres.workspace = true
 kvist-db.workspace = true

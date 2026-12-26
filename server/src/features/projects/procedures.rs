@@ -215,15 +215,14 @@ pub async fn create_project_inner(
         .await
         .map_err(map_kvist_err)?;
     let slot_id = created.slot_id;
-    let port = created.handle.port;
     let create_ms = created.timings.total_ms;
     let root_password = created.password;
     let store_branch_id = created.store_branch_id as i64;
     let pg_version = "17".to_string();
 
-    if seed_demo_data {
+    if seed_demo_data && let Some(backend) = state.kvistdb.backend(&root_branch_id.to_string()) {
         let _ = execute_sql(
-            port,
+            &backend,
             "postgres",
             root_password.as_deref(),
             "CREATE TABLE IF NOT EXISTS workspaces (
@@ -257,7 +256,6 @@ pub async fn create_project_inner(
     let default_db = "postgres";
     let status = BranchStatus::Running;
     let strategy = BranchCloneStrategy::CleanSnapshot;
-    let port_i64 = i64::from(port);
 
     let persist_res: Result<(Project, Branch), sqlx::Error> = async {
         let mut tx = northstack::db::begin(&state.db).await?;
@@ -281,16 +279,15 @@ pub async fn create_project_inner(
             Branch,
             r#"INSERT INTO branches
                (id, project_id, parent_branch_id, slug, name, is_root, protected, slot_id, status, clone_strategy,
-                backend_port, last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,
+                last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,
                 expires_at, last_active_at, created_at, updated_at, durable, store_branch_id)
-               VALUES ($1, $2, NULL, 'main', 'main', true, true, $3, $4, $5, $6, $7, NULL, 0, false, NULL, $8, $8, $8, true, $9)
+               VALUES ($1, $2, NULL, 'main', 'main', true, true, $3, $4, $5, $6, NULL, 0, false, NULL, $7, $7, $7, true, $8)
                RETURNING *"#,
             root_branch_id,
             project_id,
             slot_id,
             status,
             strategy,
-            port_i64,
             create_ms,
             now,
             store_branch_id

@@ -7,7 +7,7 @@ use std::time::Duration;
 use kvist_sql::Session;
 use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
 use kvist_wire::PgWireServer;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
@@ -22,13 +22,7 @@ async fn start() -> Server {
 }
 
 async fn start_with(configure: impl FnOnce(PgWireServer) -> PgWireServer) -> Server {
-    let store = KvistStore::open_with_io(
-        Arc::new(SimIo::new()),
-        Arc::new(SimIo::new()),
-        Arc::new(SystemClock),
-        StoreConfig::default(),
-    )
-    .unwrap();
+    let store = mem_store();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, mut rx) = watch::channel(false);
@@ -633,6 +627,84 @@ async fn connection_limit_returns_53300() {
         err_body.contains("53300"),
         "expected SQLSTATE 53300, got {err_body:?}"
     );
+}
+
+/// A connection within the process, after sending the startup packet.
+async fn connect_local(srv: &PgWireServer, stop: &watch::Sender<bool>) -> DuplexStream {
+    let mut c = srv.connect(stop.subscribe());
+    let startup = b"\0\0\0\x29\0\x03\0\0user\0postgres\0database\0postgres\0\0";
+    assert_eq!(startup.len(), 0x29);
+    c.write_all(startup).await.unwrap();
+    c
+}
+
+fn mem_store() -> KvistStore {
+    let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+    let clock = Arc::new(SystemClock);
+    KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connections_within_the_process_count_towards_the_limit() {
+    let srv = PgWireServer::new(mem_store()).with_max_connections(1);
+    let (stop, _) = watch::channel(false);
+    let first = connect_local(&srv, &stop).await;
+
+    let mut second = connect_local(&srv, &stop).await;
+    let mut refused = String::new();
+    let read = second.read_to_string(&mut refused);
+    tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .expect("the server hangs up")
+        .unwrap();
+    assert!(refused.contains("53300"), "{refused:?}");
+
+    drop(first);
+    let accepted = async {
+        while connect_local(&srv, &stop).await.read_u8().await.unwrap() == b'E' {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), accepted)
+        .await
+        .expect("a closed connection makes room for another one");
+}
+
+/// Its server waits for the client to read, and used to keep the locks for as long as that takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_a_branch_ends_sessions_of_clients_that_do_not_read() {
+    let store = mem_store();
+    let update = |lock_timeout: &str| {
+        let mut s = Session::new(store.clone(), "main");
+        let sql = format!("SET lock_timeout = '{lock_timeout}'; UPDATE t SET id = id");
+        tokio::task::block_in_place(|| s.execute_sql(&sql).map(|_| ()))
+    };
+    let mut s = Session::new(store.clone(), "main");
+    s.execute_sql("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)")
+        .unwrap();
+
+    let srv = PgWireServer::new(store.clone());
+    let (stop, _) = watch::channel(false);
+    // More than fits in the buffers.
+    let big = format!(
+        "BEGIN; UPDATE t SET id = id; SELECT '{}' FROM generate_series(1, 1000)",
+        "x".repeat(1000)
+    );
+    let mut client = connect_local(&srv, &stop).await;
+    client.write_u8(b'Q').await.unwrap();
+    client.write_i32(big.len() as i32 + 5).await.unwrap();
+    client
+        .write_all(format!("{big}\0").as_bytes())
+        .await
+        .unwrap();
+    let start = std::time::Instant::now();
+    while update("50ms").is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(10), "never locked");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    stop.send(true).unwrap();
+    update("8s").expect("the lock is free again");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

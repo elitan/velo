@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE branches\n           SET status = $1, last_active_at = $2, updated_at = $2\n           WHERE id = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "30c903fb2bba4308f74c34a4ef399b0d3a788577dec06f56535f7b811c7f4bce"
+}

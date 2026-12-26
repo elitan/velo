@@ -75,7 +75,7 @@ kvistdb --listen 0.0.0.0:5432 --tls-cert cert.pem --tls-key key.pem
 
 Clients choose whether to use TLS, so connect with `sslmode=require` or stricter.
 
-Time travel and `--at` reach back 7 days. Older history is dropped every hour, or when you run `VACUUM`. Branches and snapshots are always kept. Change the limit with `--retention-hours <N>`, or keep everything with `--retention-hours forever`. The data file reuses freed space but does not shrink. The full `app` server also prunes commit history older than each project's PITR retention window (keeping at least 1 hour, vacuumed at most every 6 hours) during backup maintenance.
+Time travel and `--at` reach back 7 days. Older history is dropped every hour, or when you run `VACUUM`. Branches and snapshots are always kept. Change the limit with `--retention-hours <N>`, or keep everything with `--retention-hours forever`. Freed space in the data file is reused, and unused space at the end of the file goes back to the disk. After deleting a lot of data it can take a few writes and another `VACUUM` before the file gets small, as pages still in use are not moved. The full `app` server also prunes commit history older than each project's PITR retention window (keeping at least 1 hour, vacuumed at most every 6 hours) during backup maintenance.
 
 ## Connect
 
@@ -180,4 +180,4 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 | `KVIST_ALERT_WEBHOOK_URL` / `KVIST_ALERT_WEBHOOK_SECRET` | unset | Webhook endpoint & HMAC-SHA256 secret for operational alerts |
 | `METRICS_TOKEN` / `KVIST_PUBLIC_METRICS` | unset / `false` | Bearer token or public access for Prometheus `/metrics` |
 | `KVIST_SLOW_QUERY_MS` | `250` | Log queries that take at least this long (`0` logs all, `-1` logs only failed ones) |
-| `KVIST_IDLE_TIMEOUT_SECS` | `0` | Optional idle timeout to close branch wire listeners (`0` keeps them bound) |
+| `KVIST_IDLE_TIMEOUT_SECS` | `0` | Optional idle timeout to stop branches without connections (`0` keeps them running) |

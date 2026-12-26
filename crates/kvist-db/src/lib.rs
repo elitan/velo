@@ -32,7 +32,7 @@ pub use kvist_store::{
 };
 pub use kvist_wire::redact_sql;
 pub use kvist_wire::telemetry::{CancelOutcome, MAX_LOG_ENTRIES, MAX_STATEMENTS};
-pub use manager::{KvistDbBenchStep, KvistDbBranchCreated, KvistDbManager};
+pub use manager::{BranchBackend, KvistDbBenchStep, KvistDbBranchCreated, KvistDbManager};
 pub use replication::{ReplicaSyncReport, ReplicationPrimary, ReplicationReplica};
 pub use tiering::{
     LocalObjectStore, ObjectStore, RemoteBranchRef, S3Config, S3HttpObjectStore, TierError,
