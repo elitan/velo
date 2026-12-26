@@ -28,6 +28,8 @@ Disk sync speed matters here. Creating a branch waits for `fsync`, which on macO
 
 ## Correctness
 
+These full runs are from an earlier version, before the latest bug fixes.
+
 | Test | Result |
 |---|---|
 | Crash simulation, 1,000,000 operations | 49,815 simulated crashes, 0 corruptions |
@@ -35,7 +37,7 @@ Disk sync speed matters here. Creating a branch waits for `fsync`, which on macO
 | [sqllogictest](https://www.sqlite.org/sqllogictest/) subset, 9 files | 12,719 of 12,725 |
 | Side-by-side comparison with PostgreSQL | All queries in our test suite match |
 
-The known failures include `BETWEEN` with a `NULL` bound.
+Smaller versions of the crash simulation and the comparison run in CI, together with fuzzing of the B-tree, damaged files, failed disk writes and concurrent transactions.
 
 ## Run them yourself
 
@@ -44,7 +46,8 @@ The known failures include `BETWEEN` with a `NULL` bound.
 cargo run --release -p kvist-db --example bench_vs_postgres
 cargo run --release -p kvist-db --example official_pgbench_and_tpch
 
-# Crash simulation (about 70 seconds)
+# Crash simulation of 1,000,000 operations. It now also checks every page,
+# which makes it slow: allow more than 20 minutes and 5 GB of memory
 cargo test --release -p kvist-store dst_one_million_ops -- --ignored --nocapture
 
 # Isolation tests and the PostgreSQL comparison

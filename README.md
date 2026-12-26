@@ -40,6 +40,9 @@ With Kvist, every agent gets its own branch:
 
 ## Install
 
+> [!NOTE]
+> The first Kvist release is not published yet, so the installer, the Docker images and the Homebrew formula do not work today. Until then, build it with [Rust](https://rustup.rs) and a C compiler: `cargo install --locked --git https://github.com/elitan/kvist kvist-db`
+
 Install the prebuilt `kvistdb` binary (Linux x86\_64/arm64, Apple Silicon macOS) with SHA-256 verification:
 
 ```sh
@@ -62,6 +65,12 @@ docker run -d --name kvistdb \
   ghcr.io/elitan/kvistdb:latest
 ```
 
+The server in the container does not know about port 5433, so change the port in the connection string that this prints:
+
+```sh
+docker exec kvistdb kvistdb branch url main --data-dir /data
+```
+
 To also install the full `kvist` server (dashboard, REST API and branch proxy), pass `--with-server` to the installer, use `ghcr.io/elitan/kvist:latest`, or use the [Homebrew formula](docs/self-hosting.md#homebrew).
 
 <details>
@@ -75,8 +84,8 @@ gives every AI agent its own branch: https://github.com/elitan/kvist
 
 1. Install the prebuilt kvistdb binary with:
    curl -fsSL https://raw.githubusercontent.com/elitan/kvist/main/scripts/install.sh | sh
-   Ensure ~/.local/bin is on PATH. If this OS/architecture has no prebuilt
-   binary, ask me before cloning the repo to ~/kvist and running:
+   Ensure ~/.local/bin is on PATH. If the download fails or this
+   OS/architecture has no prebuilt binary, ask me before cloning the repo to ~/kvist and running:
    cargo install --locked --path crates/kvist-db
 2. Start this in the background: kvistdb --listen 127.0.0.1:5433
    If the port is taken, use the next free one. Keep it on 127.0.0.1.
@@ -175,7 +184,7 @@ The `kvistdb branch` and `kvistdb mcp` commands work with the full server too: s
 
 ### Works with your tools
 
-Use `psql`, Drizzle, `node-postgres`, `postgres.js` or `tokio-postgres`. [Vector and full-text search](docs/sql.md#full-text-and-vector-search) are built in, and the indexes branch with your data.
+Use `psql`, Prisma, Drizzle, Kysely, `node-postgres`, `postgres.js`, `sqlx` or `tokio-postgres`. [What we test with each of them](docs/compatibility.md#drivers-and-orms). [Vector and full-text search](docs/sql.md#full-text-and-vector-search) are built in, and the indexes branch with your data.
 
 ## How is it that fast?
 
@@ -183,17 +192,17 @@ A new branch doesn't copy anything. It points to the same data as its parent, an
 
 ## Why trust a new database?
 
-You should be skeptical. We wrote the storage engine and SQL layer from scratch in Rust, so we try hard to break them:
+You should be skeptical. We wrote the storage engine and SQL layer from scratch in Rust, so we try hard to break them. Every change is tested against damaged files, failing disks, cut connections and answers recorded from PostgreSQL 18. From our larger runs:
 
 - **1,000,000 operations with 49,815 simulated crashes:** no corruption.
 - **Hermitage isolation tests:** 8 of 8 pass at `SERIALIZABLE`.
 - **sqllogictest subset:** 12,719 of 12,725 checks pass.
 - **Five TPC-H queries:** same results as PostgreSQL 18.
 
-Run the crash test yourself. It takes about a minute:
+Run the storage tests yourself, with a smaller crash simulation and fuzzing:
 
 ```sh
-cargo test --release -p kvist-store dst_one_million_ops -- --ignored --nocapture
+cargo test --release -p kvist-store
 ```
 
 [See all results and how to reproduce them](docs/benchmarks.md).
@@ -203,7 +212,7 @@ cargo test --release -p kvist-store dst_one_million_ops -- --ignored --nocapture
 - **You run agents you don't trust on your own user account.** A connection string only opens its own branch, but an agent that can run `kvistdb` commands can get the one for `main`. Use a container or another user. See [how to keep an agent on its branch](docs/branching.md#keeping-an-agent-on-its-branch).
 - **You need a proven production database.** Kvist is young. Keep the original of any data you can't lose somewhere else.
 - **You need the most transactions per second.** In our `pgbench` runs, PostgreSQL was about 1.5× faster at reads and 2.5× faster at writes.
-- **You rely on Postgres extensions, triggers or PL/pgSQL.** Kvist speaks the Postgres protocol but is not Postgres, and doesn't support them. See [what works and what doesn't](docs/compatibility.md).
+- **You rely on Postgres extensions, triggers, functions or PL/pgSQL.** Kvist speaks the Postgres protocol but is not Postgres, and doesn't support them. See [what works and what doesn't](docs/compatibility.md).
 
 ### Alternatives
 

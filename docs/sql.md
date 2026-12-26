@@ -26,6 +26,42 @@ SET kvist.as_of_commit = 'latest';
 
 `SELECT ... FOR UPDATE` locks rows until the transaction ends, with `NOWAIT` and `SKIP LOCKED` for job queues. It waits as long as needed unless you set `lock_timeout`. `statement_timeout` and Ctrl-C in `psql` stop a running query.
 
+## Sequences, enums and generated columns
+
+These work as in PostgreSQL, also in migrations:
+
+```sql
+CREATE TYPE order_status AS ENUM ('new', 'paid');
+ALTER TYPE order_status ADD VALUE 'packed' BEFORE 'paid';
+ALTER TYPE order_status RENAME VALUE 'new' TO 'open';
+ALTER TYPE order_status RENAME TO order_state;
+
+CREATE SEQUENCE invoice_no START 1000 INCREMENT 10;
+ALTER SEQUENCE invoice_no RESTART WITH 5000;
+
+CREATE TABLE orders (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  invoice BIGINT DEFAULT nextval('invoice_no'),
+  state order_state NOT NULL DEFAULT 'open',
+  price NUMERIC(10, 2) NOT NULL,
+  quantity INT NOT NULL,
+  total NUMERIC GENERATED ALWAYS AS (price * quantity) STORED
+);
+```
+
+A value is not handed out again after a rollback or a crash. A branch continues from where its parent was, so both can hand out the same values. After a merge, the sequence goes on after the values of both.
+
+## Import and export
+
+`COPY` reads and writes the text and CSV formats, so `\copy` in `psql` works:
+
+```sql
+COPY orders (price, quantity) FROM STDIN WITH (FORMAT csv, HEADER);
+COPY (SELECT id, total FROM orders) TO STDOUT WITH (FORMAT csv, HEADER);
+```
+
+One `COPY ... FROM` takes at most 256 MiB. Set `KVIST_MAX_COPY_BYTES` on the server to change that.
+
 ## Live updates
 
 ```sql
@@ -39,7 +75,7 @@ For live queries in React, see the [TypeScript SDK](../packages/README.md).
 
 ## Full-text and vector search
 
-These indexes live on the same copy-on-write pages as your tables, so they branch with your data.
+These indexes live on the same copy-on-write pages as your tables, so they branch with your data. The `VECTOR` type is built in: leave out `CREATE EXTENSION vector`, which is an error.
 
 ```sql
 CREATE INDEX docs_fts ON docs USING bm25(body);
@@ -67,7 +103,7 @@ An `hnsw` index speeds up one operator. Name it when you create the index:
 | `<=>` | Cosine | `vector_cosine_ops` |
 | `<#>` | Negative inner product | `vector_ip_ops` |
 
-Other operators still work, but compare every row. Older versions built every index for `<->`, so drop and recreate `<=>` and `<#>` indexes after an upgrade. A `WHERE` clause never costs results: if the index does not yield `LIMIT` matching rows, KvistDB compares all rows that match.
+Other operators still work, but compare every row. `ivfflat` indexes are created as `hnsw`, and index settings such as `WITH (m = 16)` have no effect. Older versions built every index for `<->`, so drop and recreate `<=>` and `<#>` indexes after an upgrade. A `WHERE` clause never costs results: if the index does not yield `LIMIT` matching rows, KvistDB compares all rows that match.
 
 PostgreSQL text search works too, with the same results and ranks as in PostgreSQL:
 
@@ -79,6 +115,6 @@ ORDER BY rank DESC
 LIMIT 10;
 ```
 
-You can also store documents in a `TSVECTOR` column and index that with `gin`. The configurations are `english` (the default) and `simple`. Drop and recreate `gin` indexes on `to_tsvector(...)` that an older version made, as it left them empty; until then they are not used.
+You can also store documents in a `TSVECTOR` column, including a generated one, and index that with `gin`. The configurations are `english` (the default) and `simple`. Drop and recreate `gin` indexes on `to_tsvector(...)` that an older version made, as it left them empty; until then they are not used.
 
-To combine both rankings with Reciprocal Rank Fusion, pass their ranks to `rrf_score(rank_a, rank_b)`.
+To combine both rankings with Reciprocal Rank Fusion, pass their ranks to `rrf_score(rank_a, rank_b)`. With a `LIMIT`, ordering by `bm25_score` uses the index and only scores documents that contain one of the words.
