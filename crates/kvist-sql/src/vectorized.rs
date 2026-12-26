@@ -6,8 +6,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::error::SqlResult;
+use crate::error::{SqlError, SqlResult};
 use crate::interrupt::Interrupt;
+use crate::interval::PgInterval;
 use crate::numeric::PgNumeric;
 use crate::types::{DataType, Value};
 
@@ -231,6 +232,7 @@ pub enum HashableValue {
     FloatBits(u64),
     Text(String),
     Bytes(Vec<u8>),
+    List(Vec<HashableValue>),
 }
 
 impl HashableValue {
@@ -261,7 +263,9 @@ impl HashableValue {
             Value::Text(s) => Self::Text(s.clone()),
             Value::Bytea(b) => Self::Bytes(b.clone()),
             Value::Uuid(u) => Self::Bytes(u.as_bytes().to_vec()),
-            Value::Timestamp(us) => Self::Int64(*us),
+            Value::Timestamp(us) | Value::LocalTimestamp(us) => Self::Int64(*us),
+            Value::Array(items) => Self::List(items.iter().map(Self::from_value).collect()),
+            Value::Jsonb(j) => Self::Text(crate::format::jsonb_key(j)),
             Value::Date(d) => Self::Int64(i64::from(*d) * 86_400_000_000),
             other => Self::Text(other.to_pg_text()),
         }
@@ -421,6 +425,121 @@ pub fn vectorized_hash_join(
     Ok(out)
 }
 
+/// Running total of numbers or intervals. Only one kind of value is added per aggregate, but a
+/// `CASE` can mix integers with others.
+#[derive(Debug, Clone, Default)]
+pub struct Total {
+    count: i64,
+    ints: i128,
+    numeric: Option<PgNumeric>,
+    float: Option<f64>,
+    interval: Option<PgInterval>,
+}
+
+impl Total {
+    fn add(&mut self, val: &Value, func: &str) -> SqlResult<()> {
+        match val {
+            Value::Null => return Ok(()),
+            Value::Int64(i) => {
+                self.ints = (self.ints.checked_add(i128::from(*i)))
+                    .ok_or_else(|| SqlError::out_of_range("bigint"))?;
+            }
+            Value::Numeric(n) => {
+                self.numeric = Some(match self.numeric.take() {
+                    Some(sum) => sum.add(n),
+                    None => n.clone(),
+                });
+            }
+            Value::Float64(f) => self.add_float(*f)?,
+            Value::Interval(iv) => {
+                self.interval = Some(self.interval.unwrap_or_default().add(*iv)?);
+            }
+            other => {
+                return Err(SqlError::Pg {
+                    code: "42883",
+                    message: format!(
+                        "function {func}({}) does not exist",
+                        other.data_type().pg_display_name()
+                    ),
+                });
+            }
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    fn add_float(&mut self, f: f64) -> SqlResult<()> {
+        let old = self.float.unwrap_or(0.0);
+        let sum = old + f;
+        if sum.is_infinite() && old.is_finite() && f.is_finite() {
+            return Err(SqlError::float_range("overflow"));
+        }
+        self.float = Some(sum);
+        Ok(())
+    }
+
+    fn merge(&mut self, other: Self) -> SqlResult<()> {
+        self.count += other.count;
+        self.ints =
+            (self.ints.checked_add(other.ints)).ok_or_else(|| SqlError::out_of_range("bigint"))?;
+        if let Some(n) = other.numeric {
+            self.numeric = Some(match self.numeric.take() {
+                Some(sum) => sum.add(&n),
+                None => n,
+            });
+        }
+        if let Some(f) = other.float {
+            self.add_float(f)?;
+        }
+        if let Some(iv) = other.interval {
+            self.interval = Some(self.interval.unwrap_or_default().add(iv)?);
+        }
+        Ok(())
+    }
+
+    /// Everything but intervals, or `None` if there is a float.
+    fn exact(&self) -> Option<PgNumeric> {
+        let ints = PgNumeric::from_i128(self.ints);
+        match (&self.float, &self.numeric) {
+            (Some(_), _) => None,
+            (None, Some(n)) => Some(n.add(&ints)),
+            (None, None) => Some(ints),
+        }
+    }
+
+    fn as_float(&self) -> f64 {
+        let numeric = self.numeric.as_ref().map_or(0.0, PgNumeric::to_f64);
+        self.float.unwrap_or(0.0) + numeric + self.ints as f64
+    }
+
+    fn sum(&self) -> Value {
+        if self.count == 0 {
+            return Value::Null;
+        }
+        if let Some(iv) = self.interval {
+            return Value::Interval(iv);
+        }
+        match (self.exact(), i64::try_from(self.ints)) {
+            (Some(_), Ok(i)) if self.numeric.is_none() => Value::Int64(i),
+            (Some(n), _) => Value::Numeric(n),
+            (None, _) => Value::Float64(self.as_float()),
+        }
+    }
+
+    fn avg(&self) -> SqlResult<Value> {
+        if self.count == 0 {
+            return Ok(Value::Null);
+        }
+        if let Some(iv) = self.interval {
+            return iv.div_scalar(self.count as f64).map(Value::Interval);
+        }
+        match self.exact() {
+            Some(n) => n.div(&PgNumeric::from_i64(self.count)).map(Value::Numeric),
+            None => Ok(Value::Float64(self.as_float() / self.count as f64)),
+        }
+    }
+}
+
 /// Multi-key vectorized hash join for equi-joins with 1 or more equality column pairs
 /// (`ON a.k1 = b.k1 AND a.k2 = b.k2`, or comma-join `WHERE` equalities).
 #[allow(clippy::too_many_arguments)]
@@ -534,20 +653,8 @@ pub enum AggState {
         count: i64,
         distinct: Option<HashSet<HashableValue>>,
     },
-    Sum {
-        int_sum: i128,
-        float_sum: f64,
-        numeric_sum: Option<PgNumeric>,
-        interval_sum: Option<crate::interval::PgInterval>,
-        is_float: bool,
-        has_val: bool,
-    },
-    Avg {
-        sum: f64,
-        numeric_sum: Option<PgNumeric>,
-        interval_sum: Option<crate::interval::PgInterval>,
-        count: i64,
-    },
+    Sum(Total),
+    Avg(Total),
     Min(Option<Value>),
     Max(Option<Value>),
     BoolAnd(Option<bool>),
@@ -583,23 +690,11 @@ impl AggState {
                 count: 0,
                 distinct: distinct.then(HashSet::new),
             }),
-            "sum" => Some(Self::Sum {
-                int_sum: 0,
-                float_sum: 0.0,
-                numeric_sum: None,
-                interval_sum: None,
-                is_float: false,
-                has_val: false,
-            }),
-            "avg" => Some(Self::Avg {
-                sum: 0.0,
-                numeric_sum: None,
-                interval_sum: None,
-                count: 0,
-            }),
+            "sum" => Some(Self::Sum(Total::default())),
+            "avg" => Some(Self::Avg(Total::default())),
             "min" => Some(Self::Min(None)),
             "max" => Some(Self::Max(None)),
-            "bool_and" => Some(Self::BoolAnd(None)),
+            "bool_and" | "every" => Some(Self::BoolAnd(None)),
             "bool_or" => Some(Self::BoolOr(None)),
             "array_agg" => Some(Self::ArrayAgg(Vec::new())),
             "json_agg" | "jsonb_agg" => Some(Self::JsonAgg(Vec::new())),
@@ -614,15 +709,20 @@ impl AggState {
         }
     }
 
-    pub fn update_pair(&mut self, key: &Value, val: &Value) {
-        if let Self::JsonObjectAgg { map } = self
-            && !key.is_null()
-        {
+    pub fn update_pair(&mut self, key: &Value, val: &Value) -> SqlResult<()> {
+        if let Self::JsonObjectAgg { map } = self {
+            if key.is_null() {
+                return Err(SqlError::Pg {
+                    code: "22023",
+                    message: "field name must not be null".into(),
+                });
+            }
             map.insert(key.to_pg_text(), crate::eval::value_to_json(val.clone()));
         }
+        Ok(())
     }
 
-    pub fn update(&mut self, val: &Value) {
+    pub fn update(&mut self, val: &Value) -> SqlResult<()> {
         match self {
             Self::CountStar(c) => *c += 1,
             Self::Count { count, distinct } => {
@@ -630,111 +730,13 @@ impl AggState {
                     if let Some(set) = distinct
                         && !set.insert(HashableValue::from_value(val))
                     {
-                        return;
+                        return Ok(());
                     }
                     *count += 1;
                 }
             }
-            Self::Sum {
-                int_sum,
-                float_sum,
-                numeric_sum,
-                interval_sum,
-                is_float,
-                has_val,
-            } => {
-                if val.is_null() {
-                    return;
-                }
-                match val {
-                    Value::Int64(i) => {
-                        *has_val = true;
-                        if let Some(ns) = numeric_sum {
-                            *ns = ns.add(&PgNumeric::from_i64(*i));
-                        } else if *is_float {
-                            *float_sum += *i as f64;
-                        } else {
-                            *int_sum = int_sum.saturating_add(i128::from(*i));
-                        }
-                    }
-                    Value::Numeric(n) => {
-                        *has_val = true;
-                        if *is_float {
-                            *float_sum += n.to_f64();
-                        } else if let Some(ns) = numeric_sum {
-                            *ns = ns.add(n);
-                        } else {
-                            let base = PgNumeric::from_i128(*int_sum);
-                            *numeric_sum = Some(base.add(n));
-                        }
-                    }
-                    Value::Float64(f) => {
-                        *has_val = true;
-                        if !*is_float {
-                            *float_sum = if let Some(ns) = numeric_sum.take() {
-                                ns.to_f64()
-                            } else {
-                                *int_sum as f64
-                            };
-                            *is_float = true;
-                        }
-                        *float_sum += *f;
-                    }
-                    Value::Interval(iv) => {
-                        *has_val = true;
-                        *interval_sum = Some(match interval_sum {
-                            Some(cur) => cur.add(*iv),
-                            None => *iv,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            Self::Avg {
-                sum,
-                numeric_sum,
-                interval_sum,
-                count,
-            } => {
-                if val.is_null() {
-                    return;
-                }
-                match val {
-                    Value::Int64(i) => {
-                        if let Some(ns) = numeric_sum {
-                            *ns = ns.add(&PgNumeric::from_i64(*i));
-                        } else {
-                            *sum += *i as f64;
-                        }
-                        *count += 1;
-                    }
-                    Value::Numeric(n) => {
-                        if let Some(ns) = numeric_sum {
-                            *ns = ns.add(n);
-                        } else if *count == 0 {
-                            *numeric_sum = Some(n.clone());
-                        } else {
-                            *sum += n.to_f64();
-                        }
-                        *count += 1;
-                    }
-                    Value::Float64(f) => {
-                        if let Some(ns) = numeric_sum.take() {
-                            *sum = ns.to_f64();
-                        }
-                        *sum += *f;
-                        *count += 1;
-                    }
-                    Value::Interval(iv) => {
-                        *interval_sum = Some(match interval_sum {
-                            Some(cur) => cur.add(*iv),
-                            None => *iv,
-                        });
-                        *count += 1;
-                    }
-                    _ => {}
-                }
-            }
+            Self::Sum(total) => total.add(val, "sum")?,
+            Self::Avg(total) => total.add(val, "avg")?,
             Self::Min(cur) => {
                 if !val.is_null() && (cur.is_none() || val < cur.as_ref().unwrap()) {
                     *cur = Some(val.clone());
@@ -746,13 +748,13 @@ impl AggState {
                 }
             }
             Self::BoolAnd(cur) => {
-                if let Value::Bool(b) = val {
-                    *cur = Some(cur.unwrap_or(true) && *b);
+                if let Some(b) = val.as_bool()? {
+                    *cur = Some(cur.unwrap_or(true) && b);
                 }
             }
             Self::BoolOr(cur) => {
-                if let Value::Bool(b) = val {
-                    *cur = Some(cur.unwrap_or(false) || *b);
+                if let Some(b) = val.as_bool()? {
+                    *cur = Some(cur.unwrap_or(false) || b);
                 }
             }
             Self::ArrayAgg(v) => v.push(val.clone()),
@@ -764,7 +766,7 @@ impl AggState {
             } => {
                 if seen.insert(HashableValue::from_value(val)) {
                     values.push(val.clone());
-                    inner.update(val);
+                    inner.update(val)?;
                 }
             }
             Self::JsonObjectAgg { .. } => {}
@@ -774,10 +776,11 @@ impl AggState {
                 }
             }
         }
+        Ok(())
     }
 
     /// Merge another thread-local `AggState` into `self` for parallel multi-core aggregation!
-    pub fn merge(&mut self, other: Self) {
+    pub fn merge(&mut self, other: Self) -> SqlResult<()> {
         match (self, other) {
             (Self::CountStar(a), Self::CountStar(b)) => *a += b,
             (
@@ -797,89 +800,7 @@ impl AggState {
                     *a += b;
                 }
             }
-            (
-                Self::Sum {
-                    int_sum: ia,
-                    float_sum: fa,
-                    numeric_sum: na,
-                    interval_sum: iva,
-                    is_float: isfa,
-                    has_val: hva,
-                },
-                Self::Sum {
-                    int_sum: ib,
-                    float_sum: fb,
-                    numeric_sum: nb,
-                    interval_sum: ivb,
-                    is_float: isfb,
-                    has_val: hvb,
-                },
-            ) => {
-                if !hvb {
-                    return;
-                }
-                *hva = true;
-                if let Some(b_iv) = ivb {
-                    *iva = Some(match iva {
-                        Some(a_iv) => a_iv.add(b_iv),
-                        None => b_iv,
-                    });
-                } else if *isfa || isfb {
-                    if !*isfa {
-                        *fa = na.take().map(|n| n.to_f64()).unwrap_or(*ia as f64);
-                        *isfa = true;
-                    }
-                    *fa += if isfb {
-                        fb
-                    } else {
-                        nb.map(|n| n.to_f64()).unwrap_or(ib as f64)
-                    };
-                } else if na.is_some() || nb.is_some() {
-                    let a_n = na.take().unwrap_or_else(|| PgNumeric::from_i128(*ia));
-                    let b_n = nb.unwrap_or_else(|| PgNumeric::from_i128(ib));
-                    *na = Some(a_n.add(&b_n));
-                } else {
-                    *ia = ia.saturating_add(ib);
-                }
-            }
-            (
-                Self::Avg {
-                    sum: sa,
-                    numeric_sum: na,
-                    interval_sum: iva,
-                    count: ca,
-                },
-                Self::Avg {
-                    sum: sb,
-                    numeric_sum: nb,
-                    interval_sum: ivb,
-                    count: cb,
-                },
-            ) => {
-                if cb == 0 {
-                    // Nothing to merge from empty chunk
-                } else if *ca == 0 {
-                    *na = nb;
-                    *iva = ivb;
-                    *sa = sb;
-                    *ca = cb;
-                } else if let Some(b_iv) = ivb {
-                    *iva = Some(match iva {
-                        Some(a_iv) => a_iv.add(b_iv),
-                        None => b_iv,
-                    });
-                    *ca += cb;
-                } else if let (Some(a_n), Some(b_n)) = (na.as_mut(), nb) {
-                    *a_n = a_n.add(&b_n);
-                    *ca += cb;
-                } else {
-                    if let Some(a_n) = na.take() {
-                        *sa = a_n.to_f64();
-                    }
-                    *sa += sb;
-                    *ca += cb;
-                }
-            }
+            (Self::Sum(a), Self::Sum(b)) | (Self::Avg(a), Self::Avg(b)) => a.merge(b)?,
             (Self::Min(a), Self::Min(Some(b))) => {
                 if a.is_none() || &b < a.as_ref().unwrap() {
                     *a = Some(b);
@@ -895,64 +816,25 @@ impl AggState {
             (Self::ArrayAgg(a), Self::ArrayAgg(b)) => a.extend(b),
             (Self::JsonAgg(a), Self::JsonAgg(b)) => a.extend(b),
             (a @ Self::Distinct { .. }, Self::Distinct { values, .. }) => {
-                values.iter().for_each(|v| a.update(v));
+                values.iter().try_for_each(|v| a.update(v))?;
             }
             (Self::JsonObjectAgg { map: a }, Self::JsonObjectAgg { map: b }) => a.extend(b),
             (Self::StringAgg { parts: a, .. }, Self::StringAgg { parts: b, .. }) => a.extend(b),
             _ => {}
         }
+        Ok(())
     }
 
-    pub fn finalize(self) -> Value {
-        match self {
+    pub fn finalize(self) -> SqlResult<Value> {
+        Ok(match self {
             Self::CountStar(c) | Self::Count { count: c, .. } => Value::Int64(c),
-            Self::Sum {
-                int_sum,
-                float_sum,
-                numeric_sum,
-                interval_sum,
-                is_float,
-                has_val,
-            } => {
-                if !has_val {
-                    Value::Null
-                } else if let Some(iv) = interval_sum {
-                    Value::Interval(iv)
-                } else if is_float {
-                    Value::Float64(float_sum)
-                } else if let Some(ns) = numeric_sum {
-                    Value::Numeric(ns)
-                } else {
-                    i64::try_from(int_sum).map_or_else(
-                        |_| Value::Numeric(PgNumeric::from_i128(int_sum)),
-                        Value::Int64,
-                    )
-                }
-            }
-            Self::Avg {
-                sum,
-                numeric_sum,
-                interval_sum,
-                count,
-            } => {
-                if count == 0 {
-                    Value::Null
-                } else if let Some(iv) = interval_sum {
-                    iv.div_scalar(count as f64)
-                        .map(Value::Interval)
-                        .unwrap_or(Value::Null)
-                } else if let Some(ns) = numeric_sum {
-                    let denom = PgNumeric::from_i64(count);
-                    ns.div(&denom).map(Value::Numeric).unwrap_or(Value::Null)
-                } else {
-                    Value::Float64(sum / count as f64)
-                }
-            }
+            Self::Sum(total) => total.sum(),
+            Self::Avg(total) => total.avg()?,
             Self::Min(v) | Self::Max(v) => v.unwrap_or(Value::Null),
-            Self::Distinct { inner, .. } => inner.finalize(),
+            Self::Distinct { inner, .. } => inner.finalize()?,
             Self::BoolAnd(b) | Self::BoolOr(b) => b.map(Value::Bool).unwrap_or(Value::Null),
             Self::ArrayAgg(v) if v.is_empty() => Value::Null,
-            Self::ArrayAgg(v) => Value::Array(v),
+            Self::ArrayAgg(v) => Value::array(v)?,
             Self::JsonAgg(items) => {
                 if items.is_empty() {
                     Value::Null
@@ -974,7 +856,7 @@ impl AggState {
                     Value::Text(parts.join(&delim))
                 }
             }
-        }
+        })
     }
 }
 

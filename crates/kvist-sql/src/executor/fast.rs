@@ -6,6 +6,7 @@
 use kvist_store::{RowLockFuture, WalSyncFuture};
 
 use super::*;
+use crate::interrupt::check_branch;
 use crate::types::patch_row_i64;
 
 /// `UPDATE t SET c = value` or `SET c = c + value`, for the row with an integer primary key.
@@ -30,11 +31,14 @@ pub struct RowLockWait {
     pub lock: RowLockFuture,
     interrupt: Arc<Interrupt>,
     since: Instant,
+    store: KvistStore,
+    branch: (String, u64),
 }
 
 impl RowLockWait {
     /// Call this every [`kvist_store::LOCK_POLL`]. Fails once the statement has to give up.
     pub fn check(&mut self) -> SqlResult<()> {
+        check_branch(&self.store, &self.branch.0, self.branch.1)?;
         self.interrupt.check_waiting(self.since)?;
         Ok(self.lock.check_deadlock()?)
     }
@@ -113,10 +117,13 @@ impl Session {
             return Ok(None);
         }
         self.start_interrupt()?;
+        let branch_id = self.branch_id.unwrap_or(0);
         Ok(Some(RowLockWait {
-            lock: (self.store).lock_row_async(&self.branch, key, self.lock_owner),
+            lock: (self.store).lock_row_async(branch_id, key, self.lock_owner),
             interrupt: self.interrupt(),
             since: Instant::now(),
+            store: self.store.clone(),
+            branch: (self.branch.clone(), branch_id),
         }))
     }
 
@@ -215,11 +222,13 @@ impl Session {
             Some(mut tx) => {
                 let local_settings = std::mem::take(&mut tx.local_settings);
                 let rollback_settings = std::mem::take(&mut tx.rollback_settings);
+                let channel_actions = std::mem::take(&mut tx.channel_actions);
                 let r = started
                     .and_then(|()| self.commit_state(tx, "sql tx commit", None))
                     .map(|staged| ("COMMIT", staged));
                 if r.is_ok() {
                     self.restore_setting_entries(local_settings);
+                    self.channel_actions = channel_actions;
                 } else {
                     self.restore_setting_entries(rollback_settings);
                 }
@@ -227,7 +236,7 @@ impl Session {
             }
         };
         self.interrupt.finish();
-        self.store.advisory_unlock_xact_all(self.session_id);
+        self.store.advisory_unlock_xact(self.lock_owner, &[]);
         let done = res?;
         self.on_own_branch(done)
     }

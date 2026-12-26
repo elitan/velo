@@ -1,0 +1,373 @@
+Q SELECT id, v FROM t ORDER BY id
+=> columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- Several statements at once are one transaction.
+Q INSERT INTO t VALUES (4, 'x'); INSERT INTO t VALUES (1, 'y')
+Q SELECT count(*) FROM t
+=> done INSERT 0 1; ERROR 23505; ready I; columns count:20:0; row 3; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q INSERT INTO t VALUES (4, 'x'); SELEC
+=> ERROR 42601; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q INSERT INTO t VALUES (4, 'x'); COMMIT; INSERT INTO t VALUES (5, 'x'); INSERT INTO t VALUES (1, 'x')
+=> done INSERT 0 1; done COMMIT; done INSERT 0 1; ERROR 23505; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 x; done SELECT 4; ready I
+
+Q INSERT INTO t VALUES (4, 'x'); BEGIN; INSERT INTO t VALUES (5, 'x')
+Q ROLLBACK
+=> done INSERT 0 1; done BEGIN; done INSERT 0 1; ready T; done ROLLBACK; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q INSERT INTO t VALUES (4, 'x'); BEGIN ISOLATION LEVEL SERIALIZABLE
+=> done INSERT 0 1; ERROR 25001; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q INSERT INTO t VALUES (4, 'x'); ROLLBACK; INSERT INTO t VALUES (5, 'x')
+=> done INSERT 0 1; done ROLLBACK; done INSERT 0 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 5 x; done SELECT 4; ready I
+
+Q INSERT INTO t VALUES (4, 'x'); SAVEPOINT a
+Q SAVEPOINT a
+Q RELEASE a
+Q ROLLBACK TO a
+=> done INSERT 0 1; ERROR 25P01; ready I; ERROR 25P01; ready I; ERROR 25P01; ready I; ERROR 25P01; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q INSERT INTO t VALUES (4, 'x'); VACUUM
+=> done INSERT 0 1; ERROR 25001; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q SET LOCAL application_name = 'x'; SHOW application_name
+Q SHOW application_name
+Q BEGIN ISOLATION LEVEL SERIALIZABLE; SHOW TRANSACTION ISOLATION LEVEL; COMMIT
+Q SHOW nothing
+=> done SET; columns application_name:25:0; row x; done SHOW; ready I; columns application_name:25:0; row ; done SHOW; ready I; done BEGIN; columns transaction_isolation:25:0; row serializable; done SHOW; done COMMIT; ready I; ERROR 42704; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q CREATE TABLE IF NOT EXISTS u (id int); DROP TABLE u; SELECT 1 / 0
+=> done CREATE TABLE; done DROP TABLE; ERROR 22012; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- So is everything up to a Sync.
+P |INSERT INTO t VALUES ($1, 'x')|
+B |||4|
+E |0
+B |||1|
+E |0
+B |||5|
+E |0
+S
+=> parsed; bound; done INSERT 0 1; bound; ERROR 23505; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P |INSERT INTO t VALUES (4, 'x')|
+B ||||
+E |0
+P |SELECT count(*) FROM t|
+B ||||
+E |0
+S
+Q SELECT count(*) FROM t
+=> parsed; bound; done INSERT 0 1; parsed; bound; row 4; done SELECT 1; ready I; columns count:20:0; row 4; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 x; done SELECT 4; ready I
+
+P |INSERT INTO t VALUES (4, 'x')|
+B ||||
+E |0
+P |SELECT * FROM missing|
+S
+=> parsed; bound; done INSERT 0 1; ERROR 42P01; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- Without a Sync, nothing is committed.
+P |INSERT INTO t VALUES (4, 'x')|
+B ||||
+E |0
+H
+=> parsed; bound; done INSERT 0 1; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P |INSERT INTO t VALUES (4, 'x')|
+B ||||
+E |0
+P |SAVEPOINT a|
+B ||||
+E |0
+S
+=> parsed; bound; done INSERT 0 1; parsed; bound; ERROR 25P01; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- An error is sent at once, and everything until the next Sync is ignored.
+P |SELEC|
+H
+P |SELECT 1|
+Q SELECT 2
+c
+S
+Q SELECT 3
+=> ERROR 42601; ready I; columns ?column?:23:0; row 3; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- Portals can be read in parts, until their transaction ends.
+Q BEGIN
+P s|SELECT id FROM t ORDER BY id|
+B p|s|||
+E p|2
+E p|2
+E p|2
+S
+E p|0
+S
+Q COMMIT
+E p|0
+S
+=> done BEGIN; ready T; parsed; bound; row 1; row 2; suspended; row 3; done SELECT 1; done SELECT 0; ready T; done SELECT 0; ready T; done COMMIT; ready I; ERROR 34000; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P |SELECT id FROM t ORDER BY id|
+B ||||
+E |3
+S
+E |0
+S
+=> parsed; bound; row 1; row 2; row 3; suspended; ready I; ERROR 34000; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q BEGIN
+P |INSERT INTO t VALUES (4, 'x'), (5, 'y') RETURNING id|
+B ||||
+E |1
+E |0
+E |0
+S
+Q COMMIT
+=> done BEGIN; ready T; parsed; bound; row 4; suspended; row 5; done INSERT 0 1; done INSERT 0 0; ready T; done COMMIT; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 x; row 5 y; done SELECT 5; ready I
+
+-- A statement runs once.
+Q BEGIN
+P |INSERT INTO t VALUES (4, 'x')|
+B ||||
+E |0
+E |0
+S
+=> done BEGIN; ready T; parsed; bound; done INSERT 0 1; ERROR 55000; ready E; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P |SELECT v FROM t WHERE id = $1|
+B |||1|
+E |0
+E |0
+S
+=> parsed; bound; row a; done SELECT 1; done SELECT 0; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P |BEGIN|
+B ||||
+E |0
+P |COMMIT|
+B p||||
+B q||||
+E p|0
+E q|0
+S
+=> parsed; bound; done BEGIN; parsed; bound; bound; done COMMIT; ERROR 34000; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P ||
+B ||||
+D S 
+D P 
+E |0
+E |0
+S
+=> parsed; bound; parameters; no data; no data; empty; empty; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- Names that are taken, and those that are not.
+P s|SELECT 1|
+P s|SELECT 2|
+S
+B |s|||
+E |0
+S
+C S s
+C S s
+B |s|||
+S
+=> parsed; ERROR 42P05; ready I; bound; row 1; done SELECT 1; ready I; closed; closed; ERROR 26000; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q BEGIN
+P s|SELECT 1|
+B p|s|||
+B p|s|||
+S
+=> done BEGIN; ready T; parsed; bound; ERROR 42P03; ready E; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+E p|0
+S
+D S x
+S
+D P x
+S
+D X x
+S
+C X x
+S
+=> ERROR 34000; ready I; ERROR 26000; ready I; ERROR 34000; ready I; ERROR 08P01; ready I; ERROR 08P01; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P |SELECT 1|
+Q SELECT 2
+B ||||
+S
+=> parsed; columns ?column?:23:0; row 2; done SELECT 1; ready I; ERROR 26000; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- What does not fit the statement.
+P |SELECT v FROM t WHERE id = $1|
+B ||||
+S
+B |||1,2|
+S
+B ||0,0|1|
+S
+B ||2|1|
+S
+B |||1|0,0
+S
+B |||1|7
+E |0
+S
+B |||x|
+S
+B |||\xff|
+S
+B ||1|\x01|
+S
+B ||1|\x0000000001|
+S
+B ||1|\x00000001|1
+E |0
+S
+=> parsed; ERROR 08P01; ready I; ERROR 08P01; ready I; ERROR 08P01; ready I; ERROR 22023; ready I; ERROR 08P01; ready I; bound; ERROR 22023; ready I; ERROR 22P02; ready I; ERROR 22021; ready I; ERROR 08P01; ready I; ERROR 22P03; ready I; bound; row a; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P |SELECT $1::text|
+B |||\xc328|
+S
+B |||\x6100|
+S
+=> parsed; ERROR 22021; ready I; ERROR 22021; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P |SELECT 1; SELECT 2|
+S
+=> ERROR 42601; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P |INSERT INTO t VALUES (4, 'x') INSERT INTO t VALUES (5, 'x')|
+S
+Q INSERT INTO t VALUES (4, 'x') INSERT INTO t VALUES (5, 'x')
+=> ERROR 42601; ready I; ERROR 42601; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q DELETE FROM t WHERE id = $1
+=> ERROR 42P02; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- Bytes that are not text, or are missing.
+raw 510000000953ff454c00
+raw 5000000008ff000000
+S
+raw 5000000005 00
+S
+raw 4200000005 00
+S
+raw 4400000004
+S
+raw 4500000004
+S
+raw 4300000005 53
+S
+raw 5300000005 00
+Q SELECT 1
+=> ERROR 22021; ready I; ERROR 22021; ready I; ERROR 08P01; ready I; ERROR 08P01; ready I; ERROR 08P01; ready I; ERROR 08P01; ready I; ERROR 08P01; ready I; ERROR 08P01; ready I; columns ?column?:23:0; row 1; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+raw 7a00000004
+Q SELECT 1
+=> FATAL 08P01; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P |SELEC|
+raw 7a00000004
+Q SELECT 1
+=> ERROR 42601; FATAL 08P01; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- After a failed statement, a transaction only waits for its end.
+Q BEGIN; SELECT 1/0
+P |SELECT 1|
+S
+P |COMMIT|
+D S 
+B ||||
+E |0
+S
+=> done BEGIN; ERROR 22012; ready E; ERROR 25P02; ready E; parsed; parameters; no data; bound; done ROLLBACK; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P |SELECT 1|
+B ||||
+E |0
+P |ROLLBACK|
+B ||||
+E |0
+S
+=> parsed; bound; row 1; done SELECT 1; parsed; bound; done ROLLBACK; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- COPY
+Q COPY t FROM STDIN
+d 4\tx\n5
+d \t\\N\n
+c
+=> copy in; done COPY 2; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 x; row 5 \N; done SELECT 5; ready I
+
+Q COPY t FROM STDIN
+d 4\tx\n
+f no
+Q SELECT 1
+=> copy in; ERROR 57014; ready I; columns ?column?:23:0; row 1; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q COPY t FROM STDIN
+d 4\tx\n
+S
+H
+c
+=> copy in; done COPY 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 x; done SELECT 4; ready I
+
+Q COPY t FROM STDIN
+Q SELECT 1
+c
+=> copy in; ERROR 08P01; FATAL 08P01; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q COPY missing FROM STDIN
+d 4\tx\n
+c
+Q SELECT 1
+=> ERROR 42P01; ready I; columns ?column?:23:0; row 1; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q INSERT INTO t VALUES (4, 'x'); COPY t FROM STDIN; INSERT INTO t VALUES (6, 'x')
+d 5\tx\n
+c
+=> done INSERT 0 1; copy in; done COPY 1; done INSERT 0 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 x; row 5 x; row 6 x; done SELECT 6; ready I
+
+Q INSERT INTO t VALUES (4, 'x'); COPY t FROM STDIN
+d 1\tx\n
+c
+=> done INSERT 0 1; copy in; ERROR 23505; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+P |COPY t FROM STDIN|
+B ||||
+E |0
+S
+d 4\tx\n
+c
+S
+=> parsed; bound; copy in; done COPY 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; row 4 x; done SELECT 4; ready I
+
+d 1
+c
+f x
+Q SELECT 1
+=> columns ?column?:23:0; row 1; done SELECT 1; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+-- Notifications are sent when their transaction commits.
+Q LISTEN c
+Q BEGIN; NOTIFY c, 'a'; NOTIFY c, 'b'; NOTIFY c, 'a'
+Q SELECT 1
+Q COMMIT
+Q BEGIN; NOTIFY c, 'x'
+Q ROLLBACK
+Q BEGIN; NOTIFY c, 'c'; SAVEPOINT a; NOTIFY c, 'x'; ROLLBACK TO a; COMMIT
+Q NOTIFY c, 'x'; SELECT 1/0
+Q NOTIFY other, 'x'
+Q UNLISTEN c
+Q NOTIFY c, 'x'
+=> done LISTEN; ready I; done BEGIN; done NOTIFY; done NOTIFY; done NOTIFY; ready T; columns ?column?:23:0; row 1; done SELECT 1; ready T; done COMMIT; notify c a; notify c b; ready I; done BEGIN; done NOTIFY; ready T; done ROLLBACK; ready I; done BEGIN; done NOTIFY; done SAVEPOINT; done NOTIFY; done ROLLBACK; done COMMIT; notify c c; ready I; done NOTIFY; ERROR 22012; ready I; done NOTIFY; ready I; done UNLISTEN; ready I; done NOTIFY; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q BEGIN; LISTEN c; ROLLBACK
+Q NOTIFY c
+=> done BEGIN; done LISTEN; done ROLLBACK; ready I; done NOTIFY; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I
+
+Q NOTIFY c, 'a'; LISTEN c
+=> done NOTIFY; done LISTEN; notify c a; ready I; --; columns id:23:0 v:25:0; row 1 a; row 2 b; row 3 NULL; done SELECT 3; ready I

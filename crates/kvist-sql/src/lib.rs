@@ -6,10 +6,12 @@ pub mod ast;
 pub mod catalog;
 mod commit;
 pub mod compiled;
+mod datetime;
 pub mod error;
 pub mod eval;
 pub mod executor;
 mod foreign_keys;
+pub mod format;
 mod interrupt;
 pub mod interval;
 pub mod lexer;
@@ -19,15 +21,16 @@ pub mod numeric;
 pub mod parser;
 pub mod pg_catalog;
 pub mod planner;
-mod regex_engine;
+mod regex;
 pub mod tsearch;
 pub mod types;
+mod typing;
 pub mod vectorized;
 
 pub use catalog::{ColumnInfo, TableSchema, list_tables, load_table};
 pub use error::{SqlError, SqlResult};
 pub use executor::{
-    CompiledFor, PkUpdate, QueryResult, RowLockWait, Session, commit_touches_catalog,
+    ChannelAction, CompiledFor, PkUpdate, QueryResult, RowLockWait, Session, commit_touches_catalog,
 };
 pub use interrupt::{ClientWait, Interrupt, SESSION_TERMINATED};
 pub use interval::PgInterval;

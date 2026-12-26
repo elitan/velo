@@ -2,6 +2,9 @@
 
 use super::select::Bindings;
 use super::*;
+use crate::ast::FrameExclusion;
+use crate::interval::PgInterval;
+use std::ops::Range;
 
 /// One partition, sorted.
 struct Partition<'a> {
@@ -9,6 +12,8 @@ struct Partition<'a> {
     rows: &'a [usize],
     /// For each row, the range of rows that `ORDER BY` puts in the same place.
     peers: Vec<(usize, usize)>,
+    /// For each row, the value of the first `ORDER BY` expression.
+    keys: Vec<Value>,
 }
 
 impl Session {
@@ -17,9 +22,12 @@ impl Session {
         &self,
         call: &Expr,
         bindings: &Bindings,
+        types: &[DataType],
         rows: &[Vec<Value>],
         params: &[Value],
+        ctes: &CteMap,
     ) -> SqlResult<Vec<Value>> {
+        let outer = self.outer();
         let Expr::Function {
             name,
             args,
@@ -47,10 +55,12 @@ impl Session {
             let env = RowEnv {
                 col_names: bindings,
                 values: &rows[row],
+                types,
                 params,
                 active_branch: &self.branch,
+                outer: &outer,
             };
-            eval_expr(expr, &env)
+            self.eval_expr_full(expr, &env, ctes)
         };
         let arg = |i: usize, row: usize| match args.get(i) {
             Some(e) => eval(e, row),
@@ -89,10 +99,13 @@ impl Session {
                 let start = peers.len();
                 peers.resize(start + group.len(), (start, start + group.len()));
             }
-            let sorted: Vec<usize> = keyed.into_iter().map(|(_, row)| row).collect();
+            let (keys, sorted): (Vec<Value>, Vec<usize>) = (keyed.into_iter())
+                .map(|(keys, row)| (keys.into_iter().next().unwrap_or(Value::Null), row))
+                .unzip();
             let part = Partition {
                 rows: &sorted,
                 peers,
+                keys,
             };
 
             if is_agg {
@@ -156,9 +169,12 @@ impl Session {
                     }
                     "first_value" | "last_value" | "nth_value" => {
                         let (start, end) = part.frame(spec, pos, &eval)?;
+                        let gaps = part.excluded(spec, pos);
+                        let mut frame =
+                            (start..end).filter(|p| !gaps.iter().any(|g| g.contains(p)));
                         let target = match name.as_str() {
-                            "first_value" => Some(start),
-                            "last_value" => end.checked_sub(1),
+                            "first_value" => frame.next(),
+                            "last_value" => frame.next_back(),
                             _ => match int_arg(1, row)? {
                                 None => None,
                                 Some(k) if k <= 0 => {
@@ -168,10 +184,10 @@ impl Session {
                                             .into(),
                                     });
                                 }
-                                Some(k) => start.checked_add(k as usize - 1),
+                                Some(k) => frame.nth(k as usize - 1),
                             },
                         };
-                        match target.filter(|t| (start..end).contains(t)) {
+                        match target {
                             Some(t) => arg(0, sorted[t])?,
                             None => Value::Null,
                         }
@@ -210,18 +226,26 @@ impl Session {
             match &args[..] {
                 [] | [Expr::Wildcard] => state.update(&Value::Int64(1)),
                 [key, value] if matches!(state, AggState::JsonObjectAgg { .. }) => {
-                    state.update_pair(&eval(key, row)?, &eval(value, row)?);
+                    state.update_pair(&eval(key, row)?, &eval(value, row)?)
                 }
                 [value, ..] => state.update(&eval(value, row)?),
             }
-            Ok(())
         };
         // Frames mostly grow at the end only, so go on from the state of the row before.
         let mut state = empty.clone();
         let mut covered = (0, 0);
-        let mut value = empty.clone().finalize();
+        let mut value = empty.clone().finalize()?;
         for (pos, &row) in part.rows.iter().enumerate() {
             let (start, end) = part.frame(spec, pos, eval)?;
+            let gaps = part.excluded(spec, pos);
+            if gaps.iter().any(|g| !g.is_empty()) {
+                let mut state = empty.clone();
+                for p in (start..end).filter(|p| !gaps.iter().any(|g| g.contains(p))) {
+                    add(&mut state, part.rows[p])?;
+                }
+                results[row] = state.finalize()?;
+                continue;
+            }
             if (start, end) != covered {
                 if start != covered.0 || end < covered.1 {
                     state = empty.clone();
@@ -231,7 +255,7 @@ impl Session {
                     add(&mut state, r)?;
                 }
                 covered = (start, end);
-                value = state.clone().finalize();
+                value = state.clone().finalize()?;
             }
             results[row] = value.clone();
         }
@@ -240,6 +264,21 @@ impl Session {
 }
 
 impl Partition<'_> {
+    /// The rows that `EXCLUDE` takes out of the frame of the row at `pos`.
+    fn excluded(&self, spec: &WindowSpec, pos: usize) -> [Range<usize>; 2] {
+        let (start, end) = self.peers[pos];
+        match spec
+            .frame
+            .as_ref()
+            .map_or_else(Default::default, |f| f.exclude)
+        {
+            FrameExclusion::NoOthers => [0..0, 0..0],
+            FrameExclusion::CurrentRow => [pos..pos + 1, 0..0],
+            FrameExclusion::Group => [start..end, 0..0],
+            FrameExclusion::Ties => [start..pos, pos + 1..end],
+        }
+    }
+
     /// The rows that the function looks at for the row at `pos`; the end is exclusive and never
     /// before the start.
     fn frame(
@@ -253,31 +292,120 @@ impl Partition<'_> {
         let Some(frame) = &spec.frame else {
             return Ok((0, peers.1));
         };
+        let bad_offset = || SqlError::Pg {
+            code: "22013",
+            message: "frame offset must not be null or negative".into(),
+        };
         let distance = |e: &Expr| -> SqlResult<usize> {
             let distance = eval(e, self.rows[pos])?.as_i64()?;
-            (distance.and_then(|d| usize::try_from(d).ok())).ok_or_else(|| SqlError::Pg {
-                code: "22013",
-                message: "frame offset must not be null or negative".into(),
-            })
+            (distance.and_then(|d| usize::try_from(d).ok())).ok_or_else(bad_offset)
         };
         let current = if frame.by_rows { (pos, pos + 1) } else { peers };
+        let by_value = !frame.by_rows && !frame.by_groups;
         // The first row of the frame, or the last one if `is_end`, plus one for the end.
         let bound = |b: &FrameBound, is_end: bool| -> SqlResult<usize> {
-            Ok(match b {
-                FrameBound::UnboundedPreceding => 0,
-                FrameBound::Preceding(e) => {
-                    (pos + usize::from(is_end)).saturating_sub(distance(e)?)
-                }
-                FrameBound::CurrentRow if is_end => current.1,
-                FrameBound::CurrentRow => current.0,
-                FrameBound::Following(e) => {
-                    (pos + usize::from(is_end)).saturating_add(distance(e)?)
-                }
-                FrameBound::UnboundedFollowing => n,
+            let (e, following) = match b {
+                FrameBound::UnboundedPreceding => return Ok(0),
+                FrameBound::CurrentRow if is_end => return Ok(current.1),
+                FrameBound::CurrentRow => return Ok(current.0),
+                FrameBound::UnboundedFollowing => return Ok(n),
+                FrameBound::Preceding(e) => (e, false),
+                FrameBound::Following(e) => (e, true),
+            };
+            if by_value {
+                let offset = eval(e, self.rows[pos])?;
+                return self.value_bound(spec, pos, offset, following, is_end);
             }
-            .min(n))
+            let d = distance(e)?;
+            if frame.by_rows {
+                let pos = pos + usize::from(is_end);
+                let target = if following {
+                    pos.saturating_add(d)
+                } else {
+                    pos.saturating_sub(d)
+                };
+                return Ok(target.min(n));
+            }
+            // Go from group to group.
+            let mut group = peers;
+            for _ in 0..d {
+                let next = if following {
+                    group.1
+                } else {
+                    group.0.wrapping_sub(1)
+                };
+                let Some(peers) = self.peers.get(next) else {
+                    // The group before the first one ends at 0, the one after the last starts at n.
+                    return Ok(if following { n } else { 0 });
+                };
+                group = *peers;
+            }
+            Ok(if is_end { group.1 } else { group.0 })
         };
         let start = bound(&frame.start, false)?;
         Ok((start, bound(&frame.end, true)?.max(start)))
+    }
+
+    /// The first row whose value is at least `offset` before (or after) that of the row at `pos`,
+    /// or behind the last row whose value is at most that, for the end of a frame.
+    fn value_bound(
+        &self,
+        spec: &WindowSpec,
+        pos: usize,
+        offset: Value,
+        following: bool,
+        is_end: bool,
+    ) -> SqlResult<usize> {
+        let [ob] = &spec.order_by[..] else {
+            return Err(SqlError::Pg {
+                code: "42P20",
+                message:
+                    "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column"
+                        .into(),
+            });
+        };
+        let zero = match &offset {
+            Value::Interval(_) => Value::Interval(PgInterval::new(0, 0, 0)),
+            _ => Value::Int64(0),
+        };
+        if offset.is_null() || offset.cmp_sql(&zero).is_none_or(Ordering::is_lt) {
+            return Err(SqlError::Pg {
+                code: "22013",
+                message: "invalid preceding or following size in window function".into(),
+            });
+        }
+        let key = &self.keys[pos];
+        if key.is_null() {
+            let peers = self.peers[pos];
+            return Ok(if is_end { peers.1 } else { peers.0 });
+        }
+        let up = following == ob.asc;
+        let op = if up { BinaryOp::Add } else { BinaryOp::Sub };
+        let target = match crate::eval::arithmetic(op, key.clone(), offset) {
+            Ok(target) => target,
+            // Beyond all values.
+            Err(e) if matches!(e.sqlstate(), "22003" | "22008") => {
+                let nulls = |v: &&Value| v.is_null();
+                let leading = self.keys.iter().take_while(nulls).count();
+                let trailing = self.keys.iter().rev().take_while(nulls).count();
+                return Ok(if following {
+                    self.keys.len() - trailing
+                } else {
+                    leading
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let nulls_first = ob.nulls_first.unwrap_or(!ob.asc);
+        // Is the row at `i` before the start of the frame, or not yet behind its end?
+        let is_before = |v: &Value| {
+            if v.is_null() {
+                return nulls_first;
+            }
+            let order = v.cmp_sql(&target).unwrap_or(Ordering::Equal);
+            let order = if ob.asc { order } else { order.reverse() };
+            order.is_lt() || (is_end && order.is_eq())
+        };
+        Ok(self.keys.partition_point(is_before))
     }
 }

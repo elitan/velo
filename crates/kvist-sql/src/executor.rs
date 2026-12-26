@@ -1,13 +1,14 @@
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use kvist_store::{
-    CommitId, DiffEntry, KvOp, KvistStore, ReadSet, ReadSnapshot, RowLockGuard, StoreError,
-    WalSyncFuture, WriteBatch, next_prefix,
+    AdvisoryKey, CommitId, DiffEntry, KvOp, KvistStore, ReadSet, ReadSnapshot, RowLockGuard,
+    StoreError, WalSyncFuture, WriteBatch, next_prefix,
 };
 
 use crate::ast::*;
@@ -15,10 +16,9 @@ use crate::catalog::*;
 use crate::commit::{Effects, LockSet, WriteSet, diff_key, merge_counters};
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
 use crate::error::{SqlError, SqlResult};
-use crate::eval::{RowEnv, eval_expr, pin_now_us};
+use crate::eval::{OuterRow, RowEnv, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, apply_parent_changes, check_references};
 use crate::interrupt::{ClientWait, Interrupt, Locker, parse_duration_ms};
-use crate::interval::{MICROS_PER_DAY, PgInterval};
 use crate::multimodal::{
     HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
     fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes, gin_index_prefix,
@@ -37,19 +37,23 @@ use crate::types::{
     DataType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_row,
     encode_sort_key, parse_as_of_timestamp_ms,
 };
+use crate::typing::{check_assignable, common_type, series_type, static_type, unify_or_fail};
 use crate::vectorized::{AggState, GroupKey, HashableValue, JoinKeys, vectorized_hash_join_multi};
 
 mod ddl;
+mod describe;
 mod fast;
 mod select;
 mod windows;
 
+use describe::{series_name, settle_types, unnest_names, values_types};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
 use select::{
-    Grouping, OutputPlan, SortKey, check_unambiguous, collect_aggregates, collect_windows,
-    contains_aggregate, contains_window, merge_using_columns, resolve_group_by, rewrite_aggregates,
-    rewrite_windows, star_columns,
+    Grouping, OutputPlan, SortKey, check_unambiguous, collect_aggregates, collect_srfs,
+    collect_windows, contains_srf, merge_using_columns, placeholder, resolve_group_by,
+    rewrite_aggregates, rewrite_srfs, rewrite_windows, star_columns,
 };
+pub(crate) use select::{contains_aggregate, contains_window, for_each_child, for_each_child_mut};
 
 /// Results of `WITH` queries by lower-case name.
 type CteMap = HashMap<String, (Vec<ColumnInfo>, Vec<Vec<Value>>)>;
@@ -95,7 +99,6 @@ impl QueryResult {
 type OverlayValue = Option<Vec<u8>>;
 type OverlayMap = BTreeMap<Vec<u8>, OverlayValue>;
 type ReadRangeList = Vec<(Option<Vec<u8>>, Option<Vec<u8>>)>;
-type OuterScopeStack = Vec<(Vec<(Option<String>, String)>, Vec<Value>)>;
 
 /// Active MVCC explicit transaction state with read-your-own-writes overlay, savepoints,
 /// per-row locks for `READ COMMITTED` EvalPlanQual concurrency, and read-set / range-set
@@ -103,6 +106,8 @@ type OuterScopeStack = Vec<(Vec<(Option<String>, String)>, Vec<Value>)>;
 ///
 /// All keys are complete, that is, they include the prefix of the session's database.
 struct TxState {
+    /// Microseconds since 1970.
+    started_us: i64,
     isolation: IsolationLevel,
     read_only: bool,
     /// A statement other than `SET` or `SHOW` has run, so the isolation level is fixed.
@@ -135,7 +140,23 @@ struct TxState {
     read_ranges: RefCell<ReadRangeList>,
     /// Tables scanned via unindexed full-table `SeqScan` during this transaction.
     full_table_scans: RefCell<Vec<String>>,
+    /// `LISTEN`, `UNLISTEN` and `NOTIFY` take effect at `COMMIT`.
+    channel_actions: Vec<ChannelAction>,
     aborted: bool,
+    /// Begun by `begin_implicit`, and no `BEGIN` has followed.
+    implicit: bool,
+}
+
+/// What a committed `LISTEN`, `UNLISTEN` or `NOTIFY` asks for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChannelAction {
+    Listen(String),
+    /// Of all channels if there is none.
+    Unlisten(Option<String>),
+    Notify {
+        channel: String,
+        payload: String,
+    },
 }
 
 struct Savepoint {
@@ -144,11 +165,13 @@ struct Savepoint {
     staged: usize,
     /// The row locks held at that time.
     locks: HashSet<Vec<u8>>,
+    advisory_locks: Vec<(AdvisoryKey, u32)>,
     local_settings: Vec<(String, Option<String>)>,
     rollback_settings_len: usize,
     as_of_commit: Option<Option<CommitId>>,
     track_reads: bool,
     read_only: bool,
+    channel_actions: usize,
 }
 
 impl TxState {
@@ -159,6 +182,7 @@ impl TxState {
         track_reads: bool,
     ) -> Self {
         Self {
+            started_us: chrono::Utc::now().timestamp_micros(),
             isolation,
             read_only,
             used: false,
@@ -176,7 +200,9 @@ impl TxState {
             read_keys: RefCell::default(),
             read_ranges: RefCell::default(),
             full_table_scans: RefCell::default(),
+            channel_actions: Vec::new(),
             aborted: false,
+            implicit: false,
         }
     }
 
@@ -251,21 +277,37 @@ fn scan_with_overlay(
         .collect())
 }
 
-impl KvView for TxState {
+impl TxState {
+    fn view(&self) -> TxView<'_> {
+        TxView {
+            tx: self,
+            overlay: &self.overlay,
+        }
+    }
+}
+
+/// What a transaction reads if `overlay` is all that it has written.
+#[derive(Clone, Copy)]
+struct TxView<'a> {
+    tx: &'a TxState,
+    overlay: &'a OverlayMap,
+}
+
+impl KvView for TxView<'_> {
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
-        if self.track_reads || self.tracks_reads_of(key) {
-            self.read_keys.borrow_mut().insert(key.to_vec());
+        if self.tx.track_reads || self.tx.tracks_reads_of(key) {
+            self.tx.read_keys.borrow_mut().insert(key.to_vec());
         }
         if let Some(docs) = fts_docs_of_totals(key) {
             // Totals are only written on commit. Count what this transaction changed so far.
             let end = next_prefix(&docs);
-            let changes = overlay_range(&self.overlay, Some(&docs), end.as_deref());
-            return add_fts_changes(&*self.snapshot, key, changes);
+            let changes = overlay_range(self.overlay, Some(&docs), end.as_deref());
+            return add_fts_changes(&*self.tx.snapshot, key, changes);
         }
         if let Some(ov) = self.overlay.get(key) {
             return Ok(ov.clone());
         }
-        self.snapshot.kv_get(key)
+        self.tx.snapshot.kv_get(key)
     }
 
     fn kv_scan_prefix(&self, prefix: &[u8]) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -290,15 +332,16 @@ impl KvView for TxState {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        if self.track_reads
-            || (self.isolation == IsolationLevel::Serializable
-                && start.is_none_or(|k| self.tracks_reads_of(k)))
+        if self.tx.track_reads
+            || (self.tx.isolation == IsolationLevel::Serializable
+                && start.is_none_or(|k| self.tx.tracks_reads_of(k)))
         {
-            self.read_ranges
+            self.tx
+                .read_ranges
                 .borrow_mut()
                 .push((start.map(Vec::from), end.map(Vec::from)));
         }
-        scan_with_overlay(&*self.snapshot, &self.overlay, start, end, limit)
+        scan_with_overlay(&*self.tx.snapshot, self.overlay, start, end, limit)
     }
 }
 
@@ -417,7 +460,7 @@ struct BaseView<'a> {
 }
 
 enum BaseSource<'a> {
-    Tx(&'a TxState),
+    Tx(TxView<'a>),
     Snapshot(Arc<ReadSnapshot>),
 }
 
@@ -425,7 +468,7 @@ impl BaseView<'_> {
     fn scoped(&self) -> DbScopedView<'_, dyn KvView + '_> {
         DbScopedView {
             inner: match &self.source {
-                BaseSource::Tx(tx) => *tx,
+                BaseSource::Tx(tx) => tx,
                 BaseSource::Snapshot(s) => &**s,
             },
             prefix: self.prefix,
@@ -468,9 +511,14 @@ struct StatementState {
     cat_ver: Option<u64>,
     /// What the statement replaced in the overlay of the open transaction, in this order.
     replaced: Vec<(Vec<u8>, Option<OverlayValue>)>,
+    /// What the transaction had written before the statement, if that is what queries read.
+    before: Option<Arc<OverlayMap>>,
     /// What it added to `schema_deps` of the open transaction.
     new_deps: Vec<Vec<u8>>,
 }
+
+/// Columns by schema, if a query names one, and table.
+type ColumnsByTable = HashMap<(Option<String>, String), Vec<ColumnInfo>>;
 
 /// Interactive SQL session bound to one branch of a `KvistStore` and an isolated database.
 pub struct Session {
@@ -482,8 +530,6 @@ pub struct Session {
     checked_deletes: Cell<u64>,
     database: String,
     db_prefix: Vec<u8>,
-    /// Owner of this session's advisory locks.
-    session_id: u64,
     tx: Option<TxState>,
     /// Session-level historical commit pin (`SET kvist.as_of_commit = <id>`).
     as_of_commit: Option<CommitId>,
@@ -491,6 +537,7 @@ pub struct Session {
     track_reads: bool,
     /// Last CommitId produced by a write committed through this session (powers `kvist_last_commit()`).
     last_commit_id: Option<CommitId>,
+    channel_actions: Vec<ChannelAction>,
     /// Last accumulated `ReadSet` for standalone auto-commit tracked queries.
     last_read_set: RefCell<Option<ReadSet>>,
     settings: HashMap<String, String>,
@@ -499,11 +546,16 @@ pub struct Session {
     pending_settings: RefCell<Vec<(String, Option<String>, bool)>>,
     /// 1-nanosecond per-session schema cache invalidated automatically on DDL (`catalog_version`).
     schema_cache: RefCell<(u64, HashMap<String, Arc<TableSchema>>)>,
+    /// Columns of the virtual tables that queries named so far. They never change, but
+    /// `resolve_virtual_table` also makes all rows.
+    virtual_columns: RefCell<ColumnsByTable>,
     /// Outer row bindings stack for correlated subqueries & LATERAL joins (`WHERE x.b < t1.b`).
-    outer_scope: RefCell<OuterScopeStack>,
+    outer_scope: RefCell<Arc<Vec<OuterRow>>>,
     /// Set while `run_statement` is active; reads outside of it always see the newest commit.
     in_statement: bool,
     statement: RefCell<StatementState>,
+    /// Types of the parameters of the running statement.
+    param_types: RefCell<Vec<Option<DataType>>>,
     /// Row locks of the running autocommit statement, kept across retries.
     statement_locks: LockSet,
     /// The running statement lost a race and must be run again on a newer snapshot.
@@ -518,11 +570,19 @@ pub struct Session {
     pending_locks: RefCell<PendingLocks>,
     /// The running query needs the `ctid` of every row to lock it.
     needs_ctid: Cell<bool>,
+    /// Owner of this session's row locks and advisory locks.
     lock_owner: u64,
     interrupt: Arc<Interrupt>,
 }
 
-type InSubqueryEntry = (JoinKeys, HashSet<HashableValue>, bool);
+/// The rows of an `IN` subquery with one column.
+struct InSubqueryEntry {
+    /// The kind of all values that are not NULL, if it is the same.
+    kind: Option<std::mem::Discriminant<Value>>,
+    has_null: bool,
+    keys: JoinKeys,
+    set: HashSet<HashableValue>,
+}
 
 #[derive(Default)]
 struct PendingLocks {
@@ -548,6 +608,36 @@ fn default_setting(name: &str) -> Option<&'static str> {
         "default_text_search_config" => "pg_catalog.english",
         _ => return None,
     })
+}
+
+/// Settings that clients ask for, but that do nothing here unless `default_setting` has them too.
+fn fixed_setting(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "server_version_num" => "170000",
+        "server_encoding" => "UTF8",
+        "datestyle" => "ISO, MDY",
+        "intervalstyle" => "postgres",
+        "integer_datetimes" | "is_superuser" | "synchronous_commit" | "row_security" => "on",
+        "in_hot_standby" => "off",
+        "max_identifier_length" => "63",
+        "max_connections" => "100",
+        "extra_float_digits" => "1",
+        "bytea_output" => "hex",
+        "block_size" => "8192",
+        "wal_level" => "replica",
+        "client_min_messages" => "notice",
+        "lc_collate" | "lc_ctype" | "lc_messages" | "lc_monetary" | "lc_numeric" | "lc_time" => "C",
+        "statement_timeout" | "lock_timeout" | "idle_in_transaction_session_timeout" => "0",
+        "application_name" => "",
+        _ => return default_setting(name),
+    })
+}
+
+fn no_savepoint(name: &str) -> SqlError {
+    SqlError::Pg {
+        code: "3B001",
+        message: format!("savepoint \"{name}\" does not exist"),
+    }
 }
 
 fn isolation_name(iso: IsolationLevel) -> &'static str {
@@ -589,7 +679,8 @@ fn pinned_error() -> SqlError {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.store.advisory_release_session(self.session_id);
+        self.store.advisory_unlock_xact(self.lock_owner, &[]);
+        self.store.advisory_unlock_all(self.lock_owner);
     }
 }
 
@@ -624,8 +715,8 @@ impl Session {
             branch_id: store.branch_id(&branch),
             checked_deletes,
             db_prefix: db_namespace_prefix(&database),
-            session_id: store.next_session_id(),
             schema_cache: RefCell::new((store.catalog_version(), HashMap::new())),
+            virtual_columns: RefCell::default(),
             store,
             branch,
             database,
@@ -633,12 +724,14 @@ impl Session {
             as_of_commit: None,
             track_reads: false,
             last_commit_id: None,
+            channel_actions: Vec::new(),
             last_read_set: RefCell::new(None),
             settings,
             pending_settings: RefCell::new(Vec::new()),
-            outer_scope: RefCell::new(Vec::new()),
+            outer_scope: RefCell::default(),
             in_statement: false,
             statement: RefCell::default(),
+            param_types: RefCell::default(),
             statement_locks: LockSet::new(),
             retry: Cell::new(false),
             view_depth: Cell::new(0),
@@ -721,6 +814,13 @@ impl Session {
         let cid = self.effective_as_of_commit()?;
         let ts_ms = self.store.commit_timestamp_ms(cid)?;
         Some((ts_ms as i64).saturating_mul(1_000))
+    }
+
+    /// What `now()` returns. Time stands still for a transaction, at the commit when time-traveling.
+    pub fn now_us(&self) -> i64 {
+        (self.effective_pinned_now_us())
+            .or(self.tx.as_ref().map(|tx| tx.started_us))
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_micros())
     }
 
     /// The snapshot (and its catalog version) reads see, honouring a pinned commit.
@@ -977,8 +1077,7 @@ impl Session {
     /// on error. `f` must not have side effects before its final `commit_or_stage`.
     fn run_statement<T>(&mut self, mut f: impl FnMut(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
         self.check_not_aborted()?;
-        // Pin SQL `NOW()` / `CURRENT_DATE` to the commit timestamp when time-traveling!
-        let _now_guard = pin_now_us(self.effective_pinned_now_us());
+        let _now_guard = pin_now_us(Some(self.now_us()));
         self.start_interrupt()?;
         let staged = self.tx.as_ref().map_or(0, |tx| tx.staged.len());
         let mut attempt = 0;
@@ -991,7 +1090,7 @@ impl Session {
             self.in_subquery_cache.get_mut().clear();
             self.retry.set(false);
             self.needs_ctid.set(false);
-            self.outer_scope.get_mut().clear();
+            self.outer_scope.take();
             self.view_depth.set(0);
             *self.statement.get_mut() = StatementState::default();
             self.in_statement = true;
@@ -1012,7 +1111,7 @@ impl Session {
         self.statement_locks.clear();
         if self.tx.is_none() {
             // Without a transaction block, the statement is the transaction.
-            self.store.advisory_unlock_xact_all(self.session_id);
+            self.store.advisory_unlock_xact(self.lock_owner, &[]);
         }
         if res.is_err() {
             self.fail_transaction();
@@ -1068,6 +1167,7 @@ impl Session {
         Locker {
             store: &self.store,
             branch: &self.branch,
+            branch_id: self.branch_id.unwrap_or(0),
             owner: self.lock_owner,
             interrupt: &self.interrupt,
         }
@@ -1109,8 +1209,19 @@ impl Session {
     /// Mark the open transaction, if any, as aborted, for errors raised outside the executor
     /// (e.g. a syntax error or a cancelled COPY).
     pub fn fail_transaction(&mut self) {
-        if let Some(tx) = self.tx.as_mut() {
-            tx.aborted = true;
+        let Some(tx) = self.tx.as_mut() else { return };
+        tx.aborted = true;
+        // Others need not wait until the client says `ROLLBACK`. What was locked before the last
+        // savepoint may still be needed.
+        match tx.savepoints.last() {
+            Some(sp) => {
+                tx.held_locks.retain(|k, _| sp.locks.contains(k));
+                (self.store).advisory_unlock_xact(self.lock_owner, &sp.advisory_locks);
+            }
+            None => {
+                tx.held_locks.clear();
+                self.store.advisory_unlock_xact(self.lock_owner, &[]);
+            }
         }
     }
 
@@ -1128,6 +1239,13 @@ impl Session {
                 for (key, seen) in &tx.schema_deps {
                     // Our own rows are still laid out for the old schema.
                     if snap.kv_get(key)? != *seen {
+                        return Err(SqlError::serialization_failure());
+                    }
+                }
+                // Our row locks do not stop the branch from being reset or merged into, which
+                // changes the version too. Our writes may not fit the new rows.
+                for ws in &tx.staged {
+                    if !ws.still_valid(&self.store, &snap)? {
                         return Err(SqlError::serialization_failure());
                     }
                 }
@@ -1166,11 +1284,133 @@ impl Session {
 
     /// Execute a single parsed statement with positional `$1, $2, ...` parameters.
     pub fn execute_stmt(&mut self, stmt: &Statement, params: &[Value]) -> SqlResult<QueryResult> {
+        // A text may still become anything.
+        let known = |v: &Value| !matches!(v, Value::Null | Value::Text(_));
+        let types = params
+            .iter()
+            .map(|v| known(v).then(|| v.data_type()))
+            .collect();
+        self.execute_typed(stmt, params, types)
+    }
+
+    /// The same if the types of the parameters are known. An integer does not tell its size.
+    pub fn execute_typed(
+        &mut self,
+        stmt: &Statement,
+        params: &[Value],
+        types: Vec<Option<DataType>>,
+    ) -> SqlResult<QueryResult> {
+        *self.param_types.get_mut() = types;
         let result = self.run_stmt(stmt, params)?;
         self.on_own_branch(result)
     }
 
+    fn begin(
+        &mut self,
+        isolation: Option<IsolationLevel>,
+        read_only: Option<bool>,
+    ) -> SqlResult<()> {
+        let isolation = isolation.unwrap_or_else(|| self.default_isolation_level());
+        let read_only = read_only.unwrap_or_else(|| self.default_read_only());
+        let snapshot = self.open_read_snapshot()?;
+        self.tx = Some(TxState::new(
+            isolation,
+            read_only,
+            snapshot,
+            self.track_reads,
+        ));
+        Ok(())
+    }
+
+    /// Run the next statements as one transaction, unless there is one already, until `COMMIT` or
+    /// `ROLLBACK`. Several statements that a client sends at once are such a transaction. `BEGIN`
+    /// turns it into a transaction block.
+    pub fn begin_implicit(&mut self) -> SqlResult<()> {
+        if self.tx.is_none() {
+            self.begin(None, None)?;
+            self.tx.as_mut().expect("begun").implicit = true;
+        }
+        Ok(())
+    }
+
+    pub fn in_implicit_transaction(&self) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.implicit)
+    }
+
+    /// The transaction block, or an error that says that `statement` needs one.
+    fn transaction_block(&mut self, statement: &str) -> SqlResult<&mut TxState> {
+        if self.in_implicit_transaction() {
+            self.fail_transaction();
+        }
+        match &mut self.tx {
+            Some(tx) if !tx.implicit => Ok(tx),
+            _ => Err(SqlError::Pg {
+                code: "25P01",
+                message: format!("{statement} can only be used in transaction blocks"),
+            }),
+        }
+    }
+
+    fn set_isolation(&mut self, isolation: IsolationLevel) -> SqlResult<()> {
+        if let Some(tx) = self.tx.as_mut()
+            && tx.isolation != isolation
+        {
+            // Earlier reads were not tracked for the new level.
+            if tx.used {
+                return Err(SqlError::Pg {
+                    code: "25001",
+                    message: "SET TRANSACTION ISOLATION LEVEL must be called before any query"
+                        .into(),
+                });
+            }
+            tx.isolation = isolation;
+        }
+        Ok(())
+    }
+
+    /// A transaction may always become read-only, but only an unused one may start to write.
+    fn set_read_only(&mut self, read_only: bool) -> SqlResult<()> {
+        if let Some(tx) = self.tx.as_mut() {
+            if tx.read_only && !read_only && tx.used {
+                return Err(SqlError::Pg {
+                    code: "25001",
+                    message: "transaction read-write mode must be set before any query".into(),
+                });
+            }
+            tx.read_only = read_only;
+        }
+        Ok(())
+    }
+
+    /// What `LISTEN`, `UNLISTEN` and `NOTIFY` asked for since the last call, as far as it is
+    /// committed. Whoever runs the session has to do it.
+    pub fn take_channel_actions(&mut self) -> Vec<ChannelAction> {
+        std::mem::take(&mut self.channel_actions)
+    }
+
+    fn add_channel_action(&mut self, action: ChannelAction) -> SqlResult<()> {
+        if let ChannelAction::Notify { payload, .. } = &action
+            && payload.len() >= 8000
+        {
+            return Err(SqlError::Pg {
+                code: "22023",
+                message: "payload string too long".into(),
+            });
+        }
+        let actions = match &mut self.tx {
+            Some(tx) => &mut tx.channel_actions,
+            None => &mut self.channel_actions,
+        };
+        // The same notification twice in a transaction is sent once.
+        if !matches!(action, ChannelAction::Notify { .. }) || !actions.contains(&action) {
+            actions.push(action);
+        }
+        Ok(())
+    }
+
     fn run_stmt(&mut self, stmt: &Statement, params: &[Value]) -> SqlResult<QueryResult> {
+        // Nobody wanted those.
+        self.channel_actions.clear();
         // Handle transaction control first
         match stmt {
             Statement::Empty => Ok(QueryResult::empty("")),
@@ -1179,13 +1419,19 @@ impl Session {
                 read_only,
             } => {
                 self.check_not_aborted()?;
-                if self.tx.is_some() {
+                if self.tx.is_none() {
+                    self.begin(*isolation, *read_only)?;
                     return Ok(QueryResult::empty("BEGIN"));
                 }
-                let iso = isolation.unwrap_or_else(|| self.default_isolation_level());
-                let ro = read_only.unwrap_or_else(|| self.default_read_only());
-                let snapshot = self.open_read_snapshot()?;
-                self.tx = Some(TxState::new(iso, ro, snapshot, self.track_reads));
+                if let Some(isolation) = isolation {
+                    (self.set_isolation(*isolation)).inspect_err(|_| self.fail_transaction())?;
+                }
+                if let Some(read_only) = read_only {
+                    (self.set_read_only(*read_only)).inspect_err(|_| self.fail_transaction())?;
+                }
+                if let Some(tx) = &mut self.tx {
+                    tx.implicit = false;
+                }
                 Ok(QueryResult::empty("BEGIN"))
             }
             Statement::Commit => {
@@ -1199,7 +1445,7 @@ impl Session {
                 if let Some(tx) = self.tx.take() {
                     self.restore_tx_settings(tx, true);
                 }
-                self.store.advisory_unlock_xact_all(self.session_id);
+                self.store.advisory_unlock_xact(self.lock_owner, &[]);
                 Ok(QueryResult::empty("ROLLBACK"))
             }
             Statement::Rollback {
@@ -1208,9 +1454,8 @@ impl Session {
                 let undo_settings;
                 let as_of_changed;
                 {
-                    let Some(tx) = self.tx.as_mut() else {
-                        return Err(SqlError::invalid_tx_state("no active transaction"));
-                    };
+                    let (store, owner) = (self.store.clone(), self.lock_owner);
+                    let tx = self.transaction_block("ROLLBACK TO SAVEPOINT")?;
                     if let Some(pos) = tx
                         .savepoints
                         .iter()
@@ -1227,6 +1472,8 @@ impl Session {
                         let saved_local_settings = sp.local_settings.clone();
                         let rollback_settings_len = sp.rollback_settings_len;
                         tx.held_locks.retain(|k, _| locks.contains(k));
+                        store.advisory_unlock_xact(owner, &sp.advisory_locks);
+                        tx.channel_actions.truncate(sp.channel_actions);
                         as_of_changed = tx.as_of_commit != saved_as_of;
                         tx.as_of_commit = saved_as_of;
                         tx.track_reads = saved_track;
@@ -1235,11 +1482,8 @@ impl Session {
                         undo_settings = tx.rollback_settings.split_off(rollback_settings_len);
                         tx.aborted = false;
                     } else {
-                        tx.aborted = true;
-                        return Err(SqlError::Pg {
-                            code: "3B001",
-                            message: format!("savepoint \"{sp_name}\" does not exist"),
-                        });
+                        self.fail_transaction();
+                        return Err(no_savepoint(sp_name));
                     }
                 }
                 self.restore_setting_entries(undo_settings);
@@ -1254,38 +1498,31 @@ impl Session {
             }
             Statement::Savepoint(name) => {
                 self.check_not_aborted()?;
-                let Some(tx) = self.tx.as_mut() else {
-                    return Err(SqlError::invalid_tx_state(
-                        "SAVEPOINT can only be used in transaction blocks",
-                    ));
-                };
+                self.transaction_block("SAVEPOINT")?;
+                let advisory_locks = self.store.advisory_locks_of_xact(self.lock_owner);
+                let tx = self.transaction_block("SAVEPOINT")?;
                 tx.savepoints.push(Savepoint {
                     name: name.clone(),
                     overlay: tx.overlay.clone(),
                     staged: tx.staged.len(),
                     locks: tx.held_locks.keys().cloned().collect(),
+                    advisory_locks,
                     local_settings: tx.local_settings.clone(),
                     rollback_settings_len: tx.rollback_settings.len(),
                     as_of_commit: tx.as_of_commit,
                     track_reads: tx.track_reads,
                     read_only: tx.read_only,
+                    channel_actions: tx.channel_actions.len(),
                 });
                 Ok(QueryResult::empty("SAVEPOINT"))
             }
             Statement::ReleaseSavepoint(name) => {
                 self.check_not_aborted()?;
-                let Some(tx) = self.tx.as_mut() else {
-                    return Err(SqlError::invalid_tx_state(
-                        "RELEASE SAVEPOINT can only be used in transaction blocks",
-                    ));
-                };
+                let tx = self.transaction_block("RELEASE SAVEPOINT")?;
                 let named = |sp: &Savepoint| sp.name.eq_ignore_ascii_case(name);
                 let Some(pos) = tx.savepoints.iter().rposition(named) else {
-                    tx.aborted = true;
-                    return Err(SqlError::Pg {
-                        code: "3B001",
-                        message: format!("savepoint \"{name}\" does not exist"),
-                    });
+                    self.fail_transaction();
+                    return Err(no_savepoint(name));
                 };
                 tx.savepoints.truncate(pos);
                 Ok(QueryResult::empty("RELEASE"))
@@ -1449,6 +1686,8 @@ impl Session {
             tx.used |= !matches!(stmt, Statement::Set { .. } | Statement::Show { .. });
         }
 
+        self.check_statement(stmt)?;
+
         let res = match stmt {
             Statement::Set {
                 name,
@@ -1490,23 +1729,38 @@ impl Session {
                     } else {
                         "off".into()
                     }
+                } else if let Some(value) = self.settings.get(&lower) {
+                    value.clone()
                 } else {
-                    self.settings
-                        .get(&lower)
-                        .cloned()
-                        .unwrap_or_else(|| "on".into())
+                    (fixed_setting(&lower).map(Into::into)).ok_or_else(|| SqlError::Pg {
+                        code: "42704",
+                        message: format!("unrecognized configuration parameter \"{lower}\""),
+                    })?
                 };
-                Ok(QueryResult::rows(
-                    vec![ColumnInfo {
-                        name: lower,
-                        data_type: DataType::Text,
-                    }],
-                    vec![vec![Value::Text(val)]],
-                ))
+                let column = ColumnInfo {
+                    name: lower,
+                    data_type: DataType::Text,
+                };
+                Ok(QueryResult {
+                    command_tag: "SHOW".into(),
+                    ..QueryResult::rows(vec![column], vec![vec![Value::Text(val)]])
+                })
             }
-            Statement::Listen { .. } => Ok(QueryResult::empty("LISTEN")),
-            Statement::Unlisten { .. } => Ok(QueryResult::empty("UNLISTEN")),
-            Statement::Notify { .. } => Ok(QueryResult::empty("NOTIFY")),
+            Statement::Listen { channel } => {
+                self.add_channel_action(ChannelAction::Listen(channel.clone()))?;
+                Ok(QueryResult::empty("LISTEN"))
+            }
+            Statement::Unlisten { channel } => {
+                self.add_channel_action(ChannelAction::Unlisten(channel.clone()))?;
+                Ok(QueryResult::empty("UNLISTEN"))
+            }
+            Statement::Notify { channel, payload } => {
+                self.add_channel_action(ChannelAction::Notify {
+                    channel: channel.clone(),
+                    payload: payload.clone().unwrap_or_default(),
+                })?;
+                Ok(QueryResult::empty("NOTIFY"))
+            }
             Statement::Explain { analyze, inner } => self.exec_explain(*analyze, inner, params),
             Statement::Vacuum => {
                 if self.tx.is_some() {
@@ -1746,19 +2000,8 @@ impl Session {
             }
             "transaction" => {
                 let lower_val = clean.to_ascii_lowercase();
-                if let Some(isolation) = parse_isolation_level(&lower_val)
-                    && let Some(tx) = self.tx.as_mut()
-                    && tx.isolation != isolation
-                {
-                    if tx.used {
-                        return Err(SqlError::Pg {
-                            code: "25001",
-                            message:
-                                "SET TRANSACTION ISOLATION LEVEL must be called before any query"
-                                    .into(),
-                        });
-                    }
-                    tx.isolation = isolation;
+                if let Some(isolation) = parse_isolation_level(&lower_val) {
+                    self.set_isolation(isolation)?;
                 }
                 let ro_change = if lower_val.contains("read only") {
                     Some(true)
@@ -1767,61 +2010,30 @@ impl Session {
                 } else {
                     None
                 };
-                if let Some(ro) = ro_change
-                    && let Some(tx) = self.tx.as_mut()
-                    && tx.read_only != ro
-                {
-                    if tx.used {
-                        return Err(SqlError::Pg {
-                            code: "25001",
-                            message:
-                                "SET TRANSACTION READ ONLY/WRITE must be called before any query"
-                                    .into(),
-                        });
-                    }
-                    tx.read_only = ro;
+                if let Some(read_only) = ro_change {
+                    self.set_read_only(read_only)?;
                 }
                 return Ok(QueryResult::empty("SET"));
             }
             "transaction_isolation" => {
-                if let Some(isolation) = parse_isolation_level(clean)
-                    && let Some(tx) = self.tx.as_mut()
-                    && tx.isolation != isolation
-                {
-                    if tx.used {
-                        return Err(SqlError::Pg {
-                            code: "25001",
-                            message:
-                                "SET TRANSACTION ISOLATION LEVEL must be called before any query"
-                                    .into(),
-                        });
-                    }
-                    tx.isolation = isolation;
+                if let Some(isolation) = parse_isolation_level(clean) {
+                    self.set_isolation(isolation)?;
                 }
                 return Ok(QueryResult::empty("SET"));
             }
             "transaction_read_only" => {
-                let ro = parse_bool_setting(clean)?;
-                if let Some(tx) = self.tx.as_mut()
-                    && tx.read_only != ro
-                {
-                    if tx.used {
-                        return Err(SqlError::Pg {
-                            code: "25001",
-                            message: "SET TRANSACTION READ ONLY must be called before any query"
-                                .into(),
-                        });
-                    }
-                    tx.read_only = ro;
-                }
+                self.set_read_only(parse_bool_setting(clean)?)?;
                 return Ok(QueryResult::empty("SET"));
             }
             "default_transaction_isolation" => {
                 if !clean.eq_ignore_ascii_case("default") {
                     let Some(iso) = parse_isolation_level(clean) else {
-                        return Err(SqlError::invalid_value(format!(
-                            "invalid value for parameter \"default_transaction_isolation\": \"{clean}\""
-                        )));
+                        return Err(SqlError::Pg {
+                            code: "22023",
+                            message: format!(
+                                "invalid value for parameter \"default_transaction_isolation\": \"{clean}\""
+                            ),
+                        });
                     };
                     let old = self.settings.insert(
                         "default_transaction_isolation".into(),
@@ -2007,6 +2219,7 @@ impl Session {
             let locker = Locker {
                 store: &self.store,
                 branch: &self.branch,
+                branch_id: self.branch_id.unwrap_or(0),
                 owner: self.lock_owner,
                 interrupt: &self.interrupt,
             };
@@ -2043,11 +2256,24 @@ impl Session {
     fn base_view(&self) -> SqlResult<BaseView<'_>> {
         Ok(BaseView {
             source: match &self.tx {
-                Some(tx) => BaseSource::Tx(tx),
+                Some(tx) => BaseSource::Tx(tx.view()),
                 None => BaseSource::Snapshot(self.statement_snapshot()?.0),
             },
             prefix: &self.db_prefix,
         })
+    }
+
+    /// What the open transaction had written before a statement that also changes tables.
+    fn overlay_before(&self) -> Option<Arc<OverlayMap>> {
+        self.statement.borrow().before.clone()
+    }
+
+    /// Let the running statement read tables as they were before its own changes.
+    fn hide_own_changes(&mut self) {
+        let before = &mut self.statement.get_mut().before;
+        if let (Some(tx), None) = (&self.tx, &before) {
+            *before = Some(Arc::new(tx.overlay.clone()));
+        }
     }
 
     /// Read from this session's database.
@@ -2063,7 +2289,7 @@ impl Session {
     /// Read from the whole store, across databases.
     fn with_root_view<T, F: FnOnce(&dyn KvView) -> SqlResult<T>>(&self, f: F) -> SqlResult<T> {
         if let Some(tx) = &self.tx {
-            return f(tx);
+            return f(&tx.view());
         }
         let snap = self.statement_snapshot()?.0;
         if self.track_reads {
@@ -2086,8 +2312,12 @@ impl Session {
         params: &[Value],
         f: impl FnOnce(&mut Self, &CteMap) -> SqlResult<T>,
     ) -> SqlResult<T> {
+        let read_only = with.iter().all(|c| matches!(c.body, CteBody::Query(_)));
         let run = |s: &mut Self| {
             let mut ctes = CteMap::new();
+            if !read_only {
+                s.hide_own_changes();
+            }
             for cte in with {
                 let qr = match &cte.body {
                     CteBody::Insert(ins) => s.insert_with_ctes(ins, params, &ctes)?,
@@ -2099,7 +2329,7 @@ impl Session {
             }
             f(s, &ctes)
         };
-        if with.iter().all(|c| matches!(c.body, CteBody::Query(_))) {
+        if read_only {
             run(self)
         } else {
             self.run_atomic_stmt("sql atomic stmt", run)
@@ -2118,13 +2348,23 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<QueryResult> {
+        if has_subquery(&ins.returning) {
+            self.hide_own_changes();
+        }
         let schema = self
             .resolve_table_cached(ins.schema.as_deref(), &ins.table)?
             .ok_or_else(|| SqlError::undefined_table(&ins.table))?;
 
-        let target_cols = match &ins.columns {
+        let mut target_cols = match &ins.columns {
             Some(cols) => column_positions(&schema.columns, cols)?,
             None => (0..schema.columns.len()).collect(),
+        };
+        // Without a column list, columns at the end may be left out.
+        let fit = |target_cols: &mut Vec<usize>, width: usize| {
+            if ins.columns.is_none() {
+                target_cols.truncate(width);
+            }
+            check_width(target_cols.len(), width)
         };
 
         // `(row, cell)` positions written as `DEFAULT`; they are handled like omitted columns.
@@ -2134,6 +2374,7 @@ impl Session {
         let input_rows: Vec<Vec<Value>> = match &ins.source {
             InsertSource::DefaultValues => vec![Vec::new()],
             InsertSource::Values(val_rows) => {
+                fit(&mut target_cols, val_rows.first().map_or(0, Vec::len))?;
                 let env = RowEnv::empty(params, &self.branch);
                 let mut out = Vec::with_capacity(val_rows.len());
                 for (ri, vr) in val_rows.iter().enumerate() {
@@ -2143,14 +2384,42 @@ impl Session {
                             default_cells.insert((ri, ci));
                             r.push(Value::Null);
                         } else {
-                            r.push(self.eval_expr_full(e, &env, ctes)?);
+                            let v = match e {
+                                Expr::Literal(v @ (Value::Null | Value::Text(_))) => v.clone(),
+                                Expr::Param(_) => self.eval_expr_full(e, &env, ctes)?,
+                                _ => {
+                                    let e = self.resolve_expr(e, &[], &[], ctes)?;
+                                    let from = match &*e {
+                                        Expr::Literal(v) => Some(v.data_type()),
+                                        e => self
+                                            .with_types(&[], &[], ctes, |env| static_type(e, env)),
+                                    };
+                                    if let (Some(&cidx), Some(from)) = (target_cols.get(ci), from) {
+                                        let col = &schema.columns[cidx];
+                                        check_assignable(&from, &col.data_type, &col.name)?;
+                                    }
+                                    self.eval_expr_full(&e, &env, ctes)?
+                                }
+                            };
+                            r.push(v);
                         }
                     }
                     out.push(r);
                 }
                 out
             }
-            InsertSource::Query(q) => self.exec_query_with_ctes(q, params, ctes)?.rows,
+            InsertSource::Query(q) => {
+                let types = self.query_types(q, ctes);
+                for (&cidx, from) in target_cols.iter().zip(&types) {
+                    let col = &schema.columns[cidx];
+                    if let Some(from) = from {
+                        check_assignable(from, &col.data_type, &col.name)?;
+                    }
+                }
+                let result = self.exec_query_with_ctes(q, params, ctes)?;
+                fit(&mut target_cols, result.columns.len())?;
+                result.rows
+            }
         };
         self.insert_rows(
             ins,
@@ -2278,10 +2547,24 @@ impl Session {
             Some(oc) => Arbiter::find(schema, oc)?,
             None => None,
         };
-        let is_upsert = matches!(
-            ins.on_conflict.as_ref().map(|oc| &oc.action),
-            Some(OnConflictAction::DoUpdate { .. })
-        );
+        let table = ins.alias.as_deref().unwrap_or(&schema.name);
+        // `DO UPDATE` reads the old row and `excluded`.
+        let upsert = match ins.on_conflict.as_ref().map(|oc| &oc.action) {
+            Some(OnConflictAction::DoUpdate {
+                assignments,
+                where_clause,
+            }) => {
+                let mut names = column_bindings(schema, table);
+                names.extend(column_bindings(schema, "excluded"));
+                let types = [column_types(schema), column_types(schema)].concat();
+                let set = self.resolve_assignments(assignments, schema, &names, &types, ctes)?;
+                let cond = (where_clause.as_ref())
+                    .map(|wc| self.resolve_condition(wc, "WHERE", &names, &types, ctes))
+                    .transpose()?;
+                Some((names, types, set, cond))
+            }
+            _ => None,
+        };
         // Rows this statement inserted or updated. `DO UPDATE` may not change them again.
         let mut touched: HashSet<Vec<u8>> = HashSet::new();
         let mut written: Vec<Vec<Value>> = Vec::new();
@@ -2344,22 +2627,19 @@ impl Session {
 
             // Detect PK or UNIQUE conflict
             let conflict = match &ins.on_conflict {
-                Some(oc) => {
+                Some(_) => {
                     let only = arbiter.as_ref();
-                    find_conflict(&ov, schema, &row_key, &row, &mut effects, only)?.zip(Some(oc))
+                    find_conflict(&ov, schema, &row_key, &row, &mut effects, only)?
                 }
                 None => None,
             };
             match conflict {
                 None => reject_conflict(&ov, schema, &row_key, &row, &mut effects)?,
-                Some((existing, oc)) => {
+                Some(existing) => {
                     let existing_rk = existing.row_key;
-                    match &oc.action {
-                        OnConflictAction::DoNothing => continue,
-                        OnConflictAction::DoUpdate {
-                            assignments,
-                            where_clause,
-                        } => {
+                    match &upsert {
+                        None => continue,
+                        Some((col_names, types, assignments, where_clause)) => {
                             if touched.contains(&existing_rk) {
                                 return Err(SqlError::Pg {
                                     code: "21000",
@@ -2372,15 +2652,14 @@ impl Session {
                                 .ok_or_else(|| SqlError::internal("conflicting row vanished"))?;
                             let old_row = decode_row(&existing_bytes)?;
 
-                            // Build combined env with table columns + `excluded.<col>`!
-                            let mut col_names = column_bindings(schema, &schema.name);
-                            col_names.extend(column_bindings(schema, "excluded"));
                             let env_vals = [old_row.as_slice(), &row].concat();
                             let upd_env = RowEnv {
-                                col_names: &col_names,
+                                col_names,
                                 values: &env_vals,
+                                types,
                                 params,
                                 active_branch: &self.branch,
+                                outer: &[],
                             };
 
                             if let Some(wc) = where_clause
@@ -2428,7 +2707,7 @@ impl Session {
             ov.apply_batch(&step_wb);
             copy_ops(&step_wb, &mut total_wb);
             affected += 1;
-            if is_upsert {
+            if upsert.is_some() {
                 touched.insert(row_key);
             }
             if !ins.returning.is_empty() {
@@ -2456,10 +2735,11 @@ impl Session {
         drop(ov);
         drop(base);
         let qr = self.returning(
-            schema,
+            (&column_bindings(schema, table), &column_types(schema)),
             &ins.returning,
             &returned_rows,
             params,
+            ctes,
             "INSERT 0",
             affected,
         )?;
@@ -2467,19 +2747,22 @@ impl Session {
         Ok(qr)
     }
 
-    /// Result of a writing statement.
+    /// Result of a writing statement. `rows` has the values for all of the columns in `scope`.
+    #[allow(clippy::too_many_arguments)]
     fn returning(
         &self,
-        schema: &TableSchema,
+        (names, types): (&[(Option<String>, String)], &[DataType]),
         items: &[SelectItem],
         rows: &[Vec<Value>],
         params: &[Value],
+        ctes: &CteMap,
         tag: &str,
         affected: u64,
     ) -> SqlResult<QueryResult> {
         let mut qr = affected_rows(tag, affected);
         if !items.is_empty() {
-            (qr.columns, qr.rows) = project_returning(schema, rows, items, params, &self.branch)?;
+            let items = self.resolve_items(items, names, types, ctes)?;
+            (qr.columns, qr.rows) = self.project_rows(&items, names, types, rows, params, ctes)?;
         }
         Ok(qr)
     }
@@ -2599,6 +2882,7 @@ impl Session {
             recursive: false,
             schema: schema_name.map(Into::into),
             table: table.to_string(),
+            alias: None,
             columns: None,
             source: InsertSource::Values(Vec::new()),
             on_conflict: None,
@@ -2703,6 +2987,7 @@ impl Session {
                 let locker = Locker {
                     store: &self.store,
                     branch: &self.branch,
+                    branch_id: self.branch_id.unwrap_or(0),
                     owner: self.lock_owner,
                     interrupt: &self.interrupt,
                 };
@@ -2785,15 +3070,20 @@ impl Session {
         }
         if !handled_all {
             let old_row = decode_row(&old_raw)?;
+            let (types, none) = (column_types(schema), CteMap::new());
             let col_names = column_bindings(schema, qual);
             let env = RowEnv {
                 col_names: &col_names,
                 values: &old_row,
+                types: &types,
                 params,
                 active_branch: &self.branch,
+                outer: &[],
             };
             new_row = old_row.clone();
-            for &(cidx, expr) in &assign_cols {
+            let set =
+                self.resolve_assignments(&upd.assignments, schema, &col_names, &types, &none)?;
+            for (&(cidx, _), (_, expr)) in assign_cols.iter().zip(&set) {
                 let v = coerce_column_value(
                     self.eval_expr_full(expr, &env, &CteMap::new())?,
                     &schema.columns[cidx],
@@ -2823,6 +3113,9 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<QueryResult> {
+        if has_subquery(&upd.returning) {
+            self.hide_own_changes();
+        }
         let schema = self
             .resolve_table_cached(upd.schema.as_deref(), &upd.table)?
             .ok_or_else(|| SqlError::undefined_table(&upd.table))?;
@@ -2852,16 +3145,21 @@ impl Session {
         let mut written: Vec<Vec<Value>> = Vec::new();
         let mut changes: Vec<ParentChange> = Vec::new();
 
+        let (names, types) = (&targets.names, &targets.types);
+        let assignments =
+            self.resolve_assignments(&upd.assignments, &schema, names, types, ctes)?;
         for (old_rk, mut values) in targets.rows {
             self.interrupt.tick()?;
             let env = RowEnv {
                 col_names: &targets.names,
                 values: &values,
+                types,
                 params,
                 active_branch: &self.branch,
+                outer: &[],
             };
             let old_row = &values[..schema.columns.len()];
-            let new_row = self.assign(&schema, old_row, &upd.assignments, &env, ctes)?;
+            let new_row = self.assign(&schema, old_row, &assignments, &env, ctes)?;
             validate_row(&schema, &new_row, params, &self.branch)?;
 
             replace_row(
@@ -2875,7 +3173,7 @@ impl Session {
             )?;
             affected += 1;
             if !upd.returning.is_empty() {
-                returned_rows.push(new_row.clone());
+                returned_rows.push([&new_row, &values[schema.columns.len()..]].concat());
             }
             let fk_changed = (schema.foreign_keys.iter())
                 .any(|fk| fk.columns.iter().any(|&c| old_row[c] != new_row[c]));
@@ -2903,10 +3201,11 @@ impl Session {
         drop(ov);
         drop(base);
         let qr = self.returning(
-            &schema,
+            (&targets.names, &targets.types),
             &upd.returning,
             &returned_rows,
             params,
+            ctes,
             "UPDATE",
             affected,
         )?;
@@ -2926,6 +3225,9 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<QueryResult> {
+        if has_subquery(&del.returning) {
+            self.hide_own_changes();
+        }
         let schema = self
             .resolve_table_cached(del.schema.as_deref(), &del.table)?
             .ok_or_else(|| SqlError::undefined_table(&del.table))?;
@@ -2951,6 +3253,9 @@ impl Session {
         let mut effects = Effects::on(&schema);
         for (rk, mut row) in targets.rows {
             self.interrupt.tick()?;
+            if !del.returning.is_empty() {
+                returned_rows.push(row.clone());
+            }
             row.truncate(schema.columns.len());
             let mut step_wb = WriteBatch::new(&self.branch);
             delete_all_indexes(&ov, &mut step_wb, &schema, &rk, &row)?;
@@ -2958,9 +3263,6 @@ impl Session {
             ov.apply_batch(&step_wb);
             copy_ops(&step_wb, &mut total_wb);
             affected += 1;
-            if !del.returning.is_empty() {
-                returned_rows.push(row.clone());
-            }
             deleted.push(ParentChange {
                 old: row,
                 new: None,
@@ -2978,10 +3280,11 @@ impl Session {
         drop(ov);
         drop(base);
         let qr = self.returning(
-            &schema,
+            (&targets.names, &targets.types),
             &del.returning,
             &returned_rows,
             params,
+            ctes,
             "DELETE",
             affected,
         )?;
@@ -3000,9 +3303,11 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<Targets> {
         let mut names = column_bindings(schema, alias.unwrap_or(&schema.name));
+        let mut types = column_types(schema);
         let mut others = None;
         if !from.is_empty() {
-            let (from_names, _, rows) = self.scan_from_and_joins(from, joins, params, ctes)?;
+            let (from_names, from_types, rows) =
+                self.scan_from_and_joins(from, joins, params, ctes)?;
             // Look the rows up by one `target.a = other.b` condition instead of trying all.
             let mut conjuncts = Vec::new();
             if let Some(wc) = where_clause {
@@ -3031,10 +3336,21 @@ impl Session {
                 (target_col, keys, map)
             });
             names.extend(from_names);
+            types.extend(from_types);
             others = Some((rows, index));
         }
 
-        let base = self.base_view()?;
+        let where_clause = match where_clause {
+            Some(wc) => Some(self.resolve_condition(wc, "WHERE", &names, &types, ctes)?),
+            None => None,
+        };
+        let where_clause = where_clause.as_deref();
+
+        let before = self.overlay_before();
+        let mut base = self.base_view()?;
+        if let (BaseSource::Tx(tx), Some(before)) = (&mut base.source, &before) {
+            tx.overlay = before;
+        }
         let candidates = scan_table_candidates(
             &base,
             schema,
@@ -3055,13 +3371,22 @@ impl Session {
             let env = RowEnv {
                 col_names: &names,
                 values,
+                types: &types,
                 params,
                 active_branch: &self.branch,
+                outer: &[],
             };
             Ok(self.eval_expr_full(wc, &env, ctes)?.as_bool()? == Some(true))
         };
         let mut rows = Vec::new();
         for (rk, mut row) in candidates {
+            if let (Some(tx), Some(before)) = (&self.tx, &before) {
+                // Another part of the same statement was first.
+                let key = [&self.db_prefix, &rk[..]].concat();
+                if tx.overlay.get(&key) != before.get(&key) {
+                    continue;
+                }
+            }
             let Some((other_rows, index)) = &others else {
                 if matches(&row)? {
                     rows.push((rk, row));
@@ -3090,7 +3415,7 @@ impl Session {
                 rows.push((rk, row));
             }
         }
-        Ok(Targets { names, rows })
+        Ok(Targets { names, types, rows })
     }
 
     // ---- Query Execution (OLTP Fast Path + Vectorized HTAP Path + Subqueries + Windows) ----
@@ -3241,7 +3566,7 @@ impl Session {
             }
         };
         let rows = if let Some(tx) = &self.tx {
-            if let Some(raw) = tx.kv_get(&rk)? {
+            if let Some(raw) = tx.view().kv_get(&rk)? {
                 vec![decode_proj(&raw)?]
             } else {
                 Vec::new()
@@ -3291,8 +3616,7 @@ impl Session {
         params: &[Value],
         outer_ctes: &CteMap,
     ) -> SqlResult<QueryResult> {
-        let (mut cols, base_rows, _) =
-            self.exec_set_expr(base_expr, params, outer_ctes, &[], None)?;
+        let (mut cols, base_rows) = self.exec_set_expr(base_expr, params, outer_ctes, &[], None)?;
         for (col, name) in cols.iter_mut().zip(&cte.columns) {
             col.name.clone_from(name);
         }
@@ -3310,6 +3634,32 @@ impl Session {
         let mut iters = 0usize;
         let mut step_ctes = outer_ctes.clone();
 
+        step_ctes.insert(cte_key.clone(), (cols.clone(), Vec::new()));
+        let step_types = self.set_expr_types(rec_expr, &step_ctes);
+        if step_types.len() != cols.len() && !step_types.is_empty() {
+            return Err(SqlError::Pg {
+                code: "42601",
+                message: "each UNION query must have the same number of columns".into(),
+            });
+        }
+        for (i, (col, t)) in cols.iter().zip(&step_types).enumerate() {
+            if let Some(t) = t
+                && common_type(&col.data_type, t).as_ref() != Some(&col.data_type)
+            {
+                return Err(SqlError::Pg {
+                    code: "42804",
+                    message: format!(
+                        "recursive query \"{}\" column {} has type {} in non-recursive term but type {} overall",
+                        cte.name,
+                        i + 1,
+                        col.data_type.pg_display_name(),
+                        t.pg_display_name()
+                    ),
+                });
+            }
+        }
+        let wanted = |c: &ColumnInfo| (c.name.clone(), Some(c.data_type.clone()));
+
         while !working.is_empty() {
             self.interrupt.check()?;
             iters += 1;
@@ -3326,7 +3676,8 @@ impl Session {
             // Subqueries may read the working table, which is different every time.
             self.subquery_cache.borrow_mut().clear();
             self.in_subquery_cache.borrow_mut().clear();
-            (_, working, _) = self.exec_set_expr(rec_expr, params, &step_ctes, &[], None)?;
+            (_, working) = self.exec_set_expr(rec_expr, params, &step_ctes, &[], None)?;
+            settle_types(cols.iter().map(wanted).collect(), &mut working);
             working.retain(&mut is_new);
             all_rows.extend_from_slice(&working);
         }
@@ -3393,15 +3744,31 @@ impl Session {
         &self,
         query: &Query,
         params: &[Value],
+        ctes: &CteMap,
     ) -> SqlResult<(Option<usize>, usize)> {
-        let env = RowEnv::empty(params, &self.branch);
-        let eval = |e: &Option<Expr>| -> SqlResult<Option<usize>> {
-            match e {
-                Some(e) => Ok(eval_expr(e, &env)?.as_i64()?.map(|v| v.max(0) as usize)),
-                None => Ok(None),
-            }
+        let outer = self.outer();
+        let env = RowEnv {
+            outer: &outer,
+            ..RowEnv::empty(params, &self.branch)
         };
-        Ok((eval(&query.limit)?, eval(&query.offset)?.unwrap_or(0)))
+        let eval = |e: &Option<Expr>, code, what: &str| -> SqlResult<Option<usize>> {
+            let Some(e) = e else {
+                return Ok(None);
+            };
+            let n = self
+                .eval_expr_full(e, &env, ctes)?
+                .cast_to(&DataType::Int8)?
+                .as_i64()?;
+            n.map(|n| {
+                usize::try_from(n).map_err(|_| SqlError::Pg {
+                    code,
+                    message: format!("{what} must not be negative"),
+                })
+            })
+            .transpose()
+        };
+        let limit = eval(&query.limit, "2201W", "LIMIT")?;
+        Ok((limit, eval(&query.offset, "2201X", "OFFSET")?.unwrap_or(0)))
     }
 
     /// `SELECT ... FOR UPDATE`: also select the row keys, then lock these rows.
@@ -3420,6 +3787,12 @@ impl Session {
                 code: "25006",
                 message: "cannot lock rows while kvist.as_of_commit is pinned (read-only snapshot)"
                     .into(),
+            });
+        }
+        if self.is_read_only_tx() {
+            return Err(SqlError::Pg {
+                code: "25006",
+                message: "cannot execute SELECT FOR UPDATE in a read-only transaction".into(),
             });
         }
         let SetExpr::Select(sel) = &query.body else {
@@ -3490,7 +3863,7 @@ impl Session {
         }
 
         let skip = locking.wait == LockWaitPolicy::SkipLocked;
-        let (limit, offset) = self.limit_and_offset(query, params)?;
+        let (limit, offset) = self.limit_and_offset(query, params, ctes)?;
         let mut inner = query.clone();
         inner.locking = None;
         // Rows skipped by `OFFSET` are locked as well. With `SKIP LOCKED`, the limit counts only rows
@@ -3627,22 +4000,38 @@ impl Session {
                 }
             }
         }
-        self.outer_scope
-            .borrow_mut()
-            .push((env.col_names.to_vec(), env.values.to_vec()));
-        let res = self.exec_query_with_ctes(sq, env.params, ctes);
-        self.outer_scope.borrow_mut().pop();
-        res.map(Arc::new)
+        let row = OuterRow {
+            names: env.col_names.to_vec(),
+            values: env.values.to_vec(),
+            types: env.types.to_vec(),
+        };
+        self.with_outer_row(env.outer, row, || {
+            self.exec_query_with_ctes(sq, env.params, ctes)
+        })
+        .map(Arc::new)
+    }
+
+    /// Rows of the surrounding queries.
+    fn outer(&self) -> Arc<Vec<OuterRow>> {
+        Arc::clone(&self.outer_scope.borrow())
+    }
+
+    /// Run `f` with one more surrounding row, inside the rows in `outer`.
+    fn with_outer_row<T>(&self, outer: &[OuterRow], row: OuterRow, f: impl FnOnce() -> T) -> T {
+        let mut stack = outer.to_vec();
+        stack.push(row);
+        let before = self.outer_scope.replace(Arc::new(stack));
+        let res = f();
+        self.outer_scope.replace(before);
+        res
     }
 
     /// First column of a subquery's rows.
     fn exec_array_subquery(&self, sq: &Query, env: &RowEnv<'_>, ctes: &CteMap) -> SqlResult<Value> {
         let qr = self.exec_subquery(sq, env, ctes)?;
-        Ok(Value::Array(
-            (qr.rows.iter())
-                .map(|r| r.first().cloned().unwrap_or(Value::Null))
-                .collect(),
-        ))
+        check_columns(&qr, 1)?;
+        let first = |r: &Vec<Value>| r.first().cloned().unwrap_or(Value::Null);
+        Value::array(qr.rows.iter().map(first).collect())
     }
 
     /// Run a query inside another one, or one from a view, with the `WITH` queries in scope.
@@ -3675,23 +4064,23 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<QueryResult> {
+        let outer = self.outer();
         self.interrupt.check()?;
         if let Some(locking) = &query.locking {
             return self.exec_locking_query(query, locking, params, ctes);
         }
-        let (lim_val, off_val) = self.limit_and_offset(query, params)?;
+        let (lim_val, off_val) = self.limit_and_offset(query, params, ctes)?;
 
         let plan = OutputPlan::new(&query.body, &query.order_by)?;
         let rewritten = plan.rewrite(&query.body);
         let limit_hint =
             (lim_val.map(|l| l.saturating_add(off_val))).filter(|_| plan.distinct_on.is_empty());
-        let (mut cols, mut rows, pre_order_bindings) = self.exec_set_expr(
-            rewritten.as_ref().unwrap_or(&query.body),
-            params,
-            ctes,
-            &query.order_by,
-            limit_hint,
-        )?;
+        let body = rewritten.as_ref().unwrap_or(&query.body);
+        let scan_order = plan.scan_order(&query.body, &query.order_by);
+        let limit_hint = limit_hint.filter(|_| scan_order.is_some());
+        let scan_order = scan_order.unwrap_or_default();
+        let (mut cols, mut rows) =
+            self.exec_set_expr(body, params, ctes, &scan_order, limit_hint)?;
         let width = cols.len().saturating_sub(plan.hidden.len());
         if !cols.is_empty() {
             plan.check_width(width)?;
@@ -3703,29 +4092,18 @@ impl Session {
         };
 
         if !plan.sort.is_empty() {
-            // Names in expressions refer to output columns first, then to those of the tables.
-            let mut names: Vec<(Option<String>, String)> =
+            let names: Vec<(Option<String>, String)> =
                 cols.iter().map(|c| (None, c.name.clone())).collect();
-            if let Some((pre_names, _)) = &pre_order_bindings {
-                names.extend_from_slice(pre_names);
-            }
-            let has_exprs = plan.sort.contains(&SortKey::Expr);
+            let types: Vec<DataType> = cols.iter().map(|c| c.data_type.clone()).collect();
             let mut keyed = Vec::with_capacity(rows.len());
-            for (ridx, row) in rows.into_iter().enumerate() {
-                let mut vals = Vec::new();
-                if has_exprs {
-                    vals.extend_from_slice(&row);
-                    if let Some((_, pre_rows)) = &pre_order_bindings
-                        && let Some(pre) = pre_rows.get(ridx)
-                    {
-                        vals.extend_from_slice(pre);
-                    }
-                }
+            for row in rows {
                 let env = RowEnv {
                     col_names: &names,
-                    values: &vals,
+                    values: &row,
+                    types: &types,
                     params,
                     active_branch: &self.branch,
+                    outer: &outer,
                 };
                 let mut keys = Vec::with_capacity(plan.sort.len());
                 for (key, ob) in plan.sort.iter().zip(&query.order_by) {
@@ -3781,104 +4159,136 @@ impl Session {
         ctes: &CteMap,
         order_by: &[OrderByExpr],
         limit_hint: Option<usize>,
-    ) -> SqlResult<(
-        Vec<ColumnInfo>,
-        Vec<Vec<Value>>,
-        Option<(Vec<(Option<String>, String)>, Vec<Vec<Value>>)>,
-    )> {
+    ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
         match body {
             SetExpr::Values(vrows) => {
-                let env = RowEnv::empty(params, &self.branch);
+                let outer = self.outer();
+                let env = RowEnv {
+                    outer: &outer,
+                    ..RowEnv::empty(params, &self.branch)
+                };
+                let types = self.with_types(&[], &[], ctes, |env| values_types(vrows, env))?;
                 let mut rows = Vec::with_capacity(vrows.len());
                 for vr in vrows {
+                    self.interrupt.tick()?;
                     let mut r = Vec::with_capacity(vr.len());
-                    for e in vr {
-                        r.push(self.eval_expr_full(e, &env, ctes)?);
+                    for (e, t) in vr.iter().zip(&types) {
+                        let e = self.resolve_expr(e, &[], &[], ctes)?;
+                        let v = self.eval_expr_full(&e, &env, ctes)?;
+                        r.push(match t {
+                            // A string next to numbers is a number, too.
+                            Some(t) if matches!(v, Value::Text(_)) => v.cast_to(t)?,
+                            _ => v,
+                        });
                     }
                     rows.push(r);
                 }
-                let ncols = rows.first().map(|r| r.len()).unwrap_or(0);
-                let cols = (0..ncols)
-                    .map(|i| ColumnInfo {
-                        name: format!("column{}", i + 1),
-                        data_type: rows
-                            .first()
-                            .and_then(|r| r.get(i))
-                            .map(|v| v.data_type())
-                            .unwrap_or(DataType::Text),
-                    })
-                    .collect();
-                Ok((cols, rows, None))
+                let names = (1..).map(|i| format!("column{i}"));
+                let cols = settle_types(names.zip(types).collect(), &mut rows);
+                Ok((cols, rows))
             }
             SetExpr::Union { left, right, all } => {
-                let (lcols, mut lrows, _) = self.exec_set_expr(left, params, ctes, &[], None)?;
-                let (_, rrows, _) = self.exec_set_expr(right, params, ctes, &[], None)?;
-                lrows.extend(rrows);
+                let (cols, mut rows, right) =
+                    self.exec_operands("UNION", left, right, params, ctes)?;
+                rows.extend(right);
                 if !*all {
                     let mut seen: HashSet<GroupKey> = HashSet::new();
-                    lrows.retain(|r| {
-                        seen.insert(GroupKey(r.iter().map(HashableValue::from_value).collect()))
-                    });
+                    rows.retain(|r| seen.insert(row_key(r)));
                 }
-                Ok((lcols, lrows, None))
+                Ok((cols, rows))
             }
             SetExpr::Intersect { left, right, all } => {
-                let (lcols, lrows, _) = self.exec_set_expr(left, params, ctes, &[], None)?;
-                let (_, rrows, _) = self.exec_set_expr(right, params, ctes, &[], None)?;
-                let mut rcounts: HashMap<GroupKey, usize> = HashMap::new();
-                for r in rrows {
-                    let k = GroupKey(r.iter().map(HashableValue::from_value).collect());
-                    *rcounts.entry(k).or_insert(0) += 1;
-                }
-                let mut out = Vec::new();
-                let mut seen: HashSet<GroupKey> = HashSet::new();
-                for r in lrows {
-                    let k = GroupKey(r.iter().map(HashableValue::from_value).collect());
-                    if let Some(cnt) = rcounts.get_mut(&k)
-                        && *cnt > 0
-                    {
-                        if *all {
-                            *cnt -= 1;
-                            out.push(r);
-                        } else if seen.insert(k) {
-                            out.push(r);
-                        }
+                let (cols, mut rows, right) =
+                    self.exec_operands("INTERSECT", left, right, params, ctes)?;
+                let mut counts = count_rows(&right);
+                rows.retain(|r| match counts.get_mut(&row_key(r)) {
+                    Some(n) if *n > 0 => {
+                        // Without `ALL`, each row comes out once.
+                        *n = if *all { *n - 1 } else { 0 };
+                        true
                     }
-                }
-                Ok((lcols, out, None))
+                    _ => false,
+                });
+                Ok((cols, rows))
             }
             SetExpr::Except { left, right, all } => {
-                let (lcols, lrows, _) = self.exec_set_expr(left, params, ctes, &[], None)?;
-                let (_, rrows, _) = self.exec_set_expr(right, params, ctes, &[], None)?;
-                let mut rcounts: HashMap<GroupKey, usize> = HashMap::new();
-                for r in rrows {
-                    let k = GroupKey(r.iter().map(HashableValue::from_value).collect());
-                    *rcounts.entry(k).or_insert(0) += 1;
-                }
-                let mut out = Vec::new();
-                let mut seen: HashSet<GroupKey> = HashSet::new();
-                for r in lrows {
-                    let k = GroupKey(r.iter().map(HashableValue::from_value).collect());
-                    if let Some(cnt) = rcounts.get_mut(&k)
-                        && *cnt > 0
-                    {
+                let (cols, mut rows, right) =
+                    self.exec_operands("EXCEPT", left, right, params, ctes)?;
+                let mut counts = count_rows(&right);
+                rows.retain(|r| match counts.entry(row_key(r)) {
+                    Entry::Occupied(mut n) if *n.get() > 0 => {
                         if *all {
-                            *cnt -= 1;
+                            *n.get_mut() -= 1;
                         }
-                        continue;
+                        false
                     }
-                    if *all || seen.insert(k) {
-                        out.push(r);
+                    Entry::Occupied(_) => true,
+                    Entry::Vacant(n) => {
+                        if !*all {
+                            n.insert(1);
+                        }
+                        true
                     }
-                }
-                Ok((lcols, out, None))
+                });
+                Ok((cols, rows))
             }
             SetExpr::Select(sel) => self.exec_select(sel, params, ctes, order_by, limit_hint),
             SetExpr::Query(q) => {
                 let qr = self.exec_query_with_ctes(q, params, ctes)?;
-                Ok((qr.columns, qr.rows, None))
+                Ok((qr.columns, qr.rows))
             }
         }
+    }
+
+    /// Run both sides of `UNION` and the like. Returns the columns and the rows of each side, with
+    /// the same types.
+    #[allow(clippy::type_complexity)]
+    fn exec_operands(
+        &self,
+        what: &str,
+        left: &SetExpr,
+        right: &SetExpr,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>, Vec<Vec<Value>>)> {
+        let (mut lcols, mut lrows) = self.exec_set_expr(left, params, ctes, &[], None)?;
+        let (rcols, mut rrows) = self.exec_set_expr(right, params, ctes, &[], None)?;
+        if lcols.len() != rcols.len() {
+            return Err(SqlError::Pg {
+                code: "42601",
+                message: format!("each {what} query must have the same number of columns"),
+            });
+        }
+        let same_type = |(l, r): (&ColumnInfo, &ColumnInfo)| {
+            l.data_type == r.data_type && l.data_type != DataType::Text
+        };
+        if lcols.iter().zip(&rcols).all(same_type) {
+            return Ok((lcols, lrows, rrows));
+        }
+        let types = [(left, &lcols), (right, &rcols)].map(|(side, cols)| {
+            let known = self.set_expr_types(side, ctes);
+            let actual = cols.iter().map(|c| Some(c.data_type.clone()));
+            (actual.enumerate())
+                .map(|(i, t)| match (known.get(i), &t) {
+                    // Only strings and NULL, which can still become anything.
+                    (Some(None), Some(DataType::Text)) => None,
+                    _ => t,
+                })
+                .collect::<Vec<_>>()
+        });
+        for (i, col) in lcols.iter_mut().enumerate() {
+            let common = unify_or_fail(what, types.iter().map(|t| &t[i]))?;
+            let common = common.unwrap_or(DataType::Text);
+            for (rows, from) in [(&mut lrows, &types[0][i]), (&mut rrows, &types[1][i])] {
+                if from.as_ref() != Some(&common) {
+                    for r in rows.iter_mut() {
+                        r[i] = r[i].cast_to(&common)?;
+                    }
+                }
+            }
+            col.data_type = common;
+        }
+        Ok((lcols, lrows, rrows))
     }
 
     /// Zero-copy streaming single-table vectorized aggregation (TPC-H Q1/Q6 & BI fast path!):
@@ -3890,14 +4300,8 @@ impl Session {
         sel: &SelectStmt,
         params: &[Value],
         ctes: &CteMap,
-        order_by: &[OrderByExpr],
-    ) -> SqlResult<
-        Option<(
-            Vec<ColumnInfo>,
-            Vec<Vec<Value>>,
-            Option<(Vec<(Option<String>, String)>, Vec<Vec<Value>>)>,
-        )>,
-    > {
+    ) -> SqlResult<Option<(Vec<ColumnInfo>, Vec<Vec<Value>>)>> {
+        let outer = self.outer();
         if self.tx.is_some()
             || self.is_as_of_pinned()
             || self.is_tracking_reads()
@@ -3912,6 +4316,9 @@ impl Session {
             if let SelectItem::Expr { expr, .. } = item {
                 let mut aggs = Vec::new();
                 collect_aggregates(expr, &mut aggs);
+                if contains_window(expr) || contains_srf(expr) {
+                    return Ok(None);
+                }
                 for a in &aggs {
                     if let Expr::Function {
                         name,
@@ -3957,13 +4364,14 @@ impl Session {
             .map(|c| (Some(qual.clone()), c.name.clone()))
             .collect();
         let col_types: Vec<DataType> = schema.columns.iter().map(|c| c.data_type.clone()).collect();
+        let sel = &*self.resolve_select(sel, &col_bindings, &col_types, ctes)?;
 
         // The general path reports errors, and knows about columns that depend on the primary key.
         let Ok(group_by) = resolve_group_by(sel, &col_bindings) else {
             return Ok(None);
         };
         if (Grouping::new(&group_by, &col_bindings))
-            .check_output(&sel.projection, order_by)
+            .check_output(&sel.projection)
             .is_err()
         {
             return Ok(None);
@@ -3981,7 +4389,8 @@ impl Session {
 
         let where_c = match &sel.where_clause {
             Some(wc) => {
-                let Some(c) = compile_expr(wc, &col_bindings, params) else {
+                let wc = self.resolve_condition(wc, "WHERE", &col_bindings, &col_types, ctes)?;
+                let Some(c) = compile_expr(&wc, &col_bindings, params) else {
                     return Ok(None);
                 };
                 Some(c)
@@ -4051,13 +4460,13 @@ impl Session {
                     }
                     for (st, ac) in states.iter_mut().zip(agg_args_ref.iter()) {
                         match ac {
-                            None => st.update(&Value::Int64(1)),
+                            None => st.update(&Value::Int64(1))?,
                             Some(ce) => {
                                 if let Some(n) = ce.eval_i64(scratch) {
-                                    st.update(&Value::Int64(n));
+                                    st.update(&Value::Int64(n))?;
                                 } else {
                                     let v = ce.eval_val(scratch)?;
-                                    st.update(&v);
+                                    st.update(&v)?;
                                 }
                             }
                         }
@@ -4073,44 +4482,38 @@ impl Session {
             let mut states = init_states;
             for (_, p_states) in partials {
                 for (dst, src) in states.iter_mut().zip(p_states) {
-                    dst.merge(src);
+                    dst.merge(src)?;
                 }
             }
 
-            let agg_results: Vec<Value> = states.into_iter().map(|s| s.finalize()).collect();
+            let agg_results: Vec<Value> = states
+                .into_iter()
+                .map(AggState::finalize)
+                .collect::<SqlResult<_>>()?;
             let mut ext_names = col_bindings.clone();
             let mut ext_vals = vec![Value::Null; schema.columns.len()];
             for (i, val) in agg_results.into_iter().enumerate() {
-                ext_names.push((None, format!("__agg_{i}")));
+                ext_names.push((None, placeholder("agg", i)));
                 ext_vals.push(val);
             }
             let env = RowEnv {
                 col_names: &ext_names,
                 values: &ext_vals,
+                types: &col_types,
                 params,
                 active_branch: &self.branch,
+                outer: &outer,
             };
             let mut proj_row = Vec::with_capacity(sel.projection.len());
-            let mut out_cols = Vec::with_capacity(sel.projection.len());
-            for (p_idx, item) in sel.projection.iter().enumerate() {
-                if let SelectItem::Expr { expr, alias } = item {
+            for item in &sel.projection {
+                if let SelectItem::Expr { expr, .. } = item {
                     let rewritten = rewrite_aggregates(expr, &agg_exprs);
-                    let v = coerce_coalesce_json(
-                        expr,
-                        self.eval_expr_full(&rewritten, &env, ctes)?,
-                        &col_bindings,
-                        &col_types,
-                    )?;
-                    out_cols.push(ColumnInfo {
-                        name: alias
-                            .clone()
-                            .unwrap_or_else(|| default_expr_name(expr, p_idx)),
-                        data_type: infer_expr_type(expr, &v, &col_bindings, &col_types),
-                    });
-                    proj_row.push(v);
+                    proj_row.push(self.eval_expr_full(&rewritten, &env, ctes)?);
                 }
             }
-            return Ok(Some((out_cols, vec![proj_row], None)));
+            let cols = self.select_columns(&sel.projection, &col_bindings, &col_types, ctes);
+            let mut rows = vec![proj_row];
+            return Ok(Some((settle_types(cols, &mut rows), rows)));
         }
 
         // Parallel Multi-Core GROUP BY streaming path (TPC-H Q1!):
@@ -4219,13 +4622,13 @@ impl Session {
 
                 for (st, ac) in states_mut.iter_mut().zip(agg_args_ref.iter()) {
                     match ac {
-                        None => st.update(&Value::Int64(1)),
+                        None => st.update(&Value::Int64(1))?,
                         Some(ce) => {
                             if let Some(n) = ce.eval_i64(&acc.scratch) {
-                                st.update(&Value::Int64(n));
+                                st.update(&Value::Int64(n))?;
                             } else {
                                 let v = ce.eval_val(&acc.scratch)?;
-                                st.update(&v);
+                                st.update(&v)?;
                             }
                         }
                     }
@@ -4248,7 +4651,7 @@ impl Session {
                     let (sr, st) = map.remove(&gk).unwrap();
                     if let Some((_, existing)) = merged_map.get_mut(&gk) {
                         for (dst, src) in existing.iter_mut().zip(st) {
-                            dst.merge(src);
+                            dst.merge(src)?;
                         }
                     } else {
                         merged_order.push(gk.clone());
@@ -4260,7 +4663,7 @@ impl Session {
                     let gk = GroupKey(kv.iter().map(HashableValue::from_value).collect());
                     if let Some((_, existing)) = merged_map.get_mut(&gk) {
                         for (dst, src) in existing.iter_mut().zip(st) {
-                            dst.merge(src);
+                            dst.merge(src)?;
                         }
                     } else {
                         merged_order.push(gk.clone());
@@ -4275,69 +4678,37 @@ impl Session {
             .collect();
 
         let mut out_rows = Vec::with_capacity(finalized_groups.len());
-        let mut group_samples = Vec::with_capacity(finalized_groups.len());
-        let mut out_cols: Option<Vec<ColumnInfo>> = None;
         for (sample_row, states) in finalized_groups {
-            let agg_results: Vec<Value> = states.into_iter().map(|s| s.finalize()).collect();
+            let agg_results: Vec<Value> = states
+                .into_iter()
+                .map(AggState::finalize)
+                .collect::<SqlResult<_>>()?;
             let mut ext_names = col_bindings.clone();
-            let mut ext_vals = sample_row.clone();
+            let mut ext_vals = sample_row;
             for (i, val) in agg_results.into_iter().enumerate() {
-                ext_names.push((None, format!("__agg_{i}")));
+                ext_names.push((None, placeholder("agg", i)));
                 ext_vals.push(val);
             }
             let env = RowEnv {
                 col_names: &ext_names,
                 values: &ext_vals,
+                types: &col_types,
                 params,
                 active_branch: &self.branch,
+                outer: &outer,
             };
             let mut proj_row = Vec::with_capacity(sel.projection.len());
-            let mut cols_meta = Vec::with_capacity(sel.projection.len());
-            for (p_idx, item) in sel.projection.iter().enumerate() {
-                if let SelectItem::Expr { expr, alias } = item {
+            for item in &sel.projection {
+                if let SelectItem::Expr { expr, .. } = item {
                     let rewritten = rewrite_aggregates(expr, &agg_exprs);
-                    let v = coerce_coalesce_json(
-                        expr,
-                        self.eval_expr_full(&rewritten, &env, ctes)?,
-                        &col_bindings,
-                        &col_types,
-                    )?;
-                    cols_meta.push(ColumnInfo {
-                        name: alias
-                            .clone()
-                            .unwrap_or_else(|| default_expr_name(expr, p_idx)),
-                        data_type: infer_expr_type(expr, &v, &col_bindings, &col_types),
-                    });
-                    proj_row.push(v);
+                    proj_row.push(self.eval_expr_full(&rewritten, &env, ctes)?);
                 }
             }
-            if out_cols.is_none() {
-                out_cols = Some(cols_meta);
-            }
             out_rows.push(proj_row);
-            group_samples.push(sample_row);
         }
-        let final_cols = out_cols.unwrap_or_else(|| {
-            sel.projection
-                .iter()
-                .enumerate()
-                .map(|(i, item)| match item {
-                    SelectItem::Expr { expr, alias } => ColumnInfo {
-                        name: alias.clone().unwrap_or_else(|| default_expr_name(expr, i)),
-                        data_type: DataType::Text,
-                    },
-                    _ => ColumnInfo {
-                        name: format!("col{i}"),
-                        data_type: DataType::Text,
-                    },
-                })
-                .collect()
-        });
-        Ok(Some((
-            final_cols,
-            out_rows,
-            Some((col_bindings, group_samples)),
-        )))
+        let cols = self.select_columns(&sel.projection, &col_bindings, &col_types, ctes);
+        let final_cols = settle_types(cols, &mut out_rows);
+        Ok(Some((final_cols, out_rows)))
     }
 
     /// Streaming zero-copy table scan with pushed-down `CompiledExpr` WHERE predicates!
@@ -4390,9 +4761,11 @@ impl Session {
         // Compile every WHERE conjunct that references ONLY this table's columns!
         let mut local_preds: Vec<CompiledExpr> = Vec::new();
         for (ci, expr) in conjuncts.iter().enumerate() {
-            if !used_conjuncts[ci]
-                && let Some(compiled) = compile_expr(expr, &col_bindings, params)
-            {
+            if used_conjuncts[ci] || compile_expr(expr, &col_bindings, params).is_none() {
+                continue;
+            }
+            let expr = self.resolve_condition(expr, "WHERE", &col_bindings, &col_types, ctes)?;
+            if let Some(compiled) = compile_expr(&expr, &col_bindings, params) {
                 local_preds.push(compiled);
                 used_conjuncts[ci] = true;
             }
@@ -4464,13 +4837,10 @@ impl Session {
         ctes: &CteMap,
         order_by: &[OrderByExpr],
         limit_hint: Option<usize>,
-    ) -> SqlResult<(
-        Vec<ColumnInfo>,
-        Vec<Vec<Value>>,
-        Option<(Vec<(Option<String>, String)>, Vec<Vec<Value>>)>,
-    )> {
+    ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
         // Fast path 0: Streaming Zero-Copy Single-Table Vectorized Aggregation (TPC-H Q1/Q6)!
-        let has_outer = !self.outer_scope.borrow().is_empty();
+        let outer = self.outer();
+        let has_outer = !outer.is_empty();
         let has_aggs_early = !sel.group_by.is_empty()
             || sel.having.is_some()
             || sel.projection.iter().any(
@@ -4478,61 +4848,9 @@ impl Session {
             );
         if !has_outer
             && has_aggs_early
-            && let Some(fast) = self.try_streaming_single_table_agg(sel, params, ctes, order_by)?
+            && let Some(fast) = self.try_streaming_single_table_agg(sel, params, ctes)?
         {
             return Ok(fast);
-        }
-
-        // Fast path for set-returning functions in SELECT list without FROM:
-        // `SELECT generate_series(1, 10)` or `SELECT unnest(ARRAY[1, 2, 3])`
-        if sel.from.is_empty()
-            && sel.projection.len() == 1
-            && let SelectItem::Expr {
-                expr: Expr::Function { name, args, .. },
-                alias,
-            } = &sel.projection[0]
-        {
-            let lname = name.to_ascii_lowercase();
-            if lname == "generate_series" && args.len() >= 2 {
-                let tf = TableFactor::GenerateSeries {
-                    start: args[0].clone(),
-                    stop: args[1].clone(),
-                    step: args.get(2).cloned(),
-                    alias: alias.clone(),
-                    lateral: false,
-                };
-                let (names, types, srows) =
-                    self.scan_table_factor(&tf, None, &[], None, params, ctes)?;
-                let cols = names
-                    .into_iter()
-                    .zip(types)
-                    .map(|((_, cn), dt)| ColumnInfo {
-                        name: cn,
-                        data_type: dt,
-                    })
-                    .collect();
-                return Ok((cols, srows, None));
-            }
-            if lname == "unnest" && !args.is_empty() {
-                let tf = TableFactor::Unnest {
-                    exprs: args.clone(),
-                    with_ordinality: false,
-                    alias: alias.clone(),
-                    col_aliases: Vec::new(),
-                    lateral: false,
-                };
-                let (names, types, srows) =
-                    self.scan_table_factor(&tf, None, &[], None, params, ctes)?;
-                let cols = names
-                    .into_iter()
-                    .zip(types)
-                    .map(|((_, cn), dt)| ColumnInfo {
-                        name: cn,
-                        data_type: dt,
-                    })
-                    .collect();
-                return Ok((cols, srows, None));
-            }
         }
 
         // Split WHERE into AND-conjuncts so single-table filters push down BEFORE Hash Joins!
@@ -4543,7 +4861,7 @@ impl Session {
         let mut used_conjuncts = vec![false; conjuncts.len()];
 
         // 1. Scan FROM + JOINs (with single-table predicate pushdown for Inner joins!)
-        let (mut col_bindings, mut col_types, mut rows) = if sel.from.is_empty() {
+        let (col_bindings, col_types, mut rows) = if sel.from.is_empty() {
             (Vec::new(), Vec::new(), vec![Vec::new()])
         } else {
             let can_use_where_hint = sel.joins.is_empty();
@@ -4556,6 +4874,11 @@ impl Session {
                         |i| matches!(i, SelectItem::Expr { expr, .. } if contains_window(expr)),
                     )
             });
+            let has_srf = sel
+                .projection
+                .iter()
+                .any(|i| matches!(i, SelectItem::Expr { expr, .. } if contains_srf(expr)));
+            let limit_hint = limit_hint.filter(|_| !has_srf);
             let can_pushdown_left =
                 !sel.joins.is_empty() && sel.joins.iter().all(|j| j.join_type == JoinType::Inner);
             // Resolve bare ORDER BY aliases against the projection list before scan planning so
@@ -4683,67 +5006,45 @@ impl Session {
         }
 
         // 2. Apply any remaining (unpushed) WHERE conjuncts (compiled when possible!)
-        let remaining_preds: Vec<&Expr> = conjuncts
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !used_conjuncts[*i])
-            .map(|(_, e)| *e)
-            .collect();
-        if !remaining_preds.is_empty() {
-            let mut compiled_rem = Vec::with_capacity(remaining_preds.len());
-            let mut all_compiled = true;
-            for pe in &remaining_preds {
-                if let Some(ce) = compile_expr(pe, &col_bindings, params) {
-                    compiled_rem.push(ce);
-                } else {
-                    all_compiled = false;
-                    break;
-                }
-            }
-            if all_compiled && !has_outer {
-                let mut kept = Vec::with_capacity(rows.len());
-                for r in rows {
-                    self.interrupt.tick()?;
-                    if matches_all(&compiled_rem, &r)? {
-                        kept.push(r);
-                    }
-                }
-                rows = kept;
-            } else if let Some(wc) = &sel.where_clause {
-                let outer_snap = self.outer_scope.borrow().clone();
-                let mut filtered = Vec::with_capacity(rows.len());
-                for r in rows {
-                    if outer_snap.is_empty() {
-                        let env = RowEnv {
-                            col_names: &col_bindings,
-                            values: &r,
-                            params,
-                            active_branch: &self.branch,
-                        };
-                        if self.eval_expr_full(wc, &env, ctes)?.as_bool()? == Some(true) {
-                            filtered.push(r);
-                        }
-                    } else {
-                        let mut aug_names = col_bindings.clone();
-                        let mut aug_vals = r.clone();
-                        for (on, ov) in outer_snap.iter().rev() {
-                            aug_names.extend_from_slice(on);
-                            aug_vals.extend_from_slice(ov);
-                        }
-                        let env = RowEnv {
-                            col_names: &aug_names,
-                            values: &aug_vals,
-                            params,
-                            active_branch: &self.branch,
-                        };
-                        if self.eval_expr_full(wc, &env, ctes)?.as_bool()? == Some(true) {
-                            filtered.push(r);
-                        }
-                    }
-                }
-                rows = filtered;
+        let mut remaining_preds = Vec::new();
+        for (e, used) in conjuncts.iter().zip(&used_conjuncts) {
+            // Those that a join has used have to be valid, too.
+            let e = self.resolve_condition(e, "WHERE", &col_bindings, &col_types, ctes)?;
+            if !used {
+                remaining_preds.push(e);
             }
         }
+        if !remaining_preds.is_empty() {
+            let compiled: Option<Vec<CompiledExpr>> = (remaining_preds.iter())
+                .map(|e| compile_expr(e, &col_bindings, params))
+                .collect();
+            let mut kept = Vec::with_capacity(rows.len());
+            'rows: for r in rows {
+                self.interrupt.tick()?;
+                if let Some(preds) = &compiled {
+                    if matches_all(preds, &r)? {
+                        kept.push(r);
+                    }
+                    continue;
+                }
+                let env = RowEnv {
+                    col_names: &col_bindings,
+                    values: &r,
+                    types: &col_types,
+                    params,
+                    active_branch: &self.branch,
+                    outer: &outer,
+                };
+                for e in &remaining_preds {
+                    if self.eval_expr_full(e, &env, ctes)?.as_bool()? != Some(true) {
+                        continue 'rows;
+                    }
+                }
+                kept.push(r);
+            }
+            rows = kept;
+        }
+        let sel = &*self.resolve_select(sel, &col_bindings, &col_types, ctes)?;
 
         // 3. Check for Aggregation (GROUP BY or aggregate functions in projection/HAVING)
         let has_aggs = !sel.group_by.is_empty()
@@ -4754,8 +5055,8 @@ impl Session {
 
         if has_aggs {
             let group_by = resolve_group_by(sel, &col_bindings)?;
-            self.check_grouping(sel, &group_by, &col_bindings, order_by, ctes)?;
-            let (out_cols, out_rows, group_samples) = self.exec_vectorized_aggregation(
+            self.check_grouping(sel, &group_by, &col_bindings, ctes)?;
+            let (out_cols, out_rows) = self.exec_vectorized_aggregation(
                 sel,
                 &group_by,
                 &col_bindings,
@@ -4764,29 +5065,11 @@ impl Session {
                 params,
                 ctes,
             )?;
-            let final_rows = apply_distinct(sel, &out_cols, out_rows, params, &self.branch)?;
-            let pre = if sel.distinct {
-                None
-            } else {
-                Some((col_bindings, group_samples))
-            };
-            return Ok((out_cols, final_rows, pre));
+            return Ok((out_cols, apply_distinct(sel, out_rows)));
         }
 
-        // 4. Check for Window Functions (`OVER (...)`)
-        let has_windows = sel
-            .projection
-            .iter()
-            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if contains_window(expr)));
-        if has_windows {
-            let (out_cols, out_rows) =
-                self.exec_window_projection(sel, &col_bindings, &col_types, &rows, params, ctes)?;
-            let final_rows = apply_distinct(sel, &out_cols, out_rows, params, &self.branch)?;
-            return Ok((out_cols, final_rows, Some((col_bindings, rows))));
-        }
-
-        // 5. Standard Projection
-        let (out_cols, out_rows) = self.project_rows(
+        // 4. Window functions, set-returning functions and plain expressions
+        let (out_cols, out_rows) = self.project_items(
             &sel.projection,
             &col_bindings,
             &col_types,
@@ -4794,14 +5077,7 @@ impl Session {
             params,
             ctes,
         )?;
-        let final_rows = apply_distinct(sel, &out_cols, out_rows, params, &self.branch)?;
-        let pre = if sel.distinct {
-            None
-        } else {
-            Some((std::mem::take(&mut col_bindings), rows))
-        };
-        let _ = &mut col_types;
-        Ok((out_cols, final_rows, pre))
+        Ok((out_cols, apply_distinct(sel, out_rows)))
     }
 
     fn apply_join(
@@ -4877,7 +5153,16 @@ impl Session {
         } else {
             None
         };
-        let effective_on = join.on.as_ref().or(synth_using_on.as_ref());
+        let all_names = [&names[..], &rnames].concat();
+        let all_types = [&types[..], &rtypes].concat();
+        let on = match &join.on {
+            Some(on) => {
+                check_unambiguous(on, &all_names)?;
+                Some(self.resolve_condition(on, "JOIN/ON", &all_names, &all_types, ctes)?)
+            }
+            None => None,
+        };
+        let effective_on = on.as_deref().or(synth_using_on.as_ref());
 
         // Check for single- or multi-key Equi-Join fast path -> Vectorized Hash Join!
         let mut eq_pairs: Vec<(usize, usize)> = extra_eq_pairs.to_vec();
@@ -4924,33 +5209,27 @@ impl Session {
             used_hash_join = true;
         }
 
-        names.extend(rnames);
-        types.extend(rtypes);
-
-        if let Some(on) = &join.on {
-            check_unambiguous(on, &names)?;
-        }
+        (names, types) = (all_names, all_types);
         if used_hash_join {
             if !residual_on.is_empty() {
+                let outer = self.outer();
                 let mut kept = Vec::with_capacity(cur_rows.len());
-                for r in cur_rows {
+                'rows: for r in cur_rows {
                     self.interrupt.tick()?;
                     let env = RowEnv {
                         col_names: &names,
                         values: &r,
+                        types: &types,
                         params,
                         active_branch: &self.branch,
+                        outer: &outer,
                     };
-                    let mut ok = true;
                     for pred in &residual_on {
                         if self.eval_expr_full(pred, &env, ctes)?.as_bool()? != Some(true) {
-                            ok = false;
-                            break;
+                            continue 'rows;
                         }
                     }
-                    if ok {
-                        kept.push(r);
-                    }
+                    kept.push(r);
                 }
                 cur_rows = kept;
             }
@@ -4963,6 +5242,7 @@ impl Session {
                 join.join_type,
                 effective_on,
                 &names,
+                &types,
                 params,
                 ctes,
             )?;
@@ -5022,41 +5302,53 @@ impl Session {
         Vec<DataType>,
         Vec<Vec<Value>>,
     )> {
+        let outer = self.outer();
         if !join.using.is_empty() {
             return Err(SqlError::feature_not_supported(
                 "JOIN LATERAL ... USING: use ON",
             ));
         }
+        if matches!(join.join_type, JoinType::Right | JoinType::Full) {
+            return Err(SqlError::Pg {
+                code: "42P10",
+                message: "the combining JOIN type must be INNER or LEFT for a LATERAL reference"
+                    .into(),
+            });
+        }
         let lwidth = left_names.len();
-        let mut right_names: Option<Vec<(Option<String>, String)>> = None;
-        let mut right_types: Option<Vec<DataType>> = None;
+        let (rnames, rtypes) = self.lateral_columns(&join.right, left_names, left_types, ctes);
+        let rwidth = rnames.len();
+        let comb_names = [left_names, &rnames].concat();
+        let comb_types = [left_types, &rtypes].concat();
+        let on = (join.on.as_ref())
+            .map(|on| self.resolve_condition(on, "JOIN/ON", &comb_names, &comb_types, ctes))
+            .transpose()?;
         let mut out_rows = Vec::new();
 
         for lrow in left_rows {
-            self.outer_scope
-                .borrow_mut()
-                .push((left_names.to_vec(), lrow.clone()));
-            let rres = self.scan_table_factor(&join.right, None, &[], None, params, ctes);
-            self.outer_scope.borrow_mut().pop();
-            let (rnames, rtypes, rrows) = rres?;
-            let rwidth = rnames.len();
-            if right_names.is_none() {
-                right_names = Some(rnames.clone());
-                right_types = Some(rtypes.clone());
-            }
-            let mut comb_names = left_names.to_vec();
-            comb_names.extend_from_slice(&rnames);
+            self.interrupt.tick()?;
+            let row = OuterRow {
+                names: left_names.to_vec(),
+                values: lrow.clone(),
+                types: left_types.to_vec(),
+            };
+            let rres = self.with_outer_row(&outer, row, || {
+                self.scan_table_factor(&join.right, None, &[], None, params, ctes)
+            });
+            let (_, _, rrows) = rres?;
             let mut matched = false;
             for rrow in rrows {
                 let mut comb = Vec::with_capacity(lwidth + rwidth);
                 comb.extend_from_slice(lrow);
                 comb.extend_from_slice(&rrow);
-                let ok = if let Some(cond) = &join.on {
+                let ok = if let Some(cond) = &on {
                     let env = RowEnv {
                         col_names: &comb_names,
                         values: &comb,
+                        types: &comb_types,
                         params,
                         active_branch: &self.branch,
+                        outer: &outer,
                     };
                     self.eval_expr_full(cond, &env, ctes)?.as_bool()? == Some(true)
                 } else {
@@ -5067,7 +5359,7 @@ impl Session {
                     out_rows.push(comb);
                 }
             }
-            if !matched && matches!(join.join_type, JoinType::Left | JoinType::Full) {
+            if !matched && join.join_type == JoinType::Left {
                 let mut comb = Vec::with_capacity(lwidth + rwidth);
                 comb.extend_from_slice(lrow);
                 comb.resize(lwidth + rwidth, Value::Null);
@@ -5075,26 +5367,7 @@ impl Session {
             }
         }
 
-        // If left side was empty, probe right side with NULL outer row to discover right column schema
-        if right_names.is_none() {
-            self.outer_scope
-                .borrow_mut()
-                .push((left_names.to_vec(), vec![Value::Null; lwidth]));
-            let rres = self.scan_table_factor(&join.right, None, &[], None, params, ctes);
-            self.outer_scope.borrow_mut().pop();
-            if let Ok((rn, rt, _)) = rres {
-                right_names = Some(rn);
-                right_types = Some(rt);
-            }
-        }
-
-        let mut final_names = left_names.to_vec();
-        let mut final_types = left_types.to_vec();
-        if let (Some(rn), Some(rt)) = (right_names, right_types) {
-            final_names.extend(rn);
-            final_types.extend(rt);
-        }
-        Ok((final_names, final_types, out_rows))
+        Ok((comb_names, comb_types, out_rows))
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -5111,35 +5384,34 @@ impl Session {
         Vec<DataType>,
         Vec<Vec<Value>>,
     )> {
+        if let Some((from, joins)) = tf.as_joins() {
+            return self.scan_from_and_joins(from, joins, params, ctes);
+        }
         match tf {
             TableFactor::GenerateSeries {
                 start,
                 stop,
                 step,
                 alias,
+                column,
                 ..
             } => {
-                let outer_snap = self.outer_scope.borrow().clone();
-                let (mut onames, mut ovals) = (Vec::new(), Vec::new());
-                for (on, ov) in outer_snap.iter().rev() {
-                    onames.extend_from_slice(on);
-                    ovals.extend_from_slice(ov);
-                }
+                let outer = self.outer();
                 let env = RowEnv {
-                    col_names: &onames,
-                    values: &ovals,
+                    col_names: &[],
+                    values: &[],
+                    types: &[],
                     params,
                     active_branch: &self.branch,
+                    outer: &outer,
                 };
-                let sv = self.eval_expr_full(start, &env, ctes)?;
-                let ev = self.eval_expr_full(stop, &env, ctes)?;
-                let col_name = alias.clone().unwrap_or_else(|| "generate_series".into());
-                let step = match step {
-                    Some(se) => Some(self.eval_expr_full(se, &env, ctes)?),
-                    None => None,
-                };
-                let (data_type, rows) = self.generate_series(sv, ev, step)?;
-                Ok((vec![(alias.clone(), col_name)], vec![data_type], rows))
+                let args: Vec<&Expr> = [Some(start), Some(stop), step.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                let (data_type, values) = self.generate_series(&args, &env, &[], ctes)?;
+                let rows = values.into_iter().map(|v| vec![v]).collect();
+                Ok((vec![series_name(alias, column)], vec![data_type], rows))
             }
             TableFactor::Unnest {
                 exprs,
@@ -5148,60 +5420,33 @@ impl Session {
                 col_aliases,
                 ..
             } => {
-                let outer_snap = self.outer_scope.borrow().clone();
-                let (mut onames, mut ovals) = (Vec::new(), Vec::new());
-                for (on, ov) in outer_snap.iter().rev() {
-                    onames.extend_from_slice(on);
-                    ovals.extend_from_slice(ov);
-                }
+                let outer = self.outer();
                 let env = RowEnv {
-                    col_names: &onames,
-                    values: &ovals,
+                    col_names: &[],
+                    values: &[],
+                    types: &[],
                     params,
                     active_branch: &self.branch,
+                    outer: &outer,
                 };
                 let mut arrays: Vec<Vec<Value>> = Vec::with_capacity(exprs.len());
                 let mut col_types: Vec<DataType> = Vec::with_capacity(exprs.len());
                 for e in exprs {
-                    let v = self.eval_expr_full(e, &env, ctes)?;
-                    match v {
-                        Value::Array(items) => {
-                            let inner_dt = items
-                                .iter()
-                                .find(|x| !x.is_null())
-                                .map(|x| x.data_type())
-                                .unwrap_or(DataType::Text);
-                            col_types.push(inner_dt);
-                            arrays.push(items);
-                        }
-                        Value::Null => {
-                            col_types.push(DataType::Text);
-                            arrays.push(Vec::new());
-                        }
-                        other => {
-                            col_types.push(other.data_type());
-                            arrays.push(vec![other]);
-                        }
-                    }
+                    let known = self.with_types(&[], &[], ctes, |env| static_type(e, env));
+                    let v =
+                        self.eval_expr_full(&*self.resolve_expr(e, &[], &[], ctes)?, &env, ctes)?;
+                    let items = unnest(v);
+                    let sample = || items.iter().find(|v| !v.is_null()).map(Value::data_type);
+                    let known = known.map(|t| match t {
+                        DataType::Array(inner) => *inner,
+                        t => t,
+                    });
+                    col_types.push(known.or_else(sample).unwrap_or(DataType::Text));
+                    arrays.push(items);
                 }
                 let max_len = arrays.iter().map(|a| a.len()).max().unwrap_or(0);
-                let mut names: Vec<(Option<String>, String)> = Vec::new();
-                for i in 0..exprs.len() {
-                    let cname = col_aliases.get(i).cloned().unwrap_or_else(|| {
-                        if exprs.len() == 1 {
-                            alias.clone().unwrap_or_else(|| "unnest".into())
-                        } else {
-                            format!("unnest{}", i + 1)
-                        }
-                    });
-                    names.push((alias.clone(), cname));
-                }
+                let names = unnest_names(exprs.len(), *with_ordinality, alias, col_aliases);
                 if *with_ordinality {
-                    let ord_name = col_aliases
-                        .get(exprs.len())
-                        .cloned()
-                        .unwrap_or_else(|| "ordinality".into());
-                    names.push((alias.clone(), ord_name));
                     col_types.push(DataType::Int8);
                 }
                 let mut rows = Vec::with_capacity(max_len);
@@ -5275,7 +5520,12 @@ impl Session {
                         snap,
                         read_set: &self.last_read_set,
                     });
-                let root_view: &dyn KvView = match (&self.tx, &time_snap, &tracking_snap) {
+                let before = self.overlay_before();
+                let tx_view = self.tx.as_ref().map(|tx| TxView {
+                    tx,
+                    overlay: before.as_deref().unwrap_or(&tx.overlay),
+                });
+                let root_view: &dyn KvView = match (&tx_view, &time_snap, &tracking_snap) {
                     (_, _, Some(tv)) => tv,
                     (_, Some(s), None) => &**s,
                     (Some(tx), None, None) => tx,
@@ -5341,33 +5591,31 @@ impl Session {
 
                 let tbl = resolve_table_in_search_path(&scoped_view, schema.as_deref(), name, &sp)?
                     .ok_or_else(|| SqlError::undefined_table(name))?;
+                let mut names = column_bindings(&tbl, &qual);
+                let mut types = column_types(&tbl);
+                let where_clause = match where_clause {
+                    Some(wc) => Some(self.resolve_condition(wc, "WHERE", &names, &types, ctes)?),
+                    None => None,
+                };
+                let where_clause = where_clause.as_deref();
                 // Bind outer-row column values (for correlated subqueries / LATERAL) into literals
                 // so `plan_table_scan` can use PK/secondary indexes instead of O(N*M) SeqScans.
-                let substituted_where = where_clause.and_then(|w| {
-                    let outer = self.outer_scope.borrow();
-                    if outer.is_empty() {
-                        None
-                    } else {
-                        Some(bind_outer_refs(w, &tbl, alias.as_deref(), &outer))
-                    }
+                let outer = self.outer();
+                let bind = |e: &Expr| bind_outer_refs(e, &tbl, alias.as_deref(), &outer);
+                let bound_where = where_clause.filter(|_| !outer.is_empty()).map(bind);
+                let bound_order_by: Option<Vec<OrderByExpr>> = (!outer.is_empty()).then(|| {
+                    let bind = |o: &OrderByExpr| OrderByExpr {
+                        expr: bind(&o.expr),
+                        ..o.clone()
+                    };
+                    order_by.iter().map(bind).collect()
                 });
-                let effective_where = substituted_where.as_ref().or(where_clause);
-                let bound_order_by: Option<Vec<OrderByExpr>> = {
-                    let outer = self.outer_scope.borrow();
-                    (!outer.is_empty()).then(|| {
-                        let bind = |o: &OrderByExpr| OrderByExpr {
-                            expr: bind_outer_refs(&o.expr, &tbl, alias.as_deref(), &outer),
-                            ..o.clone()
-                        };
-                        order_by.iter().map(bind).collect()
-                    })
-                };
                 let mut was_full_scan = false;
                 let scanned = scan_table_candidates(
                     &scoped_view,
                     &tbl,
                     alias.as_deref(),
-                    effective_where,
+                    bound_where.as_ref().or(where_clause),
                     bound_order_by.as_deref().unwrap_or(order_by),
                     limit_hint,
                     params,
@@ -5377,13 +5625,6 @@ impl Session {
                 if was_full_scan && self.is_tracking_reads() {
                     self.record_full_table_scan(&tbl.name);
                 }
-                let mut names: Vec<(Option<String>, String)> = tbl
-                    .columns
-                    .iter()
-                    .map(|c| (Some(qual.clone()), c.name.clone()))
-                    .collect();
-                let mut types: Vec<DataType> =
-                    tbl.columns.iter().map(|c| c.data_type.clone()).collect();
                 names.push((Some(qual.clone()), "ctid".into()));
                 types.push(DataType::Text);
                 let has_rowid = tbl.primary_key.is_empty();
@@ -5400,65 +5641,85 @@ impl Session {
         }
     }
 
+    /// The values of `generate_series(start, stop [, step])`, and their type.
     fn generate_series(
         &self,
-        start: Value,
-        stop: Value,
-        step: Option<Value>,
-    ) -> SqlResult<(DataType, Vec<Vec<Value>>)> {
+        args: &[&Expr],
+        env: &RowEnv<'_>,
+        types: &[DataType],
+        ctes: &CteMap,
+    ) -> SqlResult<(DataType, Vec<Value>)> {
         let bad = |message: &str| SqlError::Pg {
             code: "22023",
             message: message.into(),
         };
         let zero_step = || bad("step size cannot equal zero");
-        let mut rows = Vec::new();
-        let any_null =
-            start.is_null() || stop.is_null() || step.as_ref().is_some_and(Value::is_null);
-        if let (Value::Timestamp(start), Value::Timestamp(stop)) = (&start, &stop) {
-            let step = match step {
-                Some(Value::Interval(iv)) => iv,
-                Some(other) => PgInterval::new(0, 0, other.as_i64()?.unwrap_or(MICROS_PER_DAY)),
-                None => PgInterval::new(0, 1, 0),
+        let (vals, known) = self.with_types(env.col_names, types, ctes, |tenv| {
+            let known: Vec<_> = args.iter().map(|e| static_type(e, tenv)).collect();
+            let vals = args.iter().map(|e| self.eval_expr_full(e, env, ctes));
+            (vals.collect::<SqlResult<Vec<_>>>(), known)
+        });
+        let vals = vals?;
+        let known: Vec<_> = (known.into_iter().zip(&vals))
+            .map(|(t, v)| {
+                t.or_else(|| (!matches!(v, Value::Null | Value::Text(_))).then(|| v.data_type()))
+            })
+            .collect();
+        let data_type = series_type(&known);
+        let mut out = Vec::new();
+        if vals.iter().any(Value::is_null) {
+            return Ok((data_type, out));
+        }
+        let [start, stop, step @ ..] = &vals[..] else {
+            return Err(SqlError::Pg {
+                code: "42883",
+                message: "function generate_series() needs a start and a stop".into(),
+            });
+        };
+        let (start, stop) = (start.cast_to(&data_type)?, stop.cast_to(&data_type)?);
+        if let (Some(mut cur), Some(end)) = (start.as_timestamp_us(), stop.as_timestamp_us()) {
+            let step = match step.first() {
+                Some(v) => match v.cast_to(&DataType::Interval)? {
+                    Value::Interval(iv) => iv,
+                    _ => return Err(zero_step()),
+                },
+                None => {
+                    return Err(SqlError::Pg {
+                        code: "42883",
+                        message: "generate_series() of timestamps needs a step".into(),
+                    });
+                }
             };
             let dir = step.total_micros_for_cmp().signum();
             if dir == 0 {
                 return Err(zero_step());
             }
-            let mut cur = *start;
-            while !any_null && (if dir > 0 { cur <= *stop } else { cur >= *stop }) {
+            while if dir > 0 { cur <= end } else { cur >= end } {
                 self.interrupt.tick()?;
-                rows.push(vec![Value::Timestamp(cur)]);
+                out.push(match data_type {
+                    DataType::Timestamp => Value::LocalTimestamp(cur),
+                    _ => Value::Timestamp(cur),
+                });
                 cur = step.add_to_timestamp_us(cur)?;
             }
-            return Ok((DataType::Timestamptz, rows));
+            return Ok((data_type, out));
         }
-        let step = step.unwrap_or(Value::Int64(1));
-        let is_int = [&start, &stop, &step]
-            .iter()
-            .all(|v| !matches!(v, Value::Numeric(_) | Value::Float64(_)));
-        if any_null {
-            return Ok((
-                if is_int {
-                    DataType::Int8
-                } else {
-                    DataType::Numeric
-                },
-                rows,
-            ));
-        }
-        if is_int {
-            let int = |v: &Value| Ok::<_, SqlError>(v.as_i64()?.unwrap_or(0));
-            let (start, stop, step) = (int(&start)?, int(&stop)?, int(&step)?);
+        let one = Value::Int64(1);
+        let step = step.first().unwrap_or(&one).cast_to(&data_type)?;
+        if let (Value::Int64(start), Value::Int64(stop), Value::Int64(step)) =
+            (&start, &stop, &step)
+        {
+            let (start, stop, step) = (*start, *stop, *step);
             if step == 0 {
                 return Err(zero_step());
             }
             let mut next = Some(start);
             while let Some(cur) = next.filter(|c| if step > 0 { *c <= stop } else { *c >= stop }) {
                 self.interrupt.tick()?;
-                rows.push(vec![Value::Int64(cur)]);
+                out.push(Value::Int64(cur));
                 next = cur.checked_add(step);
             }
-            return Ok((DataType::Int8, rows));
+            return Ok((data_type, out));
         }
         let num = |v: &Value| Ok::<_, SqlError>(v.as_numeric()?.unwrap_or_else(PgNumeric::zero));
         let (mut cur, stop, step) = (num(&start)?, num(&stop)?, num(&step)?);
@@ -5471,10 +5732,10 @@ impl Session {
         let up = step > PgNumeric::zero();
         while if up { cur <= stop } else { cur >= stop } {
             self.interrupt.tick()?;
-            rows.push(vec![Value::Numeric(cur.clone())]);
+            out.push(Value::Numeric(cur.clone()));
             cur = cur.add(&step);
         }
-        Ok((DataType::Numeric, rows))
+        Ok((data_type, out))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5487,9 +5748,11 @@ impl Session {
         join_type: JoinType,
         on: Option<&Expr>,
         combined_names: &[(Option<String>, String)],
+        combined_types: &[DataType],
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<Vec<Vec<Value>>> {
+        let outer = self.outer();
         let mut out = Vec::new();
         let mut matched_right = vec![false; right_rows.len()];
 
@@ -5504,8 +5767,10 @@ impl Session {
                     let env = RowEnv {
                         col_names: combined_names,
                         values: &comb,
+                        types: combined_types,
                         params,
                         active_branch: &self.branch,
+                        outer: &outer,
                     };
                     self.eval_expr_full(cond, &env, ctes)?.as_bool()? == Some(true)
                 } else {
@@ -5541,6 +5806,7 @@ impl Session {
         match expr {
             Expr::Subquery(sq) => {
                 let qr = self.exec_subquery(sq, env, ctes)?;
+                check_columns(&qr, 1)?;
                 if qr.rows.len() > 1 {
                     return Err(SqlError::Pg {
                         code: "21000",
@@ -5565,81 +5831,46 @@ impl Session {
                 subquery,
                 negated,
             } => {
-                let v = self.eval_expr_full(expr, env, ctes)?;
+                // `(a, b) IN (SELECT ...)` compares several columns.
+                let wanted = match &**expr {
+                    Expr::Function { name, args, .. } if name == "__kvist_row" => args.as_slice(),
+                    e => std::slice::from_ref(e),
+                };
+                let wanted = (wanted.iter())
+                    .map(|e| self.eval_expr_full(e, env, ctes))
+                    .collect::<SqlResult<Vec<_>>>()?;
                 let qr = self.exec_subquery(subquery, env, ctes)?;
-                if v.is_null() && !qr.rows.is_empty() {
-                    return Ok(Value::Null);
+                check_columns(&qr, wanted.len())?;
+                if let ([v], false) = (&wanted[..], qr.rows.is_empty())
+                    && let Some(found) = self.probe_in_subquery(subquery.id, &qr.rows, v)
+                {
+                    return Ok(found.map_or(Value::Null, |f| Value::Bool(f != *negated)));
                 }
-                // Fast O(1) hash probe for uncorrelated `IN (SELECT ...)` subqueries!
-                let is_uncorrelated = self
-                    .subquery_cache
-                    .borrow()
-                    .get(&subquery.id)
-                    .is_some_and(|e| e.is_some());
-                if is_uncorrelated && !qr.rows.is_empty() {
-                    let cached_set = {
-                        let existing = self.in_subquery_cache.borrow().get(&subquery.id).cloned();
-                        if let Some(s) = existing {
-                            s
-                        } else {
-                            let keys = JoinKeys::new(
-                                qr.rows
-                                    .iter()
-                                    .filter_map(|r| r.first())
-                                    .filter(|x| !x.is_null()),
-                            );
-                            let mut set = HashSet::with_capacity(qr.rows.len());
-                            let mut saw_null = false;
-                            for r in &qr.rows {
-                                match r.first() {
-                                    Some(item) if !item.is_null() => {
-                                        set.insert(keys.key(item));
-                                    }
-                                    _ => saw_null = true,
-                                }
-                            }
-                            let arc = Arc::new((keys, set, saw_null));
-                            self.in_subquery_cache
-                                .borrow_mut()
-                                .insert(subquery.id, Arc::clone(&arc));
-                            arc
-                        }
-                    };
-                    let (ref keys, ref set, saw_null) = *cached_set;
-                    let probe_compatible = !v.is_null()
-                        && (set.is_empty()
-                            || qr
-                                .rows
-                                .iter()
-                                .find_map(|r| r.first().filter(|x| !x.is_null()))
-                                .is_some_and(|sample| {
-                                    std::mem::discriminant(sample) == std::mem::discriminant(&v)
-                                }));
-                    if probe_compatible {
-                        if set.contains(&keys.key(&v)) {
-                            return Ok(Value::Bool(!negated));
-                        }
-                        return Ok(if saw_null {
-                            Value::Null
-                        } else {
-                            Value::Bool(*negated)
-                        });
-                    }
-                }
-                let mut saw_null = false;
+                let mut unknown = false;
                 for r in &qr.rows {
-                    let item = r.first().cloned().unwrap_or(Value::Null);
-                    if item.is_null() {
-                        saw_null = true;
-                    } else if v.cmp_sql(&item) == Some(Ordering::Equal) {
-                        return Ok(Value::Bool(!negated));
+                    self.interrupt.tick()?;
+                    let mut equal = Some(true);
+                    for (v, item) in wanted.iter().zip(r) {
+                        let same = crate::eval::eval_binary(BinaryOp::Eq, v.clone(), item.clone())?;
+                        match same.as_bool()? {
+                            Some(true) => {}
+                            Some(false) => {
+                                equal = Some(false);
+                                break;
+                            }
+                            None => equal = None,
+                        }
+                    }
+                    match equal {
+                        Some(true) => return Ok(Value::Bool(!negated)),
+                        Some(false) => {}
+                        None => unknown = true,
                     }
                 }
-                if saw_null {
-                    Ok(Value::Null)
-                } else {
-                    Ok(Value::Bool(*negated))
-                }
+                Ok(match unknown {
+                    true => Value::Null,
+                    false => Value::Bool(*negated),
+                })
             }
             Expr::Case {
                 operand,
@@ -6036,13 +6267,8 @@ impl Session {
                         let val = match pending_entry {
                             Some(Some(v)) => v,
                             Some(None) => default_setting(&key).unwrap_or("").to_string(),
-                            None => self.settings.get(&key).cloned().unwrap_or_else(|| {
-                                match key.as_str() {
-                                    "server_version_num" => "170000".into(),
-                                    "server_encoding" => "UTF8".into(),
-                                    _ => String::new(),
-                                }
-                            }),
+                            None => (self.settings.get(&key).cloned())
+                                .unwrap_or_else(|| fixed_setting(&key).unwrap_or("").into()),
                         };
                         Ok(Value::Text(val))
                     }
@@ -6101,50 +6327,32 @@ impl Session {
                             .push((key, raw_opt, is_local));
                         Ok(Value::Text(returned))
                     }
-                    "pg_advisory_lock" => {
-                        let (is_two, key) = advisory_lock_key_from_vals(&vals)?;
-                        self.advisory_lock(is_two, key, false)?;
-                        Ok(Value::Text(String::new()))
-                    }
-                    "pg_try_advisory_lock" => {
-                        let (is_two, key) = advisory_lock_key_from_vals(&vals)?;
-                        Ok(Value::Bool(self.store.try_advisory_lock(
-                            self.session_id,
-                            &self.branch,
-                            &self.database,
-                            is_two,
-                            key,
-                        )))
-                    }
-                    "pg_advisory_unlock" => {
-                        let (is_two, key) = advisory_lock_key_from_vals(&vals)?;
-                        Ok(Value::Bool(self.store.advisory_unlock(
-                            self.session_id,
-                            &self.branch,
-                            &self.database,
-                            is_two,
-                            key,
-                        )))
-                    }
+
                     "pg_advisory_unlock_all" => {
-                        self.store.advisory_unlock_all(self.session_id);
+                        self.store.advisory_unlock_all(self.lock_owner);
                         Ok(Value::Text(String::new()))
                     }
-                    "pg_advisory_xact_lock" => {
-                        let (is_two, key) = advisory_lock_key_from_vals(&vals)?;
-                        self.advisory_lock(is_two, key, true)?;
-                        Ok(Value::Text(String::new()))
-                    }
-                    "pg_try_advisory_xact_lock" => {
-                        let (is_two, key) = advisory_lock_key_from_vals(&vals)?;
-                        let ok = self.store.try_advisory_lock_xact(
-                            self.session_id,
-                            &self.branch,
-                            &self.database,
-                            is_two,
-                            key,
-                        );
-                        Ok(Value::Bool(ok))
+                    "pg_advisory_unlock"
+                    | "pg_advisory_lock"
+                    | "pg_advisory_xact_lock"
+                    | "pg_try_advisory_lock"
+                    | "pg_try_advisory_xact_lock" => {
+                        let Some(key) = self.advisory_key(&vals)? else {
+                            return Ok(Value::Null);
+                        };
+                        let name = name.to_ascii_lowercase();
+                        let for_tx = name.contains("_xact_");
+                        let owner = self.lock_owner;
+                        Ok(match name.as_str() {
+                            "pg_advisory_unlock" => {
+                                Value::Bool(self.store.advisory_unlock(&key, owner))
+                            }
+                            "pg_advisory_lock" | "pg_advisory_xact_lock" => {
+                                self.locker().lock_advisory(&key, for_tx)?;
+                                Value::Text(String::new())
+                            }
+                            _ => Value::Bool(self.store.try_advisory_lock(&key, owner, for_tx)),
+                        })
                     }
                     _ => unreachable!(),
                 }
@@ -6248,15 +6456,7 @@ impl Session {
                 numeric_scale,
             } if contains_subquery(expr) => {
                 let v = self.eval_expr_full(expr, env, ctes)?;
-                let casted = v.cast_to(data_type)?;
-                if let Value::Numeric(ref n) = casted
-                    && (numeric_precision.is_some() || numeric_scale.is_some())
-                {
-                    return Ok(Value::Numeric(
-                        n.apply_precision_scale(*numeric_precision, *numeric_scale)?,
-                    ));
-                }
-                Ok(casted)
+                crate::eval::eval_cast(v, data_type, *numeric_precision, *numeric_scale)
             }
             Expr::InList {
                 expr,
@@ -6272,7 +6472,9 @@ impl Session {
                     let iv = self.eval_expr_full(item, env, ctes)?;
                     if iv.is_null() {
                         saw_null = true;
-                    } else if v.cmp_sql(&iv) == Some(Ordering::Equal) {
+                    } else if crate::eval::eval_binary(BinaryOp::Eq, v.clone(), iv)?.as_bool()?
+                        == Some(true)
+                    {
                         return Ok(Value::Bool(!negated));
                     }
                 }
@@ -6291,32 +6493,14 @@ impl Session {
                 let v = self.eval_expr_full(expr, env, ctes)?;
                 let lo = self.eval_expr_full(low, env, ctes)?;
                 let hi = self.eval_expr_full(high, env, ctes)?;
-                let ge = if v.is_null() || lo.is_null() {
-                    None
-                } else {
-                    v.cmp_sql(&lo).map(|o| o != Ordering::Less)
-                };
-                let le = if v.is_null() || hi.is_null() {
-                    None
-                } else {
-                    v.cmp_sql(&hi).map(|o| o != Ordering::Greater)
-                };
-                let inside = match (ge, le) {
-                    (Some(true), Some(true)) => Some(true),
-                    (Some(false), _) | (_, Some(false)) => Some(false),
-                    _ => None,
-                };
-                Ok(match inside {
-                    Some(b) => Value::Bool(if *negated { !b } else { b }),
-                    None => Value::Null,
-                })
+                crate::eval::eval_between(v, lo, hi, *negated)
             }
             Expr::ArrayLiteral(items) if items.iter().any(contains_subquery) => {
                 let mut vals = Vec::with_capacity(items.len());
                 for it in items {
                     vals.push(self.eval_expr_full(it, env, ctes)?);
                 }
-                Ok(Value::Array(vals))
+                Value::array(vals)
             }
             Expr::Subscript { expr, index }
                 if contains_subquery(expr) || contains_subquery(index) =>
@@ -6341,36 +6525,75 @@ impl Session {
             }
             Expr::Unary { op, expr } if contains_subquery(expr) => {
                 let v = self.eval_expr_full(expr, env, ctes)?;
-                match op {
-                    UnaryOp::Not => {
-                        Ok(v.as_bool()?.map(|b| Value::Bool(!b)).unwrap_or(Value::Null))
-                    }
-                    UnaryOp::Neg => match v {
-                        Value::Int64(i) => i
-                            .checked_neg()
-                            .map(Value::Int64)
-                            .ok_or_else(|| SqlError::out_of_range("bigint")),
-                        Value::Float64(f) => Ok(Value::Float64(-f)),
-                        Value::Numeric(n) => Ok(Value::Numeric(n.neg())),
-                        Value::Interval(iv) => Ok(Value::Interval(iv.neg())),
-                        _ => Ok(Value::Null),
-                    },
-                    UnaryOp::Plus => Ok(v),
-                }
+                crate::eval::eval_unary(*op, v)
             }
             _ => eval_expr(expr, env),
         }
     }
 
-    fn advisory_lock(&self, is_two_key: bool, key: i64, is_xact: bool) -> SqlResult<()> {
-        let keep_waiting = self.interrupt.while_waiting();
-        let lock = (
-            self.branch.as_str(),
-            self.database.as_str(),
-            is_two_key,
+    /// Look `v` up in the rows of an `IN` subquery that has one column and only runs once. The inner
+    /// `None` is `NULL`, and the outer one says that all rows have to be compared one by one.
+    fn probe_in_subquery(
+        &self,
+        id: QueryId,
+        rows: &[Vec<Value>],
+        v: &Value,
+    ) -> Option<Option<bool>> {
+        if !(self.subquery_cache.borrow().get(&id)).is_some_and(Option::is_some) {
+            return None;
+        }
+        if v.is_null() {
+            return Some(None);
+        }
+        let cached = self.in_subquery_cache.borrow().get(&id).cloned();
+        let entry = cached.unwrap_or_else(|| {
+            let known = || rows.iter().map(|r| &r[0]).filter(|x| !x.is_null());
+            let keys = JoinKeys::new(known());
+            let set: HashSet<_> = known().map(|x| keys.key(x)).collect();
+            // Values of other types are equal by rules that hashes do not know.
+            let kind = known().next().map(std::mem::discriminant);
+            let entry = Arc::new(InSubqueryEntry {
+                kind: kind.filter(|k| known().all(|x| std::mem::discriminant(x) == *k)),
+                has_null: known().count() < rows.len(),
+                keys,
+                set,
+            });
+            (self.in_subquery_cache.borrow_mut()).insert(id, Arc::clone(&entry));
+            entry
+        });
+        if entry.set.is_empty() {
+            return Some(None);
+        }
+        if entry.kind != Some(std::mem::discriminant(v)) {
+            return None;
+        }
+        Some(match entry.set.contains(&entry.keys.key(v)) {
+            true => Some(true),
+            false if entry.has_null => None,
+            false => Some(false),
+        })
+    }
+
+    /// `None` if an argument is NULL.
+    fn advisory_key(&self, args: &[Value]) -> SqlResult<Option<AdvisoryKey>> {
+        let mut parts = Vec::new();
+        for arg in args {
+            match arg.as_i64()? {
+                Some(n) => parts.push(n),
+                None => return Ok(None),
+            }
+        }
+        let key = match parts[..] {
+            [key] => key,
+            [a, b] => (i64::from(a as i32) << 32) | i64::from(b as u32),
+            _ => return Err(SqlError::internal("wrong number of advisory lock keys")),
+        };
+        Ok(Some(AdvisoryKey {
+            branch_id: self.branch_id.unwrap_or(0),
+            database: self.database.to_ascii_lowercase(),
+            is_pair: parts.len() == 2,
             key,
-        );
-        (self.store).advisory_lock(self.session_id, lock, is_xact, keep_waiting)
+        }))
     }
 
     fn eval_kvist_session_fn(
@@ -6493,7 +6716,6 @@ impl Session {
         sel: &SelectStmt,
         group_by: &[Expr],
         bindings: &[(Option<String>, String)],
-        order_by: &[OrderByExpr],
         ctes: &CteMap,
     ) -> SqlResult<()> {
         let mut grouping = Grouping::new(group_by, bindings);
@@ -6513,7 +6735,7 @@ impl Session {
         if let Some(h) = &sel.having {
             grouping.check(h)?;
         }
-        grouping.check_output(&sel.projection, order_by)
+        grouping.check_output(&sel.projection)
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -6526,7 +6748,8 @@ impl Session {
         rows: &[Vec<Value>],
         params: &[Value],
         ctes: &CteMap,
-    ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>, Vec<Vec<Value>>)> {
+    ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
+        let outer = self.outer();
         // Collect all aggregate call expressions referenced in projection & HAVING
         let mut agg_exprs: Vec<Expr> = Vec::new();
         for item in &sel.projection {
@@ -6609,13 +6832,13 @@ impl Session {
                     });
                     for (st, ac) in entry.1.iter_mut().zip(ca.iter()) {
                         match ac {
-                            None => st.update(&Value::Int64(1)),
+                            None => st.update(&Value::Int64(1))?,
                             Some(ce) => {
                                 if let Some(n) = ce.eval_i64(r) {
-                                    st.update(&Value::Int64(n));
+                                    st.update(&Value::Int64(n))?;
                                 } else {
                                     let av = ce.eval_val(r)?;
-                                    st.update(&av);
+                                    st.update(&av)?;
                                 }
                             }
                         }
@@ -6629,8 +6852,10 @@ impl Session {
                 let env = RowEnv {
                     col_names: col_bindings,
                     values: r,
+                    types: col_types,
                     params,
                     active_branch: &self.branch,
+                    outer: &outer,
                 };
                 let mut gvals = Vec::with_capacity(group_by.len());
                 for ge in group_by {
@@ -6652,8 +6877,10 @@ impl Session {
                 let sample_env = RowEnv {
                     col_names: col_bindings,
                     values: &sample_row,
+                    types: col_types,
                     params,
                     active_branch: &self.branch,
+                    outer: &outer,
                 };
                 let mut states = Vec::with_capacity(agg_exprs.len());
                 for ae in &agg_exprs {
@@ -6677,8 +6904,10 @@ impl Session {
                                 let env = RowEnv {
                                     col_names: col_bindings,
                                     values: &rows[ri],
+                                    types: col_types,
                                     params,
                                     active_branch: &self.branch,
+                                    outer: &outer,
                                 };
                                 let mut ks = Vec::with_capacity(order_by.len());
                                 for ob in order_by {
@@ -6707,8 +6936,10 @@ impl Session {
                             let env = RowEnv {
                                 col_names: col_bindings,
                                 values: &rows[ri],
+                                types: col_types,
                                 params,
                                 active_branch: &self.branch,
+                                outer: &outer,
                             };
                             if let Some(fexpr) = filter
                                 && self.eval_expr_full(fexpr, &env, ctes)?.as_bool()? != Some(true)
@@ -6720,12 +6951,12 @@ impl Session {
                             {
                                 let kv = self.eval_expr_full(&args[0], &env, ctes)?;
                                 let vv = self.eval_expr_full(&args[1], &env, ctes)?;
-                                st.update_pair(&kv, &vv);
+                                st.update_pair(&kv, &vv)?;
                             } else if matches!(args.first(), Some(Expr::Wildcard) | None) {
-                                st.update(&Value::Int64(1));
+                                st.update(&Value::Int64(1))?;
                             } else {
                                 let av = self.eval_expr_full(&args[0], &env, ctes)?;
-                                st.update(&av);
+                                st.update(&av)?;
                             }
                         }
                     }
@@ -6750,110 +6981,70 @@ impl Session {
             group_order.push(gkey);
         }
 
-        let mut out_rows = Vec::with_capacity(group_order.len());
-        let mut group_samples = Vec::with_capacity(group_order.len());
-        let mut out_cols: Option<Vec<ColumnInfo>> = None;
-
+        // The first row of each group, followed by its aggregates.
+        let mut ext_names = col_bindings.to_vec();
+        let mut ext_types = col_types.to_vec();
+        for (i, agg) in agg_exprs.iter().enumerate() {
+            let known = self.with_types(col_bindings, col_types, ctes, |env| static_type(agg, env));
+            ext_names.push((None, placeholder("agg", i)));
+            ext_types.push(known.unwrap_or(DataType::Text));
+        }
+        let having = sel
+            .having
+            .as_ref()
+            .map(|h| rewrite_aggregates(h, &agg_exprs));
+        let mut ext_rows = Vec::with_capacity(group_order.len());
         for gkey in group_order {
-            let (sample_row, states) = groups.remove(&gkey).unwrap();
-            let agg_results: Vec<Value> = states.into_iter().map(|s| s.finalize()).collect();
-
-            // Build augmented RowEnv containing both sample row cols + `__agg_<i>` placeholders
-            let mut ext_names = col_bindings.to_vec();
-            let mut ext_vals = sample_row.clone();
-            for (i, val) in agg_results.into_iter().enumerate() {
-                ext_names.push((None, format!("__agg_{i}")));
-                ext_vals.push(val);
+            let Some((mut row, states)) = groups.remove(&gkey) else {
+                continue;
+            };
+            for state in states {
+                row.push(state.finalize()?);
             }
             let env = RowEnv {
                 col_names: &ext_names,
-                values: &ext_vals,
+                values: &row,
+                types: &ext_types,
                 params,
                 active_branch: &self.branch,
+                outer: &outer,
             };
-
-            if let Some(h) = &sel.having {
-                let rewritten = rewrite_aggregates(h, &agg_exprs);
-                if self.eval_expr_full(&rewritten, &env, ctes)?.as_bool()? != Some(true) {
-                    continue;
-                }
+            if let Some(h) = &having
+                && self.eval_expr_full(h, &env, ctes)?.as_bool()? != Some(true)
+            {
+                continue;
             }
-
-            let mut proj_row = Vec::new();
-            let mut cols_meta = Vec::new();
-            for (p_idx, item) in sel.projection.iter().enumerate() {
-                match item {
-                    SelectItem::Wildcard => {
-                        for i in star_columns(col_bindings) {
-                            cols_meta.push(ColumnInfo {
-                                name: col_bindings[i].1.clone(),
-                                data_type: col_types[i].clone(),
-                            });
-                            proj_row.push(ext_vals[i].clone());
-                        }
-                    }
-                    SelectItem::QualifiedWildcard(q) => {
-                        for (i, (tbl, cname)) in col_bindings.iter().enumerate() {
-                            if cname == "ctid" {
-                                continue;
-                            }
-                            if tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q)) {
-                                cols_meta.push(ColumnInfo {
-                                    name: cname.clone(),
-                                    data_type: col_types[i].clone(),
-                                });
-                                proj_row.push(ext_vals[i].clone());
-                            }
-                        }
-                    }
-                    SelectItem::Expr { expr, alias } => {
-                        let rewritten = rewrite_aggregates(expr, &agg_exprs);
-                        let v = coerce_coalesce_json(
-                            expr,
-                            self.eval_expr_full(&rewritten, &env, ctes)?,
-                            col_bindings,
-                            col_types,
-                        )?;
-                        let cname = alias
-                            .clone()
-                            .unwrap_or_else(|| default_expr_name(expr, p_idx));
-                        cols_meta.push(ColumnInfo {
-                            name: cname,
-                            data_type: infer_expr_type(expr, &v, col_bindings, col_types),
-                        });
-                        proj_row.push(v);
-                    }
-                }
+            ext_rows.push(row);
+        }
+        let unknown: Vec<usize> = (agg_exprs.iter().enumerate())
+            .filter(|(_, agg)| {
+                self.with_types(col_bindings, col_types, ctes, |env| static_type(agg, env))
+                    .is_none()
+            })
+            .map(|(i, _)| col_bindings.len() + i)
+            .collect();
+        for i in unknown {
+            if let Some(v) = ext_rows.iter().map(|r| &r[i]).find(|v| !v.is_null()) {
+                ext_types[i] = v.data_type();
             }
-            if out_cols.is_none() {
-                out_cols = Some(cols_meta);
-            }
-            out_rows.push(proj_row);
-            group_samples.push(sample_row);
         }
 
-        let final_cols = out_cols.unwrap_or_else(|| {
-            sel.projection
-                .iter()
-                .enumerate()
-                .map(|(i, item)| match item {
-                    SelectItem::Expr { expr, alias } => ColumnInfo {
-                        name: alias.clone().unwrap_or_else(|| default_expr_name(expr, i)),
-                        data_type: DataType::Text,
-                    },
-                    _ => ColumnInfo {
-                        name: format!("col{i}"),
-                        data_type: DataType::Text,
-                    },
-                })
-                .collect()
-        });
-        Ok((final_cols, out_rows, group_samples))
+        let items: Vec<SelectItem> = (sel.projection.iter())
+            .map(|item| match item {
+                SelectItem::Expr { expr, alias } => SelectItem::Expr {
+                    expr: rewrite_aggregates(expr, &agg_exprs),
+                    alias: (alias.clone()).or_else(|| Some(default_expr_name(expr))),
+                },
+                other => other.clone(),
+            })
+            .collect();
+        self.project_items(&items, &ext_names, &ext_types, &ext_rows, params, ctes)
     }
 
-    fn exec_window_projection(
+    /// Compute a select list, with its window functions.
+    fn project_items(
         &self,
-        sel: &SelectStmt,
+        items: &[SelectItem],
         col_bindings: &[(Option<String>, String)],
         col_types: &[DataType],
         rows: &[Vec<Value>],
@@ -6862,36 +7053,35 @@ impl Session {
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
         // Precompute each window function expression across all rows!
         let mut win_exprs: Vec<Expr> = Vec::new();
-        for item in &sel.projection {
+        for item in items {
             if let SelectItem::Expr { expr, .. } = item {
                 collect_windows(expr, &mut win_exprs);
             }
         }
+        if win_exprs.is_empty() {
+            return self.project_rows(items, col_bindings, col_types, rows, params, ctes);
+        }
 
         let win_columns = (win_exprs.iter())
-            .map(|w| self.eval_window(w, col_bindings, rows, params))
+            .map(|w| self.eval_window(w, col_bindings, col_types, rows, params, ctes))
             .collect::<SqlResult<Vec<_>>>()?;
 
         // Now project using `__win_<i>` placeholders
         let mut ext_names = col_bindings.to_vec();
         let mut ext_types = col_types.to_vec();
         for (i, wcol) in win_columns.iter().enumerate() {
-            ext_names.push((None, format!("__win_{i}")));
-            let sample = wcol.iter().find(|v| !v.is_null()).unwrap_or(&Value::Null);
-            ext_types.push(infer_expr_type(
-                &win_exprs[i],
-                sample,
-                col_bindings,
-                col_types,
-            ));
+            ext_names.push((None, placeholder("win", i)));
+            let known = self.with_types(col_bindings, col_types, ctes, |env| {
+                static_type(&win_exprs[i], env)
+            });
+            let sample = || wcol.iter().find(|v| !v.is_null()).map(Value::data_type);
+            ext_types.push(known.or_else(sample).unwrap_or(DataType::Text));
         }
-        let rewritten_proj: Vec<SelectItem> = sel
-            .projection
-            .iter()
+        let rewritten_proj: Vec<SelectItem> = (items.iter())
             .map(|it| match it {
                 SelectItem::Expr { expr, alias } => SelectItem::Expr {
                     expr: rewrite_windows(expr, &win_exprs),
-                    alias: alias.clone().or_else(|| Some(default_expr_name(expr, 0))),
+                    alias: alias.clone().or_else(|| Some(default_expr_name(expr))),
                 },
                 other => other.clone(),
             })
@@ -6928,123 +7118,72 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
         let star = star_columns(col_bindings);
-        let mut out_cols = Vec::new();
-        for (p_idx, item) in projection.iter().enumerate() {
-            match item {
-                SelectItem::Wildcard => {
-                    for &i in &star {
-                        out_cols.push(ColumnInfo {
-                            name: col_bindings[i].1.clone(),
-                            data_type: col_types[i].clone(),
-                        });
-                    }
-                }
-                SelectItem::QualifiedWildcard(q) => {
-                    for (i, (tbl, cname)) in col_bindings.iter().enumerate() {
-                        if cname == "ctid" {
-                            continue;
-                        }
-                        if tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q)) {
-                            out_cols.push(ColumnInfo {
-                                name: cname.clone(),
-                                data_type: col_types[i].clone(),
-                            });
-                        }
-                    }
-                }
-                SelectItem::Expr { expr, alias } => {
-                    let cname = alias
-                        .clone()
-                        .unwrap_or_else(|| default_expr_name(expr, p_idx));
-                    let dt = infer_expr_type(expr, &Value::Null, col_bindings, col_types);
-                    out_cols.push(ColumnInfo {
-                        name: cname,
-                        data_type: dt,
-                    });
-                }
+        let out_cols = self.select_columns(projection, col_bindings, col_types, ctes);
+
+        // `SELECT id, unnest(a), generate_series(1, 3)`: expand each row, then compute the rest.
+        let mut calls = Vec::new();
+        for item in projection {
+            if let SelectItem::Expr { expr, .. } = item {
+                collect_srfs(expr, &mut calls);
             }
         }
-
-        let has_targetlist_srf = projection
-            .iter()
-            .any(|it| matches!(it, SelectItem::Expr { expr, .. } if contains_targetlist_srf(expr)));
-
-        let outer_snap = self.outer_scope.borrow().clone();
-        let aug_names: Vec<(Option<String>, String)> = if outer_snap.is_empty() {
-            Vec::new()
-        } else {
-            let mut n = col_bindings.to_vec();
-            for (on, _) in outer_snap.iter().rev() {
-                n.extend_from_slice(on);
+        if !calls.is_empty() {
+            let mut ext_names = col_bindings.to_vec();
+            let mut ext_types = col_types.to_vec();
+            for (i, call) in calls.iter().enumerate() {
+                let known =
+                    self.with_types(col_bindings, col_types, ctes, |env| static_type(call, env));
+                ext_names.push((None, placeholder("srf", i)));
+                ext_types.push(known.unwrap_or(DataType::Text));
             }
-            n
-        };
-        let mut out_rows = Vec::with_capacity(rows.len());
-        let mut aug_vals: Vec<Value> = Vec::new();
-        for r in rows {
-            let env = if outer_snap.is_empty() {
-                RowEnv {
+            let outer = self.outer();
+            let mut ext_rows = Vec::new();
+            for r in rows {
+                let env = RowEnv {
                     col_names: col_bindings,
                     values: r,
+                    types: col_types,
                     params,
                     active_branch: &self.branch,
+                    outer: &outer,
+                };
+                let lists = (calls.iter())
+                    .map(|call| self.eval_srf(call, &env, col_types, ctes))
+                    .collect::<SqlResult<Vec<_>>>()?;
+                for i in 0..lists.iter().map(Vec::len).max().unwrap_or(0) {
+                    self.interrupt.tick()?;
+                    let mut row = r.clone();
+                    row.extend(
+                        lists
+                            .iter()
+                            .map(|l| l.get(i).cloned().unwrap_or(Value::Null)),
+                    );
+                    ext_rows.push(row);
                 }
-            } else {
-                aug_vals.clear();
-                aug_vals.extend_from_slice(r);
-                for (_, ov) in outer_snap.iter().rev() {
-                    aug_vals.extend_from_slice(ov);
-                }
-                RowEnv {
-                    col_names: &aug_names,
-                    values: &aug_vals,
-                    params,
-                    active_branch: &self.branch,
-                }
-            };
-            if has_targetlist_srf {
-                // PostgreSQL targetlist SRF expansion: `SELECT col, unnest(arr1), generate_subscripts(arr1, 1) + 1 FROM t`
-                let mut col_vals: Vec<Result<Vec<Value>, Value>> =
-                    Vec::with_capacity(out_cols.len());
-                let mut max_expand = 0usize;
-                for item in projection {
-                    match item {
-                        SelectItem::Wildcard => {
-                            col_vals.extend(star.iter().map(|&i| Err(r[i].clone())));
-                        }
-                        SelectItem::QualifiedWildcard(q) => {
-                            for (i, (tbl, cname)) in col_bindings.iter().enumerate() {
-                                if cname != "ctid"
-                                    && tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q))
-                                {
-                                    col_vals.push(Err(r[i].clone()));
-                                }
-                            }
-                        }
-                        SelectItem::Expr { expr, .. } if contains_targetlist_srf(expr) => {
-                            let items = self.eval_targetlist_srf_expr(expr, &env, ctes)?;
-                            max_expand = max_expand.max(items.len());
-                            col_vals.push(Ok(items));
-                        }
-                        SelectItem::Expr { expr, .. } => {
-                            col_vals.push(Err(self.eval_expr_full(expr, &env, ctes)?));
-                        }
-                    }
-                }
-                for e_i in 0..max_expand {
-                    let mut prow = Vec::with_capacity(col_vals.len());
-                    for cv in &col_vals {
-                        match cv {
-                            Ok(items) => {
-                                prow.push(items.get(e_i).cloned().unwrap_or(Value::Null));
-                            }
-                            Err(scalar) => prow.push(scalar.clone()),
-                        }
-                    }
-                    out_rows.push(prow);
-                }
-                continue;
             }
+            let items: Vec<SelectItem> = (projection.iter())
+                .map(|item| match item {
+                    SelectItem::Expr { expr, alias } => SelectItem::Expr {
+                        expr: rewrite_srfs(expr, &calls),
+                        alias: (alias.clone()).or_else(|| Some(default_expr_name(expr))),
+                    },
+                    other => other.clone(),
+                })
+                .collect();
+            return self.project_rows(&items, &ext_names, &ext_types, &ext_rows, params, ctes);
+        }
+
+        let outer = self.outer();
+        let mut out_rows = Vec::with_capacity(rows.len());
+        for r in rows {
+            let env = RowEnv {
+                col_names: col_bindings,
+                values: r,
+                types: col_types,
+                params,
+                active_branch: &self.branch,
+                outer: &outer,
+            };
             let mut prow = Vec::with_capacity(out_cols.len());
             for item in projection {
                 match item {
@@ -7061,150 +7200,40 @@ impl Session {
                         }
                     }
                     SelectItem::Expr { expr, .. } => {
-                        let v = coerce_coalesce_json(
-                            expr,
-                            self.eval_expr_full(expr, &env, ctes)?,
-                            col_bindings,
-                            col_types,
-                        )?;
-                        prow.push(v);
+                        prow.push(self.eval_expr_full(expr, &env, ctes)?);
                     }
                 }
             }
             out_rows.push(prow);
         }
 
-        // Refine column types from actual output rows:
-        // - replace placeholder Text with first non-null runtime type
-        // - widen Int2/Int4 to Int8 if any computed row overflows i32 (e.g. `2147483647 + 1`)
-        for (ci, col) in out_cols.iter_mut().enumerate() {
-            if col.data_type == DataType::Text
-                && let Some(v) = out_rows.iter().find_map(|r| {
-                    let val = r.get(ci)?;
-                    if val.is_null() { None } else { Some(val) }
-                })
-            {
-                col.data_type = v.data_type();
-            } else if matches!(col.data_type, DataType::Int2 | DataType::Int4)
-                && out_rows.iter().any(
-                    |r| matches!(r.get(ci), Some(Value::Int64(n)) if i32::try_from(*n).is_err()),
-                )
-            {
-                col.data_type = DataType::Int8;
-            }
-        }
-
+        let out_cols = settle_types(out_cols, &mut out_rows);
         Ok((out_cols, out_rows))
     }
 
-    fn eval_targetlist_srf_expr(
+    /// The values of a set-returning function for one row.
+    fn eval_srf(
         &self,
-        expr: &Expr,
+        call: &Expr,
         env: &RowEnv<'_>,
+        types: &[DataType],
         ctes: &CteMap,
     ) -> SqlResult<Vec<Value>> {
-        match expr {
-            Expr::Function { name, args, .. }
-                if name.eq_ignore_ascii_case("unnest") && !args.is_empty() =>
-            {
-                match self.eval_expr_full(&args[0], env, ctes)? {
-                    Value::Array(v) => Ok(v),
-                    Value::Null => Ok(Vec::new()),
-                    other => Ok(vec![other]),
+        match call {
+            Expr::Function { name, args, .. } if name.eq_ignore_ascii_case("generate_series") => {
+                let args: Vec<&Expr> = args.iter().collect();
+                Ok(self.generate_series(&args, env, types, ctes)?.1)
+            }
+            Expr::Function { name, args, .. } if name.eq_ignore_ascii_case("unnest") => {
+                match &args[..] {
+                    [array] => Ok(unnest(self.eval_expr_full(array, env, ctes)?)),
+                    _ => Err(SqlError::Pg {
+                        code: "42883",
+                        message: "unnest() takes one array here".into(),
+                    }),
                 }
             }
-            Expr::Function { name, .. } if name.eq_ignore_ascii_case("generate_subscripts") => {
-                match self.eval_expr_full(expr, env, ctes)? {
-                    Value::Array(v) => Ok(v),
-                    Value::Null => Ok(Vec::new()),
-                    other => Ok(vec![other]),
-                }
-            }
-            Expr::Subscript { expr: arr_e, index } if contains_targetlist_srf(index) => {
-                let arr_val = self.eval_expr_full(arr_e, env, ctes)?;
-                let subs = self.eval_targetlist_srf_expr(index, env, ctes)?;
-                let zero_based = crate::eval::is_pg_zero_based_vector_expr(Some(arr_e));
-                match arr_val {
-                    Value::Array(arr) => Ok(subs
-                        .into_iter()
-                        .map(|s| {
-                            s.as_i64()
-                                .ok()
-                                .flatten()
-                                .and_then(|i| {
-                                    let idx = if zero_based { i } else { i - 1 };
-                                    if idx >= 0 {
-                                        arr.get(idx as usize).cloned()
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .unwrap_or(Value::Null)
-                        })
-                        .collect()),
-                    Value::Null => Ok(vec![Value::Null; subs.len()]),
-                    _ => Ok(Vec::new()),
-                }
-            }
-            Expr::Binary { left, op, right } => {
-                let left_srf = contains_targetlist_srf(left);
-                let right_srf = contains_targetlist_srf(right);
-                let (lvals, rvals) = match (left_srf, right_srf) {
-                    (true, true) => (
-                        self.eval_targetlist_srf_expr(left, env, ctes)?,
-                        self.eval_targetlist_srf_expr(right, env, ctes)?,
-                    ),
-                    (true, false) => {
-                        let lv = self.eval_targetlist_srf_expr(left, env, ctes)?;
-                        let rv = self.eval_expr_full(right, env, ctes)?;
-                        let n = lv.len();
-                        (lv, vec![rv; n])
-                    }
-                    (false, true) => {
-                        let lv = self.eval_expr_full(left, env, ctes)?;
-                        let rv = self.eval_targetlist_srf_expr(right, env, ctes)?;
-                        let n = rv.len();
-                        (vec![lv; n], rv)
-                    }
-                    (false, false) => {
-                        return Ok(vec![self.eval_expr_full(expr, env, ctes)?]);
-                    }
-                };
-                let n = lvals.len().max(rvals.len());
-                let mut out = Vec::with_capacity(n);
-                for i in 0..n {
-                    let l = lvals.get(i).cloned().unwrap_or(Value::Null);
-                    let r = rvals.get(i).cloned().unwrap_or(Value::Null);
-                    let bin = Expr::Binary {
-                        left: Box::new(Expr::Literal(l)),
-                        op: *op,
-                        right: Box::new(Expr::Literal(r)),
-                    };
-                    out.push(self.eval_expr_full(&bin, env, ctes)?);
-                }
-                Ok(out)
-            }
-            Expr::Cast {
-                expr: inner,
-                data_type,
-                numeric_precision,
-                numeric_scale,
-            } if contains_targetlist_srf(inner) => {
-                let items = self.eval_targetlist_srf_expr(inner, env, ctes)?;
-                items
-                    .into_iter()
-                    .map(|v| {
-                        let c = Expr::Cast {
-                            expr: Box::new(Expr::Literal(v)),
-                            data_type: data_type.clone(),
-                            numeric_precision: *numeric_precision,
-                            numeric_scale: *numeric_scale,
-                        };
-                        self.eval_expr_full(&c, env, ctes)
-                    })
-                    .collect()
-            }
-            _ => Ok(vec![self.eval_expr_full(expr, env, ctes)?]),
+            _ => Ok(unnest(self.eval_expr_full(call, env, ctes)?)),
         }
     }
 
@@ -7270,6 +7299,10 @@ fn scan_table_candidates(
             let (val, true) = key_bound(eval_expr(&pk_expr, &env)?, &pk_col.data_type)? else {
                 return Ok(Vec::new());
             };
+            if val.has_other_keys() {
+                *was_full_scan = true;
+                return all_rows(view, schema);
+            }
             let rk = encode_row_key(schema.id, &[val]);
             if let Some(rv) = view.kv_get(&rk)? {
                 Ok(vec![(rk, decode_row(&rv)?)])
@@ -7289,6 +7322,10 @@ fn scan_table_candidates(
             let (val, true) = key_bound(eval_expr(&key_expr, &env)?, &col.data_type)? else {
                 return Ok(Vec::new());
             };
+            if val.has_other_keys() {
+                *was_full_scan = true;
+                return all_rows(view, schema);
+            }
             let pref = encode_index_lookup_prefix(schema.id, index_id, &[val]);
             let hits = view.kv_scan_prefix(&pref)?;
             let mut out = Vec::with_capacity(hits.len());
@@ -7599,6 +7636,8 @@ impl NearestRows<'_> {
             values: row,
             params: self.params,
             active_branch: self.branch,
+            outer: &[],
+            types: &[],
         };
         Ok(eval_expr(filter, &env)?.as_bool()? == Some(true))
     }
@@ -7608,6 +7647,10 @@ impl NearestRows<'_> {
 /// column cannot hold the exact value (e.g. `int_col < 1.5`); the result is then rounded down.
 fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
     match (v, dt) {
+        // NaN is greater than all numbers.
+        (Value::Float64(f), DataType::Int2 | DataType::Int4 | DataType::Int8) if f.is_nan() => {
+            Ok((Value::Int64(i64::MAX), false))
+        }
         (Value::Float64(f), DataType::Int2 | DataType::Int4 | DataType::Int8) => {
             let down = f.floor();
             let i = down as i64;
@@ -7623,7 +7666,7 @@ fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
         }
         // Out-of-range integers simply match nothing.
         (v, DataType::Int2 | DataType::Int4) => Ok((v.cast_to(&DataType::Int8)?, true)),
-        (Value::Timestamp(us), DataType::Date) => {
+        (Value::Timestamp(us) | Value::LocalTimestamp(us), DataType::Date) => {
             let exact = us.rem_euclid(86_400_000_000) == 0;
             Ok((Value::Timestamp(us).cast_to(dt)?, exact))
         }
@@ -7668,8 +7711,10 @@ fn check_exprs(
     let env = RowEnv {
         col_names: &names,
         values: row,
+        types: &[],
         params,
         active_branch: branch,
+        outer: &[],
     };
     for (i, chk) in checks.iter().enumerate() {
         if eval_expr(chk, &env)?.as_bool()? == Some(false) {
@@ -7768,9 +7813,14 @@ fn check_width(columns: usize, values: usize) -> SqlResult<()> {
     if columns == values {
         return Ok(());
     }
-    Err(SqlError::syntax(format!(
-        "INSERT has {columns} target columns but {values} expressions"
-    )))
+    Err(SqlError::syntax(match columns < values {
+        true => "INSERT has more expressions than target columns",
+        false => "INSERT has more target columns than expressions",
+    }))
+}
+
+fn has_subquery(items: &[SelectItem]) -> bool {
+    (items.iter()).any(|i| matches!(i, SelectItem::Expr { expr, .. } if contains_subquery(expr)))
 }
 
 fn affected_rows(tag: &str, n: u64) -> QueryResult {
@@ -7782,7 +7832,12 @@ fn affected_rows(tag: &str, n: u64) -> QueryResult {
 /// Rows a statement writes to: the row key, and the values of the columns in `names`.
 struct Targets {
     names: Vec<(Option<String>, String)>,
+    types: Vec<DataType>,
     rows: Vec<(Vec<u8>, Vec<Value>)>,
+}
+
+fn column_types(schema: &TableSchema) -> Vec<DataType> {
+    schema.columns.iter().map(|c| c.data_type.clone()).collect()
 }
 
 fn column_bindings(schema: &TableSchema, qualifier: &str) -> Vec<(Option<String>, String)> {
@@ -7822,18 +7877,6 @@ fn rowid_of_ctid(ctid: &Value) -> Option<u64> {
     s.strip_prefix("(0,")?.strip_suffix(')')?.parse().ok()
 }
 
-fn advisory_lock_key_from_vals(vals: &[Value]) -> SqlResult<(bool, i64)> {
-    if vals.len() >= 2 {
-        let k1 = vals[0].as_i64()?.unwrap_or(0) as i32;
-        let k2 = vals[1].as_i64()?.unwrap_or(0) as i32;
-        Ok((true, ((k1 as i64) << 32) | (k2 as u32 as i64)))
-    } else if let Some(v0) = vals.first() {
-        Ok((false, v0.as_i64()?.unwrap_or(0)))
-    } else {
-        Ok((false, 0))
-    }
-}
-
 fn set_expr_references_table(se: &SetExpr, target: &str) -> bool {
     match se {
         SetExpr::Select(sel) => {
@@ -7871,15 +7914,6 @@ pub(crate) fn coerce_column_value(val: Value, col: &ColumnDef) -> SqlResult<Valu
         return Ok(Value::Null);
     }
     let casted = val.into_type(&col.data_type)?;
-    if let Value::Text(ref s) = casted
-        && let Some(max_len) = col.char_max_length
-        && s.chars().count() > max_len as usize
-    {
-        return Err(SqlError::Pg {
-            code: "22001",
-            message: format!("value too long for type character varying({max_len})"),
-        });
-    }
     if let Value::Numeric(ref n) = casted
         && (col.numeric_precision.is_some() || col.numeric_scale.is_some())
     {
@@ -7887,6 +7921,19 @@ pub(crate) fn coerce_column_value(val: Value, col: &ColumnDef) -> SqlResult<Valu
             col.numeric_precision,
             col.numeric_scale,
         )?));
+    }
+    let max_len = (col.char_max_length).or(col.numeric_precision.map(u32::from));
+    if let (Value::Text(s), DataType::Text, Some(n)) = (&casted, &col.data_type, max_len)
+        && let Some((end, _)) = s.char_indices().nth(n as usize)
+    {
+        // Only spaces may be cut off without asking.
+        if s[end..].chars().any(|c| c != ' ') {
+            return Err(SqlError::Pg {
+                code: "22001",
+                message: format!("value too long for type character varying({n})"),
+            });
+        }
+        return Ok(Value::Text(s[..end].to_string()));
     }
     Ok(casted)
 }
@@ -7942,16 +7989,16 @@ fn bind_outer_refs(
     expr: &Expr,
     schema: &TableSchema,
     alias: Option<&str>,
-    outer: &OuterScopeStack,
+    outer: &[OuterRow],
 ) -> Expr {
     if extract_col_for_scan(expr, schema, alias).is_some() {
         return expr.clone();
     }
     let lookup_outer = |qual: Option<&str>, col: &str| -> Option<Value> {
-        for (names, vals) in outer.iter().rev() {
+        for row in outer.iter().rev() {
             let mut found = None;
             let mut count = 0usize;
-            for ((t, c), v) in names.iter().zip(vals.iter()) {
+            for ((t, c), v) in row.names.iter().zip(&row.values) {
                 let name_ok = c.eq_ignore_ascii_case(col);
                 let qual_ok = match qual {
                     Some(q) => t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(q)),
@@ -8020,8 +8067,10 @@ fn eval_on_row(schema: &TableSchema, expr: &Expr, row: &[Value]) -> SqlResult<Va
     let env = RowEnv {
         col_names: &column_bindings(schema, &schema.name),
         values: row,
+        types: &[],
         params: &[],
         active_branch: "",
+        outer: &[],
     };
     eval_expr(expr, &env)
 }
@@ -8286,58 +8335,6 @@ pub(crate) fn copy_ops(src: &WriteBatch, dst: &mut WriteBatch) {
     }
 }
 
-fn project_returning(
-    schema: &TableSchema,
-    rows: &[Vec<Value>],
-    returning: &[SelectItem],
-    params: &[Value],
-    branch: &str,
-) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
-    let bindings: Vec<(Option<String>, String)> = schema
-        .columns
-        .iter()
-        .map(|c| (Some(schema.name.clone()), c.name.clone()))
-        .collect();
-    let types: Vec<DataType> = schema.columns.iter().map(|c| c.data_type.clone()).collect();
-    let mut cols = Vec::new();
-    for (i, it) in returning.iter().enumerate() {
-        match it {
-            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
-                for c in &schema.columns {
-                    cols.push(ColumnInfo {
-                        name: c.name.clone(),
-                        data_type: c.data_type.clone(),
-                    });
-                }
-            }
-            SelectItem::Expr { expr, alias } => {
-                cols.push(ColumnInfo {
-                    name: alias.clone().unwrap_or_else(|| default_expr_name(expr, i)),
-                    data_type: infer_expr_type(expr, &Value::Null, &bindings, &types),
-                });
-            }
-        }
-    }
-    let mut out_rows = Vec::with_capacity(rows.len());
-    for r in rows {
-        let env = RowEnv {
-            col_names: &bindings,
-            values: r,
-            params,
-            active_branch: branch,
-        };
-        let mut pr = Vec::with_capacity(cols.len());
-        for it in returning {
-            match it {
-                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => pr.extend_from_slice(r),
-                SelectItem::Expr { expr, .. } => pr.push(eval_expr(expr, &env)?),
-            }
-        }
-        out_rows.push(pr);
-    }
-    Ok((cols, out_rows))
-}
-
 fn resolve_equi_join_cols(
     lnames: &[(Option<String>, String)],
     rnames: &[(Option<String>, String)],
@@ -8364,6 +8361,46 @@ fn resolve_equi_join_cols(
     None
 }
 
+/// The elements of an array, also of one with several dimensions.
+fn unnest(v: Value) -> Vec<Value> {
+    match v {
+        Value::Array(items) => items
+            .into_iter()
+            .flat_map(|v| match v {
+                Value::Array(_) => unnest(v),
+                v => vec![v],
+            })
+            .collect(),
+        Value::Null => Vec::new(),
+        other => vec![other],
+    }
+}
+
+/// Fails if a subquery in an expression does not have `n` columns.
+fn check_columns(qr: &QueryResult, n: usize) -> SqlResult<()> {
+    match qr.columns.len().cmp(&n) {
+        Ordering::Equal => Ok(()),
+        Ordering::Greater if n == 1 => {
+            Err(SqlError::syntax("subquery must return only one column"))
+        }
+        Ordering::Greater => Err(SqlError::syntax("subquery has too many columns")),
+        Ordering::Less => Err(SqlError::syntax("subquery has too few columns")),
+    }
+}
+
+/// What makes two rows equal for `DISTINCT` and set operations.
+fn row_key(row: &[Value]) -> GroupKey {
+    GroupKey(row.iter().map(HashableValue::from_value).collect())
+}
+
+fn count_rows(rows: &[Vec<Value>]) -> HashMap<GroupKey, usize> {
+    let mut counts = HashMap::new();
+    for r in rows {
+        *counts.entry(row_key(r)).or_insert(0) += 1;
+    }
+    counts
+}
+
 fn matches_all(preds: &[CompiledExpr], row: &[Value]) -> SqlResult<bool> {
     for p in preds {
         if !p.eval_bool(row)? {
@@ -8383,6 +8420,7 @@ fn is_agg_name(name: &str) -> bool {
             | "max"
             | "bool_and"
             | "bool_or"
+            | "every"
             | "array_agg"
             | "string_agg"
             | "json_agg"
@@ -8504,42 +8542,13 @@ fn make_agg_state(ae: &Expr, env: &RowEnv<'_>) -> AggState {
     }
 }
 
-fn apply_distinct(
-    sel: &SelectStmt,
-    cols: &[ColumnInfo],
-    rows: Vec<Vec<Value>>,
-    params: &[Value],
-    branch: &str,
-) -> SqlResult<Vec<Vec<Value>>> {
-    if !sel.distinct {
-        return Ok(rows);
+/// `DISTINCT`. That of `DISTINCT ON` comes after sorting.
+fn apply_distinct(sel: &SelectStmt, mut rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    if sel.distinct && sel.distinct_on.is_empty() {
+        let mut seen: HashSet<GroupKey> = HashSet::new();
+        rows.retain(|r| seen.insert(row_key(r)));
     }
-    let mut seen: HashSet<GroupKey> = HashSet::new();
-    if sel.distinct_on.is_empty() {
-        return Ok(rows
-            .into_iter()
-            .filter(|r| seen.insert(GroupKey(r.iter().map(HashableValue::from_value).collect())))
-            .collect());
-    }
-    let bindings: Vec<(Option<String>, String)> =
-        cols.iter().map(|c| (None, c.name.clone())).collect();
-    let mut out = Vec::new();
-    for r in rows {
-        let env = RowEnv {
-            col_names: &bindings,
-            values: &r,
-            params,
-            active_branch: branch,
-        };
-        let mut keys = Vec::with_capacity(sel.distinct_on.len());
-        for de in &sel.distinct_on {
-            keys.push(HashableValue::from_value(&eval_expr(de, &env)?));
-        }
-        if seen.insert(GroupKey(keys)) {
-            out.push(r);
-        }
-    }
-    Ok(out)
+    rows
 }
 
 fn compare_order_values(a: &Value, b: &Value, asc: bool, nulls_first: Option<bool>) -> Ordering {
@@ -8567,274 +8576,91 @@ fn compare_order_values(a: &Value, b: &Value, asc: bool, nulls_first: Option<boo
     }
 }
 
-fn default_expr_name(expr: &Expr, idx: usize) -> String {
-    match expr {
-        Expr::Identifier(s) => s.clone(),
-        Expr::CompoundIdent(parts) => parts
-            .last()
-            .cloned()
-            .unwrap_or_else(|| format!("?column?{idx}")),
-        Expr::Function { name, .. } => name.to_ascii_lowercase(),
-        Expr::Cast { expr, .. } => default_expr_name(expr, idx),
-        _ => format!("column{}", idx + 1),
-    }
-}
-
-fn coerce_coalesce_json(
-    expr: &Expr,
-    val: Value,
-    bindings: &[(Option<String>, String)],
-    types: &[DataType],
-) -> SqlResult<Value> {
-    if matches!(val, Value::Text(_))
-        && matches!(expr, Expr::Function { name, .. } if name.eq_ignore_ascii_case("coalesce"))
-        && infer_expr_type(expr, &Value::Null, bindings, types) == DataType::Jsonb
-    {
-        return val.cast_to(&DataType::Jsonb);
-    }
-    Ok(val)
-}
-
-fn contains_targetlist_srf(expr: &Expr) -> bool {
-    match expr {
-        Expr::Function { name, .. } => {
-            name.eq_ignore_ascii_case("unnest") || name.eq_ignore_ascii_case("generate_subscripts")
-        }
-        Expr::Subscript { index, .. } => contains_targetlist_srf(index),
-        Expr::Binary { left, right, .. } => {
-            contains_targetlist_srf(left) || contains_targetlist_srf(right)
-        }
-        Expr::Cast { expr, .. } => contains_targetlist_srf(expr),
-        _ => false,
-    }
-}
-
-fn promote_numeric_type(a: DataType, b: DataType) -> Option<DataType> {
-    if a == b {
-        return Some(a);
-    }
-    match (a, b) {
-        (DataType::Int2, DataType::Int4) | (DataType::Int4, DataType::Int2) => Some(DataType::Int4),
-        (DataType::Int2 | DataType::Int4, DataType::Int8)
-        | (DataType::Int8, DataType::Int2 | DataType::Int4) => Some(DataType::Int8),
-        (DataType::Int2 | DataType::Int4 | DataType::Int8, DataType::Numeric)
-        | (DataType::Numeric, DataType::Int2 | DataType::Int4 | DataType::Int8) => {
-            Some(DataType::Numeric)
-        }
-        (
-            DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric | DataType::Float4,
-            DataType::Float4 | DataType::Float8,
-        )
-        | (
-            DataType::Float4 | DataType::Float8,
-            DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric | DataType::Float4,
-        ) => Some(DataType::Float8),
-        _ => None,
-    }
-}
-
-fn infer_promoted_expr_types<'a>(
-    exprs: impl IntoIterator<Item = &'a Expr>,
-    bindings: &[(Option<String>, String)],
-    types: &[DataType],
-) -> Option<DataType> {
-    let mut acc: Option<DataType> = None;
-    for e in exprs {
-        if matches!(e, Expr::Literal(Value::Null)) {
-            continue;
-        }
-        let dt = infer_expr_type(e, &Value::Null, bindings, types);
-        acc = Some(match acc {
-            None => dt,
-            Some(prev) => promote_numeric_type(prev, dt)?,
-        });
-    }
-    acc
-}
-
-fn infer_expr_type(
-    expr: &Expr,
-    sample: &Value,
-    bindings: &[(Option<String>, String)],
-    types: &[DataType],
-) -> DataType {
-    match expr {
-        Expr::Cast { data_type, .. } => return data_type.clone(),
-        Expr::Function { name, .. } => {
-            if let Some(dt) = tsearch::functions::result_type(&name.to_ascii_lowercase()) {
-                return dt;
-            }
-        }
-        Expr::Literal(Value::Int64(n)) => {
-            return if i32::try_from(*n).is_ok() {
-                DataType::Int4
-            } else {
-                DataType::Int8
-            };
-        }
-        Expr::Case {
-            when_then,
-            else_expr,
-            ..
-        } => {
-            let branches = when_then.iter().map(|(_, t)| t).chain(else_expr.as_deref());
-            if let Some(dt) = infer_promoted_expr_types(branches, bindings, types)
-                && matches!(dt, DataType::Int2 | DataType::Int4 | DataType::Float4)
-            {
-                return dt;
-            }
-        }
-        Expr::Binary {
-            left,
-            op:
-                BinaryOp::Add
-                | BinaryOp::Sub
-                | BinaryOp::Mul
-                | BinaryOp::Div
-                | BinaryOp::Mod
-                | BinaryOp::BitAnd
-                | BinaryOp::BitOr,
-            right,
-        } => {
-            let lt = infer_expr_type(left, &Value::Null, bindings, types);
-            let rt = infer_expr_type(right, &Value::Null, bindings, types);
-            let fits_i32 = match sample {
-                Value::Null => true,
-                Value::Int64(n) => i32::try_from(*n).is_ok(),
-                _ => false,
-            };
-            if fits_i32
-                && matches!(lt, DataType::Int2 | DataType::Int4)
-                && matches!(rt, DataType::Int2 | DataType::Int4)
-            {
-                return DataType::Int4;
-            }
-        }
-        Expr::Identifier(name) => {
-            if let Some(dt) = bindings
-                .iter()
-                .position(|(_, c)| c.eq_ignore_ascii_case(name))
-                .map(|i| &types[i])
-                && matches!(dt, DataType::Int2 | DataType::Int4 | DataType::Float4)
-            {
-                return dt.clone();
-            }
-        }
-        Expr::CompoundIdent(parts) if parts.len() >= 2 => {
-            let q = &parts[parts.len() - 2];
-            let c = &parts[parts.len() - 1];
-            if let Some(dt) = bindings
-                .iter()
-                .position(|(t, cn)| {
-                    t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(q))
-                        && cn.eq_ignore_ascii_case(c)
-                })
-                .map(|i| &types[i])
-                && matches!(dt, DataType::Int2 | DataType::Int4 | DataType::Float4)
-            {
-                return dt.clone();
-            }
-        }
-        _ => {}
-    }
-    if !sample.is_null() {
-        return sample.data_type();
-    }
-    match expr {
-        Expr::Literal(v) => v.data_type(),
-        Expr::Cast { data_type, .. } => data_type.clone(),
-        Expr::Identifier(name) => bindings
-            .iter()
-            .position(|(_, c)| c.eq_ignore_ascii_case(name))
-            .map(|i| types[i].clone())
-            .unwrap_or(DataType::Text),
-        Expr::CompoundIdent(parts) if parts.len() >= 2 => {
-            let q = &parts[parts.len() - 2];
-            let c = &parts[parts.len() - 1];
-            bindings
-                .iter()
-                .position(|(t, cn)| {
-                    t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(q))
-                        && cn.eq_ignore_ascii_case(c)
-                })
-                .map(|i| types[i].clone())
-                .unwrap_or(DataType::Text)
-        }
-        Expr::Subscript { expr: arr, .. } => {
-            match infer_expr_type(arr, &Value::Null, bindings, types) {
-                DataType::Array(inner) => *inner,
-                other => other,
-            }
-        }
-        Expr::Function { name, args, .. } => match name.to_ascii_lowercase().as_str() {
-            "count"
-            | "row_number"
-            | "rank"
-            | "dense_rank"
-            | "ntile"
-            | "length"
-            | "char_length"
-            | "octet_length"
-            | "position"
-            | "strpos"
-            | "array_length"
-            | "array_upper"
-            | "array_lower"
-            | "cardinality"
-            | "generate_subscripts"
-            | "kvist_current_commit"
-            | "kvist_last_commit"
-            | "kvist_unregister_read_sets_by_prefix" => DataType::Int8,
-            "unnest" => match args
-                .first()
-                .map(|a| infer_expr_type(a, &Value::Null, bindings, types))
-            {
-                Some(DataType::Array(inner)) => *inner,
-                Some(other) => other,
-                None => DataType::Text,
-            },
-            "first_value" | "last_value" | "nth_value" | "lag" | "lead" | "min" | "max" => args
-                .first()
-                .map(|a| infer_expr_type(a, &Value::Null, bindings, types))
-                .unwrap_or(DataType::Text),
-            "sum" => DataType::Int8,
-            "avg" | "bm25_score" | "round" | "sqrt" | "percent_rank" | "cume_dist" => {
-                DataType::Float8
-            }
-            "json_agg" | "jsonb_agg" | "json_object_agg" | "jsonb_object_agg"
-            | "json_build_object" | "jsonb_build_object" | "json_build_array"
-            | "jsonb_build_array" | "to_json" | "to_jsonb" | "row_to_json" => DataType::Jsonb,
-            "fts_match"
-            | "bool_and"
-            | "bool_or"
-            | "pg_try_advisory_lock"
-            | "pg_try_advisory_xact_lock"
-            | "pg_advisory_unlock"
-            | "kvist_unregister_read_set" => DataType::Bool,
-            "now" => DataType::Timestamptz,
-            "gen_random_uuid" | "uuidv7" => DataType::Uuid,
-            "nullif" => args
-                .first()
-                .map(|a| infer_expr_type(a, &Value::Null, bindings, types))
-                .unwrap_or(DataType::Text),
-            "greatest" | "least" | "coalesce" => {
-                // If all non-null arguments share a promotable numeric/identical type, use it;
-                // otherwise if the first argument is JSONB (e.g. `coalesce(json_agg(agg), '[]')`),
-                // preserve JSONB; otherwise fall back to Text so `project_rows` refines from sample.
-                if let Some(dt) = infer_promoted_expr_types(args.iter(), bindings, types) {
-                    dt
-                } else if args.first().is_some_and(|a| {
-                    infer_expr_type(a, &Value::Null, bindings, types) == DataType::Jsonb
-                }) {
-                    DataType::Jsonb
+/// The name of an output column without an alias, as in PostgreSQL.
+fn default_expr_name(expr: &Expr) -> String {
+    /// The name, and whether it comes from more than a type or a `CASE`.
+    fn find(expr: &Expr) -> Option<(String, bool)> {
+        let strong = |name: &str| Some((name.to_string(), true));
+        match expr {
+            Expr::Identifier(name) => strong(name),
+            Expr::CompoundIdent(parts) => strong(parts.last()?),
+            Expr::Subscript { expr, .. } => find(expr),
+            Expr::Cast {
+                expr,
+                data_type,
+                numeric_precision,
+                ..
+            } => find(expr).filter(|(_, strong)| *strong).or_else(|| {
+                // Texts only have a length as `VARCHAR(n)`.
+                let is_varchar = *data_type == DataType::Text && numeric_precision.is_some();
+                let name = if is_varchar {
+                    "varchar".into()
                 } else {
-                    DataType::Text
+                    type_name(data_type)
+                };
+                Some((name, false))
+            }),
+            Expr::Case { else_expr, .. } => (else_expr.as_deref().and_then(find))
+                .filter(|(_, strong)| *strong)
+                .or_else(|| Some(("case".into(), false))),
+            Expr::ArrayLiteral(_) => strong("array"),
+            Expr::Exists { negated: false, .. } => strong("exists"),
+            Expr::Subquery(q) => {
+                let mut body = &q.body;
+                loop {
+                    match body {
+                        SetExpr::Select(sel) => match sel.projection.first()? {
+                            SelectItem::Expr {
+                                alias: Some(name), ..
+                            } => return strong(name),
+                            SelectItem::Expr { expr, .. } => {
+                                return find(expr).map(|(n, _)| (n, true));
+                            }
+                            _ => return None,
+                        },
+                        SetExpr::Query(q) => body = &q.body,
+                        SetExpr::Values(_) => return strong("column1"),
+                        SetExpr::Union { left, .. }
+                        | SetExpr::Intersect { left, .. }
+                        | SetExpr::Except { left, .. } => body = left,
+                    }
                 }
             }
-            _ => DataType::Text,
-        },
-        _ => DataType::Text,
+            Expr::Function { name, args, .. } => {
+                let name = name.to_ascii_lowercase();
+                match name.strip_prefix("__kvist_") {
+                    None => strong(&name),
+                    Some("slice") => find(args.first()?),
+                    Some("array_subquery") => strong("array"),
+                    Some("row") => strong("row"),
+                    Some(cast) if cast.starts_with("reg") => (args.first().and_then(find))
+                        .filter(|(_, strong)| *strong)
+                        .or_else(|| Some((cast.trim_end_matches("_array").into(), false))),
+                    Some(_) => None,
+                }
+            }
+            _ => None,
+        }
     }
+    find(expr).map_or_else(|| "?column?".into(), |(name, _)| name)
+}
+
+/// The internal name of a type, like `int4`.
+fn type_name(t: &DataType) -> String {
+    match t {
+        DataType::Bool => "bool",
+        DataType::Int2 => "int2",
+        DataType::Int4 => "int4",
+        DataType::Int8 => "int8",
+        DataType::Float4 => "float4",
+        DataType::Float8 => "float8",
+        DataType::Timestamp => "timestamp",
+        DataType::Timestamptz => "timestamptz",
+        DataType::Vector(_) => "vector",
+        DataType::Array(inner) => return type_name(inner),
+        t => return t.pg_display_name(),
+    }
+    .into()
 }
 
 /// Split one line of `COPY` text format into unescaped fields. `None` is `\N` (NULL).
@@ -8875,25 +8701,7 @@ fn split_copy_line(line: &str, delimiter: char) -> Vec<Option<String>> {
 }
 
 fn parse_copy_field(field: &str, dt: &DataType) -> SqlResult<Value> {
-    match dt {
-        DataType::Int2 | DataType::Int4 | DataType::Int8 => field
-            .trim()
-            .parse::<i64>()
-            .map_err(|e| SqlError::invalid_value(format!("invalid integer '{field}': {e}")))
-            .and_then(|i| Value::Int64(i).into_type(dt)),
-        DataType::Float4 | DataType::Float8 => field
-            .trim()
-            .parse::<f64>()
-            .map(Value::Float64)
-            .map_err(|e| SqlError::invalid_value(format!("invalid float '{field}': {e}"))),
-        DataType::Bool => match field.trim() {
-            "t" | "true" | "TRUE" | "1" | "y" => Ok(Value::Bool(true)),
-            "f" | "false" | "FALSE" | "0" | "n" => Ok(Value::Bool(false)),
-            other => Err(SqlError::invalid_value(format!("invalid bool '{other}'"))),
-        },
-        DataType::Text => Ok(Value::Text(field.to_string())),
-        other => Value::Text(field.to_string()).cast_to(other),
-    }
+    Value::Text(field.to_string()).into_type(dt)
 }
 
 fn is_kvist_session_fn(name: &str) -> bool {

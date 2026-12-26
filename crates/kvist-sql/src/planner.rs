@@ -26,6 +26,8 @@ pub enum BoundExpr {
 }
 
 #[derive(Debug, Clone)]
+// One per scan, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum ScanPlan {
     PkLookup {
         table: String,
@@ -286,8 +288,16 @@ pub fn plan_table_scan(
         }
     }
 
+    // The keys of these types only tell if values are equal.
+    let is_sorted = |col: usize| {
+        !matches!(
+            schema.columns[col].data_type,
+            DataType::Jsonb | DataType::Array(_) | DataType::Vector(_)
+        )
+    };
+
     // 6. Primary Key B-Tree Range Scan (`pk > a`, `pk BETWEEN a AND b`, etc.)
-    if schema.primary_key.len() == 1 {
+    if schema.primary_key.len() == 1 && is_sorted(schema.primary_key[0]) {
         let pk_col = &schema.columns[schema.primary_key[0]].name;
         if let Some((low, high)) = build_range_bounds(pk_col, &range_preds) {
             return ScanPlan::IndexRangeScan {
@@ -307,6 +317,7 @@ pub fn plan_table_scan(
             && idx.expressions.is_empty()
             && idx.columns.len() == 1
             && let Some(&cidx) = idx.columns.first()
+            && is_sorted(cidx)
         {
             let idx_col = &schema.columns[cidx].name;
             if let Some((low, high)) = build_range_bounds(idx_col, &range_preds) {
@@ -330,6 +341,7 @@ pub fn plan_table_scan(
         && let Some(col_name) = extract_col_for_scan(&first_ord.expr, schema, alias)
     {
         if schema.primary_key.len() == 1
+            && is_sorted(schema.primary_key[0])
             && schema.columns[schema.primary_key[0]]
                 .name
                 .eq_ignore_ascii_case(col_name)
@@ -347,6 +359,7 @@ pub fn plan_table_scan(
                 && idx.where_clause.is_none()
                 && idx.expressions.is_empty()
                 && idx.columns.len() == 1
+                && is_sorted(idx.columns[0])
                 && schema.columns[idx.columns[0]]
                     .name
                     .eq_ignore_ascii_case(col_name)

@@ -1,15 +1,15 @@
-//! Exclusive locks on single rows.
+//! Exclusive locks on single rows, and advisory locks.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::cache::{FxBuildHasher, FxHashMap};
 use crate::error::{Result, StoreError};
@@ -19,7 +19,7 @@ const ROW_LOCK_SHARDS: usize = 64;
 /// How often someone waiting for a row lock should look for deadlocks and for a reason to give up.
 pub const LOCK_POLL: Duration = Duration::from_millis(20);
 
-/// `branch | 0x00 | key`, without a heap allocation for the usual integer primary keys.
+/// `branch id | key`, without a heap allocation for the usual integer primary keys.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum LockKey {
     Inline { len: u8, buf: [u8; 32] },
@@ -27,18 +27,15 @@ pub(crate) enum LockKey {
 }
 
 impl LockKey {
-    pub fn new(branch: &str, key: &[u8]) -> Self {
-        let parts = [branch.as_bytes(), &[0], key];
-        let len = branch.len() + 1 + key.len();
+    pub fn new(branch_id: u64, key: &[u8]) -> Self {
+        let branch = branch_id.to_be_bytes();
+        let len = branch.len() + key.len();
         let mut buf = [0u8; 32];
         if len > buf.len() {
-            return Self::Heap(parts.concat());
+            return Self::Heap([&branch, key].concat());
         }
-        let mut at = 0;
-        for p in parts {
-            buf[at..at + p.len()].copy_from_slice(p);
-            at += p.len();
-        }
+        buf[..branch.len()].copy_from_slice(&branch);
+        buf[branch.len()..len].copy_from_slice(key);
         Self::Inline {
             len: len as u8,
             buf,
@@ -67,21 +64,52 @@ struct LockEntry {
     waiters: VecDeque<(u64, Waker)>,
 }
 
+/// An advisory lock: every database of every branch has its own.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AdvisoryKey {
+    pub branch_id: u64,
+    pub database: String,
+    /// `key` is a pair of 32-bit keys, which never equals a single 64-bit key.
+    pub is_pair: bool,
+    pub key: i64,
+}
+
+struct AdvisoryLock {
+    owner: u64,
+    /// How many times the owner took it for the session, and for the transaction.
+    session: u32,
+    tx: u32,
+}
+
+/// What a blocked owner waits for.
+#[derive(Clone)]
+enum WaitsFor {
+    Row(LockKey),
+    Advisory(AdvisoryKey),
+}
+
 #[repr(align(64))]
 struct RowLockShard(Mutex<FxHashMap<LockKey, LockEntry>>);
 
-/// Per-row lock table for PostgreSQL-style `READ COMMITTED` updates without false `40001` aborts.
-/// Waiters that block each other in a cycle get SQLSTATE `40P01`.
-pub(crate) struct RowLockTable {
+/// Row locks for PostgreSQL-style `READ COMMITTED` updates without false `40001` aborts, and
+/// re-entrant advisory locks. Waiters that block each other in a cycle get SQLSTATE `40P01`.
+pub(crate) struct LockTable {
     shards: [RowLockShard; ROW_LOCK_SHARDS],
-    /// Blocked owner -> the key it waits for.
-    waiting: Mutex<HashMap<u64, LockKey>>,
+    advisory: Mutex<HashMap<AdvisoryKey, AdvisoryLock>>,
+    advisory_freed: Condvar,
+    /// Advisory locks were taken for a transaction since the store was opened. Lets a commit that
+    /// has nothing to release skip `advisory`.
+    used_by_tx: AtomicBool,
+    waiting: Mutex<HashMap<u64, WaitsFor>>,
 }
 
-impl RowLockTable {
+impl LockTable {
     pub fn new() -> Self {
         Self {
             shards: std::array::from_fn(|_| RowLockShard(Mutex::default())),
+            advisory: Mutex::default(),
+            advisory_freed: Condvar::new(),
+            used_by_tx: AtomicBool::new(false),
             waiting: Mutex::default(),
         }
     }
@@ -109,14 +137,13 @@ impl RowLockTable {
         })
     }
 
-    /// Keys of all rows of `branch` that someone other than `owner` has locked.
-    pub fn locked_by_others(&self, branch: &str, owner: u64) -> Vec<Vec<u8>> {
+    /// Keys of all rows of a branch that someone other than `owner` has locked.
+    pub fn locked_by_others(&self, branch_id: u64, owner: u64) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         for shard in &self.shards {
             for (key, entry) in shard.0.lock().iter() {
                 if entry.owner.is_some_and(|o| o != owner)
-                    && let Some(key) = key.as_bytes().strip_prefix(branch.as_bytes())
-                    && let Some(key) = key.strip_prefix(&[0])
+                    && let Some(key) = key.as_bytes().strip_prefix(&branch_id.to_be_bytes())
                 {
                     out.push(key.to_vec());
                 }
@@ -171,15 +198,28 @@ impl RowLockTable {
         }
     }
 
+    fn check_deadlock(&self, owner: u64, suspected: &mut bool) -> Result<()> {
+        // The lookups are not atomic, so only believe a cycle that is seen twice.
+        let cycle = self.is_deadlock_victim(owner);
+        if cycle && *suspected {
+            return Err(StoreError::Deadlock);
+        }
+        *suspected = cycle;
+        Ok(())
+    }
+
     /// Is `owner` part of a cycle of waiting owners, and the one that has to give up?
     fn is_deadlock_victim(&self, owner: u64) -> bool {
         let mut cur = owner;
         // Only the youngest gives up, not every member. A long chain is no cycle through `owner`.
         for _ in 0..1_000 {
-            let Some(key) = self.waiting.lock().get(&cur).cloned() else {
+            let Some(lock) = self.waiting.lock().get(&cur).cloned() else {
                 return false;
             };
-            let holder = self.shard(&key).lock().get(&key).and_then(|e| e.owner);
+            let holder = match &lock {
+                WaitsFor::Row(key) => self.shard(key).lock().get(key).and_then(|e| e.owner),
+                WaitsFor::Advisory(key) => self.advisory.lock().get(key).map(|l| l.owner),
+            };
             match holder {
                 Some(h) if h == owner => return true,
                 Some(h) if h < owner => cur = h,
@@ -190,11 +230,115 @@ impl RowLockTable {
     }
 }
 
+impl LockTable {
+    /// Take an advisory lock unless someone else has it.
+    pub fn try_lock_advisory(&self, key: &AdvisoryKey, owner: u64, for_tx: bool) -> bool {
+        let mut locks = self.advisory.lock();
+        let lock = locks.entry(key.clone()).or_insert(AdvisoryLock {
+            owner,
+            session: 0,
+            tx: 0,
+        });
+        if lock.owner != owner {
+            return false;
+        }
+        if for_tx {
+            self.used_by_tx.store(true, Ordering::Relaxed);
+            lock.tx += 1;
+        } else {
+            lock.session += 1;
+        }
+        true
+    }
+
+    pub fn lock_advisory<E: From<StoreError>>(
+        &self,
+        key: &AdvisoryKey,
+        owner: u64,
+        for_tx: bool,
+        mut keep_waiting: impl FnMut() -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        if self.try_lock_advisory(key, owner, for_tx) {
+            return Ok(());
+        }
+        struct Waiting<'a>(&'a LockTable, u64);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.waiting.lock().remove(&self.1);
+            }
+        }
+        (self.waiting.lock()).insert(owner, WaitsFor::Advisory(key.clone()));
+        let _waiting = Waiting(self, owner);
+        let mut suspected = false;
+        while !self.try_lock_advisory(key, owner, for_tx) {
+            keep_waiting()?;
+            self.check_deadlock(owner, &mut suspected)?;
+            let mut locks = self.advisory.lock();
+            if locks.contains_key(key) {
+                self.advisory_freed.wait_for(&mut locks, LOCK_POLL);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns whether `owner` had the lock for its session.
+    pub fn unlock_advisory(&self, key: &AdvisoryKey, owner: u64) -> bool {
+        let had = (self.advisory.lock().get_mut(key))
+            .filter(|l| l.owner == owner && l.session > 0)
+            .map(|l| l.session -= 1);
+        if had.is_some() {
+            self.free_advisory(|_, _| {}, owner);
+        }
+        had.is_some()
+    }
+
+    pub fn unlock_advisory_session(&self, owner: u64) {
+        self.free_advisory(|_, l| l.session = 0, owner);
+    }
+
+    /// The advisory locks that `owner` took for its transaction, and how often.
+    pub fn advisory_of_tx(&self, owner: u64) -> Vec<(AdvisoryKey, u32)> {
+        // The owner itself set this if it has any.
+        if !self.used_by_tx.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let locks = self.advisory.lock();
+        (locks.iter())
+            .filter(|(_, l)| l.owner == owner && l.tx > 0)
+            .map(|(key, l)| (key.clone(), l.tx))
+            .collect()
+    }
+
+    /// Release what `owner` took for its transaction since `advisory_of_tx` returned `keep`.
+    pub fn unlock_advisory_tx(&self, owner: u64, keep: &[(AdvisoryKey, u32)]) {
+        if self.used_by_tx.load(Ordering::Relaxed) {
+            let kept =
+                |key: &AdvisoryKey| keep.iter().find(|(k, _)| k == key).map_or(0, |(_, n)| *n);
+            self.free_advisory(|key, l| l.tx = kept(key), owner);
+        }
+    }
+
+    /// Apply `release` to all locks of `owner` and remove those that it does not hold any more.
+    fn free_advisory(&self, release: impl Fn(&AdvisoryKey, &mut AdvisoryLock), owner: u64) {
+        let mut locks = self.advisory.lock();
+        let before = locks.len();
+        locks.retain(|key, l| {
+            if l.owner == owner {
+                release(key, l);
+            }
+            l.session + l.tx > 0
+        });
+        if locks.len() < before {
+            self.advisory_freed.notify_all();
+        }
+    }
+}
+
 /// Waits for a row lock without blocking the thread. May be dropped at any time.
 ///
 /// Waiting can go on forever: call [`Self::check_deadlock`] every [`LOCK_POLL`].
 pub struct RowLockFuture {
-    table: Arc<RowLockTable>,
+    table: Arc<LockTable>,
     key: LockKey,
     owner: u64,
     id: u64,
@@ -204,7 +348,7 @@ pub struct RowLockFuture {
 }
 
 impl RowLockFuture {
-    pub(crate) fn new(table: Arc<RowLockTable>, key: LockKey, owner: u64) -> Self {
+    pub(crate) fn new(table: Arc<LockTable>, key: LockKey, owner: u64) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Self {
             table,
@@ -218,13 +362,7 @@ impl RowLockFuture {
 
     /// Fails with [`StoreError::Deadlock`] if waiting on is pointless.
     pub fn check_deadlock(&mut self) -> Result<()> {
-        // The lookups are not atomic, so only believe a cycle that is seen twice.
-        let cycle = self.table.is_deadlock_victim(self.owner);
-        if cycle && self.suspected {
-            return Err(StoreError::Deadlock);
-        }
-        self.suspected = cycle;
-        Ok(())
+        self.table.check_deadlock(self.owner, &mut self.suspected)
     }
 }
 
@@ -250,7 +388,7 @@ impl Future for RowLockFuture {
                 if !this.waiting {
                     this.waiting = true;
                     let mut waiting = this.table.waiting.lock();
-                    waiting.insert(this.owner, this.key.clone());
+                    waiting.insert(this.owner, WaitsFor::Row(this.key.clone()));
                 }
                 return Poll::Pending;
             }
@@ -285,7 +423,7 @@ impl Drop for RowLockFuture {
 
 /// RAII exclusive per-row lock held by a `READ COMMITTED` transaction until `COMMIT`/`ROLLBACK`.
 pub struct RowLockGuard {
-    table: Arc<RowLockTable>,
+    table: Arc<LockTable>,
     key: LockKey,
 }
 

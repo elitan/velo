@@ -98,6 +98,27 @@ impl SqlError {
         }
     }
 
+    pub fn undefined_operator(signature: String) -> Self {
+        Self::Pg {
+            code: "42883",
+            message: format!("operator does not exist: {signature}"),
+        }
+    }
+
+    pub fn float_range(what: &str) -> Self {
+        Self::Pg {
+            code: "22003",
+            message: format!("value out of range: {what}"),
+        }
+    }
+
+    pub fn datetime_range(msg: impl Into<String>) -> Self {
+        Self::Pg {
+            code: "22008",
+            message: msg.into(),
+        }
+    }
+
     pub fn too_complex() -> Self {
         Self::Pg {
             code: "54001",

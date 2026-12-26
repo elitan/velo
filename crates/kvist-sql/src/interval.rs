@@ -149,7 +149,7 @@ impl PgInterval {
 
         let mut iv = Self::from_checked_parts(months, days, micros)?;
         if overall_neg {
-            iv = iv.neg();
+            iv = iv.neg()?;
         }
         Ok(iv)
     }
@@ -221,7 +221,7 @@ impl PgInterval {
 
         let mut iv = Self::from_checked_parts(months, days, micros)?;
         if ago {
-            iv = iv.neg();
+            iv = iv.neg()?;
         }
         Ok(iv)
     }
@@ -239,118 +239,99 @@ impl PgInterval {
     }
 
     fn from_checked_parts(months: i64, days: i64, micros: i64) -> SqlResult<Self> {
-        let months = i32::try_from(months)
-            .map_err(|_| SqlError::invalid_value("interval field value out of range"))?;
-        let days = i32::try_from(days)
-            .map_err(|_| SqlError::invalid_value("interval field value out of range"))?;
         Ok(Self {
-            months,
-            days,
+            months: i32::try_from(months).map_err(|_| out_of_range())?,
+            days: i32::try_from(days).map_err(|_| out_of_range())?,
             micros,
         })
     }
 
     #[allow(clippy::should_implement_trait)]
-    pub fn neg(self) -> Self {
-        Self {
-            months: self.months.wrapping_neg(),
-            days: self.days.wrapping_neg(),
-            micros: self.micros.wrapping_neg(),
-        }
+    pub fn neg(self) -> SqlResult<Self> {
+        Self::default().sub(self)
     }
 
     #[allow(clippy::should_implement_trait)]
-    pub fn add(self, other: Self) -> Self {
-        Self {
-            months: self.months.saturating_add(other.months),
-            days: self.days.saturating_add(other.days),
-            micros: self.micros.saturating_add(other.micros),
-        }
+    pub fn add(self, other: Self) -> SqlResult<Self> {
+        let sum = || {
+            Some(Self {
+                months: self.months.checked_add(other.months)?,
+                days: self.days.checked_add(other.days)?,
+                micros: self.micros.checked_add(other.micros)?,
+            })
+        };
+        sum().ok_or_else(out_of_range)
     }
 
     #[allow(clippy::should_implement_trait)]
-    pub fn sub(self, other: Self) -> Self {
-        Self {
-            months: self.months.saturating_sub(other.months),
-            days: self.days.saturating_sub(other.days),
-            micros: self.micros.saturating_sub(other.micros),
-        }
+    pub fn sub(self, other: Self) -> SqlResult<Self> {
+        let difference = || {
+            Some(Self {
+                months: self.months.checked_sub(other.months)?,
+                days: self.days.checked_sub(other.days)?,
+                micros: self.micros.checked_sub(other.micros)?,
+            })
+        };
+        difference().ok_or_else(out_of_range)
     }
 
     pub fn scale(self, factor: f64) -> SqlResult<Self> {
-        if !factor.is_finite() {
-            return Err(SqlError::invalid_value("interval out of range"));
-        }
-        let m_total = (self.months as f64) * factor;
-        let months = m_total.trunc() as i32;
-        let rem_days_from_months = m_total.fract() * 30.0;
-
-        let d_total = (self.days as f64) * factor + rem_days_from_months;
-        let days = d_total.trunc() as i32;
-        let rem_micros_from_days = d_total.fract() * (MICROS_PER_DAY as f64);
-
-        let micros = ((self.micros as f64) * factor + rem_micros_from_days).round() as i64;
-        Ok(Self {
-            months,
-            days,
-            micros,
-        })
+        self.map_fields(|v| v * factor)
     }
 
     pub fn div_scalar(self, divisor: f64) -> SqlResult<Self> {
         if divisor == 0.0 {
             return Err(SqlError::division_by_zero());
         }
-        self.scale(1.0 / divisor)
+        self.map_fields(|v| v / divisor)
+    }
+
+    /// Multiply or divide every field. Fractions of a month become days, and fractions of a day
+    /// become time (`interval_mul` in PostgreSQL).
+    fn map_fields(self, f: impl Fn(f64) -> f64) -> SqlResult<Self> {
+        // Remainders are rounded to microseconds.
+        let round = |v: f64| (v * 1e6).round_ties_even() / 1e6;
+        let int = |v: f64| {
+            let fits = v > f64::from(i32::MIN) - 1.0 && v < f64::from(i32::MAX) + 1.0;
+            fits.then_some(v as i64).ok_or_else(out_of_range)
+        };
+        let (months, days) = (f(f64::from(self.months)), f(f64::from(self.days)));
+        let mut whole_days = int(days)?;
+        let month_days = round((months - months.trunc()) * 30.0);
+        let mut secs = round((days - days.trunc() + month_days.fract()) * 86_400.0);
+        if secs.abs() >= 86_400.0 {
+            let extra = (secs / 86_400.0).trunc();
+            whole_days += extra as i64;
+            secs -= extra * 86_400.0;
+        }
+        let micros = (f(self.micros as f64) + secs * 1e6).round_ties_even();
+        if !(micros >= i64::MIN as f64 && micros < i64::MAX as f64) {
+            return Err(out_of_range());
+        }
+        Self::from_checked_parts(int(months)?, whole_days + month_days as i64, micros as i64)
     }
 
     /// Calendar-accurate `timestamp_micros + interval` matching PostgreSQL month clamping.
     pub fn add_to_timestamp_us(self, ts_us: i64) -> SqlResult<i64> {
         let secs = ts_us.div_euclid(MICROS_PER_SEC);
         let sub_us = ts_us.rem_euclid(MICROS_PER_SEC) as u32;
-        let dt = DateTime::<Utc>::from_timestamp(secs, sub_us * 1000)
-            .ok_or_else(|| SqlError::invalid_value("timestamp out of range"))?;
+        let dt =
+            DateTime::<Utc>::from_timestamp(secs, sub_us * 1000).ok_or_else(ts_out_of_range)?;
 
         // Calendar month shift with Postgres end-of-month clamping (e.g., Jan 31 + 1 mon -> Feb 28/29)
         let naive_date = add_months_clamped(dt.date_naive(), self.months)?;
         let naive_dt = naive_date
             .and_hms_micro_opt(dt.hour(), dt.minute(), dt.second(), sub_us)
-            .ok_or_else(|| SqlError::invalid_value("timestamp out of range"))?;
+            .ok_or_else(ts_out_of_range)?;
         let shifted_us = naive_dt.and_utc().timestamp_micros();
         shifted_us
             .checked_add((self.days as i64).saturating_mul(MICROS_PER_DAY))
             .and_then(|v| v.checked_add(self.micros))
-            .ok_or_else(|| SqlError::invalid_value("timestamp out of range"))
+            .ok_or_else(ts_out_of_range)
     }
 
     pub fn sub_from_timestamp_us(self, ts_us: i64) -> SqlResult<i64> {
-        self.neg().add_to_timestamp_us(ts_us)
-    }
-
-    pub fn extract_field(self, field: &str) -> SqlResult<f64> {
-        match field.to_ascii_lowercase().as_str() {
-            "year" | "years" => Ok((self.months / 12) as f64),
-            "month" | "months" => Ok((self.months % 12) as f64),
-            "day" | "days" => Ok(self.days as f64),
-            "hour" | "hours" => Ok((self.micros / MICROS_PER_HOUR) as f64),
-            "minute" | "minutes" => Ok(((self.micros % MICROS_PER_HOUR) / MICROS_PER_MIN) as f64),
-            "second" | "seconds" => Ok(((self.micros % MICROS_PER_MIN) as f64) / 1_000_000.0),
-            "millisecond" | "milliseconds" => Ok(((self.micros % MICROS_PER_MIN) as f64) / 1_000.0),
-            "microsecond" | "microseconds" => Ok((self.micros % MICROS_PER_MIN) as f64),
-            "epoch" => {
-                // PostgreSQL EXTRACT(EPOCH FROM interval): 1 full year = 365.25 days, remaining months = 30 days
-                let years = (self.months / 12) as f64;
-                let rem_months = (self.months % 12) as f64;
-                let s = years * 365.25 * 86_400.0
-                    + rem_months * 30.0 * 86_400.0
-                    + (self.days as f64) * 86_400.0
-                    + (self.micros as f64) / 1_000_000.0;
-                Ok(s)
-            }
-            other => Err(SqlError::invalid_value(format!(
-                "interval units \"{other}\" not recognized"
-            ))),
-        }
+        self.neg()?.add_to_timestamp_us(ts_us)
     }
 
     /// PostgreSQL `interval_cmp_internal`: 1 month = 30 days, 1 day = 24 hours.
@@ -361,47 +342,55 @@ impl PgInterval {
     }
 
     pub fn to_pg_text(self) -> String {
-        let mut parts = Vec::new();
-        let years = self.months / 12;
-        let rem_months = self.months % 12;
-        if years != 0 {
-            parts.push(if years.abs() == 1 {
-                format!("{years} year")
+        self.format(true)
+    }
+
+    /// Text inside index keys of interval arrays, which must not change.
+    pub(crate) fn index_key_text(self) -> String {
+        self.format(false)
+    }
+
+    /// With `signs`, the unit is singular only for exactly 1, and a positive field after a negative
+    /// one gets a `+`.
+    fn format(self, signs: bool) -> String {
+        let mut out = String::new();
+        let mut after_negative = false;
+        let units = [
+            (self.months / 12, "year"),
+            (self.months % 12, "mon"),
+            (self.days, "day"),
+        ];
+        for (n, unit) in units {
+            if n == 0 {
+                continue;
+            }
+            let space = if out.is_empty() { "" } else { " " };
+            let plus = if signs && after_negative && n > 0 {
+                "+"
             } else {
-                format!("{years} years")
-            });
+                ""
+            };
+            let singular = n == 1 || (!signs && n == -1);
+            let plural = if singular { "" } else { "s" };
+            out.push_str(&format!("{space}{plus}{n} {unit}{plural}"));
+            after_negative = n < 0;
         }
-        if rem_months != 0 {
-            parts.push(if rem_months.abs() == 1 {
-                format!("{rem_months} mon")
-            } else {
-                format!("{rem_months} mons")
-            });
-        }
-        if self.days != 0 {
-            parts.push(if self.days.abs() == 1 {
-                format!("{} day", self.days)
-            } else {
-                format!("{} days", self.days)
-            });
-        }
-        if self.micros != 0 || parts.is_empty() {
-            let neg = self.micros < 0;
-            let abs = self.micros.unsigned_abs();
-            let hours = abs / (MICROS_PER_HOUR as u64);
-            let mins = (abs % (MICROS_PER_HOUR as u64)) / (MICROS_PER_MIN as u64);
-            let secs = (abs % (MICROS_PER_MIN as u64)) / (MICROS_PER_SEC as u64);
-            let frac = abs % (MICROS_PER_SEC as u64);
-            let sign = if neg { "-" } else { "" };
-            if frac == 0 {
-                parts.push(format!("{sign}{hours:02}:{mins:02}:{secs:02}"));
-            } else {
-                let frac_str = format!("{frac:06}");
-                let trimmed = frac_str.trim_end_matches('0');
-                parts.push(format!("{sign}{hours:02}:{mins:02}:{secs:02}.{trimmed}"));
+        if self.micros != 0 || out.is_empty() {
+            let us = self.micros.unsigned_abs();
+            let (secs, frac) = (us / 1_000_000, us % 1_000_000);
+            let sign = match self.micros < 0 {
+                true => "-",
+                false if signs && after_negative => "+",
+                false => "",
+            };
+            let space = if out.is_empty() { "" } else { " " };
+            let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+            out.push_str(&format!("{space}{sign}{h:02}:{m:02}:{s:02}"));
+            if frac != 0 {
+                out.push_str(format!(".{frac:06}").trim_end_matches('0'));
             }
         }
-        parts.join(" ")
+        out
     }
 
     /// Encode into PostgreSQL Wire Protocol v3 binary `INTERVAL` format (16 bytes, OID 1186).
@@ -466,6 +455,14 @@ impl fmt::Display for PgInterval {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_pg_text())
     }
+}
+
+fn out_of_range() -> SqlError {
+    SqlError::datetime_range("interval out of range")
+}
+
+fn ts_out_of_range() -> SqlError {
+    SqlError::datetime_range("timestamp out of range")
 }
 
 fn split_num_unit(tok: &str) -> (&str, Option<&str>) {
@@ -593,8 +590,7 @@ fn add_months_clamped(d: NaiveDate, delta_months: i32) -> SqlResult<NaiveDate> {
     let month = (total_m.rem_euclid(12) + 1) as u32;
     let max_day = days_in_month(year, month);
     let day = d.day().min(max_day);
-    NaiveDate::from_ymd_opt(year, month, day)
-        .ok_or_else(|| SqlError::invalid_value("date out of range"))
+    NaiveDate::from_ymd_opt(year, month, day).ok_or_else(ts_out_of_range)
 }
 
 fn days_in_month(year: i32, month: u32) -> u32 {

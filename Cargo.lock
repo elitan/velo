@@ -1261,9 +1261,13 @@ version = "0.3.0"
 dependencies = [
  "chrono",
  "kvist-store",
+ "rand 0.9.5",
+ "regex",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
+ "tokio-postgres",
  "uuid",
 ]
 
@@ -1292,6 +1296,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-postgres",
@@ -1891,6 +1896,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]

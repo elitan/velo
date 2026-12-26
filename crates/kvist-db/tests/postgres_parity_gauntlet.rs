@@ -142,21 +142,14 @@ async fn multi_database_and_multi_schema_isolation() {
         .await
         .unwrap();
 
-    sqlx::raw_sql(
+    for sql in [
         "CREATE TABLE items (id INT PRIMARY KEY, label TEXT);
          INSERT INTO items VALUES (1, 'from-postgres-db');",
-    )
-    .execute(&pg_pool)
-    .await
-    .unwrap();
-    sqlx::raw_sql("CREATE DATABASE shadow_db;")
-        .execute(&pg_pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql("CREATE DATABASE cloned_db WITH TEMPLATE postgres;")
-        .execute(&pg_pool)
-        .await
-        .unwrap();
+        "CREATE DATABASE shadow_db;",
+        "CREATE DATABASE cloned_db WITH TEMPLATE postgres;",
+    ] {
+        sqlx::raw_sql(sql).execute(&pg_pool).await.unwrap();
+    }
 
     // Connect to `shadow_db` — must NOT see `items` from `postgres`!
     let shadow_url = format!("postgresql://postgres@127.0.0.1:{port}/shadow_db?sslmode=disable");
@@ -381,11 +374,11 @@ async fn sqlx_pgpool_binary_numeric_interval_arrays_advisory_locks_and_skip_lock
     assert_eq!(feb29, "2024-02-29");
 
     // ISO 8601 interval arithmetic
-    let iso_sec: f64 = sqlx::query_scalar("SELECT EXTRACT(epoch FROM INTERVAL 'PT1H30M15S')")
+    let iso_sec: Decimal = sqlx::query_scalar("SELECT EXTRACT(epoch FROM INTERVAL 'PT1H30M15S')")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert!((iso_sec - 5415.0).abs() < 0.001);
+    assert_eq!(iso_sec, Decimal::from(5415));
 
     // UNNEST parallel arrays WITH ORDINALITY
     let unnested: Vec<(i32, String, i64)> = sqlx::query_as(
@@ -506,7 +499,7 @@ async fn recursive_ctes_lateral_json_agg_joined_dml_partial_indexes_and_alter_ta
     .await
     .unwrap();
 
-    let tree: Vec<(i32, String, i64)> = sqlx::query_as(
+    let tree: Vec<(i32, String, i32)> = sqlx::query_as(
         "WITH RECURSIVE tree AS (
              SELECT id, name, 0 AS depth FROM org WHERE parent_id IS NULL
              UNION ALL
@@ -949,11 +942,11 @@ async fn review_hardening_regression_suite() {
         "1 month and 30 days must deduplicate identically in DISTINCT"
     );
 
-    let dt_iv: f64 = sqlx::query_scalar("SELECT EXTRACT(epoch FROM INTERVAL '3 04:05:06')")
+    let dt_iv: Decimal = sqlx::query_scalar("SELECT EXTRACT(epoch FROM INTERVAL '3 04:05:06')")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert!((dt_iv - (3.0 * 86400.0 + 4.0 * 3600.0 + 5.0 * 60.0 + 6.0)).abs() < 0.001);
+    assert_eq!(dt_iv, Decimal::from(3 * 86_400 + 4 * 3_600 + 5 * 60 + 6));
 
     // 7. Advisory lock session + xact re-entrancy on same connection & 1-arg vs 2-arg key-space separation
     let mut c1 = pool.acquire().await.unwrap();

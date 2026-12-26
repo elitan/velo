@@ -39,6 +39,7 @@ rust-embed = "8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+regex = "1"
 sha2 = "0.10"
 sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-tokio", "chrono", "uuid", "json", "migrate", "macros", "sqlx-toml"] }
 thiserror = "2"

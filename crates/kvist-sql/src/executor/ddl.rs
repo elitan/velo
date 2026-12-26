@@ -4,6 +4,7 @@ use super::*;
 
 use serde_json::Value as Json;
 
+use super::describe::TableExpr;
 use crate::foreign_keys::{has_unique_key, referenced_columns, resolve_new_key};
 
 type Rows = Vec<(Vec<u8>, Vec<Value>)>;
@@ -317,11 +318,26 @@ impl Session {
                 return Err(SqlError::duplicate_table(&idx.name));
             }
         }
+        for col in &schema.columns {
+            self.check_default(col, &schema)?;
+        }
+        for check in &schema.check_constraints {
+            self.check_table_expr(check, TableExpr::Check, &schema)?;
+        }
         let fks = std::mem::take(&mut schema.foreign_keys);
         schema.foreign_keys = self.resolve_new_keys(&schema, fks, &mut effects)?;
         save_table_to_batch(&mut wb, &schema)?;
         self.commit_or_stage(wb, effects)?;
         Ok(QueryResult::empty("CREATE TABLE"))
+    }
+
+    fn check_default(&self, col: &ColumnDef, schema: &TableSchema) -> SqlResult<()> {
+        match &col.default_expr {
+            Some(e) if !col.auto_increment => {
+                self.check_table_expr(e, TableExpr::Default(col), schema)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn resolve_new_keys(
@@ -592,7 +608,7 @@ impl Session {
                 }
                 schema.columns[c].auto_increment = is_nextval;
                 schema.columns[c].default_expr = (!is_nextval).then(|| expr.clone());
-                Ok(())
+                self.check_default(&schema.columns[c], schema)
             }
             AlterTableAction::AlterColumnDropDefault(name) => {
                 let c = column(schema, name)?;
@@ -631,6 +647,7 @@ impl Session {
         params: &[Value],
     ) -> SqlResult<()> {
         self.validate_column_type(col)?;
+        self.check_default(col, schema)?;
         if col.primary_key && !schema.primary_key.is_empty() {
             return Err(multiple_primary_keys(schema));
         }
@@ -693,6 +710,9 @@ impl Session {
             schema.unique_names.push(name);
         }
         let (names, checks): (Vec<_>, Vec<_>) = new.checks.into_iter().unzip();
+        for check in &checks {
+            self.check_table_expr(check, TableExpr::Check, schema)?;
+        }
         for (_, row) in rows {
             check_exprs(
                 schema,
@@ -1077,8 +1097,10 @@ impl Session {
                     let env = RowEnv {
                         col_names: &names,
                         values: row,
+                        types: &[],
                         params,
                         active_branch: &self.branch,
+                        outer: &[],
                     };
                     eval_expr(expr, &env)?
                 }
@@ -1090,6 +1112,10 @@ impl Session {
             row[c] = new;
         }
         schema.columns[c] = col;
+        self.check_default(&schema.columns[c], schema)?;
+        for check in &schema.check_constraints {
+            self.check_table_expr(check, TableExpr::Check, schema)?;
+        }
         if !changed {
             return Ok(());
         }
@@ -1162,6 +1188,12 @@ impl Session {
             text_expression: ci.method == IndexMethod::Gin
                 && ci.expressions.first().is_some_and(gives_text_vector),
         };
+        for e in &idx.expressions {
+            self.check_table_expr(e, TableExpr::Index, &schema)?;
+        }
+        if let Some(e) = &idx.where_clause {
+            self.check_table_expr(e, TableExpr::IndexPredicate, &schema)?;
+        }
         let rows = self.table_rows(&schema)?;
         self.build_index(&mut wb, &mut schema, idx, &rows)?;
         save_table_to_batch(&mut wb, &schema)?;
@@ -1226,6 +1258,7 @@ impl Session {
         if !(is_view && or_replace) && self.relation_exists(&schema, name)? {
             return Err(SqlError::duplicate_table(name));
         }
+        self.check_query(query)?;
         let mut wb = WriteBatch::new(&self.branch).with_message(format!("CREATE VIEW {name}"));
         let view = ViewSchema {
             schema: schema.clone(),
