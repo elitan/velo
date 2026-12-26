@@ -5,6 +5,7 @@ use crate::ast::{
     BinaryOp, ColumnDef, Expr, ForeignKeyAction, IndexMethod, Query, TableConstraint, UnaryOp,
 };
 use crate::error::{SqlError, SqlResult};
+use crate::multimodal::VectorMetric;
 use crate::types::{DataType, Value, encode_sort_key, sort_key_value_len};
 
 pub const PREFIX_CAT_TABLE: &[u8] = b"\x01cat/tbl/";
@@ -67,6 +68,13 @@ pub struct IndexSchema {
     pub expressions: Vec<Expr>,
     #[serde(default)]
     pub where_clause: Option<Expr>,
+    /// Distance an HNSW index is built for. Indexes from before this field are all L2.
+    #[serde(default, skip_serializing_if = "VectorMetric::is_default")]
+    pub metric: VectorMetric,
+    /// Whether this is a GIN index over an expression that gives a `tsvector`. Older versions
+    /// accepted any expression, but left the index empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_expression: bool,
 }
 
 impl IndexSchema {
@@ -150,6 +158,14 @@ impl ForeignKeyConstraint {
 }
 
 impl TableSchema {
+    /// Whether a GIN index holds the lexemes of `tsvector` values.
+    pub fn is_text_index(&self, idx: &IndexSchema) -> bool {
+        let first = idx.columns.first();
+        idx.method == IndexMethod::Gin
+            && (idx.text_expression
+                || first.is_some_and(|&c| self.columns[c].data_type == DataType::TsVector))
+    }
+
     pub fn col_index(&self, name: &str) -> Option<usize> {
         self.columns
             .iter()
@@ -220,6 +236,8 @@ impl TableSchema {
                 method: IndexMethod::BTree,
                 expressions: Vec::new(),
                 where_clause: None,
+                metric: VectorMetric::default(),
+                text_expression: false,
             });
         }
 
@@ -982,6 +1000,11 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             Value::Numeric(n) => n.to_pg_text(),
             Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
             Value::Interval(iv) => format!("'{}'::interval", iv.to_pg_text()),
+            Value::TsVector(_) | Value::TsQuery(_) => format!(
+                "'{}'::{}",
+                v.to_pg_text().replace('\'', "''"),
+                v.data_type().pg_name()
+            ),
             other => format!("'{}'", other.to_pg_text().replace('\'', "''")),
         },
         Expr::Param(n) => format!("${n}"),
@@ -1031,6 +1054,8 @@ pub fn format_expr_sql(expr: &Expr) -> String {
                 BinaryOp::JsonKeyAll => "?&",
                 BinaryOp::VecL2 => "<->",
                 BinaryOp::VecCosine => "<=>",
+                BinaryOp::VecIp => "<#>",
+                BinaryOp::TsMatch => "@@",
             };
             format!(
                 "({} {} {})",

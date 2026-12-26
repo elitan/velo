@@ -1,6 +1,7 @@
 use crate::ast::*;
 use crate::error::{SqlError, SqlResult};
 use crate::lexer::{Token, tokenize};
+use crate::multimodal::VectorMetric;
 use crate::types::{DataType, Value};
 
 type ParsedDataType = (
@@ -614,6 +615,7 @@ impl Parser {
             let mut columns = Vec::new();
             let mut expressions = Vec::new();
             let mut has_non_col_expr = false;
+            let mut metric = VectorMetric::default();
             loop {
                 let expr = self.parse_expr()?;
                 match &expr {
@@ -625,7 +627,12 @@ impl Parser {
                 expressions.push(expr);
                 // Consume optional ASC/DESC/NULLS FIRST|LAST/COLLATE/opclass
                 while !matches!(self.peek(), Token::Comma | Token::RParen | Token::Eof) {
-                    self.next();
+                    if let Token::Ident(class) = self.next()
+                        && method == IndexMethod::Hnsw
+                        && class.to_ascii_lowercase().ends_with("_ops")
+                    {
+                        metric = VectorMetric::from_operator_class(&class)?;
+                    }
                 }
                 if !self.eat(&Token::Comma) {
                     break;
@@ -668,6 +675,7 @@ impl Parser {
                 unique,
                 if_not_exists,
                 method,
+                metric,
             }));
         }
         if self.eat_kw("TEMP") || self.eat_kw("TEMPORARY") {
@@ -1053,6 +1061,8 @@ impl Parser {
                 DataType::Interval
             }
             "json" | "jsonb" => DataType::Jsonb,
+            "tsvector" => DataType::TsVector,
+            "tsquery" => DataType::TsQuery,
             "vector" => {
                 let mut dim = 0usize;
                 if self.eat(&Token::LParen) {
@@ -2530,6 +2540,10 @@ impl Parser {
                     Token::Minus => BinaryOp::Sub,
                     Token::Star => BinaryOp::Mul,
                     Token::Slash => BinaryOp::Div,
+                    Token::AtAt => BinaryOp::TsMatch,
+                    Token::VecL2 => BinaryOp::VecL2,
+                    Token::VecCosine => BinaryOp::VecCosine,
+                    Token::VecIp => BinaryOp::VecIp,
                     other => {
                         return Err(SqlError::syntax(format!("unsupported OPERATOR({other:?})")));
                     }
@@ -2609,6 +2623,8 @@ impl Parser {
             Token::Concat => Some((BinaryOp::Concat, 40, 41)),
             Token::VecL2 => Some((BinaryOp::VecL2, 42, 43)),
             Token::VecCosine => Some((BinaryOp::VecCosine, 42, 43)),
+            Token::VecIp => Some((BinaryOp::VecIp, 42, 43)),
+            Token::AtAt => Some((BinaryOp::TsMatch, 30, 31)),
             Token::Plus => Some((BinaryOp::Add, 50, 51)),
             Token::Minus => Some((BinaryOp::Sub, 50, 51)),
             Token::Star => Some((BinaryOp::Mul, 60, 61)),
@@ -2646,6 +2662,17 @@ impl Parser {
             return Ok(Expr::Unary {
                 op: UnaryOp::Neg,
                 expr: Box::new(inner),
+            });
+        }
+        if self.eat(&Token::BangBang) {
+            let inner = self.parse_expr_bp(75)?;
+            return Ok(Expr::Function {
+                name: "tsquery_not".into(),
+                args: vec![inner],
+                distinct: false,
+                over: None,
+                filter: None,
+                order_by: Vec::new(),
             });
         }
         if self.eat(&Token::Plus) {

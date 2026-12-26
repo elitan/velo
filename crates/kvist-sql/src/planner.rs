@@ -5,6 +5,7 @@
 //! - `IndexScan` (O(log N) secondary B-Tree index equality scan)
 //! - `IndexRangeScan` (O(log N + K) B-Tree range scan on PK or secondary index for `>`, `>=`, `<`, `<=`, `BETWEEN`, `LIKE 'prefix%'`)
 //! - `GinJsonbScan` (CoW GIN inverted path intersection for JSONB `@>`)
+//! - `GinTextScan` (CoW GIN lexeme postings for `tsvector @@ tsquery`)
 //! - `HnswVectorScan` (SIMD binary CoW HNSW approximate nearest-neighbor graph scan)
 //! - `Bm25FtsScan` (CoW BM25 inverted-index top-K scan)
 //! - `SeqScan` (CoW B+Tree scan with optional early-stop `LIMIT` pushdown)
@@ -12,8 +13,10 @@
 use crate::ast::{
     BinaryOp, Expr, IndexMethod, OrderByExpr, Query, SelectStmt, SetExpr, TableFactor,
 };
-use crate::catalog::TableSchema;
+use crate::catalog::{IndexSchema, TableSchema, format_expr_sql};
 use crate::multimodal::VectorMetric;
+use crate::tsearch;
+use crate::types::{DataType, Value};
 
 #[derive(Debug, Clone)]
 pub enum BoundExpr {
@@ -47,6 +50,12 @@ pub enum ScanPlan {
         index_name: String,
         index_id: u32,
         needle_expr: Expr,
+    },
+    GinTextScan {
+        table: String,
+        index_name: String,
+        index_id: u32,
+        query_expr: Expr,
     },
     HnswVectorScan {
         table: String,
@@ -97,6 +106,9 @@ impl ScanPlan {
             Self::GinJsonbScan {
                 table, index_name, ..
             } => format!("GinJsonbScan on {table} using {index_name} (CoW GIN @> index)"),
+            Self::GinTextScan {
+                table, index_name, ..
+            } => format!("GinTextScan on {table} using {index_name} (CoW GIN @@ index)"),
             Self::HnswVectorScan {
                 table,
                 index_name,
@@ -136,32 +148,64 @@ pub fn plan_table_scan(
     order_by: &[OrderByExpr],
     limit_hint: Option<usize>,
 ) -> ScanPlan {
-    // 1. Check HNSW vector ANN fast path: `ORDER BY vec_col <-> query_vec LIMIT k`
+    let mut eq_preds: Vec<(&str, &Expr)> = Vec::new();
+    let mut range_preds: Vec<(&str, BinaryOp, &Expr)> = Vec::new();
+    let mut gin_preds: Vec<(&str, &Expr)> = Vec::new();
+    if let Some(w) = where_clause {
+        collect_predicates(
+            w,
+            schema,
+            alias,
+            &mut eq_preds,
+            &mut range_preds,
+            &mut gin_preds,
+        );
+    }
+
+    // 1. Primary Key single-column equality lookup (O(log N) fastest path!)
+    if schema.primary_key.len() == 1 {
+        let pk_col = &schema.columns[schema.primary_key[0]].name;
+        if let Some((_, val_expr)) = eq_preds
+            .iter()
+            .find(|(c, _)| c.eq_ignore_ascii_case(pk_col))
+        {
+            return ScanPlan::PkLookup {
+                table: schema.name.clone(),
+                pk_expr: (*val_expr).clone(),
+            };
+        }
+    }
+
+    // 2. Check HNSW vector ANN fast path: `ORDER BY vec_col <-> query_vec LIMIT k`
     if let (Some(first_ord), Some(k)) = (order_by.first(), limit_hint)
         && first_ord.asc
+        // The index does not list rows without a vector, which would have to come first.
+        && first_ord.nulls_first != Some(true)
         && let Expr::Binary { left, op, right } = &first_ord.expr
-        && matches!(op, BinaryOp::VecL2 | BinaryOp::VecCosine)
-        && let Some(col_name) = extract_col_for_scan(left, schema, alias)
+        && let Some(metric) = VectorMetric::from_operator(*op)
+        && let Some((col_name, query)) = (extract_col_for_scan(left, schema, alias).zip(Some(right)))
+            .or_else(|| extract_col_for_scan(right, schema, alias).zip(Some(left)))
+        && is_same_for_all_rows(query)
         && let Some(col_idx) = schema.col_index(col_name)
+        // An index only knows the order of one distance. Others need a scan.
         && let Some(idx) = schema.indexes.iter().find(|i| {
-            i.method == IndexMethod::Hnsw && i.where_clause.is_none() && i.columns == vec![col_idx]
+            i.method == IndexMethod::Hnsw
+                && i.metric == metric
+                && i.where_clause.is_none()
+                && i.columns == vec![col_idx]
         })
     {
         return ScanPlan::HnswVectorScan {
             table: schema.name.clone(),
             index_name: idx.name.clone(),
             index_id: idx.id,
-            query_expr: (**right).clone(),
-            metric: if *op == BinaryOp::VecL2 {
-                VectorMetric::L2
-            } else {
-                VectorMetric::Cosine
-            },
+            query_expr: (**query).clone(),
+            metric,
             k: k.max(1),
         };
     }
 
-    // 2. Check BM25 FTS fast path: `ORDER BY bm25_score(col, 'query') DESC LIMIT k`
+    // 3. Check BM25 FTS fast path: `ORDER BY bm25_score(col, 'query') DESC LIMIT k`
     if let (Some(first_ord), Some(k)) = (order_by.first(), limit_hint)
         && !first_ord.asc
         && let Expr::Function { name, args, .. } = &first_ord.expr
@@ -180,34 +224,6 @@ pub fn plan_table_scan(
             query_expr: args[1].clone(),
             k: k.max(1),
         };
-    }
-
-    let mut eq_preds: Vec<(&str, &Expr)> = Vec::new();
-    let mut range_preds: Vec<(&str, BinaryOp, &Expr)> = Vec::new();
-    let mut gin_preds: Vec<(&str, &Expr)> = Vec::new();
-    if let Some(w) = where_clause {
-        collect_predicates(
-            w,
-            schema,
-            alias,
-            &mut eq_preds,
-            &mut range_preds,
-            &mut gin_preds,
-        );
-    }
-
-    // 3. Primary Key single-column equality lookup (O(log N) fastest path!)
-    if schema.primary_key.len() == 1 {
-        let pk_col = &schema.columns[schema.primary_key[0]].name;
-        if let Some((_, val_expr)) = eq_preds
-            .iter()
-            .find(|(c, _)| c.eq_ignore_ascii_case(pk_col))
-        {
-            return ScanPlan::PkLookup {
-                table: schema.name.clone(),
-                pk_expr: (*val_expr).clone(),
-            };
-        }
     }
 
     // 4. Secondary B-Tree equality lookup on the leading column (skip partial and expression indexes)
@@ -248,6 +264,23 @@ pub fn plan_table_scan(
                     index_name: idx.name.clone(),
                     index_id: idx.id,
                     needle_expr: (*needle_expr).clone(),
+                };
+            }
+        }
+    }
+
+    // 5b. CoW GIN text search `@@` index lookup
+    if let Some(w) = where_clause {
+        for idx in &schema.indexes {
+            if schema.is_text_index(idx)
+                && idx.where_clause.is_none()
+                && let Some(query_expr) = find_text_query(w, idx, schema, alias)
+            {
+                return ScanPlan::GinTextScan {
+                    table: schema.name.clone(),
+                    index_name: idx.name.clone(),
+                    index_id: idx.id,
+                    query_expr: query_expr.clone(),
                 };
             }
         }
@@ -484,6 +517,144 @@ fn is_const_or_param(expr: &Expr) -> bool {
     }
 }
 
+/// Whether `expr` can be evaluated once, without a row and without the executor.
+fn is_same_for_all_rows(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Param(_) => true,
+        Expr::Cast { expr, .. } | Expr::Unary { expr, .. } => is_same_for_all_rows(expr),
+        Expr::Binary { left, right, .. } => {
+            is_same_for_all_rows(left) && is_same_for_all_rows(right)
+        }
+        Expr::ArrayLiteral(items) => items.iter().all(is_same_for_all_rows),
+        Expr::Function {
+            name,
+            args,
+            over: None,
+            filter: None,
+            ..
+        } => {
+            let name = name.to_ascii_lowercase();
+            (tsearch::functions::result_type(&name).is_some()
+                || matches!(
+                    name.as_str(),
+                    "coalesce" | "concat" | "lower" | "upper" | "trim" | "btrim" | "replace"
+                ))
+                && args.iter().all(is_same_for_all_rows)
+        }
+        _ => false,
+    }
+}
+
+/// The query of a condition `indexed @@ query` that must hold for `expr` to be true.
+fn find_text_query<'a>(
+    expr: &'a Expr,
+    idx: &IndexSchema,
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> Option<&'a Expr> {
+    let Expr::Binary { left, op, right } = expr else {
+        return None;
+    };
+    match op {
+        BinaryOp::And => find_text_query(left, idx, schema, alias)
+            .or_else(|| find_text_query(right, idx, schema, alias)),
+        BinaryOp::TsMatch => [(left, right), (right, left)]
+            .into_iter()
+            .find(|(document, query)| {
+                is_indexed_text(document, idx, schema, alias) && is_same_for_all_rows(query)
+            })
+            .map(|(_, query)| &**query),
+        _ => None,
+    }
+}
+
+/// Whether `expr` is the `tsvector` column or expression that `idx` covers.
+fn is_indexed_text(
+    expr: &Expr,
+    idx: &IndexSchema,
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> bool {
+    match (idx.expressions.as_slice(), idx.columns.as_slice()) {
+        ([indexed, ..], _) => {
+            // Shown as `...` when there is no SQL for a part of it, which then may differ.
+            let sql = |e: &Expr| {
+                Some(format_expr_sql(&simplify(e, schema, alias))).filter(|s| !s.contains("..."))
+            };
+            sql(expr).is_some_and(|s| Some(s) == sql(indexed))
+        }
+        ([], [column, ..]) => extract_col_for_scan(expr, schema, alias)
+            .is_some_and(|name| schema.col_index(name) == Some(*column)),
+        _ => false,
+    }
+}
+
+/// Whether an index expression always gives a `tsvector`.
+pub(crate) fn gives_text_vector(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function { name, .. } => {
+            tsearch::functions::result_type(&name.to_ascii_lowercase()) == Some(DataType::TsVector)
+        }
+        Expr::Cast { data_type, .. } => *data_type == DataType::TsVector,
+        Expr::Binary {
+            left,
+            op: BinaryOp::Concat,
+            right,
+        } => gives_text_vector(left) || gives_text_vector(right),
+        _ => false,
+    }
+}
+
+/// Removes differences in spelling between two uses of the same expression: table names, case,
+/// and casts of string literals to text (such as `'english'::regconfig`).
+fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
+    if let Some(name) = extract_col_for_scan(expr, schema, alias) {
+        return Expr::Identifier(name.to_ascii_lowercase());
+    }
+    let simplify = |e: &Expr| simplify(e, schema, alias);
+    match expr {
+        Expr::Cast {
+            expr: inner,
+            data_type,
+            numeric_precision,
+            numeric_scale,
+        } => match (&**inner, data_type) {
+            (literal @ Expr::Literal(Value::Text(_)), DataType::Text) => literal.clone(),
+            _ => Expr::Cast {
+                expr: Box::new(simplify(inner)),
+                data_type: data_type.clone(),
+                numeric_precision: *numeric_precision,
+                numeric_scale: *numeric_scale,
+            },
+        },
+        Expr::Binary { left, op, right } => Expr::Binary {
+            left: Box::new(simplify(left)),
+            op: *op,
+            right: Box::new(simplify(right)),
+        },
+        Expr::Unary { op, expr } => Expr::Unary {
+            op: *op,
+            expr: Box::new(simplify(expr)),
+        },
+        Expr::Function {
+            name,
+            args,
+            distinct: false,
+            over: None,
+            filter: None,
+            order_by,
+        } if order_by.is_empty() => Expr::Function {
+            name: name.to_ascii_lowercase(),
+            args: args.iter().map(simplify).collect(),
+            distinct: false,
+            over: None,
+            filter: None,
+            order_by: Vec::new(),
+        },
+        _ => expr.clone(),
+    }
+}
+
 /// Produce human-readable EXPLAIN lines for a query.
 pub fn format_explain_query(
     query: &Query,
@@ -607,5 +778,46 @@ fn format_explain_select(
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{SetExpr, Statement};
+    use crate::parser::parse_one;
+    use crate::{Session, catalog::load_table};
+    use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
+    use std::sync::Arc;
+
+    #[test]
+    fn gin_indexes_that_were_left_empty_are_not_used() {
+        let store = KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let sql = "CREATE TABLE t (id INT PRIMARY KEY, body TEXT);
+            CREATE INDEX ON t USING gin (to_tsvector('english', body))";
+        Session::new(store.clone(), "main")
+            .execute_sql(sql)
+            .unwrap();
+        let snapshot = store.read_branch("main").unwrap();
+        let mut table = load_table(&snapshot, "t").unwrap().unwrap();
+        let sql = "SELECT id FROM t WHERE to_tsvector('english', body) @@ 'fox'::tsquery";
+        let Statement::Query(query) = parse_one(sql).unwrap() else {
+            panic!("not a query")
+        };
+        let SetExpr::Select(select) = &query.body else {
+            panic!("not a SELECT")
+        };
+        let filter = select.where_clause.as_ref();
+        let plan = |table: &TableSchema| plan_table_scan(table, None, filter, &[], None);
+        assert!(matches!(plan(&table), ScanPlan::GinTextScan { .. }));
+        // Schemas of older versions do not have the flag.
+        table.indexes[0].text_expression = false;
+        assert!(matches!(plan(&table), ScanPlan::SeqScan { .. }));
     }
 }

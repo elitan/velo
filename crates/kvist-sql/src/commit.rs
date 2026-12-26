@@ -17,6 +17,7 @@ use crate::catalog::{
 };
 use crate::error::SqlResult;
 use crate::interrupt::Locker;
+use crate::multimodal::update_fts_stats;
 use crate::types::{Value, decode_row};
 
 /// Row locks only avoid needless retries and aborts; correctness comes from `still_valid`.
@@ -284,9 +285,10 @@ fn exists(snap: &ReadSnapshot, prefix: &[u8]) -> SqlResult<bool> {
         .is_empty())
 }
 
-/// Never move a counter backwards when several writers commit out of order.
-pub(crate) fn merge_counters(head: &ReadSnapshot, ops: &mut [KvOp]) -> SqlResult<()> {
-    for op in ops {
+/// Combine totals that several writers change with the latest ones: never move a counter
+/// backwards, and count the documents of all writers in full-text indexes.
+pub(crate) fn merge_counters(head: &ReadSnapshot, ops: &mut Vec<KvOp>) -> SqlResult<()> {
+    for op in ops.iter_mut() {
         if let KvOp::Put { key, value } = op
             && is_counter_key(strip_db_namespace(key))
             && let Some(cur) = head.get(key)?
@@ -294,7 +296,7 @@ pub(crate) fn merge_counters(head: &ReadSnapshot, ops: &mut [KvOp]) -> SqlResult
             *value = encode_u64(decode_u64(&cur).max(decode_u64(value)));
         }
     }
-    Ok(())
+    update_fts_stats(head, ops)
 }
 
 pub(crate) fn op_key(op: &KvOp) -> &Vec<u8> {

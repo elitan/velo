@@ -38,6 +38,7 @@ use crate::error::{SqlError, SqlResult};
 use crate::multimodal::{
     VectorMetric, inline_bm25_score, jsonb_contains, jsonb_get, vector_distance,
 };
+use crate::tsearch;
 use crate::types::{DataType, Value};
 
 /// Row binding environment for expression evaluation (supports qualified `alias.col` and unqualified `col`).
@@ -317,7 +318,11 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
     if lv.is_null() || rv.is_null() {
         return Ok(Value::Null);
     }
+    if let Some(result) = tsearch::functions::combine_operator(op, &lv, &rv) {
+        return result;
+    }
     match op {
+        BinaryOp::TsMatch => tsearch::functions::match_operator(&lv, &rv).map(Value::Bool),
         BinaryOp::Eq => Ok(Value::Bool(lv.cmp_sql(&rv) == Some(Ordering::Equal))),
         BinaryOp::Neq => Ok(Value::Bool(lv.cmp_sql(&rv) != Some(Ordering::Equal))),
         BinaryOp::Lt => Ok(Value::Bool(lv.cmp_sql(&rv) == Some(Ordering::Less))),
@@ -618,7 +623,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
             };
             Ok(Value::Bool(keys.iter().all(|k| jsonb_has_key(&lj, k))))
         }
-        BinaryOp::VecL2 | BinaryOp::VecCosine => {
+        BinaryOp::VecL2 | BinaryOp::VecCosine | BinaryOp::VecIp => {
             let va = match lv.cast_to(&DataType::Vector(0))? {
                 Value::Vector(v) => v,
                 _ => return Err(SqlError::invalid_value("expected vector operand")),
@@ -627,11 +632,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                 Value::Vector(v) => v,
                 _ => return Err(SqlError::invalid_value("expected vector operand")),
             };
-            let metric = if op == BinaryOp::VecL2 {
-                VectorMetric::L2
-            } else {
-                VectorMetric::Cosine
-            };
+            let metric = VectorMetric::from_operator(op).unwrap_or_default();
             Ok(Value::Float64(vector_distance(&va, &vb, metric)?))
         }
         BinaryOp::And | BinaryOp::Or => unreachable!(),
@@ -834,6 +835,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 "client_encoding" | "server_encoding" => "UTF8",
                 "timezone" => "UTC",
                 "standard_conforming_strings" => "on",
+                "default_text_search_config" => "pg_catalog.english",
                 _ => "",
             };
             Ok(Value::Text(val.into()))
@@ -860,6 +862,7 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             Value::Null => Ok(Value::Null),
             Value::Text(s) => Ok(Value::Int64(s.chars().count() as i64)),
             Value::Bytea(b) => Ok(Value::Int64(b.len() as i64)),
+            Value::TsVector(v) => Ok(Value::Int64(v.len() as i64)),
             other => Ok(Value::Int64(other.to_pg_text().chars().count() as i64)),
         },
         "octet_length" => match eval_arg(args, 0, env)? {
@@ -1624,9 +1627,17 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             };
             Ok(Value::Float64(out))
         }
-        other => Err(SqlError::feature_not_supported(format!(
-            "unknown function: {other}()"
-        ))),
+        other => {
+            if tsearch::functions::result_type(other).is_some() {
+                let args: SqlResult<Vec<Value>> = args.iter().map(|a| eval_expr(a, env)).collect();
+                if let Some(result) = tsearch::functions::call(other, &args?) {
+                    return result;
+                }
+            }
+            Err(SqlError::feature_not_supported(format!(
+                "unknown function: {other}()"
+            )))
+        }
     }
 }
 

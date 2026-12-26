@@ -161,6 +161,10 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
             Ok(Value::Jsonb(v))
         }
         DataType::Array(inner) => decode_pg_binary_array(bytes, &inner),
+        DataType::TsVector | DataType::TsQuery => Err(SqlError::feature_not_supported(format!(
+            "binary {} parameters; send them as text",
+            dt.pg_name()
+        ))),
         _ => {
             let s = std::str::from_utf8(bytes)
                 .map_err(|_| SqlError::invalid_value("invalid UTF-8 binary text"))?;
@@ -282,6 +286,14 @@ pub fn encode_field_checked(
         }
         DataType::Array(inner) => match val {
             Value::Array(items) => Ok(Some(encode_pg_binary_array(items, inner))),
+            _ => Err(mismatch()),
+        },
+        DataType::TsVector => match val.cast_to(col_type)? {
+            Value::TsVector(v) => Ok(Some(v.encode_wire())),
+            _ => Err(mismatch()),
+        },
+        DataType::TsQuery => match val.cast_to(col_type)? {
+            Value::TsQuery(q) => Ok(Some(q.encode_wire())),
             _ => Err(mismatch()),
         },
         _ => Ok(Some(val.to_pg_text().into_bytes())),
