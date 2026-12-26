@@ -2,25 +2,79 @@
 
 [← Back to the README](../README.md)
 
-KvistDB targets the **80% of PostgreSQL that powers ~95% of modern applications** while skipping decades of legacy C surface area:
+Kvist speaks the PostgreSQL protocol and aims for the SQL that most applications use. We compare its answers with PostgreSQL 18. To clients it reports version 17.
 
-| Supported in KvistDB Today | Intentionally Out of Scope |
+| Supported | Not planned |
 |---|---|
-| **Wire Protocol v3:** Simple & Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`), Text + Binary codecs, `COPY ... FROM STDIN`, `LISTEN`/`NOTIFY`; SCRAM-SHA-256 and TLS (see [self-hosting](self-hosting.md) for where they are available) | PL/pgSQL & server-side stored procedures / triggers |
-| **Clients & ORMs:** `psql` (including `\dt`, `\dn`, `\l`), `sqlx`, `tokio-postgres`, `node-postgres`, `postgres.js`, **Drizzle ORM** migrations & CRUD | PostgreSQL C extension ABI |
-| **Types:** `INT`/`BIGINT`/`SMALLINT`, `FLOAT`/`DOUBLE`, `NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`, `BYTEA`, `UUID`, `DATE`/`TIMESTAMP`/`TIMESTAMPTZ`, `JSONB`, Arrays, `SERIAL`/`IDENTITY`, `TSVECTOR`/`TSQUERY`, `VECTOR(N)` | Table inheritance, rules, XML, geometric & range types |
-| **SQL & ACID:** `SELECT/INSERT/UPDATE/DELETE`, `ON CONFLICT DO UPDATE/NOTHING`, `RETURNING`, `ALTER TABLE`, `JOIN`s, `GROUP BY`/`HAVING`, `DISTINCT ON`, CTEs (`WITH`, recursive), subqueries, window functions, `::cast`, `ILIKE`, POSIX regex (`~`/`~*`), `PK`/`UNIQUE`/`FK`/`CHECK`, `READ COMMITTED` (EvalPlanQual) + **8/8 Serializable SSI**, savepoints | Two-phase commit (`PREPARE TRANSACTION`) and logical replication slots |
-| **Beyond Postgres:** 64-bit Commit DAG, microsecond branches, `AS OF` PITR, branchable JSONB GIN + BM25 FTS + HNSW Vector + RRF, pure-Rust HTTPS S3/R2 4 KB page tiering, TCP CoW read replicas | Postgres autovacuum tuning (`VACUUM` reclaims expired commit history instead) and PgBouncer |
+| **Protocol:** simple and extended queries, pipelining, text and binary values, `COPY`, `LISTEN`/`NOTIFY`, query cancellation, SCRAM-SHA-256 and TLS | PL/pgSQL, functions, procedures and triggers |
+| **Errors:** SQLSTATE codes with the schema, table, column, constraint, detail and hint | C extensions |
+| **Types:** `SMALLINT`/`INT`/`BIGINT`, `REAL`/`DOUBLE PRECISION`, `NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`/`CHAR`, `BYTEA`, `UUID`, `DATE`, `TIMESTAMP`/`TIMESTAMPTZ`, `INTERVAL`, `JSON`/`JSONB`, arrays, enums, `TSVECTOR`/`TSQUERY`, `VECTOR(N)` | Table inheritance, rules, XML, geometric and range types |
+| **Tables:** `SERIAL`, identity and stored generated columns, sequences, views, schemas, primary, unique and foreign keys, `CHECK`, partial and expression indexes, `ALTER TABLE` | Two-phase commit and logical replication slots |
+| **Queries:** joins, `LATERAL`, CTEs (also recursive), subqueries, window functions, `DISTINCT ON`, `ON CONFLICT`, `RETURNING`, `ILIKE`, regular expressions, `EXPLAIN` | Autovacuum settings: Kvist drops old history by itself |
+| **Transactions:** `READ COMMITTED`, `REPEATABLE READ`, `SERIALIZABLE`, savepoints, row locks, advisory locks and deadlock detection | |
+
+Kvist also has [branches](branching.md), and [time travel, vector search and BM25 ranking](sql.md).
+
+## Migrations
+
+These are often what stops a migration tool, and they work as in PostgreSQL:
+
+- `CREATE TYPE ... AS ENUM`, and `ALTER TYPE ... ADD VALUE`, `RENAME VALUE` and `RENAME TO`
+- `CREATE`, `ALTER` and `DROP SEQUENCE`, and `nextval`, `currval`, `setval` and `lastval`
+- `GENERATED ALWAYS` or `BY DEFAULT AS IDENTITY`, and changing it with `ALTER COLUMN`
+- `GENERATED ALWAYS AS (...) STORED`
+- `COPY` in the text and CSV formats, with `HEADER`, `DELIMITER`, `QUOTE`, `ESCAPE` and `NULL`
+
+See [SQL extras](sql.md#sequences-enums-and-generated-columns) for examples.
+
+## Drivers and ORMs
+
+CI runs these against a real `kvistdb`:
+
+| Client | What is tested |
+|---|---|
+| Drizzle | `drizzle-kit` push, generated migrations, relational queries, savepoints |
+| Kysely | Migrations up and down, joins, CTEs, JSON helpers |
+| Prisma | The `@prisma/adapter-pg` driver adapter and its introspection queries, but not the `prisma` CLI |
+| `postgres.js` | Prepared statements, cursors, pipelining, `COPY`, error fields |
+| `sqlx` | `sqlx::migrate!`, connection pool, typed parameters |
+| `tokio-postgres` | Most of our own tests |
+
+`node-postgres` is what Drizzle, Kysely and Prisma connect with in these tests. `psql` works too, including `\d`, `\dt`, `\di`, `\ds`, `\dn`, `\l` and `\copy`, but not `\dT` and `\du`. [More about the test suite](../packages/orm-compat/README.md).
 
 ## Known gaps
 
-- **`NATURAL JOIN`** is not supported.
-- **`COPY`** only reads the text format, not CSV or binary.
-- **`DEFERRABLE INITIALLY DEFERRED`** constraints are checked at the end of each statement, not at commit.
-- **`FOR SHARE`** locks rows as strictly as `FOR UPDATE`.
-- **Regular expressions** have no back references or lookaround.
-- **Prepared statements:** missing tables and columns are reported at `Parse`, but most other mistakes only at `Execute`. A function that does not exist is only reported once a row needs it.
-- **Text search** has the `english` and `simple` configurations. `ts_headline()`, generated `TSVECTOR` columns and binary `TSVECTOR` parameters are missing.
-- **`pg_sleep()`** and other less common built-in functions may be missing.
+**Statements**
+
+- `CREATE EXTENSION` is an error, also for `vector`, which is built in. Remove it from your migrations.
+- `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE DOMAIN`, `CREATE TABLE ... AS`, `SELECT ... INTO`, temporary tables, materialized views, partitions, `MERGE`, `DO`, and roles or policies in SQL are missing.
+- `GRANT` and `REVOKE` are accepted but do nothing. Every connection to a branch can do everything on it.
+- `PREPARE`, `EXECUTE` and `DECLARE CURSOR` are missing in SQL. Prepared statements and cursors of drivers work, as they use the protocol.
+- `NATURAL JOIN`, `ROLLUP`, `CUBE`, `GROUPING SETS`, `SIMILAR TO`, `AT TIME ZONE` and `TABLESAMPLE` are missing.
+
+**Tables and types**
+
+- `DEFERRABLE INITIALLY DEFERRED` constraints are checked at the end of each statement, not at commit.
+- `ON DELETE SET DEFAULT`, `EXCLUDE`, `UNIQUE NULLS NOT DISTINCT` and virtual generated columns are missing.
+- `TIME`, `TIMETZ`, `INET`, `CIDR`, `MONEY` and `BIT` are missing. `JSON` columns are stored like `JSONB`.
+- Indexes can be `btree`, `gin`, `hnsw` or `bm25`, but not `hash`, `gist` or `brin`.
+
+**`COPY`**
+
+- The binary format, `COPY ... FROM ... WHERE` and `ON_ERROR ignore` are missing.
+- Files and programs on the server can't be used, only `STDIN` and `STDOUT`.
+
+**Functions**
+
+- Many less common ones are missing, such as `to_char()`, `regexp_replace()`, `age()` and `pg_sleep()`.
+- Regular expressions have no back references or lookaround.
+- Text search has the `english` and `simple` configurations. `ts_headline()` and binary `TSVECTOR` parameters are missing.
+
+**Errors and locks**
+
+- Error messages don't include the position in the query, so `psql` can't point at the mistake.
+- Some notices are not sent.
+- Missing tables and columns are reported when a statement is prepared, but some other mistakes only when it runs. A function that does not exist is only reported once a row needs it.
+- `FOR SHARE` locks rows as strictly as `FOR UPDATE`.
 
 Found something else? [Open an issue](https://github.com/elitan/kvist/issues) with the query.
