@@ -61,7 +61,7 @@ Or run with Docker:
 ```sh
 docker run -d --name kvistdb \
   -p 127.0.0.1:5433:5432 \
-  -v kvist-data:/data \
+  -v kvistdb-data:/data \
   ghcr.io/elitan/kvistdb:latest
 ```
 

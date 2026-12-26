@@ -85,7 +85,7 @@ kvistdb branch create agent_1 --ttl 2h
 Set `KVIST_PROJECT` or pass `--project` to choose a project. You can also pass `--url` and `--api-key`, but other users of the machine can see a key in the command line. A few things differ:
 
 - `reset`, `diff` and `merge` use the branch's parent instead of `main` by default, and `reset` only works with the parent.
-- A branch that has child branches doesn't expire until they are gone.
+- A branch doesn't expire while it is protected or has child branches.
 - Merging into a protected branch, which `main` is by default, needs `--confirm-protected`.
 - Time limits are checked once a minute, not every second.
 - `--data-dir` always means a local `kvistdb`, also when `KVIST_URL` is set.
@@ -117,4 +117,4 @@ Start the server with `--no-password` to turn passwords off. Every client that c
 
 ## The full server
 
-The [full Kvist server](self-hosting.md) manages branches through its dashboard and REST API instead of these commands, using the same per-branch SCRAM-SHA-256 password and permanent branch ID isolation model (plus password rotation from the dashboard or `POST /api/v1/branches/{slug}/rotate-password`). The dashboard can also compare and merge branches.
+The [full Kvist server](self-hosting.md) also manages branches through its dashboard and REST API, using the same per-branch SCRAM-SHA-256 password and permanent branch ID isolation model (plus password rotation from the dashboard or `POST /api/v1/branches/{slug}/rotate-password`). The dashboard can also compare and merge branches.

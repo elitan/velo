@@ -405,22 +405,24 @@ async fn known_gaps_are_still_gaps() {
         "CREATE TABLE c (at TIME)",
         "CREATE TABLE c (ip INET)",
         "CREATE INDEX i ON t USING hash (v)",
-        "COPY t TO STDOUT WITH (FORMAT binary)",
         "SELECT to_char(now(), 'YYYY')",
         "SELECT to_tsvector('german', 'Haus')",
     ] {
-        assert!(
-            db.simple_query(sql).await.is_err(),
-            "`{sql}` works now: update docs/compatibility.md"
-        );
+        let Err(e) = db.simple_query(sql).await else {
+            panic!("`{sql}` works now: update docs/compatibility.md");
+        };
+        // Refused by the server, not a lost connection.
+        assert!(e.as_db_error().is_some(), "{sql}: {e:?}");
     }
+    let binary = db.copy_out("COPY t TO STDOUT WITH (FORMAT binary)").await;
+    assert!(binary.err().unwrap().as_db_error().is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn documented_branch_commands_run() {
     let srv = Server::start("doc-branch", &[]);
     let db = connect(&srv.branch(&["url", "main"])).await.unwrap();
-    db.batch_execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)")
+    db.batch_execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3)")
         .await
         .unwrap();
     // `--at` has millisecond precision.
@@ -428,6 +430,9 @@ async fn documented_branch_commands_run() {
     let before = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     tokio::time::sleep(Duration::from_millis(20)).await;
     db.batch_execute("DELETE FROM t").await.unwrap();
+    let past = format!("SELECT COUNT(*) FROM t AS OF '{before}'");
+    let past = db.simple_query(&past).await.unwrap();
+    assert_eq!(first_value(&past).as_deref(), Some("3"));
 
     let page = read("docs/branching.md");
     let blocks = blocks(section(&page, "## Commands"), "sh");
@@ -437,16 +442,25 @@ async fn documented_branch_commands_run() {
             // This server did not run five minutes ago yet.
             let command = command.replace("--at -5m", &format!("--at {before}"));
             let args: Vec<&str> = command.split_whitespace().skip(1).collect();
-            srv.branch(&args);
+            let out = srv.branch(&args);
+            if command == "branch create agent_1" {
+                let agent = connect(&out).await.unwrap();
+                agent
+                    .batch_execute("INSERT INTO t VALUES (4)")
+                    .await
+                    .unwrap();
+                assert_eq!(common::count(&db).await, 0);
+            }
         }
         if block == &blocks[0] {
-            assert_eq!(common::count(&db).await, 0);
+            // What `agent_1` changed was merged.
+            assert_eq!(common::count(&db).await, 1);
             srv.branch(&["delete", "before"]);
         }
     }
     // The second block undid the mistake on `main`.
     let db = connect(&srv.branch(&["url", "main"])).await.unwrap();
-    assert_eq!(common::count(&db).await, 1);
+    assert_eq!(common::count(&db).await, 3);
 
     // The README's way to test on a throwaway branch.
     let check = r#"test "$KVIST_BRANCH" = task_1 && test -n "$DATABASE_URL" && exit 3"#;
