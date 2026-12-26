@@ -2,12 +2,13 @@
 //!
 //! Each reactive subscription registers the union of exact keys (`PREFIX_ROW`, `PREFIX_IDX`,
 //! `PREFIX_CAT_*`, etc.) and half-open `[start, end)` key ranges scanned during a tracked
-//! read transaction. On every durable commit, `ReactiveRegistry::match_commit` intersects
-//! the commit's written keys against active subscriptions on that branch and returns only
+//! read transaction. On every durable commit, `ReactiveRegistry::match_commit` looks up
+//! the commit's written keys in an index of what is read on that branch and returns only
 //! the subscription IDs whose actual read data may have changed.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -34,8 +35,8 @@ pub struct CommitEvent {
     pub full_branch_invalidation: bool,
 }
 
-/// Half-open key range `[start, end)` where `None` means unbounded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Half-open key range `[start, end)` where `None` means unbounded. Ordered by `start`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct KeyRange {
     pub start: Option<Vec<u8>>,
     pub end: Option<Vec<u8>>,
@@ -233,14 +234,319 @@ pub struct RegisterSummary {
     pub head_commit: u64,
 }
 
+type SubId = Arc<str>;
+
+/// The subscriptions that read the same key or range. Usually only one.
+enum Readers {
+    One(SubId),
+    Many(BTreeSet<SubId>),
+}
+
+impl Readers {
+    fn insert(&mut self, id: &SubId) {
+        match self {
+            Self::One(first) if first == id => {}
+            Self::One(first) => *self = Self::Many([first.clone(), id.clone()].into()),
+            Self::Many(ids) => _ = ids.insert(id.clone()),
+        }
+    }
+
+    /// Returns true if nobody is left.
+    fn remove(&mut self, id: &str) -> bool {
+        match self {
+            Self::One(only) => &**only == id,
+            Self::Many(ids) => {
+                ids.remove(id);
+                ids.is_empty()
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &SubId> {
+        let (one, many) = match self {
+            Self::One(id) => (Some(id), None),
+            Self::Many(ids) => (None, Some(ids)),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+}
+
+/// Finds the readers of a `T`.
+trait ReadIndex<T: ?Sized> {
+    /// `item` then shares its memory with the index.
+    fn add(&mut self, item: &mut Arc<T>, id: &SubId);
+    fn remove(&mut self, item: &T, id: &str);
+
+    /// Subscription `id` read `old` and now reads `new`. Both are sorted. Does nothing for what is
+    /// in both, because a query that runs again mostly reads the same.
+    fn replace(&mut self, old: &[Arc<T>], new: &mut [Arc<T>], id: &SubId)
+    where
+        T: Ord,
+    {
+        let mut old = old.iter().peekable();
+        for item in new {
+            while let Some(gone) = old.next_if(|o| *o < item) {
+                self.remove(gone, id);
+            }
+            match old.next_if(|o| *o == item) {
+                Some(same) => *item = same.clone(),
+                None => self.add(item, id),
+            }
+        }
+        for gone in old {
+            self.remove(gone, id);
+        }
+    }
+}
+
+type KeyIndex = HashMap<Arc<[u8]>, Readers>;
+
+impl ReadIndex<[u8]> for KeyIndex {
+    fn add(&mut self, item: &mut Arc<[u8]>, id: &SubId) {
+        match self.entry(item.clone()) {
+            Entry::Occupied(mut e) => {
+                *item = e.key().clone();
+                e.get_mut().insert(id);
+            }
+            Entry::Vacant(e) => _ = e.insert(Readers::One(id.clone())),
+        }
+    }
+
+    fn remove(&mut self, item: &[u8], id: &str) {
+        if self.get_mut(item).is_some_and(|readers| readers.remove(id)) {
+            HashMap::remove(self, item);
+        }
+    }
+}
+
+/// Ranges per block of a [`RangeIndex`]. A full one is split in two.
+const MAX_BLOCK: usize = 128;
+
+/// All ranges in order, in blocks that know how far their ranges reach. A search skips the blocks
+/// that end before the key, and stops at the first range that starts after it.
+#[derive(Default)]
+struct RangeIndex {
+    /// None of them is empty.
+    blocks: Vec<RangeBlock>,
+    len: usize,
+}
+
+struct RangeBlock {
+    ranges: Vec<(Arc<KeyRange>, Readers)>,
+    /// The range with the greatest end.
+    longest: Arc<KeyRange>,
+}
+
+impl RangeBlock {
+    fn new(ranges: Vec<(Arc<KeyRange>, Readers)>) -> Self {
+        let mut longest = &ranges[0].0;
+        for (range, _) in &ranges {
+            if range.ends_after(longest) {
+                longest = range;
+            }
+        }
+        Self {
+            longest: longest.clone(),
+            ranges,
+        }
+    }
+}
+
+impl KeyRange {
+    fn starts_after(&self, key: &[u8]) -> bool {
+        self.start.as_deref().is_some_and(|s| s > key)
+    }
+
+    fn ends_after(&self, other: &Self) -> bool {
+        match (&self.end, &other.end) {
+            (_, None) => false,
+            (None, _) => true,
+            (Some(a), Some(b)) => a > b,
+        }
+    }
+}
+
+impl RangeIndex {
+    /// The block that `range` belongs to, and its place there: `Err` if it is not there yet.
+    fn find(&self, range: &KeyRange) -> (usize, Result<usize, usize>) {
+        let after = (self.blocks).partition_point(|b| *b.ranges[0].0 <= *range);
+        let at = after.saturating_sub(1);
+        let place = self.blocks.get(at).map_or(Err(0), |b| {
+            b.ranges.binary_search_by(|(r, _)| (**r).cmp(range))
+        });
+        (at, place)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &(Arc<KeyRange>, Readers)> {
+        self.blocks.iter().flat_map(|b| &b.ranges)
+    }
+
+    /// The readers of all ranges that contain `key`.
+    fn containing(&self, key: &[u8]) -> impl Iterator<Item = &Readers> {
+        let started = (self.blocks).partition_point(|b| !b.ranges[0].0.starts_after(key));
+        let reaches = move |r: &KeyRange| r.end.as_deref().is_none_or(|end| key < end);
+        (self.blocks[..started].iter())
+            .filter(move |b| reaches(&b.longest))
+            .flat_map(move |b| {
+                (b.ranges.iter())
+                    .take_while(move |(r, _)| !r.starts_after(key))
+                    .filter(move |(r, _)| reaches(r))
+                    .map(|(_, readers)| readers)
+            })
+    }
+}
+
+impl ReadIndex<KeyRange> for RangeIndex {
+    fn add(&mut self, item: &mut Arc<KeyRange>, id: &SubId) {
+        let (at, place) = self.find(item);
+        match place {
+            Ok(i) => {
+                let (range, readers) = &mut self.blocks[at].ranges[i];
+                *item = range.clone();
+                readers.insert(id);
+            }
+            Err(i) => {
+                self.len += 1;
+                let entry = (item.clone(), Readers::One(id.clone()));
+                let Some(block) = self.blocks.get_mut(at) else {
+                    self.blocks.push(RangeBlock::new(vec![entry]));
+                    return;
+                };
+                block.ranges.insert(i, entry);
+                if item.ends_after(&block.longest) {
+                    block.longest = item.clone();
+                }
+                if block.ranges.len() > MAX_BLOCK {
+                    let mut ranges = std::mem::take(&mut block.ranges);
+                    let second = ranges.split_off(MAX_BLOCK / 2);
+                    *block = RangeBlock::new(ranges);
+                    self.blocks.insert(at + 1, RangeBlock::new(second));
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, item: &KeyRange, id: &str) {
+        let (at, Ok(i)) = self.find(item) else {
+            return;
+        };
+        let block = &mut self.blocks[at];
+        if !block.ranges[i].1.remove(id) {
+            return;
+        }
+        self.len -= 1;
+        block.ranges.remove(i);
+        if block.ranges.is_empty() {
+            self.blocks.remove(at);
+        } else if *block.longest == *item {
+            *block = RangeBlock::new(std::mem::take(&mut block.ranges));
+        }
+    }
+}
+
+/// What one subscription reads, sorted and without duplicates.
+#[derive(Default)]
+struct Reads {
+    keys: Vec<Arc<[u8]>>,
+    ranges: Vec<Arc<KeyRange>>,
+}
+
+impl From<ReadSet> for Reads {
+    fn from(read_set: ReadSet) -> Self {
+        let mut keys: Vec<_> = read_set.keys.into_iter().map(Arc::from).collect();
+        keys.sort_unstable();
+        let mut ranges: Vec<_> = read_set.ranges.into_iter().map(Arc::new).collect();
+        ranges.sort_unstable();
+        ranges.dedup();
+        Self { keys, ranges }
+    }
+}
+
+/// The subscriptions of one branch. The indexes find the ones that a commit affects without looking
+/// at the others.
+#[derive(Default)]
+struct BranchSubs {
+    subs: HashMap<SubId, Reads>,
+    keys: KeyIndex,
+    ranges: RangeIndex,
+}
+
+impl BranchSubs {
+    /// Returns what the subscription read before, so that the caller can free it without the lock.
+    fn insert(&mut self, id: SubId, mut reads: Reads) -> Option<Reads> {
+        // The indexes keep the first copy of the id, and `affected_by` needs all to be the same one.
+        let (id, old) = match self.subs.remove_entry(&id) {
+            Some((id, old)) => (id, Some(old)),
+            None => (id, None),
+        };
+        let none = Reads::default();
+        let Reads { keys, ranges } = old.as_ref().unwrap_or(&none);
+        self.keys.replace(keys, &mut reads.keys, &id);
+        self.ranges.replace(ranges, &mut reads.ranges, &id);
+        self.subs.insert(id, reads);
+        old
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        let Some(Reads { keys, ranges }) = self.subs.remove(id) else {
+            return false;
+        };
+        for key in &keys {
+            ReadIndex::remove(&mut self.keys, key, id);
+        }
+        for range in &ranges {
+            self.ranges.remove(range, id);
+        }
+        true
+    }
+
+    /// Every subscription for which [`ReadSet::intersects`] is true, sorted.
+    fn affected_by(&self, event: &CommitEvent) -> Vec<String> {
+        let written = &event.written_keys;
+        let mut hit: Vec<&SubId> = Vec::new();
+        if event.full_branch_invalidation {
+            hit.extend(self.subs.keys());
+        } else {
+            // Go through the shorter side and look things up in the longer one.
+            if written.len() <= self.keys.len() {
+                let readers = written.iter().filter_map(|k| self.keys.get(k.as_slice()));
+                hit.extend(readers.flat_map(Readers::iter));
+            } else {
+                for (key, readers) in &self.keys {
+                    if written.binary_search_by(|w| w.as_slice().cmp(key)).is_ok() {
+                        hit.extend(readers.iter());
+                    }
+                }
+            }
+            // A search reads up to a block or two, so many of them cost more than all ranges.
+            if written.len() <= self.ranges.len / 16 {
+                for key in written {
+                    hit.extend(self.ranges.containing(key).flat_map(Readers::iter));
+                }
+            } else {
+                for (range, readers) in self.ranges.iter() {
+                    if range.intersects_sorted(written) {
+                        hit.extend(readers.iter());
+                    }
+                }
+            }
+            // Most are found through several keys. An id has only one address.
+            hit.sort_unstable_by_key(|id| id.as_ptr());
+            hit.dedup_by_key(|id| id.as_ptr());
+        }
+        let mut ids: Vec<String> = hit.into_iter().map(|id| id.to_string()).collect();
+        ids.sort_unstable();
+        ids
+    }
+}
+
 /// Concurrent in-memory registry of active reactive `ReadSet`s scoped to a `KvistStore`.
 ///
 /// Subscription IDs are chosen by clients, so they are scoped to a branch: a client can never
 /// replace or remove another branch's subscription by reusing its ID.
 #[derive(Default)]
 pub struct ReactiveRegistry {
-    /// `branch -> (sub_id -> ReadSet)`
-    by_branch: RwLock<HashMap<String, HashMap<String, ReadSet>>>,
+    by_branch: RwLock<HashMap<String, BranchSubs>>,
 }
 
 impl ReactiveRegistry {
@@ -271,24 +577,28 @@ impl ReactiveRegistry {
             commit_id: read_set.commit_id.0,
             keys: read_set.keys.len(),
             ranges: read_set.ranges.len(),
-            full_table_scans: read_set.full_table_scans.clone(),
+            full_table_scans: std::mem::take(&mut read_set.full_table_scans),
             stale,
             head_commit,
         };
+        // Commits wait for the lock below, so everything else happens outside of it.
+        let reads = Reads::from(read_set);
 
         let mut by_branch = self.by_branch.write().unwrap();
         let exists = by_branch
-            .get(&read_set.branch)
-            .is_some_and(|subs| subs.contains_key(&id));
+            .get(&summary.branch)
+            .is_some_and(|b| b.subs.contains_key(id.as_str()));
         if !exists
-            && by_branch.values().map(HashMap::len).sum::<usize>() >= MAX_REACTIVE_SUBSCRIPTIONS
+            && by_branch.values().map(|b| b.subs.len()).sum::<usize>() >= MAX_REACTIVE_SUBSCRIPTIONS
         {
             return Err("reactive subscription limit reached for store");
         }
-        by_branch
-            .entry(read_set.branch.clone())
+        let old = by_branch
+            .entry(summary.branch.clone())
             .or_default()
-            .insert(id, read_set);
+            .insert(id.into(), reads);
+        drop(by_branch);
+        drop(old);
         Ok(summary)
     }
 
@@ -298,8 +608,8 @@ impl ReactiveRegistry {
         let Some(subs) = by_branch.get_mut(branch) else {
             return false;
         };
-        let existed = subs.remove(id).is_some();
-        if subs.is_empty() {
+        let existed = subs.remove(id);
+        if subs.subs.is_empty() {
             by_branch.remove(branch);
         }
         existed
@@ -312,13 +622,15 @@ impl ReactiveRegistry {
         let Some(subs) = by_branch.get_mut(branch) else {
             return 0;
         };
-        let before = subs.len();
-        subs.retain(|id, _| !id.starts_with(prefix));
-        let removed = before - subs.len();
-        if subs.is_empty() {
+        let ids = subs.subs.keys().filter(|id| id.starts_with(prefix));
+        let ids: Vec<SubId> = ids.cloned().collect();
+        for id in &ids {
+            subs.remove(id);
+        }
+        if subs.subs.is_empty() {
             by_branch.remove(branch);
         }
-        removed
+        ids.len()
     }
 
     /// Remove every subscription on a deleted branch.
@@ -329,25 +641,12 @@ impl ReactiveRegistry {
     /// Return all sorted subscription IDs on `event.branch` whose `ReadSet` intersects `event`.
     pub fn match_commit(&self, event: &CommitEvent) -> Vec<String> {
         let by_branch = self.by_branch.read().unwrap();
-        let Some(subs) = by_branch.get(&event.branch) else {
-            return Vec::new();
-        };
-        let mut matched: Vec<String> = subs
-            .iter()
-            .filter(|(_, rs)| rs.intersects(event))
-            .map(|(id, _)| id.clone())
-            .collect();
-        matched.sort();
-        matched
+        (by_branch.get(&event.branch)).map_or_else(Vec::new, |subs| subs.affected_by(event))
     }
 
     pub fn active_count(&self) -> usize {
-        self.by_branch
-            .read()
-            .unwrap()
-            .values()
-            .map(HashMap::len)
-            .sum()
+        let by_branch = self.by_branch.read().unwrap();
+        by_branch.values().map(|b| b.subs.len()).sum()
     }
 }
 
@@ -491,6 +790,140 @@ mod tests {
                     "{k} {ranges:?}"
                 );
             }
+        }
+    }
+
+    /// The index finds exactly what a look at every read set finds.
+    #[test]
+    fn matches_the_same_subscriptions_as_a_full_scan() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+
+        // Few different keys, so that much is shared, with keys that are prefixes of others.
+        fn key(rng: &mut StdRng) -> Vec<u8> {
+            let len = rng.random_range(0..=3);
+            (0..len).map(|_| rng.random_range(0..12)).collect()
+        }
+        fn read_set(rng: &mut StdRng, branch: &str, size: usize) -> ReadSet {
+            let mut rs = ReadSet::new(branch, CommitId(1));
+            for _ in 0..rng.random_range(0..=size) {
+                rs.record_key(key(rng));
+            }
+            for _ in 0..rng.random_range(0..=size) {
+                let start = key(rng);
+                // Short ranges, long ones, open ones and ones that end before they start.
+                let end = match rng.random_range(0..4) {
+                    0 => next_prefix(&start),
+                    1 => Some([start.as_slice(), &[rng.random_range(0..12)]].concat()),
+                    _ => Some(key(rng)),
+                };
+                let open = rng.random_range(0..200);
+                rs.record_range((open != 0).then_some(start), end.filter(|_| open != 1));
+            }
+            rs
+        }
+
+        for seed in 0..24 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let subs = [5, 60, 400][seed as usize % 3];
+            let reads = [2, 6][seed as usize % 2];
+            let reg = ReactiveRegistry::new();
+            let mut plain: HashMap<(String, String), ReadSet> = HashMap::new();
+            for step in 0..subs * 3 {
+                let branch = if rng.random_bool(0.8) { "main" } else { "dev" }.to_string();
+                let id = format!("s{}", rng.random_range(0..subs));
+                match rng.random_range(0..100) {
+                    0..70 => {
+                        let mut rs = read_set(&mut rng, &branch, reads);
+                        // Often most of what it read before.
+                        if let Some(old) = plain.get(&(branch.clone(), id.clone()))
+                            && rng.random_bool(0.7)
+                        {
+                            rs.keys.extend(old.keys.iter().skip(1).cloned());
+                            rs.ranges.extend(old.ranges.iter().skip(1).cloned());
+                        }
+                        reg.register(id.clone(), rs.clone());
+                        plain.insert((branch, id), rs);
+                    }
+                    70..98 => {
+                        let existed = plain.remove(&(branch.clone(), id.clone())).is_some();
+                        assert_eq!(reg.unregister(&branch, &id), existed);
+                    }
+                    98 => {
+                        let before = plain.len();
+                        plain.retain(|(b, i), _| *b != branch || !i.starts_with(&id));
+                        assert_eq!(reg.unregister_by_prefix(&branch, &id), before - plain.len());
+                    }
+                    _ if rng.random_bool(0.05) => {
+                        plain.retain(|(b, _), _| *b != branch);
+                        reg.remove_branch(&branch);
+                    }
+                    _ => {}
+                }
+                assert_eq!(reg.active_count(), plain.len());
+                if step % (subs / 5) != 0 {
+                    continue;
+                }
+                for branch in ["main", "dev", "other"] {
+                    for written in [0, 1, 3, 40, 400] {
+                        let mut written: Vec<_> = (0..written).map(|_| key(&mut rng)).collect();
+                        written.sort();
+                        written.dedup();
+                        let ev = CommitEvent {
+                            branch: branch.into(),
+                            commit_id: CommitId(2),
+                            timestamp_ms: 0,
+                            written_keys: written,
+                            full_branch_invalidation: rng.random_ratio(1, 20),
+                        };
+                        let mut want: Vec<_> = (plain.iter())
+                            .filter(|(_, rs)| rs.intersects(&ev))
+                            .map(|((_, id), _)| id.clone())
+                            .collect();
+                        want.sort();
+                        assert_eq!(reg.match_commit(&ev), want, "seed {seed} step {step}");
+                    }
+                }
+            }
+            // Nothing stays behind.
+            for (branch, id) in plain.into_keys() {
+                for subs in reg.by_branch.read().unwrap().values() {
+                    let blocks = &subs.ranges.blocks;
+                    assert_eq!(subs.ranges.len, subs.ranges.iter().count());
+                    assert!(
+                        blocks
+                            .iter()
+                            .all(|b| (1..=MAX_BLOCK).contains(&b.ranges.len()))
+                    );
+                    assert!(subs.ranges.iter().is_sorted_by_key(|(r, _)| r));
+                }
+                assert!(reg.unregister(&branch, &id));
+            }
+            assert!(reg.by_branch.read().unwrap().is_empty());
+        }
+    }
+
+    /// With many subscriptions, a commit looks only at the few ranges near the written key.
+    #[test]
+    fn a_search_skips_most_ranges() {
+        let mut index = RangeIndex::default();
+        let key = |n: u32| n.to_be_bytes().to_vec();
+        for n in 0..20_000 {
+            // In an order that is not sorted.
+            let n = n * 7_919 % 20_000 * 10;
+            let range = KeyRange::new(Some(key(n)), Some(key(n + 5)));
+            index.add(&mut Arc::new(range), &n.to_string().into());
+        }
+        assert_eq!(index.len, 20_000);
+        for n in [0, 50_000, 199_990] {
+            let near = (index.blocks.iter())
+                .filter(|b| !b.ranges[0].0.starts_after(&key(n)))
+                .filter(|b| b.longest.end.as_deref().is_none_or(|end| *key(n) < *end))
+                .count();
+            assert_eq!(near, 1);
+            let found: Vec<_> = index.containing(&key(n)).flat_map(Readers::iter).collect();
+            assert_eq!(found, [&SubId::from(n.to_string())]);
+            assert_eq!(index.containing(&key(n + 5)).count(), 0);
         }
     }
 }

@@ -327,6 +327,62 @@ describe("KvistLiveSession message order", () => {
     });
   }
 
+  it("runs only the queries of the same page again when a commit overtook one of them", async () => {
+    const { main, engine, open } = setup();
+    let runs: string[] = [];
+    engine.defineQuery<string>("tagged", async ({ input, dependsOn }) => {
+      dependsOn(input);
+      runs.push(input);
+      return runs.length;
+    });
+    const pages = [open(), open(), open()];
+    const sub = (i: number, name: string) =>
+      pages[i]!.say({ type: "subscribe", subKey: name, queryName: "tagged", input: `${i}${name}` });
+    for (const i of [0, 1, 2]) await Promise.all([sub(i, "a"), sub(i, "b")]);
+    const before = pages.map((p) => p.batches().length);
+    runs = [];
+    main.stale = 1;
+    await engine.invalidateTag("0a");
+    expect(runs.sort()).toEqual(["0a", "0a", "0b"]);
+    // One frame per run, and the last one has both queries.
+    expect(pages.map((p, i) => p.batches().length - before[i]!)).toEqual([2, 0, 0]);
+    expect(pages[0]!.batches().at(-1)!.patches).toHaveLength(2);
+  });
+
+  it("updates a page that opens a shared query while the query catches up", async () => {
+    const { main, engine, open } = setup();
+    let version = 1;
+    let onRun = async () => {};
+    engine.defineQuery(
+      "shared",
+      async ({ dependsOn }) => {
+        dependsOn("shared");
+        await onRun();
+        return version;
+      },
+      { shared: true },
+    );
+    const [first, second] = [open(), open()];
+    const sub = (page: typeof first) =>
+      page.say({ type: "subscribe", subKey: "s", queryName: "shared", input: null });
+    const shown = (page: typeof first) => page.batches().flatMap((b) => b.patches).at(-1)?.data;
+    await sub(first);
+    main.stale = 1;
+    // The first run is overtaken by a commit. The second page comes during the next run.
+    let nth = 0;
+    let early: unknown;
+    onRun = async () => {
+      nth += 1;
+      if (nth !== 2) return;
+      await sub(second);
+      early = shown(second);
+      version = 2;
+    };
+    await engine.invalidateTag("shared");
+    for (let i = 0; i < 100 && shown(second) !== 2; i++) await Bun.sleep(5);
+    expect([early, shown(first), shown(second)]).toEqual([1, 2, 2]);
+  });
+
   it("closes cleanly in the middle of a branch switch", async () => {
     const { main, side, engine, open } = setup();
     const page = open();
