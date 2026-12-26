@@ -319,7 +319,7 @@ fn has_side_effect(node: &serde_json::Value) -> bool {
                     name.contains("advisory_")
                         || name.starts_with("kvist_register_")
                         || name.starts_with("kvist_unregister_")
-                        || matches!(name, "nextval" | "setval")
+                        || matches!(name, "nextval" | "setval" | "set_config")
                 }),
                 _ => false,
             };

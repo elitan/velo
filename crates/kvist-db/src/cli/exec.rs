@@ -252,7 +252,12 @@ pub(super) fn exec(
     } else {
         Ok(false)
     };
-    let mut exit_code = result?;
+    let mut exit_code = match (result, &deleted) {
+        (Ok(code), _) => code,
+        // Someone has to know that the branch is still there.
+        (Err(e), Err(left)) => return Err(format!("{e}; {left}")),
+        (Err(e), Ok(_)) => return Err(e),
+    };
     let deleted = deleted.unwrap_or_else(|e| {
         print_error(json, &e);
         if exit_code == 0 {

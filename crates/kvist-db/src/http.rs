@@ -42,11 +42,23 @@ pub(crate) fn send(req: &Request<'_>) -> Result<(u16, Vec<u8>)> {
     let stream = connect(req.authority)?;
     stream.set_read_timeout(Some(req.timeout))?;
     stream.set_write_timeout(Some(req.timeout))?;
-    if req.tls {
+    let answer = if req.tls {
         exchange(tls(stream, req.authority)?, head.as_bytes(), req)
     } else {
         exchange(stream, head.as_bytes(), req)
-    }
+    };
+    answer.map_err(|e| match is_timeout(&e) {
+        // The system calls it "resource temporarily unavailable".
+        true => Error::new(
+            ErrorKind::TimedOut,
+            format!("no answer within {:?}", req.timeout),
+        ),
+        false => e,
+    })
+}
+
+fn is_timeout(e: &Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
 
 fn connect(authority: &str) -> Result<TcpStream> {
@@ -92,10 +104,20 @@ fn exchange<S: Read + Write>(
     head: &[u8],
     req: &Request<'_>,
 ) -> Result<(u16, Vec<u8>)> {
-    stream.write_all(head)?;
-    stream.write_all(req.body)?;
-    stream.flush()?;
-    read_response(stream, req.method, req.max_response)
+    let sent = stream
+        .write_all(head)
+        .and_then(|()| stream.write_all(req.body))
+        .and_then(|()| stream.flush());
+    match sent {
+        Ok(()) => read_response(stream, req.method, req.max_response),
+        Err(e) if is_timeout(&e) => Err(e),
+        // A server that refuses a request may answer and hang up before it has read all of it. This
+        // has no effect with TLS, where a connection does not read after a failed write.
+        Err(e) => match read_response(stream, req.method, req.max_response) {
+            Ok((status, body)) if status >= 400 => Ok((status, body)),
+            _ => Err(e),
+        },
+    }
 }
 
 fn invalid(what: &str) -> Error {
@@ -106,8 +128,10 @@ fn invalid(what: &str) -> Error {
 }
 
 fn read_line(reader: &mut impl BufRead) -> Result<String> {
-    let mut line = String::new();
-    reader.take(MAX_LINE).read_line(&mut line)?;
+    let mut line = Vec::new();
+    reader.take(MAX_LINE).read_until(b'\n', &mut line)?;
+    // Headers can have any encoding.
+    let mut line = String::from_utf8_lossy(&line).into_owned();
     if !line.ends_with('\n') {
         return Err(if line.is_empty() {
             Error::new(ErrorKind::UnexpectedEof, "the server closed the connection")
@@ -153,24 +177,39 @@ fn read_response(stream: impl Read, method: &str, max: u64) -> Result<(u16, Vec<
         if method == "HEAD" || status == 204 || status == 304 {
             return Ok((status, body));
         }
-        if chunked {
-            read_chunks(&mut reader, &mut body, max)?;
-        } else if let Some(length) = length {
-            if length > max {
-                return Err(invalid("body too large"));
-            }
-            reader.by_ref().take(length).read_to_end(&mut body)?;
-            if body.len() as u64 != length {
-                return Err(Error::new(ErrorKind::UnexpectedEof, "body cut off"));
-            }
-        } else {
-            reader.by_ref().take(max + 1).read_to_end(&mut body)?;
-            if body.len() as u64 > max {
-                return Err(invalid("body too large"));
-            }
-        }
-        return Ok((status, body));
+        return match read_body(&mut reader, &mut body, chunked, length, max) {
+            // The request failed, whatever happened to the explanation.
+            Err(_) if status >= 400 => Ok((status, body)),
+            read => read.map(|()| (status, body)),
+        };
     }
+}
+
+fn read_body(
+    reader: &mut impl BufRead,
+    body: &mut Vec<u8>,
+    chunked: bool,
+    length: Option<u64>,
+    max: u64,
+) -> Result<()> {
+    if chunked {
+        return read_chunks(reader, body, max);
+    }
+    if let Some(length) = length {
+        if length > max {
+            return Err(invalid("body too large"));
+        }
+        reader.take(length).read_to_end(body)?;
+        if body.len() as u64 != length {
+            return Err(Error::new(ErrorKind::UnexpectedEof, "body cut off"));
+        }
+        return Ok(());
+    }
+    reader.take(max + 1).read_to_end(body)?;
+    if body.len() as u64 > max {
+        return Err(invalid("body too large"));
+    }
+    Ok(())
 }
 
 fn read_chunks(reader: &mut impl BufRead, body: &mut Vec<u8>, max: u64) -> Result<()> {
@@ -238,6 +277,74 @@ mod tests {
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n",
         ] {
             assert!(read(raw, 10).is_err(), "{raw}");
+        }
+    }
+
+    fn ask(addr: std::net::SocketAddr, body: &[u8]) -> Result<(u16, Vec<u8>)> {
+        send(&Request {
+            authority: &addr.to_string(),
+            tls: false,
+            method: "POST",
+            target: "/",
+            headers: &[],
+            body,
+            timeout: Duration::from_millis(300),
+            max_response: 1000,
+        })
+    }
+
+    #[test]
+    fn a_silent_server_is_a_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let e = ask(listener.local_addr().unwrap(), b"").unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::TimedOut);
+        assert_eq!(e.to_string(), "no answer within 300ms");
+    }
+
+    #[test]
+    fn an_early_refusal_is_not_lost() {
+        /// Takes the start of a request, and has the answer ready when the rest does not fit.
+        struct Refusing(std::io::Cursor<&'static [u8]>, usize);
+        impl Read for Refusing {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Write for Refusing {
+            fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                if self.1 == 0 {
+                    return Err(ErrorKind::BrokenPipe.into());
+                }
+                let n = buf.len().min(self.1);
+                self.1 -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let refused = |answer: &'static str| {
+            let req = Request {
+                authority: "h:1",
+                tls: false,
+                method: "POST",
+                target: "/",
+                headers: &[],
+                body: &[b'x'; 1000],
+                timeout: Duration::from_secs(1),
+                max_response: 1000,
+            };
+            exchange(
+                Refusing(std::io::Cursor::new(answer.as_bytes()), 100),
+                b"head",
+                &req,
+            )
+        };
+        let (status, body) = refused("HTTP/1.1 413 X\r\nContent-Length: 3\r\n\r\nbig").unwrap();
+        assert_eq!((status, body.as_slice()), (413, &b"big"[..]));
+        // Without all of the request, this can not be the answer to it.
+        for answer in ["", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"] {
+            assert_eq!(refused(answer).unwrap_err().kind(), ErrorKind::BrokenPipe);
         }
     }
 }

@@ -202,7 +202,8 @@ pub fn parse_args(
     while let Some(raw_arg) = args.next() {
         let arg = raw_arg
             .to_str()
-            .ok_or_else(|| format!("invalid UTF-8 argument: {}", raw_arg.to_string_lossy()))?;
+            // Without the argument, which can have a key in it.
+            .ok_or("an argument is not UTF-8 text")?;
         if arg.starts_with("--") && arg != "--" {
             given.push(arg.to_string());
         }
@@ -210,7 +211,8 @@ pub fn parse_args(
         let mut value_str = || -> Result<String, String> {
             let v = value_os()?;
             v.into_string()
-                .map_err(|bad| format!("{arg} needs UTF-8 text: {}", bad.to_string_lossy()))
+                // Without the value, which can be a key.
+                .map_err(|_| format!("{arg} needs UTF-8 text"))
         };
         match arg {
             "-h" | "--help" => return Ok(Command::Help),
@@ -233,10 +235,27 @@ pub fn parse_args(
             "--base" => base = Some(value_str()?),
             "--into" => into = Some(value_str()?),
             "--strategy" => strategy = Some(parse_strategy(&value_str()?)?),
-            "--url" => url = Some(value_str()?),
-            "--api-key" => api_key = Some(value_str()?),
-            "--project" => project = Some(value_str()?),
-            a if a.starts_with('-') => return Err(format!("unknown option: {a}")),
+            "--url" | "--api-key" | "--project" => {
+                let value = value_str()?;
+                // Most likely a variable that is not set.
+                if value.is_empty() {
+                    return Err(format!("{arg} is empty"));
+                }
+                match arg {
+                    "--url" => url = Some(value),
+                    "--api-key" => api_key = Some(value),
+                    _ => project = Some(value),
+                }
+            }
+            a if a.starts_with('-') => {
+                // Without the value, which can be a key.
+                return Err(match a.split_once('=') {
+                    Some((option, _)) => {
+                        format!("unknown option: {option}= (write a space instead of the =)")
+                    }
+                    None => format!("unknown option: {a}"),
+                });
+            }
             _ => words.push(arg.to_string()),
         }
     }
@@ -305,7 +324,17 @@ pub fn parse_args(
                 args: command.collect(),
             }))
         }
-        _ => return Err(format!("unknown command: {}", words.join(" "))),
+        _ => {
+            // Not the rest: without `--`, the arguments of a command for `branch exec` end up here,
+            // and they can have a password in them.
+            let shown = words.iter().take(2).map(|w| {
+                let is_name = w.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-');
+                if is_name { *w } else { "***" }
+            });
+            let shown: Vec<&str> = shown.collect();
+            let more = if words.len() > 2 { " ..." } else { "" };
+            return Err(format!("unknown command: {}{more}", shown.join(" ")));
+        }
     };
     if child.is_some() {
         return Err("`--` only works with branch exec".into());

@@ -89,6 +89,8 @@ pub async fn send_alert(
             );
         }
         Err(err) => {
+            // Who knows the URL of a webhook can post to it.
+            let err = err.without_url();
             tracing::warn!(event, error = %err, "failed delivering alert webhook");
         }
     }
