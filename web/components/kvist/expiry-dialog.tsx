@@ -53,7 +53,8 @@ export function ExpiryDialog({
   function submit(event: FormEvent) {
     event.preventDefault();
     const at = new Date(value);
-    if (at.getTime() <= Date.now()) {
+    // Also catches a time that can't be read.
+    if (!(at.getTime() > Date.now())) {
       setTooEarly(true);
       return;
     }
@@ -81,6 +82,7 @@ export function ExpiryDialog({
             <Input
               id="expiry-at"
               type="datetime-local"
+              max="9999-12-31T23:59"
               value={value}
               onChange={(event) => change(event.target.value)}
               className="font-mono"

@@ -73,7 +73,7 @@ SELECT 'row ' || i FROM generate_series(1, 100) AS i;`,
   },
 ];
 
-/** The server returns every row; rendering stops here to keep the page fast. */
+/** The server returns more rows than this; rendering stops here to keep the page fast. */
 const MAX_RENDERED_ROWS = 500;
 
 export function SqlTab({ view }: { view: BranchView }) {
@@ -276,6 +276,12 @@ export function SqlTab({ view }: { view: BranchView }) {
             isOther={!sql.includes(output.request.sql)}
             live={live !== null}
             updates={updates}
+            onConfirm={
+              needsConfirmation(output, branch)
+                ? () => send({ ...output.request, confirmProtectedWrite: true })
+                : undefined
+            }
+            isPending={run.isPending}
           />
         ) : (
           <p className="m-auto px-4 py-8 text-center text-sm text-muted-foreground">
@@ -402,15 +408,24 @@ function CommitPinSelect({
   );
 }
 
+/** The server refuses to change a protected branch until the user agrees to it. */
+function needsConfirmation(output: SqlOutput, branch: BranchView["branch"]): boolean {
+  const { sql, confirmProtectedWrite } = output.request;
+  return "error" in output && branch.protected && !confirmProtectedWrite && !isReadOnly(sql);
+}
+
 type OutputProps = {
   output: SqlOutput;
   /** The editor has moved on to another query. */
   isOther: boolean;
   live: boolean;
   updates: number;
+  /** Runs the refused query after all. Only given when that can help. */
+  onConfirm?: () => void;
+  isPending: boolean;
 };
 
-function Output({ output, isOther, live, updates }: OutputProps) {
+function Output({ output, isOther, live, updates, onConfirm, isPending }: OutputProps) {
   if ("error" in output) {
     return (
       <div role="alert" className="min-h-0 overflow-auto border-l-2 border-destructive px-4 py-3">
@@ -418,6 +433,18 @@ function Output({ output, isOther, live, updates }: OutputProps) {
         <pre className="mt-1 font-mono text-xs leading-relaxed whitespace-pre-wrap">
           {output.error}
         </pre>
+        {onConfirm ? (
+          <Button
+            variant="outline"
+            size="sm"
+            className="mt-3"
+            disabled={isPending}
+            title={output.request.sql}
+            onClick={onConfirm}
+          >
+            Run on the protected branch
+          </Button>
+        ) : null}
       </div>
     );
   }
@@ -451,6 +478,7 @@ function Result({
         {/* Announced on its own, so a screen reader doesn't read out the whole grid. */}
         <p role="status" className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <span className="text-foreground">
+            {result.truncated ? "First " : ""}
             {hasColumns ? plural(result.row_count, "row") : result.command}
           </span>
           <Ms value={result.duration_ms} />
@@ -465,9 +493,13 @@ function Result({
             From <code className="font-mono">{source.replace(/\s+/g, " ").trim()}</code>
           </span>
         ) : null}
-        {result.rows.length > shown.length ? (
+        {result.truncated || result.rows.length > shown.length ? (
           <span className="text-warn">
-            Showing the first {formatCount(shown.length)}. Add a LIMIT to narrow it down.
+            {result.truncated ? "The result was too large and is cut off. " : null}
+            {result.rows.length > shown.length
+              ? `Showing the first ${formatCount(shown.length)}. `
+              : null}
+            Add a LIMIT to narrow it down.
           </span>
         ) : null}
         {result.rows.length > 0 ? (

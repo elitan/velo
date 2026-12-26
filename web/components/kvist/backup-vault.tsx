@@ -115,7 +115,7 @@ function VaultBody({ projectId }: { projectId: string }) {
           {formatBytes(status.totalCompressedBytes)} stored
           {saved ? ` from ${formatBytes(status.totalLogicalBytes)}, ${saved}` : ""}
         </p>
-        {backups.length > PAGE_SIZE ? (
+        {backups.length > PAGE_SIZE || until !== "" ? (
           <div className="flex items-center gap-2">
             <Label htmlFor="vault-until" className="text-xs font-normal">
               Taken on or before

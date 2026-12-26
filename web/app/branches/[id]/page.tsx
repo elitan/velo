@@ -83,7 +83,8 @@ export default function BranchPage({ params, searchParams }: PageProps<{ id: str
           </TabsList>
         </div>
         <TabsContent value="overview">
-          <OverviewTab view={view} />
+          {/* Keyed, so nothing carries over to the next branch: a revealed password, a typed name. */}
+          <OverviewTab key={view.branch.id} view={view} />
         </TabsContent>
         <TabsContent value="sql">
           <SqlTab key={view.branch.id} view={view} />
@@ -120,7 +121,7 @@ export default function BranchPage({ params, searchParams }: PageProps<{ id: str
           <RolesTab key={view.branch.id} view={view} />
         </TabsContent>
         <TabsContent value="snapshots">
-          <SnapshotsTab view={view} />
+          <SnapshotsTab key={view.branch.id} view={view} />
         </TabsContent>
         <TabsContent value="events">
           <EventStream key={view.branch.id} scope={{ branchId: view.branch.id }} />

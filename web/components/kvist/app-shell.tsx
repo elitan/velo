@@ -34,8 +34,9 @@ function AuthGate({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (status.authRequired && !status.signedIn && pathname !== "/login") {
-      const next = pathname && pathname !== "/" ? `?next=${encodeURIComponent(pathname)}` : "";
-      navigate(`/login${next}`);
+      // With the search: it holds the open tab, table and filters.
+      const here = location.pathname + location.search;
+      navigate(here === "/" ? "/login" : `/login?next=${encodeURIComponent(here)}`, { replace: true });
     }
   }, [status.authRequired, status.signedIn, pathname]);
 

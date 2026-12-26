@@ -14,8 +14,6 @@ import { formatCount, plural } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { NullValue } from "./result-grid";
 
-/** The server cuts the diff off here. */
-export const DIFF_LIMIT = 500;
 /** Rows shown per table until asked for more. */
 const ROWS_SHOWN = 20;
 
@@ -51,9 +49,9 @@ export function TableDiffs({ tables, diff }: { tables: TableDiff[]; diff: DataDi
       {tables.map((table) => (
         <TableChanges key={table.name} table={table} />
       ))}
-      {diff.rows.length >= DIFF_LIMIT ? (
+      {diff.truncated ? (
         <p className="px-4 py-3 text-xs text-warn">
-          Only the first {DIFF_LIMIT} differences are listed. A merge still includes all of them.
+          Only the first {formatCount(diff.rows.length)} differences are listed. A merge still includes all of them.
         </p>
       ) : null}
     </div>
