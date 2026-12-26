@@ -46,7 +46,7 @@ CI runs these against a real `kvistdb`:
 
 **Statements**
 
-- `CREATE EXTENSION` is an error, also for `vector`, which is built in. Remove it from your migrations. [`kvistdb import`](branching.md#import-a-dump-from-postgresql-or-neon) skips it.
+- `CREATE EXTENSION` only knows what is built in: `vector`, `pg_trgm`, `pgcrypto`, `rum`, `uuid-ossp`, `postgis` and `plpgsql`. Others are an error. [What each of them has](sql.md#extensions). [`kvistdb import`](branching.md#import-a-dump-from-postgresql-or-neon) skips it.
 - `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE DOMAIN`, `CREATE TABLE ... AS`, `SELECT ... INTO`, temporary tables, materialized views, partitions, `MERGE`, `DO`, and roles or policies in SQL are missing.
 - `GRANT` and `REVOKE` are accepted but do nothing. Every connection to a branch can do everything on it.
 - `PREPARE`, `EXECUTE` and `DECLARE CURSOR` are missing in SQL. Prepared statements and cursors of drivers work, as they use the protocol.
@@ -57,7 +57,7 @@ CI runs these against a real `kvistdb`:
 - `DEFERRABLE INITIALLY DEFERRED` constraints are checked at the end of each statement, not at commit.
 - `ON DELETE SET DEFAULT`, `EXCLUDE`, `UNIQUE NULLS NOT DISTINCT` and virtual generated columns are missing.
 - `TIME`, `TIMETZ`, `INET`, `CIDR`, `MONEY` and `BIT` are missing. `JSON` columns are stored like `JSONB`.
-- Indexes can be `btree`, `gin`, `hnsw` or `bm25`, but not `hash`, `gist` or `brin`.
+- Indexes can be `btree`, `gin`, `rum`, `hnsw` or `bm25`, but not `hash` or `brin`. `gist` only works with `gist_trgm_ops`.
 
 **`COPY`**
 

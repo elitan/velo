@@ -73,9 +73,32 @@ Notifications stay on their own branch.
 
 For live queries in React, see the [TypeScript SDK](../packages/README.md).
 
+## Extensions
+
+`CREATE EXTENSION` and `DROP EXTENSION` work for the extensions below, and `pg_extension` lists them. All of it is built in, so it also works without `CREATE EXTENSION`. A `VERSION` is stored as you give it, but changes nothing.
+
+| Extension | What works |
+|---|---|
+| `vector` | [Vector search](#full-text-and-vector-search) |
+| `pg_trgm` | All functions and operators, except `<<->` and its variants. Indexes with `gin_trgm_ops` or `gist_trgm_ops` |
+| `pgcrypto` | `digest`, `gen_random_bytes` and `gen_random_uuid` |
+| `rum` | Indexes on `TSVECTOR` columns, for `@@`. They are the same as `gin` indexes |
+| `uuid-ossp` | `uuid_generate_v4` |
+| `postgis` | Only the `CREATE EXTENSION` statement, not its functions and types |
+
+An index with a trigram class speeds up `LIKE`, `ILIKE`, `%`, `<%` and `<<%`:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX docs_title ON docs USING gin (title gin_trgm_ops);
+
+SELECT id, title FROM docs WHERE title ILIKE '%branch%';
+SELECT id, title FROM docs WHERE title % 'instnt branchng' ORDER BY title <-> 'instnt branchng';
+```
+
 ## Full-text and vector search
 
-These indexes live on the same copy-on-write pages as your tables, so they branch with your data. The `VECTOR` type is built in: leave out `CREATE EXTENSION vector`, which is an error.
+These indexes live on the same copy-on-write pages as your tables, so they branch with your data. The `VECTOR` type is built in, with or without `CREATE EXTENSION vector`.
 
 ```sql
 CREATE INDEX docs_fts ON docs USING bm25(body);

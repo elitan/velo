@@ -29,8 +29,9 @@ use crate::key_lookup::{FEW_LOOKUPS, FEW_PENDING_WRITES, rough_size};
 use crate::multimodal::{
     HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
     fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes, gin_index_prefix,
-    gin_insert_doc, gin_insert_lexemes, gin_search_contains, gin_search_tsquery, hnsw_delete,
-    hnsw_index_prefix, hnsw_insert, hnsw_search_width,
+    gin_insert_doc, gin_insert_lexemes, gin_search_contains, gin_search_trigrams,
+    gin_search_tsquery, hnsw_delete, hnsw_index_prefix, hnsw_insert, hnsw_search_width,
+    trigram_keys,
 };
 use crate::numeric::PgNumeric;
 use crate::parser::parse_sql;
@@ -39,6 +40,7 @@ use crate::planner::{
     BoundExpr, Planning, ScanPlan, extract_col_for_scan, format_explain_query, gives_text_vector,
     plan_table_scan,
 };
+use crate::trgm;
 use crate::tsearch;
 use crate::types::{
     Columns, DataType, Value, encode_row, encode_sort_key, parse_as_of_timestamp_ms, row_not_loaded,
@@ -56,6 +58,7 @@ mod copy;
 mod ddl;
 mod describe;
 mod enums;
+mod extensions;
 mod fast;
 mod first_table;
 mod joins;
@@ -1166,6 +1169,9 @@ fn fixed_setting(name: &str) -> Option<&'static str> {
         "lc_collate" | "lc_ctype" | "lc_messages" | "lc_monetary" | "lc_numeric" | "lc_time" => "C",
         "statement_timeout" | "lock_timeout" | "idle_in_transaction_session_timeout" => "0",
         "application_name" => "",
+        trgm::SIMILARITY_THRESHOLD => "0.3",
+        trgm::WORD_THRESHOLD => "0.6",
+        trgm::STRICT_WORD_THRESHOLD => "0.5",
         _ => return default_setting(name),
     })
 }
@@ -1730,6 +1736,10 @@ impl Session {
     fn run_statement<T>(&mut self, mut f: impl FnMut(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
         self.check_not_aborted()?;
         let _now_guard = pin_now_us(Some(self.now_us()));
+        let _trgm_guard = trgm::use_session(
+            trgm::Limits::from_settings(|n| self.setting(n)),
+            self.interrupt.clone(),
+        );
         self.start_interrupt()?;
         let staged = self.tx.as_ref().map_or(0, |tx| tx.staged.len());
         let mut attempt = 0;
@@ -2572,6 +2582,22 @@ impl Session {
                 if_exists,
                 cascade,
             } => self.exec_drop_schema(name, *if_exists, *cascade),
+            Statement::CreateExtensions {
+                names,
+                if_not_exists,
+                schema,
+                version,
+            } => self.exec_create_extensions(
+                names,
+                *if_not_exists,
+                schema.as_deref(),
+                version.as_deref(),
+            ),
+            Statement::DropExtensions {
+                names,
+                if_exists,
+                cascade,
+            } => self.exec_drop_extensions(names, *if_exists, *cascade),
             Statement::CreateTable(ct) => self.exec_create_table(ct),
             Statement::DropTables {
                 names,
@@ -2902,6 +2928,9 @@ impl Session {
                 parse_duration_ms(&lower, clean)?;
             }
             "default_text_search_config" => tsearch::Config::check_default(clean)?,
+            _ if trgm::is_threshold(&lower) && !clean.eq_ignore_ascii_case("default") => {
+                trgm::parse_threshold(&lower, clean)?;
+            }
             _ => {}
         }
         if lower == "search_path" {
@@ -7313,6 +7342,7 @@ impl Session {
                         | "current_schemas"
                         | "current_setting"
                         | "set_config"
+                        | "set_limit"
                         | "pg_advisory_lock"
                         | "pg_try_advisory_lock"
                         | "pg_advisory_unlock"
@@ -7450,6 +7480,9 @@ impl Session {
                                 "kvist.track_reads" => {
                                     parse_bool_setting(raw.trim())?;
                                 }
+                                _ if trgm::is_threshold(&key) => {
+                                    trgm::parse_threshold(&key, raw)?;
+                                }
                                 _ => {}
                             }
                         } else if key == "kvist.as_of_commit" {
@@ -7463,7 +7496,18 @@ impl Session {
                             .push((key, raw_opt, is_local));
                         Ok(Value::Text(returned))
                     }
-
+                    "set_limit" => {
+                        let [limit] = &vals[..] else {
+                            return Err(crate::extensions::undefined_function(&lname, &vals));
+                        };
+                        let Value::Float64(limit) = limit.cast_to(&DataType::Float4)? else {
+                            return Ok(Value::Null);
+                        };
+                        let value = trgm::set_limit(limit)?;
+                        let key = trgm::SIMILARITY_THRESHOLD.to_string();
+                        (self.pending_settings.borrow_mut()).push((key, Some(value), false));
+                        Ok(trgm::show_limit())
+                    }
                     "pg_advisory_unlock_all" => {
                         self.changed_session_locks.set(true);
                         self.store.advisory_unlock_all(self.lock_owner);
@@ -8655,6 +8699,32 @@ fn run_table_scan(
                 }
             }
         }
+        ScanPlan::GinTrigramScan {
+            index_id,
+            position,
+            op,
+            query_expr,
+            ..
+        } => {
+            let query = match eval_expr(&query_expr, &env)? {
+                // Nothing is like NULL.
+                Value::Null => return Ok(Vec::new()),
+                Value::Text(query) => trgm::index_search(op, &query),
+                _ => None,
+            };
+            let Some(query) = query else {
+                *was_full_scan = true;
+                return all_rows(view, schema);
+            };
+            let mut out = Vec::new();
+            for rk in gin_search_trigrams(view, schema.id, index_id, position, &query)? {
+                interrupt.tick()?;
+                if let Some(rv) = view.kv_get(&rk)? {
+                    out.push((rk, rows.decode(&rv)?));
+                }
+            }
+            Ok(out)
+        }
         ScanPlan::HnswVectorScan {
             index_id,
             query_expr,
@@ -9491,7 +9561,12 @@ pub(crate) fn insert_single_index_entry(
             wb.put(ik, Vec::new());
         }
         IndexMethod::Gin => {
-            if schema.is_text_index(idx) {
+            for key in row_trigram_keys(schema, idx, row_key, row)? {
+                wb.put(key, Vec::new());
+            }
+            if idx.starts_with_trigrams() {
+                // That is all.
+            } else if schema.is_text_index(idx) {
                 if let Some(Value::TsVector(v)) = eval_index_values(schema, idx, row)?.first() {
                     gin_insert_lexemes(wb, table_id, idx.id, row_key, v);
                 }
@@ -9520,6 +9595,28 @@ pub(crate) fn insert_single_index_entry(
     Ok(())
 }
 
+/// The entries of a row in an index with trigrams.
+fn row_trigram_keys(
+    schema: &TableSchema,
+    idx: &IndexSchema,
+    row_key: &[u8],
+    row: &[Value],
+) -> SqlResult<Vec<Vec<u8>>> {
+    let mut keys = Vec::new();
+    for &position in &idx.trigram_keys {
+        let at = usize::from(position);
+        let value = match (idx.expressions.get(at), idx.columns.get(at)) {
+            (Some(e), _) => &eval_on_row(schema, e, row)?,
+            (None, Some(&c)) => &row[c],
+            (None, None) => continue,
+        };
+        if let Value::Text(text) = value {
+            keys.extend(trigram_keys(schema.id, idx.id, position, row_key, text));
+        }
+    }
+    Ok(keys)
+}
+
 pub(crate) fn delete_all_indexes(
     view: &dyn KvView,
     wb: &mut WriteBatch,
@@ -9538,7 +9635,12 @@ pub(crate) fn delete_all_indexes(
                 wb.delete(ik);
             }
             IndexMethod::Gin => {
-                if schema.is_text_index(idx) {
+                for key in row_trigram_keys(schema, idx, row_key, old_row)? {
+                    wb.delete(key);
+                }
+                if idx.starts_with_trigrams() {
+                    // That is all.
+                } else if schema.is_text_index(idx) {
                     if let Some(Value::TsVector(v)) =
                         eval_index_values(schema, idx, old_row)?.first()
                     {
@@ -9702,6 +9804,7 @@ fn is_session_function(name: &str) -> bool {
             | "current_schemas"
             | "current_setting"
             | "set_config"
+            | "set_limit"
             | "pg_advisory_lock"
             | "pg_try_advisory_lock"
             | "pg_advisory_unlock"
@@ -9780,6 +9883,8 @@ fn contains_volatile(expr: &Expr) -> bool {
                     | "uuidv7"
                     | "gen_uuid_v7"
                     | "clock_timestamp"
+                    | "gen_random_bytes"
+                    | "set_limit"
                     | "nextval"
                     | "setval"
             ) || any(args)
@@ -10007,6 +10112,7 @@ pub fn commit_touches_catalog(store: &KvistStore, node: &kvist_store::CommitNode
             || key.starts_with(PREFIX_CAT_VIEW)
             || key.starts_with(PREFIX_CAT_ENUM)
             || key.starts_with(PREFIX_CAT_SEQUENCE)
+            || key.starts_with(crate::extensions::PREFIX_CAT_EXTENSION)
     })
 }
 

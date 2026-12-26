@@ -391,7 +391,7 @@ async fn known_gaps_are_still_gaps() {
         .await
         .unwrap();
     for sql in [
-        "CREATE EXTENSION vector",
+        "CREATE EXTENSION hstore",
         "CREATE FUNCTION f() RETURNS INT LANGUAGE sql AS 'SELECT 1'",
         "CREATE DOMAIN d AS INT",
         "CREATE TABLE c AS SELECT * FROM t",
@@ -408,6 +408,10 @@ async fn known_gaps_are_still_gaps() {
         "CREATE TABLE c (at TIME)",
         "CREATE TABLE c (ip INET)",
         "CREATE INDEX i ON t USING hash (v)",
+        "CREATE INDEX i ON t USING gist (v)",
+        "SELECT st_makepoint(1, 2)",
+        "SELECT uuid_generate_v1()",
+        "SELECT crypt('a', 'b')",
         "SELECT to_char(now(), 'YYYY')",
         "SELECT to_tsvector('german', 'Haus')",
     ] {
