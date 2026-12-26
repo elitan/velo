@@ -9,7 +9,7 @@ use std::time::Duration;
 use kvist_db::KvistDb;
 use kvist_db::admin::{AdminServer, BranchPasswords, lock_data_dir};
 use kvist_db::cli::mcp::McpServer;
-use kvist_db::cli::{Command, ServeOptions, USAGE, parse_args, run_branch};
+use kvist_db::cli::{Command, ServeOptions, USAGE, parse_args, run_branch, run_import};
 use kvist_store::StoreConfig;
 use kvist_wire::{
     AuthMode, DEFAULT_MAX_CONNECTIONS, PgWireServer, load_tls_acceptor, server_runtime,
@@ -53,6 +53,11 @@ fn main() -> ExitCode {
             json,
             action,
         } => run_branch(&target, json, &action, &mut std::io::stdout()),
+        Command::Import {
+            target,
+            json,
+            options,
+        } => run_import(&target, json, &options, &mut std::io::stdout()),
         Command::Mcp(target) => target.open().and_then(|backend| {
             McpServer::new(backend)
                 .serve(BufReader::new(std::io::stdin()), std::io::stdout())

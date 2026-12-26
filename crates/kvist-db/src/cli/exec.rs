@@ -158,6 +158,34 @@ async fn run_command(
     }
 }
 
+/// Let a branch that already existed live for at least `ttl` from now.
+pub(super) fn extend_ttl(
+    backend: &dyn Backend,
+    branch: Branch,
+    ttl: Option<Duration>,
+) -> Result<Branch, String> {
+    let Some(ttl) = ttl else {
+        return Ok(branch);
+    };
+    // Someone may count on the branch staying, so a run only makes it live longer.
+    let Some(expires_at) = &branch.expires_at else {
+        eprintln!(
+            "Using the existing branch {}, which does not expire; --ttl has no effect",
+            branch.name
+        );
+        return Ok(branch);
+    };
+    let long_enough = chrono::DateTime::parse_from_rfc3339(expires_at).is_ok_and(|at| {
+        (at.to_utc() - chrono::Utc::now())
+            .to_std()
+            .is_ok_and(|d| d >= ttl)
+    });
+    if long_enough {
+        return Ok(branch);
+    }
+    backend.set_ttl(&branch.name, ttl)
+}
+
 /// Get the branch to run on. Returns it with whether it was created here.
 fn prepare(backend: &dyn Backend, options: &ExecOptions) -> Result<(Branch, bool), String> {
     let name = &options.name;
@@ -175,26 +203,7 @@ fn prepare(backend: &dyn Backend, options: &ExecOptions) -> Result<(Branch, bool
                 branch.name
             );
         }
-        let Some(ttl) = options.ttl else {
-            return Ok((branch, false));
-        };
-        // Someone may count on the branch staying, so a run only makes it live longer.
-        let Some(expires_at) = &branch.expires_at else {
-            eprintln!(
-                "Using the existing branch {}, which does not expire; --ttl has no effect",
-                branch.name
-            );
-            return Ok((branch, false));
-        };
-        let sooner = chrono::DateTime::parse_from_rfc3339(expires_at).is_ok_and(|at| {
-            (at.to_utc() - chrono::Utc::now())
-                .to_std()
-                .is_ok_and(|d| d >= ttl)
-        });
-        if sooner {
-            return Ok((branch, false));
-        }
-        backend.set_ttl(&branch.name, ttl).map(|b| (b, false))
+        extend_ttl(backend, branch, options.ttl).map(|b| (b, false))
     };
     if let Some(branch) = backend.find(name)? {
         return reuse(branch);

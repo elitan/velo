@@ -1205,6 +1205,7 @@ name = "kvist-db"
 version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "dashmap",
  "futures-util",
@@ -1224,6 +1225,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
  "tracing",
  "ts-rs",
  "uuid",

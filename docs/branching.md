@@ -36,6 +36,47 @@ The commands find the server through its data folder. They use `./kvistdb-data` 
 
 Branches don't merge back. To bring a schema change to `main`, run the same migration there, and check with `diff` that nothing else differs.
 
+## A branch for every git branch
+
+Run this in a git repository or worktree. It creates a database branch for the git branch you are on, or uses the one that is there already, and prints its connection string:
+
+```sh
+kvistdb branch sync
+kvistdb branch sync --env-file .env       # also put it in .env
+kvistdb branch sync --parent dev --ttl 2d # copy dev instead of main, and delete it after two days
+kvistdb branch sync --reset               # start over with a fresh copy
+kvistdb branch sync --status              # only look, change nothing
+```
+
+Run it after each checkout or `git worktree add`, for example from a setup script, and every worktree gets its own data. It replaces scripts that do this with the Neon CLI.
+
+- **Name:** `Feature/ABC-1` becomes `feature-abc-1`. Names over 63 characters are cut, and get a hash at the end. `feature/a` and `feature-a` give the same name, so they share a branch. Without a git branch, for example in CI, pass `--name`.
+- **`--env-file`** sets `DATABASE_URL` and `KVIST_BRANCH`, and leaves the other lines and comments as they are. Use `--env-var` for another name than `DATABASE_URL`. A new file can only be read by you. Keep it out of git, because it has a password in it. A symbolic link is refused, because worktrees that share the file would share the branch too.
+- **`--parent`** is only used to create or reset a branch. An existing branch keeps its data, and `--ttl` can only make it live longer.
+- **`--reset`** throws away the changes on the branch. The connection string stays the same. It refuses `main` and other protected branches.
+- **`--status`** shows if the branch exists and belongs to the current git branch, and with `--env-file` also if the file is up to date. The exit code is 0 either way, so use `--json` in scripts.
+
+## Import a dump from PostgreSQL or Neon
+
+```sh
+pg_dump --no-owner --no-privileges "$OLD_DATABASE_URL" > dump.sql
+kvistdb import dump.sql --branch main
+```
+
+You can also do it in one step, with `-` for standard input:
+
+```sh
+pg_dump "$OLD_DATABASE_URL" | kvistdb import - --branch main
+```
+
+Use the plain SQL format, which is the default of `pg_dump`. Without `--branch`, the import goes to the branch in `KVIST_BRANCH`, or else the one of the current git branch, which `kvistdb branch sync` creates. Outside of a git repository it goes to `main`. To import with a connection string instead, pass it with `--url`.
+
+The import skips what a dump has and Kvist does not need: settings of the restore, `\restrict` and `\connect`, owners, extensions, default privileges, publications and storage options. It tells you what it skipped. This is the default, and `--pg-dump` does the same. With `--strict` nothing is skipped, and everything Kvist does not support is an error.
+
+It stops at the first error, with the line number. Functions, triggers and row level security are errors too, because your data may depend on them. See the [known gaps](compatibility.md#known-gaps). Statements before the error stay, unless the file has its own `BEGIN`, so import into a new branch and reset it before you try again. Tables over 64 MiB are copied in parts, and the parts before an error stay as well.
+
+With `--json`, the result is `{"branch": "main", "statements": 41, "copy_rows": 25000, "skipped": 19, "duration_ms": 310, "warnings": [...]}`. `warnings` has what was skipped, how often, and the first line.
+
 ## Run a command on a branch
 
 ```sh
@@ -49,7 +90,7 @@ With `--ephemeral`, the branch is deleted when the command ends, fails or is sto
 
 ## Use it in scripts
 
-Add `--json` to any `branch` command to get JSON. Errors are printed as `{"error": "..."}` on standard error, with exit code 1, or 2 for a mistake in the command. `branch exec` uses 127 if your command isn't found and 126 if it can't be started. With `branch exec --json`, the output of your command goes to standard error and standard output only has the report.
+Add `--json` to `import` or any `branch` command to get JSON. Errors are printed as `{"error": "..."}` on standard error, with exit code 1, or 2 for a mistake in the command. `branch exec` uses 127 if your command isn't found and 126 if it can't be started. With `branch exec --json`, the output of your command goes to standard error and standard output only has the report.
 
 ## Tools for AI agents
 
@@ -73,7 +114,7 @@ They don't change, reset or delete `main`, or protected branches on a full serve
 
 ## Manage a full server
 
-The `branch` and `mcp` commands also work with a [full Kvist server](self-hosting.md):
+The `branch`, `import` and `mcp` commands also work with a [full Kvist server](self-hosting.md):
 
 ```sh
 export KVIST_URL=https://kvist.example.com

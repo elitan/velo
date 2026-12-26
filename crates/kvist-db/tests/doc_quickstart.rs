@@ -102,7 +102,9 @@ fn kvistdb_commands(text: &str) -> Vec<String> {
     for line in text.lines() {
         for (at, name) in line.match_indices("kvistdb ") {
             let rest = &line[at + name.len()..];
-            let is_command = ["--", "branch ", "mcp"].iter().any(|s| rest.starts_with(s));
+            let is_command = ["--", "branch ", "import ", "mcp"]
+                .iter()
+                .any(|s| rest.starts_with(s));
             if !is_command || line[..at].ends_with(|c: char| c.is_alphanumeric() || c == '-') {
                 continue;
             }
@@ -159,7 +161,7 @@ fn help_works_for_every_command() {
     let text = help(&[]);
     assert_eq!(text.trim(), USAGE.trim());
     let actions = [
-        "create", "list", "url", "info", "diff", "reset", "delete", "exec",
+        "create", "list", "url", "info", "diff", "reset", "delete", "sync", "exec",
     ];
     let branching = read("docs/branching.md");
     for action in actions {
@@ -169,6 +171,7 @@ fn help_works_for_every_command() {
         assert!(branching.contains(&command), "{command} is not documented");
     }
     assert_eq!(help(&["mcp"]), text);
+    assert_eq!(help(&["import"]), text);
 }
 
 fn source_files(dir: &Path, found: &mut Vec<PathBuf>) {

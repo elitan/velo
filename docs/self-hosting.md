@@ -262,6 +262,6 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 | `BACKUP_DIR` | `data/backups` | Where those backups are stored |
 | `BACKUP_S3_BUCKET` and other `BACKUP_S3_*` | `S3_*` | Store them in S3 as well |
 
-These are for the [`kvistdb` command](branching.md#manage-a-full-server), not the server: `KVIST_URL`, `KVIST_API_KEY` and `KVIST_PROJECT`. `kvistdb branch exec` sets `DATABASE_URL` and `KVIST_BRANCH` for the command it runs.
+These are for the [`kvistdb` command](branching.md#manage-a-full-server), not the server: `KVIST_URL`, `KVIST_API_KEY` and `KVIST_PROJECT`. `kvistdb branch exec` sets `DATABASE_URL` and `KVIST_BRANCH` for the command it runs, and `kvistdb import` uses `KVIST_BRANCH` if you leave out `--branch`.
 
 [northstack](northstack.md) lists the settings of the web framework, such as `LOG_FORMAT` and `REQUEST_TIMEOUT_SECS`. Its `app` command is `kvist` here.
