@@ -475,6 +475,12 @@ fn a_crash_at_any_moment_loses_nothing_durable() {
                     &log,
                 );
             }
+            match store.audit() {
+                // A crash in the middle of a GC can leave some pages for the next one to free.
+                Ok(_) => {}
+                Err(_) if machine.power.off.load(SeqCst) => {}
+                other => fail(format!("{other:?}"), &log),
+            }
             // Clients see this now, so it must not get lost any more.
             possible = vec![found];
             for n in 0..60 {

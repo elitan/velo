@@ -1,6 +1,6 @@
 use crate::error::{Result, StoreError};
 use crate::io::StorageIo;
-use crate::page::{PAGE_SIZE, PageId, checksum64};
+use crate::page::{MAX_PAGE_ID, PAGE_SIZE, PageId, checksum64};
 
 pub const SUPERBLOCK_MAGIC: [u8; 8] = *b"KVISTDB1";
 pub const SUPERBLOCK_VERSION: u32 = 1;
@@ -8,8 +8,12 @@ pub const SUPERBLOCK_A_PAGE: PageId = 1;
 pub const SUPERBLOCK_B_PAGE: PageId = 2;
 pub const FIRST_DATA_PAGE: PageId = 3;
 
+/// Counters never get this high. Leaves room to count on without an overflow.
+const MAX_COUNTER: u64 = 1 << 62;
+
 /// Atomic dual-superblock stored at Page 1 and Page 2.
 /// Checkpoints alternate between A and B so a crash mid-write never corrupts the last valid commit.
+/// Once a checkpoint is durable, it overwrites the other one as well: see [`Self::write_copy_to`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Superblock {
     pub version: u32,
@@ -64,7 +68,7 @@ impl Superblock {
         if stored_csum != computed {
             return Err(StoreError::CorruptSuperblock("checksum mismatch".into()));
         }
-        Ok(Self {
+        let sb = Self {
             version,
             generation: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
             next_page_id: u64::from_le_bytes(buf[24..32].try_into().unwrap()),
@@ -72,7 +76,18 @@ impl Superblock {
             dag_meta_page: u64::from_le_bytes(buf[40..48].try_into().unwrap()),
             dag_meta_len: u64::from_le_bytes(buf[48..56].try_into().unwrap()),
             wal_checkpoint_lsn: u64::from_le_bytes(buf[56..64].try_into().unwrap()),
-        })
+        };
+        let pages = FIRST_DATA_PAGE..sb.next_page_id;
+        let counters = [sb.generation, sb.commit_seq, sb.wal_checkpoint_lsn];
+        if !(FIRST_DATA_PAGE..=MAX_PAGE_ID).contains(&sb.next_page_id)
+            || counters.iter().any(|&c| c > MAX_COUNTER)
+            || (sb.dag_meta_page != 0 && !pages.contains(&sb.dag_meta_page))
+        {
+            return Err(StoreError::CorruptSuperblock(format!(
+                "impossible values: {sb:?}"
+            )));
+        }
+        Ok(sb)
     }
 
     pub fn slot_page_id(&self) -> PageId {
@@ -86,6 +101,14 @@ impl Superblock {
     pub fn write_to(&self, io: &dyn StorageIo) -> Result<()> {
         let encoded = self.encode();
         io.write_at(self.slot_page_id() * PAGE_SIZE as u64, &encoded)
+    }
+
+    /// Replace the older superblock too. Call this once this one is durable, but before the WAL
+    /// starts over: from then on, the older one lacks the commits in between, so falling back to
+    /// it if this one gets damaged would lose them.
+    pub fn write_copy_to(&self, io: &dyn StorageIo) -> Result<()> {
+        let other = SUPERBLOCK_A_PAGE + SUPERBLOCK_B_PAGE - self.slot_page_id();
+        io.write_at(other * PAGE_SIZE as u64, &self.encode())
     }
 
     /// Load the highest-generation valid superblock from Page 1 or Page 2.

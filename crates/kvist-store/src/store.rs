@@ -13,8 +13,8 @@ use parking_lot::{Mutex, ReentrantMutex, RwLock, RwLockReadGuard};
 use crate::btree::{
     BTreeCursor, DiffEntry, DiffStats, MergeConflict, PageAlloc, btree_bulk_put_sorted,
     btree_collect_range_subtrees, btree_delete, btree_diff, btree_for_each_range, btree_get,
-    btree_get_with, btree_put, btree_range_limit, btree_three_way_merge, collect_reachable_pages,
-    read_meta_blob,
+    btree_get_with, btree_put, btree_range_limit, btree_three_way_merge, btree_verify,
+    collect_reachable_pages, read_meta_blob,
 };
 use crate::cache::{FxHashMap, PageCache};
 use crate::dag::{BranchInfo, CommitId, CommitNode, DagState, MergeStrategy, SnapshotInfo};
@@ -22,7 +22,7 @@ use crate::error::{Result, StoreError};
 use crate::flush::Flusher;
 use crate::io::{Clock, DirLock, OsFileIo, StorageIo, SystemClock, sync_dir};
 use crate::locks::{AdvisoryKey, LockKey, LockTable, RowLockFuture, RowLockGuard};
-use crate::page::{PAGE_SIZE, Page, PageId};
+use crate::page::{PAGE_SIZE, Page, PageId, PageKind};
 use crate::reactive::{CommitEvent, ReactiveRegistry};
 use crate::superblock::{FIRST_DATA_PAGE, Superblock};
 use crate::wal::{KvOp, Wal, WalOp, WalReader};
@@ -75,10 +75,53 @@ pub struct VacuumReport {
     pub pages_truncated: usize,
 }
 
+/// What the pages of the data file are used for. See [`KvistStore::audit`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageAudit {
+    /// Used by a commit or by the last checkpoint.
+    pub live: usize,
+    pub free: usize,
+    /// Metadata of earlier checkpoints, which the next vacuum frees.
+    pub old_metadata: usize,
+    /// Neither used nor free. The next vacuum frees these as well, but there should not be any.
+    pub leaked: Vec<PageId>,
+}
+
 fn retention_ms(keep: Option<Duration>) -> u64 {
     keep.map_or(u64::MAX, |d| {
         u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
     })
+}
+
+/// Pages get allocated before they are written, but never by far this many.
+const MAX_UNWRITTEN_PAGES: u64 = 1 << 24;
+
+/// Everything else relies on this, and could otherwise panic, loop, or take a branch for empty.
+fn check_dag(dag: &DagState, next_page_id: PageId) -> Result<()> {
+    let has = |id: CommitId| dag.commits.contains_key(&id.0);
+    let problem = if !dag.branches.contains_key(&dag.default_branch) {
+        "no default branch"
+    } else if !dag.branches.values().all(|b| has(b.head))
+        || !dag.snapshots.values().all(|s| has(s.commit))
+    {
+        "a branch or snapshot without its commit"
+    } else if (dag.commits.values())
+        .any(|c| c.root_page != 0 && !(FIRST_DATA_PAGE..next_page_id).contains(&c.root_page))
+    {
+        "a commit without its page"
+    } else if (dag.commits.values())
+        .any(|c| c.parent.max(c.second_parent).is_some_and(|p| p >= c.id))
+    {
+        "a commit older than its parent"
+    } else if dag.commits.keys().any(|&id| id >= dag.next_commit_id)
+        || dag.branches.values().any(|b| b.id >= dag.next_branch_id)
+        || dag.next_commit_id.max(dag.next_branch_id) > 1 << 62
+    {
+        "ids that would be used again"
+    } else {
+        return Ok(());
+    };
+    Err(StoreError::Serialization(format!("DAG has {problem}")))
 }
 
 /// Point reads skip pinning a commit, which would serialize them on one mutex. They hold a slot
@@ -415,32 +458,11 @@ impl StoreShared {
             tx_id,
         );
         alloc.skip_hashes = true;
-        if ops.len() >= 128 && ops.iter().all(|o| matches!(o, KvOp::Put { .. })) {
-            let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(ops.len());
-            for kv in ops {
-                if let KvOp::Put { key, value } = kv {
-                    pairs.push((key, value));
-                }
-            }
-            // The sort is stable, and the last value of a key wins.
-            pairs.sort_by(|a, b| a.0.cmp(b.0));
-            pairs.dedup_by(|next, prev| {
-                let same = next.0 == prev.0;
-                if same {
-                    prev.1 = next.1;
-                }
-                same
-            });
-            root = btree_bulk_put_sorted(&mut alloc, root, &pairs)?;
-        } else {
-            for kv in ops {
-                root = match kv {
-                    KvOp::Put { key, value } => btree_put(&mut alloc, root, key, value)?,
-                    KvOp::Delete { key } => btree_delete(&mut alloc, root, key)?.0,
-                };
-            }
+        let applied = Self::apply_ops(&mut alloc, root, ops);
+        if applied.is_err() {
+            alloc.rollback();
         }
-        alloc.finish_batch(root)?;
+        root = applied?;
 
         let touches_schema = ops.iter().any(|kv| match kv {
             KvOp::Put { key, .. } | KvOp::Delete { key } => is_schema_key(key),
@@ -463,6 +485,37 @@ impl StoreShared {
         self.sync_main_root(&dag);
         ws.superblock.commit_seq = cid.0;
         Ok(cid)
+    }
+
+    /// Returns the new root.
+    fn apply_ops(alloc: &mut PageAlloc<'_>, mut root: PageId, ops: &[KvOp]) -> Result<PageId> {
+        if ops.len() >= 128 && ops.iter().all(|o| matches!(o, KvOp::Put { .. })) {
+            let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(ops.len());
+            for kv in ops {
+                if let KvOp::Put { key, value } = kv {
+                    pairs.push((key, value));
+                }
+            }
+            // The sort is stable, and the last value of a key wins.
+            pairs.sort_by(|a, b| a.0.cmp(b.0));
+            pairs.dedup_by(|next, prev| {
+                let same = next.0 == prev.0;
+                if same {
+                    prev.1 = next.1;
+                }
+                same
+            });
+            root = btree_bulk_put_sorted(alloc, root, &pairs)?;
+        } else {
+            for kv in ops {
+                root = match kv {
+                    KvOp::Put { key, value } => btree_put(alloc, root, key, value)?,
+                    KvOp::Delete { key } => btree_delete(alloc, root, key)?.0,
+                };
+            }
+        }
+        alloc.finish_batch(root)?;
+        Ok(root)
     }
 
     fn apply_op_locked(
@@ -618,7 +671,11 @@ impl StoreShared {
                     tx_id,
                 );
                 let outcome =
-                    btree_three_way_merge(&mut alloc, base_root, tgt_root, src_root, *strategy)?;
+                    btree_three_way_merge(&mut alloc, base_root, tgt_root, src_root, *strategy);
+                if outcome.is_err() {
+                    alloc.rollback();
+                }
+                let outcome = outcome?;
                 if validate_conflicts
                     && !outcome.conflicts.is_empty()
                     && *strategy == MergeStrategy::AbortOnConflict
@@ -703,8 +760,15 @@ impl StoreShared {
             // The encoded DAG includes the free list, so take the pages for the blob itself off
             // that list first. Otherwise recovery would hand out live metadata pages.
             std::mem::swap(&mut dag.free_pages, &mut ws.free_pages);
-            let need = dag.encode().len().div_ceil(Page::OVERFLOW_CAPACITY);
-            let keep = dag.free_pages.len().saturating_sub(need);
+            // Take exactly as many as get used: the others would be missing in the list on disk.
+            // Each page taken off the list makes the blob 8 bytes shorter.
+            let len = dag.encode().len();
+            let mut take = len.div_ceil(Page::OVERFLOW_CAPACITY + 8);
+            take = take.min(dag.free_pages.len());
+            if (len - 8 * take).div_ceil(Page::OVERFLOW_CAPACITY) < take {
+                take -= 1;
+            }
+            let keep = dag.free_pages.len() - take;
             let mut reserved = dag.free_pages.split_off(keep);
             let bytes = dag.encode();
             let mut alloc = PageAlloc::new(
@@ -715,7 +779,7 @@ impl StoreShared {
                 tx_id,
             );
             let mp = alloc.write_meta_blob(&bytes);
-            dag.free_pages.append(&mut reserved);
+            debug_assert!(reserved.is_empty());
             std::mem::swap(&mut dag.free_pages, &mut ws.free_pages);
             (bytes, mp)
         };
@@ -734,10 +798,14 @@ impl StoreShared {
         next_sb.write_to(&*self.data_io)?;
         self.data_io.sync()?;
 
+        // 3. Replace the other one too, before the WAL records it would need are gone.
+        next_sb.write_copy_to(&*self.data_io)?;
+        self.data_io.sync()?;
+
         ws.superblock = next_sb;
         ws.current_meta_page = meta_page;
 
-        // 3. Start the WAL over now that all records up to `wal_checkpoint_lsn` are durable in data file.
+        // 4. Start the WAL over now that all records up to `wal_checkpoint_lsn` are durable in data file.
         self.flusher.reset(&mut ws.wal)
     }
 
@@ -762,31 +830,41 @@ impl StoreShared {
     ) -> Result<VacuumReport> {
         let _gc = self.gc_lock.write();
 
-        let (roots, mut skip, boundary, commits_removed) = {
+        let (roots, meta, free, boundary, commits_removed) = {
             let ws = self.write_state.lock();
             self.check_writable()?;
             let mut dag = self.dag.write();
             let pinned: Vec<CommitId> = self.pinned_readers.lock().keys().copied().collect();
             let removed = prune(&mut dag, &pinned);
-            let mut roots: Vec<PageId> = dag.commits.values().map(|c| c.root_page).collect();
-            roots.push(ws.current_meta_page);
+            let roots: Vec<PageId> = dag.commits.values().map(|c| c.root_page).collect();
             let free: HashSet<PageId> = ws.free_pages.iter().copied().collect();
-            (roots, free, ws.superblock.next_page_id, removed)
+            let boundary = ws.superblock.next_page_id;
+            (roots, ws.current_meta_page, free, boundary, removed)
         };
-        let mut old_meta = roots.last().copied().into_iter().collect::<Vec<_>>();
 
         let mut reachable: HashSet<PageId> = HashSet::new();
         for r in roots {
             collect_reachable_pages(&*self.data_io, &self.cache, r, &mut reachable)?;
         }
-        skip.extend(reachable);
+        if let Some(&page_id) = reachable.iter().find(|&&pid| pid >= boundary) {
+            return Err(StoreError::CorruptPage {
+                page_id,
+                reason: "a page in use was never allocated".into(),
+            });
+        }
+        // Includes the metadata at `meta`: there is a new checkpoint before these pages are freed.
         let garbage: Vec<PageId> = (FIRST_DATA_PAGE..boundary)
-            .filter(|pid| !skip.contains(pid))
+            .filter(|pid| !free.contains(pid) && !reachable.contains(pid))
             .collect();
 
         let mut ws = self.write_state.lock();
-        old_meta.push(ws.current_meta_page);
-        let mut pages_truncated = 0;
+        // Written while we were busy, so not part of `garbage`.
+        let mut old_meta: Vec<PageId> = Some(ws.current_meta_page)
+            .filter(|&newer| newer != meta)
+            .into_iter()
+            .collect();
+        // Only a damaged list has pages that were in use before we started.
+        ws.free_pages.retain(|pid| !reachable.contains(pid));
         // Checkpoint BEFORE adding `garbage` into `free_pages` so dual-superblock atomicity holds!
         self.checkpoint_locked(&mut ws)?;
         if !garbage.is_empty() {
@@ -803,8 +881,8 @@ impl StoreShared {
             ws.free_pages.sort_unstable_by(|a, b| b.cmp(a));
             old_meta.push(ws.current_meta_page);
             self.checkpoint_locked(&mut ws)?;
-            pages_truncated = self.shrink_data_file(&mut ws, &old_meta)?;
         }
+        let pages_truncated = self.shrink_data_file(&mut ws, &old_meta)?;
         Ok(VacuumReport {
             commits_removed,
             pages_freed: garbage.len(),
@@ -815,7 +893,8 @@ impl StoreShared {
     /// Cut unused pages off the end of the data file. Returns how many.
     ///
     /// Call this right after a checkpoint, without letting go of `write_state`. `old_meta` are
-    /// the metadata of earlier checkpoints, which nothing but older superblocks refers to.
+    /// the metadata of earlier checkpoints: nothing refers to them any more, but they are not on
+    /// the free list yet.
     fn shrink_data_file(&self, ws: &mut WriteState, old_meta: &[PageId]) -> Result<usize> {
         let mut retired = HashSet::new();
         for &root in old_meta.iter().filter(|&&p| p != ws.current_meta_page) {
@@ -836,8 +915,7 @@ impl StoreShared {
             free.drain(..unused);
             ws.free_pages = free;
             ws.superblock.next_page_id = end - unused as u64;
-            // The superblock must be durable before the file shrinks. After this, neither of the
-            // two refers to the pages: the other one is from the checkpoint before.
+            // The superblocks must be durable before the file shrinks.
             self.checkpoint_locked(ws)?;
         }
         // Also longer if we crashed right here the last time.
@@ -1082,7 +1160,7 @@ impl ReadSnapshot {
                 handles.push(s.spawn(move || {
                     let mut acc = init_ref();
                     for &sub_root in chunk {
-                        let _ = btree_for_each_range(
+                        let go_on = btree_for_each_range(
                             io,
                             cache,
                             sub_root,
@@ -1090,6 +1168,9 @@ impl ReadSnapshot {
                             end_ref,
                             &mut |k, v| fold_ref(&mut acc, k, v),
                         )?;
+                        if !go_on {
+                            break;
+                        }
                     }
                     Ok::<Acc, std::result::Result<StoreError, E>>(acc)
                 }));
@@ -1322,43 +1403,39 @@ impl KvistStore {
         read_only: bool,
     ) -> Result<Self> {
         let cache = Arc::new(PageCache::new(config.cache_pages));
-        let (mut superblock, mut dag, current_meta_page) =
-            if let Some(sb) = Superblock::load_latest(&*data_io)? {
-                // Like the records in `WalReader::into_wal`: the last process may have written this
-                // without being able to sync it.
-                if !read_only {
-                    sb.write_to(&*data_io)?;
-                    data_io.sync()?;
-                }
-                let dag = if sb.dag_meta_page != 0 && sb.dag_meta_len > 0 {
-                    let bytes = read_meta_blob(
-                        &*data_io,
-                        &cache,
-                        sb.dag_meta_page,
-                        sb.dag_meta_len as usize,
-                    )?;
-                    DagState::decode(&bytes)?
-                } else {
-                    DagState::initial(clock.now_ms())
-                };
-                let mp = sb.dag_meta_page;
-                (sb, dag, mp)
-            } else {
-                let sb = Superblock::initial();
-                let dag = DagState::initial(clock.now_ms());
-                (sb, dag, 0)
-            };
+        let data_pages = data_io.len()? / PAGE_SIZE as u64;
+        let found = Superblock::load_latest(&*data_io)?;
+        // The first checkpoint of a new database writes less than this, and there is no log yet.
+        let lost_superblocks =
+            found.is_none() && (data_pages > FIRST_DATA_PAGE + 1 || wal_io.len()? > 0);
+        let (superblock, mut dag, current_meta_page) = if let Some(sb) = found {
+            if sb.next_page_id > data_pages + MAX_UNWRITTEN_PAGES {
+                return Err(StoreError::CorruptSuperblock(format!(
+                    "{} pages in a file of {data_pages}",
+                    sb.next_page_id
+                )));
+            }
+            // Like the records in `WalReader::into_wal`: the last process may have written this
+            // without being able to sync it.
+            if !read_only {
+                sb.write_to(&*data_io)?;
+                data_io.sync()?;
+            }
+            let (page, len) = (sb.dag_meta_page, sb.dag_meta_len as usize);
+            let dag = DagState::decode(&read_meta_blob(&*data_io, &cache, page, len)?)?;
+            check_dag(&dag, sb.next_page_id)?;
+            (sb, dag, page)
+        } else {
+            (Superblock::initial(), DagState::initial(clock.now_ms()), 0)
+        };
 
-        if superblock.next_page_id < FIRST_DATA_PAGE {
-            superblock.next_page_id = FIRST_DATA_PAGE;
-        }
-        if dag.branches.is_empty() {
-            dag = DagState::initial(clock.now_ms());
-        }
-        // Heal databases checkpointed before live metadata pages were kept off the free list.
-        let mut meta_pages = HashSet::new();
-        collect_reachable_pages(&*data_io, &cache, current_meta_page, &mut meta_pages)?;
-        dag.free_pages.retain(|pid| !meta_pages.contains(pid));
+        // Heal databases checkpointed before live metadata pages were kept off the free list. A page
+        // that is on it twice, or that is also handed out as a new one, would get two uses.
+        let mut unusable = HashSet::new();
+        collect_reachable_pages(&*data_io, &cache, current_meta_page, &mut unusable)?;
+        let allocated = FIRST_DATA_PAGE..superblock.next_page_id;
+        dag.free_pages
+            .retain(|pid| allocated.contains(pid) && unusable.insert(*pid));
 
         let ckpt_lsn = superblock.wal_checkpoint_lsn;
         let flusher = Flusher::new(Arc::clone(&wal_io));
@@ -1413,11 +1490,19 @@ impl KvistStore {
         });
 
         let mut max_wal_rowid = 0u64;
+        let mut replaying = false;
         {
             let mut guard = shared.write_state.lock();
             let mut reader = WalReader::new(&*shared.wal_io, ckpt_lsn)?;
             while let Some(rec) = reader.next_record()? {
                 if rec.lsn > ckpt_lsn {
+                    // The reader makes sure that there are no gaps after this record.
+                    if !std::mem::replace(&mut replaying, true) && rec.lsn != ckpt_lsn + 1 {
+                        return Err(StoreError::CorruptSuperblock(format!(
+                            "the data file ends at LSN {ckpt_lsn}, but the log starts at {}",
+                            rec.lsn
+                        )));
+                    }
                     // Track any implicit rowid keys replayed from WAL so a crash before
                     // checkpoint cannot hand out a duplicate rowid on restart (even with a
                     // stationary clock).
@@ -1449,6 +1534,11 @@ impl KvistStore {
                     }
                 }
             }
+            if lost_superblocks && !replaying {
+                return Err(StoreError::CorruptSuperblock(
+                    "no valid superblock, but this is not a new database".into(),
+                ));
+            }
             let is_brand_new = guard.superblock.generation == 0 && reader.last_lsn().is_none();
             guard.wal = reader.into_wal(read_only)?;
             shared.flusher.mark_synced(guard.wal.current_lsn());
@@ -1469,7 +1559,10 @@ impl KvistStore {
                 dag.next_implicit_rowid,
             )
         };
-        let rowid_ms = shared.clock.now_ms().max(last_commit_ms.unwrap_or(0) + 1);
+        let rowid_ms = shared
+            .clock
+            .now_ms()
+            .max(last_commit_ms.unwrap_or(0).saturating_add(1));
         let time_floor = ((rowid_ms & 0x0000_1FFF_FFFF_FFFF) << 16) | 1;
         shared.implicit_rowid_seq.store(
             time_floor.max(dag_rowid_floor).max(max_wal_rowid),
@@ -2477,6 +2570,53 @@ impl KvistStore {
             branch_heads,
             _no_gc: no_gc,
         })
+    }
+
+    /// Check the trees of all commits and account for every page of the data file. Reads all of
+    /// it, and blocks writers meanwhile: this is for tests and for looking into damaged databases.
+    pub fn audit(&self) -> Result<PageAudit> {
+        let shared = &*self.shared;
+        let _no_gc = shared.gc_lock.read();
+        let ws = shared.write_state.lock();
+        let dag = shared.dag.read();
+        let (io, cache) = (&*shared.data_io, &shared.cache);
+        let mut live = HashSet::new();
+        collect_reachable_pages(io, cache, ws.current_meta_page, &mut live)?;
+        let roots: HashSet<PageId> = dag.commits.values().map(|c| c.root_page).collect();
+        for root in roots {
+            live.extend(btree_verify(io, cache, root)?);
+        }
+        let bad = |page_id, reason: &str| {
+            Err(StoreError::CorruptPage {
+                page_id,
+                reason: reason.into(),
+            })
+        };
+        let mut free = HashSet::new();
+        for &pid in &ws.free_pages {
+            if live.contains(&pid) {
+                return bad(pid, "a page in use is on the free list");
+            }
+            if !free.insert(pid) {
+                return bad(pid, "a page is on the free list twice");
+            }
+        }
+        let mut audit = PageAudit {
+            live: live.len(),
+            free: free.len(),
+            ..PageAudit::default()
+        };
+        let end = ws.superblock.next_page_id;
+        if let Some(&pid) = live.union(&free).find(|&&p| p >= end) {
+            return bad(pid, "a page in use was never allocated");
+        }
+        for pid in (FIRST_DATA_PAGE..end).filter(|p| !live.contains(p) && !free.contains(p)) {
+            match cache.get(io, pid) {
+                Ok(p) if p.kind() == PageKind::Meta => audit.old_metadata += 1,
+                _ => audit.leaked.push(pid),
+            }
+        }
+        Ok(audit)
     }
 
     pub fn stats(&self) -> StoreStats {

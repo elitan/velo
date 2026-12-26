@@ -281,7 +281,7 @@ pub fn decode_wal_op(src: &[u8]) -> Result<WalOp> {
             let timestamp_ms = decode_u64(src, &mut pos)?;
             let message = decode_str(src, &mut pos)?;
             let n = decode_u32(src, &mut pos)? as usize;
-            let mut ops = Vec::with_capacity(n);
+            let mut ops = Vec::with_capacity(n.min(src.len()));
             for _ in 0..n {
                 match decode_u8(src, &mut pos)? {
                     1 => {
@@ -358,7 +358,7 @@ pub fn decode_wal_op(src: &[u8]) -> Result<WalOp> {
             let timestamp_ms = decode_u64(src, &mut pos)?;
             let message = decode_str(src, &mut pos)?;
             let n = decode_u32(src, &mut pos)? as usize;
-            let mut ops = Vec::with_capacity(n);
+            let mut ops = Vec::with_capacity(n.min(src.len()));
             for _ in 0..n {
                 match decode_u8(src, &mut pos)? {
                     1 => {
