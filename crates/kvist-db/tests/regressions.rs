@@ -7,7 +7,7 @@ use kvist_db::{
     KvistDb, KvistDbManager, LocalObjectStore, ObjectStore, ReplicationPrimary, ReplicationReplica,
     Session, StoreConfig, TierError, Value, cold_recover_from_object_store, push_to_object_store,
 };
-use kvist_store::KvistStore;
+use kvist_store::{KvistStore, StorageIo};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -391,5 +391,70 @@ fn cold_recovery_and_lazy_open_respect_dir_lock() {
     assert!(kvist_db::open_lazy_from_object_store("db", Arc::clone(&bucket_arc), &cache).is_err());
     drop(lazy1);
     drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The pages at the end of the file may never have been downloaded.
+#[test]
+fn a_vacuum_shrinks_a_lazily_opened_database() {
+    let root = temp_dir("tier-vacuum");
+    let fill = |v: &str| {
+        format!(
+            "CREATE TABLE t (id INT PRIMARY KEY, v TEXT);
+             INSERT INTO t SELECT i, '{}' FROM generate_series(1, 5000) i",
+            v.repeat(200)
+        )
+    };
+    let db = KvistDb::open(root.join("src")).unwrap();
+    db.execute("CREATE TABLE keep (id INT PRIMARY KEY); INSERT INTO keep VALUES (1), (2)")
+        .unwrap();
+    db.execute(&fill("x")).unwrap();
+    let bucket: Arc<dyn ObjectStore> =
+        Arc::new(LocalObjectStore::new(root.join("bucket")).unwrap());
+    push_to_object_store(db.store(), "db", &*bucket).unwrap();
+
+    let open = || {
+        kvist_db::open_lazy_from_object_store("db", Arc::clone(&bucket), &root.join("cache"))
+            .unwrap()
+    };
+    let kept = |store: &KvistStore| {
+        let mut s = Session::new(store.clone(), "main");
+        let res = s.execute_sql("SELECT id FROM keep ORDER BY id").unwrap();
+        assert_eq!(res[0].rows, [[Value::Int64(1)], [Value::Int64(2)]]);
+    };
+    let (store, io) = open();
+    let full = io.len().unwrap();
+    store.set_history_retention(Some(std::time::Duration::ZERO));
+    let mut s = Session::new(store.clone(), "main");
+    for sql in [
+        "DROP TABLE t",
+        "INSERT INTO keep VALUES (3)",
+        "DELETE FROM keep WHERE id = 3",
+    ] {
+        s.execute_sql(sql).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store.vacuum().unwrap();
+    }
+    let small = io.len().unwrap();
+    assert!(small < full / 4, "{full} -> {small}");
+    kept(&store);
+    drop((s, store, io));
+
+    let (store, io) = open();
+    let on_disk = std::fs::metadata(root.join("cache/kvist.data")).unwrap();
+    assert!(on_disk.len() <= small);
+    kept(&store);
+    // Grow over the pages that were cut off.
+    let mut s = Session::new(store.clone(), "main");
+    s.execute_sql(&fill("y")).unwrap();
+    store.checkpoint().unwrap();
+    drop((s, store, io));
+
+    let (store, _io) = open();
+    kept(&store);
+    let mut s = Session::new(store.clone(), "main");
+    let sql = format!("SELECT count(*) FROM t WHERE v = '{}'", "y".repeat(200));
+    assert_eq!(s.execute_sql(&sql).unwrap()[0].rows, [[Value::Int64(5000)]]);
+    drop((s, store, _io, db));
     let _ = std::fs::remove_dir_all(&root);
 }

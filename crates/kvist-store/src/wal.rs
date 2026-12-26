@@ -699,10 +699,9 @@ impl<'a> WalReader<'a> {
         match self.last_lsn {
             None => true,
             // Older versions went on after the old records if they crashed during a checkpoint,
-            // even if the last ones before it never got to the disk.
-            Some(last) => {
-                lsn == last + 1 || (last < self.checkpoint_lsn && lsn == self.checkpoint_lsn + 1)
-            }
+            // even if the last ones before it never got to the disk. So there may be gaps, but only
+            // of records that a checkpoint includes.
+            Some(last) => lsn == last + 1 || (lsn > last && lsn <= self.checkpoint_lsn + 1),
         }
     }
 

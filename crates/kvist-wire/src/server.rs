@@ -366,6 +366,10 @@ pub struct PgWireServer {
 /// Same as PostgreSQL's default `authentication_timeout`.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long a session may take to end itself once its branch is stopped or its password changed. It
+/// can't while it waits for a client that does not read, and would keep its locks for ever.
+const REVOKED_GRACE: Duration = Duration::from_secs(2);
+
 /// Running sessions by the key that lets a client cancel their statements.
 static CANCEL_KEYS: LazyLock<Mutex<CancelKeys>> = LazyLock::new(Mutex::default);
 
@@ -558,7 +562,17 @@ impl PgWireServer {
             let login = log_in(stream, peer, resolver, auth, tls, epoch_rx.clone());
             let res = match tokio::time::timeout(login_timeout, login).await {
                 Ok(Ok(Some(client))) => {
-                    handle_connection(client, hub, shutdown_rx, epoch_rx, telemetry).await
+                    let (mut stopped, mut epoch) = (shutdown_rx.clone(), epoch_rx.clone());
+                    let login_epoch = client.login_epoch;
+                    let overdue = async {
+                        wait_session_revoked(&mut stopped, &mut epoch, login_epoch).await;
+                        tokio::time::sleep(REVOKED_GRACE).await;
+                    };
+                    tokio::select! {
+                        biased;
+                        res = handle_connection(client, hub, shutdown_rx, epoch_rx, telemetry) => res,
+                        () = overdue => Err(std::io::ErrorKind::TimedOut.into()),
+                    }
                 }
                 Ok(Ok(None)) => Ok(()),
                 Ok(Err(e)) => Err(e),

@@ -55,6 +55,11 @@ impl StorageIo for PowerCut {
         self.disk.truncate(len)?;
         res
     }
+    fn preallocate(&self, _: u64) -> kvist_store::Result<()> {
+        // In smaller steps than a real file, to get to the end of it now and then.
+        let len = self.disk.len()?;
+        self.disk.truncate(len.next_multiple_of(4096) + 4096)
+    }
 }
 
 struct Disks {
@@ -280,6 +285,28 @@ fn records_after_a_checkpoint_may_skip_the_ones_it_made_durable() {
     let read = |checkpoint| lsns(&mut WalReader::new(&io, checkpoint).unwrap());
     assert_eq!(read(10), [1, 2, 3, 4, 5, 6, 7, 11, 12]);
     assert_eq!(read(5), [1, 2, 3, 4, 5, 6, 7]);
+
+    // The same happened again at the next checkpoint.
+    append(&mut Wal::new(16, wal.write_offset() + 2 * 128), &io, 17);
+    assert_eq!(read(15), [1, 2, 3, 4, 5, 6, 7, 11, 12, 16, 17]);
+    let mut reader = WalReader::new(&io, 15).unwrap();
+    lsns(&mut reader);
+    assert_eq!(reader.into_wal(false).unwrap().current_lsn(), 17);
+}
+
+#[test]
+fn a_checkpoint_gives_back_most_of_a_large_wal() {
+    let io = SimIo::new();
+    let mut wal = Wal::new(1, 0);
+    let huge = |n| WalOp::DeleteBranch {
+        name: "b".repeat(n),
+    };
+    wal.append_batch(&io, &[huge(10 << 20), huge(10 << 20)], true)
+        .unwrap();
+    wal.reset_after_checkpoint(&io).unwrap();
+    assert_eq!(io.len().unwrap(), 16 << 20);
+    append(&mut wal, &io, 5);
+    assert_eq!(lsns(&mut WalReader::new(&io, 2).unwrap()), [3, 4, 5]);
 }
 
 /// Remembers the largest read.
