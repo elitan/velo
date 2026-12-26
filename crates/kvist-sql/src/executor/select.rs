@@ -321,7 +321,7 @@ pub(super) fn merge_using_columns(rel: Relation, join: &Join, left_width: usize)
 }
 
 /// Position of the column that `expr` names.
-fn column_of(expr: &Expr, bindings: &Bindings) -> Option<usize> {
+pub(super) fn column_of(expr: &Expr, bindings: &Bindings) -> Option<usize> {
     match expr {
         Expr::Identifier(name) => bindings
             .iter()
