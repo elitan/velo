@@ -30,8 +30,9 @@ fn is_ctid(name: &str) -> bool {
 #[derive(Default)]
 struct Finder<'a> {
     found: bool,
-    /// `WITH` queries in scope that have a column of their own called `ctid`.
-    named: Vec<&'a str>,
+    /// The `WITH` queries in scope, and whether they have a column of their own called `ctid`.
+    /// The last one with a name hides the others.
+    named: Vec<(&'a str, bool)>,
     /// A plain `ctid` is such a column of a subquery in `FROM`, not the system column.
     shadowed: bool,
 }
@@ -40,7 +41,7 @@ impl<'a> Finder<'a> {
     fn query(&mut self, q: &'a Query) {
         let Query {
             with,
-            recursive: _,
+            recursive,
             body,
             order_by,
             limit,
@@ -49,7 +50,7 @@ impl<'a> Finder<'a> {
             id: _,
         } = q;
         let in_scope = self.named.len();
-        self.with(with);
+        self.with(with, *recursive);
         self.set_expr(body);
         // `ORDER BY` sees the tables of the `SELECT`. After a `UNION` it only sees its columns.
         let shadowed = match body {
@@ -64,27 +65,31 @@ impl<'a> Finder<'a> {
         self.named.truncate(in_scope);
     }
 
-    fn with(&mut self, with: &'a [Cte]) {
+    fn with(&mut self, with: &'a [Cte], recursive: bool) {
         for Cte {
             name,
             columns,
             body,
         } in with
         {
+            let has_ctid = match body {
+                CteBody::Query(q) => has_ctid_column(&q.body, columns),
+                CteBody::Insert(i) => names_ctid(&i.returning, columns),
+                CteBody::Update(u) => names_ctid(&u.returning, columns),
+                CteBody::Delete(d) => names_ctid(&d.returning, columns),
+            };
+            // Only a recursive query can read itself.
+            if recursive {
+                self.named.push((name, has_ctid));
+            }
             match body {
                 CteBody::Query(q) => self.query(q),
                 CteBody::Insert(i) => self.insert(i),
                 CteBody::Update(u) => self.update(u),
                 CteBody::Delete(d) => self.delete(d),
             }
-            let returned = match body {
-                CteBody::Query(q) => has_ctid_column(&q.body),
-                CteBody::Insert(i) => names_ctid(&i.returning),
-                CteBody::Update(u) => names_ctid(&u.returning),
-                CteBody::Delete(d) => names_ctid(&d.returning),
-            };
-            if returned || columns.iter().any(|c| is_ctid(c)) {
-                self.named.push(name);
+            if !recursive {
+                self.named.push((name, has_ctid));
             }
         }
     }
@@ -140,7 +145,7 @@ impl<'a> Finder<'a> {
     fn insert(&mut self, i: &'a InsertStmt) {
         let InsertStmt {
             with,
-            recursive: _,
+            recursive,
             schema: _,
             table: _,
             alias: _,
@@ -151,7 +156,7 @@ impl<'a> Finder<'a> {
             returning,
         } = i;
         let in_scope = self.named.len();
-        self.with(with);
+        self.with(with, *recursive);
         match source {
             InsertSource::Values(rows) => rows.iter().for_each(|r| self.exprs(r)),
             InsertSource::Query(q) => self.query(q),
@@ -183,7 +188,7 @@ impl<'a> Finder<'a> {
     fn update(&mut self, u: &'a UpdateStmt) {
         let UpdateStmt {
             with,
-            recursive: _,
+            recursive,
             schema: _,
             table: _,
             alias: _,
@@ -194,7 +199,7 @@ impl<'a> Finder<'a> {
             returning,
         } = u;
         let in_scope = self.named.len();
-        self.with(with);
+        self.with(with, *recursive);
         self.exprs(assignments.iter().map(|(_, e)| e));
         self.tables(from, from_joins);
         self.exprs(where_clause);
@@ -205,7 +210,7 @@ impl<'a> Finder<'a> {
     fn delete(&mut self, d: &'a DeleteStmt) {
         let DeleteStmt {
             with,
-            recursive: _,
+            recursive,
             schema: _,
             table: _,
             alias: _,
@@ -215,7 +220,7 @@ impl<'a> Finder<'a> {
             returning,
         } = d;
         let in_scope = self.named.len();
-        self.with(with);
+        self.with(with, *recursive);
         self.tables(using, using_joins);
         self.exprs(where_clause);
         self.items(returning);
@@ -278,10 +283,15 @@ impl<'a> Finder<'a> {
         (from.iter().chain(joins.iter().map(|j| &j.right))).any(|t| match t {
             TableFactor::Table {
                 schema: None, name, ..
-            } => self.named.iter().any(|n| n.eq_ignore_ascii_case(name)),
+            } => {
+                let mut innermost_first = self.named.iter().rev();
+                innermost_first
+                    .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                    .is_some_and(|(_, has_ctid)| *has_ctid)
+            }
             TableFactor::Subquery {
                 query, col_aliases, ..
-            } => has_ctid_column(&query.body) || col_aliases.iter().any(|c| is_ctid(c)),
+            } => has_ctid_column(&query.body, col_aliases),
             TableFactor::Unnest { col_aliases, .. } => col_aliases.iter().any(|c| is_ctid(c)),
             TableFactor::GenerateSeries { column, .. } => column.as_deref().is_some_and(is_ctid),
             TableFactor::Table { .. } => false,
@@ -421,26 +431,29 @@ impl<'a> Finder<'a> {
     }
 }
 
-/// Whether the result has a column called `ctid`. The first `SELECT` of a `UNION` names them.
-fn has_ctid_column(body: &SetExpr) -> bool {
+/// Whether the result has a column called `ctid`. The first `SELECT` of a `UNION` names them,
+/// and `renamed` gives the first columns another name.
+fn has_ctid_column(body: &SetExpr, renamed: &[String]) -> bool {
     match body {
-        SetExpr::Select(s) => names_ctid(&s.projection),
-        SetExpr::Query(q) => has_ctid_column(&q.body),
+        SetExpr::Select(s) => names_ctid(&s.projection, renamed),
+        SetExpr::Query(q) => has_ctid_column(&q.body, renamed),
         SetExpr::Union { left, .. }
         | SetExpr::Intersect { left, .. }
-        | SetExpr::Except { left, .. } => has_ctid_column(left),
-        SetExpr::Values(_) => false,
+        | SetExpr::Except { left, .. } => has_ctid_column(left, renamed),
+        SetExpr::Values(_) => names_ctid(&[], renamed),
     }
 }
 
-fn names_ctid(items: &[SelectItem]) -> bool {
-    items.iter().any(|item| match item {
-        SelectItem::Expr {
-            alias: Some(alias), ..
-        } => is_ctid(alias),
-        SelectItem::Expr { expr, alias: None } => is_named_ctid(expr),
-        SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => false,
-    })
+fn names_ctid(items: &[SelectItem], renamed: &[String]) -> bool {
+    let mut others = items.iter().skip(renamed.len());
+    renamed.iter().any(|c| is_ctid(c))
+        || others.any(|item| match item {
+            SelectItem::Expr {
+                alias: Some(alias), ..
+            } => is_ctid(alias),
+            SelectItem::Expr { expr, alias: None } => is_named_ctid(expr),
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => false,
+        })
 }
 
 fn is_named_ctid(expr: &Expr) -> bool {

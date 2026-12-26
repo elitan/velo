@@ -493,6 +493,140 @@ fn a_column_can_be_called_ctid() {
 }
 
 #[test]
+fn an_inner_with_query_hides_an_outer_one_with_ctid() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT, x INT); INSERT INTO a VALUES (1, 1), (2, 2), (2, 3), (3, 4);
+         CREATE TABLE b (id INT); INSERT INTO b VALUES (2)",
+    );
+    let outer = "WITH w AS (SELECT 1 AS ctid)";
+    let count = "SELECT count(DISTINCT ctid) FROM w JOIN a ON true";
+    for begin in ["", "BEGIN", "INSERT INTO b VALUES (9)", "COMMIT"] {
+        run(&mut s, begin);
+        for (sql, want) in [
+            // The inner `w` has no `ctid`, so this is the one of `a`.
+            (
+                format!("{outer} SELECT (WITH w AS (SELECT 2 AS z) {count})"),
+                "4",
+            ),
+            (
+                format!("{outer} SELECT (WITH W AS (SELECT 2 AS z) {count}) FROM a WHERE x = 1"),
+                "4",
+            ),
+            (
+                format!(
+                    "{outer} SELECT (WITH RECURSIVE w AS (SELECT 1 AS z UNION ALL
+                     (SELECT z + 1 FROM w JOIN a ON ctid IS NOT NULL WHERE z < 3 LIMIT 1))
+                     SELECT count(*) FROM w)"
+                ),
+                "3",
+            ),
+            (format!("WITH w(z) AS (SELECT 1 AS ctid) {count}"), "4"),
+            (
+                "SELECT count(DISTINCT ctid) FROM (SELECT 1 AS ctid) w(z) JOIN a ON true".into(),
+                "4",
+            ),
+            // The outer `w` is back after the inner query.
+            (
+                format!("{outer} SELECT ctid, (WITH w AS (SELECT 2 AS z) SELECT z FROM w) FROM w"),
+                "1|2",
+            ),
+            // Here it is the column of `w`.
+            (format!("{outer} {count}"), "1"),
+            (
+                format!("WITH w AS (SELECT 2 AS z) SELECT ({outer} {count})"),
+                "1",
+            ),
+            (
+                format!("WITH w(z, ctid) AS (SELECT 1 AS ctid, 2) {count}"),
+                "1",
+            ),
+        ] {
+            assert_eq!(q(&mut s, &sql), want, "{begin}: {sql}");
+        }
+    }
+}
+
+#[test]
+fn writes_can_use_ctid() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT, x INT); INSERT INTO a VALUES (1, 1), (2, 2), (2, 3), (3, 4);
+         CREATE TABLE b (id INT); INSERT INTO b VALUES (2);
+         CREATE TABLE c (id INT, n INT);
+         CREATE TABLE k (id INT PRIMARY KEY, n INT); INSERT INTO k VALUES (1, 0), (2, 0)",
+    );
+    // How many rows of `a` join with `b`. An `a.ctid` that means an outer row gives another number.
+    let two = "SELECT count(DISTINCT a.ctid) FROM a JOIN b ON a.id = b.id";
+    let joined = "SELECT i.ctid FROM a i JOIN b ON i.id = b.id";
+    for tx in ["", "BEGIN", "BEGIN; INSERT INTO a VALUES (7, 7)"] {
+        for (sql, want) in [
+            (
+                format!(
+                    "UPDATE k SET n = a.x FROM a JOIN b ON a.id = b.id
+                     WHERE k.id = 2 AND a.x = 3 AND a.ctid IN ({joined}) RETURNING n, a.ctid <> ''"
+                ),
+                "3|t",
+            ),
+            (
+                format!("UPDATE k SET n = ({two}) FROM b WHERE k.id = b.id RETURNING k.id, n"),
+                "2|2",
+            ),
+            (
+                format!(
+                    "DELETE FROM k USING a JOIN b ON a.id = b.id
+                     WHERE k.id = 2 AND a.x = 3 AND a.ctid IN ({joined}) RETURNING k.id, a.ctid <> ''"
+                ),
+                "2|t",
+            ),
+            (
+                format!("DELETE FROM k USING b WHERE k.id = b.id AND ({two}) = 2 RETURNING k.id"),
+                "2",
+            ),
+            (
+                format!("INSERT INTO c VALUES (1, 1) RETURNING ({two})"),
+                "2",
+            ),
+            (
+                format!("UPDATE k SET n = 5 WHERE id = 1 RETURNING ({two})"),
+                "2",
+            ),
+            (format!("DELETE FROM k WHERE id = 1 RETURNING ({two})"), "2"),
+            (
+                format!(
+                    "INSERT INTO k VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET n = ({two})
+                     RETURNING n"
+                ),
+                "2",
+            ),
+            (
+                format!(
+                    "INSERT INTO k VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET n = 7
+                     WHERE ({two}) = 2 RETURNING n"
+                ),
+                "7",
+            ),
+        ] {
+            run(&mut s, tx);
+            assert_eq!(q(&mut s, &sql), want, "{tx}: {sql}");
+            if tx.is_empty() {
+                // There is no transaction to undo.
+                run(
+                    &mut s,
+                    "DELETE FROM k; INSERT INTO k VALUES (1, 0), (2, 0)",
+                );
+            } else {
+                run(&mut s, "ROLLBACK");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_column_name_that_contains_ctid_runs_once() {
     let st = store();
     let mut s = sess(&st);
