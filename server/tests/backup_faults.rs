@@ -524,10 +524,16 @@ async fn after_the_download(srv: &Server, rpc: &str, input: &Value) -> Result<Va
 async fn a_long_download_goes_on_in_the_background() {
     let (srv, main, s3) = setup_with(Duration::from_secs(2)).await;
     text(&srv, &main, SCHEMA).await;
-    let id = backup(&srv, &main).await;
-    within(60, "the backup", async {
-        // A slow machine needs longer than the 2 s.
-        while srv.state.backups.is_running(main.project_id) {
+    // A slow machine needs longer than the 2 s, also for the row. So only the list counts.
+    let project = json!({ "projectId": main.project_id });
+    let _ = srv.try_call("backups.create", project.clone()).await;
+    let id = within(60, "the backup", async {
+        loop {
+            let list = srv.call("backups.list", project.clone()).await;
+            let made = &list["backups"][0];
+            if made["status"] == "ready" && !srv.state.backups.is_running(main.project_id) {
+                return made["id"].as_str().unwrap().to_string();
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
