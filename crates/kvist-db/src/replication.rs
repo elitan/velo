@@ -7,13 +7,18 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use kvist_store::{FIRST_DATA_PAGE, KvistStore, PAGE_SIZE, PageId, StoreConfig};
+use kvist_store::superblock::Superblock;
+use kvist_store::{
+    DirLock, FIRST_DATA_PAGE, KvistStore, OsFileIo, PAGE_SIZE, PageId, SimIo, StoreConfig,
+    SystemClock,
+};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -26,10 +31,23 @@ const REPL_MAGIC: &[u8; 4] = b"KREP";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Post-handshake idle read timeout to prevent Slowloris connections on the primary.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Before it answers, the primary writes a checkpoint and reads all of its pages. A replica waits
+/// this many times longer for that than for anything else.
+const PREPARE_FACTOR: u32 = 60;
 
 /// Proof of knowing the shared secret, bound to both nonces and to who is speaking.
 fn handshake_mac(secret: &str, role: &[u8], server: &[u8; 32], client: &[u8; 32]) -> [u8; 32] {
     hmac_sha256(secret.as_bytes(), &[role, server, client].concat())
+}
+
+/// Covers all bytes of an answer, whose SHA-256 is `digest`. Checksums of TCP miss some errors,
+/// and a page can also be fine but arrive with the wrong number.
+fn stream_mac(secret: &str, server: &[u8; 32], client: &[u8; 32], digest: Sha256) -> [u8; 32] {
+    let digest: [u8; 32] = digest.finalize().into();
+    hmac_sha256(
+        secret.as_bytes(),
+        &[b"stream", server.as_slice(), client, &digest].concat(),
+    )
 }
 
 fn mac_matches(a: &[u8; 32], b: &[u8; 32]) -> bool {
@@ -141,26 +159,19 @@ async fn handle_replica_conn(
         .await?;
 
     // Request format: [4B known_count] { [8B page_id] [32B sha256] }*
-    // Use per-read idle timeouts with buffered I/O and derive the entry cap from the live store
-    // size so multi-hundred-GiB replicas can sync incrementally without hitting a fixed ceiling.
-    let max_allowed = (store.stats().next_page_id as usize)
-        .saturating_add(1_048_576)
-        .max(16_777_216);
+    // Pages that the primary does not have (any more, after a vacuum) are skipped, so the memory
+    // for this is limited by the size of the database, whatever the replica sends.
+    let next_page_id = store.stats().next_page_id;
     let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, &mut stream);
-    let known_count = tokio::time::timeout(REQUEST_TIMEOUT, reader.read_u32()).await?? as usize;
-    if known_count > max_allowed {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("replica known_count {known_count} exceeds limit {max_allowed}"),
-        ));
-    }
-    let mut known: HashMap<PageId, [u8; 32]> = HashMap::with_capacity(known_count.min(65_536));
+    let known_count = tokio::time::timeout(REQUEST_TIMEOUT, reader.read_u32()).await??;
+    let mut known: HashMap<PageId, [u8; 32]> = HashMap::new();
     let mut entry_buf = [0u8; 40];
     for _ in 0..known_count {
         tokio::time::timeout(REQUEST_TIMEOUT, reader.read_exact(&mut entry_buf)).await??;
         let pid = u64::from_be_bytes(entry_buf[0..8].try_into().unwrap());
-        let hash: [u8; 32] = entry_buf[8..40].try_into().unwrap();
-        known.insert(pid, hash);
+        if pid < next_page_id {
+            known.insert(pid, entry_buf[8..40].try_into().unwrap());
+        }
     }
     drop(reader);
 
@@ -186,7 +197,7 @@ async fn handle_replica_conn(
             if pid < FIRST_DATA_PAGE && pid != active_sb {
                 continue;
             }
-            match checkpoint.read_page(pid).map_err(other) {
+            match checkpoint.read_page_checked(pid).map_err(other) {
                 Ok(page) => {
                     let hash: [u8; 32] = Sha256::digest(page).into();
                     if known.get(&pid) != Some(&hash) {
@@ -217,20 +228,25 @@ async fn handle_replica_conn(
         .await
         .map_err(|_| std::io::Error::other("replication producer aborted"))??;
 
-    // Response format: [4B magic "KREP"] [8B gen] [8B total_pages] [4B delta_count] { [8B pid] [4096B page] }*
+    // Response format: [4B magic "KREP"] [8B gen] [8B total_pages] [4B delta_count]
+    //                  { [8B pid] [4096B page] }* [32B mac of all of this]
     // Enforce per-write timeouts so a stalled replica drops `page_rx`, unblocks the producer,
     // and releases `CheckpointReader`'s GC read lock promptly.
     let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, &mut stream);
-    tokio::time::timeout(REQUEST_TIMEOUT, async {
-        writer.write_all(REPL_MAGIC).await?;
-        writer.write_u64(generation).await?;
-        writer.write_u64(total_pages).await?;
-        writer.write_u32(delta_count).await?;
-        Ok::<(), std::io::Error>(())
-    })
-    .await??;
+    let mut digest = Sha256::new();
+    let header = [
+        REPL_MAGIC.as_slice(),
+        &generation.to_be_bytes(),
+        &total_pages.to_be_bytes(),
+        &delta_count.to_be_bytes(),
+    ]
+    .concat();
+    digest.update(&header);
+    tokio::time::timeout(REQUEST_TIMEOUT, writer.write_all(&header)).await??;
     while let Some(item) = page_rx.recv().await {
         let (pid, page) = item?;
+        digest.update(pid.to_be_bytes());
+        digest.update(page);
         tokio::time::timeout(REQUEST_TIMEOUT, async {
             writer.write_u64(pid).await?;
             writer.write_all(&page).await?;
@@ -238,20 +254,84 @@ async fn handle_replica_conn(
         })
         .await??;
     }
-    tokio::time::timeout(REQUEST_TIMEOUT, writer.flush()).await??;
+    let mac = stream_mac(secret, &server_nonce, &client_nonce, digest);
+    tokio::time::timeout(REQUEST_TIMEOUT, async {
+        writer.write_all(&mac).await?;
+        writer.flush().await
+    })
+    .await??;
     let _ = producer.await;
     Ok(())
 }
 
-fn file_sig(path: &Path) -> Option<(u64, u128)> {
-    let meta = fs::metadata(path).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    Some((meta.len(), mtime))
+/// The next version of the data file. Deleted when dropped, unless it was renamed: also if the sync
+/// fails or gets cancelled.
+struct StagedFile {
+    path: PathBuf,
+    file: File,
+    renamed: bool,
+    /// Until it is gone, nobody else may use the directory.
+    _dir_lock: Arc<DirLock>,
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.renamed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl StagedFile {
+    /// Start with a copy of the current data file. Also returns the hashes of its pages.
+    fn copy_of(
+        data_path: &Path,
+        dir_lock: Arc<DirLock>,
+    ) -> std::io::Result<(Self, HashMap<PageId, [u8; 32]>)> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            data_path.with_file_name(format!("kvist.data.sync.{}.{seq}.tmp", std::process::id()));
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut staged = Self {
+            file: opts.open(&path)?,
+            path,
+            renamed: false,
+            _dir_lock: dir_lock,
+        };
+        match File::open(data_path) {
+            Ok(mut existing) => std::io::copy(&mut existing, &mut staged.file)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e),
+        };
+
+        // Hash what is really there, instead of remembering what was received. This way a replica
+        // can go on after a restart, and gets damaged pages again.
+        let mut known = HashMap::new();
+        staged.file.seek(SeekFrom::Start(0))?;
+        let mut reader = std::io::BufReader::with_capacity(256 * 1024, &staged.file);
+        let mut page = [0u8; PAGE_SIZE];
+        for pid in 0.. {
+            match reader.read_exact(&mut page) {
+                Ok(()) => known.insert(pid, Sha256::digest(page).into()),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e),
+            };
+        }
+        Ok((staged, known))
+    }
+
+    fn write_page(&mut self, pid: PageId, page: &[u8; PAGE_SIZE]) -> std::io::Result<()> {
+        self.file.seek(SeekFrom::Start(pid * PAGE_SIZE as u64))?;
+        self.file.write_all(page)
+    }
+}
+
+fn invalid(what: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, what.into())
 }
 
 /// Read-Replica client: pulls ONLY changed 4KB CoW pages from a `ReplicationPrimary` over TCP
@@ -259,13 +339,9 @@ fn file_sig(path: &Path) -> Option<(u64, u128)> {
 pub struct ReplicationReplica {
     primary_addr: SocketAddr,
     local_dir: PathBuf,
-    known_hashes: HashMap<PageId, [u8; 32]>,
-    /// File fingerprint `(len, modified_nanos)` of `kvist.data` when `known_hashes` was captured.
-    /// If another writer or replica replaces `kvist.data` between syncs, we clear `known_hashes`
-    /// under `DirLock` before advertising hashes to the primary.
-    known_file_sig: Option<(u64, u128)>,
     store: Option<KvistStore>,
     secret: String,
+    timeout: Duration,
 }
 
 impl ReplicationReplica {
@@ -273,10 +349,9 @@ impl ReplicationReplica {
         Self {
             primary_addr,
             local_dir: local_dir.into(),
-            known_hashes: HashMap::new(),
-            known_file_sig: None,
             store: None,
             secret: String::new(),
+            timeout: REQUEST_TIMEOUT,
         }
     }
 
@@ -286,141 +361,139 @@ impl ReplicationReplica {
         self
     }
 
+    /// Give up on a primary that is silent for this long. It gets 60 times as long to prepare its
+    /// answer, for which it reads the whole database. Default: 30 seconds.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
     pub fn store(&self) -> Option<&KvistStore> {
         self.store.as_ref()
     }
 
+    /// Get the changed pages from the primary, and write them to `staged`.
+    async fn receive(
+        &self,
+        staged: &mut StagedFile,
+        known: &HashMap<PageId, [u8; 32]>,
+    ) -> std::io::Result<ReplicaSyncReport> {
+        let limit = self.timeout;
+        let mut stream =
+            tokio::time::timeout(limit, TcpStream::connect(self.primary_addr)).await??;
+        let mut server_nonce = [0u8; 32];
+        tokio::time::timeout(limit, stream.read_exact(&mut server_nonce)).await??;
+        let client_nonce: [u8; 32] = rand::random();
+        let mac = handshake_mac(&self.secret, b"replica", &server_nonce, &client_nonce);
+        let hello = [REPL_MAGIC.as_slice(), &client_nonce, &mac].concat();
+        tokio::time::timeout(limit, stream.write_all(&hello)).await??;
+        let mut proof = [0u8; 32];
+        tokio::time::timeout(limit, stream.read_exact(&mut proof))
+            .await?
+            .map_err(|_| denied("primary rejected the replication secret"))?;
+        let expected = handshake_mac(&self.secret, b"primary", &server_nonce, &client_nonce);
+        if !mac_matches(&proof, &expected) {
+            return Err(denied("primary does not know the replication secret"));
+        }
+
+        let mut stream = tokio::io::BufStream::with_capacity(64 * 1024, 64 * 1024, stream);
+        let count =
+            u32::try_from(known.len()).map_err(|_| invalid("the data file is too large"))?;
+        tokio::time::timeout(limit, stream.write_u32(count)).await??;
+        for (pid, hash) in known {
+            tokio::time::timeout(limit, async {
+                stream.write_u64(*pid).await?;
+                stream.write_all(hash).await
+            })
+            .await??;
+        }
+        tokio::time::timeout(limit, stream.flush()).await??;
+
+        let mut digest = Sha256::new();
+        let mut header = [0u8; 24];
+        let prepare = limit.saturating_mul(PREPARE_FACTOR);
+        tokio::time::timeout(prepare, stream.read_exact(&mut header)).await??;
+        digest.update(header);
+        if &header[..4] != REPL_MAGIC {
+            return Err(invalid("bad replication response magic"));
+        }
+        let generation = u64::from_be_bytes(header[4..12].try_into().unwrap());
+        let total_pages = u64::from_be_bytes(header[12..20].try_into().unwrap());
+        let delta_count = u32::from_be_bytes(header[20..].try_into().unwrap());
+        let bytes = total_pages.checked_mul(PAGE_SIZE as u64);
+        let Some(bytes) = bytes.filter(|_| u64::from(delta_count) <= total_pages) else {
+            return Err(invalid("bad replication response header"));
+        };
+        staged.file.set_len(bytes)?;
+
+        // Only one superblock is sent. The other one is from before, or from someone who opened
+        // the replica for writing, and may then be newer.
+        let mut superblock = Superblock::initial();
+        superblock.generation = generation;
+        for pid in (0..FIRST_DATA_PAGE).filter(|pid| *pid != superblock.slot_page_id()) {
+            staged.write_page(pid, &[0; PAGE_SIZE])?;
+        }
+        let mut frame = [0u8; 8 + PAGE_SIZE];
+        for _ in 0..delta_count {
+            tokio::time::timeout(limit, stream.read_exact(&mut frame)).await??;
+            digest.update(frame);
+            let (pid, page) = frame.split_first_chunk::<8>().unwrap();
+            let pid = u64::from_be_bytes(*pid);
+            if pid >= total_pages || (pid < FIRST_DATA_PAGE && pid != superblock.slot_page_id()) {
+                return Err(invalid(format!("unexpected page {pid} from the primary")));
+            }
+            staged.write_page(pid, page.try_into().unwrap())?;
+        }
+        let mut mac = [0u8; 32];
+        tokio::time::timeout(limit, stream.read_exact(&mut mac)).await??;
+        if !mac_matches(
+            &mac,
+            &stream_mac(&self.secret, &server_nonce, &client_nonce, digest),
+        ) {
+            return Err(invalid(
+                "the pages from the primary were damaged on the way",
+            ));
+        }
+        staged.file.sync_all()?;
+        Ok(ReplicaSyncReport {
+            generation,
+            pages_received: delta_count as usize,
+            total_pages,
+        })
+    }
+
     /// Pull incremental 4KB CoW page deltas from primary and reopen the replica `KvistStore`!
+    ///
+    /// If this fails, or its future is dropped, the replica stays as it was.
     pub async fn sync_once(&mut self) -> std::io::Result<ReplicaSyncReport> {
         fs::create_dir_all(&self.local_dir)?;
-        // Acquire exclusive directory ownership BEFORE advertising `known_hashes` so no other
-        // writer or replica can replace `kvist.data` between advertising hashes and copying it.
-        let _dir_lock = kvist_store::DirLock::acquire(&self.local_dir)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        // Acquire exclusive directory ownership BEFORE reading the data file so no other
+        // writer or replica can replace it between advertising hashes and the final rename.
+        let dir_lock =
+            DirLock::acquire(&self.local_dir).map_err(|e| std::io::Error::other(e.to_string()))?;
+        crate::tiering::remove_stale_tmp_files(&self.local_dir)?;
 
         let data_path = self.local_dir.join("kvist.data");
         let wal_path = self.local_dir.join("kvist.wal");
         let wal_bak = self.local_dir.join("kvist.wal.sync_bak");
-        let cur_sig = file_sig(&data_path);
-        if self.known_file_sig != cur_sig {
-            self.known_hashes.clear();
-            self.known_file_sig = None;
-        }
 
-        // Pre-stage a copy of the existing `kvist.data` BEFORE opening the replication stream so
+        // Copy the existing `kvist.data` BEFORE opening the replication stream so
         // copying a large local file never stalls the primary's response write timeout.
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let staged_path = self.local_dir.join(format!(
-            "kvist.data.sync.{}.{}.tmp",
-            std::process::id(),
-            seq
-        ));
-        let mut opts = OpenOptions::new();
-        opts.create(true).read(true).write(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let mut file = opts.open(&staged_path)?;
-        if data_path.exists()
-            && let Err(e) = (|| -> std::io::Result<()> {
-                let mut existing = File::open(&data_path)?;
-                std::io::copy(&mut existing, &mut file)?;
-                Ok(())
-            })()
-        {
-            drop(file);
-            let _ = fs::remove_file(&staged_path);
-            return Err(e);
-        }
+        let (mut staged, known) = tokio::task::spawn_blocking({
+            let data_path = data_path.clone();
+            move || StagedFile::copy_of(&data_path, dir_lock)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        let report = self.receive(&mut staged, &known).await?;
 
-        let mut known = self.known_hashes.clone();
-        let stage_res: std::io::Result<(u64, u64, usize)> = async {
-            let mut stream = TcpStream::connect(self.primary_addr).await?;
-            let mut server_nonce = [0u8; 32];
-            stream.read_exact(&mut server_nonce).await?;
-            let client_nonce: [u8; 32] = rand::random();
-            let mac = handshake_mac(&self.secret, b"replica", &server_nonce, &client_nonce);
-            stream
-                .write_all(&[REPL_MAGIC.as_slice(), &client_nonce, &mac].concat())
-                .await?;
-            let mut proof = [0u8; 32];
-            stream
-                .read_exact(&mut proof)
-                .await
-                .map_err(|_| denied("primary rejected the replication secret"))?;
-            let expected = handshake_mac(&self.secret, b"primary", &server_nonce, &client_nonce);
-            if !mac_matches(&proof, &expected) {
-                return Err(denied("primary does not know the replication secret"));
-            }
-
-            stream.write_u32(self.known_hashes.len() as u32).await?;
-            for (&pid, hash) in &self.known_hashes {
-                stream.write_u64(pid).await?;
-                stream.write_all(hash).await?;
-            }
-            stream.flush().await?;
-
-            let mut magic = [0u8; 4];
-            stream.read_exact(&mut magic).await?;
-            if &magic != REPL_MAGIC {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "bad replication response magic",
-                ));
-            }
-            let generation = stream.read_u64().await?;
-            let total_pages = stream.read_u64().await?;
-            let delta_count = stream.read_u32().await? as usize;
-
-            file.set_len(total_pages * PAGE_SIZE as u64)?;
-
-            let mut deferred_sbs: Vec<(PageId, [u8; PAGE_SIZE])> = Vec::new();
-            let mut page = [0u8; PAGE_SIZE];
-            for _ in 0..delta_count {
-                let pid = stream.read_u64().await?;
-                stream.read_exact(&mut page).await?;
-                if pid < FIRST_DATA_PAGE {
-                    if !page.iter().all(|&b| b == 0) {
-                        deferred_sbs.push((pid, page));
-                    }
-                } else {
-                    file.seek(SeekFrom::Start(pid * PAGE_SIZE as u64))?;
-                    file.write_all(&page)?;
-                    known.insert(pid, Sha256::digest(page).into());
-                }
-            }
-            file.sync_all()?;
-
-            let updated_sb_pids: Vec<PageId> = deferred_sbs.iter().map(|(pid, _)| *pid).collect();
-            for (pid, sb_page) in deferred_sbs {
-                file.seek(SeekFrom::Start(pid * PAGE_SIZE as u64))?;
-                file.write_all(&sb_page)?;
-                known.insert(pid, Sha256::digest(sb_page).into());
-            }
-            if !updated_sb_pids.is_empty() {
-                let zero_page = [0u8; PAGE_SIZE];
-                for slot in 0..FIRST_DATA_PAGE {
-                    if !updated_sb_pids.contains(&slot) {
-                        file.seek(SeekFrom::Start(slot * PAGE_SIZE as u64))?;
-                        file.write_all(&zero_page)?;
-                        known.remove(&slot);
-                    }
-                }
-            }
-            file.sync_all()?;
-            known.retain(|&pid, _| pid < total_pages);
-            Ok((generation, total_pages, delta_count))
-        }
-        .await;
-        drop(file);
-
-        let (generation, total_pages, delta_count) = match stage_res {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = fs::remove_file(&staged_path);
-                return Err(e);
-            }
-        };
+        // Never replace a working replica with something that cannot be opened.
+        let staged_io = OsFileIo::open_read_only(&staged.path);
+        let opened = staged_io.and_then(|io| {
+            let (wal, clock) = (Arc::new(SimIo::new()), Arc::new(SystemClock));
+            KvistStore::open_with_io(Arc::new(io), wal, clock, StoreConfig::default())
+        });
+        drop(opened.map_err(|e| invalid(format!("cannot open the pages from the primary: {e}")))?);
 
         // Park any existing WAL before atomic rename so a crash after rename never replays stale
         // WAL records, while a failed rename restores the prior WAL cleanly.
@@ -433,19 +506,16 @@ impl ReplicationReplica {
                 true
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => {
-                let _ = fs::remove_file(&staged_path);
-                return Err(e);
-            }
+            Err(e) => return Err(e),
         };
 
-        if let Err(e) = fs::rename(&staged_path, &data_path) {
-            let _ = fs::remove_file(&staged_path);
+        if let Err(e) = fs::rename(&staged.path, &data_path) {
             if parked_wal {
                 let _ = fs::rename(&wal_bak, &wal_path);
             }
             return Err(e);
         }
+        staged.renamed = true;
         #[cfg(unix)]
         if let Ok(dir) = File::open(&self.local_dir) {
             let _ = dir.sync_all();
@@ -461,15 +531,8 @@ impl ReplicationReplica {
         // Open fresh read-only KvistStore pointing at the newly replicated inode!
         let reopened = KvistStore::open_read_only(&self.local_dir, StoreConfig::default())
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        self.known_hashes = known;
-        self.known_file_sig = file_sig(&data_path);
         self.store = Some(reopened);
-
-        Ok(ReplicaSyncReport {
-            generation,
-            pages_received: delta_count,
-            total_pages,
-        })
+        Ok(report)
     }
 
     pub fn local_dir(&self) -> &Path {

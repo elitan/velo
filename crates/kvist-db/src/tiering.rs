@@ -8,13 +8,13 @@
 //! - [`S3HttpObjectStore`] speaks real HTTP/1.1 + AWS Signature Version 4 (`AWS4-HMAC-SHA256`)
 //!   with zero heavyweight cloud SDK dependencies.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use kvist_store::wal::Wal;
 use kvist_store::{
@@ -40,11 +40,82 @@ pub enum TierError {
 
 pub type TierResult<T> = std::result::Result<T, TierError>;
 
+impl TierError {
+    /// Whether it makes sense to try again soon.
+    fn is_transient(&self) -> bool {
+        use std::io::ErrorKind::*;
+        match self {
+            TierError::Http { status, .. } => matches!(status, 408 | 429 | 500..=599),
+            TierError::Io(e) => matches!(
+                e.kind(),
+                TimedOut
+                    | WouldBlock
+                    | Interrupted
+                    | ConnectionRefused
+                    | ConnectionReset
+                    | ConnectionAborted
+                    | BrokenPipe
+                    | UnexpectedEof
+            ),
+            // Perhaps it was damaged on the way.
+            TierError::ChecksumMismatch { .. } => true,
+            TierError::Store(_) | TierError::Manifest(_) => false,
+        }
+    }
+}
+
 /// Minimal object storage backend trait (S3, Cloudflare R2, Tigris, MinIO, or local filesystem).
+/// Implementations need not retry: that happens here, see `with_retries`.
 pub trait ObjectStore: Send + Sync {
     fn put_object(&self, key: &str, bytes: &[u8]) -> TierResult<()>;
     fn get_object(&self, key: &str) -> TierResult<Vec<u8>>;
     fn exists(&self, key: &str) -> TierResult<bool>;
+}
+
+/// Waiting times before each further attempt.
+const RETRY_DELAYS_MS: [u64; 3] = [25, 100, 400];
+/// No more attempts after this long. A timeout takes longer, and whoever waits for a page may keep
+/// all writers waiting.
+const RETRY_FOR: Duration = Duration::from_secs(5);
+
+/// Object stores fail now and then, and expect clients to repeat the request.
+fn with_retries<T>(mut request: impl FnMut() -> TierResult<T>) -> TierResult<T> {
+    let start = Instant::now();
+    for delay in RETRY_DELAYS_MS {
+        match request() {
+            Err(e) if e.is_transient() && start.elapsed() < RETRY_FOR => {
+                tracing::debug!(error = %e, "object store request failed, trying again");
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            res => return res,
+        }
+    }
+    request()
+}
+
+fn put(object_store: &dyn ObjectStore, key: &str, bytes: &[u8]) -> TierResult<()> {
+    with_retries(|| object_store.put_object(key, bytes))
+}
+
+fn get(object_store: &dyn ObjectStore, key: &str) -> TierResult<Vec<u8>> {
+    with_retries(|| object_store.get_object(key))
+}
+
+fn exists(object_store: &dyn ObjectStore, key: &str) -> TierResult<bool> {
+    with_retries(|| object_store.exists(key))
+}
+
+/// Fetch a page and verify its SHA-256.
+fn get_page(object_store: &dyn ObjectStore, entry: &TieredPageEntry) -> TierResult<Vec<u8>> {
+    with_retries(|| {
+        let bytes = object_store.get_object(&entry.object_key)?;
+        if bytes.len() != PAGE_SIZE || sha256_hex(&bytes) != entry.sha256_hex {
+            return Err(TierError::ChecksumMismatch {
+                page_id: entry.page_id,
+            });
+        }
+        Ok(bytes)
+    })
 }
 
 // ============================================================================
@@ -171,8 +242,18 @@ impl S3HttpObjectStore {
     }
 
     fn canonical_uri(&self, key: &str) -> String {
-        let trimmed = key.trim_start_matches('/');
-        format!("/{}/{}", self.cfg.bucket, trimmed)
+        let path = format!("/{}/{}", self.cfg.bucket, key.trim_start_matches('/'));
+        // Branch names can have any characters. S3 signs the encoded form, except for slashes.
+        let mut uri = String::with_capacity(path.len());
+        for b in path.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                    uri.push(b as char);
+                }
+                _ => uri.push_str(&format!("%{b:02X}")),
+            }
+        }
+        uri
     }
 
     fn execute(&self, method: &str, key: &str, body: &[u8]) -> TierResult<(u16, Vec<u8>)> {
@@ -224,8 +305,15 @@ impl ObjectStore for S3HttpObjectStore {
     }
 
     fn exists(&self, key: &str) -> TierResult<bool> {
-        let (status, _) = self.execute("HEAD", key, &[])?;
-        Ok((200..300).contains(&status))
+        match self.execute("HEAD", key, &[])? {
+            (200..300, _) => Ok(true),
+            // 403 also stands for a missing object, if we may not list the bucket.
+            (403 | 404, _) => Ok(false),
+            (status, _) => Err(TierError::Http {
+                status,
+                body: String::new(),
+            }),
+        }
     }
 }
 
@@ -246,8 +334,13 @@ impl LocalObjectStore {
         })
     }
 
-    fn path_for(&self, key: &str) -> PathBuf {
-        self.root.join(key)
+    fn path_for(&self, key: &str) -> TierResult<PathBuf> {
+        let inside = |c| matches!(c, std::path::Component::Normal(_));
+        if key.is_empty() || !Path::new(key).components().all(inside) {
+            let msg = format!("invalid object key '{key}'");
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg).into());
+        }
+        Ok(self.root.join(key))
     }
 }
 
@@ -290,9 +383,23 @@ fn unique_tmp_path(target: &Path, tag: &str) -> PathBuf {
     target.with_file_name(format!("{name}.{tag}.{pid}.{seq}.tmp"))
 }
 
+/// Remove what an interrupted recovery or sync has left in `dir`: up to a full copy of the database
+/// each time. Requires the [`DirLock`], so that nobody else is still at it.
+pub(crate) fn remove_stale_tmp_files(dir: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("kvist.") && name.ends_with(".tmp") {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 impl ObjectStore for LocalObjectStore {
     fn put_object(&self, key: &str, bytes: &[u8]) -> TierResult<()> {
-        let p = self.path_for(key);
+        let p = self.path_for(key)?;
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -314,11 +421,11 @@ impl ObjectStore for LocalObjectStore {
     }
 
     fn get_object(&self, key: &str) -> TierResult<Vec<u8>> {
-        Ok(fs::read(self.path_for(key))?)
+        Ok(fs::read(self.path_for(key)?)?)
     }
 
     fn exists(&self, key: &str) -> TierResult<bool> {
-        Ok(self.path_for(key).exists())
+        Ok(self.path_for(key)?.exists())
     }
 }
 
@@ -332,6 +439,34 @@ pub struct TierManifest {
     pub generation: u64,
     pub total_pages: u64,
     pub pages: Vec<TieredPageEntry>,
+}
+
+impl TierManifest {
+    fn parse(bytes: &[u8]) -> TierResult<Self> {
+        let manifest: Self =
+            serde_json::from_slice(bytes).map_err(|e| TierError::Manifest(e.to_string()))?;
+        manifest.check()?;
+        Ok(manifest)
+    }
+
+    /// Every page has to be there exactly once. A missing one would be restored as zeros.
+    fn check(&self) -> TierResult<()> {
+        let mut seen = vec![false; self.pages.len()];
+        let complete = self.pages.len() as u64 == self.total_pages
+            && self.pages.iter().all(|entry| {
+                let seen = usize::try_from(entry.page_id)
+                    .ok()
+                    .and_then(|i| seen.get_mut(i));
+                seen.is_some_and(|seen| !std::mem::replace(seen, true))
+            });
+        if complete {
+            return Ok(());
+        }
+        Err(TierError::Manifest(format!(
+            "the manifest of '{}' does not list each of its {} pages once",
+            self.db_id, self.total_pages
+        )))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -360,6 +495,21 @@ pub struct RemoteBranchRef {
     pub manifest_key: Option<String>,
 }
 
+/// Lets only one push of a database run at a time, from the checkpoint to the manifest. Otherwise
+/// a slow one replaces the manifest of a later one, and with it the latest backup.
+fn push_lock(db_id: &str) -> Arc<Mutex<()>> {
+    static RUNNING: Mutex<BTreeMap<String, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(lock) = running.get(db_id).and_then(Weak::upgrade) {
+        return lock;
+    }
+    running.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::default();
+    running.insert(db_id.to_string(), Arc::downgrade(&lock));
+    lock
+}
+
+/// Requires the [`push_lock`], taken before the checkpoint.
 fn push_checkpoint_to_object_store(
     checkpoint: &CheckpointReader<'_>,
     db_id: &str,
@@ -373,11 +523,11 @@ fn push_checkpoint_to_object_store(
     let mut seen_keys: HashSet<String> = HashSet::new();
 
     for pid in 0..total_pages {
-        let buf = checkpoint.read_page(pid)?;
+        let buf = checkpoint.read_page_checked(pid)?;
         let hash = sha256_hex(&buf);
         let obj_key = format!("{db_id}/pages/{}.pg", &hash[..32]);
-        if !seen_keys.contains(&obj_key) && !object_store.exists(&obj_key)? {
-            object_store.put_object(&obj_key, &buf)?;
+        if !seen_keys.contains(&obj_key) && !exists(object_store, &obj_key)? {
+            put(object_store, &obj_key, &buf)?;
             uploaded += 1;
         } else {
             skipped += 1;
@@ -402,10 +552,14 @@ fn push_checkpoint_to_object_store(
     // same generation number can never overwrite each other's branch-ref manifest.
     let manifest_sha = sha256_hex(&manifest_bytes);
     let gen_manifest_key = format!("{db_id}/manifests/{manifest_sha}.json");
-    if !object_store.exists(&gen_manifest_key)? {
-        object_store.put_object(&gen_manifest_key, &manifest_bytes)?;
+    if !exists(object_store, &gen_manifest_key)? {
+        put(object_store, &gen_manifest_key, &manifest_bytes)?;
     }
-    object_store.put_object(&format!("{db_id}/manifest.json"), &manifest_bytes)?;
+    put(
+        object_store,
+        &format!("{db_id}/manifest.json"),
+        &manifest_bytes,
+    )?;
 
     Ok((
         TierSyncReport {
@@ -425,6 +579,8 @@ pub fn push_to_object_store(
     db_id: &str,
     object_store: &dyn ObjectStore,
 ) -> TierResult<TierSyncReport> {
+    let lock = push_lock(db_id);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let checkpoint = store.read_checkpoint()?;
     let (report, _) = push_checkpoint_to_object_store(&checkpoint, db_id, object_store)?;
     Ok(report)
@@ -440,14 +596,13 @@ pub fn cold_recover_from_object_store(
     object_store: &dyn ObjectStore,
     target_dir: &Path,
 ) -> TierResult<KvistStore> {
-    let manifest_bytes = object_store.get_object(&format!("{db_id}/manifest.json"))?;
-    let manifest: TierManifest =
-        serde_json::from_slice(&manifest_bytes).map_err(|e| TierError::Manifest(e.to_string()))?;
+    let manifest = TierManifest::parse(&get(object_store, &format!("{db_id}/manifest.json"))?)?;
 
     fs::create_dir_all(target_dir)?;
     // Acquire the exclusive directory lock BEFORE staging/swapping files so an already-open
     // writer cannot keep mutating an unlinked inode during recovery.
     let dir_lock = DirLock::acquire(target_dir)?;
+    remove_stale_tmp_files(target_dir)?;
     let data_path = target_dir.join("kvist.data");
     let wal_path = target_dir.join("kvist.wal");
     let staged_path = unique_tmp_path(&data_path, "recover");
@@ -457,12 +612,7 @@ pub fn cold_recover_from_object_store(
         file.set_len(manifest.total_pages * PAGE_SIZE as u64)?;
 
         for entry in &manifest.pages {
-            let bytes = object_store.get_object(&entry.object_key)?;
-            if bytes.len() != PAGE_SIZE || sha256_hex(&bytes) != entry.sha256_hex {
-                return Err(TierError::ChecksumMismatch {
-                    page_id: entry.page_id,
-                });
-            }
+            let bytes = get_page(object_store, entry)?;
             file.seek(SeekFrom::Start(entry.page_id * PAGE_SIZE as u64))?;
             file.write_all(&bytes)?;
         }
@@ -546,8 +696,21 @@ pub fn cold_recover_from_object_store(
         }
     };
 
-    if let Err(e) = fs::rename(&staged_path, &data_path) {
+    // The target can be the cache of a lazily opened database. Its metadata lists the pages that
+    // are not there yet, which would then be fetched over newer ones of the recovered database.
+    let meta_path = data_path.with_extension("meta");
+    let meta_bak = target_dir.join("kvist.meta.recover_bak");
+    let parked_meta = fs::rename(&meta_path, &meta_bak);
+    let swapped = match &parked_meta {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.kind().into()),
+        _ => sync_parent_dir(&data_path).and_then(|()| fs::rename(&staged_path, &data_path)),
+    };
+
+    if let Err(e) = swapped {
         let _ = fs::remove_file(&staged_path);
+        if parked_meta.is_ok() {
+            let _ = fs::rename(&meta_bak, &meta_path);
+        }
         if parked_wal {
             let _ = fs::rename(&wal_bak, &wal_path);
             let _ = sync_parent_dir(&data_path);
@@ -555,6 +718,7 @@ pub fn cold_recover_from_object_store(
         return Err(e.into());
     }
     sync_parent_dir(&data_path)?;
+    let _ = fs::remove_file(&meta_bak);
     if parked_wal {
         let _ = fs::remove_file(&wal_bak);
         let _ = sync_parent_dir(&data_path);
@@ -639,6 +803,7 @@ impl TieredStorageIo {
         manifest: TierManifest,
         manifest_sha256: String,
     ) -> TierResult<Self> {
+        manifest.check()?;
         if let Some(parent) = local_cache_file.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -770,6 +935,11 @@ impl TieredStorageIo {
         Ok(io)
     }
 
+    /// Has the data file changed since the last push? Commits can also still be in the WAL.
+    fn has_unpushed_pages(&self) -> bool {
+        self.local_dirty.load(Ordering::Acquire)
+    }
+
     /// Monotonic counter incremented on every local write/truncate, used with [`Self::mark_pushed`].
     pub fn write_epoch(&self) -> u64 {
         self.write_epoch.load(Ordering::Acquire)
@@ -847,18 +1017,14 @@ impl TieredStorageIo {
             return Ok(());
         }
         if let Some(entry) = self.manifest_map.get(&pid) {
-            let bytes = self.remote.get_object(&entry.object_key).map_err(|e| {
-                kvist_store::StoreError::CorruptPage {
-                    page_id: pid,
-                    reason: format!("remote fault failed: {e}"),
-                }
-            })?;
-            if bytes.len() != PAGE_SIZE || sha256_hex(&bytes) != entry.sha256_hex {
-                return Err(kvist_store::StoreError::CorruptPage {
+            let bytes = get_page(&*self.remote, entry).map_err(|e| match e {
+                TierError::ChecksumMismatch { .. } => kvist_store::StoreError::CorruptPage {
                     page_id: pid,
                     reason: "remote page failed SHA-256 verification".into(),
-                });
-            }
+                },
+                TierError::Io(e) => e.into(),
+                e => std::io::Error::other(format!("cannot fetch page {pid}: {e}")).into(),
+            })?;
             let _stripe = self.page_locks[(pid as usize) & (PAGE_LOCK_STRIPES - 1)]
                 .lock()
                 .unwrap();
@@ -954,7 +1120,7 @@ fn open_lazy_from_manifest(
     object_store: Arc<dyn ObjectStore>,
     cache_dir: &Path,
 ) -> TierResult<(KvistStore, Arc<TieredStorageIo>)> {
-    let manifest_bytes = object_store.get_object(manifest_key)?;
+    let manifest_bytes = get(&*object_store, manifest_key)?;
     let manifest_sha = sha256_hex(&manifest_bytes);
     // Verify integrity when pulling a content-addressed manifest (`.../manifests/<64-hex>.json`).
     if let Some(stem) = manifest_key
@@ -969,11 +1135,11 @@ fn open_lazy_from_manifest(
             "manifest '{manifest_key}' failed SHA-256 verification"
         )));
     }
-    let manifest: TierManifest =
-        serde_json::from_slice(&manifest_bytes).map_err(|e| TierError::Manifest(e.to_string()))?;
+    let manifest = TierManifest::parse(&manifest_bytes)?;
 
     fs::create_dir_all(cache_dir)?;
     let dir_lock = DirLock::acquire(cache_dir)?;
+    remove_stale_tmp_files(cache_dir)?;
     let data_io = Arc::new(TieredStorageIo::open_lazy_with_digest(
         &cache_dir.join("kvist.data"),
         object_store,
@@ -1001,17 +1167,15 @@ pub fn open_lazy_from_object_store(
     open_lazy_from_manifest(&format!("{db_id}/manifest.json"), object_store, cache_dir)
 }
 
-/// `git push` for databases: incrementally uploads ONLY newly allocated immutable CoW pages
-/// and publishes the branch ref (`<db_id>/refs/branches/<branch>.json`) to `object_store`!
-pub fn push_branch_delta(
-    store: &KvistStore,
+/// Push everything, and point the ref of `branch` to it. Requires the [`push_lock`].
+fn push_checkpoint_of_branch(
+    checkpoint: &CheckpointReader<'_>,
     db_id: &str,
     branch: &str,
     object_store: &dyn ObjectStore,
 ) -> TierResult<(TierSyncReport, RemoteBranchRef)> {
-    let checkpoint = store.read_checkpoint()?;
     let head: CommitId = checkpoint.branch_head(branch)?;
-    let (report, manifest_key) = push_checkpoint_to_object_store(&checkpoint, db_id, object_store)?;
+    let (report, manifest_key) = push_checkpoint_to_object_store(checkpoint, db_id, object_store)?;
     let bref = RemoteBranchRef {
         db_id: db_id.to_string(),
         branch: branch.to_string(),
@@ -1022,8 +1186,25 @@ pub fn push_branch_delta(
     };
     let ref_bytes =
         serde_json::to_vec_pretty(&bref).map_err(|e| TierError::Manifest(e.to_string()))?;
-    object_store.put_object(&format!("{db_id}/refs/branches/{branch}.json"), &ref_bytes)?;
+    put(
+        object_store,
+        &format!("{db_id}/refs/branches/{branch}.json"),
+        &ref_bytes,
+    )?;
     Ok((report, bref))
+}
+
+/// `git push` for databases: incrementally uploads ONLY newly allocated immutable CoW pages
+/// and publishes the branch ref (`<db_id>/refs/branches/<branch>.json`) to `object_store`!
+pub fn push_branch_delta(
+    store: &KvistStore,
+    db_id: &str,
+    branch: &str,
+    object_store: &dyn ObjectStore,
+) -> TierResult<(TierSyncReport, RemoteBranchRef)> {
+    let lock = push_lock(db_id);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    push_checkpoint_of_branch(&store.read_checkpoint()?, db_id, branch, object_store)
 }
 
 /// Push a branch delta from a lazily tiered store and mark its local cache clean so subsequent
@@ -1035,28 +1216,19 @@ pub fn push_tiered_branch_delta(
     branch: &str,
     object_store: &dyn ObjectStore,
 ) -> TierResult<(TierSyncReport, RemoteBranchRef)> {
+    let lock = push_lock(db_id);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let checkpoint = store.read_checkpoint()?;
-    let before_epoch = tiered_io.write_epoch();
-    let still_same_gen = store.stats().checkpoint_generation == checkpoint.generation();
-    let head: CommitId = checkpoint.branch_head(branch)?;
-    let (report, manifest_key) = push_checkpoint_to_object_store(&checkpoint, db_id, object_store)?;
-    let bref = RemoteBranchRef {
-        db_id: db_id.to_string(),
-        branch: branch.to_string(),
-        head_commit: head.0,
-        generation: report.generation,
-        total_pages: report.total_pages,
-        manifest_key: Some(manifest_key.clone()),
-    };
-    let ref_bytes =
-        serde_json::to_vec_pretty(&bref).map_err(|e| TierError::Manifest(e.to_string()))?;
-    object_store.put_object(&format!("{db_id}/refs/branches/{branch}.json"), &ref_bytes)?;
-    if still_same_gen
-        && let Some(sha) = manifest_key
-            .rsplit('/')
-            .next()
-            .and_then(|s| s.strip_suffix(".json"))
-    {
+    let mut before_epoch = tiered_io.write_epoch();
+    if store.stats().checkpoint_generation != checkpoint.generation() {
+        // There was another checkpoint already, so the cache stays dirty.
+        before_epoch = u64::MAX;
+    }
+    let (report, bref) = push_checkpoint_of_branch(&checkpoint, db_id, branch, object_store)?;
+    // Reading the checkpoint has fetched all of its pages. So the cache now belongs to the new
+    // manifest, even if there are later writes.
+    let manifest_key = bref.manifest_key.as_deref().unwrap_or_default();
+    if let Some(sha) = (manifest_key.rsplit('/').next()).and_then(|s| s.strip_suffix(".json")) {
         tiered_io.mark_pushed(report.generation, sha, before_epoch)?;
     }
     Ok((report, bref))
@@ -1070,14 +1242,19 @@ pub fn pull_branch_delta(
     object_store: Arc<dyn ObjectStore>,
     cache_dir: &Path,
 ) -> TierResult<(KvistStore, Arc<TieredStorageIo>, RemoteBranchRef)> {
-    let ref_bytes = object_store.get_object(&format!("{db_id}/refs/branches/{branch}.json"))?;
+    let ref_bytes = get(
+        &*object_store,
+        &format!("{db_id}/refs/branches/{branch}.json"),
+    )?;
     let bref: RemoteBranchRef =
         serde_json::from_slice(&ref_bytes).map_err(|e| TierError::Manifest(e.to_string()))?;
     let fallback_key = format!("{db_id}/manifest.json");
     let manifest_key = bref.manifest_key.as_deref().unwrap_or(&fallback_key);
     let (store, io) = open_lazy_from_manifest(manifest_key, object_store, cache_dir)?;
     let actual_head = store.branch_head(branch)?;
-    if actual_head.0 != bref.head_commit {
+    // Local commits that were not pushed yet are fine: the cache is known to belong to this ref.
+    let has_local_commits = io.has_unpushed_pages() || store.stats().wal_bytes > 0;
+    if actual_head.0 != bref.head_commit && !has_local_commits {
         return Err(TierError::Manifest(format!(
             "branch '{branch}' ref commit {} does not match manifest commit {}",
             bref.head_commit, actual_head.0
@@ -1207,6 +1384,13 @@ mod tests {
         );
         assert!(!client.exists("db1/pages/nope.pg").unwrap());
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn keys_are_percent_encoded() {
+        let cfg = S3Config::new("host", "bucket", "r", "id", "secret");
+        let uri = S3HttpObjectStore::new(cfg).canonical_uri("db/refs/feat/a b+\u{fc}?.json");
+        assert_eq!(uri, "/bucket/db/refs/feat/a%20b%2B%C3%BC%3F.json");
     }
 
     #[test]
