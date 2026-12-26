@@ -36,6 +36,7 @@ export const api = {
     create: mutation("branches.create"),
     dataDiff: query("branches.dataDiff"),
     delete: mutation("branches.delete"),
+    diffCommits: query("branches.diffCommits"),
     events: query("branches.events"),
     freeze: mutation("branches.freeze"),
     get: query("branches.get"),

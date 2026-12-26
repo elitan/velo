@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
 import { ArrowRightIcon, GitMergeIcon } from "lucide-react";
-import { useQueryClient } from "@tanstack/react-query";
 import { api, navigate, type BranchView, type DataDiffOutput } from "northstack";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -22,7 +21,7 @@ import { Section } from "./section";
 import { Segmented } from "./segmented";
 import { StatusDot } from "./status";
 import { useAllBranches } from "./use-active-project";
-import { useCommits, useIsNativeEngine } from "./use-native-engine";
+import { useCommitListSync, useDiffSync, useIsNativeEngine } from "./use-native-engine";
 
 export function GitStudioTab({ view, location }: { view: BranchView; location: { into?: string } }) {
   const isNative = useIsNativeEngine();
@@ -48,7 +47,6 @@ export function GitStudioTab({ view, location }: { view: BranchView; location: {
 
 function Studio({ view, into }: { view: BranchView; into?: string }) {
   const { branch } = view;
-  const queryClient = useQueryClient();
   const others = useAllBranches().filter(
     (b) => b.branch.projectId === branch.projectId && b.branch.id !== branch.id,
   );
@@ -58,11 +56,9 @@ function Studio({ view, into }: { view: BranchView; into?: string }) {
     others.find((b) => b.branch.isRoot) ??
     others[0];
 
-  // Writes from any client change the diff and the graph.
-  useCommits({ projectId: branch.projectId }, () => {
-    void queryClient.invalidateQueries({ queryKey: ["branches", "dataDiff"] });
-    void queryClient.invalidateQueries({ queryKey: ["branches", "commitDag"] });
-  });
+  // Writes from any client change the diff and the graph. The graph shows the whole project.
+  useDiffSync(branch.projectId, branch, target?.branch);
+  useCommitListSync({ projectId: branch.projectId });
 
   return (
     <div className="flex flex-col gap-6">

@@ -1,4 +1,3 @@
-import { useQueryClient } from "@tanstack/react-query";
 import { api, type BranchView } from "northstack";
 import { Button } from "@/components/ui/button";
 import { groupByTable } from "@/lib/data-diff";
@@ -9,7 +8,7 @@ import { MicroBar, Ms } from "./latency";
 import { PanelBoundary } from "./panel-boundary";
 import { Section, Stat } from "./section";
 import { TimeAgo } from "./time";
-import { useCommits } from "./use-native-engine";
+import { useDiffSync } from "./use-native-engine";
 
 export function OverviewTab({ view }: { view: BranchView }) {
   const { branch } = view;
@@ -61,14 +60,11 @@ function ChangesSummary({
   parentId: string;
   parentSlug: string;
 }) {
-  const queryClient = useQueryClient();
   const diff = api.branches.dataDiff.useQuery({
     sourceBranchId: branch.id,
     targetBranchId: parentId,
   });
-  useCommits({ projectId: branch.projectId }, () => {
-    void queryClient.invalidateQueries({ queryKey: ["branches", "dataDiff"] });
-  });
+  useDiffSync(branch.projectId, branch, { id: parentId, slug: parentSlug });
   const tables = groupByTable(diff.rows);
   const conflicts = diff.conflicts.length;
   return (

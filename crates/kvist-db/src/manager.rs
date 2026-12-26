@@ -890,6 +890,12 @@ impl KvistDbManager {
         Ok(self.get_or_open_store(project_id)?.oldest_commit_ms())
     }
 
+    /// The commit a branch is at.
+    pub fn branch_head(&self, project_id: &str, branch: &str) -> Result<kvist_store::CommitId> {
+        let store = self.get_or_open_store(project_id)?;
+        store.branch_head(branch).map_err(store_err)
+    }
+
     /// Compute O(delta) structured SQL schema + row diffs between two branches.
     pub fn sql_data_diff(
         &self,

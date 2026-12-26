@@ -148,10 +148,7 @@ pub async fn run_sql_inner(
         KvistError::ReadOnly(_) if unconfirmed && !read_only => needs_confirmation(),
         e => map_kvist_err(e),
     })?;
-    if !result.command.starts_with("SELECT")
-        && !result.command.starts_with("SHOW")
-        && !result.command.starts_with("EXPLAIN")
-    {
+    if mutating {
         state.realtime.invalidate("explorer");
     }
 
