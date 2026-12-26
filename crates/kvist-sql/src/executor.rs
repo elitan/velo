@@ -1673,11 +1673,17 @@ impl Session {
     }
 
     /// Must `stmt` run after `begin_implicit` even if it is alone? Only a transaction checks what it
-    /// has read when it commits, which `SERIALIZABLE` asks for.
+    /// has read when it commits, which `SERIALIZABLE` asks for. A `COPY` can fail after its query
+    /// has run, which must undo what that wrote.
     pub fn needs_transaction(&self, stmt: &Statement) -> bool {
+        let query_writes = |q: &Query| q.with.iter().any(|c| !matches!(c.body, CteBody::Query(_)));
         let writes = match stmt {
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => true,
-            Statement::Query(q) => q.with.iter().any(|c| !matches!(c.body, CteBody::Query(_))),
+            Statement::Query(q) => query_writes(q),
+            Statement::CopyToStdout {
+                source: CopySource::Query(q),
+                ..
+            } => return query_writes(q),
             Statement::Explain { analyze, inner } => {
                 return *analyze && self.needs_transaction(inner);
             }
@@ -2036,12 +2042,13 @@ impl Session {
             return Err(SqlError::internal("statement lost its transaction"));
         };
         let res = res.and_then(|out| {
-            self.earlier_locks.get_mut().clear();
             let cat_ver = Some(tx.cat_ver);
             let staged = (self.commit_state(&mut tx, message, cat_ver)).inspect_err(|e| {
                 // Nothing was committed, so the whole statement can run again.
                 self.retry.set(e.sqlstate() == "40001");
             })?;
+            // Not before: a bulk write leaves the locks that it already has in there.
+            self.earlier_locks.get_mut().clear();
             Ok((out, staged))
         });
         if res.is_err() && self.retry.get() && self.in_statement {

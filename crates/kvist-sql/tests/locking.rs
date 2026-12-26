@@ -855,3 +855,43 @@ fn row_locks_kept_for_a_retry_cause_no_deadlock() {
     });
     assert_eq!(q(&mut c, "SELECT n FROM t ORDER BY id"), "111;111");
 }
+
+/// A write of so many rows only locks those that others have locked before it.
+#[test]
+fn a_bulk_write_that_runs_again_keeps_its_place_in_the_queue() {
+    let st = store();
+    let (mut a, mut c) = (sess(&st), sess(&st));
+    run(&mut c, BIG);
+    run(&mut c, "BEGIN; UPDATE t SET n = n + 1 WHERE id = 1");
+    let attempts = std::cell::Cell::new(0);
+    let count = |_: &kvist_sql::Session| {
+        attempts.set(attempts.get() + 1);
+        // The point updates queue behind this statement.
+        let queued = if attempts.get() == 1 { 5 } else { 0 };
+        for _ in 0..queued {
+            let st = st.clone();
+            std::thread::spawn(move || {
+                sleep(ms(200));
+                run(&mut sess(&st), "UPDATE t SET n = n + 1 WHERE id = 1");
+            });
+        }
+        Ok(())
+    };
+    let commit = std::thread::spawn(move || {
+        sleep(ms(500));
+        run(&mut c, "COMMIT");
+        c
+    });
+    let bump = parse("UPDATE t SET n = n + 1 RETURNING id");
+    a.execute_write_checked(&bump, &[], vec![], count, |_, _| Ok(()))
+        .unwrap();
+    // Once to wait for the row, and once to write all of them.
+    assert_eq!(attempts.get(), 2);
+    let mut c = commit.join().unwrap();
+    let done = Instant::now();
+    while q(&mut c, "SELECT n FROM t WHERE id = 1") != "7" {
+        assert!(done.elapsed() < ms(10_000));
+        sleep(ms(10));
+    }
+    assert_eq!(q(&mut c, "SELECT sum(n) FROM t"), "2006");
+}

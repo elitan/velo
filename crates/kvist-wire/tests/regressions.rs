@@ -1505,7 +1505,8 @@ async fn lone_statements_are_serializable_if_that_is_the_default() {
     let returning = format!("{insert} RETURNING id");
     let with = format!("WITH i AS ({returning}) SELECT count(*) FROM i");
     let explain = format!("EXPLAIN ANALYZE {insert}");
-    for sql in [insert, &returning, &with, &explain] {
+    let copy = format!("COPY ({with}) TO STDOUT");
+    for sql in [insert, &returning, &with, &explain, &copy] {
         for form in ["simple", "sync", "binary", "close", "late sync"] {
             let case = format!("{form}: {sql}");
             assert_eq!(gate.query("SELECT pg_advisory_lock(1)").await.0, None);
@@ -1598,4 +1599,51 @@ async fn every_client_gets_its_turn_at_a_hot_row() {
     let mut s = Session::new(srv.store.clone(), "main");
     let res = s.execute_sql("SELECT v FROM t").unwrap();
     assert_eq!(format!("{:?}", res[0].rows[0][0]), "Int64(450)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_fails_undoes_what_its_query_wrote() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    let sql = "CREATE TABLE t (id INT PRIMARY KEY); SET statement_timeout = '1s'";
+    assert_eq!(c.query(sql).await.0, None);
+    let insert = "WITH i AS (INSERT INTO t VALUES (1) RETURNING id)";
+    let bad_option =
+        format!("COPY ({insert} SELECT id FROM i) TO STDOUT (FORMAT csv, FORCE_QUOTE (x))");
+    // More than the buffers between server and client hold.
+    let long = format!(
+        "COPY ({insert} SELECT '{}' FROM i, generate_series(1, 3000)) TO STDOUT",
+        "x".repeat(10_000)
+    );
+    let good = format!("COPY ({insert} SELECT id FROM i) TO STDOUT");
+    for (sql, pause, code) in [
+        (&bad_option, 50, Some("42P10")),
+        (&long, 1500, Some("57014")),
+        (&good, 50, None),
+    ] {
+        for form in ["simple", "sync", "late sync"] {
+            if form == "simple" {
+                c.send(b'Q', format!("{sql}\0").as_bytes()).await;
+            } else {
+                bind_and_execute(&mut c, sql, false).await;
+                if form == "sync" {
+                    c.send(b'S', b"").await;
+                }
+            }
+            // The timeout is over before the client reads the rows.
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            if form == "late sync" {
+                c.send(b'S', b"").await;
+            }
+            let end = (code.map(String::from), b'I');
+            assert_eq!(c.ready().await, end, "{form}: {sql:.99}");
+            let rows = if code.is_some() {
+                "Int64(0)"
+            } else {
+                "Int64(1)"
+            };
+            assert_eq!(count(&srv.store), rows, "{form}: {sql:.99}");
+            assert_eq!(c.query("DELETE FROM t").await.0, None);
+        }
+    }
 }
