@@ -1,16 +1,16 @@
 //! In a file of its own, as the limit is for the whole process.
 #![cfg(unix)]
 
-use kvist_db::{KvistDbManager, Session};
+use kvist_db::{KvistDbManager, LocalObjectStore, Session, push_to_object_store};
 
 /// macOS allows 256 open files by default.
 #[tokio::test]
-async fn a_backup_works_with_a_low_limit_of_open_files() {
+async fn an_object_store_folder_works_with_a_low_limit_of_open_files() {
     let dir = tempfile::tempdir().unwrap();
     let mgr = KvistDbManager::new(dir.path()).unwrap();
     mgr.create_root_branch("p", "main").await.unwrap();
     let store = mgr.get_or_open_store("p").unwrap();
-    let mut session = Session::new(store, "main");
+    let mut session = Session::new(store.clone(), "main");
     session
         .execute_sql(&format!(
             "CREATE TABLE t (id INT PRIMARY KEY, v TEXT);
@@ -25,9 +25,8 @@ async fn a_backup_works_with_a_low_limit_of_open_files() {
     };
     // SAFETY: `limit` is valid for the whole call.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
-    mgr.export_backup("p", "main", "bk").unwrap();
-    mgr.publish_backup("p", "bk").unwrap();
-    let vault = mgr.backup_vault_dir("p", "bk");
+    let vault = dir.path().join("vault");
+    push_to_object_store(&store, "bk", &LocalObjectStore::new(&vault).unwrap()).unwrap();
     let pages = walk(&vault);
     assert!(pages > 256, "{pages} files");
 }
