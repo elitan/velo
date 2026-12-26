@@ -103,11 +103,30 @@ impl PointReads {
     }
 }
 
+/// Read every page that the checkpoint in `superblock` refers to, and check it.
+fn check_live_pages(io: &dyn StorageIo, superblock: &Superblock) -> Result<()> {
+    if superblock.dag_meta_page == 0 {
+        return Ok(());
+    }
+    // Not the cache of the store: it may have a good copy of a page that is damaged on disk.
+    let cache = PageCache::new(0);
+    let mut seen = HashSet::new();
+    let (meta, len) = (superblock.dag_meta_page, superblock.dag_meta_len as usize);
+    let dag = DagState::decode(&read_meta_blob(io, &cache, meta, len)?)?;
+    let roots = dag.commits.values().map(|c| c.root_page);
+    for root in roots.chain([meta]) {
+        collect_reachable_pages(io, &cache, root, &mut seen)?;
+    }
+    Ok(())
+}
+
 /// A copy of the database as of one checkpoint, read page by page while writers carry on.
 pub struct CheckpointReader<'a> {
     data_io: &'a dyn StorageIo,
     superblock: Superblock,
     branch_heads: BTreeMap<String, CommitId>,
+    /// All pages in use were checked, so a damaged one is unused.
+    damage_is_unused: Cell<bool>,
     /// While held, no page of the checkpoint is reused.
     _no_gc: RwLockReadGuard<'a, ()>,
 }
@@ -141,6 +160,20 @@ impl CheckpointReader<'_> {
         if pid >= FIRST_DATA_PAGE {
             // Pages that were allocated but never written can be missing at the end of the file.
             self.data_io.read_at(pid * PAGE_SIZE as u64, &mut buf)?;
+        }
+        Ok(buf)
+    }
+
+    /// Like `read_page`, but fails if the page is damaged. Unused pages can have any content.
+    pub fn read_page_checked(&self, pid: PageId) -> Result<[u8; PAGE_SIZE]> {
+        let buf = self.read_page(pid)?;
+        if pid >= FIRST_DATA_PAGE
+            && !self.damage_is_unused.get()
+            && Page::from_bytes(pid, buf).is_err()
+        {
+            // This takes long, but one time is enough.
+            check_live_pages(self.data_io, &self.superblock)?;
+            self.damage_is_unused.set(true);
         }
         Ok(buf)
     }
@@ -762,10 +795,9 @@ impl StoreShared {
             (bytes, mp)
         };
 
-        // 1. Flush all dirty CoW data + meta pages to data file (readers continue uninterrupted!).
+        // 1. Flush and sync all dirty CoW data + meta pages to data file (readers continue uninterrupted!).
         let _file = self.writeback.pause()?;
         self.cache.flush_dirty(&*self.data_io)?;
-        self.data_io.sync()?;
 
         // 2. Flip inactive dual-superblock atomically.
         let mut next_sb = ws.superblock.clone();
@@ -2482,6 +2514,17 @@ impl KvistStore {
         Ok(self.shared.dag.read().branch(branch)?.head)
     }
 
+    /// Wait until everything that is visible now is on disk. Commits are visible a bit earlier.
+    pub fn wait_durable(&self) -> Result<()> {
+        // A writer holds this until its commit is in the log.
+        drop(self.shared.write_state.lock());
+        if !self.shared.config.sync_wal_on_commit {
+            self.shared.wal_io.sync()?;
+        }
+        let res = self.shared.flusher.wait_for_all();
+        res.map_err(|e| StoreError::Io(std::io::Error::other(e)))
+    }
+
     pub fn checkpoint(&self) -> Result<()> {
         let mut ws = self.shared.write_state.lock();
         self.shared.checkpoint_locked(&mut ws)
@@ -2537,6 +2580,7 @@ impl KvistStore {
             data_io: &*self.shared.data_io,
             superblock: ws.superblock.clone(),
             branch_heads,
+            damage_is_unused: Cell::new(false),
             _no_gc: no_gc,
         })
     }

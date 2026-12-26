@@ -51,7 +51,12 @@ pub(crate) fn send(req: &Request<'_>) -> Result<(u16, Vec<u8>)> {
 
 fn connect(authority: &str) -> Result<TcpStream> {
     let mut last = Error::new(ErrorKind::NotFound, "the host has no address");
-    for addr in authority.to_socket_addrs()? {
+    let addrs = authority.to_socket_addrs().map_err(|e| match e.kind() {
+        ErrorKind::InvalidInput => e,
+        // The resolver has no kinds of its own for this.
+        _ => Error::new(ErrorKind::HostUnreachable, e),
+    })?;
+    for addr in addrs {
         match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
             Ok(stream) => return Ok(stream),
             Err(e) => last = e,

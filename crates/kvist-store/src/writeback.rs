@@ -17,7 +17,7 @@ use crate::io::StorageIo;
 struct State {
     has_work: bool,
     shutdown: bool,
-    /// The first failure. Later syncs may succeed although pages are missing, so it stays.
+    /// The first failure. It stays, so that the next checkpoint fails and stops all writes.
     error: Option<String>,
 }
 
@@ -56,7 +56,7 @@ impl Shared {
             // after a failed flush or sync.
             if self.is_due() {
                 let _file = self.file.lock();
-                let res = (self.cache.flush_dirty(&*self.io)).and_then(|_| self.io.sync());
+                let res = self.cache.flush_dirty(&*self.io);
                 let mut st = self.state.lock();
                 if let Err(e) = res {
                     st.error.get_or_insert_with(|| e.to_string());
