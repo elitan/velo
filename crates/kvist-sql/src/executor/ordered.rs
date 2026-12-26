@@ -586,7 +586,7 @@ impl Walk<'_> {
 /// for `-0.0` than for `0.0`, and for every kind of NaN. The first one stored `NUMERIC` as floats
 /// and `INTERVAL` as text, and later ones may have added real ones to the same index. `column` is
 /// the key up to the column.
-fn has_odd_keys(view: &dyn KvView, column: &[u8], dt: &DataType) -> SqlResult<bool> {
+pub(super) fn has_odd_keys(view: &dyn KvView, column: &[u8], dt: &DataType) -> SqlResult<bool> {
     // Both ends included.
     const ODD_FLOATS: [(u64, u64); 4] = [
         (0, 0x000F_FFFF_FFFF_FFFE),

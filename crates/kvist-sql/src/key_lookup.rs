@@ -12,7 +12,7 @@ use crate::catalog::{
     IndexSchema, KvView, TableSchema, encode_index_lookup_prefix, index_prefix, row_prefix,
 };
 use crate::error::{SqlError, SqlResult};
-use crate::eval::{any_all_items, eval_expr};
+use crate::eval::{RowEnv, any_all_items, eval_expr};
 use crate::executor::{index_range, key_bound};
 use crate::planner::{Planning, ScanPlan, extract_col_for_scan, is_const_or_param};
 use crate::types::{DataType, Value, encode_sort_key};
@@ -67,6 +67,22 @@ pub(crate) fn rough_size(
 
 type Candidate<'a> = (Option<&'a IndexSchema>, &'a Vec<usize>, usize);
 
+/// The columns of the primary key, and of the indexes that list all rows by their columns.
+fn lookup_keys(schema: &TableSchema) -> impl Iterator<Item = (Option<&IndexSchema>, &Vec<usize>)> {
+    let indexes = schema.indexes.iter().filter(|i| {
+        let plain = i.where_clause.is_none() && i.expressions.is_empty();
+        plain && i.method == IndexMethod::BTree
+    });
+    let keys = [(None, &schema.primary_key)].into_iter();
+    keys.chain(indexes.map(|i| (Some(i), &i.columns)))
+}
+
+/// Can knowing the values of `column` help to find rows by their key?
+pub(crate) fn is_in_lookup_key(schema: &TableSchema, column: usize) -> bool {
+    has_one_key_per_value(&schema.columns[column].data_type)
+        && lookup_keys(schema).any(|(_, columns)| columns.contains(&column))
+}
+
 /// The cheapest key for the conditions in `filter`. `None` if `other` is cheaper.
 pub fn find_key_lookup(
     planning: &Planning<'_>,
@@ -80,13 +96,7 @@ pub fn find_key_lookup(
     if conditions.is_empty() {
         return Ok(None);
     }
-    let indexes = schema.indexes.iter().filter(|i| {
-        let plain = i.where_clause.is_none() && i.expressions.is_empty();
-        plain && i.method == IndexMethod::BTree
-    });
-    let keys = [(None, &schema.primary_key)].into_iter();
-    let keys = keys.chain(indexes.map(|i| (Some(i), &i.columns)));
-    let candidates: Vec<Candidate> = keys
+    let candidates: Vec<Candidate> = lookup_keys(schema)
         .map(|(index, cols)| {
             let known = cols.iter().take_while(|c| conditions.contains_key(c));
             (index, cols, known.count())
@@ -493,6 +503,19 @@ enum Equal {
     Unknown,
 }
 
+/// Do equal values of a column of this type have the same key, apart from zero and NaN?
+fn has_one_key_per_value(dt: &DataType) -> bool {
+    !matches!(
+        dt,
+        DataType::Interval
+            | DataType::Jsonb
+            | DataType::Vector(_)
+            | DataType::TsVector
+            | DataType::TsQuery
+            | DataType::Array(_)
+    )
+}
+
 /// Which values of a column of type `dt` does [`Value::cmp_sql`] call equal to `v`?
 fn equal_value(v: Value, dt: &DataType) -> Equal {
     let at_most_one = match (&v, dt) {
@@ -503,16 +526,7 @@ fn equal_value(v: Value, dt: &DataType) -> Equal {
         (Value::Float64(_), DataType::Numeric) => false,
         // `'01' = 1`
         (v, DataType::Text) => matches!(v, Value::Text(_)),
-        (
-            _,
-            DataType::Interval
-            | DataType::Jsonb
-            | DataType::Vector(_)
-            | DataType::TsVector
-            | DataType::TsQuery
-            | DataType::Array(_),
-        ) => false,
-        _ => true,
+        (_, dt) => has_one_key_per_value(dt),
     };
     if !at_most_one {
         return Equal::Unknown;
@@ -526,13 +540,19 @@ fn equal_value(v: Value, dt: &DataType) -> Equal {
     }
 }
 
+/// Is there at most one key that a column of type `dt` can have where it is equal to `constant`? Not
+/// known if that cannot be computed.
+pub(crate) fn has_one_key(constant: &Expr, dt: &DataType, env: &RowEnv<'_>) -> bool {
+    eval_expr(constant, env)
+        .is_ok_and(|v| v.is_null() || !matches!(equal_value(v, dt), Equal::Unknown))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Session;
     use crate::ast::{SetExpr, Statement};
     use crate::catalog::load_table;
-    use crate::eval::RowEnv;
     use crate::executor::scan_table_candidates;
     use crate::interrupt::Interrupt;
     use crate::parser::parse_one;

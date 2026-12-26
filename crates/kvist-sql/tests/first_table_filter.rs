@@ -1,10 +1,10 @@
-//! `WHERE` runs on the first table before it is joined, and never changes the result.
+//! Filtering tables before a join and reading them by key never changes the result.
 
 mod common;
 
 use common::*;
 use kvist_sql::Session;
-use kvist_store::{KvistStore, RegisterSummary};
+use kvist_store::{KvistStore, RegisterSummary, WriteBatch};
 
 /// Small deterministic random numbers.
 struct Rng(u64);
@@ -37,21 +37,78 @@ impl Rng {
         self.or_null(format!("{n}{scale}"))
     }
 
+    fn float(&mut self) -> String {
+        match self.below(8) {
+            0 => "'-0'".into(),
+            1 => "'NaN'".into(),
+            _ => self.numeric(),
+        }
+    }
+
     fn text(&mut self) -> String {
         let s = self.pick(&["''", "'a'", "'A'", "'b'", "'ab'", "'2'", "'2.0'", "' '"]);
         self.or_null(s.into())
     }
 }
 
+/// More columns of `a` and `b`, with values. Some are written differently, but are equal.
+const TYPED: [(&str, &[&str]); 10] = [
+    (
+        "uu",
+        &[
+            "'00000000-0000-0000-0000-000000000001'",
+            "'00000000-0000-0000-0000-000000000002'",
+        ],
+    ),
+    ("da", &["'2024-01-01'", "'2024-01-02'"]),
+    (
+        "ts",
+        &["'2024-01-01'", "'2024-01-01 12:00'", "'2024-01-02'"],
+    ),
+    (
+        "tz",
+        &[
+            "'2024-01-01 00:00+00'",
+            "'2024-01-01 02:00+02'",
+            "'2024-01-02 00:00+00'",
+        ],
+    ),
+    ("bo", &["true", "false"]),
+    ("iv", &["'1 day'", "'24:00:00'", "'1 mon'", "'30 days'"]),
+    (
+        "js",
+        &[
+            "'1'",
+            "'1.0'",
+            "'[1, 2]'",
+            "'{\"a\": 1, \"b\": 2}'",
+            "'{\"b\": 2, \"a\": 1.0}'",
+        ],
+    ),
+    ("ar", &["'{1,2}'", "'{}'", "'{1,NULL}'"]),
+    ("en", &["'sad'", "'ok'", "'happy'"]),
+    ("ba", &["'\\x01'", "'\\x0100'"]),
+];
+
 const TABLES: &str = "
-    CREATE TABLE a (id INT PRIMARY KEY, k INT, big BIGINT, num NUMERIC, t TEXT, f DOUBLE PRECISION);
-    CREATE TABLE b (id BIGINT PRIMARY KEY, k INT, v SMALLINT, num NUMERIC(8,2), t VARCHAR(20), f REAL);
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE a (id INT PRIMARY KEY, k INT, big BIGINT, num NUMERIC, t TEXT, f DOUBLE PRECISION,
+        uu UUID, da DATE, ts TIMESTAMP, tz TIMESTAMPTZ, bo BOOL, iv INTERVAL, js JSONB, ar INT[],
+        en mood, ba BYTEA);
+    CREATE TABLE b (id BIGINT PRIMARY KEY, k INT, v SMALLINT, num NUMERIC(8,2), t VARCHAR(20), f REAL,
+        uu UUID, da DATE, ts TIMESTAMP, tz TIMESTAMPTZ, bo BOOL, iv INTERVAL, js JSONB, ar INT[],
+        en mood, ba BYTEA);
     CREATE TABLE c (k INT, v INT, t TEXT);
     CREATE TABLE d (x INT, y TEXT, v INT, PRIMARY KEY (x, y));
     CREATE INDEX b_kv ON b (k, v);
     CREATE INDEX b_num ON b (num);
     CREATE INDEX b_t ON b (t);
     CREATE INDEX b_f ON b (f);
+    CREATE INDEX a_f ON a (f);
+    CREATE INDEX b_uu ON b (uu); CREATE INDEX b_da ON b (da); CREATE INDEX b_ts ON b (ts);
+    CREATE INDEX b_tz ON b (tz); CREATE INDEX b_bo ON b (bo, k); CREATE INDEX b_iv ON b (iv);
+    CREATE INDEX b_js ON b (js); CREATE INDEX b_ar ON b (ar); CREATE INDEX b_en ON b (en);
+    CREATE INDEX b_ba ON b (ba);
     CREATE INDEX a_k ON a (k);
     CREATE INDEX a_part ON a (big) WHERE k > 2;
     CREATE INDEX c_expr ON c ((k + 1));
@@ -60,13 +117,13 @@ const TABLES: &str = "
 
 fn insert_row(r: &mut Rng, table: &str, id: u64) -> String {
     let values = match table {
-        "a" => {
-            let v = [r.small(), r.small(), r.numeric(), r.text(), r.numeric()];
-            format!("{id}, {}", v.join(", "))
-        }
-        "b" => {
-            let v = [r.small(), r.small(), r.numeric(), r.text(), r.numeric()];
-            format!("{id}, {}", v.join(", "))
+        "a" | "b" => {
+            let v = [r.small(), r.small(), r.numeric(), r.text(), r.float()];
+            let typed = TYPED.map(|(_, of)| {
+                let v = r.pick(of).to_string();
+                r.or_null(v)
+            });
+            format!("{id}, {}, {}", v.join(", "), typed.join(", "))
         }
         "c" => [r.small(), r.small(), r.text()].join(", "),
         _ => format!("{}, 't{id}', {}", id % 8, r.small()),
@@ -89,8 +146,18 @@ fn condition(r: &mut Rng, (l, lt): (&str, &str), (n, nt): (&str, &str)) -> Strin
     };
     let mut parts = Vec::new();
     for _ in 0..=r.below(2) {
+        let have_typed = matches!((lt, nt), ("a" | "b", "a" | "b"));
         let (x, y) = match r.below(6) {
             0 => (texts(lt), texts(nt)),
+            2 | 3 if have_typed => {
+                let x = r.pick(&TYPED.map(|(name, _)| name));
+                let y = if matches!(x, "da" | "ts") {
+                    r.pick(&["da", "ts"])
+                } else {
+                    x
+                };
+                (x, y)
+            }
             1 => (r.pick(numeric(lt)), r.pick(numeric(nt))),
             _ => (r.pick(ints(lt)), r.pick(ints(nt))),
         };
@@ -182,11 +249,12 @@ fn random_query(r: &mut Rng) -> String {
     let mut from = format!("{first} t0");
     let mut filters = Vec::new();
     let mut after_comma = 0;
+    let mut using = None;
     for alias in ["t1", "t2"].into_iter().take(1 + r.below(2) as usize) {
         let table = r.pick(&tables);
-        let kind = r.below(12);
+        let kind = r.below(13);
         // `a, b JOIN c ON ...` joins `b` and `c` first, so `ON` cannot use `a`.
-        let first = if matches!(kind, 0 | 9..) {
+        let first = if matches!(kind, 0 | 10..) {
             0
         } else {
             after_comma
@@ -194,8 +262,12 @@ fn random_query(r: &mut Rng) -> String {
         let left = used[first + r.below((used.len() - first) as u64) as usize];
         let on = condition(r, left, (alias, table)).replace("t0.k = 1", "t0.v = 1");
         let on = fix_columns(&on, &used, (alias, table));
+        let with_k = used[after_comma..]
+            .iter()
+            .filter(|(_, t)| *t != "d")
+            .count();
         match kind {
-            9.. => {
+            10.. => {
                 let kind = r.pick(&["LEFT JOIN", "LEFT JOIN", "JOIN"]);
                 let query = correlated(r, "x.*", left, table);
                 from += &format!(" {kind} LATERAL ({query}) {alias} ON true");
@@ -207,10 +279,12 @@ fn random_query(r: &mut Rng) -> String {
             }
             1 => from += &format!(" RIGHT JOIN {table} {alias} ON {on}"),
             2 => from += &format!(" FULL JOIN {table} {alias} ON {on}"),
-            3 if used.len() == 1 && used[0].1 != "d" && table != "d" => {
-                let using = r.pick(&["k", "t", "k, t"]);
+            // Only one table on the left has the column, or the join before was on the same ones.
+            3 | 9 if table != "d" && (using.is_some() || with_k == 1) => {
+                let columns = using.unwrap_or_else(|| r.pick(&["k", "t", "k, t"]));
                 let kind = r.pick(&["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"]);
-                from += &format!(" {kind} {table} {alias} USING ({using})");
+                from += &format!(" {kind} {table} {alias} USING ({columns})");
+                using = (used.len() == 1).then_some(columns);
             }
             4..=6 => from += &format!(" LEFT JOIN {table} {alias} ON {on}"),
             _ => from += &format!(" JOIN {table} {alias} ON {on}"),
@@ -225,7 +299,11 @@ fn random_query(r: &mut Rng) -> String {
             _ => "x",
         };
         let n = r.below(6);
-        filters.push(match r.below(8) {
+        filters.push(match r.below(9) {
+            8 if matches!(table, "a" | "b") => {
+                let (col, values) = TYPED[r.below(10) as usize];
+                format!("{alias}.{col} = {}", r.pick(values))
+            }
             7 => format!("{} = {n}", guarded_cast(alias, table)),
             6 => {
                 let inner = r.pick(&tables);
@@ -322,7 +400,7 @@ fn compare_seed(seed: u64) -> (usize, usize) {
     let mut sessions = [sess(&st), sess(&plain)];
     run(&mut sessions[0], TABLES);
     let plain_tables: Vec<String> = (TABLES.split(';'))
-        .filter(|sql| sql.contains("CREATE TABLE"))
+        .filter(|sql| !sql.contains("CREATE INDEX"))
         .map(|sql| {
             sql.replace(" PRIMARY KEY,", ",")
                 .replace(", PRIMARY KEY (x, y)", "")
@@ -392,6 +470,32 @@ fn filtering_before_joins_never_changes_the_result() {
     let failed: usize = counts.iter().map(|c| c.1).sum();
     assert!(failed > 20, "only {failed} queries failed");
     assert!(matched > 400, "only {matched} queries found any rows");
+}
+
+/// Every row of `b` finds the rows with the same value, through an index if one value has one key.
+#[test]
+fn joins_find_the_same_rows_by_keys_of_all_types() {
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, TABLES);
+    let mut r = Rng(0x2545_F491_4F6C_DD1D);
+    for id in 0..30 {
+        run(&mut s, &insert_row(&mut r, "b", id));
+    }
+    let columns = TYPED.map(|(name, _)| name);
+    for col in columns.iter().chain(&["k", "num", "t", "f"]) {
+        let mut by_key = 0;
+        for id in 0..30 {
+            let sql =
+                format!("SELECT y.id FROM b x JOIN b y ON y.{col} = x.{col} WHERE x.id = {id}");
+            let all = q(&mut s, &format!("{sql} AND x.ctid IS NOT NULL ORDER BY 1"));
+            assert_eq!(q(&mut s, &format!("{sql} ORDER BY 1")), all, "{sql}");
+            let scans = tracked(&mut s, &sql, "key").full_table_scans;
+            by_key += usize::from(scans.is_empty() && !all.is_empty());
+        }
+        let has_keys = !matches!(*col, "iv" | "js" | "ar");
+        assert_eq!(by_key > 0, has_keys, "{col}: {by_key} joins by key");
+    }
 }
 
 /// Two tables of `n` rows, where row `i` of `o` belongs to row `i + n / 2` of `c`.
@@ -558,6 +662,157 @@ fn rows_filtered_before_a_join_are_still_tracked() {
 }
 
 #[test]
+fn only_joins_of_few_rows_read_by_key() {
+    let st = orders(4000);
+    let mut s = sess(&st);
+    for (join, filter) in [
+        ("JOIN o ON o.c_id = c.id", "c.email = 'u3000'"),
+        ("LEFT JOIN o ON o.c_id = c.id", "c.email = 'u3000'"),
+        ("LEFT JOIN o ON o.c_id = c.id AND o.v = 0", "c.id = 3000"),
+        (", o", "o.c_id = c.id AND c.id = 3000"),
+    ] {
+        let sql = format!("SELECT c.id, o.id FROM c {join} WHERE {filter}");
+        assert_eq!(q(&mut s, &sql), "3000|1000", "{sql}");
+        let summary = tracked(&mut s, &sql, "few");
+        assert!(summary.full_table_scans.is_empty(), "{sql}: {summary:?}");
+    }
+    let sql = "SELECT count(*) FROM c JOIN o ON o.c_id = c.id";
+    assert_eq!(q(&mut s, sql), "2000");
+    assert_eq!(tracked(&mut s, sql, "many").full_table_scans, ["c", "o"]);
+    // One value, but too many rows.
+    run(&mut s, "UPDATE o SET c_id = 1");
+    let sql = "SELECT count(*) FROM c JOIN o ON o.c_id = c.id WHERE c.id = 1";
+    assert_eq!(q(&mut s, sql), "4000");
+    assert_eq!(tracked(&mut s, sql, "skewed").full_table_scans, ["o"]);
+}
+
+#[test]
+fn looked_up_keys_are_watched_even_if_nothing_was_found() {
+    let st = orders(4000);
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = events.clone();
+    st.on_commit_event(move |ev| log.lock().unwrap().push(ev.clone()));
+    let mut s = sess(&st);
+    // `c` 5 has no rows in `o`.
+    let sql = "SELECT o.id FROM c LEFT JOIN o ON o.c_id = c.id WHERE c.email = 'u5'";
+    assert_eq!(q(&mut s, sql), "NULL");
+    tracked(&mut s, sql, "sub");
+    let mut hit = |sql: &str| {
+        run(&mut s, sql);
+        let last = events.lock().unwrap().last().unwrap().clone();
+        !st.reactive().match_commit(&last).is_empty()
+    };
+    assert!(!hit("INSERT INTO o VALUES (9001, 6, 0)"));
+    assert!(!hit("UPDATE o SET v = 1 WHERE id = 7"));
+    assert!(hit("INSERT INTO o VALUES (9002, 5, 0)"));
+}
+
+#[test]
+fn serializable_joins_conflict_only_on_the_keys_they_looked_up() {
+    for (c_id, want) in [(5, "40001"), (6, "ok")] {
+        let st = orders(4000);
+        let (mut a, mut b) = (sess(&st), sess(&st));
+        run(&mut a, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+        let sql = "SELECT count(o.id) FROM c LEFT JOIN o ON o.c_id = c.id WHERE c.email = 'u5'";
+        assert_eq!(q(&mut a, sql), "0");
+        run(&mut a, "UPDATE c SET email = 'none' WHERE id = 5");
+        run(&mut b, &format!("INSERT INTO o VALUES (9001, {c_id}, 0)"));
+        assert_eq!(code(&mut a, "COMMIT"), want, "insert for {c_id}");
+    }
+}
+
+#[test]
+fn joins_for_update_lock_the_rows_they_looked_up() {
+    let st = orders(4000);
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(&mut a, "BEGIN");
+    let sql = "SELECT o.id FROM c JOIN o ON o.c_id = c.id WHERE c.email = 'u3000' FOR UPDATE";
+    assert_eq!(q(&mut a, sql), "1000");
+    let lock = |id: i32| format!("SELECT 1 FROM o WHERE id = {id} FOR UPDATE NOWAIT");
+    assert_eq!(code(&mut b, &lock(1000)), "55P03");
+    assert_eq!(code(&mut b, &lock(1001)), "ok");
+    run(&mut a, "COMMIT");
+}
+
+/// `WHERE` on a joined table may also use an index, but not if that has other keys for equal values.
+#[test]
+fn conditions_on_joined_tables_find_equal_values_with_other_keys() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT PRIMARY KEY, f FLOAT8);
+         CREATE TABLE b (id INT PRIMARY KEY, a_id INT, f FLOAT8, js JSONB, t TEXT);
+         CREATE INDEX b_f ON b (f); CREATE INDEX b_js ON b (js); CREATE INDEX b_t ON b (t);
+         INSERT INTO a VALUES (1, 0), (2, 'NaN');
+         INSERT INTO b VALUES (10, 1, 0, '1.0', '1.0'), (20, 2, 'NaN', '{\"a\": 1.0}', '01');
+         INSERT INTO b SELECT i, i, i, to_jsonb(i), i FROM generate_series(100, 200) i",
+    );
+    let check = |s: &mut Session, keys: &str| {
+        for (filter, want) in [
+            ("b.f = 0", "10"),
+            ("b.f = 'NaN'", "20"),
+            ("b.js = '1'", "10"),
+            ("b.js = '{\"a\": 1}'", "20"),
+            ("b.f = a.f", "10;20"),
+            ("b.f = a.f AND a.id = 1", "10"),
+        ] {
+            let sql = format!("SELECT b.id FROM a JOIN b ON b.a_id = a.id WHERE {filter}");
+            assert_eq!(q(s, &format!("{sql} ORDER BY 1")), want, "{keys}: {sql}");
+        }
+    };
+    check(&mut s, "keys as of now");
+    // Older versions had another key for `-0`, and for a NaN with a sign.
+    let float = |bits: u64| [&[0x03][..], &bits.to_be_bytes()].concat();
+    let mut wb = WriteBatch::new("main");
+    let mut moved = 0;
+    for (k, v) in st.read_branch("main").unwrap().range(None, None).unwrap() {
+        for (new, old) in [
+            (float(1 << 63), float(0x7FFF_FFFF_FFFF_FFFF)),
+            (float(0xFFF8_0000_0000_0000), float(0x0007_FFFF_FFFF_FFFF)),
+        ] {
+            if let Some(at) = k.windows(9).position(|w| w == new) {
+                wb.delete(k.clone());
+                wb.put([&k[..at], &old, &k[at + 9..]].concat(), v.clone());
+                moved += 1;
+            }
+        }
+    }
+    assert_eq!(moved, 2);
+    st.commit(wb).unwrap();
+    check(&mut s, "old keys");
+}
+
+/// Only what a lookup can use is collected, so this has no influence on the plan.
+#[test]
+fn joins_use_an_index_next_to_columns_without_one() {
+    let st = orders(4000);
+    let mut s = sess(&st);
+    let sql = "SELECT o.id FROM c JOIN o ON o.v = c.id - 3000 AND o.c_id = c.id WHERE c.id = 3000";
+    assert_eq!(q(&mut s, sql), "1000");
+    assert!(tracked(&mut s, sql, "few").full_table_scans.is_empty());
+}
+
+/// Without a primary key, rows are locked by their `ctid`.
+#[test]
+fn joins_for_update_lock_rows_without_a_primary_key() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(
+        &mut a,
+        "CREATE TABLE c (id INT PRIMARY KEY); CREATE TABLE o (c_id INT, v INT);
+         CREATE INDEX o_c ON o (c_id);
+         INSERT INTO c VALUES (1), (2); INSERT INTO o VALUES (2, 20), (1, 10), (2, 21)",
+    );
+    run(&mut a, "BEGIN");
+    let sql = "SELECT v FROM c JOIN o ON c_id = id WHERE id = 1 FOR UPDATE";
+    assert_eq!(q(&mut a, sql), "10");
+    let lock = |v: i32| format!("SELECT 1 FROM o WHERE v = {v} FOR UPDATE NOWAIT");
+    assert_eq!(code(&mut b, &lock(10)), "55P03");
+    assert_eq!(code(&mut b, &lock(21)), "ok");
+}
+
+#[test]
 fn where_is_not_applied_before_a_right_join() {
     let st = store();
     let mut s = sess(&st);
@@ -582,8 +837,8 @@ fn views_and_ctes_hide_tables() {
          INSERT INTO t VALUES (1, 1); INSERT INTO l VALUES (1);
          CREATE VIEW w.t AS SELECT 1 AS id, 2 AS v; SET search_path = w, public",
     );
-    for join in ["JOIN", "LEFT JOIN"] {
-        let sql = format!("SELECT t.v FROM t {join} l ON t.id = l.id WHERE t.id = 1");
+    for from in ["t JOIN l", "t LEFT JOIN l", "l LEFT JOIN t"] {
+        let sql = format!("SELECT t.v FROM {from} ON t.id = l.id WHERE t.id = 1");
         assert_eq!(q(&mut s, &sql), "2");
         let cte = format!("WITH t AS (SELECT 1 AS id, 3 AS v) {sql}");
         assert_eq!(q(&mut s, &cte), "3");
@@ -657,6 +912,12 @@ fn a_key_is_only_computed_if_other_conditions_allow_it() {
                     "SELECT string_agg(n::text, ',' ORDER BY id) FROM (SELECT ev.id, (
                      SELECT count(*) FROM p {join} u ON u.id = p.u WHERE {guard} AND p.id {key}
                      ) AS n FROM ev) x"
+                );
+                assert_eq!(q(&mut s, &sql), "0,1", "{sql}");
+                let sql = format!(
+                    "SELECT string_agg(n::text, ',' ORDER BY id) FROM (SELECT ev.id, (
+                     SELECT count(p.id) FROM u {join} p ON p.u = u.id AND {guard} AND p.id {key}
+                     WHERE u.id = 1) AS n FROM ev) x"
                 );
                 assert_eq!(q(&mut s, &sql), "0,1", "{sql}");
             }
@@ -733,5 +994,98 @@ fn names_that_swap_columns_are_resolved_once_in_order_by() {
             let sql = format!("SELECT t.v AS id, t.id AS v FROM {from} ORDER BY {order} LIMIT 1");
             assert_eq!(q(&mut s, &sql), row, "{sql}");
         }
+    }
+}
+
+/// With an index on `(tenant, c_id)`, neither column alone finds few rows.
+#[test]
+fn joins_use_constants_and_joined_columns_of_one_index() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE c (id INT PRIMARY KEY); CREATE TABLE o (tenant INT, c_id BIGINT, v INT);
+         CREATE INDEX o_tc ON o (tenant, c_id);
+         INSERT INTO c SELECT g FROM generate_series(1, 4000) g;
+         INSERT INTO o SELECT g % 2, g / 2, g FROM generate_series(1, 4000) g",
+    );
+    for sql in [
+        "SELECT o.v FROM c JOIN o ON o.c_id = c.id AND o.tenant = 1 WHERE c.id = 7",
+        "SELECT o.v FROM c JOIN o ON o.c_id = c.id WHERE c.id = 7 AND o.tenant = 1",
+        "SELECT o.v FROM c LEFT JOIN o ON o.c_id = c.id AND o.tenant = 1 WHERE c.id = 7",
+    ] {
+        assert_eq!(q(&mut s, sql), "15", "{sql}");
+        let scans = tracked(&mut s, sql, "few").full_table_scans;
+        assert!(scans.is_empty(), "{sql}: {scans:?}");
+    }
+}
+
+/// A scan by key leaves out large columns of rows that cannot match. Those must not reach the join.
+#[test]
+fn large_columns_of_joined_rows_are_only_left_out_if_they_cannot_match() {
+    let st = store();
+    let mut s = sess(&st);
+    let big = "x".repeat(9000);
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE u (id INT PRIMARY KEY, body TEXT); CREATE INDEX u_id ON u (id);
+             CREATE TABLE d (id INT PRIMARY KEY, body TEXT, u_id INT, kind INT);
+             CREATE INDEX d_u ON d (u_id);
+             INSERT INTO u SELECT i, '{big}' || i FROM generate_series(1, 100) i;
+             INSERT INTO d SELECT i, '{big}' || i / 2, i / 2, i % 2 FROM generate_series(1, 199) i"
+        ),
+    );
+    for (join, want) in [
+        ("JOIN d ON d.u_id = u.id AND d.body = u.body", "14;15"),
+        ("JOIN d ON d.u_id = u.id AND d.kind = 1", "15"),
+        (
+            "LEFT JOIN d ON d.u_id = u.id AND d.kind = 1 AND d.body = u.body",
+            "15",
+        ),
+        (
+            "LEFT JOIN d ON d.u_id = u.id AND d.kind = 2 AND d.body = u.body",
+            "NULL",
+        ),
+        (
+            "LEFT JOIN d ON d.u_id = u.id AND d.kind + 1 = u.id - 5 AND d.body = u.body",
+            "15",
+        ),
+        ("JOIN d USING (body)", "14;15"),
+        (", d", "14;15"),
+    ] {
+        let filter = if join == ", d" {
+            "d.u_id = u.id AND d.body = u.body AND "
+        } else {
+            ""
+        };
+        for columns in ["d.id", "d.id, length(d.body) > 0"] {
+            let sql = format!("SELECT {columns} FROM u {join} WHERE {filter}u.id = 7 ORDER BY 1");
+            let ids: Vec<String> = (q(&mut s, &sql).split(';'))
+                .map(|r| r.split('|').next().unwrap().into())
+                .collect();
+            assert_eq!(ids.join(";"), want, "{sql}");
+        }
+    }
+}
+
+/// The subquery uses the outer row only in a condition on the joined table.
+#[test]
+fn joined_rows_depend_on_each_outer_row() {
+    let st = orders(400);
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE w (id INT PRIMARY KEY, o_id INT);
+         INSERT INTO w VALUES (1, 10), (2, 11), (3, NULL), (4, 9999), (5, 10)",
+    );
+    for from in [
+        "c JOIN o ON o.c_id = c.id WHERE o.id = w.o_id",
+        "c JOIN o ON o.c_id = c.id AND o.id = w.o_id",
+        "c, o WHERE o.c_id = c.id AND o.id = w.o_id",
+        "c LEFT JOIN o ON o.c_id = c.id AND o.id = w.o_id WHERE o.id IS NOT NULL",
+    ] {
+        let sql = format!("SELECT w.id, (SELECT max(o.id) FROM {from}) FROM w ORDER BY 1");
+        assert_eq!(q(&mut s, &sql), "1|10;2|11;3|NULL;4|NULL;5|10", "{sql}");
     }
 }

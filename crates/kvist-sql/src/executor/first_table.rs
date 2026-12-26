@@ -36,7 +36,9 @@ impl Session {
             if !has_lateral && (all_inner || condition.is_some()) {
                 let bound = (condition.as_ref())
                     .map(|c| bind_outer_refs(c, &table, Some(qual), &early.outer));
-                let plan = match self.plan_early_scan(&table, qual, bound.as_ref(), params) {
+                let max_cost = self.max_lookup_cost(&table)?;
+                let plan = self.plan_early_scan(&table, qual, bound.as_ref(), params, max_cost);
+                let plan = match plan {
                     Ok(plan) => Some(plan),
                     // A key could not be computed.
                     Err(e) => self.if_retry_may_help(e).map(|()| None)?,
@@ -84,37 +86,44 @@ impl Session {
 
     /// May the scan that failed with `e` work without the condition? Not if the statement was stopped
     /// or has to run again.
-    fn if_retry_may_help(&self, e: SqlError) -> SqlResult<()> {
+    pub(super) fn if_retry_may_help(&self, e: SqlError) -> SqlResult<()> {
         if matches!(e, SqlError::ColumnNotRead { .. } | SqlError::Store(_)) {
             return Err(e);
         }
         self.interrupt.check()
     }
 
+    /// Up to which cost looking up rows of `table` is faster than reading all of it on all cores.
+    pub(super) fn max_lookup_cost(&self, table: &TableSchema) -> SqlResult<u64> {
+        let start = row_prefix(table.id);
+        let end = next_prefix(&start);
+        let few = FEW_PENDING_WRITES;
+        let rows = self.with_view(|v| rough_size(v, Some(&start), end.as_deref(), few))?;
+        Ok((rows / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS))
+    }
+
     /// How to find the rows of `table` that meet `condition`, and whether that is faster than
     /// reading the table on all cores.
-    fn plan_early_scan(
+    pub(super) fn plan_early_scan(
         &self,
         table: &TableSchema,
         qual: &str,
         condition: Option<&Expr>,
         params: &[Value],
+        max_lookup_cost: u64,
     ) -> SqlResult<(ScanPlan, bool)> {
         self.with_view(|view| {
-            let start = row_prefix(table.id);
-            let end = next_prefix(&start);
-            let rows = rough_size(view, Some(&start), end.as_deref(), FEW_PENDING_WRITES)?;
             let planning = Planning {
                 view,
                 env: &RowEnv::empty(params, &self.branch),
                 interrupt: &self.interrupt,
-                max_lookup_cost: (rows / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS),
+                max_lookup_cost,
             };
             let plan = plan_table_scan(&planning, table, Some(qual), condition, &[], None)?;
             let finds_few_rows = match &plan {
                 ScanPlan::PkLookup { .. } | ScanPlan::KeyLookup(_) => true,
                 ScanPlan::IndexScan { .. } => {
-                    estimate_cost(&planning, table, &plan, false)? <= planning.max_lookup_cost
+                    estimate_cost(&planning, table, &plan, false)? <= max_lookup_cost
                 }
                 _ => false,
             };
@@ -123,7 +132,7 @@ impl Session {
     }
 
     /// The table that `tf` names, if it is a plain table as of now, and the qualifier of its columns.
-    fn plain_table<'a>(
+    pub(super) fn plain_table<'a>(
         &self,
         tf: &'a TableFactor,
         ctes: &CteMap,
@@ -162,7 +171,7 @@ impl Session {
     }
 }
 
-fn and(a: Option<Expr>, b: Expr) -> Option<Expr> {
+pub(super) fn and(a: Option<Expr>, b: Expr) -> Option<Expr> {
     Some(match a {
         None => b,
         Some(a) => Expr::Binary {

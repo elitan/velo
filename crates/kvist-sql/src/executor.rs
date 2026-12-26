@@ -64,6 +64,7 @@ mod extensions;
 mod fast;
 mod first_table;
 mod functions;
+mod joined_table;
 mod joins;
 mod levels;
 #[cfg(test)]
@@ -6075,15 +6076,16 @@ impl Session {
             if let Some(early) = early.as_ref().filter(|_| commas > 0) {
                 let mut tables = vec![(names, types, cur_rows)];
                 for join in &sel.joins[..commas] {
-                    tables.push(self.scan_table_factor(
-                        &join.right,
+                    let table = self.scan_joined_table(
+                        &tables,
+                        join,
+                        Some(early),
                         used,
-                        None,
-                        &[],
                         None,
                         params,
                         ctes,
-                    )?);
+                    )?;
+                    tables.push(table);
                 }
                 (names, types, cur_rows) =
                     self.join_commas(tables, early, &mut used_conjuncts, params, ctes)?;
@@ -6105,21 +6107,20 @@ impl Session {
                     .iter()
                     .any(|j| matches!(j.join_type, JoinType::Right | JoinType::Full));
 
-                let (rnames, rtypes, rrows) = if join.join_type == JoinType::Inner
+                let can_filter = join.join_type == JoinType::Inner
                     && !has_later_right_or_full
-                    && join.using.is_empty()
-                    && let Some(fast_r) = self.try_streaming_filtered_scan(
-                        &join.right,
-                        used,
-                        &conjuncts,
-                        &mut used_conjuncts,
-                        params,
-                        ctes,
-                    )? {
-                    fast_r
-                } else {
-                    self.scan_table_factor(&join.right, used, None, &[], None, params, ctes)?
-                };
+                    && join.using.is_empty();
+                let left = [(names, types, cur_rows)];
+                let (rnames, rtypes, rrows) = self.scan_joined_table(
+                    &left,
+                    join,
+                    early.as_ref(),
+                    used,
+                    can_filter.then_some((&conjuncts[..], &mut used_conjuncts[..])),
+                    params,
+                    ctes,
+                )?;
+                [(names, types, cur_rows)] = left;
                 // For comma joins (Cross) and Inner joins with no later RIGHT/FULL join, extract
                 // WHERE equi-join predicates (`a.k = b.k`) into the hash join for O(N+M) speed!
                 let mut extra_keys: Vec<JoinKey> = Vec::new();

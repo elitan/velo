@@ -619,6 +619,29 @@ fn check_pages(db: &KvistDb, state: &str) {
     }
 }
 
+/// Changes the types in the catalog, but no keys.
+fn set_types(db: &KvistDb, numeric: &str, interval: &str) {
+    let view = db.store().read_branch("main").unwrap();
+    let mut batch = WriteBatch::new("main");
+    for (key, raw) in view.scan_prefix(TABLES).unwrap() {
+        let mut table: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        if !["orders", "prices"].contains(&table["name"].as_str().unwrap()) {
+            continue;
+        }
+        table["schema"] = "public".into();
+        for column in table["columns"].as_array_mut().unwrap() {
+            let new = match column["name"].as_str().unwrap() {
+                "total" | "amount" => numeric,
+                "wait" => interval,
+                _ => continue,
+            };
+            column["data_type"] = new.into();
+        }
+        batch.put(key, serde_json::to_vec(&table).unwrap());
+    }
+    db.store().commit(batch).unwrap();
+}
+
 /// Later versions wrote real numbers and intervals into the indexes that the first one made with
 /// floats and text. Such an index is not in the order of its values.
 #[test]
@@ -639,28 +662,6 @@ fn pages_of_tables_with_old_keys_have_the_right_rows() {
             assert_eq!(on(&db, "main", &sql), "");
         }
     };
-    // Changes the types in the catalog, but no keys.
-    let set_types = |numeric: &str, interval: &str| {
-        let view = db.store().read_branch("main").unwrap();
-        let mut batch = WriteBatch::new("main");
-        for (key, raw) in view.scan_prefix(TABLES).unwrap() {
-            let mut table: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-            if !["orders", "prices"].contains(&table["name"].as_str().unwrap()) {
-                continue;
-            }
-            table["schema"] = "public".into();
-            for column in table["columns"].as_array_mut().unwrap() {
-                let new = match column["name"].as_str().unwrap() {
-                    "total" | "amount" => numeric,
-                    "wait" => interval,
-                    _ => continue,
-                };
-                column["data_type"] = new.into();
-            }
-            batch.put(key, serde_json::to_vec(&table).unwrap());
-        }
-        db.store().commit(batch).unwrap();
-    };
     check_pages(&db, "as it was");
     fill(1, "text");
     check_pages(&db, "with more old keys");
@@ -672,11 +673,11 @@ fn pages_of_tables_with_old_keys_have_the_right_rows() {
         assert_eq!(on(&db, "main", sql), "");
     }
     check_pages(&db, "with more indexes");
-    set_types("Numeric", "Interval");
+    set_types(&db, "Numeric", "Interval");
     check_pages(&db, "with old keys of another type");
     fill(61, "interval");
     check_pages(&db, "with old and new keys");
-    set_types("Float8", "Text");
+    set_types(&db, "Float8", "Text");
     check_pages(&db, "with old and new keys, as the old type");
     for sql in [
         "ALTER TABLE orders ALTER COLUMN total TYPE NUMERIC(10,2)",
@@ -686,6 +687,119 @@ fn pages_of_tables_with_old_keys_have_the_right_rows() {
         assert_eq!(on(&db, "main", sql), "");
     }
     check_pages(&db, "with new keys");
+}
+
+/// Joins find the same rows by key as they do by reading all tables. Returns how many of the queries
+/// read by key.
+fn check_joins(db: &KvistDb, state: &str) -> usize {
+    let mut by_key = 0;
+    for (from, filters) in [
+        (
+            "prices a JOIN orders b ON b.total = a.amount",
+            &[
+                "a.label = 'p6'",
+                "a.label IN ('p6', 'p66', 'q')",
+                "a.label = 'low'",
+            ][..],
+        ),
+        (
+            "prices a LEFT JOIN orders b ON b.total = a.amount",
+            &["a.label = 'p6'", "a.label = 'p66'", "a.label = 'neg'"],
+        ),
+        (
+            "orders a JOIN prices b ON b.amount = a.total",
+            &["a.id = 9", "a.id = 69", "a.id IN (9, 69)", "a.user_id = 1"],
+        ),
+        (
+            "orders a LEFT JOIN prices b ON b.amount = a.total",
+            &["a.id = 9", "a.id = 69"],
+        ),
+        (
+            "orders a JOIN orders b ON b.wait = a.wait",
+            &["a.id = 9", "a.id = 69", "a.id = 1"],
+        ),
+        (
+            "orders a, orders b",
+            &["b.user_id = a.user_id AND b.total = a.total AND a.id IN (9, 69)"],
+        ),
+        (
+            "users a JOIN orders b ON b.user_id = a.id",
+            &[
+                "b.total = 4.5",
+                "b.total IN (4.5, 9)",
+                "b.wait = '2 hours' AND a.id = 1",
+                "b.total = 4.5 AND a.id = 2",
+            ],
+        ),
+        ("users a JOIN prices b ON b.amount = 4.5", &["a.id = 1"]),
+    ] {
+        let (right, right_key) = match from.contains("prices b") {
+            true => ("prices", "b.amount"),
+            false => ("orders", "b.id"),
+        };
+        for filter in filters {
+            let sql = format!("SELECT count(*), count({right_key}) FROM {from} WHERE {filter}");
+            // Tables are read as a whole if the query uses `ctid`.
+            let all = on(db, "main", &format!("{sql} AND a.ctid IS NOT NULL"));
+            assert_eq!(on(db, "main", &sql), all, "{state}: {sql}");
+            assert!(!all.starts_with("ERROR"), "{state}: {sql}: {all}");
+            let tracked = format!(
+                "BEGIN; SET LOCAL kvist.track_reads = on; {sql};
+                 SELECT kvist_register_read_set('q'); COMMIT"
+            );
+            let results = db.execute(&tracked).unwrap();
+            let reads: serde_json::Value =
+                serde_json::from_str(&results[3].rows[0][0].to_string()).unwrap();
+            // Left out if there are none.
+            let scans = reads["full_table_scans"].as_array();
+            by_key += usize::from(scans.is_none_or(|s| !s.contains(&right.into())));
+        }
+    }
+    by_key
+}
+
+/// Joins must not look up only one of the keys that equal values have.
+#[test]
+fn joins_of_tables_with_old_keys_have_the_right_rows() {
+    let (_dir, db) = old_database();
+    let fill = |from: u32, wait: &str| {
+        for sql in [
+            format!(
+                "INSERT INTO orders (user_id, total, wait)
+                 SELECT 2 + i % 2, i % 60 * 0.75, ((i % 30) || ' hours')::{wait}
+                 FROM generate_series({from}, {from} + 59) i"
+            ),
+            // Keys are unique, so the later ones are for other amounts.
+            format!(
+                "INSERT INTO prices SELECT i % 60 * 0.75 + ({from} / 60) * 22.5, 'p' || i
+                 FROM generate_series({from}, {from} + 29) i ON CONFLICT DO NOTHING"
+            ),
+        ] {
+            assert_eq!(on(&db, "main", &sql), "");
+        }
+    };
+    for sql in [
+        "CREATE INDEX orders_wait ON orders (wait)",
+        "CREATE INDEX orders_user_total ON orders (user_id, total)",
+    ] {
+        assert_eq!(on(&db, "main", sql), "");
+    }
+    fill(1, "text");
+    assert!(check_joins(&db, "old keys") > 8);
+    set_types(&db, "Numeric", "Interval");
+    check_joins(&db, "old keys of another type");
+    fill(61, "interval");
+    check_joins(&db, "old and new keys");
+    set_types(&db, "Float8", "Text");
+    check_joins(&db, "old and new keys, as the old type");
+    for sql in [
+        "ALTER TABLE orders ALTER COLUMN total TYPE NUMERIC(10,2)",
+        "ALTER TABLE orders ALTER COLUMN wait TYPE INTERVAL USING wait::interval",
+        "ALTER TABLE prices ALTER COLUMN amount TYPE NUMERIC",
+    ] {
+        assert_eq!(on(&db, "main", sql), "");
+    }
+    assert!(check_joins(&db, "new keys") > 8);
 }
 
 /// The first release did not round what it stored in `REAL` columns.
