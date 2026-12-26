@@ -135,7 +135,7 @@ async fn whatever_waits_can_be_cancelled() {
     let lock = "SELECT pg_advisory_lock(5)";
     assert_eq!(cancel_until(&c, c.batch_execute(lock)).await, "57014");
     let copy = async {
-        let mut sink = Box::pin(c.copy_in::<_, Bytes>("COPY t FROM STDIN").await?);
+        let mut sink = std::pin::pin!(c.copy_in::<_, Bytes>("COPY t FROM STDIN").await?);
         sink.send(Bytes::from_static(b"3\t3\n")).await?;
         // The server does not wait for more once it is cancelled.
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -170,7 +170,7 @@ async fn timeouts_apply_to_prepared_statements_and_copies() {
         .unwrap();
     assert_eq!(code(c.execute(&update, &[&5, &1])).await, "57014");
     let copy = async {
-        let mut sink = Box::pin(c.copy_in::<_, Bytes>("COPY t FROM STDIN").await?);
+        let mut sink = std::pin::pin!(c.copy_in::<_, Bytes>("COPY t FROM STDIN").await?);
         tokio::time::sleep(Duration::from_millis(300)).await;
         sink.as_mut().finish().await
     };
