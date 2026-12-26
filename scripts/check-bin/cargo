@@ -7,6 +7,13 @@ export PATH="${PATH//"$here:"/}"
 
 [[ "${1:-}" == test ]] || exec cargo "$@"
 
+# `just ci-checks`: other CI jobs run the tests. They use nextest, which has no doc tests, so
+# those run here. northstack leaves out `--lib` when there are any.
+if [[ -n "${KVIST_SKIP_TESTS:-}" ]]; then
+  [[ " $* " != *" --lib "* ]] || exit 0
+  set -- test -q --workspace --doc
+fi
+
 if cargo "$@" >"$KVIST_TEST_LOG" 2>&1; then
   rm -f "$KVIST_TEST_LOG"
 else

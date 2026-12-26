@@ -21,6 +21,17 @@ ci *args:
     @scripts/check.sh --ci {{args}}
     @just test-sdk
 
+# The CI workflow runs the parts of `just ci` as parallel jobs: `ci-checks`, `ci-tests storage`,
+# `ci-tests rest` and `test-sdk`.
+
+# `just ci` without the Rust tests (it does run doc tests) and `test-sdk`.
+ci-checks:
+    @KVIST_SKIP_TESTS=1 scripts/check.sh --ci
+
+# A part of the Rust tests: `storage` or `rest`. Needs cargo-nextest.
+ci-tests part:
+    @scripts/ci-tests.sh {{part}}
+
 # Start local dev environment (api on :3000, proxy on KVIST_PROXY_PORT, Vite on :5173).
 dev *args:
     @{{ns}} dev {{args}}
