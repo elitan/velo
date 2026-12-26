@@ -1589,18 +1589,25 @@ pub fn collect_reachable_pages(
         if pid == 0 || !reachable.insert(pid) {
             continue;
         }
-        let page = cache.get(io, pid)?;
-        let n = page.entry_count();
-        match page.kind() {
-            PageKind::Leaf => todo.extend((0..n).filter_map(|i| match page.leaf_entry(i).1 {
-                LeafValueRef::Overflow { first_page, .. } => Some(first_page),
-                LeafValueRef::Inline(_) => None,
-            })),
-            PageKind::Internal => todo.extend((0..=n).map(|i| page.internal_child_at(i))),
-            PageKind::Overflow | PageKind::Meta => todo.push(page.extra()),
-        }
+        linked_pages(&*cache.get(io, pid)?, |p| todo.push(p));
     }
     Ok(())
+}
+
+/// Call `f` for every page that `page` refers to, and maybe for 0, which is none.
+pub(crate) fn linked_pages(page: &Page, mut f: impl FnMut(PageId)) {
+    let n = page.entry_count();
+    match page.kind() {
+        PageKind::Leaf => {
+            for i in 0..n {
+                if let LeafValueRef::Overflow { first_page, .. } = page.leaf_entry(i).1 {
+                    f(first_page);
+                }
+            }
+        }
+        PageKind::Internal => (0..=n).for_each(|i| f(page.internal_child_at(i))),
+        PageKind::Overflow | PageKind::Meta => f(page.extra()),
+    }
 }
 
 /// Check every rule that the tree rooted at `root` must follow, and return the pages it uses.

@@ -20,6 +20,7 @@ use crate::cache::{FxHashMap, PageCache};
 use crate::dag::{BranchInfo, CommitId, CommitNode, DagState, MergeStrategy, SnapshotInfo};
 use crate::error::{Result, StoreError};
 use crate::flush::Flusher;
+use crate::gc::{GcState, PageRefs, Pages, Prune, Pruned};
 use crate::io::{Clock, DirLock, OsFileIo, StorageIo, SystemClock, sync_dir};
 use crate::locks::{AdvisoryKey, LockKey, LockTable, RowLockFuture, RowLockGuard};
 use crate::page::{PAGE_SIZE, Page, PageId, PageKind};
@@ -171,7 +172,7 @@ pub struct CheckpointReader<'a> {
     /// All pages in use were checked, so a damaged one is unused.
     damage_is_unused: Cell<bool>,
     /// While held, no page of the checkpoint is reused.
-    _no_gc: RwLockReadGuard<'a, ()>,
+    _no_gc: RwLockReadGuard<'a, GcState>,
 }
 
 impl CheckpointReader<'_> {
@@ -234,9 +235,15 @@ struct WriteState {
     superblock: Superblock,
     wal: Wal,
     next_tx_id: u64,
-    current_meta_page: PageId,
     /// Kept here, and not in `DagState`, while the store is open.
     free_pages: Vec<PageId>,
+    /// The metadata of the last checkpoint.
+    meta_pages: Vec<PageId>,
+    /// Metadata of earlier checkpoints, which someone may still be reading.
+    old_meta: Vec<PageId>,
+    /// Metadata that nobody reads any more. Added to `free_pages` by the next checkpoint, and not
+    /// earlier: after a crash, a page that is not on the list on disk must not have other content.
+    freed_meta: Vec<PageId>,
 }
 
 /// Callback invoked in nanoseconds whenever a new `CommitId` lands on a branch.
@@ -439,7 +446,7 @@ struct StoreShared {
     /// Point reads in progress that are not in `pinned_readers`.
     point_reads: PointReads,
     /// Taken for writing by GC. Taken before `write_state`.
-    gc_lock: RwLock<()>,
+    gc_lock: RwLock<GcState>,
     /// [`StoreConfig::history_retention`] in milliseconds; `u64::MAX` keeps everything.
     history_retention_ms: AtomicU64,
     /// Serialized write/checkpoint coordinator.
@@ -928,7 +935,10 @@ impl StoreShared {
         let tx_id = ws.next_tx_id;
         ws.next_tx_id += 1;
 
-        let (dag_bytes, meta_page) = {
+        let (dag_len, meta_page, meta_pages) = {
+            // In front, so that the metadata only gets these if there is nothing else.
+            let has_freed = !ws.freed_meta.is_empty();
+            ws.free_pages.splice(0..0, ws.freed_meta.drain(..));
             let mut dag = self.dag.write();
             let rowid_seq = self.implicit_rowid_seq.load(Ordering::Acquire);
             dag.next_implicit_rowid = dag.next_implicit_rowid.max(rowid_seq);
@@ -954,9 +964,13 @@ impl StoreShared {
                 tx_id,
             );
             let mp = alloc.write_meta_blob(&bytes);
+            let meta_pages: Vec<PageId> = alloc.owned_in_tx.iter().copied().collect();
             debug_assert!(reserved.is_empty());
             std::mem::swap(&mut dag.free_pages, &mut ws.free_pages);
-            (bytes, mp)
+            if has_freed {
+                sort_free_pages(&mut ws.free_pages);
+            }
+            (bytes.len() as u64, mp, meta_pages)
         };
 
         // 1. Flush and sync all dirty CoW data + meta pages to data file (readers continue uninterrupted!).
@@ -967,7 +981,7 @@ impl StoreShared {
         let mut next_sb = ws.superblock.clone();
         next_sb.generation += 1;
         next_sb.dag_meta_page = meta_page;
-        next_sb.dag_meta_len = dag_bytes.len() as u64;
+        next_sb.dag_meta_len = dag_len;
         next_sb.wal_checkpoint_lsn = ws.wal.current_lsn();
         next_sb.write_to(&*self.data_io)?;
         self.data_io.sync()?;
@@ -977,10 +991,21 @@ impl StoreShared {
         self.data_io.sync()?;
 
         ws.superblock = next_sb;
-        ws.current_meta_page = meta_page;
+        let old = std::mem::replace(&mut ws.meta_pages, meta_pages);
+        ws.old_meta.extend(old);
 
         // 4. Start the WAL over now that all records up to `wal_checkpoint_lsn` are durable in data file.
         self.flusher.reset(&mut ws.wal)
+    }
+
+    /// Wait until all records that are in the WAL by now are on disk.
+    fn sync_wal(&self) -> Result<()> {
+        if !self.config.sync_wal_on_commit {
+            // Trying again could succeed without writing what got lost the first time.
+            self.poison_on_err(self.wal_io.sync())?;
+        }
+        let res = self.flusher.wait_for_all();
+        res.map_err(|e| StoreError::Io(std::io::Error::other(e)))
     }
 
     fn maybe_auto_checkpoint(&self, ws: &mut WriteState) -> Result<bool> {
@@ -993,54 +1018,80 @@ impl StoreShared {
         Ok(false)
     }
 
-    /// Drop commits with `prune` and make every page nothing refers to any more reusable.
+    /// Forget commits and make every page nothing refers to any more reusable.
     ///
-    /// The expensive part, walking all live trees, runs without blocking readers or writers: pages
-    /// are immutable, and writers only use pages that were free or unallocated when we started,
-    /// which are never candidates.
-    fn collect_garbage(
-        &self,
-        prune: impl FnOnce(&mut DagState, &[CommitId]) -> usize,
-    ) -> Result<VacuumReport> {
-        let _gc = self.gc_lock.write();
+    /// Only dropping a commit can make pages unused: a commit keeps all of its pages, and whatever
+    /// a transaction did not need went back to the free list right away. So there is nothing to
+    /// look for if no commit was dropped since the last time.
+    ///
+    /// Otherwise this reads the pages of new commits and those that become unused, or all pages in
+    /// use the first time. That runs without blocking readers or writers: pages are immutable, and
+    /// writers only use pages that were free or unallocated when we started, which are never
+    /// candidates.
+    fn collect_garbage(&self, prune: Prune) -> Result<VacuumReport> {
+        let mut gc = self.gc_lock.write();
+        // If anything goes wrong, the next GC looks at everything.
+        let known_refs = gc.refs.take();
 
-        let (roots, meta, free, boundary, commits_removed) = {
-            let ws = self.write_state.lock();
+        let (kept, dropped, not_in_trees, end, next_commit) = {
+            let mut ws = self.write_state.lock();
             self.check_writable()?;
             let mut dag = self.dag.write();
-            let pinned: Vec<CommitId> = self.pinned_readers.lock().keys().copied().collect();
-            let removed = prune(&mut dag, &pinned);
-            let roots: Vec<PageId> = dag.commits.values().map(|c| c.root_page).collect();
-            let free: HashSet<PageId> = ws.free_pages.iter().copied().collect();
-            let boundary = ws.superblock.next_page_id;
-            (roots, ws.current_meta_page, free, boundary, removed)
+            let dropped = self.prune_commits(&mut gc, ws.wal.current_lsn(), &mut dag, prune);
+            if dropped.is_empty() && known_refs.is_some() {
+                gc.refs = known_refs;
+                drop(dag);
+                let report = VacuumReport {
+                    commits_removed: 0,
+                    pages_freed: self.release_old_meta(&mut ws),
+                    pages_truncated: self.shrink_data_file(&mut ws)?,
+                };
+                let lsn = ws.wal.current_lsn();
+                drop(ws);
+                // Like after a checkpoint, everything is durable once GC is done.
+                if gc.durable_lsn != lsn {
+                    self.sync_wal()?;
+                    gc.durable_lsn = lsn;
+                }
+                return Ok(report);
+            }
+            let lists = [&ws.free_pages, &ws.freed_meta, &ws.old_meta, &ws.meta_pages];
+            let not_in_trees: Vec<PageId> = lists.into_iter().flatten().copied().collect();
+            (
+                roots(&dag),
+                dropped,
+                not_in_trees,
+                ws.superblock.next_page_id,
+                dag.next_commit_id,
+            )
         };
 
-        let mut reachable: HashSet<PageId> = HashSet::new();
-        for r in roots {
-            collect_reachable_pages(&*self.data_io, &self.cache, r, &mut reachable)?;
+        let pages = Pages {
+            io: &*self.data_io,
+            cache: &self.cache,
+        };
+        let refs =
+            known_refs.and_then(|refs| refs.update(pages, gc.counted_until, &kept, &dropped, end));
+        let refs = match refs {
+            Some(refs) => refs,
+            None => PageRefs::of_all(pages, &kept, end)?,
+        };
+        let mut is_candidate = vec![true; end as usize];
+        for pid in not_in_trees {
+            if let Some(is_candidate) = is_candidate.get_mut(pid as usize) {
+                *is_candidate = false;
+            }
         }
-        if let Some(&page_id) = reachable.iter().find(|&&pid| pid >= boundary) {
-            return Err(StoreError::CorruptPage {
-                page_id,
-                reason: "a page in use was never allocated".into(),
-            });
-        }
-        // Includes the metadata at `meta`: there is a new checkpoint before these pages are freed.
-        let garbage: Vec<PageId> = (FIRST_DATA_PAGE..boundary)
-            .filter(|pid| !free.contains(pid) && !reachable.contains(pid))
+        let garbage: Vec<PageId> = (FIRST_DATA_PAGE..end)
+            .filter(|&pid| is_candidate[pid as usize] && !refs.is_used(pid))
             .collect();
 
         let mut ws = self.write_state.lock();
-        // Written while we were busy, so not part of `garbage`.
-        let mut old_meta: Vec<PageId> = Some(ws.current_meta_page)
-            .filter(|&newer| newer != meta)
-            .into_iter()
-            .collect();
         // Only a damaged list has pages that were in use before we started.
-        ws.free_pages.retain(|pid| !reachable.contains(pid));
+        ws.free_pages.retain(|&pid| !refs.is_used(pid));
         // Checkpoint BEFORE adding `garbage` into `free_pages` so dual-superblock atomicity holds!
         self.checkpoint_locked(&mut ws)?;
+        let pages_freed = garbage.len() + self.release_old_meta(&mut ws);
         if !garbage.is_empty() {
             // No branch can move while we hold `write_state`, so point reads that start now only
             // see live pages. Wait for the ones that started earlier.
@@ -1050,47 +1101,96 @@ impl StoreShared {
             }
             self.cache.bump_gc_epoch();
             ws.free_pages.extend(&garbage);
-            // Pages are taken from the end. Reuse the first ones in the file, so that the end of
-            // the file becomes unused over time.
-            ws.free_pages.sort_unstable_by(|a, b| b.cmp(a));
-            old_meta.push(ws.current_meta_page);
+            sort_free_pages(&mut ws.free_pages);
             self.checkpoint_locked(&mut ws)?;
+            self.release_old_meta(&mut ws);
         }
-        let pages_truncated = self.shrink_data_file(&mut ws, &old_meta)?;
+        let pages_truncated = self.shrink_data_file(&mut ws)?;
+        gc.refs = Some(refs);
+        gc.counted_until = next_commit;
         Ok(VacuumReport {
-            commits_removed,
-            pages_freed: garbage.len(),
+            commits_removed: dropped.len(),
+            pages_freed,
             pages_truncated,
         })
     }
 
-    /// Cut unused pages off the end of the data file. Returns how many.
-    ///
-    /// Call this right after a checkpoint, without letting go of `write_state`. `old_meta` are
-    /// the metadata of earlier checkpoints: nothing refers to them any more, but they are not on
-    /// the free list yet.
-    fn shrink_data_file(&self, ws: &mut WriteState, old_meta: &[PageId]) -> Result<usize> {
-        let mut retired = HashSet::new();
-        for &root in old_meta.iter().filter(|&&p| p != ws.current_meta_page) {
-            collect_reachable_pages(&*self.data_io, &self.cache, root, &mut retired)?;
-        }
-        let mut free = ws.free_pages.clone();
-        free.extend(&retired);
-        free.sort_unstable_by(|a, b| b.cmp(a));
-        free.dedup();
-        let end = ws.superblock.next_page_id;
-        let unused = (free.iter().zip((0..end).rev()))
-            .take_while(|(free, last)| *free == last)
-            .count();
-        if unused > 0 {
-            for &pid in &retired {
-                self.cache.remove(pid);
+    /// Returns the ids and roots of the commits that were dropped. `lsn` is the last change.
+    fn prune_commits(
+        &self,
+        gc: &mut GcState,
+        lsn: u64,
+        dag: &mut DagState,
+        prune: Prune,
+    ) -> Vec<(u64, PageId)> {
+        let pinned: Vec<CommitId> = {
+            let pins = self.pinned_readers.lock();
+            if gc.can_skip(prune, lsn, &pins) {
+                return Vec::new();
             }
-            free.drain(..unused);
-            ws.free_pages = free;
+            pins.keys().copied().collect()
+        };
+        let mut dropped = roots(dag);
+        let mut next_expiry_ms = u64::MAX;
+        match prune {
+            Prune::Nothing => {}
+            Prune::Unreachable => {
+                let live = dag.reachable_commits(&pinned);
+                dag.commits.retain(|id, _| live.contains(&CommitId(*id)));
+            }
+            Prune::Before(cutoff) => {
+                dag.prune_history(cutoff, &pinned);
+                let times = dag.commits.values().map(|c| c.timestamp_ms);
+                next_expiry_ms = times.filter(|&t| t >= cutoff).min().unwrap_or(u64::MAX);
+            }
+        }
+        dropped.retain(|(id, _)| !dag.commits.contains_key(id));
+        gc.pruned = Some(Pruned {
+            how: prune,
+            lsn,
+            pinned,
+            next_expiry_ms,
+        });
+        dropped
+    }
+
+    /// Free the metadata of earlier checkpoints, except for the last one. Returns how many pages.
+    ///
+    /// Only for GC: nobody may be reading an earlier checkpoint. The pages are used again after
+    /// the next checkpoint. Until then, the free list on disk does not have them.
+    fn release_old_meta(&self, ws: &mut WriteState) -> usize {
+        for &pid in &ws.old_meta {
+            self.cache.remove(pid);
+        }
+        let released = ws.old_meta.len();
+        ws.freed_meta.append(&mut ws.old_meta);
+        released
+    }
+
+    /// Cut unused pages off the end of the data file. Returns by how many it got smaller.
+    ///
+    /// Only for GC, right after [`Self::release_old_meta`].
+    fn shrink_data_file(&self, ws: &mut WriteState) -> Result<usize> {
+        let before = ws.superblock.next_page_id;
+        // The metadata moves with each checkpoint. That can leave more unused pages at the end, but
+        // not for long: it goes to the first free pages.
+        loop {
+            let end = ws.superblock.next_page_id;
+            let last = end - 1;
+            if !ws.free_pages.contains(&last) && !ws.freed_meta.contains(&last) {
+                break;
+            }
+            ws.free_pages.append(&mut ws.freed_meta);
+            sort_free_pages(&mut ws.free_pages);
+            ws.free_pages.dedup();
+            let unused = (ws.free_pages.iter().zip((0..end).rev()))
+                .take_while(|(free, last)| *free == last)
+                .count();
+            ws.free_pages.drain(..unused);
             ws.superblock.next_page_id = end - unused as u64;
             // The superblocks must be durable before the file shrinks.
             self.checkpoint_locked(ws)?;
+            self.release_old_meta(ws);
         }
         // Also longer if we crashed right here the last time.
         let len = ws.superblock.next_page_id * PAGE_SIZE as u64;
@@ -1099,8 +1199,22 @@ impl StoreShared {
             let res = (self.data_io.truncate(len)).and_then(|()| self.data_io.sync());
             self.poison_on_err(res)?;
         }
-        Ok(unused)
+        Ok(before.saturating_sub(ws.superblock.next_page_id) as usize)
     }
+}
+
+/// The ids and root pages of all commits.
+fn roots(dag: &DagState) -> Vec<(u64, PageId)> {
+    dag.commits
+        .iter()
+        .map(|(&id, c)| (id, c.root_page))
+        .collect()
+}
+
+/// Pages are taken from the end. Reuse the first ones in the file, so that the end of the file
+/// becomes unused over time.
+fn sort_free_pages(free: &mut [PageId]) {
+    free.sort_by(|a, b| b.cmp(a));
 }
 
 /// Resolves once a commit is durable. Its writes are already visible to everyone.
@@ -1608,6 +1722,7 @@ impl KvistStore {
         let mut unusable = HashSet::new();
         collect_reachable_pages(&*data_io, &cache, current_meta_page, &mut unusable)?;
         let allocated = FIRST_DATA_PAGE..superblock.next_page_id;
+        let meta_pages = unusable.iter().copied().collect();
         dag.free_pages
             .retain(|pid| allocated.contains(pid) && unusable.insert(*pid));
 
@@ -1621,7 +1736,9 @@ impl KvistStore {
             // Set after replaying it.
             wal: Wal::new(ckpt_lsn + 1, 0),
             next_tx_id: 1,
-            current_meta_page,
+            meta_pages,
+            old_meta: Vec::new(),
+            freed_meta: Vec::new(),
         };
 
         let init_main_root = dag
@@ -1644,7 +1761,7 @@ impl KvistStore {
             dag: RwLock::new(dag),
             pinned_readers: Mutex::default(),
             point_reads: PointReads(Default::default()),
-            gc_lock: RwLock::new(()),
+            gc_lock: RwLock::default(),
             write_state: Mutex::new(ws),
             catalog_version: AtomicU64::new(1),
             main_root_page: AtomicU64::new(init_main_root),
@@ -2737,11 +2854,7 @@ impl KvistStore {
     pub fn wait_durable(&self) -> Result<()> {
         // A writer holds this until its commit is in the log.
         drop(self.shared.write_state.lock());
-        if !self.shared.config.sync_wal_on_commit {
-            self.shared.wal_io.sync()?;
-        }
-        let res = self.shared.flusher.wait_for_all();
-        res.map_err(|e| StoreError::Io(std::io::Error::other(e)))
+        self.shared.sync_wal()
     }
 
     pub fn checkpoint(&self) -> Result<()> {
@@ -2750,14 +2863,12 @@ impl KvistStore {
     }
 
     pub fn gc_pages(&self, prune_unreachable_commits: bool) -> Result<usize> {
-        let report = self.shared.collect_garbage(|dag, pinned| {
-            let before = dag.commits.len();
-            if prune_unreachable_commits {
-                let live = dag.reachable_commits(pinned);
-                dag.commits.retain(|id, _| live.contains(&CommitId(*id)));
-            }
-            before - dag.commits.len()
-        })?;
+        let prune = if prune_unreachable_commits {
+            Prune::Unreachable
+        } else {
+            Prune::Nothing
+        };
+        let report = self.shared.collect_garbage(prune)?;
         Ok(report.pages_freed)
     }
 
@@ -2771,12 +2882,9 @@ impl KvistStore {
     /// Drop history older than the configured retention and make its pages reusable.
     pub fn vacuum(&self) -> Result<VacuumReport> {
         let keep_ms = self.shared.history_retention_ms.load(Ordering::Relaxed);
-        self.shared.collect_garbage(|dag, pinned| {
-            if keep_ms == u64::MAX {
-                return 0;
-            }
-            let cutoff = self.shared.clock.now_ms().saturating_sub(keep_ms);
-            dag.prune_history(cutoff, pinned)
+        self.shared.collect_garbage(match keep_ms {
+            u64::MAX => Prune::Nothing,
+            keep_ms => Prune::Before(self.shared.clock.now_ms().saturating_sub(keep_ms)),
         })
     }
 
@@ -2784,7 +2892,11 @@ impl KvistStore {
     pub fn read_checkpoint(&self) -> Result<CheckpointReader<'_>> {
         let no_gc = self.shared.gc_lock.read();
         let mut ws = self.shared.write_state.lock();
-        if self.shared.cache.dirty_count() > 0 || ws.wal.write_offset() > 0 {
+        // Later checkpoints make `freed_meta` reusable, so the free list of this one must have it.
+        if self.shared.cache.dirty_count() > 0
+            || ws.wal.write_offset() > 0
+            || !ws.freed_meta.is_empty()
+        {
             self.shared.checkpoint_locked(&mut ws)?;
         }
         let branch_heads = self
@@ -2813,7 +2925,7 @@ impl KvistStore {
         let dag = shared.dag.read();
         let (io, cache) = (&*shared.data_io, &shared.cache);
         let mut live = HashSet::new();
-        collect_reachable_pages(io, cache, ws.current_meta_page, &mut live)?;
+        collect_reachable_pages(io, cache, ws.superblock.dag_meta_page, &mut live)?;
         let roots: HashSet<PageId> = dag.commits.values().map(|c| c.root_page).collect();
         for root in roots {
             live.extend(btree_verify(io, cache, root)?);
@@ -2825,7 +2937,7 @@ impl KvistStore {
             })
         };
         let mut free = HashSet::new();
-        for &pid in &ws.free_pages {
+        for &pid in ws.free_pages.iter().chain(&ws.freed_meta) {
             if live.contains(&pid) {
                 return bad(pid, "a page in use is on the free list");
             }
@@ -2860,7 +2972,7 @@ impl KvistStore {
                 ws.superblock.generation,
                 ws.wal.write_offset(),
                 ws.wal.current_lsn(),
-                ws.free_pages.len(),
+                ws.free_pages.len() + ws.freed_meta.len(),
             )
         };
         let (branches, snapshots, commits) = {

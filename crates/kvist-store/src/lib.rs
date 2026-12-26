@@ -16,6 +16,7 @@ pub mod dag;
 pub mod dst;
 pub mod error;
 mod flush;
+mod gc;
 pub mod io;
 mod locks;
 pub mod page;
