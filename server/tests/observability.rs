@@ -199,7 +199,8 @@ async fn telemetry_is_real_and_follows_the_branch() {
     assert!(s.client_addr.unwrap().starts_with("127.0.0.1:"));
 
     let metrics: MetricsOutput = srv.call("observability.metrics", dev.input()).await;
-    assert_eq!(metrics.commit_count, commits + 2);
+    // The script that fills the table is one transaction.
+    assert_eq!(metrics.commit_count, commits + 1);
     assert_eq!((metrics.active_backends, metrics.idle_backends), (0, 1));
     assert_eq!((metrics.tup_inserted, metrics.tup_deleted), (2000, 1));
     assert_eq!((metrics.xact_rollback, metrics.errors), (2, 1));

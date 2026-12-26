@@ -81,20 +81,28 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
   }
 
   handleRawMessage(raw: string | Uint8Array): Promise<void> {
-    this.opQueue = this.opQueue.then(() => this.processRawMessage(raw));
+    this.opQueue = this.opQueue
+      .catch(() => {})
+      .then(() => this.processRawMessage(raw))
+      .catch(() => {});
     return this.opQueue;
   }
 
   private async processRawMessage(raw: string | Uint8Array): Promise<void> {
     if (this.closed) return;
     const text = typeof raw === "string" ? raw : Buffer.from(raw).toString("utf8");
-    let msg: ClientToServerMessage;
+    let parsed: unknown;
     try {
-      msg = JSON.parse(text) as ClientToServerMessage;
+      parsed = JSON.parse(text);
     } catch {
       this.send({ type: "error", message: "Invalid JSON message" });
       return;
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      this.send({ type: "error", message: "Invalid JSON message" });
+      return;
+    }
+    const msg = parsed as ClientToServerMessage;
 
     try {
       switch (msg.type) {
@@ -276,11 +284,13 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
 
   close(): Promise<void> {
     this.closed = true;
-    this.opQueue = this.opQueue.then(async () => {
-      const all = [...this.subs.values()];
-      this.subs.clear();
-      await Promise.all(all.map((s) => s.unsubscribe()));
-    });
+    this.opQueue = this.opQueue
+      .catch(() => {})
+      .then(async () => {
+        const all = [...this.subs.values()];
+        this.subs.clear();
+        await Promise.all(all.map((s) => s.unsubscribe()));
+      });
     return this.opQueue;
   }
 }

@@ -691,6 +691,19 @@ impl Tracker {
         }
     }
 
+    /// The end of a transaction that the client did not start itself, around several statements.
+    pub fn transaction_ended(&self, committed: bool) {
+        if let Some(t) = &self.0 {
+            let counters = &t.session.counters;
+            let counter = if committed {
+                &counters.commits
+            } else {
+                &counters.rollbacks
+            };
+            counter.fetch_add(1, Relaxed);
+        }
+    }
+
     /// The client may send its next query.
     pub fn ready(&self, session: &Session) {
         let Some(t) = &self.0 else { return };

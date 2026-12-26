@@ -229,6 +229,10 @@ impl BranchPasswords {
                 match std::fs::hard_link(&tmp, &path) {
                     Ok(()) => {
                         let _ = std::fs::remove_file(&tmp);
+                        #[cfg(unix)]
+                        if let Ok(dir) = std::fs::File::open(data_dir) {
+                            let _ = dir.sync_all();
+                        }
                         s
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -378,11 +382,14 @@ pub struct AdminServer {
 /// Claim `data_dir` for this process, or fail if another server is using it. Call this before
 /// opening the store and keep the result: the lock ends when it is dropped or the process exits.
 pub fn lock_data_dir(data_dir: &Path) -> std::io::Result<File> {
-    // Other users must not read the data files, which would get around branch passwords.
+    // Other users must not read the data files or connect to the socket, which would get around
+    // branch passwords. Explicitly tighten existing directories as well (DirBuilder::mode only
+    // applies when creating a new directory).
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(data_dir)?;
+    std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))?;
     for name in ["kvist.data", "kvist.wal"] {
         // Created by an older version.
         let path = data_dir.join(name);

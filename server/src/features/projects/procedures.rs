@@ -197,6 +197,15 @@ pub async fn create_project_inner(
     ))
     .map_err(map_kvist_err)?;
 
+    let existing = sqlx::query_scalar!(r#"SELECT id FROM projects WHERE slug = $1"#, slug)
+        .fetch_optional(&state.db)
+        .await?;
+    if existing.is_some() {
+        return Err(RpcError::conflict(format!(
+            "project slug '{slug}' already exists"
+        )));
+    }
+
     let project_id = Uuid::now_v7();
     let root_branch_id = Uuid::now_v7();
 
@@ -250,44 +259,56 @@ pub async fn create_project_inner(
     let strategy = BranchCloneStrategy::CleanSnapshot;
     let port_i64 = i64::from(port);
 
-    let mut tx = northstack::db::begin(&state.db).await?;
-    let project = sqlx::query_as!(
-        Project,
-        r#"INSERT INTO projects (id, slug, name, pg_version, default_database, warm_pool_enabled, auto_scale_to_zero, wal_level, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, false, false, $6, $7, $7)
-           RETURNING *"#,
-        project_id,
-        slug,
-        name,
-        pg_version,
-        default_db,
-        wal_level,
-        now
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+    let persist_res: Result<(Project, Branch), sqlx::Error> = async {
+        let mut tx = northstack::db::begin(&state.db).await?;
+        let project = sqlx::query_as!(
+            Project,
+            r#"INSERT INTO projects (id, slug, name, pg_version, default_database, warm_pool_enabled, auto_scale_to_zero, wal_level, created_at, updated_at)
+               VALUES ($1, $2, $3, $4, $5, false, false, $6, $7, $7)
+               RETURNING *"#,
+            project_id,
+            slug,
+            name,
+            pg_version,
+            default_db,
+            wal_level,
+            now
+        )
+        .fetch_one(&mut *tx)
+        .await?;
 
-    let root_branch = sqlx::query_as!(
-        Branch,
-        r#"INSERT INTO branches
-           (id, project_id, parent_branch_id, slug, name, is_root, protected, slot_id, status, clone_strategy,
-            backend_port, last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,
-            expires_at, last_active_at, created_at, updated_at, durable, store_branch_id)
-           VALUES ($1, $2, NULL, 'main', 'main', true, true, $3, $4, $5, $6, $7, NULL, 0, false, NULL, $8, $8, $8, true, $9)
-           RETURNING *"#,
-        root_branch_id,
-        project_id,
-        slot_id,
-        status,
-        strategy,
-        port_i64,
-        create_ms,
-        now,
-        store_branch_id
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
+        let root_branch = sqlx::query_as!(
+            Branch,
+            r#"INSERT INTO branches
+               (id, project_id, parent_branch_id, slug, name, is_root, protected, slot_id, status, clone_strategy,
+                backend_port, last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,
+                expires_at, last_active_at, created_at, updated_at, durable, store_branch_id)
+               VALUES ($1, $2, NULL, 'main', 'main', true, true, $3, $4, $5, $6, $7, NULL, 0, false, NULL, $8, $8, $8, true, $9)
+               RETURNING *"#,
+            root_branch_id,
+            project_id,
+            slot_id,
+            status,
+            strategy,
+            port_i64,
+            create_ms,
+            now,
+            store_branch_id
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((project, root_branch))
+    }
+    .await;
+
+    let (project, root_branch) = match persist_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            state.kvistdb.delete_project(&project_id.to_string()).await;
+            return Err(err.into());
+        }
+    };
 
     // Ensure default backup policy (7d PITR, 1y full backup retention, 24h schedule) exists
     let _ = crate::features::backups::ensure_backup_policy(&state.db, project.id).await;

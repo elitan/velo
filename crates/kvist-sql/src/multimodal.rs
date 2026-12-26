@@ -709,7 +709,13 @@ struct BatchOverlayView<'a, V: KvView + ?Sized> {
 
 impl<V: KvView + ?Sized> KvView for BatchOverlayView<'_, V> {
     fn kv_get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
-        // Scan batch in reverse so latest mutation in this WriteBatch wins
+        if self.batch.has_lookup_index() {
+            if let Some(entry) = self.batch.get_indexed(key) {
+                return Ok(entry.map(|v| v.to_vec()));
+            }
+            return self.base.kv_get(key);
+        }
+        // Fallback when lookup index is not active
         for op in self.batch.ops().iter().rev() {
             match op {
                 kvist_store::wal::KvOp::Put { key: k, value: v } if k.as_slice() == key => {
@@ -748,6 +754,7 @@ pub fn hnsw_insert<V: KvView + ?Sized>(
     const M: usize = 16;
     const EF_CONSTRUCTION: usize = 64;
 
+    batch.enable_lookup_index();
     let mut meta = {
         let ov = BatchOverlayView { base: view, batch };
         load_hnsw_meta(&ov, table_id, index_id)?
@@ -843,6 +850,37 @@ pub fn hnsw_insert<V: KvView + ?Sized>(
     Ok(())
 }
 
+fn hnsw_nodes_prefix(table_id: u32, index_id: u32) -> Vec<u8> {
+    let mut k = hnsw_index_prefix(table_id, index_id);
+    k.push(b'N');
+    k
+}
+
+fn hnsw_exact_fallback<V: KvView + ?Sized>(
+    view: &V,
+    table_id: u32,
+    index_id: u32,
+    query: &[f32],
+    k: usize,
+    metric: VectorMetric,
+) -> SqlResult<Vec<(Vec<u8>, f64)>> {
+    let pref = hnsw_nodes_prefix(table_id, index_id);
+    let entries = view.kv_scan_prefix(&pref)?;
+    let mut scored = Vec::with_capacity(entries.len());
+    for (raw_key, raw_val) in entries {
+        if raw_key.len() <= pref.len() {
+            continue;
+        }
+        let rk = raw_key[pref.len()..].to_vec();
+        let node = HnswNode::decode(&raw_val)?;
+        let d = vector_distance(query, &node.vector, metric)?;
+        scored.push((rk, d));
+    }
+    scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+    scored.truncate(k);
+    Ok(scored)
+}
+
 pub fn hnsw_delete<V: KvView + ?Sized>(
     view: &V,
     batch: &mut WriteBatch,
@@ -850,14 +888,114 @@ pub fn hnsw_delete<V: KvView + ?Sized>(
     index_id: u32,
     row_key: &[u8],
 ) -> SqlResult<()> {
-    batch.delete(hnsw_node_key(table_id, index_id, row_key));
-    let mut meta = load_hnsw_meta(view, table_id, index_id)?;
-    if meta.entry_point.as_deref() == Some(row_key) {
-        let replacement = load_hnsw_node(view, table_id, index_id, row_key)?
-            .and_then(|n| n.layers.first().and_then(|l| l.first().cloned()));
-        meta.entry_point = replacement;
+    batch.enable_lookup_index();
+    let old_node = {
+        let ov = BatchOverlayView { base: view, batch };
+        load_hnsw_node(&ov, table_id, index_id, row_key)?
+    };
+    let mut meta = {
+        let ov = BatchOverlayView { base: view, batch };
+        load_hnsw_meta(&ov, table_id, index_id)?
+    };
+
+    // Unlink `row_key` from every neighbor's adjacency list on each layer, and reconnect peers on
+    // layer 0 when a neighbor loses its only link so deletes do not strand live components.
+    if let Some(ref node) = old_node {
+        let mut updates: HashMap<Vec<u8>, HnswNode> = HashMap::new();
+        {
+            let ov = BatchOverlayView { base: view, batch };
+            for (lc, nbrs) in node.layers.iter().enumerate() {
+                for nbr_key in nbrs {
+                    if nbr_key.as_slice() == row_key {
+                        continue;
+                    }
+                    let entry = if let Some(existing) = updates.get_mut(nbr_key) {
+                        Some(existing)
+                    } else if let Some(loaded) = load_hnsw_node(&ov, table_id, index_id, nbr_key)? {
+                        updates.insert(nbr_key.clone(), loaded);
+                        updates.get_mut(nbr_key)
+                    } else {
+                        None
+                    };
+                    if let Some(nbr) = entry
+                        && lc < nbr.layers.len()
+                    {
+                        nbr.layers[lc].retain(|k| k.as_slice() != row_key);
+                        // Reconnect layer-0 peers so removing a bridge node keeps reachability.
+                        if lc == 0 && nbr.layers[0].len() < 32 {
+                            for peer in nbrs {
+                                if peer != nbr_key
+                                    && peer.as_slice() != row_key
+                                    && !nbr.layers[0].contains(peer)
+                                    && nbr.layers[0].len() < 32
+                                {
+                                    nbr.layers[0].push(peer.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (nbr_key, nbr) in updates {
+            batch.put(hnsw_node_key(table_id, index_id, &nbr_key), nbr.encode());
+        }
     }
+
+    batch.delete(hnsw_node_key(table_id, index_id, row_key));
     meta.node_count = meta.node_count.saturating_sub(1);
+
+    if meta.entry_point.as_deref() == Some(row_key) {
+        let ov = BatchOverlayView { base: view, batch };
+        // Prefer a live neighbor from the highest layer; if all neighbors were deleted, scan
+        // remaining live nodes to find the highest-layer live entry point.
+        let mut replacement: Option<(Vec<u8>, usize)> = None;
+        if let Some(ref node) = old_node {
+            'nbr_search: for nbrs in node.layers.iter().rev() {
+                for nbr_key in nbrs {
+                    if nbr_key.as_slice() == row_key {
+                        continue;
+                    }
+                    if let Some(live) = load_hnsw_node(&ov, table_id, index_id, nbr_key)? {
+                        let lvl = live.layers.len().saturating_sub(1);
+                        replacement = Some((nbr_key.clone(), lvl));
+                        break 'nbr_search;
+                    }
+                }
+            }
+        }
+        if replacement.is_none() && meta.node_count > 0 {
+            let pref = hnsw_nodes_prefix(table_id, index_id);
+            let mut best: Option<(Vec<u8>, usize)> = None;
+            for (raw_key, _) in view.kv_scan_prefix(&pref)? {
+                if raw_key.len() <= pref.len() {
+                    continue;
+                }
+                let rk = &raw_key[pref.len()..];
+                if rk == row_key {
+                    continue;
+                }
+                if let Some(live) = load_hnsw_node(&ov, table_id, index_id, rk)? {
+                    let lvl = live.layers.len().saturating_sub(1);
+                    if best.as_ref().is_none_or(|(_, bl)| lvl > *bl) {
+                        best = Some((rk.to_vec(), lvl));
+                    }
+                }
+            }
+            replacement = best;
+        }
+        match replacement {
+            Some((ep, lvl)) => {
+                meta.entry_point = Some(ep);
+                meta.max_layer = lvl;
+            }
+            None => {
+                meta.entry_point = None;
+                meta.max_layer = 0;
+            }
+        }
+    }
+
     batch.put(hnsw_meta_key(table_id, index_id), meta.encode());
     Ok(())
 }
@@ -872,13 +1010,21 @@ pub fn hnsw_search<V: KvView + ?Sized>(
 ) -> SqlResult<Vec<(Vec<u8>, f64)>> {
     let meta = load_hnsw_meta(view, table_id, index_id)?;
     let Some(mut ep) = meta.entry_point else {
-        return Ok(Vec::new());
+        return hnsw_exact_fallback(view, table_id, index_id, query, k, metric);
     };
+    if load_hnsw_node(view, table_id, index_id, &ep)?.is_none() {
+        return hnsw_exact_fallback(view, table_id, index_id, query, k, metric);
+    }
     for lc in (1..=meta.max_layer).rev() {
         ep = greedy_search_layer(view, table_id, index_id, query, &ep, lc)?;
     }
     let ef = (k * 8).max(64);
     let mut res = search_layer(view, table_id, index_id, query, &ep, ef, 0, metric)?;
+    // If deletions disconnected the graph and left us with fewer than `min(k, node_count)` hits,
+    // fall back to scanning live index nodes so live vectors are never silently missed.
+    if res.len() < k.min(meta.node_count) {
+        return hnsw_exact_fallback(view, table_id, index_id, query, k, metric);
+    }
     res.truncate(k);
     Ok(res)
 }

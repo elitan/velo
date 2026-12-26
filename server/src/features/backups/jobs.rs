@@ -159,6 +159,23 @@ pub async fn run_backup_maintenance(
         .await?;
 
         for b in expired {
+            // Atomically claim the still-expired unpinned row in SQLite FIRST so a concurrent
+            // `pin` or retention extension can never be followed by deletion of its archive/S3/snapshot.
+            let mut tx = northstack::db::begin(&state.db).await?;
+            let claimed = sqlx::query!(
+                r#"DELETE FROM backups
+                   WHERE id = $1 AND pinned = false AND expires_at IS NOT NULL AND expires_at <= $2"#,
+                b.id,
+                now
+            )
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                > 0;
+            tx.commit().await?;
+            if !claimed {
+                continue;
+            }
             if let (Some(s3), Some(key)) = (&s3_storage, b.s3_key.as_deref())
                 && let Err(err) = delete_backup_from_s3(s3, key).await
             {
@@ -179,9 +196,6 @@ pub async fn run_backup_maintenance(
             let _ = state
                 .kvistdb
                 .delete_snapshot(&project.id.to_string(), &format!("_bk_{}", b.id));
-            let _ = sqlx::query!(r#"DELETE FROM backups WHERE id = $1"#, b.id)
-                .execute(&state.db)
-                .await;
         }
 
         // 4. Prune old automatic `pitr-anchor-*` snapshots outside the PITR window

@@ -54,6 +54,9 @@ pub struct DagState {
     pub free_pages: Vec<PageId>,
     /// Commits before this time may have been pruned, so time travel cannot go back further.
     pub history_floor_ms: u64,
+    /// Durable high-water mark for implicit row IDs allocated to keyless tables.
+    #[serde(default)]
+    pub next_implicit_rowid: u64,
 }
 
 impl DagState {
@@ -87,6 +90,7 @@ impl DagState {
             snapshots: BTreeMap::new(),
             free_pages: Vec::new(),
             history_floor_ms: 0,
+            next_implicit_rowid: 0,
         }
     }
 
@@ -314,6 +318,7 @@ impl DagState {
             out.extend_from_slice(&b.id.to_le_bytes());
         }
         out.extend_from_slice(&self.history_floor_ms.to_le_bytes());
+        out.extend_from_slice(&self.next_implicit_rowid.to_le_bytes());
         out
     }
 
@@ -426,6 +431,12 @@ impl DagState {
         } else {
             0
         };
+        // Absent in databases written before implicit rowid watermarks were persisted.
+        let next_implicit_rowid = if pos < src.len() {
+            read_u64(&mut pos)?
+        } else {
+            0
+        };
 
         Ok(Self {
             default_branch,
@@ -436,6 +447,7 @@ impl DagState {
             snapshots,
             free_pages,
             history_floor_ms,
+            next_implicit_rowid,
         })
     }
 }
@@ -449,9 +461,21 @@ mod tests {
         let mut dag = DagState::initial(5);
         dag.free_pages = vec![7, 9];
         dag.history_floor_ms = 42;
+        dag.next_implicit_rowid = 99;
         let bytes = dag.encode();
-        assert_eq!(DagState::decode(&bytes).unwrap().history_floor_ms, 42);
-        let old = DagState::decode(&bytes[..bytes.len() - 8]).unwrap();
+        let decoded = DagState::decode(&bytes).unwrap();
+        assert_eq!(
+            (decoded.history_floor_ms, decoded.next_implicit_rowid),
+            (42, 99)
+        );
+        // Without next_implicit_rowid (8 trailing bytes).
+        let no_rowid = DagState::decode(&bytes[..bytes.len() - 8]).unwrap();
+        assert_eq!(
+            (no_rowid.history_floor_ms, no_rowid.next_implicit_rowid),
+            (42, 0)
+        );
+        // Without history_floor_ms or next_implicit_rowid (16 trailing bytes).
+        let old = DagState::decode(&bytes[..bytes.len() - 16]).unwrap();
         assert_eq!((old.history_floor_ms, old.free_pages), (0, vec![7, 9]));
     }
 
@@ -487,8 +511,8 @@ mod tests {
         let back = DagState::decode(&bytes).unwrap();
         assert_eq!((back.branches["agent"].id, back.next_branch_id), (7, 8));
 
-        // Data written before branch ids existed ends 8 bytes per branch + 16 bytes earlier.
-        let old = DagState::decode(&bytes[..bytes.len() - 32]).unwrap();
+        // Data written before branch ids existed ends 8 bytes per branch + 24 bytes earlier.
+        let old = DagState::decode(&bytes[..bytes.len() - 40]).unwrap();
         assert_eq!(old.branches["agent"].id, 1);
         assert_eq!(old.branches["main"].id, 2);
         assert_eq!(old.next_branch_id, 3);

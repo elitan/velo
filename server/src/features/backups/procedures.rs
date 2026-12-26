@@ -352,6 +352,18 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
                 error = %err_msg,
                 "off-site S3 backup upload failed"
             );
+            send_alert(
+                &state.config,
+                AlertSeverity::Warning,
+                "backup.s3_upload_failed",
+                &err_msg,
+                json!({
+                    "projectId": input.project_id,
+                    "backupId": backup_id,
+                    "backupName": name,
+                }),
+            )
+            .await;
             cleanup_local_backup_artifacts(state, input.project_id, backup_id, &archive_path).await;
             let failed_at = Utc::now();
             let failed_status = BackupStatus::Failed;
@@ -406,6 +418,7 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
         Some(completed_at + ChronoDuration::days(policy.backup_retention_days))
     };
     let status = BackupStatus::Ready;
+    let error_message: Option<String> = None;
 
     let backup = match sqlx::query_as!(
         Backup,
@@ -413,7 +426,7 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
            (id, project_id, branch_id, branch_slug, name, kind, status, storage_backend,
             archive_path, logical_bytes, compressed_bytes, wal_lsn, duration_ms, pinned,
             error_message, expires_at, created_at, sha256, s3_key, verified_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, $15, $16, $17, $18, $19)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
            RETURNING *"#,
         backup_id,
         input.project_id,
@@ -429,6 +442,7 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
         wal_lsn_opt,
         duration_ms,
         pinned,
+        error_message,
         expires_at,
         completed_at,
         sha256,
@@ -530,6 +544,23 @@ pub async fn delete(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Delet
         "backup is pinned — unpin it before deleting"
     );
 
+    let mut tx = northstack::db::begin(&ctx.state.db).await?;
+    let deleted = sqlx::query!(
+        r#"DELETE FROM backups WHERE id = $1 AND pinned = false"#,
+        backup.id
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    tx.commit().await?;
+
+    if !deleted {
+        return Err(RpcError::conflict(
+            "backup is pinned or was already deleted",
+        ));
+    }
+
     if let Some(ref key) = backup.s3_key
         && let Ok(policy) = ensure_backup_policy(&ctx.state.db, backup.project_id).await
         && let Ok(Some(s3)) = resolve_s3_storage_with_config(&policy, &ctx.state.config, false)
@@ -551,11 +582,6 @@ pub async fn delete(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Delet
         &backup.project_id.to_string(),
         &format!("_bk_{}", backup.id),
     );
-    let deleted = sqlx::query!(r#"DELETE FROM backups WHERE id = $1"#, backup.id)
-        .execute(&ctx.state.db)
-        .await?
-        .rows_affected()
-        > 0;
 
     if deleted {
         audit(
@@ -715,18 +741,20 @@ pub async fn recover_from_backup(
         .kvistdb
         .backup_vault_dir(&backup.project_id.to_string(), &backup.id.to_string());
     let recorded_path = PathBuf::from(&backup.archive_path);
-    if canonical_vault.exists() {
+    let archive_path = if canonical_vault.exists() {
         if let Some(ref expected) = backup.sha256 {
             verify_backup_sha256(&canonical_vault, expected)
                 .await
                 .map_err(map_kvist_err)?;
         }
+        canonical_vault
     } else if recorded_path.exists() {
         if let Some(ref expected) = backup.sha256 {
             verify_backup_sha256(&recorded_path, expected)
                 .await
                 .map_err(map_kvist_err)?;
         }
+        recorded_path
     } else if let Some(ref key) = backup.s3_key {
         let policy = ensure_backup_policy(&ctx.state.db, backup.project_id).await?;
         let s3 = resolve_s3_storage_with_config(&policy, &ctx.state.config, false)
@@ -768,12 +796,13 @@ pub async fn recover_from_backup(
             path = %canonical_vault.display(),
             "hydrated missing local backup archive from S3"
         );
+        canonical_vault
     } else {
         return Err(RpcError::not_found(format!(
             "backup archive '{}' not found on disk",
             backup.name
         )));
-    }
+    };
 
     let project = sqlx::query_as!(
         Project,
@@ -804,9 +833,11 @@ pub async fn recover_from_backup(
             let created = ctx
                 .state
                 .kvistdb
-                .restore_backup_to_new_branch(
+                .restore_backup_to_new_branch_from_archive(
                     &project.id.to_string(),
                     &backup.id.to_string(),
+                    &archive_path,
+                    &backup.branch_slug,
                     &branch_id.to_string(),
                     &slug,
                 )
@@ -834,14 +865,24 @@ pub async fn recover_from_backup(
             );
             let safety_name = capture_pre_restore_snapshot(&ctx.state, &target).await?;
             let kvistdb = std::sync::Arc::clone(&ctx.state.kvistdb);
-            let pid_str = project.id.to_string();
-            let bid_str = backup.id.to_string();
-            let target_slug = target.slug.clone();
+            let project_id_str = project.id.to_string();
+            let backup_id_str = backup.id.to_string();
+            let archive_owned = archive_path.clone();
+            let source_slug_owned = backup.branch_slug.clone();
+            let target_slug_owned = target.slug.clone();
+            let expected_store_bid = target.store_branch_id.and_then(|v| u64::try_from(v).ok());
             let restore_ms = tokio::task::spawn_blocking(move || {
-                kvistdb.restore_backup_in_place(&pid_str, &bid_str, &target_slug)
+                kvistdb.restore_backup_in_place_from_archive(
+                    &project_id_str,
+                    &backup_id_str,
+                    &archive_owned,
+                    &source_slug_owned,
+                    &target_slug_owned,
+                    expected_store_bid,
+                )
             })
             .await
-            .map_err(RpcError::internal)?
+            .map_err(|e| RpcError::internal(format!("backup restore task failed: {e}")))?
             .map_err(map_kvist_err)?;
             let (port, _) = ctx
                 .state
@@ -1024,12 +1065,14 @@ pub async fn recover_pitr(
                 target.slug
             );
             let safety_name = capture_pre_restore_snapshot(&ctx.state, &target).await?;
+            let expected_store_bid = target.store_branch_id.and_then(|v| u64::try_from(v).ok());
             let restore_ms = ctx
                 .state
                 .kvistdb
-                .restore_branch_pitr_in_place(
+                .restore_branch_pitr_in_place_checked(
                     &project.id.to_string(),
                     &target.slug,
+                    expected_store_bid,
                     &root.slug,
                     target_ms,
                 )

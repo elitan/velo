@@ -536,10 +536,11 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         } else {
                             Value::Null
                         };
-                        let matched_enum = c
-                            .type_display
-                            .as_deref()
-                            .and_then(|td| enums.iter().find(|e| e.name.eq_ignore_ascii_case(td)));
+                        let matched_enum = c.type_display.as_deref().and_then(|td| {
+                            enums
+                                .iter()
+                                .find(|e| match_enum_type_display(&e.schema, &e.name, td))
+                        });
                         let (info_data_type, udt_schema, udt_name) =
                             if matches!(c.data_type, DataType::Array(_)) {
                                 if let Some(en) = matched_enum {
@@ -1334,7 +1335,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         let typid = if let Some(td) = &c.type_display {
                             enums
                                 .iter()
-                                .position(|e| e.name.eq_ignore_ascii_case(td))
+                                .position(|e| match_enum_type_display(&e.schema, &e.name, td))
                                 .map(enum_type_oid)
                                 .unwrap_or(c.data_type.pg_oid() as i64)
                         } else {
@@ -2527,5 +2528,13 @@ fn col(name: &str, data_type: DataType) -> ColumnInfo {
     ColumnInfo {
         name: name.to_string(),
         data_type,
+    }
+}
+
+fn match_enum_type_display(schema: &str, name: &str, td: &str) -> bool {
+    if let Some((s, n)) = td.split_once('.') {
+        schema.eq_ignore_ascii_case(s) && name.eq_ignore_ascii_case(n)
+    } else {
+        name.eq_ignore_ascii_case(td)
     }
 }

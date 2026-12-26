@@ -926,6 +926,10 @@ pub fn resolve_table_in_search_path<V: KvView + ?Sized>(
         return load_table_in_schema(view, s, name);
     }
     for sp in search_path {
+        // A view in an earlier schema shadows a table of the same name in a later schema.
+        if load_view_in_schema(view, sp, name)?.is_some() {
+            return Ok(None);
+        }
         if let Some(tbl) = load_table_in_schema(view, sp, name)? {
             return Ok(Some(tbl));
         }

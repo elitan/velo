@@ -59,6 +59,14 @@ pub enum WalOp {
         timestamp_ms: u64,
         message: String,
     },
+    PublishBranchRoot {
+        target: String,
+        source: String,
+        create_target: bool,
+        keep_parent: bool,
+        timestamp_ms: u64,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +247,22 @@ pub fn encode_wal_op_into(op: &WalOp, out: &mut Vec<u8>) {
                 }
             }
         }
+        WalOp::PublishBranchRoot {
+            target,
+            source,
+            create_target,
+            keep_parent,
+            timestamp_ms,
+            message,
+        } => {
+            out.push(10);
+            encode_str(out, target);
+            encode_str(out, source);
+            out.push(u8::from(*create_target));
+            out.push(u8::from(*keep_parent));
+            out.extend_from_slice(&timestamp_ms.to_le_bytes());
+            encode_str(out, message);
+        }
     }
 }
 
@@ -361,6 +385,14 @@ pub fn decode_wal_op(src: &[u8]) -> Result<WalOp> {
                 message,
             }
         }
+        10 => WalOp::PublishBranchRoot {
+            target: decode_str(src, &mut pos)?,
+            source: decode_str(src, &mut pos)?,
+            create_target: decode_u8(src, &mut pos)? != 0,
+            keep_parent: decode_u8(src, &mut pos)? != 0,
+            timestamp_ms: decode_u64(src, &mut pos)?,
+            message: decode_str(src, &mut pos)?,
+        },
         other => {
             return Err(StoreError::Serialization(format!(
                 "unknown WalOp tag {other}"
@@ -398,12 +430,124 @@ impl Wal {
         self.write_offset
     }
 
+    /// Verify that `op`'s encoded WAL payload and all length-prefixed fields fit in `u32::MAX`.
+    pub fn check_wal_op_size(op: &WalOp) -> Result<()> {
+        let add = |acc: u64, n: usize| -> Result<u64> {
+            let next = acc.saturating_add(n as u64);
+            if next > u32::MAX as u64 {
+                return Err(StoreError::Serialization(
+                    "WAL commit batch exceeds 4 GiB limit".into(),
+                ));
+            }
+            Ok(next)
+        };
+        let check_len = |n: usize| -> Result<()> {
+            if u32::try_from(n).is_err() {
+                return Err(StoreError::Serialization(
+                    "WAL field exceeds 4 GiB limit".into(),
+                ));
+            }
+            Ok(())
+        };
+        let mut len = 1u64; // tag
+        match op {
+            WalOp::CommitBatch {
+                branch,
+                ops,
+                message,
+                ..
+            } => {
+                check_len(branch.len())?;
+                check_len(message.len())?;
+                check_len(ops.len())?;
+                len = add(len, 4 + branch.len() + 8 + 4 + message.len() + 4)?;
+                for kv in ops {
+                    match kv {
+                        KvOp::Put { key, value } => {
+                            check_len(key.len())?;
+                            check_len(value.len())?;
+                            len = add(len, 1 + 4 + key.len() + 4 + value.len())?;
+                        }
+                        KvOp::Delete { key } => {
+                            check_len(key.len())?;
+                            len = add(len, 1 + 4 + key.len())?;
+                        }
+                    }
+                }
+            }
+            WalOp::CommitMergeBatch {
+                branch,
+                ops,
+                message,
+                ..
+            } => {
+                check_len(branch.len())?;
+                check_len(message.len())?;
+                check_len(ops.len())?;
+                len = add(len, 4 + branch.len() + 8 + 8 + 4 + message.len() + 4)?;
+                for kv in ops {
+                    match kv {
+                        KvOp::Put { key, value } => {
+                            check_len(key.len())?;
+                            check_len(value.len())?;
+                            len = add(len, 1 + 4 + key.len() + 4 + value.len())?;
+                        }
+                        KvOp::Delete { key } => {
+                            check_len(key.len())?;
+                            len = add(len, 1 + 4 + key.len())?;
+                        }
+                    }
+                }
+            }
+            WalOp::CreateBranch { name, .. } | WalOp::CreateSnapshot { name, .. } => {
+                check_len(name.len())?;
+                let _ = add(len, 4 + name.len() + 16)?;
+            }
+            WalOp::DeleteBranch { name } | WalOp::DeleteSnapshot { name } => {
+                check_len(name.len())?;
+                let _ = add(len, 4 + name.len())?;
+            }
+            WalOp::ResetBranch { name, .. } => {
+                check_len(name.len())?;
+                let _ = add(len, 4 + name.len() + 8)?;
+            }
+            WalOp::RestoreSnapshot {
+                snapshot,
+                target_branch,
+            } => {
+                check_len(snapshot.len())?;
+                check_len(target_branch.len())?;
+                let _ = add(len, 4 + snapshot.len() + 4 + target_branch.len())?;
+            }
+            WalOp::MergeBranch { source, target, .. } => {
+                check_len(source.len())?;
+                check_len(target.len())?;
+                let _ = add(len, 4 + source.len() + 4 + target.len() + 9)?;
+            }
+            WalOp::PublishBranchRoot {
+                target,
+                source,
+                message,
+                ..
+            } => {
+                check_len(target.len())?;
+                check_len(source.len())?;
+                check_len(message.len())?;
+                let _ = add(
+                    len,
+                    4 + target.len() + 4 + source.len() + 10 + 4 + message.len(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Encode a single `WalOp` frame directly into `out`, advancing `next_lsn` and `write_offset`.
     /// Returns `(lsn, start_offset_in_file)`. Used by pipelined group-commit batching!
     #[inline]
-    pub fn encode_op_into(&mut self, op: &WalOp, out: &mut Vec<u8>) -> (u64, u64) {
+    pub fn encode_op_into(&mut self, op: &WalOp, out: &mut Vec<u8>) -> Result<(u64, u64)> {
+        Self::check_wal_op_size(op)?;
         let lsn = self.next_lsn;
-        self.next_lsn += 1;
         let file_off = self.write_offset;
 
         let hdr_start = out.len();
@@ -411,18 +555,25 @@ impl Wal {
         let payload_start = out.len();
         encode_wal_op_into(op, out);
         let payload_len = out.len() - payload_start;
+        let Ok(payload_u32) = u32::try_from(payload_len) else {
+            out.truncate(hdr_start);
+            return Err(StoreError::Serialization(
+                "WAL record payload exceeds 4 GiB limit".into(),
+            ));
+        };
 
         let mut hdr16 = [0u8; 16];
         hdr16[0..4].copy_from_slice(&WAL_MAGIC);
-        hdr16[4..8].copy_from_slice(&(payload_len as u32).to_le_bytes());
+        hdr16[4..8].copy_from_slice(&payload_u32.to_le_bytes());
         hdr16[8..16].copy_from_slice(&lsn.to_le_bytes());
         let csum = checksum64_prefix16(&hdr16, &out[payload_start..]);
 
         out[hdr_start..hdr_start + 16].copy_from_slice(&hdr16);
         out[hdr_start + 16..hdr_start + 24].copy_from_slice(&csum.to_le_bytes());
 
+        self.next_lsn += 1;
         self.write_offset += (WAL_HEADER_SIZE + payload_len) as u64;
-        (lsn, file_off)
+        Ok((lsn, file_off))
     }
 
     /// Ensure physical extents are pre-allocated up to at least `end_offset` (no-op on `SimIo`).
@@ -448,7 +599,7 @@ impl Wal {
         let mut last_lsn = self.current_lsn();
         let mut tmp = std::mem::take(&mut self.encode_buf);
         for op in ops {
-            let (lsn, _) = self.encode_op_into(op, &mut tmp);
+            let (lsn, _) = self.encode_op_into(op, &mut tmp)?;
             last_lsn = lsn;
         }
         if sync {
@@ -475,6 +626,12 @@ impl Wal {
     /// Scan all valid records from offset 0, stopping cleanly at any torn/corrupt tail.
     /// Returns `(valid_records, valid_end_offset)`.
     pub fn recover(io: &dyn StorageIo) -> Result<(Vec<WalRecord>, u64)> {
+        Self::recover_mode(io, true)
+    }
+
+    /// Scan all valid records from offset 0, stopping cleanly at any torn/corrupt tail.
+    /// When `truncate_tail` is false (read-only open), leaves trailing bytes untouched.
+    pub fn recover_mode(io: &dyn StorageIo, truncate_tail: bool) -> Result<(Vec<WalRecord>, u64)> {
         let total_len = io.len()?;
         let mut records = Vec::new();
         let mut off = 0u64;
@@ -515,7 +672,7 @@ impl Wal {
         }
 
         // Truncate any torn bytes beyond the last valid record so future appends stay aligned.
-        if off < total_len {
+        if truncate_tail && off < total_len {
             io.truncate(off)?;
             io.sync()?;
         }

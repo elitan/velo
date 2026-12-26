@@ -355,7 +355,11 @@ async fn a_copy_that_waits_for_its_client_can_be_cancelled() {
             .await
             .unwrap(),
     );
-    sink.send("1\n".into()).await.unwrap();
+    // Enough for a part to be written already.
+    let rows: String = (10..500_010).map(|n| format!("{n}\n")).collect();
+    sink.send(rows.into()).await.unwrap();
+    sink.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let s = srv
         .wait_for("loader", |s| s.state == SessionState::Active)
         .await;
@@ -426,4 +430,25 @@ async fn long_broken_queries_are_rejected_at_once() {
     let started = std::time::Instant::now();
     assert!(c.simple_query(&sql).await.is_err());
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_script_is_one_transaction() {
+    let srv = serve(&store(), "main").await;
+    let c = srv.connect("app").await;
+    let idle = |s: &SessionInfo| s.state == SessionState::Idle && s.transaction_ms.is_none();
+    c.batch_execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1); SELECT 1")
+        .await
+        .unwrap();
+    srv.wait_for("app", idle).await;
+    let totals = srv.telemetry.totals();
+    assert_eq!((totals.commits, totals.rollbacks), (1, 0));
+
+    let failed = c
+        .batch_execute("INSERT INTO t VALUES (2); SELECT nope")
+        .await;
+    assert!(failed.is_err());
+    srv.wait_for("app", idle).await;
+    let totals = srv.telemetry.totals();
+    assert_eq!((totals.commits, totals.rollbacks), (1, 1));
 }

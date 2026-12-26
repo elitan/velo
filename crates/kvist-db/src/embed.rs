@@ -4,10 +4,10 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
-use kvist_sql::{QueryResult, Session, SqlResult};
+use kvist_sql::{QueryResult, Session, SqlMergeReport, SqlResult};
 use kvist_store::{
-    BranchInfo, CommitId, DiffEntry, DiffStats, KvistStore, MergeReport, MergeStrategy, SimIo,
-    SnapshotInfo, StoreConfig, StoreStats, SystemClock, VacuumReport,
+    BranchInfo, CommitId, DiffEntry, DiffStats, KvistStore, MergeStrategy, SimIo, SnapshotInfo,
+    StoreConfig, StoreStats, SystemClock, VacuumReport,
 };
 use kvist_wire::PgWireServer;
 use tokio::sync::watch;
@@ -110,8 +110,8 @@ impl KvistDb {
         source: &str,
         target: &str,
         strategy: MergeStrategy,
-    ) -> kvist_store::Result<MergeReport> {
-        self.store.merge_branch(source, target, strategy)
+    ) -> SqlResult<SqlMergeReport> {
+        kvist_sql::sql_three_way_merge(&self.store, source, target, strategy)
     }
 
     pub fn checkpoint(&self) -> kvist_store::Result<()> {

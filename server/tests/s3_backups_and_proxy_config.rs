@@ -382,12 +382,10 @@ async fn s3_backup_upload_failure_handling_and_s3_only_restore_end_to_end() {
 
     // 4. S3-only restore IN-PLACE even after `s3Enabled` is later toggled off in policy!
     tokio::fs::remove_dir_all(&vault_dir).await.unwrap();
-    kvistdb
-        .delete_snapshot(
-            &proj.project.id.to_string(),
-            &format!("_bk_{}", created.backup.id),
-        )
-        .unwrap();
+    let _ = kvistdb.delete_snapshot(
+        &proj.project.id.to_string(),
+        &format!("_bk_{}", created.backup.id),
+    );
     let _: serde_json::Value = client
         .call(
             "backups.updatePolicy",

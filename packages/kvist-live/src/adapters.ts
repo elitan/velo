@@ -21,6 +21,13 @@ export interface TransactionContext<TTx> {
 export interface TransactionRunner<TTx> {
   /** Run `fn` inside a PostgreSQL transaction on a single pinned connection. */
   runInTransaction<T>(fn: (ctx: TransactionContext<TTx>) => Promise<T>): Promise<T>;
+  /**
+   * Optional mutation helper that returns the exact KvistDB `CommitId` created by the transaction
+   * by querying `kvist_last_commit()` on the same connection right after `COMMIT`.
+   */
+  runMutation?<T>(
+    fn: (ctx: TransactionContext<TTx>) => Promise<T>,
+  ): Promise<{ result: T; commitId: number | null }>;
   /** Run a standalone raw SQL query (such as `kvist_unregister_read_set`). */
   execRaw(sql: string, params?: unknown[]): Promise<RawQueryRow[]>;
   /** Close the connections. Called only on runners the engine got from `connect`. */
@@ -167,6 +174,45 @@ export function pgPoolAdapter(pool: Pool): TransactionRunner<PoolClient> {
         });
         await client.query("COMMIT");
         return out;
+      } catch (err) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          // ignore rollback error on broken socket
+        }
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+    async runMutation<T>(
+      fn: (ctx: TransactionContext<PoolClient>) => Promise<T>,
+    ): Promise<{ result: T; commitId: number | null }> {
+      const client = await pool.connect();
+      try {
+        const beforeRes = await client.query("SELECT kvist_last_commit() AS cid");
+        const beforeLast = Number(beforeRes.rows[0]?.cid ?? 0);
+        await client.query("BEGIN");
+        const result = await fn({
+          trx: client,
+          execRaw: async (sql, params = []) => {
+            const res = await client.query(sql, params);
+            return res.rows as RawQueryRow[];
+          },
+        });
+        await client.query("COMMIT");
+        const afterRes = await client.query(
+          "SELECT kvist_last_commit() AS last_cid, kvist_current_commit() AS cur_cid",
+        );
+        const afterLast = Number(afterRes.rows[0]?.last_cid ?? 0);
+        const afterCur = Number(afterRes.rows[0]?.cur_cid ?? 0);
+        const commitId =
+          Number.isFinite(afterLast) && afterLast > 0 && afterLast !== beforeLast
+            ? afterLast
+            : Number.isFinite(afterCur) && afterCur > 0
+              ? afterCur
+              : null;
+        return { result, commitId };
       } catch (err) {
         try {
           await client.query("ROLLBACK");

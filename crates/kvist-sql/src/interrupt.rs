@@ -23,6 +23,8 @@ pub const SESSION_TERMINATED: &str = "terminating connection due to administrato
 pub struct Interrupt {
     /// A statement is running. Guards against a late cancel hitting the next statement.
     running: Mutex<bool>,
+    /// It is made of several steps, which don't start and finish on their own.
+    in_steps: AtomicBool,
     cancelled: AtomicBool,
     /// The whole session has to end. Never cleared.
     terminated: AtomicBool,
@@ -70,6 +72,9 @@ impl Interrupt {
     }
 
     pub(crate) fn start(&self, statement_timeout: u64, lock_timeout: u64) {
+        if self.in_steps.load(Ordering::Relaxed) {
+            return;
+        }
         let deadline = match statement_timeout {
             0 => 0,
             t => now_ms().saturating_add(t).max(1),
@@ -80,11 +85,14 @@ impl Interrupt {
     }
 
     pub(crate) fn finish(&self) {
+        self.lock_wait_seen.store(0, Ordering::Relaxed);
+        if self.in_steps.load(Ordering::Relaxed) {
+            return;
+        }
         let mut running = self.running.lock().unwrap();
         *running = false;
         self.cancelled.store(false, Ordering::Relaxed);
         self.deadline.store(0, Ordering::Relaxed);
-        self.lock_wait_seen.store(0, Ordering::Relaxed);
     }
 
     /// Fails if the running statement has to stop.
@@ -150,11 +158,17 @@ impl Interrupt {
     }
 }
 
-/// A statement that waits for its client to send data. It can be cancelled and time out like one
-/// that runs, but whoever waits has to look.
-pub struct ClientWait(pub(crate) Arc<Interrupt>);
+/// A statement that runs in steps while its client sends data. It can be cancelled and time out as
+/// a whole, but between the steps whoever waits has to look.
+pub struct ClientWait(Arc<Interrupt>);
 
 impl ClientWait {
+    /// The statement must have been started.
+    pub(crate) fn new(interrupt: Arc<Interrupt>) -> Self {
+        interrupt.in_steps.store(true, Ordering::Relaxed);
+        Self(interrupt)
+    }
+
     /// Fails if the statement has to stop.
     pub fn check(&self) -> SqlResult<()> {
         self.0.check()
@@ -163,6 +177,7 @@ impl ClientWait {
 
 impl Drop for ClientWait {
     fn drop(&mut self) {
+        self.0.in_steps.store(false, Ordering::Relaxed);
         self.0.finish();
     }
 }

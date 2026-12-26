@@ -106,7 +106,10 @@ async fn branch_from_the_past_and_no_password_mode() {
     let main_url = srv.branch(&["url", "main"]);
     assert!(main_url.starts_with("postgresql://postgres@127.0.0.1:"));
     let main = connect(&main_url).await.unwrap();
-    main.batch_execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);")
+    main.batch_execute("CREATE TABLE t (id INT PRIMARY KEY);")
+        .await
+        .unwrap();
+    main.batch_execute("INSERT INTO t VALUES (1);")
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -148,7 +151,10 @@ async fn notifications_stay_on_their_branch() {
 async fn branch_from_a_commit_and_list_history() {
     let srv = Server::start("cm", &[]);
     let main = connect(&srv.branch(&["url", "main"])).await.unwrap();
-    main.batch_execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);")
+    main.batch_execute("CREATE TABLE t (id INT PRIMARY KEY);")
+        .await
+        .unwrap();
+    main.batch_execute("INSERT INTO t VALUES (1);")
         .await
         .unwrap();
     let commits = |name: &str| -> Vec<CommitEntry> {
@@ -205,7 +211,10 @@ async fn live_query_events_stay_on_their_branch() {
     let srv = Server::start("lq", &[]);
     let main_url = srv.branch(&["url", "main"]);
     let main = connect(&main_url).await.unwrap();
-    main.batch_execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);")
+    main.batch_execute("CREATE TABLE t (id INT PRIMARY KEY);")
+        .await
+        .unwrap();
+    main.batch_execute("INSERT INTO t VALUES (1);")
         .await
         .unwrap();
     let agent = connect(&srv.branch(&["create", "agent"])).await.unwrap();

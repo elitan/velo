@@ -701,6 +701,8 @@ pub struct BTreeCursor {
     end: Option<Vec<u8>>,
     /// Stack of `(page, next_index)` where `next_index` is the next child (Internal) or slot (Leaf).
     stack: Vec<(Arc<Page>, usize)>,
+    /// Keeps the originating MVCC snapshot pinned so GC cannot recycle pages mid-scan.
+    _pin: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl BTreeCursor {
@@ -711,11 +713,23 @@ impl BTreeCursor {
         start: Option<&[u8]>,
         end: Option<Vec<u8>>,
     ) -> Result<Self> {
+        Self::with_pin(io, cache, root, start, end, None)
+    }
+
+    pub(crate) fn with_pin(
+        io: Arc<dyn StorageIo>,
+        cache: Arc<PageCache>,
+        root: PageId,
+        start: Option<&[u8]>,
+        end: Option<Vec<u8>>,
+        pin: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Self> {
         let mut cursor = Self {
             io,
             cache,
             end,
             stack: Vec::with_capacity(8),
+            _pin: pin,
         };
         if root != 0 {
             cursor.seek(root, start)?;

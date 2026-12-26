@@ -260,7 +260,6 @@ pub(crate) fn apply_parent_changes(
     if changes.is_empty() {
         return Ok(());
     }
-    effects.rekeyed.push(parent.id);
     let tables = list_tables(ov)?;
     // `NO ACTION` is checked last: cascades may remove the reference or restore the key.
     let mut no_action = Vec::new();
@@ -270,6 +269,9 @@ pub(crate) fn apply_parent_changes(
     let stored = tables.iter().find(|t| t.id == parent.id);
     let mut pending = vec![(stored.unwrap_or(parent), changes)];
     while let Some((parent, changes)) = pending.pop() {
+        if !changes.is_empty() && !effects.rekeyed.contains(&parent.id) {
+            effects.rekeyed.push(parent.id);
+        }
         for child in &tables {
             for fk in &child.foreign_keys {
                 if !fk.references(parent) {
