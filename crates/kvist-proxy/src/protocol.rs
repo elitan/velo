@@ -9,6 +9,7 @@ use kvist_wire::auth::{
     MAX_SASL_MESSAGE_LEN, ScramServerState, random_password, write_auth_sasl,
     write_auth_sasl_continue,
 };
+use kvist_wire::codec::write_negotiate_protocol_version;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
 use crate::server::relay;
@@ -22,7 +23,11 @@ const CANCEL_REQUEST_CODE: u32 = 80877102;
 const PROTOCOL_V3_0: u32 = 196608;
 /// Startup parameter that tells the branch backend who the proxy connects for.
 const CLIENT_ADDR_PARAM: &str = "kvist.client_addr";
-const MAX_STARTUP_LEN: usize = 16 * 1024;
+/// Protocol options that a client may ask for, see `write_negotiate_protocol_version`.
+const PROTOCOL_OPTION_PREFIX: &str = "_pq_.";
+/// The longest startup packet, both from a client and for the server of a branch, which has the
+/// same limit in `kvist-wire`.
+pub(crate) const MAX_STARTUP_LEN: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteResolution {
@@ -42,6 +47,9 @@ pub struct ParsedStartup {
     /// Rewritten v3 StartupMessage bytes with Kvist routing tokens stripped so upstream
     /// PostgreSQL receives a 100% standard handshake.
     pub rewritten_bytes: Vec<u8>,
+    /// Protocol options (`_pq_.*`) that the client asked for. Nobody here knows any, so the
+    /// client is told, and the branch does not get them.
+    pub unknown_options: Vec<String>,
 }
 
 /// PostgreSQL wire-protocol `CancelRequest` packet (16 bytes total).
@@ -64,6 +72,9 @@ pub enum HandshakeStep {
 /// Read the next PostgreSQL pre-startup/startup packet from a client stream.
 /// Declines `GSSENCRequest` with `'N'` automatically; returns `SslRequested` on
 /// `SSLRequest` so the caller can decide whether to upgrade to TLS or decline with `'N'`.
+///
+/// Also declines protocol options. If that was left to the server of a branch, the answer would
+/// tell clients that the branch exists.
 pub async fn read_handshake_step<S>(stream: &mut S) -> Result<HandshakeStep>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -124,7 +135,19 @@ where
                 }));
             }
             PROTOCOL_V3_0 => {
-                return Ok(HandshakeStep::Startup(parse_v3_startup(&body[4..])?));
+                let startup = parse_v3_startup(&body[4..])?;
+                if !startup.unknown_options.is_empty() {
+                    let mut out = BytesMut::new();
+                    write_negotiate_protocol_version(&mut out, 0, &startup.unknown_options);
+                    let sent = async {
+                        stream.write_all(&out).await?;
+                        stream.flush().await
+                    };
+                    sent.await.map_err(|e| {
+                        KvistError::Proxy(format!("failed declining protocol options: {e}"))
+                    })?;
+                }
+                return Ok(HandshakeStep::Startup(startup));
             }
             other => {
                 return Err(KvistError::Proxy(format!(
@@ -193,6 +216,7 @@ fn parse_v3_startup(payload: &[u8]) -> Result<ParsedStartup> {
     let mut user = String::from("postgres");
     let mut database = String::from("postgres");
     let mut rewritten_params: Vec<(String, String)> = Vec::with_capacity(params.len());
+    let mut unknown_options = Vec::new();
 
     for (k, v) in params {
         if k == "options" {
@@ -219,6 +243,8 @@ fn parse_v3_startup(payload: &[u8]) -> Result<ParsedStartup> {
             rewritten_params.push((k, v));
         } else if k == CLIENT_ADDR_PARAM {
             // Only the proxy itself says where a client comes from.
+        } else if k.starts_with(PROTOCOL_OPTION_PREFIX) {
+            unknown_options.push(k);
         } else {
             if k == "database" {
                 database = v.clone();
@@ -234,6 +260,7 @@ fn parse_v3_startup(payload: &[u8]) -> Result<ParsedStartup> {
         database,
         user,
         rewritten_bytes,
+        unknown_options,
     })
 }
 

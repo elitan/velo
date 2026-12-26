@@ -20,8 +20,8 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 use crate::protocol::{
-    CancelRequest, HandshakeStep, KeySniffingStream, RouteResolution, encode_pg_error,
-    read_handshake_step, reject_unknown_branch_scram, startup_with_client_addr,
+    CancelRequest, HandshakeStep, KeySniffingStream, MAX_STARTUP_LEN, RouteResolution,
+    encode_pg_error, read_handshake_step, reject_unknown_branch_scram, startup_with_client_addr,
 };
 use crate::router::{BranchRouteTable, ConnStart};
 use crate::sni::route_key_from_sni;
@@ -560,6 +560,19 @@ async fn proxy_startup_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // The rewritten packet can be longer than the one of the client. Look at it before the branch:
+    // if only the server of a branch refused it, clients could tell which branches exist.
+    let packet = match &peer {
+        Some(addr) => startup_with_client_addr(&startup.rewritten_bytes, addr),
+        None => startup.rewritten_bytes,
+    };
+    if packet.len() > MAX_STARTUP_LEN {
+        return Err(KvistError::Proxy(format!(
+            "startup packet too long for a branch: {}",
+            packet.len()
+        )));
+    }
+
     // Only derive a branch route from TLS SNI when `sni_base_domain` is explicitly configured;
     // otherwise TLS to `db.example.com` would misroute the default branch to a branch named `"db"`.
     let sni_route = runtime.sni_base_domain.as_deref().and_then(|base| {
@@ -626,10 +639,6 @@ where
     };
 
     // Forward the rewritten v3 StartupMessage cleanly to upstream PostgreSQL.
-    let packet = match &peer {
-        Some(addr) => startup_with_client_addr(&startup.rewritten_bytes, addr),
-        None => startup.rewritten_bytes,
-    };
     backend
         .write_all(&packet)
         .await
