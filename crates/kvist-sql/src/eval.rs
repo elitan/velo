@@ -1794,6 +1794,13 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                     return result;
                 }
             }
+            if crate::executor::is_agg_name(other) {
+                // Aggregates are computed before anything else is, except for conditions.
+                return Err(SqlError::Pg {
+                    code: "42803",
+                    message: "aggregate functions are not allowed in WHERE".into(),
+                });
+            }
             Err(SqlError::feature_not_supported(format!(
                 "unknown function: {other}()"
             )))

@@ -119,3 +119,16 @@ alter table t drop column id;
 create table r(id int primary key); create table r2(a int references r);
 alter table r drop constraint r_pkey;
 alter table r drop column id;
+
+-- Move a sequence to another schema.
+create schema s12; create sequence q12; create sequence s12.taken; create sequence taken;
+create table uses_q12(i int default nextval($$q12$$), own serial);
+alter sequence q12 set schema missing;
+alter sequence q12 set schema public;
+alter sequence taken set schema s12;
+alter sequence uses_q12_own_seq set schema s12;
+insert into uses_q12 default values;
+alter sequence q12 set schema s12;
+insert into uses_q12 default values returning *;
+select nextval($$s12.q12$$);
+select nextval($$q12$$);

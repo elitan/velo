@@ -435,3 +435,27 @@ copy (select 'a' "x,y") to stdout csv header
 copy c1 from stdout
 copy c1 to stdin
 copy (select 1) from stdin
+
+-- Line numbers in errors after values with line breaks.
+create table m12(a text, b int);
+copy m12 from stdin csv;
+"x
+y",1
+z,q
+\.
+copy m12 from stdin csv;
+a,1
+"x
+y",1
+z,q
+\.
+copy m12 from stdin csv;
+a,1
+b,"2
+2"
+\.
+copy m12 from stdin csv;
+a,1
+"x
+y",1,3
+\.

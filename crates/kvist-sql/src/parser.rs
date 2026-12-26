@@ -1,6 +1,9 @@
 use crate::ast::*;
 use crate::error::{SqlError, SqlResult};
-use crate::executor::{contains_aggregate, contains_window, for_each_child_mut};
+use crate::executor::{
+    contains_aggregate, contains_window, for_each_child, for_each_child_mut, for_each_column,
+    is_aggregate_call,
+};
 use crate::lexer::{Token, tokenize};
 use crate::multimodal::VectorMetric;
 use crate::types::{DataType, Value};
@@ -412,6 +415,44 @@ pub(crate) fn reject_calls(expr: &Expr, place: &str) -> SqlResult<()> {
         });
     }
     Ok(())
+}
+
+/// Whether all aggregates in `expr` are about tables that are neither in `from` nor `joins`.
+fn only_outer_aggregates(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> bool {
+    fn is_own(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> bool {
+        let mut columns = 0;
+        let mut outer = 0;
+        for_each_column(expr, &mut |table, _| {
+            columns += 1;
+            let mut sources = from.iter().chain(joins.iter().map(|j| &j.right));
+            let is_outer = table.is_some_and(|t| !sources.any(|f| may_be_named(f, t)));
+            outer += usize::from(is_outer);
+        });
+        columns == 0 || outer < columns
+    }
+    if is_aggregate_call(expr) {
+        return !is_own(expr, from, joins);
+    }
+    let mut all = true;
+    for_each_child(expr, &mut |e| {
+        all = all && only_outer_aggregates(e, from, joins)
+    });
+    all
+}
+
+fn may_be_named(factor: &TableFactor, name: &str) -> bool {
+    if let Some((from, joins)) = factor.as_joins() {
+        return (from.iter())
+            .chain(joins.iter().map(|j| &j.right))
+            .any(|f| may_be_named(f, name));
+    }
+    let alias = match factor {
+        TableFactor::Table { name, alias, .. } => alias.as_ref().or(Some(name)),
+        TableFactor::Subquery { alias, .. }
+        | TableFactor::GenerateSeries { alias, .. }
+        | TableFactor::Unnest { alias, .. } => alias.as_ref(),
+    };
+    alias.is_none_or(|a| a.eq_ignore_ascii_case(name))
 }
 
 /// A named window and the number of its nodes.
@@ -1420,6 +1461,7 @@ impl Parser {
             type_display,
             char_max_length,
             generated_expr: None,
+            identity: None,
             sequence_options: None,
         };
         let mut constraints = Vec::new();
@@ -1522,7 +1564,17 @@ impl Parser {
                     }
                 } else {
                     self.expect_kw("IDENTITY")?;
+                    if col.identity.is_some() {
+                        return Err(SqlError::syntax(format!(
+                            "multiple identity specifications for column \"{}\"",
+                            col.name
+                        )));
+                    }
                     col.auto_increment = true;
+                    col.identity = Some(match always {
+                        true => Identity::Always,
+                        false => Identity::ByDefault,
+                    });
                     col.nullable = false;
                     col.sequence_options = Some(Box::new(self.parse_identity_options()?));
                 }
@@ -1911,6 +1963,21 @@ impl Parser {
         if self.eat_kw("ALTER") {
             let _ = self.eat_kw("COLUMN");
             let col_name = self.parse_ident()?;
+            let sets_identity = [
+                "GENERATED",
+                "START",
+                "INCREMENT",
+                "MINVALUE",
+                "MAXVALUE",
+                "NO",
+                "CACHE",
+                "CYCLE",
+            ]
+            .iter()
+            .any(|kw| self.is_kw_at(1, kw));
+            if self.is_kw("RESTART") || (self.is_kw("SET") && sets_identity) {
+                return self.parse_alter_identity(col_name);
+            }
             if self.eat_kw("SET") {
                 if self.eat_kw("NOT") {
                     self.expect_kw("NULL")?;
@@ -1965,16 +2032,20 @@ impl Parser {
                         if_exists: self.parse_if_exists()?,
                     });
                 }
+                if self.eat_kw("IDENTITY") {
+                    return Ok(AlterTableAction::AlterColumnDropIdentity {
+                        name: col_name,
+                        if_exists: self.parse_if_exists()?,
+                    });
+                }
             } else if self.eat_kw("ADD") {
                 self.expect_kw("GENERATED")?;
-                if !self.eat_kw("ALWAYS") {
-                    self.expect_kw("BY")?;
-                    self.expect_kw("DEFAULT")?;
-                }
+                let identity = self.parse_identity()?;
                 self.expect_kw("AS")?;
                 self.expect_kw("IDENTITY")?;
                 return Ok(AlterTableAction::AlterColumnAddIdentity {
                     name: col_name,
+                    identity,
                     options: Box::new(self.parse_identity_options()?),
                 });
             } else if self.eat_kw("TYPE") {
@@ -2016,6 +2087,37 @@ impl Parser {
     }
 
     /// `[(option ...)]` of an identity column.
+    /// `ALWAYS` or `BY DEFAULT`
+    fn parse_identity(&mut self) -> SqlResult<Identity> {
+        if self.eat_kw("ALWAYS") {
+            return Ok(Identity::Always);
+        }
+        self.expect_kw("BY")?;
+        self.expect_kw("DEFAULT")?;
+        Ok(Identity::ByDefault)
+    }
+
+    /// What follows `ALTER COLUMN name` for an identity column: any number of `SET GENERATED ...`,
+    /// `SET <sequence option>` and `RESTART`.
+    fn parse_alter_identity(&mut self, name: String) -> SqlResult<AlterTableAction> {
+        let mut identity = None;
+        let mut options = SequenceOptions::default();
+        loop {
+            if self.is_kw("SET") && self.is_kw_at(1, "GENERATED") {
+                self.pos += 2;
+                identity = Some(self.parse_identity()?);
+            } else if self.eat_kw("SET") || self.is_kw("RESTART") {
+                options = self.parse_more_sequence_options(options)?;
+            } else {
+                return Ok(AlterTableAction::AlterColumnSetIdentity {
+                    name,
+                    identity,
+                    options: Box::new(options),
+                });
+            }
+        }
+    }
+
     fn parse_identity_options(&mut self) -> SqlResult<SequenceOptions> {
         if !self.eat(&Token::LParen) {
             return Ok(SequenceOptions::default());
@@ -2026,7 +2128,14 @@ impl Parser {
     }
 
     fn parse_sequence_options(&mut self) -> SqlResult<SequenceOptions> {
-        let mut o = SequenceOptions::default();
+        self.parse_more_sequence_options(SequenceOptions::default())
+    }
+
+    /// Adds to the options that came before.
+    fn parse_more_sequence_options(
+        &mut self,
+        mut o: SequenceOptions,
+    ) -> SqlResult<SequenceOptions> {
         loop {
             if self.eat_kw("AS") {
                 let data_type = self.parse_data_type_detailed()?.0;
@@ -2130,6 +2239,9 @@ impl Parser {
         let action = if self.eat_kw("RENAME") {
             self.expect_kw("TO")?;
             AlterSequenceAction::Rename(self.parse_ident()?)
+        } else if self.eat_kw("SET") {
+            self.expect_kw("SCHEMA")?;
+            AlterSequenceAction::SetSchema(self.parse_ident()?)
         } else if self.eat_kw("OWNER") {
             self.expect_kw("TO")?;
             self.parse_ident()?;
@@ -2425,6 +2537,19 @@ impl Parser {
             None
         };
 
+        let overriding = if self.eat_kw("OVERRIDING") {
+            let overriding = match self.eat_kw("USER") {
+                true => Overriding::User,
+                false => {
+                    self.expect_kw("SYSTEM")?;
+                    Overriding::System
+                }
+            };
+            self.expect_kw("VALUE")?;
+            Some(overriding)
+        } else {
+            None
+        };
         let source = if self.eat_kw("DEFAULT") {
             self.expect_kw("VALUES")?;
             InsertSource::DefaultValues
@@ -2515,6 +2640,7 @@ impl Parser {
             table,
             alias,
             columns,
+            overriding,
             source,
             on_conflict,
             returning,
@@ -2909,7 +3035,10 @@ impl Parser {
         for (e, place) in (ons.chain(where_clause.as_ref().map(|e| (e, "WHERE"))))
             .chain(group_by.iter().map(|e| (e, "GROUP BY")))
         {
-            reject_calls(e, place)?;
+            // Those of a query further out are fine.
+            if place != "WHERE" || contains_window(e) || !only_outer_aggregates(e, &from, &joins) {
+                reject_calls(e, place)?;
+            }
         }
         if having.as_ref().is_some_and(contains_window) {
             return Err(misplaced_window("HAVING"));

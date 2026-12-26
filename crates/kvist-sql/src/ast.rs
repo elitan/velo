@@ -257,6 +257,7 @@ pub struct SequenceOwner {
 pub enum AlterSequenceAction {
     Set(Box<SequenceOptions>),
     Rename(String),
+    SetSchema(String),
 }
 
 #[derive(Debug, Clone)]
@@ -362,9 +363,28 @@ pub struct ColumnDef {
     /// `GENERATED ALWAYS AS (...) STORED`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated_expr: Option<Expr>,
+    /// Whether this is an identity column. Its default is then the next value of its sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
     /// Options of the sequence to create for a new `SERIAL` or identity column.
     #[serde(skip)]
     pub sequence_options: Option<Box<SequenceOptions>>,
+}
+
+/// `GENERATED ... AS IDENTITY`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Identity {
+    Always,
+    ByDefault,
+}
+
+/// `INSERT ... OVERRIDING ... VALUE`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Overriding {
+    /// Take the given values, even for `GENERATED ALWAYS`.
+    System,
+    /// Ignore the given values of identity columns.
+    User,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -447,7 +467,18 @@ pub enum AlterTableAction {
     /// `ADD GENERATED ... AS IDENTITY`
     AlterColumnAddIdentity {
         name: String,
+        identity: Identity,
         options: Box<SequenceOptions>,
+    },
+    /// `SET GENERATED ...`, `SET <sequence option>` and `RESTART`
+    AlterColumnSetIdentity {
+        name: String,
+        identity: Option<Identity>,
+        options: Box<SequenceOptions>,
+    },
+    AlterColumnDropIdentity {
+        name: String,
+        if_exists: bool,
     },
     /// `SET EXPRESSION AS (...)`
     AlterColumnSetExpression {
@@ -512,6 +543,8 @@ pub struct InsertStmt {
     #[serde(default)]
     pub alias: Option<String>,
     pub columns: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overriding: Option<Overriding>,
     pub source: InsertSource,
     pub on_conflict: Option<OnConflict>,
     pub returning: Vec<SelectItem>,

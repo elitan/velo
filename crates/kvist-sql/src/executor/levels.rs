@@ -15,7 +15,8 @@ struct Levels {
     found: Vec<Expr>,
 }
 
-fn for_each_column(expr: &Expr, f: &mut dyn FnMut(Option<&str>, &str)) {
+/// Call `f` with the table, if given, and the name of every column in `expr`.
+pub(crate) fn for_each_column(expr: &Expr, f: &mut dyn FnMut(Option<&str>, &str)) {
     match expr {
         Expr::Identifier(name) => f(None, name),
         Expr::CompoundIdent(parts) => {

@@ -145,3 +145,62 @@ id|v
  12|100
  19|100
 SELECT 3
+# create table au(id int, n int); create table ap(uid int, v int); insert into au values (1,10),(2,20); insert into ap values (1,4),(2,6),(2,7);
+CREATE TABLE
+CREATE TABLE
+INSERT 0 2
+INSERT 0 3
+# select (select sum(u.n) filter (where v > 5) from ap) from au u;
+sum
+ 20
+ 40
+SELECT 2
+# select (select sum(u.n) filter (where ap.v > 5) from ap) from au u;
+sum
+ 20
+ 40
+SELECT 2
+# select (select sum(u.n) filter (where u.n > 15) from ap) from au u;
+ERROR 21000 more than one row returned by a subquery used as an expression
+# select (select count(*) filter (where v > u.id) from ap) from au u;
+count
+ 3
+ 3
+SELECT 2
+# select max(u.id), (select v from ap where uid = max(u.id) limit 1) from au u;
+max|v
+ 2|6
+SELECT 1
+# select max(u.id), (select count(*) from ap where uid = max(u.id)) from au u;
+max|count
+ 2|2
+SELECT 1
+# select u.n, (select count(*) from ap where v < sum(u.id) + 5) from au u group by u.n order by 1;
+n|count
+ 10|1
+ 20|2
+SELECT 2
+# select id from au where (select count(*) from ap where uid = max(au.id)) > 0;
+ERROR 42803 aggregate functions are not allowed in WHERE
+# select (select v from ap where max(v) > 1) from au;
+ERROR 42803 aggregate functions are not allowed in WHERE
+# select v from ap where max(v) > 1;
+ERROR 42803 aggregate functions are not allowed in WHERE
+# delete from ap where max(v) > 1;
+ERROR 42803 aggregate functions are not allowed in WHERE
+# select 1 from au u having exists (select 1 from ap where v > max(u.n));
+?column?
+SELECT 0
+# select max(u.id), (select v from ap where uid = max(u.id) and v > (select min(v) from ap where v < sum(u.id) + 10) order by v limit 1) from au u;
+max|v
+ 2|6
+SELECT 1
+# select u.id, (select sum(u.n) filter (where v > 5) from ap) from au u order by 1;
+id|sum
+ 1|20
+ 2|40
+SELECT 2
+# select 1 from au a join ap b on max(a.id) = 1;
+ERROR 42803 aggregate functions are not allowed in JOIN conditions
+# select (select v from ap p where max(p.v) > 1) from au u;
+ERROR 42803 aggregate functions are not allowed in WHERE

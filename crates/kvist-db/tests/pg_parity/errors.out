@@ -202,3 +202,21 @@ ERROR 23514 new row for relation "ck" violates check constraint "aa"
   constraint: aa
 # update ck set a = -1, b = -2;
 UPDATE 0
+
+-- What changes data without RETURNING has no rows to read.
+# create table f12(id int primary key, v int);
+CREATE TABLE
+# with x as (insert into f12 values (1,1)) select * from x;
+ERROR 0A000 WITH query "x" does not have a RETURNING clause
+# with x as (insert into f12 values (2,1)) select 1;
+?column?
+ 1
+SELECT 1
+# with x as (update f12 set v = 3 returning v), y as (delete from f12) select * from x, y;
+ERROR 0A000 WITH query "y" does not have a RETURNING clause
+# with x as (insert into f12 values (5,1)), z as (select * from x) select 1;
+ERROR 0A000 WITH query "x" does not have a RETURNING clause
+# select * from f12;
+id|v
+ 2|1
+SELECT 1

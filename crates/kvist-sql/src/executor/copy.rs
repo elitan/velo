@@ -260,6 +260,7 @@ impl Session {
             rows.push(row.map_err(|e| copy.at_record(record, e))?);
         }
         let ins = InsertStmt {
+            overriding: Some(Overriding::System),
             with: Vec::new(),
             recursive: false,
             schema: copy.schema.clone(),

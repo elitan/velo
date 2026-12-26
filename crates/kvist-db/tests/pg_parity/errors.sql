@@ -57,3 +57,11 @@ set search_path to public; create schema public
 create table ck(a int check (a > 0), b int constraint aa check (b > 0), check (a + b > 5), constraint "Z" check (b < 0));
 insert into ck values (-1,-1); insert into ck values (-1, 1); insert into ck values (1,1); insert into ck values (null,null);
 update ck set a = -1, b = -2;
+
+-- What changes data without RETURNING has no rows to read.
+create table f12(id int primary key, v int);
+with x as (insert into f12 values (1,1)) select * from x;
+with x as (insert into f12 values (2,1)) select 1;
+with x as (update f12 set v = 3 returning v), y as (delete from f12) select * from x, y;
+with x as (insert into f12 values (5,1)), z as (select * from x) select 1;
+select * from f12;

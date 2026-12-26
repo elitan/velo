@@ -27,7 +27,8 @@ enum LineEnd {
 /// One line of the input, or several if a CSV value has line breaks.
 #[derive(Debug, Clone)]
 pub struct Record {
-    /// Number of its first line, from 1.
+    /// Number of its last line, from 1. As in PostgreSQL, line breaks in the values of the first
+    /// record only count if they are carriage returns.
     pub line: u64,
     /// Without the end of the line.
     bytes: Range<usize>,
@@ -151,16 +152,16 @@ impl CopyReader {
     }
 
     fn place(&self) -> String {
-        format!("line {}", self.lines + 1)
+        format!("line {}", self.lines + self.inner_lines + 1)
     }
 
     /// The record from `start` to `end` is complete. The next one starts at `next`.
     fn take_record(&mut self, end: usize, next: usize) {
+        self.lines += 1 + self.inner_lines;
         self.records.push(Record {
-            line: self.lines + 1,
+            line: self.lines,
             bytes: self.start..end,
         });
-        self.lines += 1 + self.inner_lines;
         self.inner_lines = 0;
         self.start = next;
         self.scanned = next;
@@ -217,7 +218,7 @@ impl CopyReader {
             }
             if self.in_quote {
                 let newline = match self.line_end {
-                    Some(LineEnd::Newline) | None => b'\n',
+                    Some(LineEnd::Newline) => b'\n',
                     _ => b'\r',
                 };
                 self.inner_lines += u64::from(c == newline);

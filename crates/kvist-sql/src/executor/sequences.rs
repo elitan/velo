@@ -201,6 +201,24 @@ impl Session {
                 return Ok(*oid);
             }
         }
+        // Queries about the catalog compare `pg_depend.classid` and the like with these.
+        let catalog = [
+            ("pg_type", 1247),
+            ("pg_attribute", 1249),
+            ("pg_proc", 1255),
+            ("pg_class", 1259),
+            ("pg_attrdef", 2604),
+            ("pg_constraint", 2606),
+            ("pg_index", 2610),
+            ("pg_namespace", 2615),
+            ("pg_rewrite", 2618),
+            ("pg_trigger", 2620),
+        ];
+        if schema.as_deref().is_none_or(|s| s == "pg_catalog")
+            && let Some((_, oid)) = catalog.iter().find(|(n, _)| *n == name)
+        {
+            return Ok(*oid);
+        }
         let schema = schema.map(|s| format!("{s}.")).unwrap_or_default();
         Err(SqlError::undefined_table(&format!("{schema}{name}")))
     }
@@ -274,7 +292,9 @@ impl Session {
         let mut used = self.used_sequences.borrow_mut();
         used.values.insert(seq.id, value);
         used.last = Some(seq.id);
-        used.unsaved.insert(key);
+        if !used.unsaved.contains(&key) {
+            used.unsaved.insert(key);
+        }
         Ok(value)
     }
 
@@ -597,6 +617,35 @@ impl Session {
         Ok(())
     }
 
+    /// `ALTER SEQUENCE` for everything but the owner. The caller saves the result.
+    pub(super) fn set_sequence_options(
+        &self,
+        wb: &mut WriteBatch,
+        seq: &mut SequenceSchema,
+        options: &SequenceOptions,
+    ) -> SqlResult<()> {
+        self.apply_sequence_options(seq, options, false)?;
+        if let Some(to) = options.restart {
+            seq.state_id = self.alloc_object_id(wb, 1)?;
+            seq.state_column = 0;
+            seq.first = to.unwrap_or(seq.start);
+            seq.first_is_called = false;
+        }
+        Ok(())
+    }
+
+    /// Whether an identity column takes its values from a sequence.
+    fn is_of_identity(&self, seq: &SequenceSchema) -> SqlResult<bool> {
+        let Some((table, column)) = &seq.owner else {
+            return Ok(false);
+        };
+        let tables = self.with_view(|v| list_tables(v))?;
+        let table = tables.iter().find(|t| t.id == *table);
+        Ok(table.is_some_and(|t| {
+            (t.col_index(column)).is_some_and(|c| t.columns[c].identity.is_some())
+        }))
+    }
+
     pub(super) fn exec_alter_sequence(
         &mut self,
         schema: Option<&str>,
@@ -626,14 +675,18 @@ impl Session {
                 seq = adopted.ok_or_else(|| SqlError::undefined_table(name))?;
             }
             let mut wb = WriteBatch::new(&sess.branch).with_message(&message);
+            let mut effects = Effects::default();
             match action {
                 AlterSequenceAction::Set(options) => {
-                    sess.apply_sequence_options(&mut seq, options, false)?;
-                    if let Some(to) = options.restart {
-                        seq.state_id = sess.alloc_object_id(&mut wb, 1)?;
-                        seq.state_column = 0;
-                        seq.first = to.unwrap_or(seq.start);
-                        seq.first_is_called = false;
+                    sess.set_sequence_options(&mut wb, &mut seq, options)?;
+                    if options.owned_by.is_some() && sess.is_of_identity(&seq)? {
+                        return Err(SqlError::feature_not_supported(
+                            "cannot change ownership of identity sequence",
+                        )
+                        .with_detail(format!(
+                            "Sequence \"{}\" is linked to an identity column.",
+                            seq.name
+                        )));
                     }
                     match &options.owned_by {
                         Some(Some(owner)) => {
@@ -643,13 +696,45 @@ impl Session {
                         None => {}
                     }
                 }
-                AlterSequenceAction::Rename(new) => {
-                    if sess.relation_exists(&seq.schema, new)? {
-                        return Err(SqlError::duplicate_table(new));
+                AlterSequenceAction::Rename(_) | AlterSequenceAction::SetSchema(_) => {
+                    let (schema, new) = match action {
+                        AlterSequenceAction::SetSchema(schema) => {
+                            let schema = sess.schema_for_new(Some(schema), &mut effects)?;
+                            if let Some((table, _)) = &seq.owner {
+                                let table = (sess.with_view(|v| list_tables(v))?)
+                                    .into_iter()
+                                    .find(|t| t.id == *table);
+                                return Err(SqlError::feature_not_supported(
+                                    "cannot move an owned sequence into another schema",
+                                )
+                                .with_detail(format!(
+                                    "Sequence \"{}\" is linked to table \"{}\".",
+                                    seq.name,
+                                    table.map_or_else(String::new, |t| t.name)
+                                )));
+                            }
+                            (schema, &seq.name)
+                        }
+                        AlterSequenceAction::Rename(new) => (seq.schema.clone(), new),
+                        AlterSequenceAction::Set(_) => unreachable!(),
+                    };
+                    let new = new.clone();
+                    if sess.relation_exists(&schema, &new)?
+                        && (&schema, &new) != (&seq.schema, &seq.name)
+                    {
+                        return Err(match action {
+                            AlterSequenceAction::SetSchema(_) => SqlError::Pg {
+                                code: "42P07",
+                                message: format!(
+                                    "relation \"{new}\" already exists in schema \"{schema}\""
+                                ),
+                            },
+                            _ => SqlError::duplicate_table(&new),
+                        });
                     }
                     wb.delete(seq.catalog_key());
                     let old = seq.clone();
-                    seq.name.clone_from(new);
+                    (seq.schema, seq.name) = (schema, new);
                     for mut t in sess.with_view(|v| list_tables(v))? {
                         let mut changed = false;
                         for expr in (t.columns.iter_mut()).filter_map(|c| c.default_expr.as_mut()) {
@@ -662,7 +747,7 @@ impl Session {
                 }
             }
             save_sequence(&mut wb, &seq)?;
-            sess.commit_or_stage(wb, Effects::default())
+            sess.commit_or_stage(wb, effects)
         })?;
         done()
     }
@@ -722,6 +807,17 @@ impl Session {
                     None => false,
                 });
                 let Some(seq) = used else { continue };
+                if col.identity.is_some() && owner.is_none() {
+                    let sequence = pg_quote_ident(&seq.name);
+                    let column = format!("column {} of table {table}", pg_quote_ident(&col.name));
+                    return Err(SqlError::Pg {
+                        code: "2BP01",
+                        message: format!(
+                            "cannot drop sequence {sequence} because {column} requires it"
+                        ),
+                    }
+                    .with_hint(format!("You can drop {column} instead.")));
+                }
                 if !cascade {
                     let sequence = format!("sequence {}", pg_quote_ident(&seq.name));
                     let detail = format!(

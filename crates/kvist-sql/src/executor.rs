@@ -58,12 +58,15 @@ use describe::{series_name, settle_types, unnest_names, values_types};
 pub(crate) use enums::enum_call_argument;
 use enums::{EnumType, label_position};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
+pub(crate) use levels::for_each_column;
 use select::{
     Grouping, OutputPlan, SortKey, check_unambiguous, collect_aggregates, collect_srfs,
     collect_windows, contains_srf, merge_using_columns, placeholder, resolve_group_by,
     rewrite_aggregates, rewrite_srfs, rewrite_windows, star_columns,
 };
-pub(crate) use select::{contains_aggregate, contains_window, for_each_child, for_each_child_mut};
+pub(crate) use select::{
+    contains_aggregate, contains_window, for_each_child, for_each_child_mut, is_aggregate_call,
+};
 pub(crate) use sequences::for_each_sequence_name;
 use sequences::{UsedSequences, is_sequence_function, save_sequence, sequence_columns};
 
@@ -77,6 +80,8 @@ struct CteResult {
     rows: Vec<Vec<Value>>,
     /// The enums of the columns. Empty if there are none.
     enums: Vec<Option<EnumType>>,
+    /// It changes data and has no `RETURNING`, so nothing can be read from it.
+    is_unreadable: bool,
 }
 
 impl CteResult {
@@ -85,6 +90,7 @@ impl CteResult {
             columns,
             rows,
             enums: Vec::new(),
+            is_unreadable: false,
         }
     }
 }
@@ -2536,6 +2542,24 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<QueryResult> {
         let defaults_only = matches!(ins.source, InsertSource::DefaultValues);
+        let mut given = target_cols.iter().enumerate();
+        // `OVERRIDING USER VALUE` makes the values of identity columns count as left out.
+        let ignored: Vec<bool> = (target_cols.iter())
+            .map(|&c| {
+                ins.overriding == Some(Overriding::User) && schema.columns[c].identity.is_some()
+            })
+            .collect();
+        if let Some((_, &c)) = given.find(|&(cell, &c)| {
+            let col = &schema.columns[c];
+            let may_be_given = col.generated_expr.is_none()
+                && (ignored[cell] || ins.overriding == Some(Overriding::System));
+            columns::is_always_generated(col)
+                && !may_be_given
+                && !defaults_only
+                && !(0..input_rows.len()).all(|row| default_cells.contains(&(row, cell)))
+        }) {
+            return Err(columns::write_to_generated(&schema.columns[c]));
+        }
         let mut effects = Effects::on(schema);
         let rules = self.row_rules(schema)?;
         let is_plain = ins.on_conflict.is_none()
@@ -2688,18 +2712,6 @@ impl Session {
         // Sequences that columns take their values from.
         let mut sequences: HashMap<usize, Option<SequenceSchema>> = HashMap::new();
 
-        for &cidx in target_cols {
-            let is_default = |ri| {
-                let cell = target_cols.iter().position(|&c| c == cidx);
-                cell.is_some_and(|ci| default_cells.contains(&(ri, ci)))
-            };
-            if schema.columns[cidx].generated_expr.is_some()
-                && !defaults_only
-                && !(0..input_rows.len()).all(is_default)
-            {
-                return Err(columns::write_to_generated(&schema.columns[cidx]));
-            }
-        }
         for (ri, raw) in input_rows.into_iter().enumerate() {
             self.interrupt.tick()?;
             self.inserting.set(Some(ri));
@@ -2710,7 +2722,7 @@ impl Session {
             let mut row = vec![Value::Null; schema.columns.len()];
             let mut provided = vec![false; schema.columns.len()];
             for (ci, (&cidx, val)) in target_cols.iter().zip(raw).enumerate() {
-                if !default_cells.contains(&(ri, ci)) {
+                if !ignored[ci] && !default_cells.contains(&(ri, ci)) {
                     row[cidx] = coerce_column_value(val, &schema.columns[cidx])?;
                     provided[cidx] = true;
                 }
@@ -4117,6 +4129,12 @@ impl Session {
         }
         let mut res = CteResult::new(qr.columns, qr.rows);
         res.enums = self.enums_of_cte(cte, ctes)?;
+        res.is_unreadable = match &cte.body {
+            CteBody::Query(_) => false,
+            CteBody::Insert(ins) => ins.returning.is_empty(),
+            CteBody::Update(upd) => upd.returning.is_empty(),
+            CteBody::Delete(del) => del.returning.is_empty(),
+        };
         ctes.insert(cte.name.to_ascii_lowercase(), res);
         Ok(())
     }
@@ -5581,6 +5599,11 @@ impl Session {
                     && as_of.is_none()
                     && let Some(cte) = ctes.get(&name.to_ascii_lowercase())
                 {
+                    if cte.is_unreadable {
+                        return Err(SqlError::feature_not_supported(format!(
+                            "WITH query \"{name}\" does not have a RETURNING clause"
+                        )));
+                    }
                     let names = (cte.columns)
                         .iter()
                         .map(|c| (Some(qual.clone()), c.name.clone()))
@@ -8494,7 +8517,7 @@ fn matches_all(preds: &[CompiledExpr], row: &[Value]) -> SqlResult<bool> {
     Ok(true)
 }
 
-fn is_agg_name(name: &str) -> bool {
+pub(crate) fn is_agg_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "count"

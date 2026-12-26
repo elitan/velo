@@ -446,3 +446,38 @@ in transaction: E
 # alter table r drop column id;
 ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
 in transaction: E
+
+-- Move a sequence to another schema.
+# create schema s12; create sequence q12; create sequence s12.taken; create sequence taken;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# create table uses_q12(i int default nextval($$q12$$), own serial);
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# alter sequence q12 set schema missing;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# alter sequence q12 set schema public;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# alter sequence taken set schema s12;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# alter sequence uses_q12_own_seq set schema s12;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# insert into uses_q12 default values;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# alter sequence q12 set schema s12;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# insert into uses_q12 default values returning *;
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# select nextval($$s12.q12$$);
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E
+# select nextval($$q12$$);
+ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+in transaction: E

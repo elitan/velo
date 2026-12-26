@@ -2,7 +2,7 @@
 //! `psql` (`\d`, `\d+`, `\dt`, `\di`, `\dn`, `\l`, `\dv`), `tokio-postgres`, `sqlx`,
 //! Prisma, Drizzle, and Kysely introspect KvistDB seamlessly.
 
-use crate::ast::ForeignKeyAction;
+use crate::ast::{ForeignKeyAction, Identity};
 use crate::catalog::{
     ColumnInfo, KvView, SequenceSchema, TableSchema, encode_numeric_typmod, format_expr_sql,
     list_databases, list_enums, list_schemas, list_sequences, list_tables, list_views, schema_oid,
@@ -365,6 +365,9 @@ pub fn lookup_constraintdef<V: KvView + ?Sized>(
 /// What `pg_get_expr` gives for the default or the generation expression of a column.
 fn col_default_sql(t: &TableSchema, position: usize) -> Option<String> {
     let c = &t.columns[position];
+    if c.identity.is_some() {
+        return None;
+    }
     if c.auto_increment {
         let sequence = SequenceSchema::implicit(t, position).qualified_name();
         return Some(format!("nextval({})", regclass_literal(&sequence)));
@@ -501,11 +504,21 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("generation_expression", DataType::Text),
                     col("is_updatable", DataType::Text),
                 ];
+                let sequences = list_sequences(view)?;
                 let enums = list_enums(view)?;
                 let mut rows = Vec::new();
                 for t in &tables {
                     for (i, c) in t.columns.iter().enumerate() {
                         let sql = col_default_sql(t, i).map_or(Value::Null, Value::Text);
+                        let is_owned = |s: &&SequenceSchema| {
+                            (s.owner.as_ref()).is_some_and(|(id, name)| {
+                                *id == t.id && c.name.eq_ignore_ascii_case(name)
+                            })
+                        };
+                        let sequence = (c.identity).and_then(|_| sequences.iter().find(is_owned));
+                        let identity = |f: fn(&SequenceSchema) -> String| {
+                            sequence.map_or(Value::Null, |s| Value::Text(f(s)))
+                        };
                         let (default, generated) = match c.generated_expr {
                             Some(_) => (Value::Null, sql),
                             None => (sql, Value::Null),
@@ -584,13 +597,22 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Text(active_database.to_string()),
                             Value::Text(udt_schema),
                             Value::Text(udt_name),
-                            Value::Text("NO".into()),
-                            Value::Null,
-                            Value::Null,
-                            Value::Null,
-                            Value::Null,
-                            Value::Null,
-                            Value::Null,
+                            Value::Text(if sequence.is_some() { "YES" } else { "NO" }.into()),
+                            c.identity.map_or(Value::Null, |i| {
+                                let text = match i {
+                                    Identity::Always => "ALWAYS",
+                                    Identity::ByDefault => "BY DEFAULT",
+                                };
+                                Value::Text(text.into())
+                            }),
+                            identity(|s| s.start.to_string()),
+                            identity(|s| s.increment.to_string()),
+                            identity(|s| s.max_value.to_string()),
+                            identity(|s| s.min_value.to_string()),
+                            Value::Text(match sequence {
+                                Some(s) if s.cycle => "YES".into(),
+                                _ => "NO".into(),
+                            }),
                             Value::Text(
                                 if generated.is_null() {
                                     "NEVER"
@@ -1393,12 +1415,16 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Int64(typmod as i64),
                             Value::Bool(!c.nullable),
                             Value::Bool(
-                                c.default_expr.is_some()
+                                (c.default_expr.is_some() && c.identity.is_none())
                                     || c.generated_expr.is_some()
                                     || c.auto_increment,
                             ),
                             Value::Bool(false),
-                            Value::Text(String::new()),
+                            Value::Text(match c.identity {
+                                Some(Identity::Always) => "a".into(),
+                                Some(Identity::ByDefault) => "d".into(),
+                                None => String::new(),
+                            }),
                             Value::Text(if c.generated_expr.is_some() { "s" } else { "" }.into()),
                             Value::Bool(false),
                             Value::Bool(true),
@@ -2350,9 +2376,10 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                 for seq in list_sequences(view)? {
                     let owner = seq.owner.as_ref().and_then(|(id, column)| {
                         let t = tables.iter().find(|t| t.id == *id)?;
-                        Some((t.id, t.col_index(column)? + 1))
+                        let c = t.col_index(column)?;
+                        Some((t.id, c + 1, t.columns[c].identity.is_some()))
                     });
-                    if let Some((table, column)) = owner {
+                    if let Some((table, column, is_identity)) = owner {
                         rows.push(vec![
                             Value::Int64(1259),
                             Value::Int64(table_oid(seq.id)),
@@ -2360,7 +2387,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Int64(1259),
                             Value::Int64(table_oid(table)),
                             Value::Int64(column as i64),
-                            Value::Text("a".into()),
+                            Value::Text(if is_identity { "i" } else { "a" }.into()),
                         ]);
                     }
                 }

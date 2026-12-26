@@ -774,6 +774,7 @@ impl Session {
             }
             AlterTableAction::AlterColumnDropNotNull(name) => {
                 let c = column(schema, name)?;
+                reject_identity(schema, c, "")?;
                 if schema.primary_key.contains(&c) {
                     return Err(SqlError::Pg {
                         code: "42P16",
@@ -786,23 +787,68 @@ impl Session {
             AlterTableAction::AlterColumnSetDefault { name, expr } => {
                 let c = column(schema, name)?;
                 reject_generated(schema, c, "SET")?;
+                reject_identity(schema, c, "")?;
                 schema.columns[c].default_expr = Some(expr.clone());
                 self.check_default(schema, c)
             }
             AlterTableAction::AlterColumnDropDefault(name) => {
                 let c = column(schema, name)?;
                 reject_generated(schema, c, "DROP")?;
+                reject_identity(
+                    schema,
+                    c,
+                    "Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead.",
+                )?;
                 schema.columns[c].default_expr = None;
                 Ok(())
             }
-            AlterTableAction::AlterColumnAddIdentity { name, options } => {
+            AlterTableAction::AlterColumnSetIdentity {
+                name,
+                identity,
+                options,
+            } => {
+                let c = column(schema, name)?;
+                if schema.columns[c].identity.is_none() {
+                    return Err(not_identity(schema, c));
+                }
+                if identity.is_some() {
+                    schema.columns[c].identity = *identity;
+                }
+                for mut seq in self.owned_sequences(schema.id, Some(name))? {
+                    self.set_sequence_options(wb, &mut seq, options)?;
+                    save_sequence(wb, &seq)?;
+                }
+                Ok(())
+            }
+            AlterTableAction::AlterColumnDropIdentity { name, if_exists } => {
+                let c = column(schema, name)?;
+                if schema.columns[c].identity.is_none() {
+                    return match if_exists {
+                        true => Ok(()),
+                        false => Err(not_identity(schema, c)),
+                    };
+                }
+                schema.columns[c].identity = None;
+                schema.columns[c].default_expr = None;
+                let sequences = self.owned_sequences(schema.id, Some(name))?;
+                let what = format!("column {}", pg_quote_ident(name));
+                self.drop_sequences(wb, &sequences, Some(what), &[], Some(schema), true)
+            }
+            AlterTableAction::AlterColumnAddIdentity {
+                name,
+                identity,
+                options,
+            } => {
                 let c = column(schema, name)?;
                 let col = &mut schema.columns[c];
-                let problem = if col.nullable {
+                let problem = if col.identity.is_some() {
+                    "is already an identity column"
+                } else if col.nullable {
                     "must be declared NOT NULL before identity can be added"
                 } else if col.default_expr.is_some() || col.generated_expr.is_some() {
                     "already has a default value"
                 } else {
+                    col.identity = Some(*identity);
                     col.sequence_options = Some(options.clone());
                     self.create_column_sequence(wb, schema, c, &mut Vec::new())?;
                     return Ok(());
@@ -1950,6 +1996,31 @@ fn not_generated(schema: &TableSchema, c: usize) -> SqlError {
             schema.columns[c].name, schema.name
         ),
     }
+}
+
+fn not_identity(schema: &TableSchema, c: usize) -> SqlError {
+    SqlError::Pg {
+        code: "55000",
+        message: format!(
+            "column \"{}\" of relation \"{}\" is not an identity column",
+            schema.columns[c].name, schema.name
+        ),
+    }
+}
+
+/// Some changes are not for identity columns.
+fn reject_identity(schema: &TableSchema, c: usize, hint: &str) -> SqlResult<()> {
+    if schema.columns[c].identity.is_none() {
+        return Ok(());
+    }
+    let error = SqlError::syntax(format!(
+        "column \"{}\" of relation \"{}\" is an identity column",
+        schema.columns[c].name, schema.name
+    ));
+    Err(match hint {
+        "" => error,
+        hint => error.with_hint(hint),
+    })
 }
 
 /// `SET DEFAULT` and `DROP DEFAULT` are not for generated columns.

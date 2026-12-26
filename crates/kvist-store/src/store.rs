@@ -1966,21 +1966,29 @@ impl KvistStore {
             let b = dag.branch(branch)?;
             (b.id, b.head)
         };
-        // Only a commit can have changed what is stored.
-        let live = |map: &SequenceMap| map.get(branch).and_then(|m| m.get(key).copied());
-        let known = live(&self.shared.sequences.lock()).is_some_and(|(_, at)| at == head);
-        let stored = match known {
-            true => None,
-            false => self.get(branch, key)?,
+        let change = |current: Option<SequenceState>| -> std::result::Result<_, E> {
+            let mut state = current.unwrap_or(initial);
+            let result = f(&mut state)?;
+            state.descends = initial.descends;
+            state.changed_by(branch_id);
+            Ok((state, result))
         };
+        // Only a commit can have changed what is stored.
+        let mut map = self.shared.sequences.lock();
+        if let Some(live) = map.get_mut(branch).and_then(|m| m.get_mut(key))
+            && live.1 == head
+        {
+            let (state, result) = change(Some(live.0))?;
+            live.0 = state;
+            return Ok(result);
+        }
+        drop(map);
+        let stored = self.get(branch, key)?;
         let stored = stored.and_then(|raw| SequenceState::decode(&raw));
         let mut map = self.shared.sequences.lock();
-        let current = combined(live(&map).map(|l| l.0), stored);
-        let mut state = current.unwrap_or(initial);
-        let result = f(&mut state)?;
-        state.descends = initial.descends;
-        state.changed_by(branch_id);
         let states = map.entry(branch.to_string()).or_default();
+        let live = states.get(key).map(|l| l.0);
+        let (state, result) = change(combined(live, stored))?;
         states.insert(key.to_vec(), (state, head));
         Ok(result)
     }

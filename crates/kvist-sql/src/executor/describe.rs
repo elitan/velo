@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
+use super::columns::{is_always_generated, update_of_generated};
 use super::select::Bindings;
 use super::*;
 use crate::parser::reject_calls;
@@ -1204,12 +1205,8 @@ impl Session {
                 let cidx = (schema.col_index(name))
                     .ok_or_else(|| SqlError::undefined_column_of(&schema.name, name))?;
                 let col = &schema.columns[cidx];
-                if col.generated_expr.is_some() && !matches!(expr, Expr::Default) {
-                    return Err(SqlError::Pg {
-                        code: "428C9",
-                        message: format!("column \"{}\" can only be updated to DEFAULT", col.name),
-                    }
-                    .with_detail(format!("Column \"{}\" is a generated column.", col.name)));
+                if is_always_generated(col) && !matches!(expr, Expr::Default) {
+                    return Err(update_of_generated(col));
                 }
                 resolve_assigned(expr, env, &col.data_type, name)?;
             }

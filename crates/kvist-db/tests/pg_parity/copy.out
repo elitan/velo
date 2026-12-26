@@ -1155,3 +1155,49 @@ copy out, 3 columns
 COPY 8
 # copy (select 1) from stdin
 ERROR 42601 
+
+-- Line numbers in errors after values with line breaks.
+# create table m12(a text, b int);
+CREATE TABLE
+# copy m12 from stdin csv;
+COPY 0
+# "x
+ERROR 42601 
+# y",1
+ERROR 42601 
+# z,q
+ERROR 42601 
+# \.
+ERROR 42601 
+# copy m12 from stdin csv;
+COPY 0
+# a,1
+ERROR 42601 
+# "x
+ERROR 42601 
+# y",1
+ERROR 42601 
+# z,q
+ERROR 42601 
+# \.
+ERROR 42601 
+# copy m12 from stdin csv;
+COPY 0
+# a,1
+ERROR 42601 
+# b,"2
+ERROR 42601 
+# 2"
+ERROR 42601 
+# \.
+ERROR 42601 
+# copy m12 from stdin csv;
+COPY 0
+# a,1
+ERROR 42601 
+# "x
+ERROR 42601 
+# y",1,3
+ERROR 42601 
+# \.
+ERROR 42601 

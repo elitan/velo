@@ -10,16 +10,44 @@ pub(super) struct RowRules {
     generated: Vec<(usize, Expr)>,
 }
 
+/// Whether the user may only write `DEFAULT` to a column.
+pub(super) fn is_always_generated(col: &ColumnDef) -> bool {
+    col.generated_expr.is_some() || col.identity == Some(Identity::Always)
+}
+
+fn why_generated(col: &ColumnDef) -> String {
+    match col.identity {
+        Some(_) => format!(
+            "Column \"{}\" is an identity column defined as GENERATED ALWAYS.",
+            col.name
+        ),
+        None => format!("Column \"{}\" is a generated column.", col.name),
+    }
+}
+
+/// For anything but `DEFAULT` as the value in an `UPDATE`.
+pub(super) fn update_of_generated(col: &ColumnDef) -> SqlError {
+    SqlError::Pg {
+        code: "428C9",
+        message: format!("column \"{}\" can only be updated to DEFAULT", col.name),
+    }
+    .with_detail(why_generated(col))
+}
+
 /// For anything but `DEFAULT` as the value in an `INSERT`.
 pub(super) fn write_to_generated(col: &ColumnDef) -> SqlError {
-    SqlError::Pg {
+    let error = SqlError::Pg {
         code: "428C9",
         message: format!(
             "cannot insert a non-DEFAULT value into column \"{}\"",
             col.name
         ),
     }
-    .with_detail(format!("Column \"{}\" is a generated column.", col.name))
+    .with_detail(why_generated(col));
+    match col.identity {
+        Some(_) => error.with_hint("Use OVERRIDING SYSTEM VALUE to override."),
+        None => error,
+    }
 }
 
 /// The name that columns have for an enum.
