@@ -2,7 +2,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
-use crate::features::branches::delete_branch_inner;
+use crate::db::Branch;
+use crate::features::branches::delete_branch_if;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CleanupExpiredBranches;
@@ -30,9 +31,19 @@ pub async fn cleanup_expired_branches(
     .await?;
 
     for row in expired {
-        tracing::info!(branch_id = %row.id, slug = %row.slug, "deleting TTL-expired branch");
-        if let Err(err) = delete_branch_inner(&state, row.id).await {
-            tracing::warn!(branch_id = %row.id, error = %err, "failed deleting expired branch");
+        // The branch may have been given more time since the query above.
+        let expired = |b: &Branch| b.expires_at.is_some_and(|at| at <= now);
+        match delete_branch_if(&state, row.id, expired).await {
+            Ok(true) => {
+                tracing::info!(branch_id = %row.id, slug = %row.slug, "deleted TTL-expired branch");
+                state
+                    .realtime
+                    .invalidate_many(["branches", "projects", "snapshots", "system"]);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(branch_id = %row.id, error = %err, "failed deleting expired branch");
+            }
         }
     }
 

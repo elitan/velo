@@ -79,6 +79,50 @@
             "name": "created_at"
           }
         }
+      },
+      {
+        "name": "project_id",
+        "ordinal": 7,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "api_keys",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "name": "branch_prefix",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "api_keys",
+            "name": "branch_prefix"
+          }
+        }
+      },
+      {
+        "name": "role",
+        "ordinal": 9,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "api_keys",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "name": "expires_at",
+        "ordinal": 10,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "api_keys",
+            "name": "expires_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -91,7 +135,11 @@
       false,
       true,
       true,
-      false
+      false,
+      true,
+      true,
+      false,
+      true
     ]
   },
   "hash": "6990585a45d18a01b8dafbf9c670be7ec09fd0a2c429b57a11e09200b22d5b25"

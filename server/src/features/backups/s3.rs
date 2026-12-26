@@ -1,13 +1,24 @@
 //! Off-site S3 / Cloudflare R2 / MinIO backup and WAL archive replication
 //! built on `northstack::Storage`'s AWS Signature V4 client.
 
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use kvist_db::{sha256_path, verify_backup_sha256};
 use northstack::{S3Config, Storage};
 use uuid::Uuid;
 
 use crate::db::BackupPolicy;
+use crate::state::KvistRuntimeConfig;
+
+/// Maximum uncompressed bytes accepted when unpacking an S3 tar.gz backup archive (4 GiB).
+const MAX_UNPACKED_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum number of file entries accepted in a single backup archive.
+const MAX_ARCHIVE_ENTRIES: usize = 500_000;
 
 fn env_first(keys: &[&str]) -> Option<String> {
     for key in keys {
@@ -40,7 +51,50 @@ pub fn s3_credentials_configured() -> bool {
 /// Build an S3 `northstack::Storage` handle from a project's `BackupPolicy` + env credentials.
 /// Returns `Ok(None)` when `policy.s3_enabled` is false.
 pub fn resolve_s3_storage(policy: &BackupPolicy) -> Result<Option<Storage>, String> {
-    if !policy.s3_enabled {
+    let access_key_id = env_first(&[
+        "KVIST_S3_ACCESS_KEY_ID",
+        "S3_ACCESS_KEY_ID",
+        "AWS_ACCESS_KEY_ID",
+    ]);
+    let secret_access_key = env_first(&[
+        "KVIST_S3_SECRET_ACCESS_KEY",
+        "S3_SECRET_ACCESS_KEY",
+        "AWS_SECRET_ACCESS_KEY",
+    ]);
+    resolve_s3_storage_with_credentials(
+        policy,
+        access_key_id.as_deref(),
+        secret_access_key.as_deref(),
+        true,
+    )
+}
+
+/// Build an S3 `northstack::Storage` handle using credentials from `KvistRuntimeConfig`.
+///
+/// When `require_enabled` is `true`, returns `Ok(None)` if `policy.s3_enabled` is false.
+/// When `require_enabled` is `false` (for restoring, verifying, or deleting an existing S3 backup
+/// after replication was later turned off), resolves the bucket whenever `s3_bucket` and credentials
+/// are configured.
+pub fn resolve_s3_storage_with_config(
+    policy: &BackupPolicy,
+    config: &KvistRuntimeConfig,
+    require_enabled: bool,
+) -> Result<Option<Storage>, String> {
+    resolve_s3_storage_with_credentials(
+        policy,
+        config.s3_access_key_id.as_deref(),
+        config.s3_secret_access_key.as_deref(),
+        require_enabled,
+    )
+}
+
+fn resolve_s3_storage_with_credentials(
+    policy: &BackupPolicy,
+    access_key_id: Option<&str>,
+    secret_access_key: Option<&str>,
+    require_enabled: bool,
+) -> Result<Option<Storage>, String> {
+    if require_enabled && !policy.s3_enabled {
         return Ok(None);
     }
 
@@ -49,7 +103,13 @@ pub fn resolve_s3_storage(policy: &BackupPolicy) -> Result<Option<Storage>, Stri
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "S3 backup target is enabled, but s3Bucket is not configured".to_string())?;
+        .ok_or_else(|| {
+            if require_enabled {
+                "S3 backup target is enabled, but s3Bucket is not configured".to_string()
+            } else {
+                "S3 bucket is not configured in the project's backup policy".to_string()
+            }
+        })?;
 
     let region = if policy.s3_region.trim().is_empty() {
         "auto".to_string()
@@ -72,25 +132,23 @@ pub fn resolve_s3_storage(policy: &BackupPolicy) -> Result<Option<Storage>, Stri
         }
     };
 
-    let access_key_id = env_first(&[
-        "KVIST_S3_ACCESS_KEY_ID",
-        "S3_ACCESS_KEY_ID",
-        "AWS_ACCESS_KEY_ID",
-    ])
-    .ok_or_else(|| {
-        "Missing S3 access key: set KVIST_S3_ACCESS_KEY_ID (or S3_ACCESS_KEY_ID / AWS_ACCESS_KEY_ID)"
-            .to_string()
-    })?;
+    let access_key_id = access_key_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            "Missing S3 access key: set KVIST_S3_ACCESS_KEY_ID (or S3_ACCESS_KEY_ID / AWS_ACCESS_KEY_ID)"
+                .to_string()
+        })?;
 
-    let secret_access_key = env_first(&[
-        "KVIST_S3_SECRET_ACCESS_KEY",
-        "S3_SECRET_ACCESS_KEY",
-        "AWS_SECRET_ACCESS_KEY",
-    ])
-    .ok_or_else(|| {
-        "Missing S3 secret key: set KVIST_S3_SECRET_ACCESS_KEY (or S3_SECRET_ACCESS_KEY / AWS_SECRET_ACCESS_KEY)"
-            .to_string()
-    })?;
+    let secret_access_key = secret_access_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            "Missing S3 secret key: set KVIST_S3_SECRET_ACCESS_KEY (or S3_SECRET_ACCESS_KEY / AWS_SECRET_ACCESS_KEY)"
+                .to_string()
+        })?;
 
     let prefix = policy.s3_prefix.trim().trim_matches('/').to_string();
 
@@ -112,189 +170,26 @@ pub fn wal_s3_key(project_id: Uuid, segment_name: &str) -> String {
     format!("{project_id}/wal/{segment_name}")
 }
 
-const VAULT_BUNDLE_MAGIC: &[u8; 8] = b"KVISTBK1";
-
-fn collect_vault_files(
-    root: &Path,
-    cur: &Path,
-    out: &mut Vec<(String, std::path::PathBuf)>,
-) -> anyhow::Result<()> {
-    for entry in std::fs::read_dir(cur)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = entry.metadata()?;
-        if meta.is_dir() {
-            collect_vault_files(root, &path, out)?;
-        } else if meta.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .with_context(|| format!("stripping prefix from {}", path.display()))?;
-            let rel_str = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().to_string())
-                .collect::<Vec<_>>()
-                .join("/");
-            out.push((rel_str, path));
-        }
-    }
-    Ok(())
-}
-
-/// Deterministically pack a local backup vault directory into a single portable binary bundle.
-pub fn pack_vault_dir(dir: &Path) -> anyhow::Result<Vec<u8>> {
-    let mut files = Vec::new();
-    collect_vault_files(dir, dir, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut out = Vec::new();
-    out.extend_from_slice(VAULT_BUNDLE_MAGIC);
-    let count = u32::try_from(files.len()).context("too many files in backup vault")?;
-    out.extend_from_slice(&count.to_le_bytes());
-
-    for (rel, path) in files {
-        let rel_bytes = rel.as_bytes();
-        let rel_len = u32::try_from(rel_bytes.len()).context("backup file path too long")?;
-        let data = std::fs::read(&path)
-            .with_context(|| format!("reading backup file {}", path.display()))?;
-        out.extend_from_slice(&rel_len.to_le_bytes());
-        out.extend_from_slice(rel_bytes);
-        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        out.extend_from_slice(&data);
-    }
-    Ok(out)
-}
-
-/// Unpack a binary vault bundle into `dest` atomically (rejecting path traversal).
-pub fn unpack_vault_dir(bytes: &[u8], dest: &Path) -> anyhow::Result<()> {
-    if bytes.len() < 12 || &bytes[..8] != VAULT_BUNDLE_MAGIC {
-        bail!("invalid KvistDB backup bundle header");
-    }
-    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    let mut pos = 12usize;
-
-    let parent = dest
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("backup destination has no parent dir"))?;
-    std::fs::create_dir_all(parent)?;
-    let stage = parent.join(format!(
-        ".{}.s3unpack-{}-{}",
-        dest.file_name().and_then(|n| n.to_str()).unwrap_or("vault"),
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&stage)?;
-
-    let unpack_res: anyhow::Result<()> = (|| {
-        for _ in 0..count {
-            if pos + 4 > bytes.len() {
-                bail!("truncated backup bundle path length");
-            }
-            let rel_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-            pos += 4;
-            if pos + rel_len + 8 > bytes.len() {
-                bail!("truncated backup bundle entry header");
-            }
-            let rel = std::str::from_utf8(&bytes[pos..pos + rel_len])
-                .context("non-UTF8 path in backup bundle")?;
-            pos += rel_len;
-            let data_len = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
-            pos += 8;
-            if pos + data_len > bytes.len() {
-                bail!("truncated backup bundle payload for '{rel}'");
-            }
-            let payload = &bytes[pos..pos + data_len];
-            pos += data_len;
-
-            if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') {
-                bail!("invalid relative path '{rel}' in backup bundle");
-            }
-            let mut target = stage.clone();
-            for comp in rel.split('/') {
-                if comp.is_empty() || comp == "." || comp == ".." {
-                    bail!("unsafe path component in backup bundle: '{rel}'");
-                }
-                target.push(comp);
-            }
-            if let Some(p) = target.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            std::fs::write(&target, payload)?;
-        }
-        if pos != bytes.len() {
-            bail!("trailing bytes in backup bundle");
-        }
-        Ok(())
-    })();
-
-    if let Err(err) = unpack_res {
-        let _ = std::fs::remove_dir_all(&stage);
-        return Err(err);
-    }
-
-    if dest.exists() {
-        let _ = std::fs::remove_dir_all(dest);
-    }
-    std::fs::rename(&stage, dest)?;
-    Ok(())
-}
-
-/// Pack and upload a local backup vault directory (or single file) to S3.
-pub async fn upload_backup_dir_to_s3(
-    storage: &Storage,
-    local_path: &Path,
-    key: &str,
-) -> anyhow::Result<u64> {
-    let path_owned = local_path.to_path_buf();
-    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        if path_owned.is_dir() {
-            pack_vault_dir(&path_owned)
-        } else {
-            Ok(std::fs::read(&path_owned)?)
-        }
-    })
-    .await
-    .context("backup vault pack task panicked")??;
-    let len = bytes.len() as u64;
-    storage
-        .put(key, &bytes, "application/octet-stream")
-        .await
-        .with_context(|| format!("uploading backup vault to S3 key {key}"))?;
-    Ok(len)
-}
-
-/// Download and unpack a backup vault bundle from S3 into `local_dir`.
-/// Returns `Ok(true)` if downloaded, or `Ok(false)` if the object does not exist in S3.
-pub async fn download_backup_dir_from_s3(
-    storage: &Storage,
-    key: &str,
-    local_dir: &Path,
-) -> anyhow::Result<bool> {
-    let Some(obj) = storage
-        .get(key)
-        .await
-        .with_context(|| format!("downloading backup vault from S3 key {key}"))?
-    else {
-        return Ok(false);
-    };
-    let dest = local_dir.to_path_buf();
-    let bytes = obj.bytes;
-    tokio::task::spawn_blocking(move || unpack_vault_dir(&bytes, &dest))
-        .await
-        .context("backup vault unpack task panicked")??;
-    Ok(true)
-}
-
+/// Upload a local backup vault directory (packed as a deterministic `.tar.gz`) or regular file to S3.
 pub async fn upload_backup_to_s3(
     storage: &Storage,
     local_path: &Path,
     key: &str,
 ) -> anyhow::Result<()> {
-    let bytes = tokio::fs::read(local_path)
+    let meta = tokio::fs::metadata(local_path)
         .await
-        .with_context(|| format!("reading local backup archive {}", local_path.display()))?;
+        .with_context(|| format!("inspecting local backup archive {}", local_path.display()))?;
+    let bytes = if meta.is_dir() {
+        let dir = local_path.to_path_buf();
+        tokio::task::spawn_blocking(move || pack_dir_to_tar_gz(&dir))
+            .await
+            .context("packing backup directory task failed")??
+    } else {
+        tokio::fs::read(local_path)
+            .await
+            .with_context(|| format!("reading local backup archive {}", local_path.display()))?
+    };
+
     storage
         .put(key, &bytes, "application/gzip")
         .await
@@ -309,6 +204,32 @@ pub async fn download_backup_from_s3(
     key: &str,
     local_path: &Path,
 ) -> anyhow::Result<bool> {
+    hydrate_backup_from_s3(storage, key, local_path, None).await
+}
+
+/// Error returned when a backup downloaded from S3 fails its recorded SHA-256 checksum.
+#[derive(Debug)]
+pub struct S3ChecksumMismatchError(pub String);
+
+impl std::fmt::Display for S3ChecksumMismatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for S3ChecksumMismatchError {}
+
+/// Download a backup archive from S3 into a staging temp path, optionally verify its SHA-256
+/// digest BEFORE touching `local_path`, and atomically move it into `local_path`.
+///
+/// Returns `Ok(true)` when hydrated (or already present after a benign concurrent race),
+/// or `Ok(false)` when the object does not exist in S3.
+pub async fn hydrate_backup_from_s3(
+    storage: &Storage,
+    key: &str,
+    local_path: &Path,
+    expected_sha256: Option<&str>,
+) -> anyhow::Result<bool> {
     let Some(obj) = storage
         .get(key)
         .await
@@ -316,13 +237,96 @@ pub async fn download_backup_from_s3(
     else {
         return Ok(false);
     };
-    if let Some(parent) = local_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+
+    let parent = local_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid local backup path {}", local_path.display()))?;
+    tokio::fs::create_dir_all(parent).await?;
+
+    let base_name = local_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("backup");
+    let nonce = Uuid::now_v7();
+    let staging = parent.join(format!(".{base_name}.s3tmp-{nonce}"));
+
+    let unpack_result = stage_downloaded_payload(obj.bytes, &staging).await;
+    if let Err(err) = unpack_result {
+        cleanup_path(&staging).await;
+        return Err(err);
     }
-    let tmp = local_path.with_extension("tar.gz.s3tmp");
-    tokio::fs::write(&tmp, &obj.bytes).await?;
-    tokio::fs::rename(&tmp, local_path).await?;
+
+    if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty())
+        && let Err(err) = verify_backup_sha256(&staging, expected).await
+    {
+        cleanup_path(&staging).await;
+        return Err(S3ChecksumMismatchError(err.to_string()).into());
+    }
+
+    if let Err(err) = tokio::fs::rename(&staging, local_path).await {
+        // If another concurrent caller finished hydrating the exact same path, clean up our
+        // staging copy and verify the existing path is present.
+        cleanup_path(&staging).await;
+        if tokio::fs::try_exists(local_path).await.unwrap_or(false) {
+            if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+                verify_backup_sha256(local_path, expected)
+                    .await
+                    .map_err(|e| S3ChecksumMismatchError(e.to_string()))?;
+            }
+            return Ok(true);
+        }
+        return Err(err)
+            .with_context(|| format!("moving hydrated S3 backup into {}", local_path.display()));
+    }
+
     Ok(true)
+}
+
+/// Download a backup from S3 into an ephemeral staging directory, compute its SHA-256 checksum,
+/// and delete the temporary copy. Returns `Ok(None)` if the object does not exist in S3.
+pub async fn sha256_backup_in_s3(
+    storage: &Storage,
+    key: &str,
+    staging_parent: &Path,
+) -> anyhow::Result<Option<String>> {
+    let Some(obj) = storage
+        .get(key)
+        .await
+        .with_context(|| format!("downloading backup archive from S3 key {key}"))?
+    else {
+        return Ok(None);
+    };
+
+    tokio::fs::create_dir_all(staging_parent).await?;
+    let staging = staging_parent.join(format!(".verify-{}.s3tmp", Uuid::now_v7()));
+    let res = async {
+        stage_downloaded_payload(obj.bytes, &staging).await?;
+        let digest = sha256_path(&staging)
+            .await
+            .map_err(|e| anyhow::anyhow!("computing SHA-256 of S3 backup: {e}"))?;
+        Ok::<String, anyhow::Error>(digest)
+    }
+    .await;
+    cleanup_path(&staging).await;
+    res.map(Some)
+}
+
+async fn stage_downloaded_payload(bytes: Vec<u8>, staging: &Path) -> anyhow::Result<()> {
+    let is_tar_gz = is_tar_gz_archive(&bytes);
+    if is_tar_gz {
+        let dest = staging.to_path_buf();
+        tokio::task::spawn_blocking(move || unpack_tar_gz_to_dir(&bytes, &dest))
+            .await
+            .context("unpacking S3 backup archive task failed")??;
+    } else {
+        tokio::fs::write(staging, &bytes).await?;
+    }
+    Ok(())
+}
+
+async fn cleanup_path(path: &Path) {
+    let _ = tokio::fs::remove_dir_all(path).await;
+    let _ = tokio::fs::remove_file(path).await;
 }
 
 pub async fn delete_backup_from_s3(storage: &Storage, key: &str) -> anyhow::Result<()> {
@@ -422,4 +426,404 @@ pub async fn test_s3_connectivity(storage: &Storage) -> anyhow::Result<usize> {
         bail!("unexpected object count");
     }
     Ok(items.len())
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic POSIX ustar `.tar.gz` packing & hardened unpacking
+// ---------------------------------------------------------------------------
+
+fn collect_dir_files_sorted(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            bail!("refusing to archive symlink {}", path.display());
+        }
+        if meta.is_dir() {
+            collect_dir_files_sorted(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            validate_archive_rel_path(&rel)?;
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+fn validate_archive_rel_path(rel: &str) -> anyhow::Result<()> {
+    ensure!(!rel.is_empty(), "archive entry path must not be empty");
+    ensure!(
+        !rel.starts_with('/') && !rel.ends_with('/') && !rel.contains('\\') && !rel.contains('\0'),
+        "invalid archive entry path {rel:?}"
+    );
+    for seg in rel.split('/') {
+        ensure!(
+            !seg.is_empty() && seg != "." && seg != "..",
+            "unsafe archive entry path {rel:?}"
+        );
+    }
+    Ok(())
+}
+
+fn split_ustar_path(rel: &str) -> anyhow::Result<(String, String)> {
+    if rel.len() <= 100 {
+        return Ok((String::new(), rel.to_string()));
+    }
+    // Split on the rightmost '/' that keeps name <= 100 and prefix <= 155.
+    for (idx, sep) in rel.rmatch_indices('/') {
+        let prefix = &rel[..idx];
+        let name = &rel[idx + sep.len()..];
+        if !name.is_empty() && name.len() <= 100 && prefix.len() <= 155 {
+            return Ok((prefix.to_string(), name.to_string()));
+        }
+    }
+    bail!("archive entry path exceeds POSIX ustar length limit: {rel}");
+}
+
+fn write_octal_field(field: &mut [u8], value: u64) -> anyhow::Result<()> {
+    let width = field.len().saturating_sub(1);
+    let formatted = format!("{value:0width$o}");
+    ensure!(
+        formatted.len() <= width,
+        "tar header octal field overflow for value {value}"
+    );
+    field[..width].copy_from_slice(formatted.as_bytes());
+    field[width] = 0;
+    Ok(())
+}
+
+fn build_ustar_header(rel_path: &str, size: u64) -> anyhow::Result<[u8; 512]> {
+    let (prefix, name) = split_ustar_path(rel_path)?;
+    let mut header = [0u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    write_octal_field(&mut header[100..108], 0o644)?;
+    write_octal_field(&mut header[108..116], 0)?;
+    write_octal_field(&mut header[116..124], 0)?;
+    write_octal_field(&mut header[124..136], size)?;
+    write_octal_field(&mut header[136..148], 0)?;
+    // Checksum field must be 8 ASCII spaces during calculation.
+    header[148..156].fill(b' ');
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    if !prefix.is_empty() {
+        header[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+    }
+
+    let checksum: u64 = header.iter().map(|&b| u64::from(b)).sum();
+    let chk = format!("{checksum:06o}\0 ");
+    header[148..156].copy_from_slice(chk.as_bytes());
+    Ok(header)
+}
+
+pub(crate) fn pack_dir_to_tar_gz(dir: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut files = Vec::new();
+    collect_dir_files_sorted(dir, dir, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    let mut buf = [0u8; 64 * 1024];
+
+    for (rel, abs) in files {
+        let size = std::fs::metadata(&abs)?.len();
+        let header = build_ustar_header(&rel, size)?;
+        gz.write_all(&header)?;
+
+        let mut file = std::fs::File::open(&abs)?;
+        let mut written = 0u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            gz.write_all(&buf[..n])?;
+            written += n as u64;
+        }
+        ensure!(
+            written == size,
+            "file {} changed size while archiving",
+            abs.display()
+        );
+
+        let rem = (size % 512) as usize;
+        if rem != 0 {
+            let pad = [0u8; 512];
+            gz.write_all(&pad[..512 - rem])?;
+        }
+    }
+
+    // Two 512-byte zero blocks mark end-of-archive.
+    gz.write_all(&[0u8; 1024])?;
+    let finished = gz.finish()?;
+    Ok(finished)
+}
+
+fn is_tar_gz_archive(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 || bytes[0] != 0x1f || bytes[1] != 0x8b {
+        return false;
+    }
+    let mut decoder = GzDecoder::new(bytes);
+    let mut first_block = [0u8; 512];
+    if decoder.read_exact(&mut first_block).is_err() {
+        return false;
+    }
+    &first_block[257..262] == b"ustar"
+}
+
+fn parse_cstr_field(field: &[u8]) -> anyhow::Result<&str> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    std::str::from_utf8(&field[..end]).context("non-UTF-8 tar header field")
+}
+
+fn parse_octal_field(field: &[u8]) -> anyhow::Result<u64> {
+    let s = parse_cstr_field(field)?.trim();
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8).with_context(|| format!("invalid octal tar header field {s:?}"))
+}
+
+fn verify_tar_checksum(header: &[u8; 512]) -> anyhow::Result<()> {
+    let expected = parse_octal_field(&header[148..156])?;
+    let mut computed = 0u64;
+    for (idx, &b) in header.iter().enumerate() {
+        let val = if (148..156).contains(&idx) { b' ' } else { b };
+        computed += u64::from(val);
+    }
+    ensure!(
+        computed == expected,
+        "corrupt tar header checksum (expected {expected:o}, got {computed:o})"
+    );
+    Ok(())
+}
+
+pub(crate) fn unpack_tar_gz_to_dir(bytes: &[u8], dest_dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dest_dir)?;
+    let mut decoder = GzDecoder::new(bytes);
+    let mut total_bytes = 0u64;
+    let mut entry_count = 0usize;
+    let mut copy_buf = [0u8; 64 * 1024];
+
+    loop {
+        let mut header = [0u8; 512];
+        let mut read_so_far = 0usize;
+        while read_so_far < 512 {
+            let n = decoder.read(&mut header[read_so_far..])?;
+            if n == 0 {
+                if read_so_far == 0 {
+                    return Ok(());
+                }
+                bail!("truncated tar header in S3 backup archive");
+            }
+            read_so_far += n;
+        }
+
+        if header.iter().all(|&b| b == 0) {
+            // Drain remaining zero-padding blocks up to a small cap until gzip EOF so `GzDecoder`
+            // verifies the gzip CRC32/ISIZE trailer without allowing a trailing decompression bomb.
+            const MAX_TRAILING_ZERO_BYTES: usize = 64 * 1024;
+            let mut trailing_total = 0usize;
+            let mut tail_buf = [0u8; 4096];
+            loop {
+                let n = decoder
+                    .read(&mut tail_buf)
+                    .context("gzip stream/CRC verification failed at end of S3 backup archive")?;
+                if n == 0 {
+                    break;
+                }
+                ensure!(
+                    tail_buf[..n].iter().all(|&b| b == 0),
+                    "unexpected non-zero data after tar end-of-archive marker"
+                );
+                trailing_total += n;
+                ensure!(
+                    trailing_total <= MAX_TRAILING_ZERO_BYTES,
+                    "excessive trailing zero padding in S3 backup archive"
+                );
+            }
+            break;
+        }
+
+        verify_tar_checksum(&header)?;
+        entry_count += 1;
+        ensure!(
+            entry_count <= MAX_ARCHIVE_ENTRIES,
+            "S3 backup archive exceeds maximum entry count ({MAX_ARCHIVE_ENTRIES})"
+        );
+
+        let name = parse_cstr_field(&header[0..100])?;
+        let prefix = parse_cstr_field(&header[345..500])?;
+        let rel_path = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let typeflag = header[156];
+        let size = parse_octal_field(&header[124..136])?;
+
+        match typeflag {
+            b'5' => {
+                ensure!(
+                    size == 0,
+                    "tar directory entry {rel_path:?} must have zero size (got {size})"
+                );
+                let trimmed = rel_path.trim_end_matches('/');
+                if !trimmed.is_empty() {
+                    validate_archive_rel_path(trimmed)?;
+                    std::fs::create_dir_all(dest_dir.join(trimmed))?;
+                }
+            }
+            b'0' | 0 => {
+                validate_archive_rel_path(&rel_path)?;
+                total_bytes = total_bytes
+                    .checked_add(size)
+                    .ok_or_else(|| anyhow::anyhow!("archive size overflow"))?;
+                ensure!(
+                    total_bytes <= MAX_UNPACKED_ARCHIVE_BYTES,
+                    "S3 backup archive exceeds maximum unpacked size"
+                );
+
+                let out_path = dest_dir.join(&rel_path);
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut out_file = std::fs::File::create(&out_path)?;
+                let mut remaining = size;
+                while remaining > 0 {
+                    let to_read = remaining.min(copy_buf.len() as u64) as usize;
+                    decoder
+                        .read_exact(&mut copy_buf[..to_read])
+                        .context("truncated file data in S3 backup archive")?;
+                    out_file.write_all(&copy_buf[..to_read])?;
+                    remaining -= to_read as u64;
+                }
+                out_file.flush()?;
+            }
+            other => {
+                bail!("unsupported tar entry type 0x{other:02x} for {rel_path:?}");
+            }
+        }
+
+        let rem = (size % 512) as usize;
+        if rem != 0 {
+            let mut pad = [0u8; 512];
+            decoder
+                .read_exact(&mut pad[..512 - rem])
+                .context("truncated tar padding in S3 backup archive")?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tar_gz_roundtrip_and_path_traversal_rejection() {
+        let src = tempfile::tempdir().unwrap();
+        let nested = src.path().join("bk-123").join("pages");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(src.path().join("bk-123/manifest.json"), br#"{"ok":true}"#).unwrap();
+        std::fs::write(nested.join("deadbeef.pg"), vec![0xAB; 4096]).unwrap();
+
+        let archive = pack_dir_to_tar_gz(src.path()).unwrap();
+        assert!(is_tar_gz_archive(&archive));
+
+        let dst = tempfile::tempdir().unwrap();
+        unpack_tar_gz_to_dir(&archive, dst.path()).unwrap();
+
+        assert_eq!(
+            std::fs::read(dst.path().join("bk-123/manifest.json")).unwrap(),
+            br#"{"ok":true}"#
+        );
+        assert_eq!(
+            std::fs::read(dst.path().join("bk-123/pages/deadbeef.pg")).unwrap(),
+            vec![0xAB; 4096]
+        );
+
+        // Craft a malicious tar containing `../escape.txt` and ensure unpack rejects it.
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        let mut evil = [0u8; 512];
+        evil[..13].copy_from_slice(b"../escape.txt");
+        write_octal_field(&mut evil[100..108], 0o644).unwrap();
+        write_octal_field(&mut evil[124..136], 0).unwrap();
+        evil[148..156].fill(b' ');
+        evil[156] = b'0';
+        evil[257..263].copy_from_slice(b"ustar\0");
+        evil[263..265].copy_from_slice(b"00");
+        let chk: u64 = evil.iter().map(|&b| u64::from(b)).sum();
+        evil[148..156].copy_from_slice(format!("{chk:06o}\0 ").as_bytes());
+        gz.write_all(&evil).unwrap();
+        gz.write_all(&[0u8; 1024]).unwrap();
+        let evil_bytes = gz.finish().unwrap();
+
+        let evil_dst = tempfile::tempdir().unwrap();
+        assert!(unpack_tar_gz_to_dir(&evil_bytes, evil_dst.path()).is_err());
+    }
+
+    #[test]
+    fn tar_gz_long_ustar_paths_empty_files_bad_dir_size_and_corrupt_crc() {
+        // 1. Long USTAR path (>100 bytes using prefix) and 0-byte empty file roundtrip.
+        let src = tempfile::tempdir().unwrap();
+        let deep_rel = format!(
+            "{}/{}/manifest_entry_file_with_long_name.pg",
+            "a".repeat(60),
+            "b".repeat(55)
+        );
+        assert!(deep_rel.len() > 100);
+        let deep_abs = src.path().join(&deep_rel);
+        std::fs::create_dir_all(deep_abs.parent().unwrap()).unwrap();
+        std::fs::write(&deep_abs, b"long-path-payload").unwrap();
+        std::fs::write(src.path().join("empty.bin"), b"").unwrap();
+
+        let archive = pack_dir_to_tar_gz(src.path()).unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        unpack_tar_gz_to_dir(&archive, dst.path()).unwrap();
+        assert_eq!(
+            std::fs::read(dst.path().join(&deep_rel)).unwrap(),
+            b"long-path-payload"
+        );
+        assert_eq!(std::fs::read(dst.path().join("empty.bin")).unwrap(), b"");
+
+        // 2. Corrupting the gzip CRC32 trailer must be rejected!
+        let mut corrupt_crc = archive.clone();
+        let last = corrupt_crc.len() - 5;
+        corrupt_crc[last] ^= 0xFF;
+        let corrupt_dst = tempfile::tempdir().unwrap();
+        assert!(
+            unpack_tar_gz_to_dir(&corrupt_crc, corrupt_dst.path()).is_err(),
+            "corrupted gzip CRC32 trailer must fail unpack"
+        );
+
+        // 3. Directory entry with non-zero size must be rejected!
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        let mut bad_dir = [0u8; 512];
+        bad_dir[..4].copy_from_slice(b"dir/");
+        write_octal_field(&mut bad_dir[100..108], 0o755).unwrap();
+        write_octal_field(&mut bad_dir[124..136], 12).unwrap();
+        bad_dir[148..156].fill(b' ');
+        bad_dir[156] = b'5';
+        bad_dir[257..263].copy_from_slice(b"ustar\0");
+        bad_dir[263..265].copy_from_slice(b"00");
+        let chk: u64 = bad_dir.iter().map(|&b| u64::from(b)).sum();
+        bad_dir[148..156].copy_from_slice(format!("{chk:06o}\0 ").as_bytes());
+        gz.write_all(&bad_dir).unwrap();
+        gz.write_all(&[0u8; 1024]).unwrap();
+        let bad_dir_bytes = gz.finish().unwrap();
+        let bad_dir_dst = tempfile::tempdir().unwrap();
+        assert!(
+            unpack_tar_gz_to_dir(&bad_dir_bytes, bad_dir_dst.path()).is_err(),
+            "directory entry with non-zero size must fail unpack"
+        );
+    }
 }

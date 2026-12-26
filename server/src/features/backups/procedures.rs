@@ -9,8 +9,8 @@ use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use super::s3::{
-    backup_s3_key, delete_backup_from_s3, download_backup_dir_from_s3, resolve_s3_storage,
-    s3_credentials_configured, test_s3_connectivity, upload_backup_dir_to_s3,
+    S3ChecksumMismatchError, backup_s3_key, delete_backup_from_s3, hydrate_backup_from_s3,
+    resolve_s3_storage_with_config, sha256_backup_in_s3, test_s3_connectivity, upload_backup_to_s3,
 };
 use super::types::*;
 use crate::AppState;
@@ -239,7 +239,7 @@ pub async fn status(
         total_compressed_bytes: backup_agg.compressed,
         total_logical_bytes: backup_agg.logical,
         latest_backup_at: backup_agg.latest,
-        s3_credentials_configured: s3_credentials_configured(),
+        s3_credentials_configured: ctx.state.config.s3_credentials_configured(),
         disk_available_bytes: disk.as_ref().map(|d| d.available_bytes),
         disk_used_percent: disk.as_ref().map(|d| d.used_percent),
     })
@@ -308,61 +308,104 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
     let kind = input.kind.unwrap_or(BackupKind::Manual);
     let pinned = input.pinned.unwrap_or(false);
 
+    let s3_target = if policy.s3_enabled {
+        resolve_s3_storage_with_config(&policy, &state.config, true)
+            .map_err(RpcError::bad_request)?
+    } else {
+        None
+    };
+
     let kvistdb = std::sync::Arc::clone(&state.kvistdb);
-    let project_id_str = input.project_id.to_string();
+    let pid_str = input.project_id.to_string();
     let branch_slug_owned = branch.slug.clone();
-    let backup_id_str = backup_id.to_string();
-    let (archive_path, logical_bytes, mut compressed_bytes, wal_lsn, duration_ms) =
+    let bid_str = backup_id.to_string();
+    let (archive_path, logical_bytes, compressed_bytes, wal_lsn, duration_ms) =
         tokio::task::spawn_blocking(move || {
-            kvistdb.create_backup(&project_id_str, &branch_slug_owned, &backup_id_str)
+            kvistdb.create_backup(&pid_str, &branch_slug_owned, &bid_str)
         })
         .await
-        .map_err(|e| RpcError::internal(format!("backup task failed: {e}")))?
+        .map_err(RpcError::internal)?
         .map_err(map_kvist_err)?;
 
-    let sha256 = Some(sha256_path(&archive_path).await.map_err(map_kvist_err)?);
-    let archive_path_str = archive_path.to_string_lossy().to_string();
-
-    let (storage, s3_key, error_message) = if policy.s3_enabled {
-        match resolve_s3_storage(&policy) {
-            Ok(Some(s3)) => {
-                let key = backup_s3_key(input.project_id, backup_id);
-                match upload_backup_dir_to_s3(&s3, &archive_path, &key).await {
-                    Ok(uploaded_bytes) => {
-                        compressed_bytes = uploaded_bytes.max(compressed_bytes);
-                        (BackupStorage::S3, Some(key), None)
-                    }
-                    Err(err) => {
-                        // Retain the verified local backup vault & CoW snapshot so an S3 outage
-                        // never destroys a good local backup; record the failure + fire an alert.
-                        let msg =
-                            format!("S3 off-site upload failed (local backup retained): {err}");
-                        tracing::warn!(backup_id = %backup_id, error = %err, "{msg}");
-                        send_alert(
-                            &state.config,
-                            AlertSeverity::Warning,
-                            "backup.s3_upload_failed",
-                            &msg,
-                            json!({
-                                "projectId": input.project_id,
-                                "backupId": backup_id,
-                                "backupName": name,
-                            }),
-                        )
-                        .await;
-                        (BackupStorage::Local, None, Some(msg))
-                    }
-                }
-            }
-            Ok(None) => (BackupStorage::Local, None, None),
-            Err(msg) => {
-                let full_msg = format!("S3 off-site upload skipped (local backup retained): {msg}");
-                tracing::warn!(backup_id = %backup_id, "{full_msg}");
-                (BackupStorage::Local, None, Some(full_msg))
-            }
+    let sha256 = match sha256_path(&archive_path).await {
+        Ok(digest) => Some(digest),
+        Err(err) => {
+            cleanup_local_backup_artifacts(state, input.project_id, backup_id, &archive_path).await;
+            return Err(map_kvist_err(err));
         }
+    };
+    let archive_path_str = archive_path.to_string_lossy().to_string();
+    let logical_i64 = logical_bytes as i64;
+    let compressed_i64 = compressed_bytes as i64;
+    let wal_lsn_opt = Some(wal_lsn);
+
+    let (storage, s3_key) = if let Some(ref s3) = s3_target {
+        let key = backup_s3_key(input.project_id, backup_id);
+        if let Err(err) = upload_backup_to_s3(s3, &archive_path, &key).await {
+            let err_msg = format!("S3 backup upload failed: {err:#}");
+            tracing::error!(
+                project_id = %input.project_id,
+                backup_id = %backup_id,
+                key = %key,
+                error = %err_msg,
+                "off-site S3 backup upload failed"
+            );
+            send_alert(
+                &state.config,
+                AlertSeverity::Warning,
+                "backup.s3_upload_failed",
+                &err_msg,
+                json!({
+                    "projectId": input.project_id,
+                    "backupId": backup_id,
+                    "backupName": name,
+                }),
+            )
+            .await;
+            cleanup_local_backup_artifacts(state, input.project_id, backup_id, &archive_path).await;
+            let failed_at = Utc::now();
+            let failed_status = BackupStatus::Failed;
+            let failed_storage = BackupStorage::S3;
+            let failed_pinned = false;
+            let failed_retention_days = if policy.backup_retention_days > 0 {
+                policy.backup_retention_days.min(30)
+            } else {
+                7
+            };
+            let failed_expires_at = Some(failed_at + ChronoDuration::days(failed_retention_days));
+            let _ = sqlx::query!(
+                r#"INSERT INTO backups
+                   (id, project_id, branch_id, branch_slug, name, kind, status, storage_backend,
+                    archive_path, logical_bytes, compressed_bytes, wal_lsn, duration_ms, pinned,
+                    error_message, expires_at, created_at, sha256, s3_key, verified_at)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NULL, NULL)"#,
+                backup_id,
+                input.project_id,
+                branch.id,
+                branch.slug,
+                name,
+                kind,
+                failed_status,
+                failed_storage,
+                archive_path_str,
+                logical_i64,
+                compressed_i64,
+                wal_lsn_opt,
+                duration_ms,
+                failed_pinned,
+                err_msg,
+                failed_expires_at,
+                failed_at,
+                sha256
+            )
+            .execute(&state.db)
+            .await;
+            state.realtime.invalidate("backups");
+            return Err(RpcError::internal(anyhow::anyhow!(err_msg)));
+        }
+        (BackupStorage::S3, Some(key))
     } else {
-        (BackupStorage::Local, None, None)
+        (BackupStorage::Local, None)
     };
 
     let completed_at = Utc::now();
@@ -373,11 +416,9 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
         Some(completed_at + ChronoDuration::days(policy.backup_retention_days))
     };
     let status = BackupStatus::Ready;
-    let logical_i64 = logical_bytes as i64;
-    let compressed_i64 = compressed_bytes as i64;
-    let wal_lsn_opt = Some(wal_lsn);
+    let error_message: Option<String> = None;
 
-    let backup = sqlx::query_as!(
+    let backup = match sqlx::query_as!(
         Backup,
         r#"INSERT INTO backups
            (id, project_id, branch_id, branch_slug, name, kind, status, storage_backend,
@@ -407,7 +448,17 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
         verified_at
     )
     .fetch_one(&state.db)
-    .await?;
+    .await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            if let (Some(s3), Some(key)) = (&s3_target, s3_key.as_deref()) {
+                let _ = delete_backup_from_s3(s3, key).await;
+            }
+            cleanup_local_backup_artifacts(state, input.project_id, backup_id, &archive_path).await;
+            return Err(err.into());
+        }
+    };
 
     log_branch_event(
         &state.db,
@@ -415,18 +466,40 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
         Some(branch.id),
         &branch.slug,
         BranchEventType::Snapshotted,
-        Some("kvistdb_backup"),
+        Some(if backup.s3_key.is_some() {
+            "kvistdb_backup_s3"
+        } else {
+            "kvistdb_backup"
+        }),
         Some(duration_ms),
         Some(&format!(
-            "Created KvistDB CoW page backup '{}' ({} KB) in {:.2}ms",
+            "Created KvistDB CoW page backup '{}' ({} KB{}) in {:.2}ms",
             backup.name,
             compressed_bytes / 1024,
+            if backup.s3_key.is_some() {
+                ", replicated to S3"
+            } else {
+                ""
+            },
             duration_ms
         )),
     )
     .await;
 
     Ok(backup)
+}
+
+async fn cleanup_local_backup_artifacts(
+    state: &AppState,
+    project_id: Uuid,
+    backup_id: Uuid,
+    archive_path: &std::path::Path,
+) {
+    let _ = tokio::fs::remove_file(archive_path).await;
+    let _ = tokio::fs::remove_dir_all(archive_path).await;
+    let _ = state
+        .kvistdb
+        .delete_snapshot(&project_id.to_string(), &format!("_bk_{backup_id}"));
 }
 
 pub async fn pin(ctx: Ctx<AppState>, input: PinBackupInput) -> RpcResult<Backup> {
@@ -488,14 +561,21 @@ pub async fn delete(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Delet
 
     if let Some(ref key) = backup.s3_key
         && let Ok(policy) = ensure_backup_policy(&ctx.state.db, backup.project_id).await
-        && let Ok(Some(s3)) = resolve_s3_storage(&policy)
+        && let Ok(Some(s3)) = resolve_s3_storage_with_config(&policy, &ctx.state.config, false)
         && let Err(err) = delete_backup_from_s3(&s3, key).await
     {
         tracing::warn!(key, error = %err, "failed deleting backup object from S3");
     }
 
+    let canonical_vault = ctx
+        .state
+        .kvistdb
+        .backup_vault_dir(&backup.project_id.to_string(), &backup.id.to_string());
     let _ = tokio::fs::remove_file(&backup.archive_path).await;
     let _ = tokio::fs::remove_dir_all(&backup.archive_path).await;
+    if canonical_vault.as_path() != std::path::Path::new(&backup.archive_path) {
+        let _ = tokio::fs::remove_dir_all(&canonical_vault).await;
+    }
     let _ = ctx.state.kvistdb.delete_snapshot(
         &backup.project_id.to_string(),
         &format!("_bk_{}", backup.id),
@@ -519,22 +599,46 @@ pub async fn verify(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Verif
         .await?
         .ok_or_else(|| RpcError::not_found("backup not found"))?;
 
-    let archive_path = PathBuf::from(&backup.archive_path);
-    if !archive_path.exists()
-        && let Some(ref key) = backup.s3_key
-    {
+    let canonical_vault = ctx
+        .state
+        .kvistdb
+        .backup_vault_dir(&backup.project_id.to_string(), &backup.id.to_string());
+    let recorded_path = PathBuf::from(&backup.archive_path);
+    let local_path = if canonical_vault.exists() {
+        Some(canonical_vault)
+    } else if recorded_path.exists() {
+        Some(recorded_path)
+    } else {
+        None
+    };
+    let actual = if let Some(path) = local_path {
+        sha256_path(&path).await.map_err(map_kvist_err)?
+    } else if let Some(ref key) = backup.s3_key {
         let policy = ensure_backup_policy(&ctx.state.db, backup.project_id).await?;
-        if let Ok(Some(s3)) = resolve_s3_storage(&policy) {
-            let _ = download_backup_dir_from_s3(&s3, key, &archive_path).await;
-        }
-    }
-    if !archive_path.exists() {
+        let s3 = resolve_s3_storage_with_config(&policy, &ctx.state.config, false)
+            .map_err(RpcError::bad_request)?
+            .ok_or_else(|| {
+                RpcError::not_found(format!(
+                    "backup archive '{}' not found locally and S3 storage is not configured",
+                    backup.name
+                ))
+            })?;
+        let staging_parent = ctx.state.kvistdb.data_dir().join(".tmp-verify");
+        sha256_backup_in_s3(&s3, key, &staging_parent)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| {
+                RpcError::not_found(format!(
+                    "backup archive '{}' not found on disk or in S3",
+                    backup.name
+                ))
+            })?
+    } else {
         return Err(RpcError::not_found(format!(
             "backup archive '{}' not found on disk",
             backup.name
         )));
-    }
-    let actual = sha256_path(&archive_path).await.map_err(map_kvist_err)?;
+    };
     let valid = match backup.sha256.as_deref() {
         Some(expected) if !expected.is_empty() => actual.eq_ignore_ascii_case(expected),
         _ => true,
@@ -566,7 +670,7 @@ pub async fn verify(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Verif
 pub async fn test_s3(ctx: Ctx<AppState>, input: ProjectBackupInput) -> RpcResult<TestS3Output> {
     require_auth(&ctx).await?;
     let policy = ensure_backup_policy(&ctx.state.db, input.project_id).await?;
-    let s3 = match resolve_s3_storage(&policy) {
+    let s3 = match resolve_s3_storage_with_config(&policy, &ctx.state.config, true) {
         Ok(Some(s3)) => s3,
         Ok(None) => {
             return Ok(TestS3Output {
@@ -620,26 +724,75 @@ pub async fn recover_from_backup(
         "backup is not ready for recovery"
     );
 
-    let archive_path = PathBuf::from(&backup.archive_path);
-    if !archive_path.exists()
-        && let Some(ref key) = backup.s3_key
-    {
-        let policy = ensure_backup_policy(&ctx.state.db, backup.project_id).await?;
-        if let Ok(Some(s3)) = resolve_s3_storage(&policy) {
-            let _ = download_backup_dir_from_s3(&s3, key, &archive_path).await;
+    // Always hydrate into the current `KVIST_DATA_DIR`'s canonical vault path so S3 disaster
+    // recovery works seamlessly even when `KVIST_DATA_DIR` or working directory has changed.
+    let canonical_vault = ctx
+        .state
+        .kvistdb
+        .backup_vault_dir(&backup.project_id.to_string(), &backup.id.to_string());
+    let recorded_path = PathBuf::from(&backup.archive_path);
+    let archive_path = if canonical_vault.exists() {
+        if let Some(ref expected) = backup.sha256 {
+            verify_backup_sha256(&canonical_vault, expected)
+                .await
+                .map_err(map_kvist_err)?;
         }
-    }
-    if !archive_path.exists() {
+        canonical_vault
+    } else if recorded_path.exists() {
+        if let Some(ref expected) = backup.sha256 {
+            verify_backup_sha256(&recorded_path, expected)
+                .await
+                .map_err(map_kvist_err)?;
+        }
+        recorded_path
+    } else if let Some(ref key) = backup.s3_key {
+        let policy = ensure_backup_policy(&ctx.state.db, backup.project_id).await?;
+        let s3 = resolve_s3_storage_with_config(&policy, &ctx.state.config, false)
+            .map_err(RpcError::bad_request)?
+            .ok_or_else(|| {
+                RpcError::not_found(format!(
+                    "backup archive '{}' not found locally and S3 storage is not configured",
+                    backup.name
+                ))
+            })?;
+        let hydrated = hydrate_backup_from_s3(&s3, key, &canonical_vault, backup.sha256.as_deref())
+            .await
+            .map_err(|err| {
+                if let Some(mismatch) = err.downcast_ref::<S3ChecksumMismatchError>() {
+                    RpcError::conflict(mismatch.0.clone())
+                } else {
+                    RpcError::internal(err)
+                }
+            })?;
+        if !hydrated {
+            return Err(RpcError::not_found(format!(
+                "backup archive '{}' not found on disk or in S3 (key '{}')",
+                backup.name, key
+            )));
+        }
+        let canonical_str = canonical_vault.to_string_lossy().to_string();
+        if canonical_str != backup.archive_path {
+            let _ = sqlx::query!(
+                r#"UPDATE backups SET archive_path = $1 WHERE id = $2"#,
+                canonical_str,
+                backup.id
+            )
+            .execute(&ctx.state.db)
+            .await;
+        }
+        tracing::info!(
+            backup = %backup.name,
+            key = %key,
+            path = %canonical_vault.display(),
+            "hydrated missing local backup archive from S3"
+        );
+        canonical_vault
+    } else {
         return Err(RpcError::not_found(format!(
             "backup archive '{}' not found on disk",
             backup.name
         )));
-    }
-    if let Some(ref expected) = backup.sha256 {
-        verify_backup_sha256(&archive_path, expected)
-            .await
-            .map_err(map_kvist_err)?;
-    }
+    };
 
     let project = sqlx::query_as!(
         Project,
@@ -803,28 +956,37 @@ pub async fn recover_from_backup(
     Ok(out)
 }
 
-/// Zero-replay Continuous PITR to any exact UTC timestamp in KvistDB's Commit DAG!
-pub async fn recover_pitr(
-    ctx: Ctx<AppState>,
-    input: RecoverPitrInput,
-) -> RpcResult<RecoveryOutput> {
-    let actor = require_auth(&ctx).await?;
-    let policy = ensure_backup_policy(&ctx.state.db, input.project_id).await?;
+/// Fails unless the project's backup policy lets it go back to `target_time`.
+pub async fn check_pitr_window(
+    db: &SqlitePool,
+    project_id: Uuid,
+    target_time: DateTime<Utc>,
+) -> RpcResult<()> {
+    let policy = ensure_backup_policy(db, project_id).await?;
     ensure!(
         policy.pitr_retention_hours > 0,
         "Continuous PITR is disabled (0h) for this project. Enable a PITR window in Backup Policy first."
     );
     let now = Utc::now();
     ensure!(
-        input.target_time <= now + ChronoDuration::seconds(2),
+        target_time <= now + ChronoDuration::seconds(2),
         "PITR target time cannot be in the future"
     );
-    let policy_floor = now - ChronoDuration::hours(policy.pitr_retention_hours);
     ensure!(
-        input.target_time >= policy_floor,
+        target_time >= now - ChronoDuration::hours(policy.pitr_retention_hours),
         "target time is older than the configured {}h PITR retention window",
         policy.pitr_retention_hours
     );
+    Ok(())
+}
+
+/// Zero-replay Continuous PITR to any exact UTC timestamp in KvistDB's Commit DAG!
+pub async fn recover_pitr(
+    ctx: Ctx<AppState>,
+    input: RecoverPitrInput,
+) -> RpcResult<RecoveryOutput> {
+    let actor = require_auth(&ctx).await?;
+    check_pitr_window(&ctx.state.db, input.project_id, input.target_time).await?;
 
     let project = sqlx::query_as!(
         Project,

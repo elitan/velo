@@ -3,7 +3,7 @@
 mod procedures;
 pub mod types;
 
-pub use procedures::verify_bearer_token;
+pub use procedures::authenticate_api_key;
 
 use northstack::{Cron, Jobs, Rpc};
 

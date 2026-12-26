@@ -84,8 +84,13 @@ async fn main() -> anyhow::Result<()> {
 
                 // Start the embedded single-port PostgreSQL-wire proxy inside the same binary.
                 // KvistDB branches are 64-bit DAG pointers (0 KB idle RAM), so idle auto-freeze is unnecessary.
-                let bind_addr: SocketAddr =
-                    format!("{}:{}", runtime_cfg.proxy_host, runtime_cfg.proxy_port).parse()?;
+                let bind_addr: SocketAddr = runtime_cfg.proxy_bind_addr().map_err(|err| {
+                    anyhow::anyhow!(
+                        "invalid proxy bind address '{}:{}' ({err}). KVIST_PROXY_HOST must be a bind IP (e.g. 127.0.0.1 or 0.0.0.0); use KVIST_PROXY_PUBLIC_HOST for a DNS hostname",
+                        runtime_cfg.proxy_host,
+                        runtime_cfg.proxy_port
+                    )
+                })?;
                 let proxy_cfg = ProxyConfig {
                     bind_addr,
                     freeze_after: None,
@@ -96,6 +101,7 @@ async fn main() -> anyhow::Result<()> {
                     },
                     idle_check_interval: Duration::from_secs(5),
                     tls: runtime_cfg.proxy_tls_config(),
+                    tls_reload_interval: Duration::from_secs(runtime_cfg.proxy_tls_reload_secs),
                     max_connections: runtime_cfg.proxy_max_connections,
                     max_connections_per_branch: runtime_cfg.proxy_max_connections_per_branch,
                     drain_timeout: Duration::from_secs(runtime_cfg.shutdown_drain_secs),

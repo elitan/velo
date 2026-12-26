@@ -4,6 +4,23 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+/// Values of `api_keys.role`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, sqlx::Type, TS,
+)]
+pub enum ApiKeyRole {
+    #[serde(rename = "read")]
+    #[sqlx(rename = "read")]
+    Read,
+    #[serde(rename = "write")]
+    #[sqlx(rename = "write")]
+    Write,
+    #[default]
+    #[serde(rename = "admin")]
+    #[sqlx(rename = "admin")]
+    Admin,
+}
+
 /// Values of `backups.kind`.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, sqlx::Type, TS,
@@ -170,6 +187,10 @@ pub struct ApiKey {
     pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
     pub revoked_at: Option<chrono::DateTime<chrono::Utc>>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    pub project_id: Option<uuid::Uuid>,
+    pub branch_prefix: Option<String>,
+    pub role: ApiKeyRole,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Audit log of high-impact control-plane actions.

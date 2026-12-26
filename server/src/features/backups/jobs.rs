@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::procedures::{create_backup_inner, ensure_backup_policy};
-use super::s3::{delete_backup_from_s3, resolve_s3_storage};
+use super::s3::{delete_backup_from_s3, resolve_s3_storage_with_config};
 use super::types::CreateBackupInput;
 use crate::AppState;
 use crate::alerts::{AlertSeverity, send_alert};
@@ -97,11 +97,17 @@ pub async fn run_backup_maintenance(
             }
         }
 
-        let s3_storage = if policy.s3_enabled {
-            match resolve_s3_storage(&policy) {
+        let s3_storage = if policy
+            .s3_bucket
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            match resolve_s3_storage_with_config(&policy, &state.config, false) {
                 Ok(s) => s,
                 Err(msg) => {
-                    tracing::warn!(project = %project.slug, error = %msg, "invalid S3 policy during maintenance");
+                    if policy.s3_enabled {
+                        tracing::warn!(project = %project.slug, error = %msg, "invalid S3 policy during maintenance");
+                    }
                     None
                 }
             }
@@ -170,11 +176,23 @@ pub async fn run_backup_maintenance(
             if !claimed {
                 continue;
             }
-            if let (Some(s3), Some(key)) = (&s3_storage, b.s3_key.as_deref()) {
-                let _ = delete_backup_from_s3(s3, key).await;
+            if let (Some(s3), Some(key)) = (&s3_storage, b.s3_key.as_deref())
+                && let Err(err) = delete_backup_from_s3(s3, key).await
+            {
+                tracing::warn!(
+                    project = %project.slug,
+                    backup_id = %b.id,
+                    key = %key,
+                    error = %err,
+                    "failed deleting expired backup object from S3"
+                );
             }
+            let canonical_vault = state
+                .kvistdb
+                .backup_vault_dir(&project.id.to_string(), &b.id.to_string());
             let _ = tokio::fs::remove_file(&b.archive_path).await;
             let _ = tokio::fs::remove_dir_all(&b.archive_path).await;
+            let _ = tokio::fs::remove_dir_all(&canonical_vault).await;
             let _ = state
                 .kvistdb
                 .delete_snapshot(&project.id.to_string(), &format!("_bk_{}", b.id));

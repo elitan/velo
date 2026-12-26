@@ -309,9 +309,6 @@ async fn role_proxy_uri(
     } else {
         format!("{}/{}", project.slug, branch.slug)
     };
-    let encoded_route = crate::ops::percent_encode_uri_component(&route_key);
-    let encoded_role = crate::ops::percent_encode_uri_component(role_name);
-    let encoded_db = crate::ops::percent_encode_uri_component(&project.default_database);
     // KvistDB authenticates every wire connection with the branch's SCRAM-SHA-256 password.
     let effective_pw = state
         .kvistdb
@@ -322,16 +319,36 @@ async fn role_proxy_uri(
         )
         .map_err(map_kvist_err)?
         .unwrap_or_else(|| password.to_string());
-    let encoded_pw = crate::ops::percent_encode_uri_component(&effective_pw);
-    let sslmode = if state.config.proxy_tls_enabled() {
+    Ok(format_role_proxy_uri(
+        &state.config,
+        role_name,
+        &route_key,
+        &effective_pw,
+        &project.default_database,
+    ))
+}
+
+fn format_role_proxy_uri(
+    config: &crate::KvistRuntimeConfig,
+    role_name: &str,
+    route_key: &str,
+    password: &str,
+    database: &str,
+) -> String {
+    let encoded_route = crate::ops::percent_encode_uri_component(route_key);
+    let encoded_role = crate::ops::percent_encode_uri_component(role_name);
+    let encoded_db = crate::ops::percent_encode_uri_component(database);
+    let encoded_pw = crate::ops::percent_encode_uri_component(password);
+    let sslmode = if config.proxy_tls_enabled() {
         "require"
     } else {
         "disable"
     };
-    Ok(format!(
+    format!(
         "postgresql://{encoded_role}%40{encoded_route}:{encoded_pw}@{}:{}/{encoded_db}?sslmode={sslmode}",
-        state.config.proxy_host, state.config.proxy_port
-    ))
+        config.formatted_proxy_public_host(),
+        config.effective_proxy_public_port()
+    )
 }
 
 fn generate_password() -> String {
@@ -343,4 +360,25 @@ fn generate_password() -> String {
             CHARS[idx] as char
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_proxy_uri_uses_public_host_and_port() {
+        let cfg = crate::KvistRuntimeConfig {
+            proxy_host: "0.0.0.0".into(),
+            proxy_port: 54320,
+            proxy_public_host: Some("db.acme.example".into()),
+            proxy_public_port: Some(5432),
+            ..crate::KvistRuntimeConfig::default()
+        };
+        let uri = format_role_proxy_uri(&cfg, "app_user", "main", "secret", "postgres");
+        assert_eq!(
+            uri,
+            "postgresql://app_user%40main:secret@db.acme.example:5432/postgres?sslmode=disable"
+        );
+    }
 }

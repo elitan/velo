@@ -6,6 +6,9 @@
 'last_used_at' = "chrono::DateTime<chrono::Utc>"
 'revoked_at' = "chrono::DateTime<chrono::Utc>"
 'created_at' = "chrono::DateTime<chrono::Utc>"
+'project_id' = "uuid::Uuid"
+'role' = "crate::db::ApiKeyRole"
+'expires_at' = "chrono::DateTime<chrono::Utc>"
 
 [macros.table-overrides.'audit_logs']
 'id' = "uuid::Uuid"

@@ -8,7 +8,11 @@ import { Stat } from "./section";
 
 export function TelemetryStrip() {
   const o = api.system.overview.useQuery(null);
-  const proxy = `${o.proxyHost}:${o.proxyPort}`;
+  const formattedHost =
+    o.proxyHost.includes(":") && !o.proxyHost.startsWith("[")
+      ? `[${o.proxyHost}]`
+      : o.proxyHost;
+  const proxy = `${formattedHost}:${o.proxyPort}`;
   const isNative = o.storageDriver.startsWith("kvistdb");
   const showWarmPool = !isNative || o.warmPoolEnabled;
   return (

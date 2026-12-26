@@ -12,7 +12,11 @@ These work while `kvistdb` is running:
 kvistdb branch create agent_1                  # prints the connection string
 kvistdb branch create agent_2 --from agent_1   # branch from another branch
 kvistdb branch create before --at -5m          # branch from five minutes ago
+kvistdb branch create test_1 --ttl 2h          # deletes itself after two hours
 kvistdb branch list
+kvistdb branch info agent_1                    # when it was created and expires
+kvistdb branch diff agent_1                    # what changed compared to main
+kvistdb branch merge agent_1                   # merge into main
 kvistdb branch url agent_1                     # print the connection string again
 kvistdb branch reset agent_1                   # a fresh copy of main
 kvistdb branch delete agent_1
@@ -28,6 +32,50 @@ kvistdb branch reset main --from before
 `--at` reaches back 7 days by default; change this with `--retention-hours` when starting `kvistdb` (see [Self-hosting](self-hosting.md#the-kvistdb-server)).
 
 The commands find the server through its data folder. They use `./kvistdb-data` if it exists, and `~/.kvist/data` otherwise. Pass `--data-dir` if yours is somewhere else.
+
+A merge that conflicts changes nothing. Choose a side with `--strategy source` (the branch you merge) or `--strategy target`.
+
+## Run a command on a branch
+
+```sh
+kvistdb branch exec my_task -- npm run migrate
+kvistdb branch exec test_1 --ephemeral --ttl 1h -- npm test
+```
+
+The command gets the branch's connection string as `DATABASE_URL`, and its exit code is passed on. The branch is created if it doesn't exist yet. If it does, `--ttl` can only make it live longer: a branch that never expires stays that way.
+
+With `--ephemeral`, the branch is deleted when the command ends, fails or is stopped. It must be a new branch, so this never deletes one that you already had. Add `--ttl` so the branch also goes away if `kvistdb` itself is killed.
+
+## Use it in scripts
+
+Add `--json` to any `branch` command to get JSON. Errors are printed as `{"error": "..."}` on standard error, with exit code 1, or 2 for a mistake in the command. `branch exec` uses 127 if your command isn't found and 126 if it can't be started. With `branch exec --json`, the output of your command goes to standard error and standard output only has the report.
+
+## Tools for AI agents
+
+`kvistdb mcp` is an MCP server that talks over standard input and output. Its tools are `list_branches`, `create_branch`, `branch_info`, `query_sql`, `schema_diff`, `reset_branch` and `delete_branch`.
+
+```json
+{ "mcpServers": { "kvist": { "command": "kvistdb", "args": ["mcp"] } } }
+```
+
+These tools don't change, reset or delete `main`, or protected branches on a full server, and don't give out their connection strings.
+
+## Manage a full server
+
+The `branch` and `mcp` commands also work with a [full Kvist server](self-hosting.md):
+
+```sh
+export KVIST_URL=https://kvist.example.com
+export KVIST_API_KEY=kvist_...
+kvistdb branch create agent_1 --ttl 2h
+```
+
+Set `KVIST_PROJECT` or pass `--project` to choose a project. A few things differ:
+
+- `reset`, `diff` and `merge` use the branch's parent instead of `main` by default.
+- A branch that has child branches doesn't expire until they are gone.
+- Merging into a protected branch, which `main` is by default, needs `--confirm-protected`.
+- `--data-dir` always means a local `kvistdb`, also when `KVIST_URL` is set.
 
 ## Connection strings and passwords
 
@@ -47,8 +95,10 @@ Neon works in a similar way for [protected branches](https://neon.com/docs/guide
 
 An agent that only has a branch's connection string can't reach `main`. This holds as long as the agent can't do either of these:
 
-- **Run `kvistdb` commands, or read `kvistdb.secret` in the data folder.** Either one gives access to `main`. By default only your user account can do this, so run agents you don't trust in a container or as another user.
+- **Run `kvistdb branch` commands, or read `kvistdb.secret` in the data folder.** Either one gives access to `main`. By default only your user account can do this, so run agents you don't trust in a container or as another user.
 - **Read another branch's connection string**, for example from a `.env` file.
+
+`kvistdb mcp` keeps an agent off `main` only if the agent can't run other commands on that machine.
 
 Start the server with `--no-password` to turn passwords off. Every client that can connect can then open every branch.
 

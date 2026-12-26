@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
+  "query": "SELECT id FROM projects WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -9,7 +9,7 @@
         "type_info": "Null",
         "origin": {
           "Table": {
-            "table": "api_keys",
+            "table": "projects",
             "name": "id"
           }
         }
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "d4818d0884fee9c946b602691ff0b0cf3538ac57750e4ca77349511b171df212"
+  "hash": "0f797f257a16320fc6b5b7bb0ad6a859b85395d3cd1872c0ca071c81ade6e3fe"
 }

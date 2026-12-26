@@ -40,38 +40,10 @@ With Kvist, every agent gets its own branch:
 
 ## Install
 
-Paste this into Claude Code, Codex, Cursor or any other coding agent:
-
-```text
-Install Kvist on this machine. It is a Postgres-compatible database that
-gives every AI agent its own branch: https://github.com/elitan/kvist
-
-1. Check that git, a C compiler, stable Rust and psql are installed.
-   Ask me before you install anything that is missing.
-2. Clone the repo to ~/kvist. In that folder, run:
-   cargo install --locked --path crates/kvist-db
-3. Start this in the background: kvistdb --listen 127.0.0.1:5433
-   If the port is taken, use the next free one. Keep it on 127.0.0.1.
-4. Test it. Run "kvistdb branch create kvist_test", which prints a
-   connection string. Use it with psql to create a small table. Show me
-   that the table does not exist on main, using the connection string from
-   "kvistdb branch url main". Then run "kvistdb branch delete kvist_test".
-5. Tell me how to stop and restart it, and how to get the connection string
-   for main.
-6. Ask if I want you to add the Kvist instructions for agents, found in
-   README.md in the repo, to a project of mine.
-
-Do not change any of my existing projects or databases without asking.
-```
-
-<details>
-<summary>Install it by hand</summary>
-
-You need [Rust](https://rustup.rs) and a C compiler.
+Install the prebuilt `kvistdb` binary (Linux x86\_64/arm64, Apple Silicon macOS) with SHA-256 verification:
 
 ```sh
-git clone https://github.com/elitan/kvist.git && cd kvist
-cargo install --locked --path crates/kvist-db
+curl -fsSL https://raw.githubusercontent.com/elitan/kvist/main/scripts/install.sh | sh
 kvistdb --listen 127.0.0.1:5433
 ```
 
@@ -79,6 +51,58 @@ Then connect from another terminal:
 
 ```sh
 psql "$(kvistdb branch url main)"
+```
+
+Or run with Docker:
+
+```sh
+docker run -d --name kvistdb \
+  -p 127.0.0.1:5433:5432 \
+  -v kvist-data:/data \
+  ghcr.io/elitan/kvistdb:latest
+```
+
+To also install the full `kvist` server (dashboard, REST API and branch proxy), pass `--with-server` to the installer, use `ghcr.io/elitan/kvist:latest`, or use the [Homebrew formula](docs/self-hosting.md#homebrew).
+
+<details>
+<summary>Let your coding agent install it</summary>
+
+Paste this into Claude Code, Codex, Cursor or any other coding agent:
+
+```text
+Install Kvist on this machine. It is a Postgres-compatible database that
+gives every AI agent its own branch: https://github.com/elitan/kvist
+
+1. Install the prebuilt kvistdb binary with:
+   curl -fsSL https://raw.githubusercontent.com/elitan/kvist/main/scripts/install.sh | sh
+   Ensure ~/.local/bin is on PATH. If this OS/architecture has no prebuilt
+   binary, ask me before cloning the repo to ~/kvist and running:
+   cargo install --locked --path crates/kvist-db
+2. Start this in the background: kvistdb --listen 127.0.0.1:5433
+   If the port is taken, use the next free one. Keep it on 127.0.0.1.
+3. Test it. Run "kvistdb branch create kvist_test", which prints a
+   connection string. Use it with psql to create a small table. Show me
+   that the table does not exist on main, using the connection string from
+   "kvistdb branch url main". Then run "kvistdb branch delete kvist_test".
+4. Tell me how to stop and restart it, and how to get the connection string
+   for main.
+5. Ask if I want you to add the Kvist instructions for agents, found in
+   README.md in the repo, to a project of mine.
+
+Do not change any of my existing projects or databases without asking.
+```
+
+</details>
+
+<details>
+<summary>Build from source (fallback)</summary>
+
+You need [Rust](https://rustup.rs) and a C compiler.
+
+```sh
+git clone https://github.com/elitan/kvist.git && cd kvist
+cargo install --locked --path crates/kvist-db
+kvistdb --listen 127.0.0.1:5433
 ```
 
 </details>
@@ -100,6 +124,16 @@ kvistdb branch reset agent_1     # a fresh copy of main
 kvistdb branch delete agent_1    # or throw it away
 ```
 
+Add `--ttl 2h` when you create a branch and it deletes itself.
+
+### Run a command on its own branch
+
+This creates a branch, runs the tests with `DATABASE_URL` set to it, and deletes it again, also when the tests fail:
+
+```sh
+kvistdb branch exec test_1 --ephemeral --ttl 1h -- npm test
+```
+
 ### Or let agents create their own
 
 Load your development data into `main`, then add this to your project's `AGENTS.md` or `CLAUDE.md`:
@@ -116,6 +150,14 @@ Never connect to the `main` database branch. For each task:
    kvistdb branch delete my_task
 ```
 
+### Give agents tools instead
+
+`kvistdb mcp` is an [MCP](https://modelcontextprotocol.io) server with tools to create, query, compare, reset and delete branches. Agents can read and copy `main` with it, but not change it. For Claude Code:
+
+```sh
+claude mcp add kvist -- kvistdb mcp
+```
+
 ### Create branches from your own platform
 
 The [full Kvist server](docs/self-hosting.md) adds a REST API and a web dashboard. Give a branch a time limit and it deletes itself:
@@ -127,7 +169,9 @@ curl -X POST http://localhost:3000/api/v1/branches \
   -d '{"name": "agent-42", "ttlHours": 24}'
 ```
 
-The response includes the connection string to give your agent. The full server doesn't have branch passwords yet, so only use it with agents you trust.
+The response includes the connection string and per-branch password to give your agent, so each agent can only access its own branch. An agent that creates its own branches can get an [API key](docs/self-hosting.md#api-keys) that only works for those.
+
+The `kvistdb branch` and `kvistdb mcp` commands work with the full server too: set `KVIST_URL` and `KVIST_API_KEY`.
 
 ### Works with your tools
 

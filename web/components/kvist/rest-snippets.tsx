@@ -3,7 +3,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CopyButton } from "./copy-button";
 import { Section } from "./section";
 
-type Endpoint = { id: string; method: "GET" | "POST" | "DELETE"; path: string; about: string; curl: string };
+type Endpoint = { id: string; method: "GET" | "POST" | "PATCH" | "DELETE"; path: string; about: string; curl: string };
 
 // A made-up branch, the one the create example makes. These commands get pasted
 // as they are, and two of them destroy data.
@@ -71,6 +71,50 @@ function buildEndpoints(origin: string, project: string): Endpoint[] {
         `${auth} \\`,
         `${json} \\`,
         `  -d '{"name":"before-migration"}'`,
+      ].join("\n"),
+    },
+    {
+      id: "query",
+      method: "POST",
+      path: "/api/v1/branches/{slug}/query",
+      about: "Run SQL on a branch. A read key can only run SQL that reads.",
+      curl: [
+        `curl -X POST ${branch("/query")} \\`,
+        `${auth} \\`,
+        `${json} \\`,
+        `  -d '{"sql":"SELECT 1"}'`,
+      ].join("\n"),
+    },
+    {
+      id: "data-diff",
+      method: "GET",
+      path: "/api/v1/branches/{slug}/data-diff",
+      about: "The rows a branch changed compared to its parent, and what a merge would conflict on.",
+      curl: [`curl ${branch("/data-diff")} \\`, auth].join("\n"),
+    },
+    {
+      id: "merge",
+      method: "POST",
+      path: "/api/v1/branches/{slug}/merge",
+      about:
+        "Merge a branch into its parent. Conflicts change nothing, unless you choose a side with strategy. A protected parent needs confirmProtectedWrite.",
+      curl: [
+        `curl -X POST ${branch("/merge")} \\`,
+        `${auth} \\`,
+        `${json} \\`,
+        `  -d '{"strategy":"abort"}'`,
+      ].join("\n"),
+    },
+    {
+      id: "update",
+      method: "PATCH",
+      path: "/api/v1/branches/{slug}",
+      about: "Change when a branch deletes itself, or its protection.",
+      curl: [
+        `curl -X PATCH ${branch()} \\`,
+        `${auth} \\`,
+        `${json} \\`,
+        `  -d '{"ttlHours":48}'`,
       ].join("\n"),
     },
     {

@@ -1,5 +1,6 @@
 use chrono::Utc;
-use northstack::{Ctx, RpcResult, ensure};
+use kvist_core::normalize_slug;
+use northstack::{Ctx, RpcError, RpcResult, ensure};
 use rand::Rng;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -7,7 +8,8 @@ use uuid::Uuid;
 
 use super::types::*;
 use crate::AppState;
-use crate::db::ApiKey;
+use crate::db::{ApiKey, ApiKeyRole};
+use crate::errors::map_kvist_err;
 use crate::security::{record_audit, require_auth};
 
 pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListApiKeysOutput> {
@@ -15,7 +17,10 @@ pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListApiKeysOutput
     let keys = sqlx::query_as!(ApiKey, r#"SELECT * FROM api_keys ORDER BY created_at DESC"#)
         .fetch_all(&ctx.state.db)
         .await?;
-    Ok(ListApiKeysOutput { keys })
+    Ok(ListApiKeysOutput {
+        keys,
+        allow_open_api: ctx.state.config.allow_open_api,
+    })
 }
 
 pub async fn create(ctx: Ctx<AppState>, input: CreateApiKeyInput) -> RpcResult<CreateApiKeyOutput> {
@@ -23,28 +28,61 @@ pub async fn create(ctx: Ctx<AppState>, input: CreateApiKeyInput) -> RpcResult<C
     let name = input.name.trim();
     ensure!(!name.is_empty(), "API key name is required");
     ensure!(name.chars().count() <= 80, "API key name is too long");
+    if let Some(project_id) = input.project_id {
+        sqlx::query_scalar!(r#"SELECT id FROM projects WHERE id = $1"#, project_id)
+            .fetch_optional(&ctx.state.db)
+            .await?
+            .ok_or_else(|| RpcError::not_found("project not found"))?;
+    }
+    let branch_prefix = input
+        .branch_prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(normalize_slug)
+        .transpose()
+        .map_err(map_kvist_err)?;
 
     let mut bytes = [0u8; 24];
     rand::rng().fill(&mut bytes);
     let hex_secret: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     let token = format!("kvist_{hex_secret}");
     let prefix = format!("kvist_{}", &hex_secret[..8]);
-    let hash = sha256_hex(&token);
-    let id = Uuid::now_v7();
     let now = Utc::now();
+    ensure!(
+        input.expires_at.is_none_or(|at| at > now),
+        "the expiry time must be in the future"
+    );
 
-    let key = sqlx::query_as!(
-        ApiKey,
-        r#"INSERT INTO api_keys (id, name, key_prefix, key_hash, last_used_at, revoked_at, created_at)
-           VALUES ($1, $2, $3, $4, NULL, NULL, $5)
-           RETURNING *"#,
-        id,
-        name,
-        prefix,
-        hash,
-        now
+    let key = ApiKey {
+        id: Uuid::now_v7(),
+        name: name.into(),
+        key_prefix: prefix,
+        key_hash: sha256_hex(&token),
+        last_used_at: None,
+        revoked_at: None,
+        created_at: now,
+        project_id: input.project_id,
+        branch_prefix,
+        role: input.role.unwrap_or(ApiKeyRole::Admin),
+        expires_at: input.expires_at,
+    };
+    // No `RETURNING *`: sqlx takes the bound NULLs for values that are never NULL.
+    sqlx::query!(
+        r#"INSERT INTO api_keys
+           (id, name, key_prefix, key_hash, created_at, project_id, branch_prefix, role, expires_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"#,
+        key.id,
+        key.name,
+        key.key_prefix,
+        key.key_hash,
+        key.created_at,
+        key.project_id,
+        key.branch_prefix,
+        key.role,
+        key.expires_at
     )
-    .fetch_one(&ctx.state.db)
+    .execute(&ctx.state.db)
     .await?;
 
     record_audit(
@@ -52,7 +90,13 @@ pub async fn create(ctx: Ctx<AppState>, input: CreateApiKeyInput) -> RpcResult<C
         &actor,
         "api_keys.create",
         &key.name,
-        Some(&key.key_prefix),
+        Some(&format!(
+            "{} role={:?} project={} branches={}",
+            key.key_prefix,
+            key.role,
+            key.project_id.map_or("*".into(), |id| id.to_string()),
+            key.branch_prefix.as_deref().unwrap_or(""),
+        )),
     )
     .await;
 
@@ -94,31 +138,35 @@ pub async fn revoke(ctx: Ctx<AppState>, input: RevokeApiKeyInput) -> RpcResult<R
     Ok(RevokeApiKeyOutput { revoked })
 }
 
-pub async fn verify_bearer_token(db: &SqlitePool, raw_token: &str) -> bool {
+/// Look up the key behind a bearer token. Unknown, revoked and expired keys are `UNAUTHORIZED`.
+pub async fn authenticate_api_key(db: &SqlitePool, raw_token: &str) -> RpcResult<ApiKey> {
     let token = raw_token.trim();
+    let invalid = || RpcError::unauthorized("Invalid or revoked API key");
     if !token.starts_with("kvist_") {
-        return false;
+        return Err(invalid());
     }
     let hash = sha256_hex(token);
-    let Ok(Some(id)) = sqlx::query_scalar!(
-        r#"SELECT id FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL"#,
+    let key = sqlx::query_as!(
+        ApiKey,
+        r#"SELECT * FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL"#,
         hash
     )
     .fetch_optional(db)
-    .await
-    else {
-        return false;
-    };
+    .await?
+    .ok_or_else(invalid)?;
 
     let now = Utc::now();
+    if key.expires_at.is_some_and(|at| at <= now) {
+        return Err(RpcError::unauthorized("This API key has expired"));
+    }
     let _ = sqlx::query!(
         r#"UPDATE api_keys SET last_used_at = $1 WHERE id = $2"#,
         now,
-        id
+        key.id
     )
     .execute(db)
     .await;
-    true
+    Ok(key)
 }
 
 fn sha256_hex(input: &str) -> String {

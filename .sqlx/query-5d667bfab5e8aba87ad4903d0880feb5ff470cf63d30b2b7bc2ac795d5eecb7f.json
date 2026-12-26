@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE api_keys SET project_id = NULL, role = 'read', expires_at = $1\n           WHERE project_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "5d667bfab5e8aba87ad4903d0880feb5ff470cf63d30b2b7bc2ac795d5eecb7f"
+}

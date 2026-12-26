@@ -234,6 +234,15 @@ function BackupRow({ backup, retentionDays }: { backup: Backup; retentionDays: n
           >
             {KIND_LABELS[backup.kind]}
           </Badge>
+          {backup.storageBackend === "s3" ? (
+            <Badge
+              variant="outline"
+              title={backup.s3Key ?? undefined}
+              className="font-normal text-muted-foreground"
+            >
+              S3
+            </Badge>
+          ) : null}
           <StatusBadge backup={backup} />
         </div>
         <p className="mt-0.5 truncate text-xs text-muted-foreground">
@@ -252,7 +261,7 @@ function BackupRow({ backup, retentionDays }: { backup: Backup; retentionDays: n
         {isReady ? <Size backup={backup} /> : <span className="text-muted-foreground">–</span>}
       </TableCell>
       <TableCell className="hidden pr-6 xl:table-cell">
-        <Kept backup={backup} now={now} />
+        {isReady ? <Kept backup={backup} now={now} /> : <span className="text-muted-foreground">–</span>}
       </TableCell>
       <TableCell className="pr-3">
         <div className="flex items-center justify-end gap-1">
@@ -273,7 +282,7 @@ function BackupRow({ backup, retentionDays }: { backup: Backup; retentionDays: n
                 size="icon-sm"
                 aria-label={`Pin ${backup.name}`}
                 aria-pressed={backup.pinned}
-                disabled={pin.isPending}
+                disabled={!isReady || pin.isPending}
                 className="text-muted-foreground hover:text-foreground aria-pressed:text-foreground"
                 onClick={togglePin}
               >

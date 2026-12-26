@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT * FROM branches WHERE project_id = $1 AND slug = $2 LIMIT 1",
+  "query": "SELECT * FROM branches WHERE project_id = $1 AND slug = $2",
   "describe": {
     "columns": [
       {
@@ -286,5 +286,5 @@
       true
     ]
   },
-  "hash": "690e331d7a1f591d4ab6f0eacf276acc95c0ccd0d9eaad74173dbcf706bb5a1f"
+  "hash": "76d17e94e5e7cec45c4e1f67e539bd56a13f36815215749d2604f94bc6040bf6"
 }
