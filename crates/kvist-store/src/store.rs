@@ -12,9 +12,9 @@ use parking_lot::{Mutex, ReentrantMutex, RwLock, RwLockReadGuard};
 
 use crate::btree::{
     BTreeCursor, DiffEntry, DiffStats, MergeConflict, PageAlloc, btree_bulk_put_sorted,
-    btree_collect_range_subtrees, btree_delete, btree_diff, btree_for_each_range, btree_get,
-    btree_get_with, btree_put, btree_range_limit, btree_three_way_merge, btree_verify,
-    collect_reachable_pages, read_meta_blob,
+    btree_collect_range_subtrees, btree_delete, btree_diff, btree_flatten_if_high,
+    btree_for_each_range, btree_get, btree_get_with, btree_put, btree_range_limit,
+    btree_three_way_merge, btree_verify, collect_reachable_pages, read_meta_blob,
 };
 use crate::cache::{FxHashMap, PageCache};
 use crate::dag::{BranchInfo, CommitId, CommitNode, DagState, MergeStrategy, SnapshotInfo};
@@ -491,7 +491,19 @@ impl StoreShared {
             tx_id,
         );
         alloc.skip_hashes = true;
-        let applied = Self::apply_ops(&mut alloc, root, ops);
+        let mut applied = Self::apply_ops(&mut alloc, root, ops);
+        if let Err(StoreError::CorruptPage { .. }) = applied {
+            alloc.rollback();
+            // Maybe nothing is wrong except that the tree is too high.
+            let keys = ops.iter().map(|op| match op {
+                KvOp::Put { key, .. } | KvOp::Delete { key } => key.as_slice(),
+            });
+            if let Ok(flat) = btree_flatten_if_high(&mut alloc, root, keys)
+                && flat != root
+            {
+                applied = Self::apply_ops(&mut alloc, flat, ops);
+            }
+        }
         if applied.is_err() {
             alloc.rollback();
         }
@@ -1470,6 +1482,8 @@ impl KvistStore {
             .retain(|pid| allocated.contains(pid) && unusable.insert(*pid));
 
         let ckpt_lsn = superblock.wal_checkpoint_lsn;
+        // Replaying the log changes the one in memory.
+        let on_disk = superblock.clone();
         let flusher = Flusher::new(Arc::clone(&wal_io));
         let ws = WriteState {
             free_pages: std::mem::take(&mut dag.free_pages),
@@ -1570,6 +1584,11 @@ impl KvistStore {
                 return Err(StoreError::CorruptSuperblock(
                     "no valid superblock, but this is not a new database".into(),
                 ));
+            }
+            // The last checkpoint may not have come to this, and the next line can cut the log.
+            if !read_only && on_disk.generation > 0 && reader.last_lsn().is_some() {
+                on_disk.write_copy_to(&*shared.data_io)?;
+                shared.data_io.sync()?;
             }
             let is_brand_new = guard.superblock.generation == 0 && reader.last_lsn().is_none();
             guard.wal = reader.into_wal(read_only)?;

@@ -459,6 +459,111 @@ fn one_damaged_superblock_loses_nothing() {
     }
 }
 
+/// A crash between the writes of the two superblocks, or a database of an older version. Opening it
+/// drops the log that the older superblock needs.
+#[test]
+fn opening_replaces_an_older_superblock() {
+    let (data, wal) = (Arc::default(), Arc::default());
+    let store = open(&data, &wal).unwrap();
+    store.put("main", b"first".to_vec(), [1; 10]).unwrap();
+    store.checkpoint().unwrap();
+    let mut old = Image::of(&data, &wal);
+    store.put("main", b"second".to_vec(), [1; 10]).unwrap();
+    let log = Image::of(&data, &wal).wal;
+    store.checkpoint().unwrap();
+    let mut image = Image::of(&data, &wal);
+    image.wal = log;
+    let latest = Superblock::decode(image.page(SUPERBLOCK_A_PAGE)).unwrap();
+    let latest = latest.slot_page_id();
+    let older = SUPERBLOCK_A_PAGE + SUPERBLOCK_B_PAGE - latest;
+    *image.page(older) = *old.page(older);
+
+    let (data, wal) = (disk(&image.data), disk(&image.wal));
+    drop(open(&data, &wal).unwrap());
+    let mut image = Image::of(&data, &wal);
+    *image.page(latest) = [0xA5; PAGE_SIZE];
+    assert_eq!(rows(&image.open().unwrap(), "main").unwrap().len(), 2);
+}
+
+/// Older versions could add a level to the tree over and over. Those trees can be too high for
+/// recursion, but nothing is wrong with them.
+#[test]
+fn trees_that_are_much_too_high_still_work() {
+    const ROWS: u32 = 3_000;
+    let key = |i: u32| i.to_be_bytes();
+    let (data, wal) = (Arc::default(), Arc::default());
+    let store = open(&data, &wal).unwrap();
+    // Few rows for each leaf, and pages that nothing uses any more: they get to be the levels.
+    let mut wb = WriteBatch::new("main");
+    for i in 0..ROWS {
+        wb.put(key(i), vec![i as u8; 890]);
+    }
+    store.commit(wb).unwrap();
+    let mut expected = rows(&store, "main").unwrap();
+    store
+        .put("main", b"huge".to_vec(), vec![1; 1_200 * PAGE_SIZE])
+        .unwrap();
+    store.delete("main", b"huge".to_vec()).unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+
+    let mut image = Image::of(&data, &wal);
+    let root = image.root("main");
+    let mut leaves: Vec<(Vec<u8>, PageId)> = Vec::new();
+    let mut todo = vec![root];
+    while let Some(pid) = todo.pop() {
+        let page = Page::from_bytes(pid, *image.page(pid)).unwrap();
+        if page.kind() == PageKind::Internal {
+            let children = (0..=page.entry_count()).rev();
+            todo.extend(children.map(|i| page.internal_child_at(i)));
+        } else {
+            leaves.push((page.leaf_key(0).to_vec(), pid));
+        }
+    }
+    assert!(leaves.len() > 700, "{} leaves", leaves.len());
+    let mut unused = image.find(PageKind::Overflow);
+    unused.truncate(leaves.len() - 2);
+    unused.push(root);
+    let mut top = leaves[0].1;
+    for (pid, (first_key, leaf)) in unused.into_iter().zip(&leaves[1..]) {
+        image.forge(pid, |p| {
+            *p = Page::rebuild_internal(1, &[(first_key.clone(), top)], *leaf);
+        });
+        top = pid;
+    }
+    assert_eq!(top, root);
+
+    let store = image.open().unwrap();
+    assert!(rows(&store, "main").unwrap() == expected);
+    let snap = store.read_branch("main").unwrap();
+    let streamed = snap.cursor(None, None).unwrap().next_batch(usize::MAX);
+    assert!(streamed.unwrap() == expected);
+    for i in [0, 1, ROWS / 2, ROWS - 1] {
+        assert_eq!(store.get("main", &key(i)).unwrap().unwrap()[0], i as u8);
+    }
+    for branch in ["load", "delete", "merge"] {
+        store.create_branch(branch, "main").unwrap();
+    }
+    // Each of these is the first write to a tree that is too high.
+    store.put("merge", key(1), [9; 5]).unwrap();
+    store.put("main", key(0), [8; 5]).unwrap();
+    store.delete("delete", key(0).to_vec()).unwrap();
+    let mut load = WriteBatch::new("load");
+    for i in 0..200 {
+        load.put(key(ROWS + i), [7; 5]);
+    }
+    store.commit(load).unwrap();
+    assert!(rows(&store, "delete").unwrap() == expected[1..]);
+    let loaded = rows(&store, "load").unwrap();
+    assert!(loaded.len() == expected.len() + 200 && loaded.starts_with(&expected));
+    expected[0].1 = vec![8; 5];
+    assert!(rows(&store, "main").unwrap() == expected);
+    let merged = store.merge_branch("merge", "main", MergeStrategy::AbortOnConflict);
+    assert!(merged.unwrap().conflicts.is_empty());
+    expected[1].1 = vec![9; 5];
+    assert!(rows(&store, "main").unwrap() == expected);
+}
+
 /// The log of a data file that is not there, or is older than it, must not be applied: it changes
 /// rows that are missing.
 #[test]
@@ -541,4 +646,42 @@ fn a_bad_free_list_does_not_hand_out_pages_twice() {
     expected.sort();
     assert!(rows(&store, "main").unwrap() == expected);
     store.audit().unwrap();
+}
+
+/// A merge that takes a page from the free list which its own tree uses. It must not follow the
+/// circle that comes from that.
+#[test]
+fn a_used_page_on_the_free_list_does_not_crash_a_merge() {
+    let (data, wal) = (Arc::default(), Arc::default());
+    let store = open(&data, &wal).unwrap();
+    store.create_branch("tmp", "main").unwrap();
+    store.put("tmp", "big", vec![1; 80_000]).unwrap();
+    let mut wb = WriteBatch::new("main");
+    for i in 0..200u32 {
+        wb.put(i.to_be_bytes(), vec![1; 400]);
+    }
+    store.commit(wb).unwrap();
+    store.create_branch("dev", "main").unwrap();
+    store.put("dev", 0u32.to_be_bytes(), [2; 9]).unwrap();
+    store.put("main", 9u32.to_be_bytes(), [3; 9]).unwrap();
+    store.delete_branch("tmp").unwrap();
+    store.gc_pages(true).unwrap();
+    assert!(store.stats().free_pages > 2, "{:?}", store.stats());
+    drop(store);
+
+    let mut image = Image::of(&data, &wal);
+    let root = image.root("main");
+    let root = Page::from_bytes(root, *image.page(root)).unwrap();
+    assert_eq!(root.kind(), PageKind::Internal);
+    let meta = Superblock::decode(image.page(SUPERBLOCK_A_PAGE)).unwrap();
+    image.forge(meta.dag_meta_page, |p| {
+        // The list ends 8 bytes per branch and 24 bytes before the end.
+        let end = HEADER_SIZE + p.payload_len() - 40;
+        p.data[end - 8..end].copy_from_slice(&root.extra().to_le_bytes());
+    });
+    finishes("merge".into(), move || {
+        let store = image.open().unwrap();
+        let merged = store.merge_branch("dev", "main", MergeStrategy::AbortOnConflict);
+        assert!(is_corrupt(merged));
+    });
 }
