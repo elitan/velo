@@ -20,6 +20,23 @@ INSERT INTO multi VALUES (1, 'x', 1), (1, 'y', 2)
 CREATE VIEW v_simple AS SELECT id, email FROM users WHERE age > 15
 CREATE VIEW v_cte AS WITH big AS (SELECT * FROM orders WHERE total > 9.5) SELECT user_id, count(*) AS n FROM big GROUP BY user_id
 CREATE VIEW v_join AS SELECT u.email, o.total FROM users u JOIN orders o ON o.user_id = u.id ORDER BY o.total DESC
+CREATE TABLE moved (a INT PRIMARY KEY, b TEXT, c TEXT UNIQUE, u INT REFERENCES users(id))
+INSERT INTO moved VALUES (1, 'x', 'c1', 2), (2, 'y', 'c2', 3)
+ALTER TABLE moved DROP COLUMN b
+CREATE TABLE cut (a INT PRIMARY KEY, b TEXT, c TEXT UNIQUE)
+INSERT INTO cut VALUES (1, 'x', 'c1'), (2, 'y', 'c2')
+ALTER TABLE cut DROP COLUMN b
+CREATE TABLE cut_last (a INT PRIMARY KEY, b TEXT, c TEXT UNIQUE, d TEXT)
+INSERT INTO cut_last VALUES (1, 'x', 'c1', 'd1'), (2, 'y', 'c2', 'd2')
+CREATE INDEX cut_last_d ON cut_last (d)
+ALTER TABLE cut_last DROP COLUMN d
+CREATE TABLE merged (id INT PRIMARY KEY, x TEXT)
+INSERT INTO merged VALUES (1, 'a')
+-- branch side main
+ALTER TABLE merged ADD COLUMN extra INT DEFAULT 7 -- on side
+INSERT INTO merged VALUES (2, 'b'), (3, 'c')
+-- merge side main
+-- drop side
 -- snapshot s1 main
 -- checkpoint
 -- branch dev main

@@ -1095,6 +1095,7 @@ pub(crate) fn read_table(raw: &[u8]) -> SqlResult<TableSchema> {
         for col in &mut table.columns {
             use_first_storage_type(&mut col.data_type);
         }
+        move_keys_of_dropped_columns(&mut table);
     }
     let keys = (table.unique_constraints.iter())
         .chain(table.indexes.iter().map(|i| &i.columns))
@@ -1109,9 +1110,77 @@ pub(crate) fn read_table(raw: &[u8]) -> SqlResult<TableSchema> {
     Ok(table)
 }
 
+/// In the versions without schemas, `DROP COLUMN` only corrected the primary key. Other keys may be
+/// on the wrong column, or on none. Drop those of which the column or the entries are not certain.
+fn move_keys_of_dropped_columns(table: &mut TableSchema) {
+    let columns = &table.columns;
+    let exist = |key: &[usize]| key.iter().all(|&c| c < columns.len());
+    // Where the unique constraints are now.
+    let mut moved: Vec<(Vec<usize>, Option<Vec<usize>>)> = Vec::new();
+    table.indexes.retain_mut(|idx| {
+        let named = (idx.name.strip_prefix(table.name.as_str()))
+            .and_then(|n| n.strip_prefix('_')?.strip_suffix("_key"))
+            .and_then(|n| columns_of_key(columns, n, &idx.columns));
+        let new = match named {
+            Some(named) if named == idx.columns => return true,
+            None if exist(&idx.columns) => return true,
+            // Those versions could not write to such a table, so the entries are right.
+            Some(named) if !exist(&idx.columns) => Some(named),
+            _ => None,
+        };
+        let old = std::mem::replace(&mut idx.columns, new.clone().unwrap_or_default());
+        moved.push((old, new.clone()));
+        new.is_some()
+    });
+    table.unique_constraints.retain_mut(|key| {
+        match moved.iter().find(|(old, _)| old == key) {
+            Some((_, new)) => key.clone_from(new.as_ref().unwrap_or(&Vec::new())),
+            None if !exist(key) => key.clear(),
+            None => {}
+        }
+        !key.is_empty()
+    });
+    table.foreign_keys.retain_mut(|fk| {
+        let is_on = |c: &ColumnDef| {
+            (c.references.as_ref()).is_some_and(|r| r.table.eq_ignore_ascii_case(&fk.ref_table))
+        };
+        // A constraint of a table may have more columns, and does not tell which.
+        if !exist(&fk.columns) {
+            let found = columns.iter().position(is_on);
+            fk.columns = found
+                .filter(|_| fk.columns.len() == 1)
+                .into_iter()
+                .collect();
+        }
+        !fk.columns.is_empty()
+    });
+}
+
+/// The columns that a unique constraint got its name from, such as `a_b`. `key` is where they were.
+fn columns_of_key(columns: &[ColumnDef], mut name: &str, key: &[usize]) -> Option<Vec<usize>> {
+    let names: Option<Vec<_>> = (key.iter())
+        .map(|&c| Some(columns.get(c)?.name.as_str()))
+        .collect();
+    if names.is_some_and(|names| names.join("_") == name) {
+        return Some(key.to_vec());
+    }
+    let (_, first) = key.split_last()?;
+    let mut found = Vec::with_capacity(key.len());
+    for _ in first {
+        let rest = |c: &ColumnDef| name.strip_prefix(c.name.as_str())?.strip_prefix('_');
+        let (c, _) = (columns.iter().enumerate())
+            .filter(|(_, c)| rest(c).is_some())
+            .max_by_key(|(_, c)| c.name.len())?;
+        name = rest(&columns[c])?;
+        found.push(c);
+    }
+    found.push(columns.iter().position(|c| c.name == name)?);
+    Some(found)
+}
+
 /// The versions without schemas took `NUMERIC` and `INTERVAL`, but stored floats and text, also in
-/// the keys of rows and indexes. Lookups only find them as what they are. `ALTER COLUMN TYPE`
-/// converts them.
+/// the keys of rows and indexes. Lookups only find them as what they are. If a later version wrote
+/// to such a table, it also has keys of the real types. `ALTER COLUMN TYPE` converts all of them.
 fn use_first_storage_type(data_type: &mut DataType) {
     match data_type {
         DataType::Numeric => *data_type = DataType::Float8,
@@ -1147,14 +1216,42 @@ impl RowDecoder {
     }
 
     pub fn decode(&self, raw: &[u8]) -> SqlResult<Vec<Value>> {
-        let mut row = decode_row(raw)?;
-        if row.len() != self.columns {
-            return Err(SqlError::internal(
-                "a row does not have the columns of its table",
-            ));
-        }
+        self.check_width(raw)?;
+        let mut row = decode_row(raw).or_else(|e| self.decode_fast_insert(raw).ok_or(e))?;
+        row.resize(self.columns, Value::Null);
         self.fix(&mut row);
         Ok(row)
+    }
+
+    /// Returns how many of the columns the row has. Merges of older versions could leave out the
+    /// last ones, which are NULL then.
+    #[inline]
+    fn check_width(&self, raw: &[u8]) -> SqlResult<usize> {
+        let count = raw.first_chunk().map(|n| u16::from_le_bytes(*n) as usize);
+        (count.filter(|&n| n <= self.columns))
+            .ok_or_else(|| SqlError::internal("a row does not have the columns of its table"))
+    }
+
+    /// A row in which `now()` has the tag of a `tsvector` in a `timestamp` column. Only one way to
+    /// insert did that, and just for rows of integers and times.
+    #[cold]
+    fn decode_fast_insert(&self, raw: &[u8]) -> Option<Vec<Value>> {
+        let (_, mut raw) = raw.split_at_checked(2)?;
+        let mut row = Vec::with_capacity(self.columns);
+        while let Some(&tag) = raw.split_off_first() {
+            if tag == 0 {
+                row.push(Value::Null);
+                continue;
+            }
+            let n = i64::from_le_bytes(*raw.split_off(..8)?.first_chunk()?);
+            row.push(match tag {
+                2 => Value::Int64(n),
+                7 => Value::Timestamp(n),
+                14 if self.timestamps.contains(&row.len()) => Value::LocalTimestamp(n),
+                _ => return None,
+            });
+        }
+        (row.len() <= self.columns).then_some(row)
     }
 
     /// See [`decode_row_into_mask`].
@@ -1166,14 +1263,30 @@ impl RowDecoder {
         max_col: usize,
         out: &mut [Value],
     ) -> SqlResult<()> {
-        decode_row_into_mask(raw, mask, max_col, out)?;
+        let width = self.check_width(raw)?;
+        if let Err(e) = decode_row_into_mask(raw, mask, max_col, out) {
+            let row = self.decode_fast_insert(raw).ok_or(e)?;
+            for ((to, value), _) in out.iter_mut().zip(row).zip(mask).filter(|(_, m)| **m) {
+                *to = value;
+            }
+        }
+        // `out` may still hold another row.
+        for c in width..max_col {
+            if mask[c] {
+                out[c] = Value::Null;
+            }
+        }
         self.fix(out);
         Ok(())
     }
 
     /// See [`decode_row_single`].
     pub fn decode_single(&self, raw: &[u8], column: usize) -> SqlResult<Value> {
-        let mut value = decode_row_single(raw, column)?;
+        self.check_width(raw)?;
+        let mut value = decode_row_single(raw, column).or_else(|e| {
+            let row = self.decode_fast_insert(raw);
+            row.and_then(|r| r.into_iter().nth(column)).ok_or(e)
+        })?;
         if self.timestamps.contains(&column) {
             drop_time_zone(&mut value);
         }
@@ -1762,6 +1875,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::ast::Statement;
     use crate::eval::{RowEnv, eval_expr};
     use crate::parser::parse_sql;
 
@@ -1860,7 +1974,7 @@ mod tests {
     /// `expr` with itself in place of its `42`, as deep as an entry may be, or `more` than that.
     fn nested(expr: &str, more: usize) -> Vec<u8> {
         let query = parse_sql(&format!("SELECT {expr}")).unwrap().remove(0);
-        let crate::ast::Statement::Query(query) = query else {
+        let Statement::Query(query) = query else {
             panic!("{expr}")
         };
         let json = serde_json::to_string(&query).unwrap();
@@ -1875,6 +1989,24 @@ mod tests {
         [&before.repeat(times), hole, &after.repeat(times)]
             .concat()
             .into_bytes()
+    }
+
+    #[test]
+    fn columns_of_a_unique_constraint_are_found_by_its_name() {
+        let sql = "CREATE TABLE t (a INT, a_b INT, b INT, b_c INT)";
+        let Statement::CreateTable(create) = parse_sql(sql).unwrap().remove(0) else {
+            panic!()
+        };
+        let find = |name: &str, key: &[usize]| columns_of_key(&create.columns, name, key);
+        assert_eq!(find("b", &[9]), Some(vec![2]));
+        assert_eq!(find("a_b", &[9]), Some(vec![1]));
+        assert_eq!(find("b_a", &[3, 9]), Some(vec![2, 0]));
+        assert_eq!(find("b_c_a", &[9, 1]), Some(vec![3, 0]));
+        // More than one key has this name. It is the one that it was, if that is possible.
+        assert_eq!(find("a_b_c", &[0, 3]), Some(vec![0, 3]));
+        assert_eq!(find("d", &[9]), None);
+        assert_eq!(find("a_d", &[0, 9]), None);
+        assert_eq!(find("", &[]), Some(vec![]));
     }
 
     #[test]

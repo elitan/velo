@@ -1051,6 +1051,11 @@ impl Session {
         self.with_view(|v| {
             // HNSW nodes link to nodes added before them.
             let mut ov = OverlayView::new(v);
+            // An index that older versions forgot may have had the same id.
+            let mut forgotten = WriteBatch::new(&self.branch);
+            delete_index_entries(v, &mut forgotten, schema.id, idx.id)?;
+            ov.apply_batch(&forgotten);
+            copy_ops(&forgotten, wb);
             let mut seen = HashSet::new();
             for (rk, row) in rows {
                 self.interrupt.tick()?;
