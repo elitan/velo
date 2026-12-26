@@ -6,6 +6,7 @@ use kvist_db::BranchBackend;
 use kvist_proxy::BranchRoute;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
+use tokio::sync::OwnedMutexGuard;
 use ts_rs::TS;
 use uuid::Uuid;
 
@@ -171,20 +172,87 @@ pub async fn is_default_project(db: &SqlitePool, project_id: Uuid) -> bool {
         .unwrap_or(false)
 }
 
-/// Ensure a KvistDB branch is running, and return what it takes to connect to it.
-pub async fn ensure_branch_running(state: &AppState, branch_id: Uuid) -> Result<BranchEndpoint> {
-    let bid = branch_id.to_string();
-    let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, branch_id)
+/// The password of a branch, or `None` if the branch is gone by now: a list must not fail because
+/// something in it was deleted while it was read.
+pub fn listed_password(state: &AppState, branch: &Branch) -> Result<Option<String>> {
+    let password = state.kvistdb.branch_password(
+        &branch.project_id.to_string(),
+        &branch.slug,
+        branch.password_version.max(1) as u64,
+    );
+    match password {
+        Err(KvistError::NotFound(_)) => Ok(None),
+        other => other,
+    }
+}
+
+/// Starts and stops of one branch happen one after the other, including those of the proxy.
+async fn power_lock(state: &AppState, branch_id: Uuid) -> Option<OwnedMutexGuard<()>> {
+    let lock = state.routes.wake_lock(&branch_id.to_string())?;
+    Some(lock.lock_owned().await)
+}
+
+async fn find_branch(state: &AppState, branch_id: Uuid) -> Result<Branch> {
+    sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, branch_id)
         .fetch_optional(&state.db)
         .await
         .map_err(|e| KvistError::Runtime(format!("db error: {e}")))?
-        .ok_or_else(|| KvistError::NotFound(format!("branch {branch_id} not found")))?;
+        .ok_or_else(|| KvistError::NotFound(format!("branch {branch_id} not found")))
+}
 
+/// Stop or freeze a branch. Returns how many milliseconds that took.
+pub async fn pause_branch(state: &AppState, branch_id: Uuid, status: BranchStatus) -> Result<f64> {
+    let _guard = power_lock(state, branch_id).await;
+    let started = std::time::Instant::now();
+    if status == BranchStatus::Stopped {
+        state.kvistdb.stop_branch(&branch_id.to_string());
+    }
+    let pause_ms = (started.elapsed().as_secs_f64() * 1_000_000.0).round() / 1000.0;
+    let now = Utc::now();
+    sqlx::query!(
+        r#"UPDATE branches SET status = $1, updated_at = $2 WHERE id = $3"#,
+        status,
+        now,
+        branch_id
+    )
+    .execute(&state.db)
+    .await
+    .map_err(|e| KvistError::Runtime(format!("db error updating branch state: {e}")))?;
+    state
+        .routes
+        .update_state(&branch_id.to_string(), to_lifecycle_state(status));
+    Ok(pause_ms)
+}
+
+/// Ensure a KvistDB branch is running, and return what it takes to connect to it.
+pub async fn ensure_branch_running(state: &AppState, branch_id: Uuid) -> Result<BranchEndpoint> {
+    let branch = find_branch(state, branch_id).await?;
+    if branch.status == BranchStatus::Running
+        && let Some(backend) = state.kvistdb.backend(&branch_id.to_string())
+    {
+        let password = state.kvistdb.branch_password(
+            &branch.project_id.to_string(),
+            &branch.slug,
+            branch.password_version.max(1) as u64,
+        )?;
+        return Ok(BranchEndpoint { backend, password });
+    }
+    // To the end, so that nobody sees a branch that runs but is marked as stopped.
+    let state = state.clone();
+    tokio::spawn(async move {
+        let _guard = power_lock(&state, branch_id).await;
+        let branch = find_branch(&state, branch_id).await?;
+        start_branch(&state, branch).await
+    })
+    .await
+    .map_err(|e| KvistError::Runtime(format!("starting the branch failed: {e}")))?
+}
+
+async fn start_branch(state: &AppState, branch: Branch) -> Result<BranchEndpoint> {
+    let bid = branch.id.to_string();
     let pid = branch.project_id.to_string();
     let pw_version = branch.password_version.max(1) as u64;
     let expected_store_id = branch.store_branch_id.and_then(|v| u64::try_from(v).ok());
-    let already_running = state.kvistdb.get_handle(&bid).is_some();
-
     let (backend, wake_ms) = state.kvistdb.ensure_branch_running(
         &pid,
         &bid,
@@ -192,8 +260,10 @@ pub async fn ensure_branch_running(state: &AppState, branch_id: Uuid) -> Result<
         pw_version,
         expected_store_id,
     )?;
-    if !already_running {
-        mark_branch_running(state, branch_id, Some(wake_ms)).await?;
+    // A frozen branch still has its server, so that it starts in no time.
+    if wake_ms > 0.0 || branch.status != BranchStatus::Running {
+        let wake_ms = Some(wake_ms).filter(|ms| *ms > 0.0);
+        mark_branch_running(state, branch.id, wake_ms).await?;
     }
     let password = state
         .kvistdb
@@ -295,6 +365,7 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
             Some("default"),
             true,
             ProjectWalLevel::Replica,
+            None,
         )
         .await?;
         return Ok(());

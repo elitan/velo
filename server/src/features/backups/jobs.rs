@@ -143,6 +143,7 @@ pub async fn run_backup_maintenance(
                         branch_id: root_branch.id,
                         name: Some(name),
                     },
+                    None,
                 )
                 .await;
             }

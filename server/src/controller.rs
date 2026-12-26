@@ -31,7 +31,9 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
             .map_err(|e| KvistError::InvalidInput(format!("invalid branch uuid: {e}")))?;
 
         let row = sqlx::query!(
-            r#"SELECT project_id, slug, password_version, store_branch_id FROM branches WHERE id = $1"#,
+            r#"SELECT project_id, slug, password_version, store_branch_id,
+                      status AS "status: BranchStatus"
+               FROM branches WHERE id = $1"#,
             branch_id
         )
         .fetch_optional(&self.db)
@@ -47,7 +49,8 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
             row.password_version.max(1) as u64,
             expected_store_id,
         )?;
-        if wake_ms > 0.0 {
+        // A frozen branch still has its server, so that it starts in no time.
+        if wake_ms > 0.0 || row.status != BranchStatus::Running {
             self.record_wake(branch_id, wake_ms).await;
         }
         Ok(WakeOutcome {
@@ -95,26 +98,29 @@ impl ControlPlaneLifecycleController {
     async fn record_wake(&self, branch_id: Uuid, wake_ms: f64) {
         let now = Utc::now();
         let status = BranchStatus::Running;
+        let started_in = Some(wake_ms).filter(|ms| *ms > 0.0);
         let _ = sqlx::query!(
             r#"UPDATE branches
-               SET status = $1, last_wake_ms = $2, last_active_at = $3, updated_at = $3
+               SET status = $1, last_wake_ms = COALESCE($2, last_wake_ms), last_active_at = $3, updated_at = $3
                WHERE id = $4"#,
             status,
-            wake_ms,
+            started_in,
             now,
             branch_id
         )
         .execute(&self.db)
         .await;
 
-        self.insert_event(
-            branch_id,
-            BranchEventType::ColdWoken,
-            Some("kvistdb_instant_wake"),
-            Some(wake_ms),
-            Some(&format!("Started KvistDB branch in {wake_ms:.3}ms")),
-        )
-        .await;
+        if started_in.is_some() {
+            self.insert_event(
+                branch_id,
+                BranchEventType::ColdWoken,
+                Some("kvistdb_instant_wake"),
+                started_in,
+                Some(&format!("Started KvistDB branch in {wake_ms:.3}ms")),
+            )
+            .await;
+        }
         self.realtime.invalidate_many(["branches", "system"]);
     }
 

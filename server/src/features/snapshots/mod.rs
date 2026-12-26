@@ -3,7 +3,7 @@
 mod procedures;
 pub mod types;
 
-pub use procedures::{create_snapshot_inner, rollback_snapshot_inner};
+pub use procedures::{create_snapshot_inner, create_snapshot_locked};
 
 use northstack::{Cron, Jobs, Rpc};
 

@@ -10,7 +10,7 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json};
-use axum::routing::{MethodRouter, delete, get, patch, post};
+use axum::routing::{MethodRouter, any, delete, get, patch, post};
 use chrono::{DateTime, Utc};
 use kvist_db::admin::OnConflict;
 use kvist_db::{MAX_LOG_ENTRIES, is_mutating_sql};
@@ -27,7 +27,7 @@ use crate::AppState;
 use crate::db::{ApiKeyRole, Branch, BranchCloneStrategy, Project, ProjectWalLevel, Snapshot};
 use crate::features::branches::types::{BranchView, CreateBranchInput};
 use crate::features::branches::{
-    BranchPatch, branch_slug, create_branch_inner, data_diff_inner, delete_branch_inner,
+    BranchPatch, Merge, branch_slug, create_branch_inner, data_diff_inner, delete_branch_inner,
     expiry_from_ttl_hours, get_branch_inner, list_branches_inner, merge_branch_inner,
     reset_branch_inner, rotate_branch_password_inner, update_branch_inner,
 };
@@ -38,7 +38,7 @@ use crate::features::projects::{create_project_inner, delete_project_inner};
 use crate::features::snapshots::create_snapshot_inner;
 use crate::features::snapshots::types::CreateSnapshotInput;
 use crate::ops::{build_connection_info, ensure_branch_running, is_default_project};
-use crate::security::{Principal, audit};
+use crate::security::Principal;
 
 type Route = (&'static str, String, MethodRouter<AppState>);
 
@@ -95,6 +95,12 @@ pub fn router() -> Router<AppState> {
         .fold(Router::new(), |router, (_, path, handler)| {
             router.route(&format!("/api/v1{path}"), handler)
         })
+        // Without this, a wrong path gets the HTML of the dashboard with status 200.
+        .route("/api/v1/{*path}", any(unknown_path))
+}
+
+async fn unknown_path() -> RestResult<()> {
+    Err(RpcError::not_found("no such endpoint, see /api/v1/openapi.json").into())
 }
 
 async fn openapi_spec() -> Json<serde_json::Value> {
@@ -178,20 +184,9 @@ async fn create_project(
         body.slug.as_deref(),
         body.seed_demo_data.unwrap_or(false),
         body.wal_level.unwrap_or(ProjectWalLevel::Replica),
+        Some(&caller.actor),
     )
     .await?;
-    audit(
-        &state,
-        &out.project,
-        &caller.actor,
-        "projects.create",
-        &out.project.slug,
-        None,
-    )
-    .await;
-    state
-        .realtime
-        .invalidate_many(["projects", "branches", "system"]);
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
@@ -327,20 +322,9 @@ async fn new_branch(state: &AppState, caller: &Principal, body: RestCreateBranch
             at_timestamp: body.at_timestamp,
             at_commit: body.at_commit,
         },
+        &caller.actor,
     )
     .await?;
-    audit(
-        state,
-        &out.branch.branch,
-        &caller.actor,
-        "branches.create",
-        &out.branch.branch.slug,
-        None,
-    )
-    .await;
-    state
-        .realtime
-        .invalidate_many(["branches", "projects", "system"]);
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
@@ -439,7 +423,7 @@ async fn delete_branch(
         ))
         .into());
     }
-    let deleted = match delete_branch_inner(&state, branch.id).await {
+    let deleted = match delete_branch_inner(&state, branch.id, &caller.actor).await {
         // The message names a child branch, which can be outside the key's scope.
         Err(e) if e.code == ErrorCode::Conflict && !caller.is_unscoped() => {
             return Err(
@@ -448,20 +432,6 @@ async fn delete_branch(
         }
         other => other?,
     };
-    if deleted {
-        audit(
-            &state,
-            &branch,
-            &caller.actor,
-            "branches.delete",
-            &branch.slug,
-            None,
-        )
-        .await;
-    }
-    state
-        .realtime
-        .invalidate_many(["branches", "projects", "snapshots", "system"]);
     Ok(Json(json!({ "deleted": deleted, "slug": branch.slug })).into_response())
 }
 
@@ -518,19 +488,7 @@ async fn reset_branch(
 ) -> RestResult {
     let (_, branch) = path.load(&state, &caller, ApiKeyRole::Write).await?;
     load_parent(&state, &caller, &branch).await?;
-    let out = reset_branch_inner(&state, branch.id).await?;
-    audit(
-        &state,
-        &branch,
-        &caller.actor,
-        "branches.reset",
-        &branch.slug,
-        None,
-    )
-    .await;
-    state
-        .realtime
-        .invalidate_many(["branches", "explorer", "system"]);
+    let out = reset_branch_inner(&state, branch.id, &caller.actor).await?;
     Ok(Json(out).into_response())
 }
 
@@ -572,20 +530,9 @@ async fn create_snapshot(
             branch_id: branch.id,
             name: body.and_then(|ApiJson(b)| b.name),
         },
+        Some(&caller.actor),
     )
     .await?;
-    audit(
-        &state,
-        &branch,
-        &caller.actor,
-        "snapshots.create",
-        &out.snapshot.name,
-        Some(&format!("branch={}", branch.slug)),
-    )
-    .await;
-    state
-        .realtime
-        .invalidate_many(["snapshots", "branches", "system"]);
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
@@ -674,15 +621,13 @@ async fn merge_branch(
     };
     // `load_parent` only checked that the target may be read.
     caller.require_branch(target.project_id, &target.slug, ApiKeyRole::Write)?;
-    if target.protected && !body.confirm_protected_write {
-        return Err(RpcError::forbidden(format!(
-            "Branch '{}' is protected. Send \"confirmProtectedWrite\": true to merge into it.",
-            target.slug
-        ))
-        .into());
-    }
-    let out = merge_branch_inner(&state, &source, &target, body.strategy, &caller.actor).await?;
-    state.realtime.invalidate("explorer");
+    let merge = Merge {
+        source: source.id,
+        target: target.id,
+        on_conflict: body.strategy,
+        confirm_protected_write: body.confirm_protected_write,
+    };
+    let out = merge_branch_inner(&state, merge, &caller.actor).await?;
     Ok(Json(out).into_response())
 }
 

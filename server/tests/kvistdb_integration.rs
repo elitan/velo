@@ -160,7 +160,8 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
             &json!({
                 "sourceBranchId": feat_id,
                 "targetBranchId": main_id,
-                "strategy": "source"
+                "strategy": "source",
+                "confirmProtectedWrite": true
             }),
         )
         .await

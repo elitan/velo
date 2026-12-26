@@ -265,6 +265,7 @@ function MergeButton({
                 {keep === "source" ? from : to}.
               </p>
             ) : null}
+            {target.branch.protected ? <p>{to} is a protected branch.</p> : null}
             <p>Capture a snapshot of {to} first if you may want to undo this.</p>
           </>
         }
@@ -278,6 +279,8 @@ function MergeButton({
             targetBranchId: target.branch.id,
             // Without a choice, stop if a conflict appeared since the diff was read.
             strategy: hasConflicts && keep ? keep : "abort",
+            // The dialog said so. If it became protected since then, the server refuses.
+            confirmProtectedWrite: target.branch.protected,
           })
         }
       />

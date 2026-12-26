@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE branches\n               SET status = $1, last_wake_ms = COALESCE($2, last_wake_ms), last_active_at = $3, updated_at = $3\n               WHERE id = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "117edcee4774307eaa13a6bb9da4f7bed12912a1a3084205d60f6c619777760f"
+}

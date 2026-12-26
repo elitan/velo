@@ -668,15 +668,19 @@ impl AdminServer {
             .ok_or_else(|| StoreError::BranchNotFound(name.to_string()).to_string())
     }
 
-    fn set_ttl(&self, name: &str, ttl_secs: Option<u64>) -> Result<(), String> {
+    fn set_ttl(
+        &self,
+        by_id: &mut BTreeMap<u64, u64>,
+        name: &str,
+        ttl_secs: Option<u64>,
+    ) -> Result<(), String> {
         if name == DEFAULT_BRANCH {
             return Err(format!("{DEFAULT_BRANCH} cannot expire"));
         }
         let expires_at_ms = ttl_secs.map(expiry_from_ttl).transpose()?;
-        let mut by_id = self.expiries.lock();
         let id = self.existing_id(name)?;
         self.expiries
-            .set(&mut by_id, id, expires_at_ms)
+            .set(by_id, id, expires_at_ms)
             .map_err(|e| format!("cannot save when {name} expires: {e}"))
     }
 
@@ -710,6 +714,9 @@ impl AdminServer {
                 let name = normalize_slug(&name).map_err(|e| e.to_string())?;
                 let from = self.find(from);
                 let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                // Keeps the new branch from being deleted, and another one from taking its name,
+                // before its time limit is set.
+                let mut by_id = ttl_secs.map(|_| self.expiries.lock());
                 match (at, at_commit) {
                     (Some(_), Some(_)) => return Err("use either at or at_commit".into()),
                     (Some(at), None) => {
@@ -744,10 +751,10 @@ impl AdminServer {
                     (None, None) => self.store.create_branch(&name, &from),
                 }
                 .map_err(|e| e.to_string())?;
-                if ttl_secs.is_some()
-                    && let Err(e) = self.set_ttl(&name, ttl_secs)
+                if let Some(by_id) = &mut by_id
+                    && let Err(e) = self.set_ttl(by_id, &name, ttl_secs)
                 {
-                    let _ = self.delete(&name, None);
+                    let _ = self.store.delete_branch(&name);
                     return Err(e);
                 }
                 self.url(&name).map(Into::into)
@@ -776,7 +783,7 @@ impl AdminServer {
                 })
             }
             BranchCommand::SetTtl { name, ttl_secs } => {
-                self.set_ttl(&self.find(name), ttl_secs)?;
+                self.set_ttl(&mut self.expiries.lock(), &self.find(name), ttl_secs)?;
                 Ok(serde_json::Value::Null)
             }
             BranchCommand::Commits { name, limit } => to_value(

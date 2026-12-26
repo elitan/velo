@@ -309,8 +309,14 @@ impl ProxyServer {
                             "kvist postgres wire proxy draining active connections"
                         );
                         let _ = tokio::time::timeout(self.config.drain_timeout, async {
-                            while runtime.in_flight.load(Ordering::SeqCst) > 0 {
-                                runtime.drain_notify.notified().await;
+                            loop {
+                                // Listen before looking, or the last connection can end in between.
+                                let mut ended = std::pin::pin!(runtime.drain_notify.notified());
+                                ended.as_mut().enable();
+                                if runtime.in_flight.load(Ordering::SeqCst) == 0 {
+                                    break;
+                                }
+                                ended.await;
                             }
                         })
                         .await;
@@ -563,8 +569,7 @@ where
 
     let branch_id = route.branch_id.clone();
 
-    if runtime.routes.active_connections(&branch_id) as usize >= runtime.max_connections_per_branch
-    {
+    if !(runtime.routes).try_conn_start(&branch_id, runtime.max_connections_per_branch) {
         tracing::warn!(
             branch = %route.branch_slug,
             limit = runtime.max_connections_per_branch,
@@ -583,7 +588,6 @@ where
         return Ok(());
     }
 
-    runtime.routes.mark_conn_start(&branch_id);
     let _guard = ActiveConnGuard {
         routes: Arc::clone(&runtime.routes),
         branch_id: branch_id.clone(),
