@@ -31,12 +31,13 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { describePhases, formatDateTime, formatMs, previewSlug } from "@/lib/format";
 import { refreshUntil } from "@/lib/steady-query";
-import { fromWallInput, toWallInput, zoneName } from "@/lib/timezone";
+import { offsetLabel, pastMoments, toWallInput, zoneName } from "@/lib/timezone";
 import { cn } from "@/lib/utils";
 import { FormError } from "./confirm-dialog";
 import { TTL_PRESETS } from "./expiry-dialog";
 import { Segmented } from "./segmented";
 import { StatusDot } from "./status";
+import { useNow } from "./time";
 import { isBranchListed, useProjectBranches } from "./use-active-project";
 import { useIsNativeEngine } from "./use-native-engine";
 import { useTimeZone } from "./use-time-zone";
@@ -106,6 +107,7 @@ export function CreateBranchDialog({
   const { zone } = useTimeZone();
   const [source, setSource] = useState<Source>(fromPast ? "past" : "latest");
   const [at, setAt] = useState(() => toWallInput(Math.floor(Date.now() / 1000) - 300, zone));
+  const [wantsFirst, setWantsFirst] = useState(false);
   const [badTime, setBadTime] = useState(false);
 
   const create = api.branches.create.useMutation({
@@ -127,9 +129,9 @@ export function CreateBranchDialog({
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    const atSecs = fromWallInput(at, zone);
-    // Also catches a time that can't be read.
-    if (isPast && !(atSecs * 1000 <= Date.now())) {
+    const moments = pastMoments(at, zone, Date.now() / 1000);
+    const atSecs = wantsFirst ? moments[0] : moments.at(-1);
+    if (isPast && atSecs === undefined) {
       setBadTime(true);
       return;
     }
@@ -148,7 +150,8 @@ export function CreateBranchDialog({
             parentBranchId: parent || undefined,
             strategy: isNative ? undefined : strategy,
             atCommit: commit?.id,
-            atTimestamp: isPast ? new Date(atSecs * 1000).toISOString() : undefined,
+            atTimestamp:
+              isPast && atSecs !== undefined ? new Date(atSecs * 1000).toISOString() : undefined,
           },
     );
   }
@@ -169,7 +172,7 @@ export function CreateBranchDialog({
               {snapshot
                 ? `A new branch with ${snapshotOwner?.branch.slug ?? "the branch"} as it was at ${formatDateTime(snapshot.createdAt)}.`
                 : commit
-                  ? `A new branch with ${selectedParent?.branch.slug ?? "the branch"} as it was at ${formatDateTime(new Date(commit.timestampMs).toISOString())}.`
+                  ? `A new branch with ${selectedParent?.branch.slug ?? "the branch"} as it was at ${formatDateTime(new Date(commit.timestampMs).toISOString(), zone)}.`
                   : "A writable copy of the parent. Storage is shared until you change something."}
             </DialogDescription>
           </DialogHeader>
@@ -233,8 +236,11 @@ export function CreateBranchDialog({
                   at={at}
                   onAtChange={(next) => {
                     setBadTime(false);
+                    setWantsFirst(false);
                     setAt(next);
                   }}
+                  wantsFirst={wantsFirst}
+                  onWantsFirstChange={setWantsFirst}
                   zone={zone}
                 />
               ) : (
@@ -319,6 +325,8 @@ function SourcePicker({
   onChange,
   at,
   onAtChange,
+  wantsFirst,
+  onWantsFirstChange,
   zone,
 }: {
   value: Source;
@@ -326,8 +334,15 @@ function SourcePicker({
   /** As the `datetime-local` input has it, in `zone`. */
   at: string;
   onAtChange: (value: string) => void;
+  /** Which one to use when clocks went back and the time happened twice. */
+  wantsFirst: boolean;
+  onWantsFirstChange: (value: boolean) => void;
   zone: string;
 }) {
+  const moments = pastMoments(at, zone, useNow() / 1000);
+  const [first, second] = moments;
+  const chosen = wantsFirst ? first : moments.at(-1);
+  const other = wantsFirst ? second : first;
   return (
     <div className="flex flex-col gap-2">
       <span id="branch-source" className="text-sm leading-none font-medium">
@@ -352,8 +367,22 @@ function SourcePicker({
             required
           />
           <p id="branch-at-hint" className="text-xs text-muted-foreground">
-            In {zoneName(zone)} time. Reaches back as far as the recovery window of this project.
+            In {zoneName(zone)} time
+            {chosen === undefined || zone === "UTC" ? "" : ` (${offsetLabel(chosen, zone)})`}. Reaches
+            back as far as the recovery window of this project.
           </p>
+          {second !== undefined && other !== undefined ? (
+            <p className="text-xs text-warn">
+              Clocks went back, so this time happened twice.{" "}
+              <button
+                type="button"
+                className="rounded-sm underline underline-offset-4 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                onClick={() => onWantsFirstChange(!wantsFirst)}
+              >
+                Use the {wantsFirst ? "second" : "first"} one ({offsetLabel(other, zone)})
+              </button>
+            </p>
+          ) : null}
         </>
       ) : null}
     </div>

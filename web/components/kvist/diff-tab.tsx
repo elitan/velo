@@ -24,11 +24,15 @@ import { useDiffSync, useIsNativeEngine } from "./use-native-engine";
 
 type Location = { base?: string; database?: string };
 
-function goTo({ base, database }: Location) {
+function diffSearch({ base, database }: Location): string {
   const params = new URLSearchParams({ tab: "diff" });
   if (base) params.set("base", base);
   if (database) params.set("database", database);
-  navigate(`?${params}`, { replace: true });
+  return `?${params}`;
+}
+
+function goTo(location: Location) {
+  navigate(diffSearch(location), { replace: true });
 }
 
 /** What this branch changed next to another one: `+` is new here, `-` is only in the other. */
@@ -87,7 +91,7 @@ export function DiffTab({ view, location }: { view: BranchView; location: Locati
           </Select>
           <Button variant="ghost" size="icon-sm" className="text-muted-foreground" asChild>
             <a
-              href={`/branches/${base.branch.id}?tab=diff&base=${branch.id}`}
+              href={`/branches/${base.branch.id}${diffSearch({ base: branch.id, database: location.database })}`}
               aria-label={`Swap sides: compare ${base.branch.name} with ${branch.name}`}
               title="Swap sides"
             >

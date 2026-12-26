@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import {
   branchesWith,
   historyOf,
-  isOwnMoment,
+  isRestorePoint,
   layoutCommits,
   type GraphEdge,
 } from "@/lib/commit-graph";
@@ -17,6 +17,7 @@ import { useOpenDialog } from "./dialogs";
 import { draftSql } from "./sql-session";
 import { TimeAgo } from "./time";
 import { useProjectBranches } from "./use-active-project";
+import { useTimeZone } from "./use-time-zone";
 
 const ROW_H = 40;
 const LANE_W = 16;
@@ -191,12 +192,17 @@ function CommitDetail({
 }) {
   const openDialog = useOpenDialog();
   const isInHistory = history.has(commit.id);
-  // Point-in-time recovery follows the root branch, and the newest commit is already there.
+  const { zone } = useTimeZone();
+  const { pitrEnabled, pitrEarliestAt } = api.backups.status.useQuery({
+    projectId: branch.projectId,
+  });
+  // Point-in-time recovery follows the root branch, as far back as the server allows.
   const canRestore =
     branch.isRoot &&
-    isInHistory &&
-    !commit.branchHeads.includes(branch.slug) &&
-    isOwnMoment(commits, history, commit);
+    pitrEnabled &&
+    pitrEarliestAt !== null &&
+    commit.timestampMs >= Date.parse(pitrEarliestAt) &&
+    isRestorePoint(commits, branch.slug, commit);
   const parents = [commit.parent, commit.secondParent].filter((id) => id !== null);
   const iso = toIso(commit);
   const table = tableIn(commit.message);
@@ -215,7 +221,7 @@ function CommitDetail({
         </div>
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-muted-foreground [&_dd]:text-foreground">
           <dt>Written</dt>
-          <dd className="tabular-nums">{formatDateTime(iso)}</dd>
+          <dd className="tabular-nums">{formatDateTime(iso, zone)}</dd>
           <dt>After</dt>
           <dd className="flex gap-2">
             {parents.length === 0
@@ -316,8 +322,9 @@ function OtherBranch({
   return (
     <div className="flex flex-col items-start gap-2">
       <p className="text-muted-foreground">
-        Not part of {branch.slug}.{" "}
-        {owner ? `Open ${owner.slug} to branch from it or query it.` : "No branch has it anymore."}
+        {owner
+          ? `Not part of ${branch.slug}. Open ${owner.slug} to branch from it or query it.`
+          : "No branch builds on this commit now. Its branch was deleted, or went back to before it. If a restore did that, the pre-restore snapshot still has this data."}
       </p>
       {owner ? (
         <Button variant="outline" size="sm" asChild>

@@ -17,6 +17,7 @@ import { PanelBoundary, SkeletonRows } from "./panel-boundary";
 import { Section } from "./section";
 import { Segmented } from "./segmented";
 import { isAwake, useLiveQuery } from "./use-live-query";
+import { useIsNativeEngine, useSettledCommits } from "./use-native-engine";
 import { LiveGate, useWake } from "./wake-gate";
 
 /** Rendering stops here until asked, so a very large schema doesn't freeze the page. */
@@ -62,14 +63,20 @@ export function SchemaDiff(props: Props) {
 
 function DiffPanel({ base, target, database }: Props) {
   const views = [base, target];
+  const isNative = useIsNativeEngine();
   const { data, refetch, isFetching } = useLiveQuery(
     api.observability.schemaDiff,
     { branchId: target.branch.id, baseBranchId: base.branch.id, database },
     views,
-    { manual: true },
+    // KvistDB compares in under a millisecond, so it follows every change like the data does.
+    { manual: !isNative },
   );
   const wake = useWake(views);
   const isAsleep = !views.every(isAwake);
+  useSettledCommits(
+    { projectId: target.branch.projectId, slugs: [base.branch.slug, target.branch.slug] },
+    () => (isNative && !isAsleep ? refetch() : undefined),
+  );
   const isBusy = isFetching || wake.isPending;
   const [layout, setLayout] = useState(fittingLayout);
   const { hunks, added, removed } = useMemo(() => toHunks(data.lines), [data.lines]);
@@ -102,10 +109,12 @@ function DiffPanel({ base, target, database }: Props) {
               onChange={setLayout}
             />
           ) : null}
-          <Button variant="outline" size="sm" disabled={isBusy} onClick={compareAgain}>
-            <RefreshCwIcon className={cn(isBusy && "animate-spin")} />
-            {isAsleep ? "Wake and compare again" : "Compare again"}
-          </Button>
+          {isNative && !isAsleep ? null : (
+            <Button variant="outline" size="sm" disabled={isBusy} onClick={compareAgain}>
+              <RefreshCwIcon className={cn(isBusy && "animate-spin")} />
+              {isAsleep ? "Wake and compare again" : "Compare again"}
+            </Button>
+          )}
           {hunks.length > 0 ? (
             <CopyButton value={diffText(data, hunks)} label="diff">
               Copy diff

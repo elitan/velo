@@ -21,7 +21,7 @@ export function ConnectCard({ view }: { view: BranchView }) {
       label: ".env",
       copyLabel: "DATABASE_URL line",
       value: envLine(connection.uri),
-      hint: "Works as it is with pg, Kysely, Drizzle, Prisma and other Postgres clients.",
+      hint: "For pg, Kysely, Drizzle, Prisma with @prisma/adapter-pg, and other Postgres clients.",
     },
     {
       id: "uri",

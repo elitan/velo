@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { BranchView, DagCommitView, DiffLine } from "northstack";
-import { branchesWith, historyOf, isOwnMoment, layoutCommits } from "./commit-graph";
+import { branchesWith, historyOf, isRestorePoint, layoutCommits } from "./commit-graph";
 import { toHunks, toSplitRows } from "./schema-diff";
 import { flattenTree, withAncestors } from "./tree";
 
@@ -59,19 +59,32 @@ test("a schema diff shows only what changed", () => {
   expect(diff.hunks[0]!.header).toBe("@@ -12,7 +12,7 @@");
 });
 
-test("a commit knows its branches and whether its time is its own", () => {
-  const at = (id: number, parent: number | null, timestampMs: number, heads: string[] = []) => ({
-    ...commit(id, parent, heads),
-    timestampMs,
-  });
-  const commits = [at(4, 2, 30, ["a"]), at(3, 2, 20, ["main"]), at(2, 1, 20), at(1, null, 10)];
+test("a commit knows its branches", () => {
+  const commits = [commit(4, 2, ["a"]), commit(3, 2, ["main"]), commit(2, 1), commit(1, null)];
   expect(branchesWith(commits, 2)).toEqual(["a", "main"]);
   expect(branchesWith(commits, 4)).toEqual(["a"]);
-  expect(branchesWith(commits, 9)).toEqual([]);
-  // Commit 3 shares a millisecond with commit 2, but only on main.
-  expect(isOwnMoment(commits, historyOf(commits, "main"), commits[2]!)).toBe(false);
-  expect(isOwnMoment(commits, historyOf(commits, "a"), commits[2]!)).toBe(true);
-  expect(isOwnMoment(commits, historyOf(commits, "main"), commits[3]!)).toBe(true);
+  // Not in any history, like one that a restore undid.
+  expect(branchesWith([...commits, commit(0, null)], 0)).toEqual([]);
+});
+
+test("a branch is only restored to commits that its time leads to", () => {
+  const at = (
+    timestampMs: number,
+    id: number,
+    parent: number | null,
+    heads: string[] = [],
+    secondParent: number | null = null,
+  ) => ({ ...commit(id, parent, heads, secondParent), timestampMs });
+  const points = (commits: DagCommitView[]) =>
+    commits.filter((c) => isRestorePoint(commits, "main", c)).map((c) => c.id);
+
+  // 4 merged 3, which was written on another branch.
+  expect(points([at(40, 4, 2, ["main"], 3), at(30, 3, 1), at(20, 2, 1), at(10, 1, null)])).toEqual([
+    2, 1,
+  ]);
+  // 5 restored 2. What it undid shares a millisecond with 2.
+  expect(points([at(50, 5, 2, ["main"]), at(20, 3, 2), at(20, 2, 1), at(10, 1, null)])).toEqual([1]);
+  expect(points([at(10, 1, null, ["a"])])).toEqual([]);
 });
 
 test("a side-by-side diff lines up what replaced what", () => {

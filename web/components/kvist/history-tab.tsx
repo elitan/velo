@@ -1,5 +1,5 @@
 import { ArchiveRestoreIcon, ClockIcon } from "lucide-react";
-import type { BranchView } from "northstack";
+import { api, type BranchView } from "northstack";
 import { Button } from "@/components/ui/button";
 import { CommitGraph } from "./commit-graph";
 import { useOpenDialog } from "./dialogs";
@@ -33,7 +33,6 @@ export function HistoryTab({ view }: { view: BranchView }) {
 
 function History({ view }: { view: BranchView }) {
   const { branch } = view;
-  const openDialog = useOpenDialog();
   // The graph shows the whole project.
   useCommitListSync({ projectId: branch.projectId });
 
@@ -42,36 +41,56 @@ function History({ view }: { view: BranchView }) {
       title="History"
       description={`Every write is a commit. Branch from any of them, or read the data as it was. The history of ${branch.slug} is highlighted.`}
       actions={
-        <div className="flex flex-wrap gap-2">
-          {branch.isRoot ? (
-            <Button variant="outline" size="sm" asChild>
-              <a href={projectHref("/backups", branch.projectId)}>
-                <ArchiveRestoreIcon />
-                Restore to a time
-              </a>
-            </Button>
-          ) : null}
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() =>
-              openDialog({
-                kind: "create-branch",
-                projectId: branch.projectId,
-                parentId: branch.id,
-                fromPast: true,
-              })
-            }
-          >
-            <ClockIcon />
-            Branch from a time
-          </Button>
-        </div>
+        <PanelBoundary fallback={null} className="p-0">
+          <TimeActions view={view} />
+        </PanelBoundary>
       }
     >
       <PanelBoundary fallback={<SkeletonRows rows={6} />}>
         <CommitGraph key={branch.id} view={view} />
       </PanelBoundary>
     </Section>
+  );
+}
+
+/** Going to a time needs the recovery window, which a project can turn off. */
+function TimeActions({ view: { branch } }: { view: BranchView }) {
+  const { pitrEnabled } = api.backups.status.useQuery({ projectId: branch.projectId });
+  const openDialog = useOpenDialog();
+  const recoveryHref = projectHref("/backups", branch.projectId);
+
+  if (!pitrEnabled) {
+    return (
+      <Button variant="outline" size="sm" asChild>
+        <a href={recoveryHref}>Turn on point-in-time recovery</a>
+      </Button>
+    );
+  }
+  return (
+    <div className="flex flex-wrap gap-2">
+      {branch.isRoot ? (
+        <Button variant="outline" size="sm" asChild>
+          <a href={recoveryHref}>
+            <ArchiveRestoreIcon />
+            Restore to a time
+          </a>
+        </Button>
+      ) : null}
+      <Button
+        variant="outline"
+        size="sm"
+        onClick={() =>
+          openDialog({
+            kind: "create-branch",
+            projectId: branch.projectId,
+            parentId: branch.id,
+            fromPast: true,
+          })
+        }
+      >
+        <ClockIcon />
+        Branch from a time
+      </Button>
+    </div>
   );
 }

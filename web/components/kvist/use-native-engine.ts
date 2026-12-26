@@ -80,11 +80,16 @@ export function useCommits(scope: Scope, onCommit: () => unknown) {
   useCatchUp(useCommitEvents(scope, request), request);
 }
 
+/** Runs once commits in scope settle. */
+export function useSettledCommits(scope: Scope, job: () => unknown) {
+  const request = useSettled(job);
+  useCatchUp(useCommitEvents(scope, request), request);
+}
+
 /** Refetches the commit list once commits in scope settle. */
 export function useCommitListSync(scope: Scope) {
   const client = useQueryClient();
-  const request = useSettled(() => refetchInTurn(client, { queryKey: ["branches", "commitDag"] }));
-  useCatchUp(useCommitEvents(scope, request), request);
+  useSettledCommits(scope, () => refetchInTurn(client, { queryKey: ["branches", "commitDag"] }));
 }
 
 type Side = { id: string; slug: string };

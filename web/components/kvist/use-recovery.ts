@@ -32,6 +32,7 @@ export function useRecoveryBranches(source: RecoverySource) {
 const ANCHORS: Record<string, string> = {
   cow_snapshot: "COW snapshot",
   backup_archive: "compressed backup",
+  kvistdb_commit_dag: "the commit history",
 };
 
 /** `cow_snapshot:pitr-anchor-1` becomes `COW snapshot pitr-anchor-1`. */
