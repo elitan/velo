@@ -201,7 +201,7 @@ fn tools() -> Value {
         tool(
             "query_sql",
             "Run SQL",
-            "Run PostgreSQL SQL on a branch and get the rows of the last result. On main and protected branches only plain reads are allowed; create a branch to change data.",
+            "Run PostgreSQL SQL on a branch and get the rows of the last statement that returns any. On main and protected branches only plain reads are allowed; create a branch to change data.",
             &[
                 ("branch*", "string", "Branch to run on"),
                 ("sql*", "string", "One or more SQL statements"),
@@ -418,6 +418,7 @@ impl McpServer {
                 let branch = backend.info(&a.branch)?;
                 let read_only = a.read_only || branch.protected;
                 if read_only && crate::is_mutating_sql(&a.sql) {
+                    crate::check_syntax(&a.sql).map_err(|e| e.to_string())?;
                     let why = if a.read_only {
                         "read_only is set".to_string()
                     } else {

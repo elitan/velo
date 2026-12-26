@@ -42,13 +42,13 @@ kvistdb branch exec my_task -- npm run migrate
 kvistdb branch exec test_1 --ephemeral --ttl 1h -- npm test
 ```
 
-The command gets the branch's connection string as `DATABASE_URL`, and its exit code is passed on. The branch is created if it doesn't exist yet.
+The command gets the branch's connection string as `DATABASE_URL`, and its exit code is passed on. The branch is created if it doesn't exist yet. If it does, `--ttl` can only make it live longer: a branch that never expires stays that way.
 
 With `--ephemeral`, the branch is deleted when the command ends, fails or is stopped. It must be a new branch, so this never deletes one that you already had. Add `--ttl` so the branch also goes away if `kvistdb` itself is killed.
 
 ## Use it in scripts
 
-Add `--json` to any `branch` command to get JSON. Errors are printed as `{"error": "..."}` on standard error, with exit code 1, or 2 for a mistake in the command. With `branch exec --json`, the output of your command goes to standard error and standard output only has the report.
+Add `--json` to any `branch` command to get JSON. Errors are printed as `{"error": "..."}` on standard error, with exit code 1, or 2 for a mistake in the command. `branch exec` uses 127 if your command isn't found and 126 if it can't be started. With `branch exec --json`, the output of your command goes to standard error and standard output only has the report.
 
 ## Tools for AI agents
 
@@ -73,6 +73,7 @@ kvistdb branch create agent_1 --ttl 2h
 Set `KVIST_PROJECT` or pass `--project` to choose a project. A few things differ:
 
 - `reset`, `diff` and `merge` use the branch's parent instead of `main` by default.
+- A branch that has child branches doesn't expire until they are gone.
 - Merging into a protected branch, which `main` is by default, needs `--confirm-protected`.
 - `--data-dir` always means a local `kvistdb`, also when `KVIST_URL` is set.
 

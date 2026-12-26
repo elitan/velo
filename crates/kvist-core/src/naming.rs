@@ -29,6 +29,21 @@ pub fn normalize_slug(raw: &str) -> Result<String> {
     Ok(normalized)
 }
 
+/// The slug that a Kvist server gives a branch called `name`: `Feature/Login` becomes `feature-login`.
+pub fn branch_slug(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(KvistError::InvalidInput("branch name is required".into()));
+    }
+    if name.chars().count() > 63 {
+        return Err(KvistError::InvalidInput("branch name is too long".into()));
+    }
+    normalize_slug(&name.replace(
+        |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
+        "-",
+    ))
+}
+
 /// Validate a PostgreSQL identifier (schema, table, column, database name) is non-empty and safe.
 pub fn validate_identifier(raw: &str) -> Result<String> {
     let trimmed = raw.trim();

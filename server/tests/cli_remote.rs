@@ -153,6 +153,25 @@ async fn cli_and_mcp_drive_a_remote_server() {
     .await;
     cli.fails(&["create", "agent-1"], "already exists").await;
 
+    // Branches of other projects are not mixed in.
+    let _: Value = rpc
+        .call("projects.create", &json!({ "name": "Other" }))
+        .await
+        .unwrap();
+    cli.json(&["create", "agent-1", "--project", "other"]).await;
+    cli.json(&["create", "agent-9", "--project", "other"]).await;
+    assert_eq!(cli.text(&["list"]).await, "main\nagent-1");
+    let other = cli.text(&["list", "--project", "other"]).await;
+    assert_eq!(other, "main\nagent-1\nagent-9");
+
+    // The name used to create a branch keeps working.
+    for _ in 0..2 {
+        cli.text(&["exec", "Feature/Login", "--", "true"]).await;
+    }
+    let info = cli.json(&["info", "Feature/Login"]).await;
+    assert_eq!(info["name"], "feature-login");
+    cli.text(&["delete", "Feature/Login"]).await;
+
     // Work on the branch, look at it, and merge it.
     let query = |branch: &str, sql: &str| json!({ "branch": branch, "sql": sql });
     let change = "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)";
@@ -204,6 +223,8 @@ async fn cli_and_mcp_drive_a_remote_server() {
     // Through MCP a protected branch stays as it is.
     let drop = query("main", "DROP TABLE t");
     assert!(cli.tool("query_sql", drop).await.is_err());
+    let typo = cli.tool("query_sql", query("main", "SELEC 1")).await;
+    assert!(!typo.unwrap_err().contains("protected"));
     let name = json!({ "name": "main" });
     assert!(cli.tool("delete_branch", name.clone()).await.is_err());
     assert!(cli.tool("reset_branch", name.clone()).await.is_err());

@@ -141,7 +141,7 @@ Create keys in **API & Settings**. Each key has a role:
 
 You can limit a key further:
 
-- **Project:** the key only works for that project, and is deleted with it.
+- **Project:** the key only works for that project, and stops working when the project is deleted.
 - **Branch prefix:** the key only works for branches whose slug starts with the prefix, such as `agent-`. It can still copy the root branch and compare with it, but not write to it.
 - **Expiry:** the key stops working at that time.
 

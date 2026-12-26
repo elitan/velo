@@ -426,9 +426,6 @@ async fn execute_sql_on(
     for msg in messages {
         match msg {
             SimpleQueryMessage::Row(row) => {
-                if columns.is_empty() {
-                    columns = row.columns().iter().map(|c| c.name().to_string()).collect();
-                }
                 if rows.len() >= MAX_SQL_ROWS || total_bytes >= MAX_SQL_BYTES {
                     truncated = true;
                     continue;
@@ -451,8 +448,12 @@ async fn execute_sql_on(
                     command = format!("SELECT {count}");
                 }
             }
-            SimpleQueryMessage::RowDescription(desc) if columns.is_empty() => {
+            // Each statement that returns rows starts with this. Only the last one's are kept.
+            SimpleQueryMessage::RowDescription(desc) => {
                 columns = desc.iter().map(|c| c.name().to_string()).collect();
+                rows.clear();
+                total_bytes = 0;
+                truncated = false;
             }
             _ => {}
         }
@@ -483,6 +484,14 @@ pub fn is_mutating_sql(sql: &str) -> bool {
         Ok(stmts) => stmts.is_empty() || !stmts.iter().all(|s| s.is_read_only()),
         Err(_) => true,
     }
+}
+
+/// Fails if the SQL does not parse. Call this before refusing SQL because of `is_mutating_sql`, which
+/// also holds for a typo.
+pub fn check_syntax(sql: &str) -> Result<()> {
+    kvist_sql::parse_sql(sql)
+        .map(|_| ())
+        .map_err(|e| KvistError::InvalidInput(e.to_string()))
 }
 
 pub async fn list_databases(port: u16, password: Option<&str>) -> Result<Vec<String>> {
@@ -829,6 +838,25 @@ mod tests {
         assert!(!is_mutating_sql("WITH d AS (SELECT 1) SELECT * FROM d"));
         assert!(is_mutating_sql(""));
         assert!(is_mutating_sql("SET kvist.as_of_commit = 1; SELECT 1"));
+        // Reads that change locks or live queries for others.
+        for sql in [
+            "SELECT kvist_unregister_read_sets_by_prefix('kl_0')",
+            "SELECT 1 WHERE (SELECT KVIST_unregister_read_set('x'))",
+            "SELECT 1 UNION SELECT count(*) FROM (SELECT kvist_register_read_set('x')) t",
+            "WITH a AS (SELECT pg_advisory_lock(1)) SELECT * FROM a",
+            "SELECT CASE WHEN true THEN pg_try_advisory_xact_lock(1) END",
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM (SELECT * FROM t FOR SHARE) s",
+        ] {
+            assert!(kvist_sql::parse_sql(sql).is_ok(), "{sql}");
+            assert!(is_mutating_sql(sql), "{sql}");
+        }
+        assert!(!is_mutating_sql(
+            "SELECT 'pg_advisory_lock', kvist_current_commit()"
+        ));
+
+        assert!(check_syntax("DELETE FROM t").is_ok());
+        assert!(check_syntax("SELEC 1").is_err());
         // An escaped quote must not hide the second statement.
         assert!(is_mutating_sql(r"SELECT E'\''; DROP TABLE users --'"));
     }

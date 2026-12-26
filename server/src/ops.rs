@@ -32,15 +32,14 @@ pub struct BranchConnectionInfo {
 }
 
 impl BranchConnectionInfo {
-    /// The same connection details for someone who must not get the password.
-    pub fn without_password(mut self) -> Self {
+    /// Leave out the password, for someone who must not get it.
+    pub fn hide_password(&mut self) {
         if let Some(pw) = self.password.take() {
             let pw = format!(":{}@", percent_encode_uri_component(&pw));
             for uri in [&mut self.uri, &mut self.neon_uri, &mut self.psql_command] {
                 *uri = uri.replacen(&pw, "@", 1);
             }
         }
-        self
     }
 }
 

@@ -392,6 +392,17 @@ pub async fn delete_project_inner(
     )
     .execute(&mut *tx)
     .await?;
+    // End the project's keys, but keep the rows: with KVIST_ALLOW_OPEN_API a server without any
+    // keys is open to everyone, and a limited key must not be able to cause that.
+    let now = Utc::now();
+    sqlx::query!(
+        r#"UPDATE api_keys SET project_id = NULL, role = 'read', expires_at = $1
+           WHERE project_id = $2"#,
+        now,
+        project.id
+    )
+    .execute(&mut *tx)
+    .await?;
     let deleted = sqlx::query!(r#"DELETE FROM projects WHERE id = $1"#, project.id)
         .execute(&mut *tx)
         .await?

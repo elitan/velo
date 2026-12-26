@@ -1,7 +1,8 @@
 //! `kvistdb branch exec`: run a command with `DATABASE_URL` set to a branch.
 
 use std::ffi::OsString;
-use std::io::{ErrorKind, IsTerminal};
+use std::io::ErrorKind;
+use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
@@ -33,28 +34,50 @@ pub(super) struct Report {
 
 /// Signals that would end this process before it deleted the branch.
 struct Signals {
-    int: Signal,
-    quit: Signal,
-    term: Signal,
-    hup: Signal,
+    int: Option<Signal>,
+    quit: Option<Signal>,
+    term: Option<Signal>,
+    hup: Option<Signal>,
+}
+
+/// Handle a signal, unless this process was started to ignore it, for example by `nohup`. The child
+/// then ignores it as well.
+fn handle(kind: SignalKind) -> std::io::Result<Option<Signal>> {
+    let mut current = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: without a new action, this only writes the current one to `current`, for which all
+    // zeroes is a valid value.
+    let ignored = unsafe {
+        libc::sigaction(kind.as_raw_value(), std::ptr::null(), current.as_mut_ptr()) == 0
+            && current.assume_init().sa_sigaction == libc::SIG_IGN
+    };
+    (!ignored).then(|| signal(kind)).transpose()
+}
+
+async fn received(signal: &mut Option<Signal>) {
+    match signal {
+        Some(signal) => {
+            signal.recv().await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 impl Signals {
     fn new() -> std::io::Result<Self> {
         Ok(Self {
-            int: signal(SignalKind::interrupt())?,
-            quit: signal(SignalKind::quit())?,
-            term: signal(SignalKind::terminate())?,
-            hup: signal(SignalKind::hangup())?,
+            int: handle(SignalKind::interrupt())?,
+            quit: handle(SignalKind::quit())?,
+            term: handle(SignalKind::terminate())?,
+            hup: handle(SignalKind::hangup())?,
         })
     }
 
     async fn next(&mut self) -> i32 {
         tokio::select! {
-            _ = self.int.recv() => libc::SIGINT,
-            _ = self.quit.recv() => libc::SIGQUIT,
-            _ = self.term.recv() => libc::SIGTERM,
-            _ = self.hup.recv() => libc::SIGHUP,
+            () = received(&mut self.int) => libc::SIGINT,
+            () = received(&mut self.quit) => libc::SIGQUIT,
+            () = received(&mut self.term) => libc::SIGTERM,
+            () = received(&mut self.hup) => libc::SIGHUP,
         }
     }
 }
@@ -63,9 +86,21 @@ impl Signals {
 /// process group. Sending it again would look like a second Ctrl-C, which many programs take as an
 /// order to stop without cleaning up.
 fn terminal_signals_reach_child() -> bool {
-    // SAFETY: both calls only read process state.
-    std::io::stdin().is_terminal()
-        && unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() }
+    // Standard input may be a pipe although the command runs in a terminal.
+    let Ok(terminal) = std::fs::File::open("/dev/tty") else {
+        return false;
+    };
+    // SAFETY: both calls only read process state, and the file is still open.
+    unsafe { libc::tcgetpgrp(terminal.as_raw_fd()) == libc::getpgrp() }
+}
+
+/// Print an error that does not replace the report, in the same form as other errors.
+fn print_error(json: bool, message: &str) {
+    if json {
+        eprintln!("{}", serde_json::json!({ "error": message }));
+    } else {
+        eprintln!("Error: {message}");
+    }
 }
 
 fn exit_code(status: ExitStatus) -> u8 {
@@ -96,10 +131,8 @@ async fn run_command(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => {
-            eprintln!(
-                "Error: cannot run {}: {e}",
-                options.program.to_string_lossy()
-            );
+            let program = options.program.to_string_lossy();
+            print_error(json, &format!("cannot run {program}: {e}"));
             return if e.kind() == ErrorKind::NotFound {
                 127
             } else {
@@ -142,10 +175,26 @@ fn prepare(backend: &dyn Backend, options: &ExecOptions) -> Result<(Branch, bool
                 branch.name
             );
         }
-        match options.ttl {
-            Some(ttl) => backend.set_ttl(&branch.name, ttl).map(|b| (b, false)),
-            None => Ok((branch, false)),
+        let Some(ttl) = options.ttl else {
+            return Ok((branch, false));
+        };
+        // Someone may count on the branch staying, so a run only makes it live longer.
+        let Some(expires_at) = &branch.expires_at else {
+            eprintln!(
+                "Using the existing branch {}, which does not expire; --ttl has no effect",
+                branch.name
+            );
+            return Ok((branch, false));
+        };
+        let sooner = chrono::DateTime::parse_from_rfc3339(expires_at).is_ok_and(|at| {
+            (at.to_utc() - chrono::Utc::now())
+                .to_std()
+                .is_ok_and(|d| d >= ttl)
+        });
+        if sooner {
+            return Ok((branch, false));
         }
+        backend.set_ttl(&branch.name, ttl).map(|b| (b, false))
     };
     if let Some(branch) = backend.find(name)? {
         return reuse(branch);
@@ -205,7 +254,7 @@ pub(super) fn exec(
     };
     let mut exit_code = result?;
     let deleted = deleted.unwrap_or_else(|e| {
-        eprintln!("Error: {e}");
+        print_error(json, &e);
         if exit_code == 0 {
             exit_code = 1;
         }

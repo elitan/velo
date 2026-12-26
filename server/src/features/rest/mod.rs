@@ -14,7 +14,7 @@ use axum::routing::{MethodRouter, delete, get, patch, post};
 use chrono::{DateTime, Utc};
 use kvist_db::admin::OnConflict;
 use kvist_db::is_mutating_sql;
-use northstack::RpcError;
+use northstack::{ErrorCode, RpcError};
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use uuid::Uuid;
@@ -100,12 +100,38 @@ async fn openapi_spec() -> Json<serde_json::Value> {
     Json(openapi::spec())
 }
 
-/// Hide the password from callers who must not write to the branch's database.
-fn show(caller: &Principal, mut view: BranchView) -> BranchView {
-    if !caller.sees_passwords() {
-        view.connection = view.connection.without_password();
+/// Hide what the caller may not see: the password from those who must not write to the branch's
+/// database, and the name of a parent outside the key's scope.
+async fn show_all(
+    state: &AppState,
+    caller: &Principal,
+    mut views: Vec<BranchView>,
+) -> RestResult<Vec<BranchView>> {
+    for view in &mut views {
+        if !caller.sees_passwords() {
+            view.connection.hide_password();
+        }
+        let project_id = view.branch.project_id;
+        if let (Some(id), Some(slug)) = (view.branch.parent_branch_id, &view.parent_slug)
+            && !caller.can_see_branch(project_id, slug)
+        {
+            let parent = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, id)
+                .fetch_optional(&state.db)
+                .await?;
+            // The root branch may be read by every key of the project.
+            if !parent.is_some_and(|p| caller.require_source(&p).is_ok()) {
+                view.parent_slug = None;
+            }
+        }
     }
-    view
+    Ok(views)
+}
+
+async fn show(state: &AppState, caller: &Principal, view: BranchView) -> RestResult<BranchView> {
+    let mut shown = show_all(state, caller, vec![view]).await?;
+    shown
+        .pop()
+        .ok_or_else(|| RpcError::not_found("branch not found").into())
 }
 
 /// Tell apart a field that is missing (`None`) and one that is `null` (`Some(None)`).
@@ -223,8 +249,8 @@ async fn branch_list(state: &AppState, caller: &Principal, project_id: Option<Uu
         .await?
         .into_iter()
         .filter(|b| caller.can_see_branch(b.branch.project_id, &b.branch.slug))
-        .map(|b| show(caller, b))
         .collect();
+    let branches = show_all(state, caller, branches).await?;
     Ok(Json(json!({ "branches": branches })).into_response())
 }
 
@@ -345,7 +371,7 @@ async fn get_branch(
     path: BranchPath,
 ) -> RestResult {
     let (_, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
-    let view = show(&caller, get_branch_inner(&state, branch.id).await?);
+    let view = show(&state, &caller, get_branch_inner(&state, branch.id).await?).await?;
     Ok(Json(json!({ "branch": view })).into_response())
 }
 
@@ -387,7 +413,7 @@ async fn update_branch(
         protected: body.protected,
     };
     let view = update_branch_inner(&state, branch.id, patch, &caller.actor).await?;
-    Ok(Json(json!({ "branch": show(&caller, view) })).into_response())
+    Ok(Json(json!({ "branch": show(&state, &caller, view).await? })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -410,7 +436,15 @@ async fn delete_branch(
         ))
         .into());
     }
-    let deleted = delete_branch_inner(&state, branch.id).await?;
+    let deleted = match delete_branch_inner(&state, branch.id).await {
+        // The message names a child branch, which can be outside the key's scope.
+        Err(e) if e.code == ErrorCode::Conflict && !caller.is_unscoped() => {
+            return Err(
+                RpcError::conflict("delete the child branches of this branch first").into(),
+            );
+        }
+        other => other?,
+    };
     if deleted {
         record_audit(
             &state.db,
@@ -465,9 +499,10 @@ async fn rotate_password(
 ) -> RestResult {
     let (_, branch) = path.load(&state, &caller, ApiKeyRole::Write).await?;
     let out = rotate_branch_password_inner(&state, branch.id, &caller.actor).await?;
+    let view = show(&state, &caller, out.branch).await?;
     Ok(Json(json!({
-        "connection": out.branch.connection,
-        "branch": out.branch,
+        "connection": view.connection,
+        "branch": view,
     }))
     .into_response())
 }
@@ -663,17 +698,19 @@ async fn run_query(
     path: BranchPath,
     ApiJson(body): ApiJson<RestQuery>,
 ) -> RestResult {
-    let mutating = is_mutating_sql(&body.sql);
-    let need = if mutating {
-        ApiKeyRole::Write
-    } else {
-        ApiKeyRole::Read
-    };
-    let (project, branch) = path.load(&state, &caller, need).await?;
-    if mutating && body.read_only {
-        return Err(RestError::bad_request(
-            "'readOnly' is set, but this SQL is not a plain read",
-        ));
+    let (project, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
+    if is_mutating_sql(&body.sql) {
+        let allowed = caller.require_role(ApiKeyRole::Write);
+        if body.read_only || allowed.is_err() {
+            // Tell about a syntax error as such.
+            kvist_db::check_syntax(&body.sql)?;
+        }
+        allowed?;
+        if body.read_only {
+            return Err(RestError::bad_request(
+                "'readOnly' is set, but this SQL is not a plain read",
+            ));
+        }
     }
     let input = RunSqlInput {
         branch_id: branch.id,

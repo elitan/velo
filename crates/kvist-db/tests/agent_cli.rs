@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -201,8 +202,21 @@ async fn exec_runs_a_command_on_its_own_branch() {
     let out = sh(&["job", "--from", "main", "--ttl", "1h"], "exit 7");
     assert_eq!(out.status.code(), Some(7));
     assert!(stderr(&out).contains("--from has no effect"));
-    assert!(expiry().is_string());
+    // A branch that was made to stay does not get a time limit.
+    assert!(stderr(&out).contains("--ttl has no effect"));
+    assert_eq!(expiry(), Value::Null);
     assert_eq!(count(&job).await, 0);
+    assert!(sh(&["short", "--ttl", "1h"], "true").status.success());
+    let short = || {
+        let info = json(&run(&srv.dir, &["info", "short", "--json"]));
+        info["expiresAt"].as_str().unwrap().to_string()
+    };
+    let first = short();
+    assert!(sh(&["short", "--ttl", "30m"], "true").status.success());
+    assert_eq!(short(), first);
+    assert!(sh(&["short", "--ttl", "2h"], "true").status.success());
+    assert!(short() > first);
+    assert!(run(&srv.dir, &["delete", "short"]).status.success());
 
     // --ephemeral deletes only what it created, however the command ends.
     let out = sh(&["job", "--ephemeral"], "echo ran");
@@ -219,6 +233,14 @@ async fn exec_runs_a_command_on_its_own_branch() {
         assert_eq!(out.status.code(), Some(code));
         assert_eq!(names(&srv), "job main");
     }
+    let out = run(
+        &srv.dir,
+        &["exec", "tmp", "--ephemeral", "--json", "--", "/nonexistent"],
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["exitCode"], 127);
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert!(error["error"].as_str().unwrap().contains("/nonexistent"));
     // The command may delete the branch itself, and even put another one in its place.
     let own = format!("'{BIN}' branch --data-dir '{}'", srv.dir.display());
     let out = sh(&["tmp", "--ephemeral"], &format!("{own} delete tmp"));
@@ -260,13 +282,24 @@ fn exec_cleans_up_when_it_is_stopped() {
             "trap 'kill $!; exit 42' {name}; touch '{}'; sleep 30 & wait",
             ready.display()
         );
-        let mut child = cli(
+        let mut command = cli(
             &srv.dir,
             &["exec", "tmp", "--ephemeral", "--", "sh", "-c", &script],
-        )
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
+        );
+        // SAFETY: `signal` may be called between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                // A shell starts background jobs with some signals ignored.
+                libc::signal(signal, libc::SIG_DFL);
+                Ok(())
+            })
+        };
+        let mut child = command
+            .stdin(Stdio::null())
+            // Not in the group that gets Ctrl-C, if the tests run in a terminal.
+            .process_group(0)
+            .spawn()
+            .unwrap();
         wait_until("the command runs", || ready.exists());
         assert_eq!(names(&srv), "main tmp");
         // SAFETY: the child is still running or at least not waited for.
@@ -275,6 +308,25 @@ fn exec_cleans_up_when_it_is_stopped() {
         assert_eq!(names(&srv), "main", "{name}");
         std::fs::remove_file(&ready).unwrap();
     }
+
+    // A signal that is ignored from the start, as with `nohup`, stays ignored.
+    let script = format!(
+        "trap '' HUP; exec '{BIN}' branch --data-dir '{}' exec tmp --ephemeral -- \
+         sh -c \"touch '{}'; sleep 1; exit 7\"",
+        srv.dir.display(),
+        ready.display()
+    );
+    let mut child = Command::new("sh")
+        .args(["-c", &script])
+        .stdin(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    wait_until("the command runs", || ready.exists());
+    // SAFETY: as above. The minus sends it to the command as well.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGHUP) };
+    assert_eq!(child.wait().unwrap().code(), Some(7));
+    assert_eq!(names(&srv), "main");
 }
 
 struct Mcp {

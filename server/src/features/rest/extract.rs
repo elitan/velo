@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, OptionalFromRequest, Path, Query, Request};
 use axum::http::StatusCode;
+use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use kvist_core::KvistError;
@@ -120,6 +122,19 @@ impl<T: DeserializeOwned> OptionalFromRequest<AppState> for ApiJson<T> {
     type Rejection = RestError;
 
     async fn from_request(req: Request, state: &AppState) -> RestResult<Option<Self>> {
+        if !req.headers().contains_key(CONTENT_TYPE) {
+            // Ignoring a body would do something else than what was asked for.
+            let body = Bytes::from_request(req, state)
+                .await
+                .map_err(|e| RestError::new(e.status(), e.body_text()))?;
+            if body.is_empty() {
+                return Ok(None);
+            }
+            return Err(RestError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Expected request with `Content-Type: application/json`",
+            ));
+        }
         let body = <Json<T> as OptionalFromRequest<_>>::from_request(req, state)
             .await
             .map_err(json_error)?;

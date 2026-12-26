@@ -10,7 +10,10 @@ use super::{Backend, Branch, Diff, Merged, rfc3339};
 use crate::admin::{
     BranchCommand, BranchDetails, BranchEntry, DiffReply, OnConflict, send_command,
 };
-use crate::{SchemaDiffResult, SqlMergeReport, WireQueryResult, execute_sql_url, is_mutating_sql};
+use crate::{
+    SchemaDiffResult, SqlMergeReport, WireQueryResult, check_syntax, execute_sql_url,
+    is_mutating_sql,
+};
 
 const MAIN: &str = "main";
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -171,6 +174,7 @@ impl Backend for Local {
 
     fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, String> {
         if read_only && is_mutating_sql(sql) {
+            check_syntax(sql).map_err(|e| e.to_string())?;
             return Err("this SQL is not a plain read".into());
         }
         let url = self.url(name)?;

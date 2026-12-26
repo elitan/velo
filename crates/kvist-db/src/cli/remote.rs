@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use kvist_core::naming::normalize_slug;
+use kvist_core::naming::branch_slug;
 use kvist_sql::types::parse_as_of_timestamp_ms;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -44,6 +44,16 @@ impl From<Failure> for String {
 #[serde(rename_all = "camelCase")]
 struct ViewReply {
     branch: View,
+}
+
+#[derive(Deserialize)]
+struct ProjectsReply {
+    projects: Vec<ProjectRow>,
+}
+
+#[derive(Deserialize)]
+struct ProjectRow {
+    slug: String,
 }
 
 #[derive(Deserialize)]
@@ -122,9 +132,9 @@ fn encode(raw: &str) -> String {
         .collect()
 }
 
-/// Branch names are stored in lower case, so accept `MyAgent` for `myagent`.
+/// The name the server gives a branch created as `name`.
 fn slug(name: &str) -> String {
-    normalize_slug(name).unwrap_or_else(|_| name.to_string())
+    branch_slug(name).unwrap_or_else(|_| name.to_string())
 }
 
 fn ttl_hours(ttl: Duration) -> f64 {
@@ -266,8 +276,19 @@ impl Backend for Remote {
     }
 
     fn list(&self) -> Result<Vec<Branch>, String> {
-        // Without a project, `/branches` lists all of them, but other commands use the default one.
-        let reply: ListReply = self.call("GET", &self.all(), None)?;
+        // Without a project, `/branches` lists those of all projects. The other commands use the
+        // default one, which is the first.
+        let path = match &self.project {
+            Some(_) => self.all(),
+            None => {
+                let reply: ProjectsReply = self.call("GET", "/projects", None)?;
+                match reply.projects.first() {
+                    Some(p) => format!("/projects/{}/branches", encode(&p.slug)),
+                    None => return Ok(Vec::new()),
+                }
+            }
+        };
+        let reply: ListReply = self.call("GET", &path, None)?;
         Ok(reply
             .branches
             .into_iter()
@@ -431,12 +452,12 @@ mod tests {
     fn names_cannot_change_the_path() {
         let r = Remote::new("http://h", None, Some("../x".into())).unwrap();
         assert_eq!(
-            r.one("a/../b?c#d", ""),
-            "/projects/%2E%2E%2Fx/branches/a%2F%2E%2E%2Fb%3Fc%23d"
+            r.one("../b?c#d", ""),
+            "/projects/%2E%2E%2Fx/branches/%2E%2E%2Fb%3Fc%23d"
         );
         assert_eq!(
-            r.one("MyAgent", "/reset"),
-            "/projects/%2E%2E%2Fx/branches/myagent/reset"
+            r.one("Feature/Login", "/reset"),
+            "/projects/%2E%2E%2Fx/branches/feature-login/reset"
         );
     }
 }

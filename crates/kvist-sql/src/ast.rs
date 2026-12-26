@@ -141,15 +141,43 @@ pub enum Statement {
 }
 
 impl Statement {
-    /// True if running this can never change data, schema or settings. Data-modifying CTEs are only
-    /// allowed at the top level of a query, so nothing deeper has to be checked.
+    /// True if running this can never change data, schema, settings of others, locks or the live
+    /// queries of clients. Data-modifying CTEs are only allowed at the top level of a query.
     pub fn is_read_only(&self) -> bool {
         match self {
-            Self::Query(q) => q.with.iter().all(|c| matches!(c.body, CteBody::Query(_))),
+            Self::Query(q) => {
+                q.with.iter().all(|c| matches!(c.body, CteBody::Query(_)))
+                    // Going through the serialized form reaches every nested expression and query,
+                    // also in parts of the syntax tree that are added later.
+                    && serde_json::to_value(q).is_ok_and(|q| !has_side_effect(&q))
+            }
             Self::Explain { inner, .. } => inner.is_read_only(),
             Self::Show { .. } | Self::Empty => true,
             _ => false,
         }
+    }
+}
+
+/// Whether a serialized query locks rows, or calls a function that changes shared state.
+fn has_side_effect(node: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match node {
+        Value::Array(items) => items.iter().any(has_side_effect),
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            let here = match key.as_str() {
+                "locking" => !value.is_null(),
+                "Function" => value["name"].as_str().is_some_and(|name| {
+                    let name = name.to_ascii_lowercase();
+                    let name = name.rsplit('.').next().unwrap_or_default();
+                    name.contains("advisory_")
+                        || name.starts_with("kvist_register_")
+                        || name.starts_with("kvist_unregister_")
+                }),
+                _ => false,
+            };
+            here || has_side_effect(value)
+        }),
+        _ => false,
     }
 }
 

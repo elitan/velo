@@ -527,12 +527,23 @@ async fn roles_limit_what_a_key_can_do() {
             "/query",
             sql("WITH d AS (DELETE FROM x RETURNING *) SELECT * FROM d"),
         ),
-        ("POST", "/query", sql("not sql")),
+        // These change live queries and locks of other clients.
+        (
+            "POST",
+            "/query",
+            sql("SELECT kvist_unregister_read_sets_by_prefix('kl_0')"),
+        ),
+        ("POST", "/query", sql("SELECT pg_advisory_lock(1)")),
     ] {
         s.call(method, &format!("{dev}{action}"), r, body, FORBIDDEN)
             .await;
     }
     let query = format!("{dev}/query");
+    s.call("POST", &query, r, sql("not sql"), BAD_REQUEST).await;
+    let two = sql("SELECT 1 AS a; SELECT 2 AS b, 3 AS c");
+    let two = s.call("POST", &query, r, two, OK).await;
+    assert_eq!(two["result"]["columns"], json!(["b", "c"]));
+    assert_eq!(two["result"]["rows"], json!([["2", "3"]]));
     s.call("POST", &query, r, sql("SELECT 1; SHOW server_version"), OK)
         .await;
     for action in ["snapshots", "schema-diff", "data-diff", "metrics"] {
@@ -596,10 +607,11 @@ async fn project_scope_is_enforced() {
     let project = Some(json!({ "name": "x" }));
     s.call("POST", "/projects", k, project, FORBIDDEN).await;
 
-    // Deleting the project removes the key as well.
+    // Deleting the project ends the key. It still counts as a key: a server that is open without
+    // any keys must not become open because of this.
     s.call("DELETE", "/projects/beta", k, None, OK).await;
-    let _other = s.key(json!({})).await;
-    s.call("GET", "/projects", k, None, UNAUTHORIZED).await;
+    let error = s.call("GET", "/projects", k, None, UNAUTHORIZED).await;
+    assert!(error["error"].as_str().unwrap().contains("expired"));
     s.stop().await;
 }
 
@@ -716,10 +728,32 @@ async fn branch_prefix_is_enforced() {
         s.call("POST", &merge, k, body, status).await;
     }
 
-    // A child of a branch outside the scope can not be reset or compared to it by default.
+    // A body that would be ignored must not end up as a merge into the parent.
+    let request = Request::post(format!("/api/v1{merge}"))
+        .header("authorization", format!("Bearer {k}"))
+        .body(Body::from(r#"{"target":"agent-2"}"#))
+        .unwrap();
+    let response = s.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // A child of a branch outside the scope can not be reset or compared to it by default, and does
+    // not tell its name.
     let child = json!({ "name": "agent-child", "parent": "other" });
     create(full.clone(), child, CREATED).await;
     let child = "/branches/agent-child";
+    let parent = |view: &Value| view["branch"]["parentSlug"].clone();
+    let seen = s.call("GET", child, k, None, OK).await;
+    assert_eq!(parent(&seen), Value::Null);
+    let seen = s.call("GET", child, &full, None, OK).await;
+    assert_eq!(parent(&seen), "other");
+    let seen = s.call("GET", one, k, None, OK).await;
+    assert_eq!(parent(&seen), "main");
+    let secret = json!({ "name": "secret", "parent": "agent-2" });
+    create(full.clone(), secret, CREATED).await;
+    let error = s
+        .call("DELETE", "/branches/agent-2", k, None, CONFLICT)
+        .await;
+    assert!(!error.to_string().contains("secret"));
     s.call("POST", &format!("{child}/reset"), k, None, FORBIDDEN)
         .await;
     s.call("GET", &format!("{child}/data-diff"), k, None, FORBIDDEN)

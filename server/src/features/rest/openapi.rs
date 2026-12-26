@@ -461,7 +461,8 @@ pub fn spec() -> Value {
             "Check that the server is ready",
             "none",
             ty("Health"),
-        ),
+        )
+        .errors(&[503]),
         Op::new(
             "get",
             "/openapi.json",
@@ -595,7 +596,7 @@ pub fn spec() -> Value {
         op.write(&mut paths, "/branches/{slug}", "");
     }
 
-    let responses: Map<String, Value> = [
+    let mut responses: Map<String, Value> = [
         (400, "The request is not valid, or not allowed for this branch"),
         (401, "The API key is missing, unknown, revoked or expired"),
         (403, "The API key's role or scope does not allow this, or a write to a protected branch was not confirmed"),
@@ -615,6 +616,11 @@ pub fn spec() -> Value {
         )
     })
     .collect();
+    let content = json!({ "application/json": { "schema": ty("Health") } });
+    responses.insert(
+        "503".into(),
+        json!({ "description": "The server is not ready", "content": content }),
+    );
 
     json!({
         "openapi": "3.1.0",

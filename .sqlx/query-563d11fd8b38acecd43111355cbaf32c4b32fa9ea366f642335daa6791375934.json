@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "INSERT INTO api_keys (id, name, key_prefix, key_hash, last_used_at, revoked_at, created_at)\n           VALUES ($1, $2, $3, $4, NULL, NULL, $5)\n           RETURNING *",
+  "query": "SELECT * FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -79,10 +79,54 @@
             "name": "created_at"
           }
         }
+      },
+      {
+        "name": "project_id",
+        "ordinal": 7,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "api_keys",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "name": "branch_prefix",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "api_keys",
+            "name": "branch_prefix"
+          }
+        }
+      },
+      {
+        "name": "role",
+        "ordinal": 9,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "api_keys",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "name": "expires_at",
+        "ordinal": 10,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "api_keys",
+            "name": "expires_at"
+          }
+        }
       }
     ],
     "parameters": {
-      "Right": 5
+      "Right": 1
     },
     "nullable": [
       false,
@@ -91,8 +135,12 @@
       false,
       true,
       true,
-      false
+      false,
+      true,
+      true,
+      false,
+      true
     ]
   },
-  "hash": "a91a3b071f26761548a65ab4c92372afe33d4220fe736e793cb4d325d109abac"
+  "hash": "563d11fd8b38acecd43111355cbaf32c4b32fa9ea366f642335daa6791375934"
 }

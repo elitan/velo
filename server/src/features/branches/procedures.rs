@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
-use kvist_core::{BranchLifecycleState, normalize_slug};
+use kvist_core::BranchLifecycleState;
 use kvist_db::admin::OnConflict;
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use uuid::Uuid;
@@ -140,14 +140,7 @@ pub async fn create(ctx: Ctx<AppState>, input: CreateBranchInput) -> RpcResult<C
 
 /// The slug a branch called `name` gets.
 pub fn branch_slug(name: &str) -> RpcResult<String> {
-    let name = name.trim();
-    ensure!(!name.is_empty(), "branch name is required");
-    ensure!(name.chars().count() <= 63, "branch name is too long");
-    normalize_slug(&name.to_ascii_lowercase().replace(
-        |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
-        "-",
-    ))
-    .map_err(map_kvist_err)
+    kvist_core::naming::branch_slug(name).map_err(map_kvist_err)
 }
 
 /// When a branch created or changed now with this time limit expires.
