@@ -21,6 +21,7 @@ use kvist_store::WriteBatch;
 use super::{BatchOverlayView, VectorMetric, vector_distance};
 use crate::catalog::{KvView, PREFIX_VEC};
 use crate::error::{SqlError, SqlResult};
+use crate::types::MAX_VECTOR_DIM;
 
 /// Links a new vector gets on each layer.
 const M: usize = 16;
@@ -715,6 +716,13 @@ pub fn hnsw_insert<V: KvView + ?Sized>(
     row_key: &[u8],
     vector: &[f32],
 ) -> SqlResult<()> {
+    // Nodes hold the number of dimensions in 16 bits.
+    if vector.len() > MAX_VECTOR_DIM {
+        return Err(SqlError::Pg {
+            code: "54000",
+            message: format!("vector cannot have more than {MAX_VECTOR_DIM} dimensions"),
+        });
+    }
     batch.enable_lookup_index();
     let (changes, meta) = {
         let view = BatchOverlayView { base: view, batch };

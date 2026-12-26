@@ -1,0 +1,374 @@
+-- JSONB: precision, special values and paths.
+SELECT '31.245270191439438'::jsonb, '121.48791951161945'::jsonb, '3.4028234663852886e38'::jsonb, '[0.1, 2.2250738585072014e-308]'::jsonb
+=> {"affected":1,"names":["jsonb","jsonb","jsonb","jsonb"],"rows":[["31.245270191439438","121.48791951161945","340282346638528860000000000000000000000","[0.1, 0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000022250738585072014]"]],"types":[3802,3802,3802,3802]}
+SELECT ('31.245270191439438'::jsonb)::float8, ('{"a":121.48791951161945}'::jsonb ->> 'a')::numeric
+=> {"affected":1,"names":["float8","numeric"],"rows":[["31.245270191439438","121.48791951161945"]],"types":[701,1700]}
+SELECT '"\u0000"'::jsonb
+=> {"error":"22P05"}
+SELECT '{"a\u0000b":1}'::jsonb
+=> {"error":"22P05"}
+SELECT '[1,["x\u0000"]]'::jsonb
+=> {"error":"22P05"}
+SELECT '"\\u0000"'::jsonb, '"\u0001"'::jsonb
+=> {"affected":1,"names":["jsonb","jsonb"],"rows":[["\"\\\\u0000\"","\"\\u0001\""]],"types":[3802,3802]}
+SELECT '{"a":{"b":1}}'::jsonb #> '{NULL}', '{"a":{"b":1}}'::jsonb #>> '{NULL}', '{"a":{"b":1}}'::jsonb #> '{a,NULL}', '{"a":{"b":1}}'::jsonb #> '{}'
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?"],"rows":[[null,null,null,"{\"a\": {\"b\": 1}}"]],"types":[3802,25,3802,3802]}
+SELECT '{"a":{"b":1}}'::jsonb #> ARRAY['a', NULL], '{"NULL":2}'::jsonb #> '{"NULL"}'
+=> {"affected":1,"names":["?column?","?column?"],"rows":[[null,"2"]],"types":[3802,3802]}
+SELECT '["a","b"]'::jsonb ?| ARRAY['b', NULL], '["a","b"]'::jsonb ?& ARRAY['b', NULL], '["a","b"]'::jsonb - ARRAY['b', NULL]
+=> {"affected":1,"names":["?column?","?column?","?column?"],"rows":[["t","t","[\"a\"]"]],"types":[16,16,3802]}
+SELECT '-0.0'::jsonb, '[-0.0]'::jsonb ->> 0, '{"a":-0.0}'::jsonb
+=> {"affected":1,"names":["jsonb","?column?","jsonb"],"rows":[["0.0","0.0","{\"a\": 0.0}"]],"types":[3802,25,3802]}
+SELECT to_json('0044-03-15 12:00:00 BC'::timestamp), to_json('0044-03-15 12:00:00+00 BC'::timestamptz), to_json('0044-03-15 BC'::date)
+=> {"affected":1,"names":["to_json","to_json","to_json"],"rows":[["\"0044-03-15T12:00:00 BC\"","\"0044-03-15T12:00:00+00:00 BC\"","\"0044-03-15 BC\""]],"types":[114,114,114]}
+SELECT jsonb_build_object(true, 3), jsonb_build_object(1.50, 3), jsonb_build_object('a', NULL)
+=> {"affected":1,"names":["jsonb_build_object","jsonb_build_object","jsonb_build_object"],"rows":[["{\"true\": 3}","{\"1.50\": 3}","{\"a\": null}"]],"types":[3802,3802,3802]}
+SELECT jsonb_build_object('a')
+=> {"error":"22023"}
+SELECT jsonb_build_object(NULL, 1)
+=> {"error":"22023"}
+SELECT jsonb_build_object(ARRAY[1], 1)
+=> {"error":"22023"}
+SELECT jsonb_build_object('{"a":1}'::jsonb, 1)
+=> {"error":"22023"}
+SELECT count(DISTINCT v) FROM (VALUES ('1e15'::jsonb), ('1000000000000000'), ('[1e18]'), ('[1000000000000000000]')) x(v)
+=> {"affected":1,"names":["count"],"rows":[["2"]],"types":[20]}
+SELECT count(*) FROM (VALUES ('1e15'::jsonb), ('{"a":1e17}'), ('1.8e19')) a(v) JOIN (VALUES ('1000000000000000'::jsonb), ('{"a":100000000000000000}'), ('18000000000000000000')) b(v) ON a.v = b.v
+=> {"affected":1,"names":["count"],"rows":[["3"]],"types":[20]}
+SELECT jsonb_strip_nulls('{"a":[1,null,{"b":null}],"c":null}'), jsonb_strip_nulls('{"a":[1,null,{"b":null}],"c":null}', true)
+=> {"affected":1,"names":["jsonb_strip_nulls","jsonb_strip_nulls"],"rows":[["{\"a\": [1, null, {}]}","{\"a\": [1, {}]}"]],"types":[3802,3802]}
+CREATE TABLE jg (id INT PRIMARY KEY, d JSONB)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX jg_d ON jg USING gin (d)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO jg VALUES (1, '{"n":1000000000000000}'), (2, '{"n":1e15}'), (3, '{"n":[1e18]}'), (4, '{"n":[1000000000000000000]}'), (5, '{"n":18000000000000000000}'), (6, '{"n":1.8e19}'), (7, '{"n":1e30}')
+=> {"affected":7,"names":[],"rows":[],"types":[]}
+SELECT id FROM jg WHERE d @> '{"n":1e15}' ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+SELECT id FROM jg WHERE d @> '{"n":1000000000000000}' ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["1"],["2"]],"types":[23]}
+SELECT id FROM jg WHERE d @> '{"n":[1e18]}' ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["3"],["4"]],"types":[23]}
+SELECT id FROM jg WHERE d @> '{"n":[1000000000000000000]}' ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["3"],["4"]],"types":[23]}
+SELECT id FROM jg WHERE d @> '{"n":1.8e19}' ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["5"],["6"]],"types":[23]}
+SELECT id FROM jg WHERE d @> '{"n":18000000000000000000}' ORDER BY id
+=> {"affected":2,"names":["id"],"rows":[["5"],["6"]],"types":[23]}
+SELECT id FROM jg WHERE d @> '{"n":1e30}' ORDER BY id
+=> {"affected":1,"names":["id"],"rows":[["7"]],"types":[23]}
+UPDATE jg SET d = '{"n":2}' WHERE id IN (2, 3, 6)
+=> {"affected":3,"names":[],"rows":[],"types":[]}
+SELECT id FROM jg WHERE d @> '{"n":1e15}' OR d @> '{"n":[1e18]}' OR d @> '{"n":1.8e19}' ORDER BY id
+=> {"affected":3,"names":["id"],"rows":[["1"],["4"],["5"]],"types":[23]}
+-- Arrays have at most six dimensions.
+SELECT '{{{{{{1}}}}}}'::int[]
+=> {"affected":1,"names":["int4"],"rows":[["{{{{{{1}}}}}}"]],"types":[1007]}
+SELECT '{{{{{{{1}}}}}}}'::int[]
+=> {"error":"54000"}
+SELECT '{{{{{{{}}}}}}}'::int[]
+=> {"error":"54000"}
+SELECT ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[1]]]]]]]
+=> {"error":"54000"}
+SELECT ARRAY['{{{{{{1}}}}}}'::int[]]
+=> {"error":"54000"}
+-- NUMERIC: input, limits and rounding.
+SELECT round(5::numeric, -2147483648), trunc(5::numeric, -2147483648), round(5::numeric, 2147483647) = 5
+=> {"affected":1,"names":["round","trunc","?column?"],"rows":[["0","0","t"]],"types":[1700,1700,16]}
+SELECT round(-15.5, -1), round(5, -1), round(4, -1), trunc(99.99, -1), round(5000, -4), round(4999, -4)
+=> {"affected":1,"names":["round","round","round","trunc","round","round"],"rows":[["-20","10","0","90","10000","0"]],"types":[1700,1700,1700,1700,1700,1700]}
+SELECT '1_000'::numeric, '1.5_5'::numeric, '1e1_0'::numeric, '0x1F'::numeric, '0b101'::numeric, '0o17'::numeric, '-0xff_ff'::numeric, ' +1_0 '::numeric
+=> {"affected":1,"names":["numeric","numeric","numeric","numeric","numeric","numeric","numeric","numeric"],"rows":[["1000","1.55","10000000000","31","5","15","-65535","10"]],"types":[1700,1700,1700,1700,1700,1700,1700,1700]}
+SELECT '0xFFFFFFFFFFFFFFFFFFFFFFFF'::numeric, '0x_1'::numeric
+=> {"affected":1,"names":["numeric","numeric"],"rows":[["79228162514264337593543950335","1"]],"types":[1700,1700]}
+SELECT '_1'::numeric
+=> {"error":"22P02"}
+SELECT '1_'::numeric
+=> {"error":"22P02"}
+SELECT '1__0'::numeric
+=> {"error":"22P02"}
+SELECT '1_.5'::numeric
+=> {"error":"22P02"}
+SELECT '1._5'::numeric
+=> {"error":"22P02"}
+SELECT '1e_5'::numeric
+=> {"error":"22P02"}
+SELECT '1e5_'::numeric
+=> {"error":"22P02"}
+SELECT '0x'::numeric
+=> {"error":"22P02"}
+SELECT '0x1.5'::numeric
+=> {"error":"22P02"}
+SELECT '1e'::numeric
+=> {"error":"22P02"}
+SELECT '1e+'::numeric
+=> {"error":"22P02"}
+SELECT '1e+-5'::numeric
+=> {"error":"22P02"}
+SELECT '1 2'::numeric
+=> {"error":"22P02"}
+SELECT '+-1'::numeric
+=> {"error":"22P02"}
+SELECT '.'::numeric
+=> {"error":"22P02"}
+SELECT '.5'::numeric, '5.'::numeric, '5.e2'::numeric
+=> {"affected":1,"names":["numeric","numeric","numeric"],"rows":[["0.5","5","500"]],"types":[1700,1700,1700]}
+SELECT length('1e131071'::numeric::text), length('-9.5e131071'::numeric::text)
+=> {"affected":1,"names":["length","length"],"rows":[["131072","131073"]],"types":[23,23]}
+SELECT '1e131071'::numeric > '1e131070'::numeric, '1e131071'::numeric + 1 > '1e131071'::numeric, '1e131071'::numeric - '1e131071'::numeric
+=> {"affected":1,"names":["?column?","?column?","?column?"],"rows":[["t","t","0"]],"types":[16,16,1700]}
+SELECT '1e131072'::numeric
+=> {"error":"22003"}
+SELECT '1e200000'::numeric
+=> {"error":"22003"}
+SELECT '1e99999999999'::numeric
+=> {"error":"22003"}
+SELECT '0e200000'::numeric
+=> {"affected":1,"names":["numeric"],"rows":[["0"]],"types":[1700]}
+SELECT length('1e-16383'::numeric::text)
+=> {"affected":1,"names":["length"],"rows":[["16385"]],"types":[23]}
+SELECT '1e-16384'::numeric
+=> {"error":"22003"}
+SELECT '1e-20000'::numeric
+=> {"error":"22003"}
+SELECT '1e-99999999999'::numeric
+=> {"error":"22003"}
+SELECT '9e131071'::numeric + '9e131071'::numeric
+=> {"error":"22003"}
+SELECT '1e131071'::numeric * 10
+=> {"error":"22003"}
+SELECT '1e131071'::numeric * '1e131071'::numeric
+=> {"error":"22003"}
+SELECT '-1e131071'::numeric - '9e131071'::numeric
+=> {"error":"22003"}
+SELECT '1e131071'::numeric / '1e-10'::numeric
+=> {"error":"22003"}
+SELECT length(('1e-10000'::numeric * '1e-10000'::numeric)::text), ('1e-10000'::numeric * '1e-10000'::numeric) = 0
+=> {"affected":1,"names":["length","?column?"],"rows":[["16385","t"]],"types":[23,16]}
+SELECT 'Infinity'::numeric(5, 2)
+=> {"error":"22003"}
+SELECT '-Infinity'::numeric(5)
+=> {"error":"22003"}
+SELECT 'NaN'::numeric(5, 2), 'Infinity'::numeric
+=> {"affected":1,"names":["numeric","numeric"],"rows":[["NaN","Infinity"]],"types":[1700,1700]}
+SELECT 0.5::numeric(3, 5)
+=> {"error":"22003"}
+SELECT 0.01::numeric(3, 5)
+=> {"error":"22003"}
+SELECT 0.00999::numeric(3, 5), 0.000004::numeric(3, 5), (-0.00999)::numeric(3, 5)
+=> {"affected":1,"names":["numeric","numeric","numeric"],"rows":[["0.00999","0.00000","-0.00999"]],"types":[1700,1700,1700]}
+SELECT 0.009995::numeric(3, 5)
+=> {"error":"22003"}
+SELECT 99.994::numeric(4, 2)
+=> {"affected":1,"names":["numeric"],"rows":[["99.99"]],"types":[1700]}
+SELECT 99.995::numeric(4, 2)
+=> {"error":"22003"}
+SELECT 1::numeric(0)
+=> {"error":"22023"}
+SELECT 1::numeric(1001)
+=> {"error":"22023"}
+SELECT 1::numeric(5, 1001)
+=> {"error":"22023"}
+SELECT '1e-500'::numeric::float8
+=> {"error":"22003"}
+SELECT '-1e-400'::numeric::float8
+=> {"error":"22003"}
+SELECT '1e-50'::numeric::float4
+=> {"error":"22003"}
+SELECT '1e400'::numeric::float8
+=> {"error":"22003"}
+SELECT '1e-300'::numeric::float8, 0::numeric::float8, 0.000::numeric::float4
+=> {"affected":1,"names":["float8","float8","float4"],"rows":[["1e-300","0","0"]],"types":[701,701,700]}
+-- INTERVAL: input.
+SELECT '9223372036854775807 us'::interval, '-9223372036854775808 us'::interval
+=> {"affected":1,"names":["interval","interval"],"rows":[["2562047788:00:54.775807","-2562047788:00:54.775808"]],"types":[1186,1186]}
+SELECT '9223372036854775808 us'::interval
+=> {"error":"22015"}
+SELECT '9223372036855 s'::interval
+=> {"error":"22015"}
+SELECT '2562047789 h'::interval
+=> {"error":"22015"}
+SELECT '9223372036854 s'::interval, '999999999999 sec'::interval, '2562047788 h'::interval
+=> {"affected":1,"names":["interval","interval","interval"],"rows":[["2562047788:00:54","277777777:46:39","2562047788:00:00"]],"types":[1186,1186,1186]}
+SELECT '2147483647 days'::interval, '-2147483648 days'::interval, '2147483647 mons'::interval
+=> {"affected":1,"names":["interval","interval","interval"],"rows":[["2147483647 days","-2147483648 days","178956970 years 7 mons"]],"types":[1186,1186,1186]}
+SELECT '2147483648 days'::interval
+=> {"error":"22015"}
+SELECT '2147483648 mons'::interval
+=> {"error":"22015"}
+SELECT '178956971 years'::interval
+=> {"error":"22008"}
+SELECT '99999999999999999999 days'::interval
+=> {"error":"22015"}
+SELECT '1.7 years'::interval, '0.1 year'::interval, '-0.7 year'::interval, '1.23 months'::interval, '1.5 weeks'::interval, '-1.5 weeks'::interval, '1.25 days'::interval
+=> {"affected":1,"names":["interval","interval","interval","interval","interval","interval","interval"],"rows":[["1 year 8 mons","1 mon","-8 mons","1 mon 6 days 21:36:00","10 days 12:00:00","-10 days -12:00:00","1 day 06:00:00"]],"types":[1186,1186,1186,1186,1186,1186,1186]}
+SELECT '1.05 decades'::interval, '0.5 century'::interval, '1.0001 millennium'::interval
+=> {"affected":1,"names":["interval","interval","interval"],"rows":[["10 years 6 mons","50 years","1000 years 1 mon"]],"types":[1186,1186,1186]}
+SELECT '0.5 us'::interval, '1.5 us'::interval, '2.5 us'::interval, '2.6 us'::interval, '-0.5 us'::interval, '-1.6 us'::interval, '0.0005 ms'::interval, '0.0000015 s'::interval
+=> {"affected":1,"names":["interval","interval","interval","interval","interval","interval","interval","interval"],"rows":[["00:00:00","00:00:00.000001","00:00:00.000002","00:00:00.000003","00:00:00","-00:00:00.000002","00:00:00","00:00:00.000001"]],"types":[1186,1186,1186,1186,1186,1186,1186,1186]}
+SELECT '1.123456789 s'::interval, '1.1 min'::interval, '0.1 hour'::interval, '00:00:01.9999999'::interval, '.5 s'::interval, '5. s'::interval
+=> {"affected":1,"names":["interval","interval","interval","interval","interval","interval"],"rows":[["00:00:01.123457","00:01:06","00:06:00","00:00:02","00:00:00.5","00:00:05"]],"types":[1186,1186,1186,1186,1186,1186]}
+SELECT 'ago'::interval
+=> {"error":"22007"}
+SELECT '1 day ago'::interval, '1 mon -2 days ago'::interval, '@ 1 day 2 hours ago'::interval
+=> {"affected":1,"names":["interval","interval","interval"],"rows":[["-1 days","-1 mons +2 days","-1 days -02:00:00"]],"types":[1186,1186,1186]}
+SELECT 'ago 1 day'::interval
+=> {"error":"22007"}
+SELECT '1 day ago 2 hours'::interval
+=> {"error":"22007"}
+SELECT '5 ago'::interval
+=> {"error":"22007"}
+SELECT '1:60'::interval
+=> {"error":"22015"}
+SELECT '1:60:00'::interval
+=> {"error":"22015"}
+SELECT '1:00:61'::interval
+=> {"error":"22015"}
+SELECT '25:61'::interval
+=> {"error":"22015"}
+SELECT '1:00:60'::interval, '100:00'::interval, '-1:30'::interval, '+1:30:15.5'::interval, '1:'::interval, '1:2:'::interval, ':1'::interval
+=> {"affected":1,"names":["interval","interval","interval","interval","interval","interval","interval"],"rows":[["01:01:00","100:00:00","-01:30:00","01:30:15.5","01:00:00","01:02:00","00:00:01"]],"types":[1186,1186,1186,1186,1186,1186,1186]}
+SELECT '1:-2'::interval
+=> {"error":"22007"}
+SELECT '1:2:-3'::interval
+=> {"error":"22007"}
+SELECT '1:2:3:4'::interval
+=> {"error":"22007"}
+SELECT '1:30.5'::interval, '10:59.25'::interval
+=> {"affected":1,"names":["interval","interval"],"rows":[["00:01:30.5","00:10:59.25"]],"types":[1186,1186]}
+SELECT '1 day 1 day'::interval
+=> {"error":"22007"}
+SELECT '1 hour 1:00'::interval
+=> {"error":"22007"}
+SELECT '1:00 2:00'::interval
+=> {"error":"22007"}
+SELECT '1 1'::interval
+=> {"error":"22007"}
+SELECT '5 1 day'::interval
+=> {"error":"22007"}
+SELECT '1 yr 2 yrs'::interval
+=> {"error":"22007"}
+SELECT '1 day 2 d'::interval
+=> {"error":"22007"}
+SELECT '1 week 1 day'::interval, '1 decade 1 year'::interval, '1 s 5 ms 7 us'::interval
+=> {"affected":1,"names":["interval","interval","interval"],"rows":[["8 days","11 years","00:00:01.005007"]],"types":[1186,1186,1186]}
+SELECT '1.5 s 5 ms'::interval
+=> {"error":"22007"}
+SELECT '1 day days'::interval
+=> {"error":"22007"}
+SELECT 'day'::interval
+=> {"error":"22007"}
+SELECT 'day 1'::interval
+=> {"error":"22007"}
+SELECT '1 day 5'::interval, '3 4:05:06'::interval, '5 2 hours'::interval, '1 year 2-3'::interval
+=> {"affected":1,"names":["interval","interval","interval","interval"],"rows":[["1 day 00:00:05","3 days 04:05:06","5 days 02:00:00","3 years 3 mons"]],"types":[1186,1186,1186,1186]}
+SELECT '1-2'::interval, '-1-2'::interval, '+1-2'::interval, '1-2 3 4:05:06'::interval, '1-2 -3 -4:05:06'::interval, '0-11'::interval
+=> {"affected":1,"names":["interval","interval","interval","interval","interval","interval"],"rows":[["1 year 2 mons","-1 years -2 mons","1 year 2 mons","1 year 2 mons 3 days 04:05:06","1 year 2 mons -3 days -04:05:06","11 mons"]],"types":[1186,1186,1186,1186,1186,1186]}
+SELECT '1-12'::interval
+=> {"error":"22015"}
+SELECT '1-2-3'::interval
+=> {"error":"22007"}
+SELECT '1h30m'::interval, '1d2h3m4s'::interval, '- 1 day'::interval, '1day'::interval, '1 day, 2 hours'::interval, '1,day'::interval, '1 DAY 2 Hours'::interval
+=> {"affected":1,"names":["interval","interval","interval","interval","interval","interval","interval"],"rows":[["01:30:00","1 day 02:03:04","-1 days","1 day","1 day 02:00:00","1 day","1 day 02:00:00"]],"types":[1186,1186,1186,1186,1186,1186,1186]}
+SELECT '1 quarter'::interval
+=> {"error":"22007"}
+SELECT '1 fortnight'::interval
+=> {"error":"22007"}
+SELECT '1 day x'::interval
+=> {"error":"22007"}
+SELECT 'x'::interval
+=> {"error":"22007"}
+SELECT ''::interval
+=> {"error":"22007"}
+SELECT '--1 day'::interval
+=> {"error":"22007"}
+SELECT '1.2.3 days'::interval
+=> {"error":"22007"}
+SELECT 'P1Y2M3DT4H5M6.5S'::interval, 'P1W'::interval, 'PT30M'::interval, 'PT'::interval, 'P-1Y2M'::interval, 'P1.5Y'::interval, 'P1.5M'::interval, 'P1.5D'::interval, 'PT1.5H'::interval, 'PT-1.5S'::interval
+=> {"affected":1,"names":["interval","interval","interval","interval","interval","interval","interval","interval","interval","interval"],"rows":[["1 year 2 mons 3 days 04:05:06.5","7 days","00:30:00","00:00:00","-10 mons","1 year 6 mons","1 mon 15 days","1 day 12:00:00","01:30:00","-00:00:01.5"]],"types":[1186,1186,1186,1186,1186,1186,1186,1186,1186,1186]}
+SELECT 'P1'::interval, 'P1.5'::interval, 'P0001-02-03'::interval, 'P0001-02-03T04:05:06'::interval, 'P00010203'::interval, 'P00010203T040506'::interval, 'PT04:05'::interval, 'PT040506'::interval, 'PT4'::interval, 'P1-2'::interval
+=> {"affected":1,"names":["interval","interval","interval","interval","interval","interval","interval","interval","interval","interval"],"rows":[["1 year","1 year 6 mons","1 year 2 mons 3 days","1 year 2 mons 3 days 04:05:06","1 year 2 mons 3 days","1 year 2 mons 3 days 04:05:06","04:05:00","04:05:06","04:00:00","1 year 2 mons"]],"types":[1186,1186,1186,1186,1186,1186,1186,1186,1186,1186]}
+SELECT 'P'::interval
+=> {"error":"22007"}
+SELECT '-P1Y'::interval
+=> {"error":"22007"}
+SELECT 'p1y'::interval
+=> {"error":"22007"}
+SELECT 'P1S'::interval
+=> {"error":"22007"}
+SELECT 'PT1Y'::interval
+=> {"error":"22007"}
+SELECT 'P1Y2'::interval
+=> {"error":"22007"}
+SELECT 'P1YT1H2'::interval
+=> {"error":"22007"}
+SELECT 'P99999999999Y'::interval
+=> {"error":"22015"}
+-- Dates and timestamps: limits and input.
+SELECT '4713-01-01 BC'::timestamp - '1 year'::interval
+=> {"error":"22008"}
+SELECT '2000-01-01'::timestamp - '2147483647 days'::interval
+=> {"error":"22008"}
+SELECT '2000-01-01'::timestamp - '7000 years'::interval
+=> {"error":"22008"}
+SELECT '2000-01-01'::timestamp + '2147483647 days'::interval
+=> {"error":"22008"}
+SELECT '2000-01-01'::timestamptz - '9000000000000 s'::interval
+=> {"error":"22008"}
+SELECT '4714-11-24 00:00:00 BC'::timestamp, '4714-11-25 BC'::timestamp - '1 day'::interval
+=> {"affected":1,"names":["timestamp","?column?"],"rows":[["4714-11-24 00:00:00 BC","4714-11-24 00:00:00 BC"]],"types":[1114,1114]}
+SELECT '4714-11-24 BC'::timestamp - '1 us'::interval
+=> {"error":"22008"}
+SELECT date_trunc('year', '4714-12-01 BC'::timestamp)
+=> {"error":"22008"}
+SELECT date_trunc('month', '4714-12-01 BC'::timestamp), date_trunc('month', '4713-05-06 BC'::timestamp)
+=> {"affected":1,"names":["date_trunc","date_trunc"],"rows":[["4714-12-01 00:00:00 BC","4713-05-01 00:00:00 BC"]],"types":[1114,1114]}
+SELECT '2024-01-05 24:00:00'::date, '2024-01-05 23:59:60'::date, '2024-01-05 24:00:00'::timestamp, '2024-01-05 23:59:60'::timestamp
+=> {"affected":1,"names":["date","date","timestamp","timestamp"],"rows":[["2024-01-05","2024-01-05","2024-01-06 00:00:00","2024-01-06 00:00:00"]],"types":[1082,1082,1114,1114]}
+SELECT '24-01-05'::date
+=> {"error":"22008"}
+SELECT '10-01-05'::date, '10-01-70'::date, '1-2-69'::date, '02-29-2024'::date, '999-01-05'::date, '0024-01-05'::date, '10-01-05 04:05'::timestamp
+=> {"affected":1,"names":["date","date","date","date","date","date","timestamp"],"rows":[["2005-10-01","1970-10-01","2069-01-02","2024-02-29","0999-01-05","0024-01-05","2005-10-01 04:05:00"]],"types":[1082,1082,1082,1082,1082,1082,1114]}
+SELECT '02-30-24'::date
+=> {"error":"22008"}
+SELECT date_trunc('epoch', now())
+=> {"error":"22023"}
+SELECT date_trunc('dow', '2024-01-05'::timestamp)
+=> {"error":"22023"}
+SELECT date_trunc('isoyear', '2024-01-05'::timestamp)
+=> {"error":"22023"}
+SELECT date_trunc('julian', '1 day'::interval)
+=> {"error":"22023"}
+SELECT date_trunc('timezone', '2024-01-05'::timestamp)
+=> {"error":"0A000"}
+SELECT date_trunc('hour', '2024-01-05 12:34:56+00'::timestamptz, 'UTC')
+=> {"affected":1,"names":["date_trunc"],"rows":[["2024-01-05 12:00:00+00"]],"types":[1184]}
+SELECT '2024-01-05 00:00:00+16'::timestamptz
+=> {"error":"22009"}
+SELECT '2024-01-05 00:00:00+12:60'::timestamptz
+=> {"error":"22009"}
+SELECT '2024-01-05 00:00:00+15:59'::timestamptz, '2024-01-05 00:00:00-15:59:59'::timestamptz
+=> {"affected":1,"names":["timestamptz","timestamptz"],"rows":[["2024-01-04 08:01:00+00","2024-01-05 15:59:59+00"]],"types":[1184,1184]}
+SELECT '2024-01-31'::date + '1 month'::interval, '2023-01-31'::date + '1 month'::interval, '2024-02-29'::date + '1 year'::interval, '2024-03-31'::timestamp - '1 month'::interval
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?"],"rows":[["2024-02-29 00:00:00","2023-02-28 00:00:00","2025-02-28 00:00:00","2024-02-29 00:00:00"]],"types":[1114,1114,1114,1114]}
+-- Found in review.
+SELECT '1e400'::numeric::float4
+=> {"error":"22003"}
+SELECT '1e39'::numeric::float4
+=> {"error":"22003"}
+SELECT 'Infinity'::numeric::float4, 'NaN'::numeric::float4
+=> {"affected":1,"names":["float4","float4"],"rows":[["Infinity","NaN"]],"types":[700,700]}
+SELECT '4714-11-24 00:00:00+01 BC'::timestamptz
+=> {"error":"22008"}
+SELECT '4714-11-24 00:00:00-01 BC'::timestamptz, '4714-11-24 01:00:00+01 BC'::timestamptz
+=> {"affected":1,"names":["timestamptz","timestamptz"],"rows":[["4714-11-24 01:00:00+00 BC","4714-11-24 00:00:00+00 BC"]],"types":[1184,1184]}
+SELECT '1e131068'::numeric - ('1e131068'::numeric - 0.0001) = 0.0001
+=> {"affected":1,"names":["?column?"],"rows":[["t"]],"types":[16]}
+SELECT round('9.5e131071'::numeric, -131071)
+=> {"error":"22003"}
+SELECT round('9.4e131071'::numeric, -131071) = '9e131071', trunc('9.5e131071'::numeric, -131071) = '9e131071', round('5e131071'::numeric, -131073)
+=> {"affected":1,"names":["?column?","?column?","round"],"rows":[["t","t","0"]],"types":[16,16,1700]}
+SELECT round('5e131071'::numeric, -131072)
+=> {"error":"22003"}
+SELECT '1e131071'::numeric % '1e-10'::numeric, '1e131071'::numeric % '7e-10'::numeric, '-1e131071'::numeric % 7, '1e131071'::numeric % '3.7e-9000'::numeric = 0
+=> {"affected":1,"names":["?column?","?column?","?column?","?column?"],"rows":[["0.0000000000","0.0000000005","-3","f"]],"types":[1700,1700,1700,16]}
