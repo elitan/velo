@@ -8,8 +8,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use kvist_store::{
-    AdvisoryKey, Clock, KvistStore, MergeStrategy, PAGE_SIZE, ReadSnapshot, SimClock, SimIo,
-    StorageIo, StoreConfig, StoreError, WriteBatch,
+    AdvisoryKey, Clock, DiffEntry, DiffRange, KvistStore, MergeStrategy, PAGE_SIZE, ReadSnapshot,
+    SimClock, SimIo, StorageIo, StoreConfig, StoreError, WriteBatch,
 };
 
 type Kv = (Vec<u8>, Vec<u8>);
@@ -973,4 +973,72 @@ fn delete_branch_if_id_protects_recreated_branch() {
         store.get("ephemeral", b"k").unwrap().as_deref(),
         Some(&b"new"[..])
     );
+}
+
+/// A schema diff reads only the catalog keys, however many rows differ.
+#[test]
+fn a_diff_of_a_key_range_reads_only_that_range() {
+    let store = mem();
+    let put_all = |branch: &str, step: usize, val: &str| {
+        let mut b = WriteBatch::new(branch);
+        for i in (0..20_000).step_by(step) {
+            b.put(format!("k{i:05}"), val.repeat(i % 40 + 1));
+        }
+        store.commit(b).unwrap();
+    };
+    put_all("main", 1, "a");
+    store.create_branch("dev", "main").unwrap();
+    // Splits and merges pages, so the two trees do not line up everywhere.
+    put_all("dev", 3, "bcd");
+    let mut b = WriteBatch::new("dev");
+    for i in 6_000..9_000 {
+        b.delete(format!("k{i:05}"));
+    }
+    b.put("k05000x", "v".repeat(20_000)); // overflow pages
+    store.commit(b).unwrap();
+
+    let (a, b) = (
+        store.read_branch("main").unwrap(),
+        store.read_branch("dev").unwrap(),
+    );
+    let key = |d: &DiffEntry| match d {
+        DiffEntry::Added { key, .. }
+        | DiffEntry::Removed { key, .. }
+        | DiffEntry::Modified { key, .. } => key.clone(),
+    };
+    let (all, full) = store.diff_snapshots(&a, &b, DiffRange::default()).unwrap();
+    assert!(all.len() > 8_000 && full.pages_visited > 300, "{full:?}");
+    let bounds = [
+        "", "k", "k00000", "k00001", "k00300", "k04999", "k05000x", "k05001", "k06500", "k08999",
+        "k12345", "k19999", "k2", "z",
+    ];
+    for (i, lo) in bounds.iter().enumerate() {
+        for hi in bounds[i..].iter().map(Some).chain([None]) {
+            let range = DiffRange {
+                start: Some(lo.as_bytes()),
+                end: hi.map(|h| h.as_bytes()),
+            };
+            let want: Vec<_> = (all.iter())
+                .filter(|d| {
+                    let k = key(d);
+                    k >= lo.as_bytes().to_vec() && hi.is_none_or(|h| k < h.as_bytes().to_vec())
+                })
+                .cloned()
+                .collect();
+            for (x, y, flip) in [(&a, &b, false), (&b, &a, true)] {
+                let (got, _) = store.diff_snapshots(x, y, range).unwrap();
+                if flip {
+                    assert!(got.iter().map(key).eq(want.iter().map(key)), "{lo} {hi:?}");
+                } else {
+                    assert_eq!(got, want, "{lo} {hi:?}");
+                }
+            }
+        }
+    }
+    let narrow = DiffRange {
+        start: Some(b"k00300"),
+        end: Some(b"k00310"),
+    };
+    let (_, stats) = store.diff_snapshots(&a, &b, narrow).unwrap();
+    assert!(stats.pages_visited <= 20, "{stats:?}");
 }
