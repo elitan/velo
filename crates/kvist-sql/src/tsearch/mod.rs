@@ -71,11 +71,12 @@ fn lower_case(text: &str) -> String {
 fn analyze(config: Config, text: &str, f: &mut dyn FnMut(usize, String)) -> usize {
     let mut position = 0;
     for token in tokenize::tokenize(text) {
-        if token.text.len() >= MAX_LEXEME_LEN {
+        let word = lower_case(&token.text);
+        // Some letters take more bytes in lower case.
+        if token.text.len().max(word.len()) >= MAX_LEXEME_LEN {
             continue;
         }
         position += 1;
-        let word = lower_case(&token.text);
         if config == Config::Simple || !token.is_word {
             f(position, word);
         } else if !stem::is_english_stop_word(&word) {

@@ -14,7 +14,7 @@ const MAX_DEPTH: usize = 256;
 const MAX_DISTANCE: usize = 16384;
 
 /// One lexeme to look for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Term {
     pub word: String,
     /// Weights a position may have, as a bit per class (`D` is bit 0). Zero allows all.

@@ -7,6 +7,8 @@
 //! * **Every layer stays connected.** A link is only dropped when its two ends share a neighbor,
 //!   and the neighbors of a deleted vector are linked to each other.
 //!
+//! A vector also never keeps more than `MAX_LINKS` links, however many others are nearest to it.
+//!
 //! Indexes written before these rules may break both. Searches skip links to missing vectors, and
 //! fall back to comparing every vector when a graph yields too few.
 
@@ -22,9 +24,9 @@ use crate::error::{SqlError, SqlResult};
 
 /// Links a new vector gets on each layer.
 const M: usize = 16;
-/// Links kept on layer 0 and on the layers above it.
-const MAX_LINKS_BASE: usize = 2 * M;
-const MAX_LINKS_UPPER: usize = M;
+/// Links a vector keeps on each layer. A new one always has room to take over a link from each
+/// neighbor that it fills up.
+const MAX_LINKS: usize = 2 * M;
 /// Candidates considered when linking a new vector.
 const EF_CONSTRUCTION: usize = 64;
 const MAX_LEVEL: usize = 4;
@@ -191,14 +193,6 @@ fn level_of(row_key: &[u8]) -> usize {
     let u = ((h >> 11) as f64) / ((1u64 << 53) as f64);
     let ml = 1.0 / (M as f64).ln();
     ((-u.clamp(1e-9, 1.0 - 1e-9).ln() * ml).floor() as usize).min(MAX_LEVEL)
-}
-
-fn max_links(layer: usize) -> usize {
-    if layer == 0 {
-        MAX_LINKS_BASE
-    } else {
-        MAX_LINKS_UPPER
-    }
 }
 
 /// The part of an index's graph that was looked at so far, with changes not yet written.
@@ -472,15 +466,38 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         Ok(picked)
     }
 
-    /// Drops links of `id` above the limit, the longest ones that others make redundant first.
-    /// A link is kept when dropping it could split the layer.
+    /// Drops links of `id` above the limit without splitting the layer.
     fn shrink(&mut self, id: NodeId, layer: usize) -> SqlResult<()> {
-        if self.links(id, layer).len() <= max_links(layer) {
-            return Ok(());
+        // Every round may hand a link to a neighbor that is full too. Finding one with room takes
+        // a few rounds at most, unless the graph has hardly any room left.
+        const MAX_ROUNDS: usize = 64;
+
+        let mut open = vec![id];
+        for _ in 0..MAX_ROUNDS {
+            let Some(&id) = open.last() else { break };
+            match self.shrink_one(id, layer)? {
+                Some(full) => open.push(full),
+                None => {
+                    open.pop();
+                }
+            }
         }
+        Ok(())
+    }
+
+    /// Drops links of `id` above the limit: the longest ones that others make redundant first,
+    /// then by moving links to neighbors. Returns a neighbor that has too many links now.
+    fn shrink_one(&mut self, id: NodeId, layer: usize) -> SqlResult<Option<NodeId>> {
+        if self.links(id, layer).len() <= MAX_LINKS {
+            return Ok(None);
+        }
+        let live = self.live_links(id, layer)?;
         let mut links = Vec::new();
-        for other in self.live_links(id, layer)? {
+        for &other in &live {
             links.push((self.distance(id, other)?, other));
+        }
+        if live.len() < self.links(id, layer).len() {
+            self.change(id).layers[layer] = live;
         }
         links.sort_by(|a, b| {
             let keys = || self.slots[b.1].key.cmp(&self.slots[a.1].key);
@@ -489,7 +506,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         // First links with a detour that is shorter at every step, then any with a detour.
         for shorter_only in [true, false] {
             let mut i = 0;
-            while i < links.len() && self.links(id, layer).len() > max_links(layer) {
+            while i < links.len() && links.len() > MAX_LINKS {
                 let (distance, other) = links[i];
                 let mut redundant = false;
                 for &(via_distance, via) in &links {
@@ -510,7 +527,33 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
                 }
             }
         }
-        Ok(())
+        // No two neighbors are linked now. Reach the farthest one through another instead.
+        while links.len() > MAX_LINKS {
+            let has_room = |id: NodeId| self.links(id, layer).len() < MAX_LINKS;
+            let with_room: Vec<NodeId> = (links.iter().map(|l| l.1))
+                .filter(|&id| has_room(id))
+                .collect();
+            let moved = (0..links.len())
+                .find(|&i| with_room.iter().any(|&id| id != links[i].1))
+                .unwrap_or(0);
+            let (_, other) = links.remove(moved);
+            let mut via: Option<(f64, NodeId)> = None;
+            for &(_, id) in &links {
+                let distance = self.distance(other, id)?;
+                if (with_room.is_empty() || with_room.contains(&id))
+                    && via.is_none_or(|best| distance < best.0)
+                {
+                    via = Some((distance, id));
+                }
+            }
+            let Some((_, via)) = via else { break };
+            self.link(other, via, layer);
+            self.unlink(id, other, layer);
+            if self.links(via, layer).len() > MAX_LINKS {
+                return Ok(Some(via));
+            }
+        }
+        Ok(None)
     }
 
     fn insert(&mut self, row_key: &[u8], vector: &[f32]) -> SqlResult<()> {
@@ -617,7 +660,7 @@ impl<'a, V: KvView + ?Sized> Graph<'a, V> {
         // Replace the lost link of peers that have room, or deletes would thin out the graph.
         let mut gained = vec![false; peers.len()];
         for (_, i, j) in pairs {
-            let room = |id| self.links(id, layer).len() < max_links(layer);
+            let room = |id| self.links(id, layer).len() < MAX_LINKS;
             if (!gained[i] || !gained[j]) && room(peers[i]) && room(peers[j]) {
                 self.link(peers[i], peers[j], layer);
                 gained[i] = true;

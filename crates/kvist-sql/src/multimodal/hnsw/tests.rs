@@ -210,6 +210,7 @@ fn check_graph(view: &impl KvView, (table_id, index_id): (u32, u32)) -> Vec<Vec<
             let distinct: BTreeSet<_> = links.iter().collect();
             assert_eq!(distinct.len(), links.len(), "double link");
             assert!(!distinct.contains(key), "link to itself");
+            assert!(links.len() <= MAX_LINKS, "{} links", links.len());
             for other in links {
                 assert!(members.contains(other), "dangling link on layer {layer}");
                 assert!(
@@ -386,6 +387,30 @@ fn equal_vectors_do_not_split_the_graph() {
         fixture.delete(id);
     }
     fixture.check();
+}
+
+#[test]
+fn popular_vectors_do_not_collect_links() {
+    // All vectors are nearest to the same few, which are the first or the longest ones.
+    for metric in METRICS {
+        let mut fixture = Fixture::new(metric);
+        let mut random = Random(9);
+        let mut batch = WriteBatch::new("main");
+        for id in 0..400 {
+            let scale = if id < 20 { 1_000.0 } else { 1.0 };
+            let vector = match metric {
+                VectorMetric::InnerProduct => random.vector(3).iter().map(|v| v * scale).collect(),
+                _ => vec![1.0, 0.0, 0.0],
+            };
+            fixture.insert_later(&mut batch, id, vector);
+        }
+        fixture.store.apply(batch);
+        fixture.check();
+        for id in 0..100 {
+            fixture.delete(id);
+        }
+        fixture.check();
+    }
 }
 
 #[test]

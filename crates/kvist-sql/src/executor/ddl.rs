@@ -686,6 +686,7 @@ impl Session {
                 expressions: Vec::new(),
                 where_clause: None,
                 metric: VectorMetric::default(),
+                text_expression: false,
             };
             self.build_index(wb, schema, idx, rows)?;
             schema.unique_constraints.push(columns);
@@ -1158,6 +1159,8 @@ impl Session {
             expressions: ci.expressions.clone(),
             where_clause: ci.where_clause.clone(),
             metric: ci.metric,
+            text_expression: ci.method == IndexMethod::Gin
+                && ci.expressions.first().is_some_and(gives_text_vector),
         };
         let rows = self.table_rows(&schema)?;
         self.build_index(&mut wb, &mut schema, idx, &rows)?;

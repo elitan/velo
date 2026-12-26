@@ -272,7 +272,7 @@ pub fn plan_table_scan(
     // 5b. CoW GIN text search `@@` index lookup
     if let Some(w) = where_clause {
         for idx in &schema.indexes {
-            if idx.method == IndexMethod::Gin
+            if schema.is_text_index(idx)
                 && idx.where_clause.is_none()
                 && let Some(query_expr) = find_text_query(w, idx, schema, alias)
             {
@@ -581,19 +581,16 @@ fn is_indexed_text(
             let sql = |e: &Expr| {
                 Some(format_expr_sql(&simplify(e, schema, alias))).filter(|s| !s.contains("..."))
             };
-            is_text_vector(indexed) && sql(expr).is_some_and(|s| Some(s) == sql(indexed))
+            sql(expr).is_some_and(|s| Some(s) == sql(indexed))
         }
-        ([], [column, ..]) => {
-            schema.columns[*column].data_type == DataType::TsVector
-                && extract_col_for_scan(expr, schema, alias)
-                    .is_some_and(|name| schema.col_index(name) == Some(*column))
-        }
+        ([], [column, ..]) => extract_col_for_scan(expr, schema, alias)
+            .is_some_and(|name| schema.col_index(name) == Some(*column)),
         _ => false,
     }
 }
 
 /// Whether an index expression always gives a `tsvector`.
-fn is_text_vector(expr: &Expr) -> bool {
+pub(crate) fn gives_text_vector(expr: &Expr) -> bool {
     match expr {
         Expr::Function { name, .. } => {
             tsearch::functions::result_type(&name.to_ascii_lowercase()) == Some(DataType::TsVector)
@@ -603,7 +600,7 @@ fn is_text_vector(expr: &Expr) -> bool {
             left,
             op: BinaryOp::Concat,
             right,
-        } => is_text_vector(left) || is_text_vector(right),
+        } => gives_text_vector(left) || gives_text_vector(right),
         _ => false,
     }
 }
@@ -781,5 +778,46 @@ fn format_explain_select(
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{SetExpr, Statement};
+    use crate::parser::parse_one;
+    use crate::{Session, catalog::load_table};
+    use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
+    use std::sync::Arc;
+
+    #[test]
+    fn gin_indexes_that_were_left_empty_are_not_used() {
+        let store = KvistStore::open_with_io(
+            Arc::new(SimIo::new()),
+            Arc::new(SimIo::new()),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )
+        .unwrap();
+        let sql = "CREATE TABLE t (id INT PRIMARY KEY, body TEXT);
+            CREATE INDEX ON t USING gin (to_tsvector('english', body))";
+        Session::new(store.clone(), "main")
+            .execute_sql(sql)
+            .unwrap();
+        let snapshot = store.read_branch("main").unwrap();
+        let mut table = load_table(&snapshot, "t").unwrap().unwrap();
+        let sql = "SELECT id FROM t WHERE to_tsvector('english', body) @@ 'fox'::tsquery";
+        let Statement::Query(query) = parse_one(sql).unwrap() else {
+            panic!("not a query")
+        };
+        let SetExpr::Select(select) = &query.body else {
+            panic!("not a SELECT")
+        };
+        let filter = select.where_clause.as_ref();
+        let plan = |table: &TableSchema| plan_table_scan(table, None, filter, &[], None);
+        assert!(matches!(plan(&table), ScanPlan::GinTextScan { .. }));
+        // Schemas of older versions do not have the flag.
+        table.indexes[0].text_expression = false;
+        assert!(matches!(plan(&table), ScanPlan::SeqScan { .. }));
     }
 }

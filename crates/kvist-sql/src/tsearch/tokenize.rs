@@ -17,13 +17,27 @@ enum WordKind {
     Mixed,
 }
 
+/// What comes next in a path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathPart {
+    /// Something after a `/`.
+    First,
+    /// Something after a `~`.
+    Home,
+    /// Something after `..`.
+    Parent,
+    /// The rest of a file name.
+    Name,
+}
+
 struct Tokenizer<'a> {
     c: &'a [char],
     out: Vec<Token>,
-    /// Hosts, e-mail addresses and comment ends were already searched for up to these positions
+    /// Hosts, e-mail addresses, paths and comment ends were already searched for up to these positions
     /// without success, so later starts inside the same run need not search again.
     no_host_before: usize,
     no_email_before: usize,
+    no_path_before: usize,
     no_comment_end: bool,
     /// Whether a `<script>` or `<style>` element's content is being skipped.
     ignoring: bool,
@@ -39,6 +53,7 @@ pub fn tokenize(text: &str) -> Vec<Token> {
         out: Vec::new(),
         no_host_before: 0,
         no_email_before: 0,
+        no_path_before: 0,
         no_comment_end: false,
         ignoring: false,
         in_space: false,
@@ -164,7 +179,7 @@ impl Tokenizer<'_> {
             if end > digits_end || digits_only {
                 if end == digits_end
                     && self.is(end, '/')
-                    && let Some(end) = self.file_first(end + 1)
+                    && let Some(end) = self.path(end + 1, PathPart::First)
                 {
                     return self.emit_other(i, end);
                 }
@@ -183,8 +198,10 @@ impl Tokenizer<'_> {
         // Paths start with an ASCII word, or with any word that has a digit in it.
         if ascii_end == end || kind == WordKind::Mixed {
             let path = match self.at(end) {
-                Some('.') if self.at_matches(end + 1, is_file_char) => Some(self.file(end + 1)),
-                Some('/') => self.file_first(end + 1),
+                Some('.') if self.at_matches(end + 1, is_file_char) => {
+                    self.path(end + 1, PathPart::Name)
+                }
+                Some('/') => self.path(end + 1, PathPart::First),
                 _ => None,
             };
             if let Some(end) = path {
@@ -356,61 +373,67 @@ impl Tokenizer<'_> {
     }
 
     /// A path starting with `~`, `/` or `.`.
-    fn path_start(&self, i: usize) -> Option<usize> {
+    fn path_start(&mut self, i: usize) -> Option<usize> {
         match self.c[i] {
-            '~' => self.file_home(i + 1),
-            '/' => self.file_first(i + 1),
+            '~' => self.path(i + 1, PathPart::Home),
+            '/' => self.path(i + 1, PathPart::First),
             _ => match self.at(i + 1)? {
-                '.' => self.file_parent(i + 2),
-                '/' => self.file_first(i + 2),
+                '.' => self.path(i + 2, PathPart::Parent),
+                '/' => self.path(i + 2, PathPart::First),
                 _ => None,
             },
         }
     }
 
-    /// What may follow a `/`.
-    fn file_first(&self, i: usize) -> Option<usize> {
-        match self.at(i)? {
-            c if is_file_char(c) => Some(self.file(i)),
-            '.' => match self.at(i + 1) {
-                Some(c) if is_file_char(c) => Some(self.file(i + 1)),
-                Some('.') => self.file_parent(i + 2),
-                Some('/') => self.file_first(i + 2),
-                _ => None,
-            },
-            '~' => self.file_home(i + 1),
-            _ => None,
+    /// The end of the path that continues at `i` with `part`.
+    fn path(&mut self, mut i: usize, mut part: PathPart) -> Option<usize> {
+        if part == PathPart::First && i <= self.no_path_before {
+            return None;
         }
-    }
-
-    fn file_home(&self, i: usize) -> Option<usize> {
-        match self.at(i)? {
-            c if is_file_char(c) => Some(self.file(i)),
-            '/' => self.file_first(i + 1),
-            _ => None,
-        }
-    }
-
-    /// What may follow `..`.
-    fn file_parent(&self, i: usize) -> Option<usize> {
-        match self.at(i) {
-            None => Some(i),
-            Some('/') => Some(self.file_first(i + 1).unwrap_or(i)),
-            Some(c) if c.is_whitespace() => Some(i),
-            Some(_) => None,
-        }
-    }
-
-    /// The end of the path whose current component continues at `i`.
-    fn file(&self, mut i: usize) -> usize {
+        // Where the path ends if the last `/` turns out not to be part of it.
+        let mut end = None;
+        let mut after_slash = 0;
         loop {
-            i = self.skip(i, |c| is_file_char(c) || c == '-');
-            match self.at(i) {
-                Some('.') if self.at_matches(i + 1, is_file_char) => i += 1,
-                Some('/') => return self.file_first(i + 1).unwrap_or(i),
-                _ => return i,
+            let c = self.at(i);
+            let is_name = c.is_some_and(is_file_char);
+            match part {
+                PathPart::First => {
+                    after_slash = i;
+                    let next = self.at(i + 1);
+                    (i, part) = match (c, next) {
+                        _ if is_name => (i, PathPart::Name),
+                        (Some('~'), _) => (i + 1, PathPart::Home),
+                        (Some('.'), Some('.')) => (i + 2, PathPart::Parent),
+                        (Some('.'), Some('/')) => (i + 2, PathPart::First),
+                        (Some('.'), Some(c)) if is_file_char(c) => (i + 1, PathPart::Name),
+                        _ => break,
+                    };
+                }
+                PathPart::Home if is_name => part = PathPart::Name,
+                PathPart::Home if c == Some('/') => (i, part) = (i + 1, PathPart::First),
+                PathPart::Home => break,
+                PathPart::Parent if c == Some('/') => {
+                    end = Some(i);
+                    (i, part) = (i + 1, PathPart::First);
+                }
+                PathPart::Parent if c.is_none_or(char::is_whitespace) => return Some(i),
+                PathPart::Parent => break,
+                PathPart::Name => {
+                    i = self.skip(i, |c| is_file_char(c) || c == '-');
+                    match self.at(i) {
+                        Some('.') if self.at_matches(i + 1, is_file_char) => i += 1,
+                        Some('/') => {
+                            end = Some(i);
+                            (i, part) = (i + 1, PathPart::First);
+                        }
+                        _ => return Some(i),
+                    }
+                }
             }
         }
+        // Later slashes of this dead end would only lead here again.
+        self.no_path_before = after_slash;
+        end
     }
 
     /// The end of the character reference starting at the `&` at `i`.

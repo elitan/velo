@@ -71,6 +71,10 @@ pub struct IndexSchema {
     /// Distance an HNSW index is built for. Indexes from before this field are all L2.
     #[serde(default, skip_serializing_if = "VectorMetric::is_default")]
     pub metric: VectorMetric,
+    /// Whether this is a GIN index over an expression that gives a `tsvector`. Older versions
+    /// accepted any expression, but left the index empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_expression: bool,
 }
 
 impl IndexSchema {
@@ -154,6 +158,14 @@ impl ForeignKeyConstraint {
 }
 
 impl TableSchema {
+    /// Whether a GIN index holds the lexemes of `tsvector` values.
+    pub fn is_text_index(&self, idx: &IndexSchema) -> bool {
+        let first = idx.columns.first();
+        idx.method == IndexMethod::Gin
+            && (idx.text_expression
+                || first.is_some_and(|&c| self.columns[c].data_type == DataType::TsVector))
+    }
+
     pub fn col_index(&self, name: &str) -> Option<usize> {
         self.columns
             .iter()
@@ -225,6 +237,7 @@ impl TableSchema {
                 expressions: Vec::new(),
                 where_clause: None,
                 metric: VectorMetric::default(),
+                text_expression: false,
             });
         }
 

@@ -67,7 +67,7 @@ An `hnsw` index speeds up one operator. Name it when you create the index:
 | `<=>` | Cosine | `vector_cosine_ops` |
 | `<#>` | Negative inner product | `vector_ip_ops` |
 
-Other operators still work, but compare every row. Older versions built every index for `<->`, whatever its operator class, so drop and recreate `<=>` and `<#>` indexes after an upgrade. A `WHERE` clause never costs results: if the index does not yield `LIMIT` matching rows, KvistDB compares all rows that match.
+Other operators still work, but compare every row. Older versions built every index for `<->`, so drop and recreate `<=>` and `<#>` indexes after an upgrade. A `WHERE` clause never costs results: if the index does not yield `LIMIT` matching rows, KvistDB compares all rows that match.
 
 PostgreSQL text search works too, with the same results and ranks as in PostgreSQL:
 
@@ -79,6 +79,6 @@ ORDER BY rank DESC
 LIMIT 10;
 ```
 
-You can also store documents in a `TSVECTOR` column and index that with `gin`. The configurations are `english` (the default) and `simple`.
+You can also store documents in a `TSVECTOR` column and index that with `gin`. The configurations are `english` (the default) and `simple`. Drop and recreate `gin` indexes on `to_tsvector(...)` that an older version made, as it left them empty; until then they are not used.
 
 To combine both rankings with Reciprocal Rank Fusion, pass their ranks to `rrf_score(rank_a, rank_b)`.

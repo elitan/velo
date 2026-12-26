@@ -1,6 +1,7 @@
 //! `ts_rank` and `ts_rank_cd`, with PostgreSQL's formulas and rounding.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use super::execute::{self, Found, Lookup};
 use super::query::{Node, Term, TsQuery};
@@ -194,7 +195,8 @@ struct Occurrence {
 
 /// The occurrences seen so far while looking for a cover, per query term.
 struct Window<'a> {
-    terms: &'a [&'a Term],
+    /// The index of each term in `positions`.
+    terms: &'a HashMap<&'a Term, usize>,
     positions: Vec<Vec<u16>>,
     /// Whether occurrences are added from the end of the document.
     backwards: bool,
@@ -217,9 +219,8 @@ impl Window<'_> {
 
     fn of(&self, term: &Term) -> &[u16] {
         self.terms
-            .iter()
-            .position(|t| *t == term)
-            .map_or(&[], |i| self.positions[i].as_slice())
+            .get(term)
+            .map_or(&[], |&i| self.positions[i].as_slice())
     }
 }
 
@@ -243,9 +244,9 @@ impl Lookup for Window<'_> {
     }
 }
 
-fn occurrences(vector: &TsVector, terms: &[&Term]) -> Vec<Occurrence> {
+fn occurrences(vector: &TsVector, terms: &HashMap<&Term, usize>) -> Vec<Occurrence> {
     let mut found: Vec<(Position, &str, usize)> = Vec::new();
-    for (i, term) in terms.iter().enumerate() {
+    for (term, &i) in terms {
         for lexeme in vector.find(&term.word, term.prefix) {
             for &position in &lexeme.positions {
                 if term.weights == 0 || term.weights & (1 << position.weight()) != 0 {
@@ -280,11 +281,10 @@ pub fn rank_cover_density(
     let Some(root) = query.root() else {
         return 0.0;
     };
-    let mut terms: Vec<&Term> = Vec::new();
+    let mut terms: HashMap<&Term, usize> = HashMap::new();
     for term in query.terms() {
-        if !terms.contains(&term) {
-            terms.push(term);
-        }
+        let next = terms.len();
+        terms.entry(term).or_insert(next);
     }
     let doc = occurrences(vector, &terms);
     if doc.is_empty() {

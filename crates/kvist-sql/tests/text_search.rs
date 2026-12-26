@@ -312,6 +312,50 @@ fn text_search_columns() {
 }
 
 #[test]
+fn other_gin_expressions_do_not_get_in_the_way() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, name TEXT);
+         CREATE INDEX ON t USING gin (unaccent(name) gin_trgm_ops);
+         INSERT INTO t VALUES (1, 'a'), (2, 'b');
+         UPDATE t SET name = 'c' WHERE id = 1;
+         DELETE FROM t WHERE id = 2",
+    );
+    assert_eq!(q(&mut s, "SELECT id, name FROM t"), "1|c");
+}
+
+#[test]
+fn hostile_text_is_read_in_linear_time() {
+    let st = store();
+    let mut s = sess(&st);
+    for unit in [
+        "/..", "/.", "/a", "~/", "a/./", "1/.", "a.", "a-", "a@", "a.b@", "<a ", "<a '", "<!--",
+        "&a", "1.", "1.1.", "-1", "a_", "//", "/~", "/../a.",
+    ] {
+        let text = unit.repeat(400_000 / unit.len()).replace('\'', "''");
+        run(&mut s, &format!("SELECT length(to_tsvector('{text}'))"));
+    }
+}
+
+#[test]
+fn letters_that_grow_in_lower_case_stay_readable() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, query TSQUERY, v TSVECTOR)",
+    );
+    let word = "Ⱥ".repeat(1000);
+    run(
+        &mut s,
+        &format!("INSERT INTO t VALUES (1, to_tsquery('b & {word}'), to_tsvector('b {word}'))"),
+    );
+    assert_eq!(q(&mut s, "SELECT query, v FROM t"), "'b'|'b':1");
+}
+
+#[test]
 fn a_gin_index_finds_what_a_scan_finds() {
     let st = store();
     let mut s = sess(&st);

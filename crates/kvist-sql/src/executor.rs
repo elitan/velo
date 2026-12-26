@@ -29,7 +29,8 @@ use crate::numeric::PgNumeric;
 use crate::parser::parse_sql;
 use crate::pg_catalog::resolve_virtual_table;
 use crate::planner::{
-    BoundExpr, ScanPlan, extract_col_for_scan, format_explain_query, plan_table_scan,
+    BoundExpr, ScanPlan, extract_col_for_scan, format_explain_query, gives_text_vector,
+    plan_table_scan,
 };
 use crate::tsearch;
 use crate::types::{
@@ -8197,8 +8198,10 @@ pub(crate) fn insert_single_index_entry(
             wb.put(ik, Vec::new());
         }
         IndexMethod::Gin => {
-            if let Some(Value::TsVector(v)) = eval_index_values(schema, idx, row)?.first() {
-                gin_insert_lexemes(wb, table_id, idx.id, row_key, v);
+            if schema.is_text_index(idx) {
+                if let Some(Value::TsVector(v)) = eval_index_values(schema, idx, row)?.first() {
+                    gin_insert_lexemes(wb, table_id, idx.id, row_key, v);
+                }
             } else if let Some(&cidx) = idx.columns.first()
                 && !row[cidx].is_null()
                 && let Value::Jsonb(j) = row[cidx].cast_to(&DataType::Jsonb)?
@@ -8242,8 +8245,12 @@ pub(crate) fn delete_all_indexes(
                 wb.delete(ik);
             }
             IndexMethod::Gin => {
-                if let Some(Value::TsVector(v)) = eval_index_values(schema, idx, old_row)?.first() {
-                    gin_delete_lexemes(wb, schema.id, idx.id, row_key, v);
+                if schema.is_text_index(idx) {
+                    if let Some(Value::TsVector(v)) =
+                        eval_index_values(schema, idx, old_row)?.first()
+                    {
+                        gin_delete_lexemes(wb, schema.id, idx.id, row_key, v);
+                    }
                 } else if let Some(&cidx) = idx.columns.first()
                     && !old_row[cidx].is_null()
                     && let Ok(Value::Jsonb(j)) = old_row[cidx].cast_to(&DataType::Jsonb)
