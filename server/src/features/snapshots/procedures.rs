@@ -47,8 +47,17 @@ pub async fn create(
     ctx: Ctx<AppState>,
     input: CreateSnapshotInput,
 ) -> RpcResult<CreateSnapshotOutput> {
-    require_auth(&ctx).await?;
+    let actor = require_auth(&ctx).await?;
     let out = create_snapshot_inner(&ctx.state, input).await?;
+    audit(
+        &ctx.state,
+        &out.snapshot,
+        &actor,
+        "snapshots.create",
+        &out.snapshot.name,
+        None,
+    )
+    .await;
     if let Some(rt) = ctx.realtime() {
         rt.invalidate_many(["snapshots", "branches", "system"]);
     }

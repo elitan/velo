@@ -899,6 +899,34 @@ pub async fn delete_branch_if(
     Ok(deleted)
 }
 
+/// Event types and strategies that the dashboard shows under another name, so that a search finds
+/// what is on the screen.
+fn event_labels() -> String {
+    serde_json::json!({
+        "warm_promoted": "created from standby",
+        "cold_woken": "cold start",
+        "tier1_sigstop": "tier 1",
+        "tier1_sigcont": "tier 1",
+        "tier2_clean_stop": "tier 2",
+        "tier2_cold_start": "tier 2",
+        "snapshot_cow": "cow clone",
+        "backup_archive": "compressed copy",
+        "pitr_cow_snapshot": "snapshot + wal",
+        "pitr_backup_archive": "backup + wal",
+        "kvistdb_cow_dag": "commit pointer",
+        "kvistdb_cow_snapshot": "commit pointer",
+        "kvistdb_snapshot": "commit pointer",
+        "kvistdb_rollback": "commit pointer",
+        "kvistdb_zero_replay_pitr": "commit history",
+        "kvistdb_merkle_diff": "page diff",
+        "kvistdb_3way_merge": "3-way merge",
+        "kvistdb_backup": "page copy",
+        "kvistdb_backup_restore": "page copy",
+        "scram_sha_256": "scram-sha-256",
+    })
+    .to_string()
+}
+
 pub async fn events(ctx: Ctx<AppState>, input: ListEventsInput) -> RpcResult<ListEventsOutput> {
     require_auth(&ctx).await?;
     let limit = input.limit.unwrap_or(30).clamp(1, 200);
@@ -908,19 +936,24 @@ pub async fn events(ctx: Ctx<AppState>, input: ListEventsInput) -> RpcResult<Lis
         .filter(|t| !t.is_empty())
         .map(|t| serde_json::json!(t).to_string());
     let words = search_words(input.search.as_deref());
+    let labels = event_labels();
     let events = sqlx::query_as!(
         BranchEvent,
         r#"SELECT * FROM branch_events
-           WHERE ($1 IS NULL OR project_id = $1) AND ($2 IS NULL OR branch_id = $2)
+           WHERE project_id IN (SELECT id FROM projects WHERE $1 IS NULL OR id = $1)
+             AND ($2 IS NULL OR branch_id = $2)
              AND ($3 IS NULL OR event_type IN (SELECT value FROM json_each($3)))
              AND NOT EXISTS (SELECT 1 FROM json_each($4) AS word
                              WHERE instr(lower(concat_ws(' ', branch_slug, replace(event_type, '_', ' '),
-                                                         replace(strategy, '_', ' '), detail)), word.value) = 0)
-           ORDER BY created_at DESC, id DESC LIMIT $5 OFFSET $6"#,
+                                                         replace(strategy, '_', ' '), detail,
+                                                         json_extract($5, '$.' || event_type),
+                                                         json_extract($5, '$.' || strategy))), word.value) = 0)
+           ORDER BY created_at DESC, id DESC LIMIT $6 OFFSET $7"#,
         input.project_id,
         input.branch_id,
         types,
         words,
+        labels,
         limit,
         offset
     )
@@ -928,15 +961,19 @@ pub async fn events(ctx: Ctx<AppState>, input: ListEventsInput) -> RpcResult<Lis
     .await?;
     let total = sqlx::query_scalar!(
         r#"SELECT COUNT(*) AS "n!: i64" FROM branch_events
-           WHERE ($1 IS NULL OR project_id = $1) AND ($2 IS NULL OR branch_id = $2)
+           WHERE project_id IN (SELECT id FROM projects WHERE $1 IS NULL OR id = $1)
+             AND ($2 IS NULL OR branch_id = $2)
              AND ($3 IS NULL OR event_type IN (SELECT value FROM json_each($3)))
              AND NOT EXISTS (SELECT 1 FROM json_each($4) AS word
                              WHERE instr(lower(concat_ws(' ', branch_slug, replace(event_type, '_', ' '),
-                                                         replace(strategy, '_', ' '), detail)), word.value) = 0)"#,
+                                                         replace(strategy, '_', ' '), detail,
+                                                         json_extract($5, '$.' || event_type),
+                                                         json_extract($5, '$.' || strategy))), word.value) = 0)"#,
         input.project_id,
         input.branch_id,
         types,
-        words
+        words,
+        labels
     )
     .fetch_one(&ctx.state.db)
     .await?;

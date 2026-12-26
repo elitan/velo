@@ -1,0 +1,134 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT a.id AS \"id!: Uuid\", a.actor, a.action, a.target, a.detail,\n                  a.project_id AS \"project_id: Uuid\", p.name AS \"project_name?\",\n                  a.branch_id AS \"branch_id: Uuid\", b.slug AS \"branch_slug?\",\n                  a.created_at AS \"created_at!: DateTime<Utc>\"\n           FROM audit_logs a\n           LEFT JOIN projects p ON p.id = a.project_id\n           LEFT JOIN branches b ON b.id = a.branch_id\n           WHERE ($1 IS NULL OR a.project_id = $1)\n             AND ($2 IS NULL OR a.action = $2 OR (substr($2, -1) = '.' AND instr(a.action, $2) = 1))\n             AND NOT EXISTS (SELECT 1 FROM json_each($3) AS word\n                             WHERE instr(lower(concat_ws(' ', a.actor, a.action, replace(a.action, '_', ' '),\n                                                         a.target, a.detail)), word.value) = 0)\n           ORDER BY a.created_at DESC, a.id DESC LIMIT $4 OFFSET $5",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: Uuid",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "audit_logs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "actor",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_logs",
+            "name": "actor"
+          }
+        }
+      },
+      {
+        "name": "action",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_logs",
+            "name": "action"
+          }
+        }
+      },
+      {
+        "name": "target",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_logs",
+            "name": "target"
+          }
+        }
+      },
+      {
+        "name": "detail",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_logs",
+            "name": "detail"
+          }
+        }
+      },
+      {
+        "name": "project_id: Uuid",
+        "ordinal": 5,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "audit_logs",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "name": "project_name?",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "branch_id: Uuid",
+        "ordinal": 7,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "audit_logs",
+            "name": "branch_id"
+          }
+        }
+      },
+      {
+        "name": "branch_slug?",
+        "ordinal": 8,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "branches",
+            "name": "slug"
+          }
+        }
+      },
+      {
+        "name": "created_at!: DateTime<Utc>",
+        "ordinal": 9,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "audit_logs",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "0ef376e56ea9b47995cf7019b5a72d4ccb7cfef60682c319cf4cb3e011bd8ea2"
+}

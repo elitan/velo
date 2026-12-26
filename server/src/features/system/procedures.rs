@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use kvist_db::{OrphanGcReport, redact_sql};
+use kvist_db::OrphanGcReport;
 use northstack::{Ctx, RpcError, RpcResult};
 use uuid::Uuid;
 
@@ -7,7 +7,6 @@ use super::types::*;
 use crate::AppState;
 use crate::db::{Branch, BranchEvent};
 use crate::errors::map_kvist_err;
-use crate::features::explorer::SQL_PROTECTED;
 use crate::ops::search_words;
 use crate::security::{AuditScope, audit, has_any_users, require_auth, setup_first_admin};
 
@@ -48,7 +47,7 @@ pub async fn audit_logs(
     let offset = input.offset.unwrap_or(0).max(0);
     let action = input.action.filter(|a| !a.is_empty());
     let words = search_words(input.search.as_deref());
-    let mut logs = sqlx::query_as!(
+    let logs = sqlx::query_as!(
         AuditLogView,
         r#"SELECT a.id AS "id!: Uuid", a.actor, a.action, a.target, a.detail,
                   a.project_id AS "project_id: Uuid", p.name AS "project_name?",
@@ -84,10 +83,6 @@ pub async fn audit_logs(
     )
     .fetch_one(&ctx.state.db)
     .await?;
-    // Older versions stored the SQL with its values.
-    for log in logs.iter_mut().filter(|l| l.action == SQL_PROTECTED) {
-        log.detail = log.detail.as_deref().map(redact_sql);
-    }
     Ok(ListAuditLogsOutput { logs, total })
 }
 

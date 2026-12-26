@@ -95,7 +95,10 @@ const STRATEGY_LABELS: Record<BranchCloneStrategy, string> = {
   crash_cow: "Crash COW",
 };
 
-/** How an operation was done, as the server names it in events and benchmark steps. */
+/**
+ * How an operation was done, as the server names it in events and benchmark steps.
+ * `event_labels` on the server has the same names, for the search.
+ */
 const METHOD_LABELS: Record<string, string> = {
   tier1_sigstop: "Tier 1",
   tier1_sigcont: "Tier 1",

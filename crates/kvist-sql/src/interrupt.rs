@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use kvist_store::{KvistStore, RowLockGuard};
@@ -147,6 +147,23 @@ impl Interrupt {
             code: "55P03",
             message: "canceling statement due to lock timeout".into(),
         })
+    }
+}
+
+/// A statement that waits for its client to send data. It can be cancelled and time out like one
+/// that runs, but whoever waits has to look.
+pub struct ClientWait(pub(crate) Arc<Interrupt>);
+
+impl ClientWait {
+    /// Fails if the statement has to stop.
+    pub fn check(&self) -> SqlResult<()> {
+        self.0.check()
+    }
+}
+
+impl Drop for ClientWait {
+    fn drop(&mut self) {
+        self.0.finish();
     }
 }
 

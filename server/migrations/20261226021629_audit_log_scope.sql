@@ -3,4 +3,7 @@
 ALTER TABLE audit_logs ADD COLUMN project_id UUID;
 ALTER TABLE audit_logs ADD COLUMN branch_id UUID;
 
-CREATE INDEX idx_audit_logs_project_created ON audit_logs(project_id, created_at DESC);
+-- Older versions stored the SQL with its values. `redact_old_audit_logs` takes them out on the next
+-- start, and then gives these entries their name back.
+UPDATE audit_logs SET action = 'explorer.sql_protected_raw'
+WHERE action = 'explorer.sql_protected' AND detail IS NOT NULL;

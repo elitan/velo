@@ -32,6 +32,7 @@ use crate::auth::{
     write_auth_sasl_final,
 };
 use crate::codec::*;
+use crate::fingerprint::COPY_FAILED;
 use crate::telemetry::{Affected, BranchTelemetry, TrackedQuery, Tracker};
 
 const SSL_REQUEST_CODE: u32 = 80877103;
@@ -1555,6 +1556,25 @@ enum CopyOutcome {
     Revoked(&'static str),
 }
 
+/// How often a `COPY` that waits for its client looks if it was cancelled.
+const COPY_CHECK_EVERY: Duration = Duration::from_millis(100);
+
+/// Sends `out` to the client. `false` if an admin ended the session before all of it was sent:
+/// a client that does not read would otherwise keep the session, and its locks, for ever.
+async fn send(
+    stream: &mut WireStream,
+    out: &mut BytesMut,
+    tracker: &Tracker,
+) -> std::io::Result<bool> {
+    tokio::select! {
+        biased;
+        res = stream.write_all(out) => res?,
+        () = tracker.terminated() => return Ok(false),
+    }
+    out.clear();
+    Ok(true)
+}
+
 /// `COPY ... FROM STDIN`.
 #[allow(clippy::too_many_arguments)]
 async fn copy_in(
@@ -1587,18 +1607,25 @@ async fn copy_in(
                 message: format!("relation \"{table}\" does not exist"),
             })
         });
-    let ncols = match found {
-        Ok(t) => columns.as_ref().map_or(t.columns.len(), Vec::len),
+    let ready = found.and_then(|t| {
+        let ncols = columns.as_ref().map_or(t.columns.len(), Vec::len);
+        Ok((ncols, session.wait_for_client()?))
+    });
+    // Kept to the end, so that no cancel gets lost between the upload and the insert.
+    let (ncols, upload) = match ready {
+        Ok(ready) => ready,
         Err(e) => {
             session.fail_transaction();
             return Ok(CopyOutcome::Done(Err(e)));
         }
     };
     write_copy_in_response(out, ncols);
-    stream.write_all(out).await?;
-    out.clear();
+    if !send(stream, out, tracker).await? {
+        return Ok(CopyOutcome::Revoked(SESSION_TERMINATED));
+    }
 
     let mut data = Vec::with_capacity(64 * 1024);
+    let mut look = tokio::time::interval(COPY_CHECK_EVERY);
     let error = loop {
         let frame = tokio::select! {
             biased;
@@ -1609,6 +1636,14 @@ async fn copy_in(
                     reason
                 };
                 return Ok(CopyOutcome::Revoked(effective));
+            }
+            _ = look.tick() => {
+                // The client learns about it now, and what it still sends is ignored.
+                if let Err(e) = upload.check() {
+                    session.fail_transaction();
+                    return Ok(CopyOutcome::Done(Err(e)));
+                }
+                continue;
             }
             res = next_pg_frame(stream, read_buf, read_pos) => res?,
         };
@@ -1624,7 +1659,7 @@ async fn copy_in(
             b'c' => break None,
             b'f' => {
                 let (msg, _) = read_cstr_ref(&read_buf[start..end], 0);
-                break Some(("57014", format!("COPY from stdin failed: {msg}")));
+                break Some(("57014", format!("{COPY_FAILED}: {msg}")));
             }
             // Including the Sync that extended protocol clients send right after Execute.
             _ => {}
@@ -1947,7 +1982,11 @@ async fn handle_connection(
                         vec![]
                     }
                 };
-                let queries = tracker.queries(sql, stmts.len());
+                let queries = if stmts.is_empty() {
+                    vec![]
+                } else {
+                    tracker.queries(sql, stmts.len())
+                };
                 for (i, stmt) in stmts.iter().enumerate() {
                     if let Some(reason) =
                         current_revocation_reason(&session, &shutdown_rx, &epoch_rx, login_epoch)
@@ -1957,7 +1996,8 @@ async fn handle_connection(
                         let _ = stream.write_all(&out).await;
                         return Ok(());
                     }
-                    let query = queries.get(i);
+                    // Statements don't need a `;` between them. Then they share one text.
+                    let query = queries.get(i).or(queries.first());
                     let running = tracker.begin(query, &session);
                     let res = if let Statement::CopyFromStdin { .. } = stmt {
                         let frames = (&mut stream, &mut read_buf, &mut read_pos);
@@ -2001,8 +2041,9 @@ async fn handle_connection(
                 }
                 tracker.ready(&session);
                 write_ready_for_query(&mut out, session.tx_status_byte());
-                stream.write_all(&out).await?;
-                out.clear();
+                if !send(&mut stream, &mut out, &tracker).await? {
+                    break;
+                }
             }
 
             // Extended Query: Parse ('P')
@@ -2420,9 +2461,13 @@ async fn handle_connection(
 
             // Flush ('H')
             b'H' => {
-                stream.write_all(&out).await?;
-                out.clear();
+                if !send(&mut stream, &mut out, &tracker).await? {
+                    break;
+                }
             }
+
+            // The rest of a `COPY` that failed.
+            b'd' | b'c' | b'f' => {}
 
             // Sync ('S')
             b'S' => {
@@ -2431,8 +2476,9 @@ async fn handle_connection(
                 }
                 tracker.ready(&session);
                 write_ready_for_query(&mut out, session.tx_status_byte());
-                stream.write_all(&out).await?;
-                out.clear();
+                if !send(&mut stream, &mut out, &tracker).await? {
+                    break;
+                }
             }
 
             other => {
@@ -2444,8 +2490,9 @@ async fn handle_connection(
                 );
                 tracker.ready(&session);
                 write_ready_for_query(&mut out, session.tx_status_byte());
-                stream.write_all(&out).await?;
-                out.clear();
+                if !send(&mut stream, &mut out, &tracker).await? {
+                    break;
+                }
             }
         }
     }

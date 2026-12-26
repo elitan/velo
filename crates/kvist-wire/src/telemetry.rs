@@ -638,7 +638,8 @@ impl Tracker {
         self.0.as_ref().map(|t| t.query(normalize(sql)))
     }
 
-    /// For the `count` statements of a simple query.
+    /// For the `count` statements of a simple query that was parsed. Statements without a `;`
+    /// between them share one, so that there can be fewer.
     pub fn queries(&self, sql: &str, count: usize) -> Vec<TrackedQuery> {
         self.0.as_ref().map_or_else(Vec::new, |t| {
             let texts = normalize_all(sql, count);

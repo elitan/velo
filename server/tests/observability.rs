@@ -26,7 +26,7 @@ use server::features::observability::types::{
 };
 use server::features::projects::types::CreateProjectOutput;
 use server::features::system::types::{AuditActionsOutput, ListAuditLogsOutput};
-use server::security::record_audit;
+use server::security::{record_audit, redact_old_audit_logs};
 use server::{AppState, KvistRuntimeConfig, MIGRATOR};
 
 struct Server {
@@ -421,6 +421,13 @@ async fn scoped_api_keys_only_read_their_own_branches() {
         let (status, _) = get(path).await;
         assert!(status.is_client_error(), "{path}: {status}");
     }
+    let id = &key["key"]["id"];
+    srv.call::<Value>("apiKeys.revoke", json!({ "id": id }))
+        .await;
+    let input = json!({ "projectId": alpha.project_id, "action": "api_keys." });
+    let log: ListAuditLogsOutput = srv.call("system.auditLogs", input).await;
+    let actions: Vec<_> = log.logs.iter().map(|l| l.action.as_str()).collect();
+    assert_eq!(actions, ["api_keys.revoke", "api_keys.create"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -474,13 +481,18 @@ async fn the_audit_log_can_be_filtered_and_paged() {
     let out: AuditActionsOutput = srv.call("system.auditActions", input).await;
     assert_eq!(out.actions, ["branches.create", "projects.create"]);
 
-    // Written by a version that kept the values.
-    let sql = Some("UPDATE users SET pw = 'hunter2' WHERE id = 1");
+    // Written by a version that kept the values, and marked by the migration.
+    let sql = Some("UPDATE \"users\" SET pw = 'hunter2' WHERE id = 1");
     let db = srv.db.pool();
-    record_audit(&db, "a", "explorer.sql_protected", "main", sql).await;
-    let old = log(json!({ "action": "explorer.sql_protected" })).await;
-    let detail = old.logs[0].detail.as_deref();
-    assert_eq!(detail, Some("UPDATE users SET pw = ? WHERE id = ?"));
+    record_audit(&db, "a", "explorer.sql_protected_raw", "main", sql).await;
+    // The second start has nothing left to do.
+    for _ in 0..2 {
+        redact_old_audit_logs(&db).await.unwrap();
+        let old = log(json!({ "action": "explorer.sql_protected" })).await;
+        let detail = old.logs[0].detail.as_deref();
+        assert_eq!(detail, Some("UPDATE \"users\" SET pw = ? WHERE id = ?"));
+    }
+    assert_eq!(log(json!({ "search": "hunter2" })).await.total, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -511,6 +523,32 @@ async fn branch_events_can_be_filtered_and_paged() {
     let found = events(json!({ "search": "created TWO" })).await;
     assert_eq!(found.total, 1);
     assert_eq!(found.events[0].branch_slug, "two");
+    // By the name on the screen.
+    let found = events(json!({ "search": "Commit pointer two" })).await;
+    assert_eq!(found.total, 1);
     let none = events(json!({ "projectId": beta.project_id, "search": "two" })).await;
     assert_eq!(none.total, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_to_protected_branches_are_audited_without_values() {
+    let srv = start(false).await;
+    let alpha = srv.project("Alpha").await;
+    let a = srv.branch(alpha.project_id, "live").await;
+    let run = async |sql: &str| {
+        let input = json!({ "branchId": a.branch_id, "sql": sql, "confirmProtectedWrite": true });
+        srv.call::<Value>("explorer.runSql", input).await;
+    };
+    run("CREATE TABLE \"users\" (id INT, pw TEXT)").await;
+    let input = json!({ "id": a.branch_id, "protected": true });
+    srv.call::<Value>("branches.setProtected", input).await;
+    run("INSERT INTO \"users\" VALUES (1, 'hunter2'); DELETE FROM \"users\"").await;
+
+    let input = a.with(json!({ "action": "explorer.sql_protected" }));
+    let log: ListAuditLogsOutput = srv.call("system.auditLogs", input).await;
+    assert_eq!(log.total, 1);
+    assert_eq!(
+        log.logs[0].detail.as_deref(),
+        Some("INSERT INTO \"users\" VALUES (?, ?); DELETE FROM \"users\"")
+    );
 }

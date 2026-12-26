@@ -3,10 +3,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::SinkExt;
 use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
 use kvist_wire::telemetry::{BranchTelemetry, CancelOutcome, SessionInfo, SessionState};
 use kvist_wire::{PgWireServer, PinnedBranchResolver};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_postgres::{Client, Config, NoTls};
 
@@ -339,4 +341,89 @@ async fn branches_do_not_see_each_other() {
     assert_eq!(dev.telemetry.cancel(pid, None), CancelOutcome::NotFound);
     assert!(!dev.telemetry.terminate(pid));
     on_main.simple_query("SELECT 1").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_waits_for_its_client_can_be_cancelled() {
+    let srv = serve(&store(), "main").await;
+    let c = srv.connect("loader").await;
+    c.batch_execute("CREATE TABLE t (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    let mut sink = Box::pin(
+        c.copy_in::<_, bytes::Bytes>("COPY t FROM STDIN")
+            .await
+            .unwrap(),
+    );
+    sink.send("1\n".into()).await.unwrap();
+    let s = srv
+        .wait_for("loader", |s| s.state == SessionState::Active)
+        .await;
+    let cancelled = srv.telemetry.cancel(s.pid, Some(s.query_seq));
+    assert_eq!(cancelled, CancelOutcome::Cancelled);
+    for _ in 0..500 {
+        if !srv.telemetry.log().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let log = srv.telemetry.log();
+    assert_eq!(log[0].error.as_ref().unwrap().sqlstate, "57014");
+
+    // What the client still sends is ignored.
+    let _ = sink.send("2\n".into()).await;
+    assert_eq!(code(&sink.as_mut().finish().await.unwrap_err()), "57014");
+    let n: i64 = c
+        .query_one("SELECT count(*) FROM t", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_does_not_read_can_be_terminated() {
+    let srv = serve(&store(), "main").await;
+    let other = srv.connect("other").await;
+    fill(&other).await;
+
+    let mut stuck = TcpStream::connect(("127.0.0.1", srv.port)).await.unwrap();
+    let params = b"\0\x03\0\0user\0postgres\0database\0postgres\0application_name\0stuck\0\0";
+    stuck.write_i32(4 + params.len() as i32).await.unwrap();
+    stuck.write_all(params).await.unwrap();
+    // ReadyForQuery
+    let mut seen = Vec::new();
+    while !seen.ends_with(b"Z\0\0\0\x05I") {
+        assert_ne!(stuck.read_buf(&mut seen).await.unwrap(), 0);
+    }
+    // Far more than fits into the buffers of the sockets.
+    let sql = format!(
+        "BEGIN; UPDATE big SET id = -1 WHERE id = 1; SELECT '{}' FROM big a, big b WHERE b.id < 40\0",
+        "x".repeat(1_000)
+    );
+    stuck.write_all(b"Q").await.unwrap();
+    stuck.write_i32(4 + sql.len() as i32).await.unwrap();
+    stuck.write_all(sql.as_bytes()).await.unwrap();
+    let s = srv
+        .wait_for("stuck", |s| s.state == SessionState::IdleInTransaction)
+        .await;
+
+    let waiting = tokio::spawn(async move {
+        let sql = "UPDATE big SET id = -2 WHERE id = 1";
+        other.batch_execute(sql).await
+    });
+    srv.wait_for("other", |s| s.waiting_for_lock).await;
+    assert!(srv.telemetry.terminate(s.pid));
+    srv.wait_until_gone("stuck").await;
+    waiting.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn long_broken_queries_are_rejected_at_once() {
+    let srv = serve(&store(), "main").await;
+    let c = srv.connect("app").await;
+    let sql = format!("VALUES {}", "(1), (".repeat(300_000));
+    let started = std::time::Instant::now();
+    assert!(c.simple_query(&sql).await.is_err());
+    assert!(started.elapsed() < Duration::from_secs(10));
 }

@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::db::{ApiKey, ApiKeyRole, Branch, Project, Snapshot};
 use crate::features::api_keys::authenticate_api_key;
+use crate::features::explorer::SQL_PROTECTED;
 
 const MIN_PASSWORD_LEN: usize = 8;
 const MAX_PASSWORD_LEN: usize = 128;
@@ -371,6 +372,31 @@ pub async fn setup_first_admin(
     .await;
 
     Ok(email)
+}
+
+/// Older versions stored the SQL of confirmed writes with its values. A migration marked those
+/// entries; take the values out before anybody can read or search them.
+pub async fn redact_old_audit_logs(db: &SqlitePool) -> anyhow::Result<()> {
+    let mut tx = northstack::db::begin(db).await?;
+    let old = sqlx::query!(
+        r#"SELECT id AS "id!: Uuid", detail FROM audit_logs
+           WHERE action = 'explorer.sql_protected_raw'"#
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for log in &old {
+        let detail = log.detail.as_deref().map(kvist_db::redact_sql);
+        sqlx::query!(
+            r#"UPDATE audit_logs SET action = $1, detail = $2 WHERE id = $3"#,
+            SQL_PROTECTED,
+            detail,
+            log.id
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Optional headless bootstrap: if `KVIST_ADMIN_EMAIL` and `KVIST_ADMIN_PASSWORD` are set

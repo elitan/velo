@@ -8,6 +8,8 @@
 pub const MAX_QUERY_LEN: usize = 1_024;
 const MAX_MESSAGE_LEN: usize = 300;
 const CUT: &str = "…";
+/// Start of the error for a `COPY` that the client gave up on.
+pub const COPY_FAILED: &str = "COPY from stdin failed";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -258,6 +260,15 @@ fn skip_rows(lexer: &mut Lexer<'_>) -> bool {
     }
 }
 
+/// Where in `SET name = value` the next token is.
+#[derive(Clone, Copy)]
+enum SetClause {
+    None,
+    Name,
+    /// After the name, or a part of it.
+    Value,
+}
+
 /// Normalizes the next statement of `lexer`, up to and including its `;`.
 ///
 /// `strict` is for text that did not parse. Quotes may then be unbalanced, so that what looks
@@ -272,7 +283,7 @@ fn next_statement(lexer: &mut Lexer<'_>, strict: bool) -> Option<String> {
     let mut first = "";
     let mut second = "";
     let mut words = 0;
-    let mut in_set = false;
+    let mut set = SetClause::None;
     let mut hide_rest = false;
     let mut hide_next = false;
     // Parentheses inside the first row of `VALUES`.
@@ -308,16 +319,29 @@ fn next_statement(lexer: &mut Lexer<'_>, strict: bool) -> Option<String> {
             }
             continue;
         }
-        if tok.kind == Kind::Word && tok.is("set") {
-            in_set = first_is("set")
-                || (first_is("alter") && (on_role || second_is("database") || second_is("system")));
-        }
-        // `SET name = value`: values can be plain words.
-        if in_set && (tok.kind == Kind::Punct(b'=') || tok.is("to")) {
-            out.push(tok.spaced, tok.text);
-            out.push(true, "?");
-            hide_rest = true;
-            continue;
+        // `SET name = value`, `SET name TO value`, `SET name value`: values can be plain words.
+        match set {
+            SetClause::Name if tok.is("local") || tok.is("session") => {}
+            SetClause::Name if tok.is("transaction") || tok.is("characteristics") => {
+                set = SetClause::None;
+            }
+            SetClause::Name => set = SetClause::Value,
+            SetClause::Value if tok.kind == Kind::Punct(b'.') => set = SetClause::Name,
+            SetClause::Value => {
+                if tok.kind == Kind::Punct(b'=') || tok.is("to") {
+                    out.push(tok.spaced, tok.text);
+                }
+                out.push(true, "?");
+                hide_rest = true;
+                continue;
+            }
+            SetClause::None if tok.is("set") => {
+                let alters = on_role || second_is("database") || second_is("system");
+                if words == 1 || (first_is("alter") && alters) {
+                    set = SetClause::Name;
+                }
+            }
+            SetClause::None => {}
         }
         if tok.is("password") && on_role && (first_is("create") || first_is("alter")) {
             out.push(tok.spaced, tok.text);
@@ -328,6 +352,11 @@ fn next_statement(lexer: &mut Lexer<'_>, strict: bool) -> Option<String> {
         match tok.kind {
             Kind::Str { closed } => {
                 if strict || !closed {
+                    // `pw = hunter2'`, where the first quote is missing.
+                    if !tok.spaced && !out.full && out.text.ends_with(char::is_alphanumeric) {
+                        let word = out.text.rfind(char::is_whitespace).map_or(0, |at| at + 1);
+                        out.text.truncate(word);
+                    }
                     out.push(tok.spaced, "");
                     out.cut();
                 } else {
@@ -371,38 +400,39 @@ pub fn normalize(sql: &str) -> String {
     next_statement(&mut lexer, false).unwrap_or_default()
 }
 
-/// The text of a query that failed to parse, up to the first quote.
+/// The first statement of a query that failed to parse, up to the first quote.
 pub fn normalize_broken(sql: &str) -> String {
     let mut lexer = Lexer { sql, pos: 0 };
-    next_statement(&mut lexer, true).unwrap_or_default()
+    let mut text = next_statement(&mut lexer, true).unwrap_or_default();
+    if lexer.next().is_some() && !text.ends_with(CUT) {
+        text.push_str(CUT);
+    }
+    text
 }
 
-/// One text for each of the `count` statements in `sql`.
-pub fn normalize_all(sql: &str, count: usize) -> Vec<String> {
+/// One text for each of the first `max` statements in `sql` that end with a `;`.
+pub fn normalize_all(sql: &str, max: usize) -> Vec<String> {
     let mut lexer = Lexer { sql, pos: 0 };
-    let mut texts: Vec<String> = std::iter::from_fn(|| next_statement(&mut lexer, false))
-        .take(count.max(1))
-        .collect();
-    // Statements that are not separated by `;`.
-    if texts.len() < count {
-        let whole = texts.first().cloned().unwrap_or_default();
-        texts.resize(count, whole);
-    }
-    texts
+    std::iter::from_fn(|| next_statement(&mut lexer, false))
+        .take(max)
+        .collect()
 }
 
 /// SQL without its values, to keep in a log. Shortened if it is long.
 pub fn redact_sql(sql: &str) -> String {
+    const MAX_STATEMENTS: usize = 20;
     match kvist_sql::parse_sql(sql) {
-        Ok(stmts) => {
-            // More would not fit.
-            let texts = normalize_all(sql, stmts.len().min(20));
+        Ok(_) => {
+            let texts = normalize_all(sql, MAX_STATEMENTS + 1);
             let mut out = Out {
                 text: String::new(),
                 full: false,
             };
             for (i, text) in texts.iter().enumerate() {
                 out.push(false, if i > 0 { "; " } else { "" });
+                if i == MAX_STATEMENTS {
+                    out.cut();
+                }
                 out.push(false, text);
             }
             out.text
@@ -417,6 +447,10 @@ pub fn redact_message(sqlstate: &str, message: &str) -> String {
     if let Some(rest) = message.strip_prefix("cannot convert ") {
         let ty = rest.rsplit_once(" to ").map_or(CUT, |(_, ty)| ty);
         return format!("cannot convert ? to {ty}");
+    }
+    // What follows is the client's own text.
+    if message.starts_with(COPY_FAILED) {
+        return COPY_FAILED.to_string();
     }
     let mut text = match &sqlstate[..sqlstate.len().min(2)] {
         // Bad input (`invalid input syntax for type integer: "abc"`), and syntax errors, which
@@ -532,6 +566,12 @@ mod tests {
             ),
             ("SET app.token = hunter2, x", "SET app.token = ?"),
             ("SET LOCAL app.token TO hunter2", "SET LOCAL app.token TO ?"),
+            ("SET app.token hunter2", "SET app.token ?"),
+            ("SET SESSION token 'hunter2'", "SET SESSION token ?"),
+            (
+                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            ),
             (
                 "ALTER ROLE app SET app.token = hunter2",
                 "ALTER ROLE app SET app.token = ?",
@@ -557,6 +597,7 @@ mod tests {
             "SELECT $tag$ hunter2",
             "ALTER USER a PASSWORD hunter2 oops",
             "SELECT \"hunter2",
+            "SELECT 1 WHERE pw=hunter2'",
             "SELECT 'hunter2",
         ] {
             let text = normalize_broken(sql);
@@ -564,6 +605,7 @@ mod tests {
             assert!(text.ends_with(CUT), "{text}");
         }
         assert_eq!(normalize_broken("SELEC 1 FROM t"), "SELEC ? FROM t");
+        assert_eq!(normalize_broken("SELEC 1; DROP TABLE t"), "SELEC ?…");
         assert!(!normalize("SELECT 'hunter2").contains("hunter2"));
     }
 
@@ -573,19 +615,21 @@ mod tests {
             normalize_all("BEGIN; SELECT ';' ;; COMMIT", 3),
             ["BEGIN", "SELECT ?", "COMMIT"]
         );
-        assert_eq!(
-            normalize_all("SELECT 1 SELECT 2", 2),
-            ["SELECT ? SELECT ?"; 2]
-        );
-        assert_eq!(normalize_all("", 1), [""]);
+        assert_eq!(normalize_all("SELECT 1 SELECT 2", 2), ["SELECT ? SELECT ?"]);
+        assert!(normalize_all("", 1).is_empty());
     }
 
     #[test]
-    fn redacted_sql_can_be_redacted_again() {
-        let sql = "UPDATE t SET a = 'hunter2' WHERE b = 1; SET app.token = 'hunter2'";
+    fn redacted_scripts_say_if_something_is_missing() {
+        let sql = "UPDATE \"t\" SET a = 'hunter2' WHERE b = 1; SET app.token = 'hunter2'";
         let text = redact_sql(sql);
-        assert_eq!(text, "UPDATE t SET a = ? WHERE b = ?; SET app.token = ?");
-        assert!(redact_sql(&text).starts_with("UPDATE t SET a = ? WHERE b = ?"));
+        assert_eq!(
+            text,
+            "UPDATE \"t\" SET a = ? WHERE b = ?; SET app.token = ?"
+        );
+        let hidden = format!("{}DROP TABLE t", "SELECT 1;".repeat(20));
+        assert!(redact_sql(&hidden).ends_with("SELECT ?; …"));
+        assert!(!redact_sql(&"SELECT 1;".repeat(20)).contains(CUT));
         // Text that was cut off inside of a string.
         assert!(!redact_sql("UPDATE t SET a = 'hunter2").contains("hunter2"));
     }
@@ -638,6 +682,11 @@ mod tests {
                 "22P02",
                 "cannot convert a to b to integer",
                 "cannot convert ? to integer",
+            ),
+            (
+                "57014",
+                "COPY from stdin failed: parsing \"pw\"",
+                "COPY from stdin failed",
             ),
             ("0A000", "no support for 'pw'", "no support for \"?\""),
         ] {

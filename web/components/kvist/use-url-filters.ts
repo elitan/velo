@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { navigate, useSearchParams } from "northstack";
 
 export const PAGE_SIZE = 50;
@@ -30,18 +30,28 @@ export function useUrlSearch(delayMs = 200) {
   const { params, set } = useUrlFilters();
   const inUrl = params.get("q") ?? "";
   const [text, setText] = useState(inUrl);
-  const [seen, setSeen] = useState(inUrl);
-  // Changed from outside, for example by "Clear filters".
-  if (inUrl !== seen) {
-    setSeen(inUrl);
-    if (inUrl !== text.trim()) setText(inUrl);
-  }
+  // What this box last put into the URL. The page follows later, once the new rows are there.
+  const sent = useRef(inUrl);
+
+  useEffect(
+    function followUrl() {
+      const now = new URLSearchParams(location.search).get("q") ?? "";
+      if (now === sent.current) return;
+      // Changed from outside, for example by "Clear filters".
+      sent.current = now;
+      setText(now);
+    },
+    [inUrl],
+  );
 
   useEffect(
     function settle() {
       const query = text.trim();
-      if (query === inUrl) return;
-      const timer = setTimeout(() => set({ q: query }), delayMs);
+      if (query === sent.current) return;
+      const timer = setTimeout(() => {
+        sent.current = query;
+        set({ q: query });
+      }, delayMs);
       return () => clearTimeout(timer);
     },
     [text],

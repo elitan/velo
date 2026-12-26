@@ -114,24 +114,27 @@ pub async fn create(ctx: Ctx<AppState>, input: CreateApiKeyInput) -> RpcResult<C
 pub async fn revoke(ctx: Ctx<AppState>, input: RevokeApiKeyInput) -> RpcResult<RevokeApiKeyOutput> {
     let actor = require_auth(&ctx).await?;
     let now = Utc::now();
-    let revoked = sqlx::query!(
-        r#"UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL"#,
+    let key = sqlx::query!(
+        r#"UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL
+           RETURNING name AS "name!", key_prefix AS "key_prefix!", project_id AS "project_id: Uuid""#,
         now,
         input.id
     )
-    .execute(&ctx.state.db)
-    .await?
-    .rows_affected()
-        > 0;
+    .fetch_optional(&ctx.state.db)
+    .await?;
+    let revoked = key.is_some();
 
-    if revoked {
+    if let Some(key) = key {
         audit(
             &ctx.state,
-            AuditScope::default(),
+            AuditScope {
+                project_id: key.project_id,
+                branch_id: None,
+            },
             &actor,
             "api_keys.revoke",
-            &input.id.to_string(),
-            None,
+            &key.name,
+            Some(&key.key_prefix),
         )
         .await;
     }

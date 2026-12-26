@@ -1271,6 +1271,7 @@ version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "futures-util",
  "hmac 0.12.1",
  "kvist-sql",
  "kvist-store",
