@@ -159,10 +159,6 @@ async fn changes(srv: &Server, main: &Target, dev: &Target) -> Vec<(&'static str
         ("branches.reset", json!({ "id": dev.id })),
         ("branches.delete", json!({ "id": dev.id })),
         (
-            "branches.merge",
-            json!({ "sourceBranchId": main.id, "targetBranchId": dev.id, "strategy": "source" }),
-        ),
-        (
             "snapshots.rollback",
             json!({ "branchId": dev.id, "snapshotId": snapshot }),
         ),
@@ -515,10 +511,6 @@ async fn protected_branches_are_only_overwritten_on_purpose() {
     protect(true).await;
 
     for target in [&main, &kept] {
-        let merge = json!({ "sourceBranchId": dev.id, "targetBranchId": target.id });
-        let e = srv.error("branches.merge", merge.clone()).await;
-        assert!(e.starts_with("Forbidden") && e.contains("protected"), "{e}");
-        assert_eq!(count(&target.connect().await, "t").await, 1);
         let rollback = json!({ "snapshotId": snap, "branchId": target.id });
         assert!(srv.try_call("snapshots.rollback", rollback).await.is_err());
         let gone = srv.try_call("branches.delete", json!({ "id": target.id }));
@@ -526,19 +518,9 @@ async fn protected_branches_are_only_overwritten_on_purpose() {
         let sql = json!({ "branchId": target.id, "sql": "DELETE FROM t" });
         let e = srv.error("explorer.runSql", sql).await;
         assert!(e.starts_with("Forbidden"), "{e}");
+        assert_eq!(count(&target.connect().await, "t").await, 1);
     }
     assert!(srv.try_call("branches.reset", id.clone()).await.is_err());
-
-    // A strategy with a typo must not silently mean another one.
-    let mut merge = json!({
-        "sourceBranchId": dev.id, "targetBranchId": kept.id,
-        "confirmProtectedWrite": true, "strategy": "sourc",
-    });
-    let e = srv.error("branches.merge", merge.clone()).await;
-    assert!(e.starts_with("BadRequest"), "{e}");
-    merge["strategy"] = json!("abort");
-    srv.call("branches.merge", merge).await;
-    assert_eq!(count(&kept.connect().await, "t").await, 2);
 
     // Expired, but protected.
     let past = chrono::Utc::now() - chrono::Duration::hours(1);
@@ -665,7 +647,7 @@ async fn chaos_does_not_touch_the_parent_or_siblings() {
                         continue;
                     };
                     let id = json!({ "id": b.id });
-                    let result = match rng.below(11) {
+                    let result = match rng.below(10) {
                         0 => srv.try_branch(&main, &name).await.map(|b| mine.push(b)),
                         1 => srv.try_branch(&b, &name).await.map(|b| mine.push(b)),
                         2 => srv.try_call("branches.delete", id).await.map(|_| {
@@ -683,18 +665,6 @@ async fn chaos_does_not_touch_the_parent_or_siblings() {
                             })
                         }
                         8 => {
-                            let to = &mine[rng.below(mine.len() as u64) as usize];
-                            let input = json!({
-                                "sourceBranchId": b.id, "targetBranchId": to.id,
-                                "strategy": "source",
-                            });
-                            match srv.try_call("branches.merge", input).await {
-                                // Merging into itself.
-                                Err(e) if e.code == ErrorCode::BadRequest => Ok(()),
-                                other => other.map(drop),
-                            }
-                        }
-                        9 => {
                             let input = json!({ "branchId": b.id });
                             srv.try_call("snapshots.create", input).await.map(drop)
                         }
@@ -826,7 +796,7 @@ async fn v(client: &tokio_postgres::Client) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn merges_resets_and_rollbacks_at_the_edges() {
+async fn resets_and_rollbacks_at_the_edges() {
     let srv = Server::start().await;
     let main = srv.project("Alpha").await;
     let on_main = main.connect().await;
@@ -836,22 +806,6 @@ async fn merges_resets_and_rollbacks_at_the_edges() {
         .unwrap();
     let dev = srv.branch(&main, "dev").await;
     let child = srv.branch(&dev, "child").await;
-    let merge = |from: &Target, to: &Target, strategy: &str| {
-        let input = json!({
-            "sourceBranchId": from.id, "targetBranchId": to.id,
-            "strategy": strategy, "confirmProtectedWrite": true,
-        });
-        srv.try_call("branches.merge", input)
-    };
-
-    // Nothing to merge, twice.
-    for _ in 0..2 {
-        let out = merge(&dev, &main, "abort").await.unwrap();
-        assert_eq!(out["applied"], 0);
-    }
-    assert!(merge(&dev, &dev, "abort").await.is_err());
-
-    // The same column with two types, and the same row with two values.
     let on_dev = dev.connect().await;
     on_dev
         .batch_execute("ALTER TABLE t ADD COLUMN n INT; UPDATE t SET v = 'dev'")
@@ -861,9 +815,6 @@ async fn merges_resets_and_rollbacks_at_the_edges() {
         .batch_execute("ALTER TABLE t ADD COLUMN n TEXT; UPDATE t SET v = 'main'")
         .await
         .unwrap();
-    let e = merge(&dev, &main, "abort").await.unwrap_err();
-    assert_eq!(e.code, ErrorCode::Conflict, "{e:?}");
-    assert_eq!(v(&on_main).await, "main", "a failed merge changes nothing");
 
     // A reset with a child: the child keeps its data, also after its parent changed again.
     let snap = srv
@@ -877,8 +828,7 @@ async fn merges_resets_and_rollbacks_at_the_edges() {
         .batch_execute("INSERT INTO t VALUES (2, 'child')")
         .await
         .unwrap();
-    merge(&child, &dev, "abort").await.unwrap();
-    assert_eq!(count(&dev.connect().await, "t").await, 2);
+    assert_eq!(count(&dev.connect().await, "t").await, 1);
 
     // Back to a snapshot after the table was dropped.
     let on_dev = dev.connect().await;
@@ -893,5 +843,5 @@ async fn merges_resets_and_rollbacks_at_the_edges() {
     assert!(on_dev.simple_query("SELECT * FROM other").await.is_err());
     assert_eq!(count(&on_child, "t").await, 2);
     assert_eq!(v(&on_main).await, "main");
-    srv.settle("the merges").await;
+    srv.settle("the resets").await;
 }

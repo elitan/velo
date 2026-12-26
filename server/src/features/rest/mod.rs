@@ -12,7 +12,6 @@ use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Json};
 use axum::routing::{MethodRouter, any, delete, get, patch, post};
 use chrono::{DateTime, Utc};
-use kvist_db::admin::OnConflict;
 use kvist_db::{MAX_LOG_ENTRIES, is_mutating_sql};
 use northstack::{ErrorCode, RpcError};
 use serde::{Deserialize, Deserializer};
@@ -27,9 +26,9 @@ use crate::AppState;
 use crate::db::{ApiKeyRole, Branch, BranchCloneStrategy, Project, ProjectWalLevel, Snapshot};
 use crate::features::branches::types::{BranchView, CreateBranchInput};
 use crate::features::branches::{
-    BranchPatch, Merge, branch_slug, create_branch_inner, data_diff_inner, delete_branch_inner,
-    expiry_from_ttl_hours, get_branch_inner, list_branches_inner, merge_branch_inner,
-    reset_branch_inner, rotate_branch_password_inner, update_branch_inner,
+    BranchPatch, branch_slug, create_branch_inner, data_diff_inner, delete_branch_inner,
+    expiry_from_ttl_hours, get_branch_inner, list_branches_inner, reset_branch_inner,
+    rotate_branch_password_inner, update_branch_inner,
 };
 use crate::features::explorer::run_sql_inner;
 use crate::features::explorer::types::RunSqlInput;
@@ -64,7 +63,7 @@ fn routes() -> Vec<Route> {
         ),
     ];
     for base in ["/branches/{slug}", "/projects/{slug}/branches/{branch}"] {
-        let on_branch: [(&'static str, &str, MethodRouter<AppState>); 15] = [
+        let on_branch: [(&'static str, &str, MethodRouter<AppState>); 14] = [
             ("get", "", get(get_branch)),
             ("patch", "", patch(update_branch)),
             ("delete", "", delete(delete_branch)),
@@ -75,7 +74,6 @@ fn routes() -> Vec<Route> {
             ("post", "/snapshots", post(create_snapshot)),
             ("get", "/schema-diff", get(get_schema_diff)),
             ("get", "/data-diff", get(get_data_diff)),
-            ("post", "/merge", post(merge_branch)),
             ("post", "/query", post(run_query)),
             ("get", "/metrics", get(get_metrics)),
             ("get", "/logs", get(get_logs)),
@@ -503,7 +501,7 @@ async fn reset_branch(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Snapshots, diff, merge and SQL
+// Snapshots, diff and SQL
 // ---------------------------------------------------------------------------------------------
 
 async fn list_snapshots(
@@ -595,50 +593,6 @@ async fn get_data_diff(
     let (project, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
     let base = diff_base(&state, &caller, &project, &branch, query.base.as_deref()).await?;
     Ok(Json(data_diff_inner(&state, &branch, &base)?).into_response())
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RestMerge {
-    target: Option<String>,
-    #[serde(default)]
-    strategy: OnConflict,
-    #[serde(default)]
-    confirm_protected_write: bool,
-}
-
-async fn merge_branch(
-    State(state): State<AppState>,
-    Caller(caller): Caller,
-    path: BranchPath,
-    body: Option<ApiJson<RestMerge>>,
-) -> RestResult {
-    let body = body.map(|ApiJson(b)| b).unwrap_or_default();
-    let (project, source) = path.load(&state, &caller, ApiKeyRole::Write).await?;
-    let target = match &body.target {
-        Some(slug) => {
-            let target = BranchPath {
-                project: Some(project.slug.clone()),
-                branch: slug.clone(),
-            };
-            target.load(&state, &caller, ApiKeyRole::Write).await?.1
-        }
-        None => load_parent(&state, &caller, &source)
-            .await?
-            .ok_or_else(|| {
-                RestError::bad_request("the root branch has no parent: give a 'target'")
-            })?,
-    };
-    // `load_parent` only checked that the target may be read.
-    caller.require_branch(target.project_id, &target.slug, ApiKeyRole::Write)?;
-    let merge = Merge {
-        source: source.id,
-        target: target.id,
-        on_conflict: body.strategy,
-        confirm_protected_write: body.confirm_protected_write,
-    };
-    let out = merge_branch_inner(&state, merge, &caller.actor).await?;
-    Ok(Json(out).into_response())
 }
 
 #[derive(Deserialize)]

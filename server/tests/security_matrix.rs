@@ -228,7 +228,7 @@ async fn endpoints(srv: &Server, project: &str, branch: &str) -> Vec<(String, St
             out.push((method.to_uppercase(), path.clone()));
         }
     }
-    assert!(out.len() > 40);
+    assert!(out.len() > 35);
     out
 }
 
@@ -484,10 +484,6 @@ async fn snapshots_and_backups_of_other_projects_are_out_of_reach() {
         (
             "branches.create",
             json!({ "projectId": beta.project_id, "name": "x", "parentBranchId": dev.id }),
-        ),
-        (
-            "branches.merge",
-            json!({ "sourceBranchId": dev.id, "targetBranchId": beta.id }),
         ),
         (
             "branches.dataDiff",

@@ -10,7 +10,7 @@ import {
 } from "@/lib/commit-refetch";
 import { settle, type Settled } from "@/lib/settle";
 
-/** KvistDB records every write as a commit. Row diffs, merges and live queries need that. */
+/** KvistDB records every write as a commit. Row diffs and live queries need that. */
 export function useIsNativeEngine(): boolean {
   return api.system.overview.useQuery(null).storageDriver.startsWith("kvistdb");
 }

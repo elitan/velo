@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type { DataDiffRowView, MergeConflictView } from "northstack";
-import { conflictFields, conflictKey, groupByTable } from "./data-diff";
+import type { DataDiffRowView } from "northstack";
+import { groupByTable } from "./data-diff";
 
 function row(change: string, before: unknown, after: unknown, tableName = "t"): DataDiffRowView {
   const text = (v: unknown) => (v === null || typeof v === "string" ? v : JSON.stringify(v));
@@ -81,26 +81,5 @@ describe("groupByTable", () => {
     ]);
     expect(only([schema("ADDED", null, "t()")])).toMatchObject({ table: "added", columns: [] });
     expect(groupByTable([])).toEqual([]);
-  });
-});
-
-describe("conflicts", () => {
-  const conflict = (base: string | null, target: string | null, source: string | null) =>
-    ({ keyDesc: "t/1", baseValue: base, targetValue: target, sourceValue: source }) as MergeConflictView;
-
-  test("show the fields the two sides disagree on", () => {
-    const both = conflict('{"id":1,"n":1,"d":{"x":1}}', '{"id":1,"n":2,"d":{"x":1}}', '{"id":1,"n":3,"d":{"x":"1"}}');
-    expect(conflictFields(both)).toEqual([
-      { name: "n", base: "1", target: "2", source: "3" },
-      { name: "d", base: '{"x":1}', target: '{"x":1}', source: '{"x":"1"}' },
-    ]);
-    expect(conflictKey(both)).toBe("id 1");
-  });
-
-  test("fall back when a side deleted the row", () => {
-    const deleted = conflict('{"id":1}', null, '{"id":1,"n":3}');
-    expect(conflictFields(deleted)).toBeNull();
-    expect(conflictKey(deleted)).toBe("id 1");
-    expect(conflictKey(conflict(null, null, "?"))).toBe("t/1");
   });
 });

@@ -52,7 +52,7 @@ export function ApiKeysSection() {
 
 const ROLES: Record<ApiKeyRole, { label: string; about: string }> = {
   read: { label: "Read", about: "See branches and run SQL that only reads" },
-  write: { label: "Write", about: "Also create, change, merge and delete branches" },
+  write: { label: "Write", about: "Also create, change and delete branches" },
   admin: { label: "Admin", about: "Also change branch protection and delete projects" },
 };
 

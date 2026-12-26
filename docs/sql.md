@@ -49,7 +49,7 @@ CREATE TABLE orders (
 );
 ```
 
-A value is not handed out again after a rollback or a crash. A branch continues from where its parent was, so both can hand out the same values. After a merge, the sequence goes on after the values of both.
+A value is not handed out again after a rollback or a crash. A branch continues from where its parent was, so both can hand out the same values.
 
 ## Import and export
 

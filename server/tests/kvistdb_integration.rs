@@ -12,7 +12,7 @@ use serde_json::json;
 use server::db::BranchEventType;
 use server::features::backups::types::RecoveryOutput;
 use server::features::branches::types::{
-    CommitDagOutput, CreateBranchOutput, ListEventsOutput, MergeBranchOutput, ResetBranchOutput,
+    CommitDagOutput, CreateBranchOutput, ListEventsOutput, ResetBranchOutput,
 };
 use server::features::explorer::types::{ExplorerMetadataOutput, ExplorerRowsOutput, RunSqlOutput};
 use server::features::projects::types::CreateProjectOutput;
@@ -153,21 +153,7 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
     assert!(!diff.identical);
     assert!(diff.unified_diff.contains("branch_notes"));
 
-    // 7. 3-way merge records 2-parent merge commit in DAG + logs BranchEventType::Merged!
-    let merged: MergeBranchOutput = client
-        .call(
-            "branches.merge",
-            &json!({
-                "sourceBranchId": feat_id,
-                "targetBranchId": main_id,
-                "strategy": "source",
-                "confirmProtectedWrite": true
-            }),
-        )
-        .await
-        .unwrap();
-    assert!(merged.applied > 0);
-
+    // 7. Both branches are in the commit DAG, and creating one is an event
     let dag: CommitDagOutput = client
         .call(
             "branches.commitDag",
@@ -175,11 +161,12 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
         )
         .await
         .unwrap();
+    let heads: Vec<&str> = (dag.commits.iter())
+        .flat_map(|c| c.branch_heads.iter().map(String::as_str))
+        .collect();
     assert!(
-        dag.commits
-            .iter()
-            .any(|c| c.id == merged.new_commit && c.second_parent.is_some()),
-        "3-way merge commit must persist second_parent in Commit DAG"
+        heads.contains(&"main") && heads.contains(&"feat-kvistdb"),
+        "{heads:?}"
     );
 
     let events: ListEventsOutput = client
@@ -193,8 +180,7 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
         events
             .events
             .iter()
-            .any(|e| e.event_type == BranchEventType::Merged),
-        "3-way merge should log BranchEventType::Merged"
+            .any(|e| e.event_type == BranchEventType::Created && e.branch_slug == "feat-kvistdb")
     );
 
     // 8. Snapshot + mutate + atomic Rollback!
@@ -239,7 +225,7 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
         .unwrap();
     assert_eq!(restored.result.rows[0][0].as_deref(), Some("4"));
 
-    // 9. Instant Branch Reset back to `main` (which now has 4 rows post-merge!)
+    // 9. Instant Branch Reset back to `main`, which never got the row of the branch
     let _: ResetBranchOutput = client
         .call("branches.reset", &json!({ "id": feat_id }))
         .await
@@ -251,7 +237,7 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
         )
         .await
         .unwrap();
-    assert_eq!(after_reset.result.rows[0][0].as_deref(), Some("4"));
+    assert_eq!(after_reset.result.rows[0][0].as_deref(), Some("3"));
 
     // 10. Zero-replay PITR branch recovery!
     let pitr_out: RecoveryOutput = client
@@ -386,7 +372,7 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
         .await
         .unwrap();
     assert_eq!(bench.storage_driver, "kvistdb-native-cow");
-    assert_eq!(bench.steps.len(), 5);
+    assert_eq!(bench.steps.len(), 4);
 
     kvistdb.shutdown_all().await;
 }

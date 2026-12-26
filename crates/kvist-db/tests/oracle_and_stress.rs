@@ -1,6 +1,6 @@
 //! Comprehensive verification suite for KvistDB covering:
 //! 1. SQL correctness corpus (3-valued NULL logic, JOINs, CTEs, subqueries, windows, aggregates, UPSERT, SAVEPOINTs)
-//! 2. Multi-branch concurrent write/diff/3-way merge + zero-replay PITR isolation
+//! 2. Multi-branch concurrent writes + zero-replay PITR isolation
 //! 3. Vectorized analytical throughput benchmark (100,000 rows aggregated in ms)
 //! 4. Multi-modal branchable Relational + JSONB + BM25 FTS + HNSW Vectors + S3 Cold Recovery
 
@@ -9,8 +9,7 @@ use std::thread;
 use std::time::Instant;
 
 use kvist_db::{
-    KvistDb, LocalObjectStore, MergeStrategy, Session, Value, cold_recover_from_object_store,
-    push_to_object_store,
+    KvistDb, LocalObjectStore, Session, Value, cold_recover_from_object_store, push_to_object_store,
 };
 
 #[test]
@@ -106,7 +105,7 @@ fn sql_correctness_corpus() {
 }
 
 #[test]
-fn concurrent_multi_branch_isolation_and_merge() {
+fn concurrent_multi_branch_isolation() {
     let db = KvistDb::open_in_memory().unwrap();
     db.execute(
         "CREATE TABLE kv (k INT PRIMARY KEY, v TEXT);
@@ -142,20 +141,20 @@ fn concurrent_multi_branch_isolation_and_merge() {
     let m_cnt = db.execute("SELECT COUNT(*) FROM kv;").unwrap();
     assert_eq!(m_cnt[0].rows[0][0], Value::Int64(200));
 
-    // Merge all 8 agent branches cleanly into main with ZERO conflicts!
-    for agent in 0..8usize {
-        let rep = db
-            .merge_branch(
+    // Every branch has the shared rows and its own, but not those of the others.
+    for agent in 0..8i64 {
+        let base = agent * 1000 + 1000;
+        let counts = db
+            .execute_on(
                 &format!("agent-{agent}"),
-                "main",
-                MergeStrategy::AbortOnConflict,
+                &format!(
+                    "SELECT COUNT(*), COUNT(*) FILTER (WHERE k BETWEEN {base} AND {}) FROM kv;",
+                    base + 24
+                ),
             )
             .unwrap();
-        assert!(rep.conflicts.is_empty());
+        assert_eq!(counts[0].rows[0], [Value::Int64(225), Value::Int64(25)]);
     }
-
-    let final_cnt = db.execute("SELECT COUNT(*) FROM kv;").unwrap();
-    assert_eq!(final_cnt[0].rows[0][0], Value::Int64(200 + 8 * 25));
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::net::TcpListener as StdTcpListener;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use kvist_db::{KvistDb, MergeStrategy};
+use kvist_db::KvistDb;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_postgres::NoTls;
@@ -197,31 +197,20 @@ async fn main() {
         p_branch.map_or("N/A".into(), |v| format!("{v:7.2} ms"))
     );
 
-    // 5. Branch DIFF & 3-Way MERGE (unique to KvistDB!)
+    // 5. Branch DIFF (unique to KvistDB!)
     vdb.execute_on("feat-1", "UPDATE orders SET amount = 9999 WHERE id <= 25;")
         .unwrap();
     let t = Instant::now();
     let (diffs, stats) = vdb.diff_branches("main", "feat-1").unwrap();
     let v_diff_us = t.elapsed().as_secs_f64() * 1_000_000.0;
-    let t = Instant::now();
-    let mrep = vdb
-        .merge_branch("feat-1", "main", MergeStrategy::AbortOnConflict)
-        .unwrap();
-    let v_merge_ms = t.elapsed().as_secs_f64() * 1000.0;
     println!(
         "5. Branch DIFF (10k rows):    KvistDB = {:7.1} µs ({} diffs, {} subtrees skipped) | Postgres = N/A",
         v_diff_us,
         diffs.len(),
         stats.subtrees_skipped
     );
-    println!(
-        "6. 3-Way Branch MERGE:        KvistDB = {:7.2} ms ({} applied, {} conflicts) | Postgres = N/A",
-        v_merge_ms,
-        mrep.applied,
-        mrep.conflicts.len()
-    );
 
-    // 7. SIMD ARM NEON HNSW 1,000-Vector ANN Search + Recall@5!
+    // 6. SIMD ARM NEON HNSW 1,000-Vector ANN Search + Recall@5!
     vdb.execute(
         "CREATE TABLE vecs (id INT PRIMARY KEY, emb VECTOR(32));
          CREATE INDEX idx_vecs_hnsw ON vecs USING hnsw (emb);",
@@ -287,7 +276,7 @@ async fn main() {
     let top5: Vec<i64> = exact.iter().take(5).map(|(id, _)| *id as i64).collect();
     let hits = got_ids.iter().filter(|id| top5.contains(id)).count();
     println!(
-        "7. SIMD HNSW 1k x 32d ANN:    build = {:7.1} ms | top-5 query = {:5.2} ms | Recall@5 = {}/5 ({:.0}%)",
+        "6. SIMD HNSW 1k x 32d ANN:    build = {:7.1} ms | top-5 query = {:5.2} ms | Recall@5 = {}/5 ({:.0}%)",
         vload_ms,
         ann_ms,
         hits,

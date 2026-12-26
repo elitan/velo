@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
-use kvist_db::admin::OnConflict;
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use uuid::Uuid;
 
@@ -629,7 +628,7 @@ pub async fn update_branch_inner(
     actor: &str,
 ) -> RpcResult<BranchView> {
     let actor = actor.to_string();
-    // Waits for a reset or merge that started while the branch was not protected yet.
+    // Waits for a reset that started while the branch was not protected yet.
     change_branch(state, branch_id, move |state, branch| async move {
         update_branch_locked(&state, branch.id, patch, &actor).await
     })
@@ -1178,7 +1177,7 @@ fn diff_commits_inner(
     })
 }
 
-/// What `src` changed compared to `tgt`, and what merging it into `tgt` would conflict on.
+/// What `src` changed compared to `tgt`.
 pub fn data_diff_inner(state: &AppState, src: &Branch, tgt: &Branch) -> RpcResult<DataDiffOutput> {
     const MAX_ROWS: usize = 500;
     let t0 = std::time::Instant::now();
@@ -1188,10 +1187,6 @@ pub fn data_diff_inner(state: &AppState, src: &Branch, tgt: &Branch) -> RpcResul
     let rows = state
         .kvistdb
         .sql_data_diff(&pid, &tgt.slug, &src.slug)
-        .map_err(map_kvist_err)?;
-    let (schema_merges, column_merges, conflicts) = state
-        .kvistdb
-        .preview_sql_merge(&pid, &src.slug, &tgt.slug)
         .map_err(map_kvist_err)?;
     let duration_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
 
@@ -1214,120 +1209,5 @@ pub fn data_diff_inner(state: &AppState, src: &Branch, tgt: &Branch) -> RpcResul
                 new_value: r.new_value,
             })
             .collect(),
-        schema_merges: schema_merges as i64,
-        column_merges: column_merges as i64,
-        conflicts: conflicts.into_iter().map(Into::into).collect(),
-    })
-}
-
-pub async fn merge(ctx: Ctx<AppState>, input: MergeBranchInput) -> RpcResult<MergeBranchOutput> {
-    let actor = require_auth(&ctx).await?;
-    let on_conflict = match input.strategy.as_deref().unwrap_or("abort") {
-        "abort" => OnConflict::Abort,
-        "source" => OnConflict::Source,
-        "target" => OnConflict::Target,
-        other => {
-            return Err(RpcError::bad_request(format!(
-                "unknown strategy '{other}': use 'abort', 'source' or 'target'"
-            )));
-        }
-    };
-    let merge = Merge {
-        source: input.source_branch_id,
-        target: input.target_branch_id,
-        on_conflict,
-        confirm_protected_write: input.confirm_protected_write.unwrap_or(false),
-    };
-    merge_branch_inner(&ctx.state, merge, &actor).await
-}
-
-pub struct Merge {
-    pub source: Uuid,
-    pub target: Uuid,
-    pub on_conflict: OnConflict,
-    /// Needed to merge into a protected branch.
-    pub confirm_protected_write: bool,
-}
-
-pub async fn merge_branch_inner(
-    state: &AppState,
-    merge: Merge,
-    actor: &str,
-) -> RpcResult<MergeBranchOutput> {
-    let actor = actor.to_string();
-    change_branch(state, merge.target, move |state, target| async move {
-        merge_branch_locked(&state, merge, &target, &actor).await
-    })
-    .await
-}
-
-async fn merge_branch_locked(
-    state: &AppState,
-    merge: Merge,
-    tgt: &Branch,
-    actor: &str,
-) -> RpcResult<MergeBranchOutput> {
-    let src = &load_branch(state, merge.source, "source").await?;
-    ensure!(
-        src.project_id == tgt.project_id,
-        "branches must belong to the same project"
-    );
-    ensure!(src.id != tgt.id, "cannot merge a branch into itself");
-    if tgt.protected && !merge.confirm_protected_write {
-        return Err(RpcError::forbidden(format!(
-            "Branch '{}' is protected. Send \"confirmProtectedWrite\": true to merge into it.",
-            tgt.slug
-        )));
-    }
-
-    let t0 = std::time::Instant::now();
-    let rep = state
-        .kvistdb
-        .sql_merge(
-            &src.project_id.to_string(),
-            &src.slug,
-            &tgt.slug,
-            merge.on_conflict.into(),
-        )
-        .map_err(map_kvist_err)?;
-    let duration_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
-
-    let detail = format!(
-        "3-way merged '{}' into '{}' ({} changes, {} schema merges, {} column merges)",
-        src.slug, tgt.slug, rep.applied, rep.schema_merges, rep.column_merges
-    );
-    log_branch_event(
-        &state.db,
-        tgt.project_id,
-        Some(tgt.id),
-        &tgt.slug,
-        BranchEventType::Merged,
-        Some("kvistdb_3way_merge"),
-        Some(duration_ms),
-        Some(&detail),
-    )
-    .await;
-
-    audit(
-        state,
-        tgt,
-        actor,
-        "branches.merge",
-        &tgt.slug,
-        Some(&format!("from={}", src.slug)),
-    )
-    .await;
-
-    state
-        .realtime
-        .invalidate_many(["branches", "projects", "explorer", "system"]);
-
-    Ok(MergeBranchOutput {
-        new_commit: rep.new_commit as i64,
-        applied: rep.applied as i64,
-        schema_merges: rep.schema_merges as i64,
-        column_merges: rep.column_merges as i64,
-        conflicts: rep.conflicts.into_iter().map(Into::into).collect(),
-        duration_ms,
     })
 }

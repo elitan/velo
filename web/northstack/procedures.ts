@@ -62,8 +62,6 @@ import type { ListRolesOutput } from "./types/ListRolesOutput";
 import type { ListSnapshotsInput } from "./types/ListSnapshotsInput";
 import type { ListSnapshotsOutput } from "./types/ListSnapshotsOutput";
 import type { LoginInput } from "./types/LoginInput";
-import type { MergeBranchInput } from "./types/MergeBranchInput";
-import type { MergeBranchOutput } from "./types/MergeBranchOutput";
 import type { OrphanGcReport } from "./types/OrphanGcReport";
 import type { PinBackupInput } from "./types/PinBackupInput";
 import type { ProjectBackupInput } from "./types/ProjectBackupInput";
@@ -140,7 +138,6 @@ export type Procedures = {
   "branches.freeze": { kind: "mutation"; input: BranchIdInput; output: BranchView };
   "branches.get": { kind: "query"; input: BranchIdInput; output: BranchView };
   "branches.list": { kind: "query"; input: ListBranchesInput; output: ListBranchesOutput };
-  "branches.merge": { kind: "mutation"; input: MergeBranchInput; output: MergeBranchOutput };
   "branches.overview": { kind: "query"; input: null; output: BranchOverview };
   "branches.reset": { kind: "mutation"; input: BranchIdInput; output: ResetBranchOutput };
   "branches.rotatePassword": { kind: "mutation"; input: BranchIdInput; output: RotateBranchPasswordOutput };

@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kvist_db::cli::mcp::McpServer;
-use kvist_db::cli::{Backend, Branch, Diff, Merged};
-use kvist_db::{SchemaDiffResult, WireQueryResult, admin::OnConflict};
+use kvist_db::cli::{Backend, Branch, Diff};
+use kvist_db::{SchemaDiffResult, WireQueryResult};
 use serde_json::{Value, json};
 
 mod common;
@@ -466,7 +466,7 @@ fn mcp_reads_have_no_side_effects() {
                   CREATE VIEW w AS SELECT id FROM t WHERE id < (SELECT n + 5 FROM v)";
     query("dev", schema, false).unwrap();
     assert_eq!(query("dev", "SELECT n FROM v", false), Ok(json!([["1"]])));
-    srv.branch(&["merge", "dev"]);
+    srv.branch(&["reset", "main", "--from", "dev"]);
 
     for (branch, read_only) in [("main", false), ("main", true), ("dev", true)] {
         let last = |rows: Result<Value, String>| rows.unwrap()[0][0].clone();
@@ -587,9 +587,6 @@ impl Backend for Fake {
     }
     fn schema_diff(&self, _: &str, _: Option<&str>) -> Result<SchemaDiffResult, String> {
         Err("no\nschema \"here\"".into())
-    }
-    fn merge(&self, _: &str, _: Option<&str>, _: OnConflict, _: bool) -> Result<Merged, String> {
-        Err("not needed".into())
     }
     fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, String> {
         if name == "main" {

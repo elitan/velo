@@ -8,11 +8,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use kvist_db::{KvistDb, KvistDbManager, LocalObjectStore, MergeStrategy, StoreConfig};
+use kvist_db::{KvistDb, KvistDbManager, LocalObjectStore, StoreConfig};
 use kvist_sql::Session;
 use kvist_sql::catalog::encode_row_key;
 use kvist_sql::numeric::PgNumeric;
-use kvist_sql::sql_three_way_merge;
 use kvist_sql::types::{Value, encode_row};
 use kvist_store::{KvistStore, PAGE_SIZE, SimClock, SimIo, WriteBatch};
 use rand::prelude::*;
@@ -152,11 +151,10 @@ fn a_database_of_the_first_release_upgrades() {
         &[(users, ""), ("SELECT count(*) FROM keyless", "3")],
     );
 
-    // Migrate two branches in different ways, and merge them.
-    db.create_branch("feature", "main").unwrap();
+    // Migrate it.
     check(
         &db,
-        "feature",
+        "main",
         &[
             ("ALTER TABLE users ADD COLUMN tag TEXT DEFAULT 't'", ""),
             ("ALTER TABLE users ALTER COLUMN age TYPE BIGINT", ""),
@@ -183,10 +181,6 @@ fn a_database_of_the_first_release_upgrades() {
             ("SELECT count(*) FROM orders", "1"),
         ],
     );
-    let report = db
-        .merge_branch("feature", "main", MergeStrategy::AbortOnConflict)
-        .unwrap();
-    assert_eq!(report.conflicts.len(), 0);
 
     let migrated: &[(&str, &str)] = &[
         (
@@ -496,8 +490,8 @@ fn a_new_index_does_not_have_the_entries_of_an_old_one() {
     );
 }
 
-/// A merge only copied keys if no row had changed on both sides. So rows of one side could miss the
-/// new columns of the other.
+/// Branches could be merged once. A merge only copied keys if no row had changed on both sides, so
+/// rows of one side could miss the new columns of the other.
 #[test]
 fn rows_without_the_last_columns_have_nulls_there() {
     let (_dir, db) = old_database();
@@ -521,11 +515,9 @@ fn rows_without_the_last_columns_have_nulls_there() {
     );
     check(
         &db,
-        "dev",
+        "main",
         &[("ALTER TABLE merged ADD COLUMN y INT DEFAULT 1", "")],
     );
-    db.merge_branch("dev", "main", MergeStrategy::SourceWins)
-        .unwrap();
     check(&db, "main", &[(rows, "1|a|7|1 2|B|NULL|1 3|c|NULL|1")]);
 
     // More values than columns are of another table.
@@ -650,18 +642,6 @@ fn timestamps_of_later_versions_have_no_time_zone_either() {
         &db,
         "main",
         &[("SELECT at, ats, tz FROM t WHERE id = 1", &all)],
-    );
-
-    // A column of the same row may change on each side.
-    db.create_branch("dev", "main").unwrap();
-    check(&db, "dev", &[("UPDATE t SET tz = NULL", "")]);
-    check(&db, "main", &[("UPDATE t SET ats = NULL", "")]);
-    db.merge_branch("dev", "main", MergeStrategy::AbortOnConflict)
-        .unwrap();
-    check(
-        &db,
-        "main",
-        &[("SELECT at, ats, tz FROM t", &format!("{time}|NULL|NULL"))],
     );
 }
 
@@ -974,14 +954,11 @@ fn use_long_conditions(terms: usize) {
     );
     let refused = on(&db, "main", "INSERT INTO t VALUES (100000)");
     assert!(refused.contains("check constraint"), "{refused}");
-    db.create_branch("dev", "main").unwrap();
-    check(&db, "dev", &[("ALTER TABLE t ADD COLUMN x INT", "")]);
-    db.merge_branch("dev", "main", MergeStrategy::AbortOnConflict)
-        .unwrap();
     check(
         &db,
         "main",
         &[
+            ("ALTER TABLE t ADD COLUMN x INT", ""),
             ("SELECT k, x FROM t", "1|NULL"),
             ("DROP TABLE t CASCADE", ""),
         ],
@@ -1024,13 +1001,6 @@ fn damaged_catalogs_and_rows_are_errors() {
         "ALTER TABLE users ADD COLUMN z INT DEFAULT 3",
         "DROP TABLE prices",
     ];
-    let changes = [
-        "UPDATE users SET bio = 'new'",
-        "UPDATE orders SET due = NULL WHERE id < 3",
-        "UPDATE types SET bo = false",
-        "ALTER TABLE multi ADD COLUMN d INT DEFAULT 1",
-        "ALTER TABLE cut ADD COLUMN d INT DEFAULT 1",
-    ];
     let mut failed = 0;
     let seeds = std::env::var("KVIST_FUZZ_SEEDS").map_or(60, |n| n.parse().unwrap());
     for seed in 0..seeds {
@@ -1064,14 +1034,6 @@ fn damaged_catalogs_and_rows_are_errors() {
         for sql in statements {
             failed += usize::from(!run("damaged", sql));
         }
-        // Merge it with a branch that changed rows and tables too.
-        store.create_branch("changed", "main").unwrap();
-        for sql in changes {
-            assert!(run("changed", sql), "{sql}");
-        }
-        let merged = sql_three_way_merge(&store, "damaged", "changed", MergeStrategy::TargetWins);
-        failed += usize::from(merged.is_err());
-        store.delete_branch("changed").unwrap();
         store.delete_branch("damaged").unwrap();
         assert!(content().unwrap() == all, "seed {seed}");
         assert!(run("main", statements[0]), "seed {seed}");

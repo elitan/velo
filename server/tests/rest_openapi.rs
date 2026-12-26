@@ -328,7 +328,7 @@ async fn branch_lifecycle_through_both_url_forms() {
     let ttl = Some(json!({ "ttlHours": 1 }));
     s.call("PATCH", main, k, ttl, BAD_REQUEST).await;
 
-    // Diff and merge.
+    // Diff.
     let change = "INSERT INTO t VALUES (2, 'two'); ALTER TABLE t ADD COLUMN w INT";
     s.call("POST", &format!("{nested}/query"), k, sql(change), OK)
         .await;
@@ -359,35 +359,6 @@ async fn branch_lifecycle_through_both_url_forms() {
         .call("GET", "/branches/dev-1/schema-diff", k, None, OK)
         .await;
     assert_eq!(diff["identical"], false);
-
-    let protect = |on: bool| s.call("PATCH", main, k, Some(json!({ "protected": on })), OK);
-    protect(true).await;
-    let merge = format!("{nested}/merge");
-    s.call("POST", &merge, k, None, FORBIDDEN).await;
-    let confirm = Some(json!({ "confirmProtectedWrite": true }));
-    s.call("POST", &merge, k, confirm, OK).await;
-    protect(false).await;
-    let count = "SELECT count(*) FROM t";
-    let got = s
-        .call("POST", &format!("{main}/query"), k, sql(count), OK)
-        .await;
-    assert_eq!(got["result"]["rows"], json!([["2"]]));
-
-    // A row changed on both sides.
-    for (path, value) in [(main, "main"), (nested, "dev")] {
-        let update = format!("UPDATE t SET v = '{value}' WHERE id = 1");
-        s.call("POST", &format!("{path}/query"), k, sql(&update), OK)
-            .await;
-    }
-    let diff = s
-        .call("GET", &format!("{nested}/data-diff"), k, None, OK)
-        .await;
-    assert_eq!(diff["conflicts"].as_array().unwrap().len(), 1);
-    s.call("POST", &merge, k, None, CONFLICT).await;
-    let theirs = Some(json!({ "target": "main", "strategy": "source" }));
-    s.call("POST", &merge, k, theirs, OK).await;
-    s.call("POST", &format!("{main}/merge"), k, None, BAD_REQUEST)
-        .await;
 
     s.call("POST", &format!("{nested}/reset"), k, None, OK)
         .await;
@@ -517,7 +488,6 @@ async fn roles_limit_what_a_key_can_do() {
         ("POST", "/rotate-password", None),
         ("POST", "/reset", None),
         ("POST", "/snapshots", None),
-        ("POST", "/merge", None),
         ("PATCH", "", Some(json!({ "ttlHours": 1 }))),
         ("DELETE", "", None),
         ("POST", "/query", sql("CREATE TABLE x (id INT)")),
@@ -698,7 +668,6 @@ async fn branch_prefix_is_enforced() {
             ("POST", "/snapshots", None),
             ("GET", "/schema-diff", None),
             ("GET", "/data-diff", None),
-            ("POST", "/merge", None),
             ("POST", "/query", sql("SELECT 1")),
             ("GET", "/metrics", None),
             ("GET", "/logs", None),
@@ -710,7 +679,7 @@ async fn branch_prefix_is_enforced() {
         }
     }
 
-    // Reading from main is allowed, writing to it by a merge is not.
+    // Reading from main is allowed.
     let one = "/branches/agent-1";
     s.call("GET", &format!("{one}/data-diff"), k, None, OK)
         .await;
@@ -721,21 +690,6 @@ async fn branch_prefix_is_enforced() {
             s.call("GET", &path, k, None, FORBIDDEN).await;
         }
     }
-    let merge = format!("{one}/merge");
-    s.call("POST", &merge, k, None, FORBIDDEN).await;
-    for (target, status) in [("main", FORBIDDEN), ("other", FORBIDDEN), ("agent-2", OK)] {
-        let body = Some(json!({ "target": target }));
-        s.call("POST", &merge, k, body, status).await;
-    }
-
-    // A body that would be ignored must not end up as a merge into the parent.
-    let request = Request::post(format!("/api/v1{merge}"))
-        .header("authorization", format!("Bearer {k}"))
-        .body(Body::from(r#"{"target":"agent-2"}"#))
-        .unwrap();
-    let response = s.router.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-
     // A child of a branch outside the scope can not be reset or compared to it by default, and does
     // not tell its name.
     let child = json!({ "name": "agent-child", "parent": "other" });

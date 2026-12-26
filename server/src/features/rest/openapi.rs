@@ -172,14 +172,6 @@ fn schemas() -> Value {
             ("oldValue", "string?"),
             ("newValue", "string?"),
         ]),
-        "MergeConflict": object(&[
-            ("kind", "string"),
-            ("tableName", "string"),
-            ("keyDesc", "string"),
-            ("baseValue", "string?"),
-            ("targetValue", "string?"),
-            ("sourceValue", "string?"),
-        ]),
         "DataDiff": object(&[
             ("available", "bool"),
             ("sourceSlug", "string"),
@@ -189,17 +181,6 @@ fn schemas() -> Value {
             ("durationMs", "number"),
             ("rows", "DataDiffRow[]"),
             ("truncated", "bool"),
-            ("schemaMerges", "int"),
-            ("columnMerges", "int"),
-            ("conflicts", "MergeConflict[]"),
-        ]),
-        "MergeResult": object(&[
-            ("newCommit", "int"),
-            ("applied", "int"),
-            ("schemaMerges", "int"),
-            ("columnMerges", "int"),
-            ("conflicts", "MergeConflict[]"),
-            ("durationMs", "number"),
         ]),
         "QueryResult": object(&[
             ("columns", "string[]"),
@@ -316,11 +297,6 @@ fn schemas() -> Value {
             ("protected", ty("bool?"), "Refuse to reset or delete the branch. Needs the `admin` role."),
         ]),
         "CreateSnapshot": body(&[("name", ty("string?"), "Default: the current time.")]),
-        "Merge": body(&[
-            ("target", ty("string?"), "Branch to merge into. Default: the parent."),
-            ("strategy", one_of(&["abort", "source", "target"]), "What to do with rows changed on both sides. `abort` (the default) answers 409 and changes nothing; the others keep that side."),
-            ("confirmProtectedWrite", ty("bool"), "Must be true if the target is protected."),
-        ]),
         "Query": body(&[
             ("sql*", ty("string"), "One or more SQL statements."),
             ("database", ty("string?"), "Default: the project's default database."),
@@ -583,6 +559,8 @@ pub fn spec() -> Value {
         .created()
         .errors(&[409]),
     ];
+    // One endpoint per line or two.
+    #[rustfmt::skip]
     let on_branch = [
         Op::new("get", "", "getBranch", "Get a branch", "read", branch()),
         Op::new("patch", "", "updateBranch", "Change when a branch expires, or its protection", "write", branch())
@@ -602,10 +580,8 @@ pub fn spec() -> Value {
             .optional_body("CreateSnapshot").created(),
         Op::new("get", "/schema-diff", "getSchemaDiff", "Compare the schema of a branch with another branch", "read", ty("SchemaDiff"))
             .query(&[BASE, ("database", "string", "Name to show in the result. The diff covers all databases.")]),
-        Op::new("get", "/data-diff", "getDataDiff", "List the rows a branch changed compared to another branch (at most 500), and what a merge would conflict on", "read", ty("DataDiff"))
+        Op::new("get", "/data-diff", "getDataDiff", "List the rows a branch changed compared to another branch (at most 500)", "read", ty("DataDiff"))
             .query(&[BASE]),
-        Op::new("post", "/merge", "mergeBranch", "Merge a branch into its parent or another branch", "write", ty("MergeResult"))
-            .optional_body("Merge").errors(&[409]),
         Op::new("post", "/query", "queryBranch", "Run SQL on a branch. The `read` role is enough for plain reads", "write", object(&[("result", "QueryResult")]))
             .body("Query"),
         Op::new("get", "/metrics", "getMetrics", "Get database statistics of a branch", "read", ty("Metrics")),

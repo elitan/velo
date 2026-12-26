@@ -41,7 +41,6 @@ export const api = {
     freeze: mutation("branches.freeze"),
     get: query("branches.get"),
     list: query("branches.list"),
-    merge: mutation("branches.merge"),
     overview: query("branches.overview"),
     reset: mutation("branches.reset"),
     rotatePassword: mutation("branches.rotatePassword"),

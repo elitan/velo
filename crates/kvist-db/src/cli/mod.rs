@@ -19,8 +19,7 @@ pub use exec::ExecOptions;
 pub use local::Local;
 pub use remote::Remote;
 
-use crate::admin::OnConflict;
-use crate::{SchemaDiffResult, SqlDiffRow, SqlMergeConflict, WireQueryResult};
+use crate::{SchemaDiffResult, SqlDiffRow, WireQueryResult};
 
 /// Which server to manage.
 #[derive(Clone)]
@@ -143,30 +142,6 @@ impl From<SqlDiffRow> for DiffRow {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Conflict {
-    pub kind: String,
-    pub table_name: String,
-    pub key_desc: String,
-    pub base_value: Option<String>,
-    pub target_value: Option<String>,
-    pub source_value: Option<String>,
-}
-
-impl From<SqlMergeConflict> for Conflict {
-    fn from(c: SqlMergeConflict) -> Self {
-        Self {
-            kind: c.kind,
-            table_name: c.table_name,
-            key_desc: c.key_desc,
-            base_value: c.base_value,
-            target_value: c.target_value,
-            source_value: c.source_value,
-        }
-    }
-}
-
 /// What `name` changed compared to `base`.
 #[derive(Debug, Clone, Serialize)]
 pub struct Diff {
@@ -175,22 +150,10 @@ pub struct Diff {
     pub rows: Vec<DiffRow>,
     /// There are more changes than `rows` lists.
     pub truncated: bool,
-    /// What merging `name` into `base` would conflict on.
-    pub conflicts: Vec<Conflict>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct Merged {
-    pub name: String,
-    pub into: String,
-    /// Number of changes.
-    pub applied: u64,
-    /// Conflicts that the chosen side won.
-    pub conflicts: Vec<Conflict>,
-}
-
-/// The operations that work the same on a local and a remote server. `None` for a branch to copy,
-/// compare with or merge into means the server's default: `main`, or the parent on a remote server.
+/// The operations that work the same on a local and a remote server. `None` for a branch to copy
+/// or compare with means the server's default: `main`, or the parent on a remote server.
 pub trait Backend: Send {
     /// The branch, or `None` if it does not exist.
     fn find(&self, name: &str) -> Result<Option<Branch>, String>;
@@ -211,13 +174,6 @@ pub trait Backend: Send {
     fn delete(&self, name: &str, id: Option<&str>) -> Result<(), String>;
     fn diff(&self, name: &str, base: Option<&str>) -> Result<Diff, String>;
     fn schema_diff(&self, name: &str, base: Option<&str>) -> Result<SchemaDiffResult, String>;
-    fn merge(
-        &self,
-        name: &str,
-        into: Option<&str>,
-        strategy: OnConflict,
-        confirm_protected: bool,
-    ) -> Result<Merged, String>;
     /// Run SQL. With `read_only`, refuse anything but plain reads.
     fn query(&self, name: &str, sql: &str, read_only: bool) -> Result<WireQueryResult, String>;
 
@@ -266,19 +222,6 @@ pub fn run_branch(
             let diff = backend.diff(name, base.as_deref())?;
             let text = describe_diff(&diff);
             (json!(diff), text)
-        }
-        Action::Merge {
-            name,
-            into,
-            strategy,
-            confirm_protected,
-        } => {
-            let merged = backend.merge(name, into.as_deref(), *strategy, *confirm_protected)?;
-            let text = format!(
-                "Merged {} into {} ({} changes)",
-                merged.name, merged.into, merged.applied
-            );
-            (json!(merged), text)
         }
         Action::Reset { name, from } => {
             let branch = backend.reset(name, from.as_deref())?;
@@ -342,13 +285,6 @@ fn describe_diff(diff: &Diff) -> String {
         .collect();
     if diff.truncated {
         lines.push("... and more".into());
-    }
-    if !diff.conflicts.is_empty() {
-        lines.push(format!(
-            "{} conflicts if merged into {}",
-            diff.conflicts.len(),
-            diff.base
-        ));
     }
     lines.join("\n")
 }

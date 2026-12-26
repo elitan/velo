@@ -1,6 +1,5 @@
 use chrono::{DateTime, Utc};
 use kvist_core::PhaseTimings;
-use kvist_db::SqlMergeConflict;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
@@ -251,30 +250,6 @@ pub struct DataDiffRowView {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct MergeConflictView {
-    pub kind: String,
-    pub table_name: String,
-    pub key_desc: String,
-    pub base_value: Option<String>,
-    pub target_value: Option<String>,
-    pub source_value: Option<String>,
-}
-
-impl From<SqlMergeConflict> for MergeConflictView {
-    fn from(c: SqlMergeConflict) -> Self {
-        Self {
-            kind: c.kind,
-            table_name: c.table_name,
-            key_desc: c.key_desc,
-            base_value: c.base_value,
-            target_value: c.target_value,
-            source_value: c.source_value,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
 pub struct DataDiffOutput {
     pub available: bool,
     pub source_slug: String,
@@ -286,9 +261,6 @@ pub struct DataDiffOutput {
     pub rows: Vec<DataDiffRowView>,
     /// There are more changes than `rows` lists.
     pub truncated: bool,
-    pub schema_merges: i64,
-    pub column_merges: i64,
-    pub conflicts: Vec<MergeConflictView>,
 }
 
 /// The commits two branches are at now, to tell whether a diff of them is still right.
@@ -297,30 +269,4 @@ pub struct DataDiffOutput {
 pub struct DiffCommitsOutput {
     pub source_commit: i64,
     pub target_commit: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct MergeBranchInput {
-    pub source_branch_id: Uuid,
-    pub target_branch_id: Uuid,
-    /// `"abort"` | `"source"` | `"target"`
-    #[serde(default)]
-    #[ts(optional)]
-    pub strategy: Option<String>,
-    /// Needed to merge into a protected branch.
-    #[serde(default)]
-    #[ts(optional)]
-    pub confirm_protected_write: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct MergeBranchOutput {
-    pub new_commit: i64,
-    pub applied: i64,
-    pub schema_merges: i64,
-    pub column_merges: i64,
-    pub conflicts: Vec<MergeConflictView>,
-    pub duration_ms: f64,
 }

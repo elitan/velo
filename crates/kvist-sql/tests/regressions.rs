@@ -2,12 +2,8 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
-
 use common::*;
-use kvist_sql::{Session, SqlError, sql_three_way_merge};
-use kvist_store::MergeStrategy;
+use kvist_sql::SqlError;
 
 // ---- Wrong results ----
 
@@ -539,87 +535,6 @@ fn schema_cache_is_not_poisoned_by_old_snapshots() {
     assert_eq!(q(&mut b, "SELECT * FROM t WHERE id = 1"), "1");
     run(&mut b, "COMMIT;");
     assert_eq!(q(&mut b, "SELECT * FROM t WHERE id = 1"), "1|7");
-}
-
-// ---- Branch merges ----
-
-#[test]
-fn tables_created_on_different_branches_do_not_collide() {
-    let st = store();
-    let mut s = script(
-        &st,
-        "CREATE BRANCH a; CREATE BRANCH b;
-         USE BRANCH a; CREATE TABLE ta (id INT PRIMARY KEY, x TEXT); INSERT INTO ta VALUES (1, 'a');
-         USE BRANCH b; CREATE TABLE tb (id INT PRIMARY KEY, y INT); INSERT INTO tb VALUES (2, 9);
-         USE BRANCH main; MERGE BRANCH a; MERGE BRANCH b;",
-    );
-    assert_eq!(q(&mut s, "SELECT * FROM ta"), "1|a");
-    assert_eq!(q(&mut s, "SELECT * FROM tb"), "2|9");
-}
-
-#[test]
-fn merging_different_added_columns_keeps_values_in_their_columns() {
-    let st = store();
-    let mut s = script(
-        &st,
-        "CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 10);
-         CREATE BRANCH feat;
-         ALTER TABLE t ADD COLUMN x TEXT; UPDATE t SET x = 'x1' WHERE id = 1;
-         INSERT INTO t VALUES (2, 20, 'x2');
-         USE BRANCH feat;
-         ALTER TABLE t ADD COLUMN y TEXT; UPDATE t SET y = 'y1' WHERE id = 1;
-         INSERT INTO t VALUES (3, 30, 'y3');
-         USE BRANCH main; MERGE BRANCH feat;",
-    );
-    assert_eq!(
-        q(&mut s, "SELECT id, n, x, y FROM t ORDER BY id"),
-        "1|10|x1|y1;2|20|x2|NULL;3|30|NULL|y3"
-    );
-}
-
-#[test]
-fn merging_a_schema_change_converts_rows_written_on_the_other_side() {
-    let st = store();
-    let mut s = script(
-        &st,
-        "CREATE TABLE t (id INT PRIMARY KEY, a TEXT, b TEXT); INSERT INTO t VALUES (1, 'a1', 'b1');
-         CREATE BRANCH feat;
-         INSERT INTO t VALUES (2, 'a2', 'b2');
-         USE BRANCH feat; ALTER TABLE t DROP COLUMN a; ALTER TABLE t ADD COLUMN c INT DEFAULT 3;
-         USE BRANCH main; MERGE BRANCH feat;",
-    );
-    assert_eq!(q(&mut s, "SELECT * FROM t ORDER BY id"), "1|b1|3;2|b2|3");
-}
-
-#[test]
-fn merged_indexes_cover_rows_from_both_branches() {
-    let st = store();
-    let mut s = script(
-        &st,
-        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT); CREATE INDEX t_ab ON t (a, b);
-         INSERT INTO t VALUES (1, 1, 1);
-         CREATE TABLE u (id INT PRIMARY KEY, x INT); INSERT INTO u VALUES (1, 5);
-         CREATE BRANCH feat;
-         UPDATE t SET a = 2 WHERE id = 1; INSERT INTO u VALUES (2, 6);
-         USE BRANCH feat;
-         UPDATE t SET b = 2 WHERE id = 1;
-         CREATE INDEX u_x ON u (x); INSERT INTO u VALUES (3, 7);
-         ALTER TABLE u RENAME COLUMN x TO y;
-         USE BRANCH main; MERGE BRANCH feat;",
-    );
-    // Both columns of one row changed on different sides: exactly one index entry must remain.
-    assert_eq!(q(&mut s, "SELECT id, a, b FROM t WHERE a = 2"), "1|2|2");
-    assert_eq!(q(&mut s, "SELECT count(*) FROM t WHERE a > 0"), "1");
-    let entries = st
-        .read_branch("main")
-        .unwrap()
-        .scan_prefix(&[0x03])
-        .unwrap();
-    assert_eq!(entries.len(), 1 + 3);
-    for (id, y) in [(1, 5), (2, 6), (3, 7)] {
-        let sql = format!("SELECT id FROM u WHERE y = {y}");
-        assert_eq!(q(&mut s, &sql), id.to_string());
-    }
 }
 
 #[test]
@@ -1875,59 +1790,4 @@ fn tables_named_like_catalog_tables_resolve_as_before() {
     assert_eq!(code(&mut s, "SELECT id FROM pg_class"), "42703");
     assert_eq!(code(&mut s, "SELECT * FROM pg_catalog.t"), "42P01");
     assert_eq!(code(&mut s, "SELECT * FROM pg_missing"), "42P01");
-}
-
-/// A merge starts over when the target moves. It must still get done, and lose nothing.
-#[test]
-fn merges_finish_while_the_target_is_written_to() {
-    let st = store();
-    let mut s = sess(&st);
-    run(
-        &mut s,
-        "CREATE TABLE t (id INT PRIMARY KEY, v INT);
-         INSERT INTO t SELECT g, 0 FROM generate_series(1, 200) g",
-    );
-    /// Also stops the writer if something below panics: the scope waits for it.
-    struct StopOnDrop<'a>(&'a AtomicBool);
-    impl Drop for StopOnDrop<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
-        }
-    }
-    let stop = AtomicBool::new(false);
-    let writes = std::thread::scope(|sc| {
-        let stop_writer = StopOnDrop(&stop);
-        let writer = sc.spawn(|| {
-            let mut s = sess(&st);
-            let mut n = 0;
-            while !stop.load(Ordering::Relaxed) {
-                run(&mut s, "UPDATE t SET v = v + 1 WHERE id = 1");
-                n += 1;
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            n
-        });
-        let merged: Vec<_> = (0..10)
-            .map(|i| {
-                st.create_branch("agent", "main").unwrap();
-                let mut agent = Session::new(st.clone(), "agent");
-                run(
-                    &mut agent,
-                    &format!("UPDATE t SET v = 7 WHERE id = {}", 100 + i),
-                );
-                let how = MergeStrategy::AbortOnConflict;
-                let res = sql_three_way_merge(&st, "agent", "main", how);
-                st.delete_branch("agent").unwrap();
-                res.map(|r| r.conflicts.len()).map_err(|e| e.to_string())
-            })
-            .collect();
-        drop(stop_writer);
-        let writes = writer.join().unwrap();
-        assert_eq!(merged, vec![Ok(0); 10]);
-        writes
-    });
-    // Nothing from either side got lost.
-    let counts =
-        "SELECT max(v) FILTER (WHERE id = 1), count(*) FILTER (WHERE v = 7 AND id > 1) FROM t";
-    assert_eq!(q(&mut s, counts), format!("{writes}|10"));
 }

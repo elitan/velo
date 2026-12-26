@@ -61,10 +61,4 @@ export const NATIVE_ROWS: BenchmarkRow[] = [
     about: "Moves the branch back to the pinned commit",
     typicalMs: 0.05,
   },
-  {
-    id: "kvistdb_merge",
-    label: "Merge a branch",
-    about: "Three-way, from the last common commit",
-    typicalMs: 0.5,
-  },
 ];

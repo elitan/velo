@@ -6,8 +6,8 @@ pub mod sqlgen;
 
 use std::sync::{Arc, Barrier};
 
-use kvist_sql::{Session, Value, sql_three_way_merge};
-use kvist_store::{KvistStore, MergeStrategy, SimIo, StoreConfig, SystemClock};
+use kvist_sql::{Session, Value};
+use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
 
 pub fn store() -> KvistStore {
     KvistStore::open_with_io(
@@ -28,7 +28,7 @@ pub fn run(s: &mut Session, sql: &str) {
 }
 
 /// Run statements separated by `;`, starting on `main`. Besides SQL, understands `CREATE BRANCH a`
-/// (from `main`), `USE BRANCH a` and `MERGE BRANCH a` (into `main`). Returns the last session.
+/// (from `main`) and `USE BRANCH a`. Returns the last session.
 pub fn script(st: &KvistStore, text: &str) -> Session {
     let mut s = sess(st);
     for stmt in text.split(';').map(str::trim) {
@@ -36,8 +36,6 @@ pub fn script(st: &KvistStore, text: &str) -> Session {
             st.create_branch(name, "main").unwrap();
         } else if let Some(name) = stmt.strip_prefix("USE BRANCH ") {
             s = Session::new(st.clone(), name);
-        } else if let Some(name) = stmt.strip_prefix("MERGE BRANCH ") {
-            sql_three_way_merge(st, name, "main", MergeStrategy::AbortOnConflict).unwrap();
         } else {
             run(&mut s, stmt);
         }

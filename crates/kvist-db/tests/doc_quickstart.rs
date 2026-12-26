@@ -159,7 +159,7 @@ fn help_works_for_every_command() {
     let text = help(&[]);
     assert_eq!(text.trim(), USAGE.trim());
     let actions = [
-        "create", "list", "url", "info", "diff", "merge", "reset", "delete", "exec",
+        "create", "list", "url", "info", "diff", "reset", "delete", "exec",
     ];
     let branching = read("docs/branching.md");
     for action in actions {
@@ -453,8 +453,8 @@ async fn documented_branch_commands_run() {
             }
         }
         if block == &blocks[0] {
-            // What `agent_1` changed was merged.
-            assert_eq!(common::count(&db).await, 1);
+            // What `agent_1` changed stayed on its branch.
+            assert_eq!(common::count(&db).await, 0);
             srv.branch(&["delete", "before"]);
         }
     }

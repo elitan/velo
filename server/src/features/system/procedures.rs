@@ -221,6 +221,8 @@ pub async fn run_benchmark(
         .map_err(map_kvist_err)?;
     let steps = vsteps
         .into_iter()
+        // Kvist does not merge branches; the engine's benchmark still times it.
+        .filter(|s| s.id != "kvistdb_merge")
         .map(|s| BenchmarkStep {
             id: s.id,
             label: s.label,

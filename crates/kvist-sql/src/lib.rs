@@ -10,6 +10,7 @@ pub mod compiled;
 pub mod copy;
 mod ctid;
 mod datetime;
+pub mod diff;
 pub mod error;
 pub mod eval;
 pub mod executor;
@@ -19,6 +20,7 @@ mod interrupt;
 pub mod interval;
 mod key_lookup;
 pub mod lexer;
+#[doc(hidden)]
 pub mod merge;
 pub mod multimodal;
 pub mod numeric;
@@ -32,6 +34,7 @@ mod typing;
 pub mod vectorized;
 
 pub use catalog::{ColumnInfo, TableSchema, list_tables, load_table};
+pub use diff::{SqlDiffRow, compute_sql_diff, compute_sql_schema_diff};
 pub use error::{ErrorFields, SqlError, SqlResult};
 pub use executor::{
     ChannelAction, CompiledFor, CopyIn, CopyOut, PkUpdate, QueryResult, RowLockWait, Session,
@@ -39,10 +42,8 @@ pub use executor::{
 };
 pub use interrupt::{ClientWait, Interrupt, SESSION_TERMINATED};
 pub use interval::PgInterval;
-pub use merge::{
-    SqlDiffRow, SqlMergeConflict, SqlMergeReport, compute_sql_diff, compute_sql_schema_diff,
-    preview_sql_merge, sql_three_way_merge,
-};
+#[doc(hidden)]
+pub use merge::{SqlMergeConflict, SqlMergeReport, preview_sql_merge, sql_three_way_merge};
 pub use numeric::PgNumeric;
 pub use parser::{parse_one, parse_sql};
 pub use types::{DataType, Value};
@@ -289,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_diff_merge_and_time_travel() {
+    fn branch_diff_and_time_travel() {
         let (mut sess, clock) = test_session();
         sess.execute_sql(
             "CREATE TABLE items (id INT PRIMARY KEY, title TEXT);
@@ -316,13 +317,8 @@ mod tests {
         let diff = compute_sql_diff(sess.store(), "main", "feat", Some("items")).unwrap();
         assert_eq!(diff.len(), 2);
 
-        sql_three_way_merge(
-            sess.store(),
-            "feat",
-            "main",
-            kvist_store::MergeStrategy::AbortOnConflict,
-        )
-        .unwrap();
+        sess.execute_sql("INSERT INTO items VALUES (4, 'main-only');")
+            .unwrap();
         let after = sess.execute_sql("SELECT COUNT(*) FROM items;").unwrap();
         assert_eq!(after[0].rows[0][0], Value::Int64(3));
 
@@ -468,104 +464,9 @@ mod tests {
     }
 
     #[test]
-    fn schema_and_column_level_three_way_merge_and_conflicts() {
+    fn hybrid_search_fuses_text_and_vectors() {
         let (mut sess, _) = test_session();
-        sess.execute_sql(
-            "CREATE TABLE profiles (id INT PRIMARY KEY, name TEXT, email TEXT);
-             INSERT INTO profiles VALUES (1, 'Ada', 'ada@old.dev'), (2, 'Linus', 'linus@old.dev');",
-        )
-        .unwrap();
-        sess.store().create_branch("feat", "main").unwrap();
-
-        // 1. Concurrent non-conflicting ALTER TABLE ADD COLUMN + column-level row edits!
-        sess.execute_sql("ALTER TABLE profiles ADD COLUMN phone TEXT;")
-            .unwrap();
-        sess.execute_sql("UPDATE profiles SET email = 'ada@main.dev' WHERE id = 1;")
-            .unwrap();
-
-        let mut feat = Session::new(sess.store().clone(), "feat");
-        feat.execute_sql("ALTER TABLE profiles ADD COLUMN bio TEXT;")
-            .unwrap();
-        feat.execute_sql("UPDATE profiles SET name = 'Ada Lovelace' WHERE id = 1;")
-            .unwrap();
-
-        let rep = sql_three_way_merge(
-            sess.store(),
-            "feat",
-            "main",
-            kvist_store::MergeStrategy::AbortOnConflict,
-        )
-        .unwrap();
-        assert_eq!(rep.schema_merges, 1);
-        assert_eq!(rep.column_merges, 1);
-        assert!(rep.conflicts.is_empty());
-
-        // Verify BOTH new columns AND BOTH column edits exist on main!
-        let r = sess
-            .execute_sql("SELECT id, name, email, phone, bio FROM profiles WHERE id = 1;")
-            .unwrap();
-        assert_eq!(
-            r[0].rows,
-            vec![vec![
-                Value::Int64(1),
-                Value::Text("Ada Lovelace".into()),
-                Value::Text("ada@main.dev".into()),
-                Value::Null,
-                Value::Null,
-            ]]
-        );
-
-        // 2. True same-column conflict: preview shows exact decoded JSON conflict, PreferSource resolves!
-        sess.store().create_branch("conflict_br", "main").unwrap();
-        sess.execute_sql("UPDATE profiles SET name = 'MainName' WHERE id = 2;")
-            .unwrap();
-        let mut cbr = Session::new(sess.store().clone(), "conflict_br");
-        cbr.execute_sql("UPDATE profiles SET name = 'BranchName' WHERE id = 2;")
-            .unwrap();
-
-        let (_, _, conflicts) = preview_sql_merge(sess.store(), "conflict_br", "main").unwrap();
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].table_name, "profiles");
-        assert!(
-            conflicts[0]
-                .target_value
-                .as_deref()
-                .unwrap()
-                .contains("MainName")
-        );
-        assert!(
-            conflicts[0]
-                .source_value
-                .as_deref()
-                .unwrap()
-                .contains("BranchName")
-        );
-
-        // AbortOnConflict fails cleanly
-        assert!(
-            sql_three_way_merge(
-                sess.store(),
-                "conflict_br",
-                "main",
-                kvist_store::MergeStrategy::AbortOnConflict
-            )
-            .is_err()
-        );
-        // SourceWins resolves cleanly
-        let resolved = sql_three_way_merge(
-            sess.store(),
-            "conflict_br",
-            "main",
-            kvist_store::MergeStrategy::SourceWins,
-        )
-        .unwrap();
-        assert_eq!(resolved.conflicts.len(), 1);
-        let r2 = sess
-            .execute_sql("SELECT name FROM profiles WHERE id = 2;")
-            .unwrap();
-        assert_eq!(r2[0].rows, vec![vec![Value::Text("BranchName".into())]]);
-
-        // 3. Hybrid AI Search: Reciprocal Rank Fusion (BM25 + SIMD HNSW) + SQL rrf_score()!
+        // Hybrid AI Search: Reciprocal Rank Fusion (BM25 + SIMD HNSW) + SQL rrf_score()!
         sess.execute_sql(
             "CREATE TABLE kb (id INT PRIMARY KEY, body TEXT, emb VECTOR(4));
              CREATE INDEX idx_kb_fts ON kb USING bm25 (body);

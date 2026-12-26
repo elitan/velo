@@ -93,7 +93,7 @@ const EVENT_FILTERS: ReadonlyArray<{ value: EventFilter; label: string }> = [
   { value: "branches", label: "Branches" },
   { value: "compute", label: "Wake & freeze" },
   { value: "copies", label: "Snapshots & backups" },
-  { value: "rewrites", label: "Merges & resets" },
+  { value: "rewrites", label: "Resets & rollbacks" },
 ];
 
 /** Every refined kind stays in the group of its base type. */

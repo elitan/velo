@@ -3,9 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kvist_db::{
-    KvistDbManager, LocalObjectStore, MergeStrategy, ObjectStore, Session, StoreConfig,
-};
+use kvist_db::{KvistDbManager, LocalObjectStore, ObjectStore, Session, StoreConfig};
 use kvist_store::{KvistStore, SimClock, SimIo, StoreError};
 
 const P: &str = "p";
@@ -87,15 +85,8 @@ async fn a_restore_does_not_erase_what_it_undid() {
             store.vacuum().unwrap();
         }
 
-        // A branch still has what it was made from, so merging it brings that back. Only an
-        // archive does not say which commit it is from, so its restore counts as a change.
-        mgr.sql_merge(P, "dev", "main", MergeStrategy::AbortOnConflict)
-            .unwrap();
-        let merged = match way {
-            "backup archive" => "1 2 4 100",
-            _ => "1 2 3 4 100",
-        };
-        assert_eq!(ids(&store, "main"), merged, "{way}");
+        // A branch still has what it was made from.
+        assert_eq!(ids(&store, "dev"), "1 2 3 100", "{way}");
 
         // The mistake was to restore: go back to before that.
         mgr.restore_branch_pitr_in_place(P, "main", "main", third)
@@ -129,7 +120,6 @@ async fn a_branch_from_a_backup_has_the_history_of_the_backup() {
         .unwrap();
     assert_eq!(ids(&store, "b"), "1");
     assert_eq!(store.branch_head("b").unwrap(), saved);
-    assert_eq!(store.merge_base("b", "main").unwrap(), saved);
 
     let taken = mgr.restore_backup_to_new_branch(P, "bk", "x", "main").await;
     assert!(taken.is_err());
@@ -178,38 +168,8 @@ fn points_in_time_are_exact() {
     assert_eq!(store.list_branches().len(), 1);
 }
 
-/// A merge that was undone must not count as merged.
 #[test]
-fn an_undone_merge_can_be_merged_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let open = || KvistStore::open(dir.path(), StoreConfig::default()).unwrap();
-    let store = open();
-    run(&store, "main", "CREATE TABLE t (id INT PRIMARY KEY)");
-    run(&store, "main", "INSERT INTO t VALUES (1)");
-    store.create_branch("dev", "main").unwrap();
-    run(&store, "dev", "INSERT INTO t VALUES (2), (3)");
-    run(&store, "main", "INSERT INTO t VALUES (10)");
-    store.create_snapshot("before", "main").unwrap();
-    let merge = |store: &KvistStore| {
-        kvist_sql::sql_three_way_merge(store, "dev", "main", MergeStrategy::AbortOnConflict)
-            .unwrap()
-    };
-    merge(&store);
-    assert_eq!(ids(&store, "main"), "1 2 3 10");
-
-    store.restore_snapshot("before", "main").unwrap();
-    assert_eq!(ids(&store, "main"), "1 10");
-    run(&store, "dev", "UPDATE t SET id = 4 WHERE id = 3");
-    store.vacuum().unwrap();
-    store.checkpoint().unwrap();
-    drop(store);
-    let store = open();
-    merge(&store);
-    assert_eq!(ids(&store, "main"), "1 2 4 10");
-}
-
-#[test]
-fn restoring_another_branch_counts_as_a_merge() {
+fn restoring_another_branch_brings_its_catalog() {
     let dir = tempfile::tempdir().unwrap();
     let store = KvistStore::open(dir.path(), StoreConfig::default()).unwrap();
     run(
@@ -233,13 +193,10 @@ fn restoring_another_branch_counts_as_a_merge() {
 
     store.restore_snapshot("snap", "main").unwrap();
     assert_eq!(ids(&store, "main"), "1 2");
-    let from_dev = store.branch_head("dev").unwrap();
-    assert_eq!(store.merge_base("main", "dev").unwrap(), from_dev);
 
-    // Both go on from there. Nothing conflicts, and the restored catalog works.
+    // Both go on from there, each on its own, and the restored catalog works.
     run(&store, "dev", "UPDATE t SET m = 'bad' WHERE id = 2");
     run(&store, "main", "INSERT INTO t (id, m) VALUES (3, 'great')");
-    kvist_sql::sql_three_way_merge(&store, "dev", "main", MergeStrategy::AbortOnConflict).unwrap();
     let mut session = Session::new(store.clone(), "main");
     let rows = session
         .execute_sql("SELECT id, m, n, twice FROM t ORDER BY id")
@@ -252,7 +209,7 @@ fn restoring_another_branch_counts_as_a_merge() {
                 .join(" ")
         })
         .collect();
-    assert_eq!(rows, ["1 ok 1 2", "2 bad 2 4", "3 great 3 6"]);
+    assert_eq!(rows, ["1 ok 1 2", "2 great 2 4", "3 great 3 6"]);
     // It is all the same after the log is replayed.
     drop((session, store));
     let store = KvistStore::open(dir.path(), StoreConfig::default()).unwrap();

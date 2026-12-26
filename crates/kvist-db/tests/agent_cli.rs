@@ -121,35 +121,10 @@ async fn json_output_covers_every_command() {
         (&json!("dev"), &json!("main"))
     );
     assert_eq!(diff["rows"].as_array().unwrap().len(), 2);
-    assert_eq!(
-        (&diff["truncated"], &diff["conflicts"]),
-        (&json!(false), &json!([]))
-    );
+    assert_eq!(diff["truncated"], false);
 
-    // A conflict changes nothing until a side is chosen.
     let main = connect(&srv.branch(&["url", "main"])).await.unwrap();
-    main.batch_execute("UPDATE t SET v = 'main' WHERE id = 1")
-        .await
-        .unwrap();
-    assert_eq!(
-        call(&["diff", "dev"])["conflicts"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    let out = run(&srv.dir, &["merge", "dev", "--json"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(serde_json::from_str::<Value>(&stderr(&out)).unwrap()["error"].is_string());
-    assert!(out.stdout.is_empty());
     assert_eq!(count(&main).await, 1);
-    let merged = call(&["merge", "dev", "--strategy", "source"]);
-    assert_eq!(
-        (&merged["name"], &merged["into"]),
-        (&json!("dev"), &json!("main"))
-    );
-    assert_eq!(count(&main).await, 2);
-
     main.batch_execute("DELETE FROM t").await.unwrap();
     // A reset keeps the branch, and so its id, connection string and expiry.
     assert_eq!(call(&["reset", "dev"]), created);

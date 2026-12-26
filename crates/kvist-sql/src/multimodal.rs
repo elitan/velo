@@ -4,7 +4,7 @@
 //! 3. **SIMD Binary HNSW** approximate nearest-neighbor Vector Search (`\x05vec/...`, ARM NEON / unrolled SIMD)
 //!
 //! Because every GIN posting list, BM25 term, and HNSW edge lives in `kvist-store`,
-//! all JSONB, BM25, and HNSW indexes branch, time-travel, diff, and merge in <2 µs!
+//! all JSONB, BM25, and HNSW indexes branch, time-travel, and diff in <2 µs!
 
 mod hnsw;
 
