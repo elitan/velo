@@ -36,7 +36,10 @@ use crate::planner::{
 };
 use crate::tsearch;
 use crate::types::{DataType, Value, encode_row, encode_sort_key, parse_as_of_timestamp_ms};
-use crate::typing::{check_assignable, common_type, series_type, static_type, unify_or_fail};
+use crate::typing::{
+    check_assignable, common_type, comparable, series_type, static_type, undefined_operator,
+    unify_or_fail,
+};
 use crate::vectorized::{AggState, GroupKey, HashableValue, JoinKeys, vectorized_hash_join_multi};
 
 mod columns;
@@ -5298,10 +5301,8 @@ impl Session {
                                 resolve_equi_join_cols(&names, &rnames, left, right)
                         {
                             let keys = JoinKeys::for_columns(&cur_rows, l, &rrows, r);
-                            if keys.is_exact() {
-                                extra_keys.push((l, r, keys));
-                                used_conjuncts[ci] = true;
-                            }
+                            extra_keys.push((l, r, keys));
+                            used_conjuncts[ci] = true;
                         }
                     }
                 }
@@ -5444,24 +5445,20 @@ impl Session {
         let synth_using_on: Option<Expr> = if !join.using.is_empty() {
             let mut cond: Option<Expr> = None;
             for ucol in &join.using {
-                for (side, cols) in [("left", &names), ("right", &rnames)] {
-                    if !cols.iter().any(|(_, c)| c.eq_ignore_ascii_case(ucol)) {
-                        return Err(SqlError::Pg {
-                            code: "42703",
-                            message: format!(
-                                "column \"{ucol}\" specified in USING clause does not exist in {side} table"
-                            ),
-                        });
-                    }
+                let find = |side: &str, cols: &[(Option<String>, String)]| {
+                    let found = cols.iter().position(|(_, c)| c.eq_ignore_ascii_case(ucol));
+                    found.ok_or_else(|| SqlError::Pg {
+                        code: "42703",
+                        message: format!(
+                            "column \"{ucol}\" specified in USING clause does not exist in {side} table"
+                        ),
+                    })
+                };
+                let (l, r) = (find("left", &names)?, find("right", &rnames)?);
+                if !comparable(&types[l], &rtypes[r]) {
+                    return Err(undefined_operator(&types[l], BinaryOp::Eq, &rtypes[r]));
                 }
-                let lqual = names
-                    .iter()
-                    .find(|(_, c)| c.eq_ignore_ascii_case(ucol))
-                    .and_then(|(q, _)| q.clone());
-                let rqual = rnames
-                    .iter()
-                    .find(|(_, c)| c.eq_ignore_ascii_case(ucol))
-                    .and_then(|(q, _)| q.clone());
+                let (lqual, rqual) = (names[l].0.clone(), rnames[r].0.clone());
                 let le = match lqual {
                     Some(q) => Expr::CompoundIdent(vec![q, ucol.clone()]),
                     None => Expr::Identifier(ucol.clone()),
@@ -5513,16 +5510,12 @@ impl Session {
                 } = c
                     && let Some((l, r)) = resolve_equi_join_cols(&names, &rnames, left, right)
                 {
-                    if keys.iter().any(|k| (k.0, k.1) == (l, r)) {
-                        continue;
+                    if !keys.iter().any(|k| (k.0, k.1) == (l, r)) {
+                        keys.push((l, r, JoinKeys::for_columns(&cur_rows, l, &rrows, r)));
                     }
-                    let key = JoinKeys::for_columns(&cur_rows, l, &rrows, r);
-                    if key.is_exact() {
-                        keys.push((l, r, key));
-                        continue;
-                    }
+                } else {
+                    residual_on.push(c);
                 }
-                residual_on.push(c);
             }
         }
         let eff_join_type = if join.join_type == JoinType::Cross && !keys.is_empty() {
@@ -6194,10 +6187,8 @@ impl Session {
                 continue;
             }
             let keys = JoinKeys::for_columns(&tables[a.0].2, a.1, &tables[b.0].2, b.1);
-            if keys.is_exact() {
-                equal.push((a, b, keys));
-                used[i] = true;
-            }
+            equal.push((a, b, keys));
+            used[i] = true;
         }
         let edges: Vec<(usize, usize)> = equal.iter().map(|(a, b, _)| (a.0, b.0)).collect();
         let ends = (starts[1..].iter().copied()).chain([names.len()]);
@@ -6325,6 +6316,9 @@ impl Session {
             for i in 0..hits.map_or(right_rows.len(), <[usize]>::len) {
                 self.interrupt.tick()?;
                 let ri = hits.map_or(i, |h| h[i]);
+                if index.is_some_and(|index| !index.equal(lrow, &right_rows[ri])) {
+                    continue;
+                }
                 let mut comb = Vec::with_capacity(lwidth + rwidth);
                 comb.extend_from_slice(lrow);
                 comb.extend_from_slice(&right_rows[ri]);

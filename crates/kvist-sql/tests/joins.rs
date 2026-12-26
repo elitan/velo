@@ -315,6 +315,38 @@ fn using_several_columns() {
     );
 }
 
+/// As in PostgreSQL, also without rows.
+#[test]
+fn using_needs_types_that_can_be_compared() {
+    let mut s = session();
+    run(
+        &mut s,
+        "CREATE TABLE t (id TEXT); CREATE TABLE i (id INT); CREATE TABLE u (id UUID);
+         CREATE TABLE d (id DATE); CREATE TABLE l (id INT[]); CREATE TABLE n (id NUMERIC);
+         CREATE TABLE v (id VARCHAR(3));",
+    );
+    let check = |s: &mut Session, from: &str, want: &str| {
+        for join in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
+            let sql = format!("SELECT * FROM {} USING (id)", from.replace("JOIN", join));
+            assert_eq!(code(s, &sql), want, "{sql}");
+        }
+    };
+    for rows in ["", "INSERT INTO t VALUES ('1'); INSERT INTO i VALUES (1);"] {
+        if !rows.is_empty() {
+            run(&mut s, rows);
+        }
+        for from in ["t JOIN i", "i JOIN t", "t JOIN u", "i JOIN d", "l JOIN i"] {
+            check(&mut s, from, "42883");
+        }
+        for from in ["i JOIN n", "t JOIN v", "i JOIN (SELECT 1 AS id) x"] {
+            check(&mut s, from, "ok");
+        }
+    }
+    let err = s.execute_sql("SELECT * FROM t JOIN i USING (id)");
+    let err = err.unwrap_err().to_string();
+    assert!(err.contains("text = integer"), "{err}");
+}
+
 #[test]
 fn errors_in_join_conditions_are_reported() {
     let mut s = session();

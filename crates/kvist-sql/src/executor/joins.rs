@@ -42,11 +42,16 @@ impl RowIndex {
         Ok(Some(Self { columns, rows }))
     }
 
-    /// Positions of the right rows that equal `left` in all columns, in order.
+    /// Positions of the right rows that [`Self::equal`] may be true for, in order.
     pub fn matches(&self, left: &[Value]) -> &[usize] {
         row_key(self.columns.iter().map(|(l, _, k)| (&left[*l], k)))
             .and_then(|key| self.rows.get(&key))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// Is a match equal to `left` in all columns?
+    pub fn equal(&self, left: &[Value], right: &[Value]) -> bool {
+        (self.columns.iter()).all(|(l, r, keys)| keys.equal(&left[*l], &right[*r]))
     }
 }
 
@@ -272,12 +277,14 @@ thread_local! {
 mod tests {
     use std::sync::Arc;
 
-    use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock};
+    use kvist_store::{KvistStore, SimIo, StoreConfig, SystemClock, WriteBatch};
 
     use super::*;
     use crate::Session;
     use crate::ast::JoinType;
-    use crate::types::DataType;
+    use crate::catalog::{encode_row_key, load_table};
+    use crate::numeric::PgNumeric;
+    use crate::types::{DataType, encode_row};
     use crate::typing::comparable;
     use crate::vectorized::vectorized_hash_join_multi;
 
@@ -457,6 +464,77 @@ mod tests {
         assert!(fewer > 100, "only {fewer} queries had a better order");
     }
 
+    /// Write rows as an older version did. The first column is the primary key.
+    fn put_rows(s: &Session, table: &str, rows: &[Row]) {
+        let view = s.store().read_branch("main").unwrap();
+        let id = load_table(&view, table).unwrap().unwrap().id;
+        let mut batch = WriteBatch::new("main");
+        for row in rows {
+            batch.put(encode_row_key(id, &row[..1]), encode_row(row));
+        }
+        s.store().commit(batch).unwrap();
+    }
+
+    /// A `NUMERIC` of the first versions is a `FLOAT8` now, but later ones stored numerics in it.
+    #[test]
+    fn a_column_of_floats_and_numerics_is_looked_up() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE a (id INT PRIMARY KEY, n BIGINT);
+             CREATE TABLE b (id INT PRIMARY KEY, f FLOAT8);
+             INSERT INTO a SELECT i, i FROM generate_series(1, 40) i;
+             INSERT INTO a VALUES (41, 9007199254740993);",
+        )
+        .unwrap();
+        let number = |i: i64| match i % 2 {
+            0 => Value::Float64(i as f64),
+            _ => Value::Numeric(PgNumeric::from_i64(i)),
+        };
+        let mut rows: Vec<Row> = (1..=40).map(|i| vec![Value::Int64(i), number(i)]).collect();
+        // Equal to the large number of `a` as a float, and only then.
+        let large = 9_007_199_254_740_992;
+        rows.push(vec![Value::Int64(41), Value::Float64(large as f64)]);
+        let large = Value::Numeric(PgNumeric::from_i64(large));
+        rows.push(vec![Value::Int64(42), large]);
+        put_rows(&s, "b", &rows);
+
+        let (found, most) = count(&mut s, "SELECT count(*) FROM a, b WHERE a.n = b.f");
+        assert_eq!(found, "41");
+        assert!(most <= 42, "{most} rows");
+        for (join, rows) in [("JOIN", "41"), ("LEFT JOIN", "41"), ("FULL JOIN", "42")] {
+            let sql = format!("SELECT count(*) FROM a {join} b ON a.n = b.f");
+            assert_eq!(count(&mut s, &sql).0, rows, "{sql}");
+            let sql = format!("{sql} AND a.id + b.id > 0");
+            assert_eq!(count(&mut s, &sql).0, rows, "{sql}");
+        }
+    }
+
+    /// Older versions kept -0 in vectors.
+    #[test]
+    fn vectors_with_a_negative_zero_are_looked_up() {
+        let mut s = session();
+        s.execute_sql(
+            "CREATE TABLE a (id INT PRIMARY KEY, v VECTOR(2));
+             CREATE TABLE b (id INT PRIMARY KEY, v VECTOR(2));
+             INSERT INTO b VALUES (1, '[0,1]'), (2, '[1,1]');",
+        )
+        .unwrap();
+        put_rows(
+            &s,
+            "a",
+            &[vec![Value::Int64(1), Value::Vector(vec![-0.0, 1.0])]],
+        );
+        for sql in [
+            "SELECT count(b.id) FROM a, b WHERE a.v = b.v",
+            "SELECT count(b.id) FROM a JOIN b ON a.v = b.v",
+            "SELECT count(b.id) FROM a LEFT JOIN b ON a.v = b.v",
+            "SELECT count(b.id) FROM a LEFT JOIN b ON a.v = b.v AND a.id <= b.id",
+            "SELECT count(*) FROM (SELECT v FROM a UNION SELECT v FROM b WHERE id = 1) u",
+        ] {
+            assert_eq!(count(&mut s, sql).0, "1", "{sql}");
+        }
+    }
+
     /// Every pair of types that has a `=` has a lookup, which agrees with it.
     #[test]
     fn lookups_agree_with_equals_for_all_types() {
@@ -470,7 +548,10 @@ mod tests {
             (Float4, &["1", "1.5"]),
             (Float8, &["1", "1.5", "-0", "NaN", "9007199254740992"]),
             (Bool, &["t", "f"]),
-            (Text, &["1", "1.0", "", "a", "[1,2]", "[1.0, 2]", "{1,2}"]),
+            (
+                Text,
+                &["1", "1.0", "", "a", "[1,2]", "[1.0, 2]", "[-0, 2]", "{1,2}"],
+            ),
             (Bytea, &["\\x31", "\\x00"]),
             (Uuid, &[uuid]),
             (Date, &["2024-01-01", "2024-01-02"]),
@@ -478,7 +559,7 @@ mod tests {
             (Timestamptz, &["2024-01-01", "2024-01-02 12:00:00+00"]),
             (Interval, &["1 day", "24:00:00", "1 mon", "30 days"]),
             (Jsonb, &["1", "1.0", "[1,2]", "true", "\"a\""]),
-            (Vector(2), &["[1,2]"]),
+            (Vector(2), &["[1,2]", "[0,2]"]),
             (TsVector, &["'a'", "'a':1", "'a' 'b'"]),
             (TsQuery, &["'a'", "'a' & 'b'", "'a' | 'b'"]),
             (array(Int8), &["{1,2}", "{}", "{1,NULL}"]),
@@ -489,11 +570,22 @@ mod tests {
             (array(Timestamptz), &["{\"2024-01-01 00:00:00+00\"}"]),
         ]
         .into_iter()
-        .map(|(t, texts)| {
+        .flat_map(|(t, texts)| {
             let value = |s: &&str| super::Value::Text(s.to_string()).cast_to(&t);
             let mut rows: Vec<Row> = texts.iter().map(|s| vec![value(s).unwrap()]).collect();
             rows.push(vec![Value::Null]);
-            (t, rows)
+            match t {
+                Vector(_) => rows.push(vec![Value::Vector(vec![-0.0, 2.0])]),
+                Float8 => {
+                    let mut mixed = rows.clone();
+                    mixed.push(vec![Value::Numeric(PgNumeric::from_i64(
+                        9_007_199_254_740_993,
+                    ))]);
+                    return vec![(t.clone(), rows), (t, mixed)];
+                }
+                _ => {}
+            }
+            vec![(t, rows)]
         })
         .collect();
         let sorted = |rows: Vec<Row>| {
@@ -506,16 +598,6 @@ mod tests {
             for (rt, right) in columns.iter().filter(|(rt, _)| comparable(lt, rt)) {
                 pairs += 1;
                 let keys = JoinKeys::for_columns(left, 0, right, 0);
-                // A text is parsed to compare it with a vector.
-                let is_vector = |t: &DataType| matches!(t, Vector(_));
-                assert_eq!(
-                    keys.is_exact(),
-                    is_vector(lt) == is_vector(rt),
-                    "{lt:?} {rt:?}"
-                );
-                if !keys.is_exact() {
-                    continue;
-                }
                 let mut want = Vec::new();
                 for (l, r) in left.iter().flat_map(|l| right.iter().map(move |r| (l, r))) {
                     if l[0].cmp_sql(&r[0]) == Some(std::cmp::Ordering::Equal) {
@@ -530,8 +612,5 @@ mod tests {
             }
         }
         assert!(pairs > columns.len() + 20, "only {pairs} pairs of types");
-        // Integers are compared as such, but not with floats: no key fits both.
-        let mixed = [&columns[1].1[..], &columns[4].1].concat();
-        assert!(!JoinKeys::for_columns(&columns[1].1, 0, &mixed, 0).is_exact());
     }
 }

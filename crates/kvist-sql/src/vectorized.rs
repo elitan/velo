@@ -267,6 +267,10 @@ impl HashableValue {
             Value::Array(items) => Self::List(items.iter().map(Self::from_value).collect()),
             Value::Jsonb(j) => Self::Text(crate::format::jsonb_key(j)),
             Value::Date(d) => Self::Int64(i64::from(*d) * 86_400_000_000),
+            // Older versions stored -0, which this turns into 0.
+            Value::Vector(v) => {
+                Self::Bytes(v.iter().flat_map(|x| (x + 0.0).to_be_bytes()).collect())
+            }
             other => Self::Text(other.to_pg_text()),
         }
     }
@@ -277,8 +281,10 @@ impl HashableValue {
 pub struct JoinKeys {
     /// PostgreSQL compares as floats when either side is one.
     as_float: bool,
-    /// Do equal keys mean the same as `=`? Not for a column that mixes types, nor for a vector and
-    /// a text, which is parsed.
+    /// Values may be equal without equal keys, such as a vector and a text, which is parsed. So all
+    /// get the same key.
+    same_key: bool,
+    /// Do equal keys mean that the values are equal? If not, [`Self::equal`] compares them.
     exact: bool,
     /// Both columns only have integers and NULLs.
     ints: bool,
@@ -317,6 +323,7 @@ impl JoinKeys {
         let mut values = values.into_iter();
         Self {
             as_float: values.any(|v| matches!(v, Value::Float64(_))),
+            same_key: false,
             exact: false,
             ints: false,
         }
@@ -328,31 +335,36 @@ impl JoinKeys {
         let right = right.iter().fold(0, |all, row| all | kinds(&row[r]));
         let all = left | right;
         let (left_items, right_items) = (left & !ARRAY, right & !ARRAY);
-        let exact = if left == 0 || right == 0 {
+        let are_numbers = (left_items | right_items) & !(INT | NUMERIC | FLOAT) == 0;
+        let has_keys = if left == 0 || right == 0 {
             true
         } else if left & ARRAY != right & ARRAY {
             false
         } else if left_items == 0 || right_items == 0 {
             true
-        } else if (left_items | right_items) & !(INT | NUMERIC | FLOAT) == 0 {
-            // Two integers in different columns are not compared as floats.
-            all & FLOAT == 0 || left_items == FLOAT || right_items == FLOAT
         } else {
-            left_items == right_items && left_items.is_power_of_two()
+            are_numbers || (left_items == right_items && left_items.is_power_of_two())
         };
+        // Only a float makes `=` compare as floats, but a `NUMERIC` column of the first versions can
+        // have both floats and numerics.
+        let mixes_floats =
+            are_numbers && all & FLOAT != 0 && left_items != FLOAT && right_items != FLOAT;
         Self {
             as_float: all & FLOAT != 0,
-            exact,
+            same_key: !has_keys,
+            exact: has_keys && !mixes_floats,
             ints: all & !INT == 0,
         }
     }
 
-    pub fn is_exact(&self) -> bool {
-        self.exact
+    /// Is `left = right`, for two values with the same key?
+    pub fn equal(&self, left: &Value, right: &Value) -> bool {
+        self.exact || left.cmp_sql(right) == Some(std::cmp::Ordering::Equal)
     }
 
     pub fn key(&self, v: &Value) -> HashableValue {
         match v {
+            _ if self.same_key => HashableValue::Null,
             Value::Int64(i) if self.as_float => {
                 HashableValue::from_value(&Value::Float64(*i as f64))
             }
@@ -450,6 +462,9 @@ pub fn vectorized_hash_join(
             {
                 for &ri in r_indices {
                     interrupt.tick()?;
+                    if !keys.equal(lv, &right_rows[ri][right_key_idx]) {
+                        continue;
+                    }
                     matched = true;
                     matched_right[ri] = true;
                     let mut combined = Vec::with_capacity(left_width + right_width);
@@ -656,6 +671,12 @@ pub fn vectorized_hash_join_multi(
             if !any_null && let Some(r_indices) = ht.get(&probe_key) {
                 for &ri in r_indices {
                     interrupt.tick()?;
+                    let equal = |(l, r, k): &(usize, usize, JoinKeys)| {
+                        k.equal(&lrow[*l], &right_rows[ri][*r])
+                    };
+                    if !key_pairs.iter().all(equal) {
+                        continue;
+                    }
                     matched = true;
                     matched_right[ri] = true;
                     let mut combined = Vec::with_capacity(left_width + right_width);

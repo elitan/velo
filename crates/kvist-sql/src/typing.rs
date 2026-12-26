@@ -149,7 +149,7 @@ pub(crate) fn comparable(a: &T, b: &T) -> bool {
     }
 }
 
-fn undefined_operator(l: &T, op: BinaryOp, r: &T) -> SqlError {
+pub(crate) fn undefined_operator(l: &T, op: BinaryOp, r: &T) -> SqlError {
     let (l, r) = (l.pg_display_name(), r.pg_display_name());
     SqlError::undefined_operator(format!("{l} {} {r}", op.symbol()))
 }
