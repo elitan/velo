@@ -3,6 +3,7 @@
 //! Fuzzes randomized KV writes (including >4KB overflow values), deletes, range scans,
 //! branching, snapshots, PITR time-travel, O(delta) diffs, 3-way merges, checkpoints,
 //! epoch GC, and **sudden power cuts with torn writes** against a simple `BTreeMap` oracle.
+//! After a vacuum or a crash, every page of the data file must be in use or free, never both.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -28,6 +29,16 @@ pub struct DstReport {
     pub merges: usize,
     pub diffs_verified: usize,
     pub pages_reclaimed: usize,
+}
+
+/// An audit reads the trees of all commits. In long runs that gets slow, so only some steps do it
+/// after this one.
+const AUDIT_ALWAYS: usize = 3_000;
+
+/// Every tree must be sound, and no page may be lost or used twice.
+fn audit(store: &KvistStore, ctx: &str) {
+    let audit = (store.audit()).unwrap_or_else(|e| panic!("{ctx}: audit: {e}"));
+    assert!(audit.leaked.is_empty(), "{ctx}: {audit:?}");
 }
 
 /// Run a deterministic simulation with `seed` for `num_ops` randomized operations.
@@ -60,6 +71,7 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
 
     let mut next_branch_num = 1usize;
     let mut next_snap_num = 1usize;
+    let mut vacuums = 0usize;
     let mut report = DstReport {
         seed,
         total_ops: num_ops,
@@ -142,8 +154,17 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
                 let cloned = oracle_branches.get(&active_branch).unwrap().clone();
                 oracle_snapshots.insert(snap, cloned);
             }
-            // 68..73: Restore snapshot onto a branch
-            68..73 if !oracle_snapshots.is_empty() => {
+            // 68..70: Delete a snapshot
+            68..70 if !oracle_snapshots.is_empty() => {
+                let snaps: Vec<String> = oracle_snapshots.keys().cloned().collect();
+                let snap = &snaps[rng.random_range(0..snaps.len())];
+                store
+                    .delete_snapshot(snap)
+                    .unwrap_or_else(|e| panic!("seed={seed} step={step}: delete_snapshot: {e}"));
+                oracle_snapshots.remove(snap);
+            }
+            // 70..73: Restore snapshot onto a branch
+            70..73 if !oracle_snapshots.is_empty() => {
                 let snaps: Vec<String> = oracle_snapshots.keys().cloned().collect();
                 let snap = &snaps[rng.random_range(0..snaps.len())];
                 store
@@ -268,6 +289,10 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
                     .vacuum()
                     .unwrap_or_else(|e| panic!("seed={seed} step={step}: vacuum: {e}"));
                 assert_eq!(before, observe(), "seed={seed} step={step}: vacuum");
+                if step < AUDIT_ALWAYS || vacuums.is_multiple_of(20) {
+                    audit(&store, &format!("seed={seed} step={step}: vacuum"));
+                }
+                vacuums += 1;
                 report.pages_reclaimed += vacuumed.pages_freed;
                 report.checkpoints += 1;
             }
@@ -294,6 +319,9 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
                 )
                 .unwrap_or_else(|e| panic!("seed={seed} step={step}: crash recovery failed: {e}"));
                 report.crashes_survived += 1;
+                if step < AUDIT_ALWAYS || report.crashes_survived.is_multiple_of(20) {
+                    audit(&store, &format!("seed={seed} step={step}: post-crash"));
+                }
 
                 // Verify EVERY single committed branch and snapshot survived intact!
                 for (bname, expected) in &oracle_branches {
@@ -352,6 +380,7 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
     }
 
     // Final full-state audit across all branches!
+    audit(&store, &format!("seed={seed}: final"));
     for (bname, expected) in &oracle_branches {
         let actual: BTreeMap<Vec<u8>, Vec<u8>> = store
             .read_branch(bname)

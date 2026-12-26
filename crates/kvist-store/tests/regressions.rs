@@ -541,6 +541,7 @@ fn vacuum_runs_alongside_readers_and_writers() {
         stop.store(true, Ordering::Relaxed);
         assert!(freed > 0);
     });
+    assert_eq!(store.audit().unwrap().leaked, []);
     assert_eq!(dump(&store, "main").len(), 500);
 }
 

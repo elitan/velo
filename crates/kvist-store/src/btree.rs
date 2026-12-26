@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
+use std::convert::Infallible;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -67,6 +68,55 @@ impl Deref for PageRef<'_> {
     }
 }
 
+/// How deep functions recurse into a tree. A tree has less than ten levels, but older versions could
+/// add hundreds: see [`merge_small_child`]. Threads have enough stack for this many. Reading works
+/// for higher trees too, and writers call [`btree_flatten_if_high`].
+const MAX_HEIGHT: usize = 400;
+
+/// Following a damaged tree can lead in circles. No tree has this many levels.
+const MAX_DEPTH: usize = 1 << 16;
+
+fn check_height(pid: PageId, height: usize) -> Result<()> {
+    check_below(pid, height, MAX_HEIGHT)
+}
+
+fn check_depth(pid: PageId, depth: usize) -> Result<()> {
+    check_below(pid, depth, MAX_DEPTH)
+}
+
+fn check_below(pid: PageId, height: usize, max: usize) -> Result<()> {
+    if height < max {
+        Ok(())
+    } else {
+        Err(corrupt(pid, "the tree is too high"))
+    }
+}
+
+/// Makes sure that each leaf only has keys after those of the leaf before. Otherwise a damaged tree
+/// could return rows twice, or the same few pages over and over.
+#[derive(Default)]
+struct LeafOrder(Option<Vec<u8>>);
+
+impl LeafOrder {
+    fn check(&mut self, pid: PageId, leaf: &Page) -> Result<()> {
+        let n = leaf.entry_count();
+        if n == 0 {
+            return Err(corrupt(pid, "empty leaf"));
+        }
+        if self
+            .0
+            .as_deref()
+            .is_some_and(|last| last >= leaf.leaf_key(0))
+        {
+            return Err(corrupt(pid, "keys out of order"));
+        }
+        let last = self.0.get_or_insert_default();
+        last.clear();
+        last.extend_from_slice(leaf.leaf_key(n - 1));
+        Ok(())
+    }
+}
+
 /// Page allocation context for a single CoW write transaction.
 /// Pages allocated inside the current `tx_id` live in `staged` (zero cache locks, zero Arc clones!)
 /// and have their Merkle-lite subtree hashes refreshed ONCE at batch commit (`finish_batch`).
@@ -80,6 +130,8 @@ pub struct PageAlloc<'a> {
     pub staged: FxHashMap<PageId, Page>,
     pub defer_hashes: bool,
     pub skip_hashes: bool,
+    /// Whether values may need [`Self::release_overflow`].
+    wrote_overflow: bool,
 }
 
 impl<'a> PageAlloc<'a> {
@@ -100,6 +152,7 @@ impl<'a> PageAlloc<'a> {
             staged: FxHashMap::with_hasher(FxBuildHasher),
             defer_hashes: false,
             skip_hashes: false,
+            wrote_overflow: false,
         }
     }
 
@@ -113,6 +166,42 @@ impl<'a> PageAlloc<'a> {
         };
         self.owned_in_tx.insert(pid);
         pid
+    }
+
+    /// Make a page reusable that this transaction allocated and does not need after all. Does
+    /// nothing for pages of earlier commits: others still read them, until GC frees them.
+    fn release(&mut self, pid: PageId) -> bool {
+        let owned = self.owned_in_tx.remove(&pid);
+        if owned {
+            if self.staged.remove(&pid).is_none() {
+                self.cache.remove(pid);
+            }
+            self.free_pages.push(pid);
+        }
+        owned
+    }
+
+    /// Call this before the value at `idx` of `leaf` goes away.
+    fn release_overflow(&mut self, leaf: &Page, idx: usize) -> Result<()> {
+        if self.wrote_overflow
+            && let LeafValueRef::Overflow { mut first_page, .. } = leaf.leaf_entry(idx).1
+        {
+            while self.owned_in_tx.contains(&first_page) {
+                let next = self.cache.get(self.io, first_page)?.extra();
+                self.release(first_page);
+                first_page = next;
+            }
+        }
+        Ok(())
+    }
+
+    /// Give back everything after a failure. Nothing may refer to pages of this transaction.
+    pub fn rollback(&mut self) {
+        for pid in std::mem::take(&mut self.owned_in_tx) {
+            self.cache.remove(pid);
+            self.free_pages.push(pid);
+        }
+        self.staged.clear();
     }
 
     pub fn read_page(&self, pid: PageId) -> Result<PageRef<'_>> {
@@ -166,7 +255,7 @@ impl<'a> PageAlloc<'a> {
             return Ok(());
         }
         if !self.skip_hashes && root != 0 {
-            self.rehash_staged_recursive(root)?;
+            self.rehash_staged_recursive(root, 0)?;
         }
         for (pid, page) in self.staged.drain() {
             self.cache.put_dirty(pid, page);
@@ -174,7 +263,8 @@ impl<'a> PageAlloc<'a> {
         Ok(())
     }
 
-    fn rehash_staged_recursive(&mut self, pid: PageId) -> Result<Hash128> {
+    fn rehash_staged_recursive(&mut self, pid: PageId, height: usize) -> Result<Hash128> {
+        check_height(pid, height)?;
         let Some(kind) = self.staged.get(&pid).map(|p| p.kind()) else {
             return self.cache.get_subtree_hash(self.io, pid);
         };
@@ -205,14 +295,14 @@ impl<'a> PageAlloc<'a> {
                 let mut any_unhashed = false;
                 for (sep, child) in seps.iter().zip(children.iter()) {
                     h.update_bytes(sep);
-                    let ch = self.rehash_staged_recursive(*child)?;
+                    let ch = self.rehash_staged_recursive(*child, height + 1)?;
                     if ch == Hash128(0, 0) {
                         any_unhashed = true;
                     }
                     h.update_u64(ch.0);
                     h.update_u64(ch.1);
                 }
-                let rh = self.rehash_staged_recursive(right)?;
+                let rh = self.rehash_staged_recursive(right, height + 1)?;
                 if rh == Hash128(0, 0) {
                     any_unhashed = true;
                 }
@@ -231,6 +321,7 @@ impl<'a> PageAlloc<'a> {
     }
 
     pub fn write_overflow(&mut self, bytes: &[u8]) -> PageId {
+        self.wrote_overflow = true;
         let chunks: Vec<&[u8]> = bytes.chunks(Page::OVERFLOW_CAPACITY).collect();
         let mut next_pid = 0u64;
         for chunk in chunks.into_iter().rev() {
@@ -264,20 +355,53 @@ impl<'a> PageAlloc<'a> {
     }
 }
 
+fn corrupt(page_id: PageId, reason: impl Into<String>) -> StoreError {
+    StoreError::CorruptPage {
+        page_id,
+        reason: reason.into(),
+    }
+}
+
+/// Read the `total_len` bytes stored in the pages from `first` on. A chain that does not have
+/// exactly that many is an error, and never a value that is cut off.
+fn read_chain(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    first: PageId,
+    total_len: usize,
+    kind: PageKind,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(total_len.min(1 << 20));
+    let mut pid = first;
+    // Brent's algorithm: `seen` moves on at each power of two, so that a cycle leads back to it.
+    let (mut seen, mut count) = (0, 0usize);
+    while out.len() < total_len {
+        if pid == 0 || pid == seen {
+            return Err(corrupt(first, "the chain of pages is broken"));
+        }
+        count += 1;
+        if count.is_power_of_two() {
+            seen = pid;
+        }
+        let page = cache.get(io, pid)?;
+        let len = (total_len - out.len()).min(Page::OVERFLOW_CAPACITY);
+        let is_last = out.len() + len == total_len;
+        if page.kind() != kind || page.payload_len() != len || (page.extra() == 0) != is_last {
+            return Err(corrupt(pid, "does not belong into this chain of pages"));
+        }
+        out.extend_from_slice(page.payload_slice());
+        pid = page.extra();
+    }
+    Ok(out)
+}
+
 pub fn read_overflow(
     io: &dyn StorageIo,
     cache: &PageCache,
-    mut pid: PageId,
+    pid: PageId,
     total_len: usize,
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(total_len);
-    while pid != 0 && out.len() < total_len {
-        let p = cache.get(io, pid)?;
-        out.extend_from_slice(p.payload_slice());
-        pid = p.extra();
-    }
-    out.truncate(total_len);
-    Ok(out)
+    read_chain(io, cache, pid, total_len, PageKind::Overflow)
 }
 
 pub fn read_meta_blob(
@@ -286,20 +410,20 @@ pub fn read_meta_blob(
     pid: PageId,
     total_len: usize,
 ) -> Result<Vec<u8>> {
-    read_overflow(io, cache, pid, total_len)
+    read_chain(io, cache, pid, total_len, PageKind::Meta)
 }
 
 fn resolve_leaf_value_owned(
     io: &dyn StorageIo,
     cache: &PageCache,
-    v: &LeafValueOwned,
+    v: LeafValueOwned,
 ) -> Result<Vec<u8>> {
     match v {
-        LeafValueOwned::Inline(b) => Ok(b.clone()),
+        LeafValueOwned::Inline(b) => Ok(b),
         LeafValueOwned::Overflow {
             total_len,
             first_page,
-        } => read_overflow(io, cache, *first_page, *total_len as usize),
+        } => read_overflow(io, cache, first_page, total_len as usize),
     }
 }
 
@@ -371,7 +495,8 @@ pub fn btree_get_with<R>(
         Corrupt(PageKind),
     }
     let mut f_opt = Some(f);
-    loop {
+    for height in 0.. {
+        check_depth(root, height)?;
         let step = cache.with_page(io, root, |page| match page.kind() {
             PageKind::Leaf => match page.leaf_search(key) {
                 Ok(idx) => {
@@ -412,6 +537,7 @@ pub fn btree_get_with<R>(
             }
         }
     }
+    unreachable!()
 }
 
 /// Collect up to `>= min_subtrees` disjoint subtrees covering `[start, end)` for parallel
@@ -428,7 +554,10 @@ pub fn btree_collect_range_subtrees(
         return Ok(Vec::new());
     }
     let mut frontier = vec![root];
+    let mut height = 0;
     while frontier.len() < min_subtrees {
+        check_depth(root, height)?;
+        height += 1;
         let mut next = Vec::with_capacity(frontier.len() * 8);
         let mut expanded_any = false;
         for &pid in &frontier {
@@ -479,70 +608,72 @@ pub fn btree_for_each_range<E>(
     if root == 0 {
         return Ok(true);
     }
-    let page = cache.get(io, root).map_err(Ok)?;
-    match page.kind() {
-        PageKind::Leaf => {
-            let n = page.entry_count();
-            let first = match start {
-                Some(s) => match page.leaf_search(s) {
-                    Ok(i) | Err(i) => i,
-                },
-                None => 0,
-            };
-            for i in first..n {
-                let (k, vref) = page.leaf_entry(i);
-                if let Some(e) = end
-                    && k >= e
-                {
-                    return Ok(false);
-                }
-                let keep_going = match vref {
-                    LeafValueRef::Inline(b) => f(k, b).map_err(Err)?,
-                    LeafValueRef::Overflow {
-                        total_len,
-                        first_page,
-                    } => {
-                        let buf =
-                            read_overflow(io, cache, first_page, total_len as usize).map_err(Ok)?;
-                        f(k, &buf).map_err(Err)?
-                    }
+    let mut order = LeafOrder::default();
+    // The internal pages above the next one, each with the index of its next child.
+    let mut stack: Vec<(Arc<Page>, usize)> = Vec::with_capacity(8);
+    let mut pid = root;
+    loop {
+        check_depth(pid, stack.len()).map_err(Ok)?;
+        let page = cache.get(io, pid).map_err(Ok)?;
+        match page.kind() {
+            PageKind::Leaf => {
+                order.check(pid, &page).map_err(Ok)?;
+                let n = page.entry_count();
+                let first = match start {
+                    Some(s) => match page.leaf_search(s) {
+                        Ok(i) | Err(i) => i,
+                    },
+                    None => 0,
                 };
-                if !keep_going {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        PageKind::Internal => {
-            let n = page.entry_count();
-            let start_child = match start {
-                Some(s) => page.internal_find_child(s).0,
-                None => 0,
-            };
-            for i in start_child..=n {
-                if i > 0
-                    && let Some(e) = end
-                {
-                    let (prev_sep, _) = page.internal_entry(i - 1);
-                    if prev_sep >= e {
+                for i in first..n {
+                    let (k, vref) = page.leaf_entry(i);
+                    if let Some(e) = end
+                        && k >= e
+                    {
+                        return Ok(false);
+                    }
+                    let keep_going = match vref {
+                        LeafValueRef::Inline(b) => f(k, b).map_err(Err)?,
+                        LeafValueRef::Overflow {
+                            total_len,
+                            first_page,
+                        } => {
+                            let buf = read_overflow(io, cache, first_page, total_len as usize)
+                                .map_err(Ok)?;
+                            f(k, &buf).map_err(Err)?
+                        }
+                    };
+                    if !keep_going {
                         return Ok(false);
                     }
                 }
-                let child = if i < n {
-                    page.internal_entry(i).1
-                } else {
-                    page.extra()
-                };
-                if !btree_for_each_range(io, cache, child, start, end, f)? {
-                    return Ok(false);
-                }
             }
-            Ok(true)
+            PageKind::Internal => {
+                let first = start.map_or(0, |s| page.internal_find_child(s).0);
+                stack.push((page, first));
+            }
+            other => {
+                return Err(Ok(corrupt(pid, format!("unexpected page kind {other:?}"))));
+            }
         }
-        other => Err(Ok(StoreError::CorruptPage {
-            page_id: root,
-            reason: format!("unexpected page kind {other:?} during for_each_range"),
-        })),
+        pid = loop {
+            let Some((page, next)) = stack.last_mut() else {
+                return Ok(true);
+            };
+            let i = *next;
+            if i > page.entry_count() {
+                stack.pop();
+                continue;
+            }
+            if i > 0
+                && let Some(e) = end
+                && page.internal_key(i - 1) >= e
+            {
+                return Ok(false);
+            }
+            *next += 1;
+            break page.internal_child_at(i);
+        };
     }
 }
 
@@ -556,7 +687,8 @@ pub fn btree_get(
     if root == 0 {
         return Ok(None);
     }
-    loop {
+    for height in 0.. {
+        check_depth(root, height)?;
         let page = cache.get(io, root)?;
         match page.kind() {
             PageKind::Leaf => match page.leaf_search(key) {
@@ -589,6 +721,7 @@ pub fn btree_get(
             }
         }
     }
+    unreachable!()
 }
 
 /// Ordered range scan `[start, end)` with optional early-stop `limit` (reads only needed leaves!).
@@ -601,85 +734,18 @@ pub fn btree_range_limit(
     limit: Option<usize>,
     out: &mut Vec<(Vec<u8>, Vec<u8>)>,
 ) -> Result<()> {
-    if root == 0 {
+    let limit = limit.unwrap_or(usize::MAX);
+    if out.len() >= limit {
         return Ok(());
     }
-    if let Some(lim) = limit
-        && out.len() >= lim
-    {
-        return Ok(());
-    }
-    let page = cache.get(io, root)?;
-    match page.kind() {
-        PageKind::Leaf => {
-            let start_idx = match start {
-                Some(s) => match page.leaf_search(s) {
-                    Ok(i) | Err(i) => i,
-                },
-                None => 0,
-            };
-            let n = page.entry_count();
-            for i in start_idx..n {
-                if let Some(lim) = limit
-                    && out.len() >= lim
-                {
-                    break;
-                }
-                let (k, vref) = page.leaf_entry(i);
-                if let Some(e) = end
-                    && k >= e
-                {
-                    break;
-                }
-                let val = match vref {
-                    LeafValueRef::Inline(b) => b.to_vec(),
-                    LeafValueRef::Overflow {
-                        total_len,
-                        first_page,
-                    } => read_overflow(io, cache, first_page, total_len as usize)?,
-                };
-                out.push((k.to_vec(), val));
-            }
-            Ok(())
-        }
-        PageKind::Internal => {
-            let (entries, rightmost) = page.internal_entries_owned();
-            let n = entries.len();
-            let first_child = match start {
-                Some(s) => {
-                    let mut idx = 0;
-                    while idx < n && entries[idx].0.as_slice() <= s {
-                        idx += 1;
-                    }
-                    idx
-                }
-                None => 0,
-            };
-            for child_idx in first_child..=n {
-                if let Some(lim) = limit
-                    && out.len() >= lim
-                {
-                    break;
-                }
-                if child_idx > 0
-                    && let Some(e) = end
-                    && entries[child_idx - 1].0.as_slice() >= e
-                {
-                    break;
-                }
-                let cid = if child_idx < n {
-                    entries[child_idx].1
-                } else {
-                    rightmost
-                };
-                btree_range_limit(io, cache, cid, start, end, limit, out)?;
-            }
-            Ok(())
-        }
-        other => Err(StoreError::CorruptPage {
-            page_id: root,
-            reason: format!("unexpected page kind {other:?}"),
-        }),
+    let mut push = |k: &[u8], v: &[u8]| {
+        out.push((k.to_vec(), v.to_vec()));
+        Ok::<_, Infallible>(out.len() < limit)
+    };
+    match btree_for_each_range(io, cache, root, start, end, &mut push) {
+        Ok(_) => Ok(()),
+        Err(Ok(e)) => Err(e),
+        Err(Err(never)) => match never {},
     }
 }
 
@@ -699,6 +765,7 @@ pub struct BTreeCursor {
     io: Arc<dyn StorageIo>,
     cache: Arc<PageCache>,
     end: Option<Vec<u8>>,
+    order: LeafOrder,
     /// Stack of `(page, next_index)` where `next_index` is the next child (Internal) or slot (Leaf).
     stack: Vec<(Arc<Page>, usize)>,
     /// Keeps the originating MVCC snapshot pinned so GC cannot recycle pages mid-scan.
@@ -728,6 +795,7 @@ impl BTreeCursor {
             io,
             cache,
             end,
+            order: LeafOrder::default(),
             stack: Vec::with_capacity(8),
             _pin: pin,
         };
@@ -739,9 +807,11 @@ impl BTreeCursor {
 
     fn seek(&mut self, mut pid: PageId, start: Option<&[u8]>) -> Result<()> {
         loop {
+            check_depth(pid, self.stack.len())?;
             let page = self.cache.get(&*self.io, pid)?;
             match page.kind() {
                 PageKind::Leaf => {
+                    self.order.check(pid, &page)?;
                     let idx = match start {
                         Some(s) => match page.leaf_search(s) {
                             Ok(i) | Err(i) => i,
@@ -869,7 +939,7 @@ pub fn btree_put(
         return Ok(pid);
     }
 
-    match put_recursive(alloc, root, key, val_ref)? {
+    match put_recursive(alloc, (root, 0), key, val_ref)? {
         PutResult::Updated(new_root) => Ok(new_root),
         PutResult::Split {
             left,
@@ -885,21 +955,22 @@ pub fn btree_put(
 }
 
 /// Height of the *rightmost* spine (0 = empty, 1 = single leaf, 2 = internal -> leaf, ...).
-/// Deletes and bulk loads can leave subtrees of different heights, and `append_at_depth` walks
-/// the rightmost one.
+/// In trees written by older versions, subtrees can have different heights, and `append_at_depth`
+/// walks the rightmost one.
 fn btree_height(alloc: &PageAlloc<'_>, mut pid: PageId) -> Result<usize> {
     if pid == 0 {
         return Ok(0);
     }
-    let mut h = 0usize;
-    loop {
-        h += 1;
+    for height in 1.. {
+        check_height(pid, height)?;
         let page = alloc.read_page(pid)?;
-        if page.kind() == PageKind::Leaf {
-            return Ok(h);
+        match page.kind() {
+            PageKind::Leaf => return Ok(height),
+            PageKind::Internal => pid = page.extra(),
+            other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
         }
-        pid = page.extra();
     }
+    unreachable!()
 }
 
 /// Return the maximum key currently stored in `root` (descending rightmost spine in O(log N)).
@@ -907,7 +978,8 @@ fn btree_max_key(alloc: &PageAlloc<'_>, mut pid: PageId) -> Result<Option<Vec<u8
     if pid == 0 {
         return Ok(None);
     }
-    loop {
+    for height in 0.. {
+        check_height(pid, height)?;
         let page = alloc.read_page(pid)?;
         match page.kind() {
             PageKind::Leaf => {
@@ -928,6 +1000,7 @@ fn btree_max_key(alloc: &PageAlloc<'_>, mut pid: PageId) -> Result<Option<Vec<u8
             }
         }
     }
+    unreachable!()
 }
 
 /// Build a balanced CoW B+Tree bottom-up in O(N) from strictly ascending `(key, value)` pairs!
@@ -938,7 +1011,7 @@ fn build_sorted_subtree(
 ) -> Result<(PageId, usize)> {
     debug_assert!(!sorted_kvs.is_empty());
 
-    // 1. Pack sorted entries left-to-right into ~96%-full 4KB slotted leaf pages in ONE pass!
+    // Pack sorted entries left-to-right into ~96%-full 4KB slotted leaf pages in ONE pass!
     let mut level: Vec<(Vec<u8>, PageId)> = Vec::new();
     let mut cur_leaf = Page::new(PageKind::Leaf, alloc.tx_id);
     let mut cur_first_key: Option<Vec<u8>> = None;
@@ -977,68 +1050,112 @@ fn build_sorted_subtree(
         alloc.store_page(pid, cur_leaf)?;
         level.push((cur_first_key.unwrap(), pid));
     }
+    build_internal_levels(alloc, level)
+}
 
+/// Build a tree on top of `level`, which has the first key and the id of each leaf. Returns the
+/// root and the height.
+fn build_internal_levels(
+    alloc: &mut PageAlloc<'_>,
+    mut level: Vec<(Vec<u8>, PageId)>,
+) -> Result<(PageId, usize)> {
+    // Internal usable space ~4030 bytes; keep a comfortable margin
+    const MAX_INTERNAL_BYTES: usize = 3800;
     let mut height = 1usize;
-    // 2. Build internal levels bottom-up until a single root remains!
     while level.len() > 1 {
         height += 1;
-        let mut next_level: Vec<(Vec<u8>, PageId)> = Vec::new();
-        let mut idx = 0usize;
-        while idx < level.len() {
-            // Ensure we never leave a dangling 1-child orphan node at the end
-            let remaining = level.len() - idx;
-            let mut entries: Vec<(Vec<u8>, PageId)> = Vec::new();
-            let first_key = level[idx].0.clone();
-            let mut used_bytes = 0usize;
-            // Internal usable space ~3980 bytes; keep a comfortable margin
-            const MAX_INTERNAL_BYTES: usize = 3800;
-
-            let mut last_child = level[idx].1;
-            idx += 1;
-            while idx < level.len() {
-                // Leave at least 2 children for the next internal page if more remain
-                let left_after = level.len() - idx;
-                let sep = &level[idx].0;
-                let cell = 12 + sep.len();
-                if !entries.is_empty() && used_bytes + cell > MAX_INTERNAL_BYTES {
-                    break;
+        // The children of each page, with their first keys. The first key is not stored.
+        let mut groups: Vec<Vec<(Vec<u8>, PageId)>> = Vec::new();
+        let mut used_bytes = 0usize;
+        for child in level {
+            let cell = 12 + child.0.len();
+            match groups.last_mut() {
+                Some(group) if used_bytes + cell <= MAX_INTERNAL_BYTES => {
+                    group.push(child);
+                    used_bytes += cell;
                 }
-                if !entries.is_empty()
-                    && remaining > 2
-                    && left_after == 1
-                    && used_bytes + cell > MAX_INTERNAL_BYTES / 2
-                {
-                    // Fine to include the final child here so we never orphan 1 child!
+                _ => {
+                    groups.push(vec![child]);
+                    used_bytes = 0;
                 }
-                entries.push((sep.clone(), last_child));
-                used_bytes += cell;
-                last_child = level[idx].1;
-                idx += 1;
-                if level.len() - idx == 1
-                    && used_bytes + 12 + level[idx].0.len() <= MAX_INTERNAL_BYTES
-                {
-                    // Absorb the very last child into this page to avoid a 1-child orphan
-                    entries.push((level[idx].0.clone(), last_child));
-                    last_child = level[idx].1;
-                    idx += 1;
-                    break;
-                }
-            }
-            if entries.is_empty() {
-                // Should only happen if a previous page filled right before the final child;
-                // promote single child cleanly via split or direct wrap.
-                next_level.push((first_key, last_child));
-            } else {
-                let ipid = alloc.alloc_page();
-                let ipage = Page::rebuild_internal(alloc.tx_id, &entries, last_child);
-                alloc.store_page(ipid, ipage)?;
-                next_level.push((first_key, ipid));
             }
         }
-        level = next_level;
+        // A page needs two children. A full one has at least four, so it can give one away.
+        if let [.., full, last] = &mut groups[..]
+            && last.len() == 1
+        {
+            last.splice(..0, full.pop());
+        }
+        level = Vec::with_capacity(groups.len());
+        for group in groups {
+            let mut children = group.into_iter();
+            let (first_key, mut last_child) = children.next().unwrap();
+            let entries: Vec<_> = children
+                .map(|(sep, child)| (sep, std::mem::replace(&mut last_child, child)))
+                .collect();
+            let pid = alloc.alloc_page();
+            let page = Page::rebuild_internal(alloc.tx_id, &entries, last_child);
+            alloc.store_page(pid, page)?;
+            level.push((first_key, pid));
+        }
     }
 
     Ok((level[0].1, height))
+}
+
+/// Older versions could write trees that are too high to change. If the path to one of `keys` is that
+/// long, build the internal pages again and return the new root. Leaves stay as they are.
+///
+/// Call this before the transaction changes the tree.
+pub fn btree_flatten_if_high<'k>(
+    alloc: &mut PageAlloc<'_>,
+    root: PageId,
+    keys: impl Iterator<Item = &'k [u8]>,
+) -> Result<PageId> {
+    // Leaves room for the levels that this transaction adds.
+    const HIGH: usize = MAX_HEIGHT / 2;
+    let mut is_high = false;
+    for key in keys {
+        let (mut pid, mut height) = (root, 0);
+        while pid != 0 && height < HIGH {
+            let page = alloc.read_page(pid)?;
+            if page.kind() != PageKind::Internal {
+                break;
+            }
+            pid = page.internal_find_child(key).1;
+            height += 1;
+        }
+        if height == HIGH {
+            is_high = true;
+            break;
+        }
+    }
+    if !is_high {
+        return Ok(root);
+    }
+
+    let mut leaves = Vec::new();
+    let mut order = LeafOrder::default();
+    let mut seen = HashSet::new();
+    let mut todo = vec![root];
+    while let Some(pid) = todo.pop() {
+        if !seen.insert(pid) {
+            return Err(corrupt(pid, "the tree uses this page twice"));
+        }
+        let page = alloc.read_page(pid)?;
+        match page.kind() {
+            PageKind::Leaf => {
+                order.check(pid, &page)?;
+                leaves.push((page.leaf_key(0).to_vec(), pid));
+            }
+            PageKind::Internal => {
+                let children = (0..=page.entry_count()).rev();
+                todo.extend(children.map(|i| page.internal_child_at(i)));
+            }
+            other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
+        }
+    }
+    Ok(build_internal_levels(alloc, leaves)?.0)
 }
 
 /// Splice `right` (height `hr`, all keys >= `sep_key`) onto the right side of `left` (height `hl`,
@@ -1248,13 +1365,19 @@ pub fn btree_bulk_put_sorted(
 
 fn put_recursive(
     alloc: &mut PageAlloc<'_>,
-    pid: PageId,
+    (pid, height): (PageId, usize),
     key: &[u8],
     val: LeafValueRef<'_>,
 ) -> Result<PutResult> {
+    check_height(pid, height)?;
     let (new_pid, mut page) = alloc.cow_page(pid)?;
     match page.kind() {
         PageKind::Leaf => {
+            if alloc.wrote_overflow
+                && let Ok(idx) = page.leaf_search(key)
+            {
+                alloc.release_overflow(&page, idx)?;
+            }
             if page.leaf_put_ref(key, val.clone()) {
                 alloc.store_page(new_pid, page)?;
                 return Ok(PutResult::Updated(new_pid));
@@ -1299,7 +1422,7 @@ fn put_recursive(
         }
         PageKind::Internal => {
             let (child_idx, child_pid) = page.internal_find_child(key);
-            match put_recursive(alloc, child_pid, key, val)? {
+            match put_recursive(alloc, (child_pid, height + 1), key, val)? {
                 PutResult::Updated(new_child) => {
                     page.internal_set_child_at(child_idx, new_child);
                     alloc.store_page(new_pid, page)?;
@@ -1340,152 +1463,117 @@ pub fn btree_delete(alloc: &mut PageAlloc<'_>, root: PageId, key: &[u8]) -> Resu
     if root == 0 {
         return Ok((0, false));
     }
-    let (new_root, existed) = delete_recursive(alloc, root, key)?;
-    if new_root == 0 {
-        return Ok((0, existed));
-    }
-    let p = alloc.read_page(new_root)?;
-    if p.kind() == PageKind::Internal && p.entry_count() == 0 {
-        return Ok((p.extra(), existed));
-    }
-    Ok((new_root, existed))
-}
-
-fn leaf_used_bytes(entries: &[(Vec<u8>, LeafValueOwned)]) -> usize {
-    entries
-        .iter()
-        .map(|(k, v)| Page::leaf_cell_size(k.len(), v) + 2)
-        .sum()
-}
-
-fn delete_recursive(alloc: &mut PageAlloc<'_>, pid: PageId, key: &[u8]) -> Result<(PageId, bool)> {
-    let (kind, found_or_child) = {
-        let page_ro = alloc.read_page(pid)?;
-        match page_ro.kind() {
-            PageKind::Leaf => (PageKind::Leaf, (0, page_ro.leaf_search(key).is_ok() as u64)),
-            PageKind::Internal => (PageKind::Internal, page_ro.internal_find_child(key)),
-            other => {
-                return Err(StoreError::CorruptPage {
-                    page_id: pid,
-                    reason: format!("unexpected page kind {other:?}"),
-                });
-            }
+    let (mut root, existed) = delete_recursive(alloc, (root, 0), key)?;
+    while existed && root != 0 {
+        let page = alloc.read_page(root)?;
+        if page.kind() != PageKind::Internal || page.entry_count() > 0 {
+            break;
         }
-    };
-    match kind {
-        PageKind::Leaf => {
-            if found_or_child.1 == 0 {
-                return Ok((pid, false));
+        let only_child = page.extra();
+        alloc.release(root);
+        root = only_child;
+    }
+    Ok((root, existed))
+}
+
+/// Merge the child of `page` at `idx` with one next to it if it has few entries and both fit into
+/// one page.
+///
+/// Leaves always stay at the same depth: a page keeps its place in the tree even if it only has a
+/// single child left. Moving that child up instead made some subtrees lower than others, and each
+/// later bulk load could then add a level to the tree.
+fn merge_small_child(alloc: &mut PageAlloc<'_>, page: &mut Page, idx: usize) -> Result<()> {
+    const MAX_MERGED_BYTES: usize = (PAGE_SIZE - HEADER_SIZE) * 85 / 100;
+    if alloc.read_page(page.internal_child_at(idx))?.entry_count() > 8 {
+        return Ok(());
+    }
+    for left in [Some(idx), idx.checked_sub(1)].into_iter().flatten() {
+        if left >= page.entry_count() {
+            continue;
+        }
+        let (l, r) = (
+            page.internal_child_at(left),
+            page.internal_child_at(left + 1),
+        );
+        let merged = {
+            let (lp, rp) = (alloc.read_page(l)?, alloc.read_page(r)?);
+            // Trees written by older versions can have leaves next to internal pages.
+            if lp.kind() != rp.kind() {
+                continue;
             }
+            let used = lp.used_bytes() + rp.used_bytes();
+            if lp.kind() == PageKind::Leaf {
+                if used > MAX_MERGED_BYTES {
+                    continue;
+                }
+                let mut entries = lp.leaf_entries_owned();
+                entries.extend(rp.leaf_entries_owned());
+                Page::rebuild_leaf(alloc.tx_id, &entries)
+            } else {
+                let sep = page.internal_key(left);
+                if used + 12 + sep.len() > MAX_MERGED_BYTES {
+                    continue;
+                }
+                let (mut entries, middle) = lp.internal_entries_owned();
+                let (right_entries, rightmost) = rp.internal_entries_owned();
+                entries.push((sep.to_vec(), middle));
+                entries.extend(right_entries);
+                Page::rebuild_internal(alloc.tx_id, &entries, rightmost)
+            }
+        };
+        alloc.release(l);
+        alloc.release(r);
+        let pid = alloc.alloc_page();
+        alloc.store_page(pid, merged)?;
+        page.internal_set_child_at(left + 1, pid);
+        page.internal_remove_child(left);
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn delete_recursive(
+    alloc: &mut PageAlloc<'_>,
+    (pid, height): (PageId, usize),
+    key: &[u8],
+) -> Result<(PageId, bool)> {
+    check_height(pid, height)?;
+    let page_ro = alloc.read_page(pid)?;
+    match page_ro.kind() {
+        PageKind::Leaf => {
+            let Ok(idx) = page_ro.leaf_search(key) else {
+                return Ok((pid, false));
+            };
             let (new_pid, mut page) = alloc.cow_page(pid)?;
+            alloc.release_overflow(&page, idx)?;
             page.leaf_delete(key);
             if page.entry_count() == 0 {
+                alloc.release(new_pid);
                 return Ok((0, true));
             }
             alloc.store_page(new_pid, page)?;
             Ok((new_pid, true))
         }
         PageKind::Internal => {
-            let (child_idx, child_pid) = found_or_child;
-            let (new_child, existed) = delete_recursive(alloc, child_pid, key)?;
+            let (child_idx, child_pid) = page_ro.internal_find_child(key);
+            let (new_child, existed) = delete_recursive(alloc, (child_pid, height + 1), key)?;
             if !existed {
                 return Ok((pid, false));
             }
             let (new_pid, mut page) = alloc.cow_page(pid)?;
             if new_child != 0 {
                 page.internal_set_child_at(child_idx, new_child);
-
-                // Underflow rebalancing: if a Leaf child dropped below 25% occupancy,
-                // merge it with an adjacent sibling leaf whenever both fit in one 4KB page!
-                let is_small_leaf = {
-                    let child_pg = alloc.read_page(new_child)?;
-                    child_pg.kind() == PageKind::Leaf && child_pg.entry_count() <= 8
-                };
-                if is_small_leaf {
-                    let (mut entries, mut rightmost) = page.internal_entries_owned();
-                    let n_children = entries.len() + 1;
-                    let merge_pair = if child_idx + 1 < n_children {
-                        Some((child_idx, child_idx + 1))
-                    } else if child_idx > 0 {
-                        Some((child_idx - 1, child_idx))
-                    } else {
-                        None
-                    };
-                    if let Some((li, ri)) = merge_pair {
-                        let l_pid = if li < entries.len() {
-                            entries[li].1
-                        } else {
-                            rightmost
-                        };
-                        let r_pid = if ri < entries.len() {
-                            entries[ri].1
-                        } else {
-                            rightmost
-                        };
-                        let combined_opt = {
-                            let lp = alloc.read_page(l_pid)?;
-                            let rp = alloc.read_page(r_pid)?;
-                            if lp.kind() == PageKind::Leaf && rp.kind() == PageKind::Leaf {
-                                let mut combined = lp.leaf_entries_owned();
-                                combined.extend(rp.leaf_entries_owned());
-                                if leaf_used_bytes(&combined)
-                                    <= (PAGE_SIZE - HEADER_SIZE) * 85 / 100
-                                {
-                                    Some(combined)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(combined) = combined_opt {
-                            let merged_pid = alloc.alloc_page();
-                            let merged_leaf = Page::rebuild_leaf(alloc.tx_id, &combined);
-                            alloc.store_page(merged_pid, merged_leaf)?;
-
-                            entries.remove(li);
-                            if li < entries.len() {
-                                entries[li].1 = merged_pid;
-                            } else {
-                                rightmost = merged_pid;
-                            }
-                            if entries.is_empty() {
-                                return Ok((rightmost, true));
-                            }
-                            let rebuilt = Page::rebuild_internal(alloc.tx_id, &entries, rightmost);
-                            alloc.store_page(new_pid, rebuilt)?;
-                            return Ok((new_pid, true));
-                        }
-                    }
-                }
-
-                alloc.store_page(new_pid, page)?;
-                return Ok((new_pid, true));
-            }
-
-            // Child became completely empty; remove it from this internal node.
-            let (mut entries, mut rightmost) = page.internal_entries_owned();
-            if entries.is_empty() {
+                merge_small_child(alloc, &mut page, child_idx)?;
+            } else if page.entry_count() > 0 {
+                page.internal_remove_child(child_idx);
+            } else {
+                alloc.release(new_pid);
                 return Ok((0, true));
             }
-            if child_idx < entries.len() {
-                entries.remove(child_idx);
-            } else {
-                let (_, prev_left) = entries.pop().unwrap();
-                rightmost = prev_left;
-            }
-            if entries.is_empty() {
-                return Ok((rightmost, true));
-            }
-            let rebuilt = Page::rebuild_internal(alloc.tx_id, &entries, rightmost);
-            alloc.store_page(new_pid, rebuilt)?;
+            alloc.store_page(new_pid, page)?;
             Ok((new_pid, true))
         }
-        other => Err(StoreError::CorruptPage {
-            page_id: pid,
-            reason: format!("unexpected page kind {other:?}"),
-        }),
+        other => Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
     }
 }
 
@@ -1496,38 +1584,94 @@ pub fn collect_reachable_pages(
     root: PageId,
     reachable: &mut HashSet<PageId>,
 ) -> Result<()> {
-    if root == 0 || !reachable.insert(root) {
-        return Ok(());
-    }
-    let page = cache.get(io, root)?;
-    match page.kind() {
-        PageKind::Leaf => {
-            let entries = page.leaf_entries_owned();
-            for (_, v) in entries {
-                if let LeafValueOwned::Overflow { mut first_page, .. } = v {
-                    while first_page != 0 && reachable.insert(first_page) {
-                        let ov = cache.get(io, first_page)?;
-                        first_page = ov.extra();
-                    }
-                }
-            }
+    let mut todo = vec![root];
+    while let Some(pid) = todo.pop() {
+        if pid == 0 || !reachable.insert(pid) {
+            continue;
         }
-        PageKind::Internal => {
-            let (entries, rightmost) = page.internal_entries_owned();
-            for (_, cid) in entries {
-                collect_reachable_pages(io, cache, cid, reachable)?;
-            }
-            collect_reachable_pages(io, cache, rightmost, reachable)?;
-        }
-        PageKind::Overflow | PageKind::Meta => {
-            let mut next = page.extra();
-            while next != 0 && reachable.insert(next) {
-                let p = cache.get(io, next)?;
-                next = p.extra();
-            }
+        let page = cache.get(io, pid)?;
+        let n = page.entry_count();
+        match page.kind() {
+            PageKind::Leaf => todo.extend((0..n).filter_map(|i| match page.leaf_entry(i).1 {
+                LeafValueRef::Overflow { first_page, .. } => Some(first_page),
+                LeafValueRef::Inline(_) => None,
+            })),
+            PageKind::Internal => todo.extend((0..=n).map(|i| page.internal_child_at(i))),
+            PageKind::Overflow | PageKind::Meta => todo.push(page.extra()),
         }
     }
     Ok(())
+}
+
+/// Check every rule that the tree rooted at `root` must follow, and return the pages it uses.
+/// Reads the whole tree: this is for tests and for looking into damaged databases.
+pub fn btree_verify(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+) -> Result<HashSet<PageId>> {
+    type Bound = Option<Vec<u8>>;
+    let mut pages = HashSet::new();
+    let mut leaf_depth = None;
+    let mut todo: Vec<(PageId, Bound, Bound, usize)> = Vec::new();
+    if root != 0 {
+        todo.push((root, None, None, 0));
+    }
+    while let Some((pid, lo, hi, depth)) = todo.pop() {
+        let bad = |reason: &str| Err(corrupt(pid, format!("{reason} (depth {depth})")));
+        if !pages.insert(pid) {
+            return bad("the tree uses this page twice");
+        }
+        let page = cache.get(io, pid)?;
+        page.check_layout().map_err(|e| corrupt(pid, e))?;
+        let n = page.entry_count();
+        let keys: Vec<&[u8]> = match page.kind() {
+            PageKind::Leaf => (0..n).map(|i| page.leaf_key(i)).collect(),
+            PageKind::Internal => (0..n).map(|i| page.internal_key(i)).collect(),
+            _ => return bad("not a tree page"),
+        };
+        if let (Some(lo), Some(first)) = (&lo, keys.first())
+            && *first < lo.as_slice()
+        {
+            return bad("a key is too small for its parent");
+        }
+        if let (Some(hi), Some(last)) = (&hi, keys.last())
+            && *last >= hi.as_slice()
+        {
+            return bad("a key is too large for its parent");
+        }
+        if page.kind() == PageKind::Leaf {
+            if *leaf_depth.get_or_insert(depth) != depth {
+                return bad("leaves are not at the same depth");
+            }
+            for i in 0..n {
+                if let LeafValueRef::Overflow {
+                    total_len,
+                    first_page,
+                } = page.leaf_entry(i).1
+                {
+                    read_overflow(io, cache, first_page, total_len as usize)?;
+                    let mut next = first_page;
+                    while next != 0 {
+                        if !pages.insert(next) {
+                            return bad("two values share an overflow page");
+                        }
+                        next = cache.get(io, next)?.extra();
+                    }
+                }
+            }
+            continue;
+        }
+        if depth == 0 && n == 0 {
+            return bad("the root has a single child");
+        }
+        for i in 0..=n {
+            let lo = i.checked_sub(1).map(|i| keys[i].to_vec()).or(lo.clone());
+            let hi = keys.get(i).map(|k| k.to_vec()).or(hi.clone());
+            todo.push((page.internal_child_at(i), lo, hi, depth + 1));
+        }
+    }
+    Ok(pages)
 }
 
 /// O(delta) structural diff between two CoW B+Tree roots.
@@ -1538,20 +1682,19 @@ pub fn btree_diff(
     root_a: PageId,
     root_b: PageId,
 ) -> Result<(Vec<DiffEntry>, DiffStats)> {
-    let mut stats = DiffStats {
-        pages_visited: 0,
-        subtrees_skipped: 0,
+    let mut diff = Diff {
+        io,
+        cache,
+        a: DiffSide::default(),
+        b: DiffSide::default(),
+        stats: DiffStats {
+            pages_visited: 0,
+            subtrees_skipped: 0,
+        },
     };
-    if root_a == root_b {
-        stats.subtrees_skipped += 1;
-        return Ok((Vec::new(), stats));
-    }
-
-    let mut map_a = BTreeMap::new();
-    let mut map_b = BTreeMap::new();
-    diff_collect(
-        io, cache, root_a, root_b, &mut map_a, &mut map_b, &mut stats,
-    )?;
+    diff.compare(root_a, root_b, 0)?;
+    let Diff { a, b, stats, .. } = diff;
+    let (map_a, map_b) = (a.rows, b.rows);
 
     let mut diffs = Vec::new();
     let mut it_a = map_a.into_iter().peekable();
@@ -1599,147 +1742,126 @@ pub fn btree_diff(
     Ok((diffs, stats))
 }
 
-fn collect_all_into(
-    io: &dyn StorageIo,
-    cache: &PageCache,
-    pid: PageId,
-    target: &mut BTreeMap<Vec<u8>, Vec<u8>>,
-    stats: &mut DiffStats,
-) -> Result<()> {
-    if pid == 0 {
-        return Ok(());
-    }
-    stats.pages_visited += 1;
-    let page = cache.get(io, pid)?;
-    match page.kind() {
-        PageKind::Leaf => {
-            let entries = page.leaf_entries_owned();
-            for (k, v) in entries {
-                let val = resolve_leaf_value_owned(io, cache, &v)?;
-                target.insert(k, val);
-            }
-        }
-        PageKind::Internal => {
-            let (entries, rightmost) = page.internal_entries_owned();
-            for (_, c) in entries {
-                collect_all_into(io, cache, c, target, stats)?;
-            }
-            collect_all_into(io, cache, rightmost, target, stats)?;
-        }
-        _ => {}
-    }
-    Ok(())
+/// The part of a tree that differs from the other one.
+#[derive(Default)]
+struct DiffSide {
+    rows: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Damaged trees can lead to the same page over and over.
+    seen: HashSet<PageId>,
 }
 
-fn diff_collect(
-    io: &dyn StorageIo,
-    cache: &PageCache,
-    pid_a: PageId,
-    pid_b: PageId,
-    out_a: &mut BTreeMap<Vec<u8>, Vec<u8>>,
-    out_b: &mut BTreeMap<Vec<u8>, Vec<u8>>,
-    stats: &mut DiffStats,
-) -> Result<()> {
-    if pid_a == pid_b {
-        stats.subtrees_skipped += 1;
-        return Ok(());
-    }
-    if pid_a == 0 {
-        return collect_all_into(io, cache, pid_b, out_b, stats);
-    }
-    if pid_b == 0 {
-        return collect_all_into(io, cache, pid_a, out_a, stats);
-    }
-    stats.pages_visited += 2;
-    let pa = cache.get(io, pid_a)?;
-    let pb = cache.get(io, pid_b)?;
-    let ha = pa.subtree_hash();
-    if ha != Hash128(0, 0) && ha == pb.subtree_hash() && pa.kind() == pb.kind() {
-        stats.subtrees_skipped += 1;
-        return Ok(());
-    }
+struct Diff<'a> {
+    io: &'a dyn StorageIo,
+    cache: &'a PageCache,
+    a: DiffSide,
+    b: DiffSide,
+    stats: DiffStats,
+}
 
-    match (pa.kind(), pb.kind()) {
-        (PageKind::Internal, PageKind::Internal) => {
-            let (ea, ra) = pa.internal_entries_owned();
-            let (eb, rb) = pb.internal_entries_owned();
-
-            type ChildRange = (Option<Vec<u8>>, Option<Vec<u8>>, PageId);
-            let build_children = |entries: &[(Vec<u8>, PageId)], right: PageId| {
-                let mut v: Vec<ChildRange> = Vec::with_capacity(entries.len() + 1);
-                let mut prev: Option<Vec<u8>> = None;
-                for (sep, cid) in entries {
-                    v.push((prev, Some(sep.clone()), *cid));
-                    prev = Some(sep.clone());
-                }
-                v.push((prev, None, right));
-                v
-            };
-
-            let ca = build_children(&ea, ra);
-            let cb = build_children(&eb, rb);
-
-            let mut ia = 0usize;
-            let mut ib = 0usize;
-            while ia < ca.len() && ib < cb.len() {
-                if ca[ia].0 == cb[ib].0 && ca[ia].1 == cb[ib].1 {
-                    diff_collect(io, cache, ca[ia].2, cb[ib].2, out_a, out_b, stats)?;
-                    ia += 1;
-                    ib += 1;
-                } else {
-                    let cmp_hi = match (&ca[ia].1, &cb[ib].1) {
-                        (None, None) => Ordering::Equal,
-                        (None, Some(_)) => Ordering::Greater,
-                        (Some(_), None) => Ordering::Less,
-                        (Some(ha), Some(hb)) => ha.cmp(hb),
-                    };
-                    match cmp_hi {
-                        Ordering::Less => {
-                            collect_all_into(io, cache, ca[ia].2, out_a, stats)?;
-                            ia += 1;
-                        }
-                        Ordering::Greater => {
-                            collect_all_into(io, cache, cb[ib].2, out_b, stats)?;
-                            ib += 1;
-                        }
-                        Ordering::Equal => {
-                            collect_all_into(io, cache, ca[ia].2, out_a, stats)?;
-                            collect_all_into(io, cache, cb[ib].2, out_b, stats)?;
-                            ia += 1;
-                            ib += 1;
-                        }
+impl Diff<'_> {
+    /// Add all rows of the tree at `pid` to one side.
+    fn collect(&mut self, pid: PageId, side: impl Fn(&mut Self) -> &mut DiffSide) -> Result<()> {
+        let mut todo = vec![pid];
+        while let Some(pid) = todo.pop() {
+            if pid == 0 {
+                continue;
+            }
+            if !side(self).seen.insert(pid) {
+                return Err(corrupt(pid, "the tree uses this page twice"));
+            }
+            self.stats.pages_visited += 1;
+            let page = self.cache.get(self.io, pid)?;
+            match page.kind() {
+                PageKind::Leaf => {
+                    for (k, v) in page.leaf_entries_owned() {
+                        let val = resolve_leaf_value_owned(self.io, self.cache, v)?;
+                        side(self).rows.insert(k, val);
                     }
                 }
-            }
-            while ia < ca.len() {
-                collect_all_into(io, cache, ca[ia].2, out_a, stats)?;
-                ia += 1;
-            }
-            while ib < cb.len() {
-                collect_all_into(io, cache, cb[ib].2, out_b, stats)?;
-                ib += 1;
-            }
-            Ok(())
-        }
-        _ => {
-            if pa.kind() == PageKind::Leaf {
-                for (k, v) in pa.leaf_entries_owned() {
-                    let val = resolve_leaf_value_owned(io, cache, &v)?;
-                    out_a.insert(k, val);
+                PageKind::Internal => {
+                    todo.extend((0..=page.entry_count()).map(|i| page.internal_child_at(i)));
                 }
-            } else {
-                collect_all_into(io, cache, pid_a, out_a, stats)?;
+                other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
             }
-            if pb.kind() == PageKind::Leaf {
-                for (k, v) in pb.leaf_entries_owned() {
-                    let val = resolve_leaf_value_owned(io, cache, &v)?;
-                    out_b.insert(k, val);
-                }
-            } else {
-                collect_all_into(io, cache, pid_b, out_b, stats)?;
-            }
-            Ok(())
         }
+        Ok(())
+    }
+
+    fn collect_a(&mut self, pid: PageId) -> Result<()> {
+        self.collect(pid, |d| &mut d.a)
+    }
+
+    fn collect_b(&mut self, pid: PageId) -> Result<()> {
+        self.collect(pid, |d| &mut d.b)
+    }
+
+    /// Compare two trees that cover the same range of keys.
+    fn compare(&mut self, pid_a: PageId, pid_b: PageId, height: usize) -> Result<()> {
+        if pid_a == pid_b {
+            self.stats.subtrees_skipped += 1;
+            return Ok(());
+        }
+        // Trees written by older versions can be too high to recurse into.
+        if pid_a == 0 || pid_b == 0 || height >= MAX_HEIGHT {
+            self.collect_a(pid_a)?;
+            return self.collect_b(pid_b);
+        }
+        let pa = self.cache.get(self.io, pid_a)?;
+        let pb = self.cache.get(self.io, pid_b)?;
+        let ha = pa.subtree_hash();
+        if ha != Hash128(0, 0) && ha == pb.subtree_hash() && pa.kind() == pb.kind() {
+            self.stats.pages_visited += 2;
+            self.stats.subtrees_skipped += 1;
+            return Ok(());
+        }
+        if (pa.kind(), pb.kind()) != (PageKind::Internal, PageKind::Internal) {
+            self.collect_a(pid_a)?;
+            return self.collect_b(pid_b);
+        }
+        self.stats.pages_visited += 2;
+        if !self.a.seen.insert(pid_a) || !self.b.seen.insert(pid_b) {
+            return Err(corrupt(pid_a, "a tree uses the same page twice"));
+        }
+
+        /// The keys before and after a child, and the child.
+        type ChildRange<'p> = (Option<&'p [u8]>, Option<&'p [u8]>, PageId);
+        fn children(page: &Page) -> Vec<ChildRange<'_>> {
+            let n = page.entry_count();
+            (0..=n)
+                .map(|i| {
+                    let lo = i.checked_sub(1).map(|i| page.internal_key(i));
+                    let hi = (i < n).then(|| page.internal_key(i));
+                    (lo, hi, page.internal_child_at(i))
+                })
+                .collect()
+        }
+        let (ca, cb) = (children(&pa), children(&pb));
+        let (mut ia, mut ib) = (0, 0);
+        while ia < ca.len() && ib < cb.len() {
+            let ((lo_a, hi_a, child_a), (lo_b, hi_b, child_b)) = (ca[ia], cb[ib]);
+            // `None` comes last.
+            let order = match (hi_a, hi_b) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            };
+            if order == Ordering::Equal && lo_a == lo_b {
+                self.compare(child_a, child_b, height + 1)?;
+            } else {
+                if order != Ordering::Greater {
+                    self.collect_a(child_a)?;
+                }
+                if order != Ordering::Less {
+                    self.collect_b(child_b)?;
+                }
+            }
+            ia += usize::from(order != Ordering::Greater);
+            ib += usize::from(order != Ordering::Less);
+        }
+        // The last children both end at `None`, so both sides are done.
+        debug_assert!(ia == ca.len() && ib == cb.len());
+        Ok(())
     }
 }
 
@@ -1819,7 +1941,8 @@ pub fn btree_three_way_merge(
         });
     }
 
-    let mut merged_root = target_root;
+    let keys = to_apply.iter().map(|(key, _)| key.as_slice());
+    let mut merged_root = btree_flatten_if_high(alloc, target_root, keys)?;
     let applied = to_apply.len();
     let prev_defer = alloc.defer_hashes;
     alloc.defer_hashes = true;

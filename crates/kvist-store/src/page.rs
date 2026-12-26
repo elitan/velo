@@ -1,4 +1,5 @@
 use crate::error::{Result, StoreError};
+use crate::superblock::FIRST_DATA_PAGE;
 
 pub const PAGE_SIZE: usize = 4096;
 pub const HEADER_SIZE: usize = 64;
@@ -10,6 +11,15 @@ pub const MAX_KEY_LEN: usize = 1024;
 pub const MAX_INLINE_VAL_LEN: usize = 900;
 
 pub type PageId = u64;
+
+/// Offsets in the data file have to fit into an `i64`.
+pub const MAX_PAGE_ID: PageId = i64::MAX as u64 / PAGE_SIZE as u64 - 1;
+
+/// Can this page belong to a tree or to a chain of overflow or metadata pages?
+#[inline]
+pub(crate) fn is_data_page(pid: PageId) -> bool {
+    (FIRST_DATA_PAGE..=MAX_PAGE_ID).contains(&pid)
+}
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +201,97 @@ impl Page {
                 page_id,
                 reason: format!("checksum mismatch (stored={stored:#x}, computed={computed:#x})"),
             });
+        }
+        self.check_layout()
+            .map_err(|reason| StoreError::CorruptPage {
+                page_id,
+                reason: reason.into(),
+            })
+    }
+
+    /// Check everything that reading and changing the page relies on. The checksum only says that
+    /// the page is what was written, not that it makes sense.
+    pub fn check_layout(&self) -> std::result::Result<(), &'static str> {
+        let kind = self.kind();
+        let next_ok = |pid: PageId| pid == 0 || is_data_page(pid);
+        if matches!(kind, PageKind::Overflow | PageKind::Meta) {
+            if self.payload_len() == 0 || self.payload_len() > Self::OVERFLOW_CAPACITY {
+                return Err("bad payload length");
+            }
+            return if next_ok(self.extra()) {
+                Ok(())
+            } else {
+                Err("bad next page")
+            };
+        }
+
+        let n = self.entry_count();
+        let heap = self.free_end() as usize;
+        if self.free_start() as usize != HEADER_SIZE + n * 2
+            || heap < HEADER_SIZE + n * 2
+            || heap > PAGE_SIZE
+        {
+            return Err("bad entry count or free space");
+        }
+        if kind == PageKind::Leaf && n == 0 {
+            return Err("empty leaf");
+        }
+        if kind == PageKind::Internal && !is_data_page(self.extra()) {
+            return Err("bad child page");
+        }
+        // One bit for each byte that belongs to a cell.
+        let mut used = [0u64; PAGE_SIZE / 64];
+        let mut prev: Option<&[u8]> = None;
+        for i in 0..n {
+            let off = self.slot_offset(i);
+            let key_at = off + if kind == PageKind::Leaf { 7 } else { 10 };
+            if off < heap || key_at > PAGE_SIZE {
+                return Err("cell out of bounds");
+            }
+            let key_len = u16::from_le_bytes([self.data[off], self.data[off + 1]]) as usize;
+            let key_end = key_at + key_len;
+            if key_len > MAX_KEY_LEN || key_end > PAGE_SIZE {
+                return Err("bad key length");
+            }
+            let key = &self.data[key_at..key_end];
+            if prev.is_some_and(|p| Self::cmp_key_fast(p, key) != std::cmp::Ordering::Less) {
+                return Err("keys out of order");
+            }
+            prev = Some(key);
+
+            let mut end = key_end;
+            if kind == PageKind::Leaf {
+                let val_len = u32::from_le_bytes(self.data[off + 2..off + 6].try_into().unwrap());
+                match self.data[off + 6] {
+                    0 if val_len as usize <= MAX_INLINE_VAL_LEN => end += val_len as usize,
+                    1 if val_len > 0 => end += 8,
+                    _ => return Err("bad value length or flags"),
+                }
+            }
+            if end > PAGE_SIZE {
+                return Err("value out of bounds");
+            }
+            let child = match kind {
+                PageKind::Internal => Some(off + 2),
+                _ => (self.data[off + 6] == 1).then_some(key_end),
+            };
+            if let Some(at) = child
+                && !is_data_page(u64::from_le_bytes(
+                    self.data[at..at + 8].try_into().unwrap(),
+                ))
+            {
+                return Err("bad child or overflow page");
+            }
+            let mut at = off;
+            while at < end {
+                let len = (64 - at % 64).min(end - at);
+                let mask = (u64::MAX >> (64 - len)) << (at % 64);
+                if used[at / 64] & mask != 0 {
+                    return Err("cells overlap");
+                }
+                used[at / 64] |= mask;
+                at += len;
+            }
         }
         Ok(())
     }
@@ -616,6 +717,37 @@ impl Page {
         } else {
             self.set_extra(child);
         }
+    }
+
+    /// Remove a child and one of the separators next to it.
+    pub fn internal_remove_child(&mut self, child_idx: usize) {
+        let n = self.entry_count();
+        let slot = child_idx.min(n - 1);
+        if child_idx == n {
+            self.set_extra(self.internal_child_at(slot));
+        }
+        for i in slot..n - 1 {
+            let s = self.slot_offset(i + 1) as u16;
+            self.set_slot_offset(i, s);
+        }
+        self.set_entry_count((n - 1) as u16);
+        self.set_free_start((HEADER_SIZE + (n - 1) * 2) as u16);
+    }
+
+    /// Bytes taken by the entries of a leaf or internal page, without what [`Self::compact_leaf`]
+    /// and [`Self::compact_internal`] get back.
+    pub fn used_bytes(&self) -> usize {
+        let is_leaf = self.kind() == PageKind::Leaf;
+        (0..self.entry_count())
+            .map(|i| {
+                2 + if is_leaf {
+                    let (key, val) = self.leaf_entry(i);
+                    Self::leaf_cell_size_ref(key.len(), &val)
+                } else {
+                    10 + self.internal_key(i).len()
+                }
+            })
+            .sum()
     }
 
     pub fn internal_entries_owned(&self) -> (Vec<(Vec<u8>, PageId)>, PageId) {

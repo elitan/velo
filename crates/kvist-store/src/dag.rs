@@ -410,7 +410,7 @@ impl DagState {
         }
 
         let n_free = read_u32(&mut pos)? as usize;
-        let mut free_pages = Vec::with_capacity(n_free);
+        let mut free_pages = Vec::with_capacity(n_free.min(src.len() / 8));
         for _ in 0..n_free {
             free_pages.push(read_u64(&mut pos)?);
         }
