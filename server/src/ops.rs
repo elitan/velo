@@ -31,6 +31,19 @@ pub struct BranchConnectionInfo {
     pub psql_command: String,
 }
 
+impl BranchConnectionInfo {
+    /// The same connection details for someone who must not get the password.
+    pub fn without_password(mut self) -> Self {
+        if let Some(pw) = self.password.take() {
+            let pw = format!(":{}@", percent_encode_uri_component(&pw));
+            for uri in [&mut self.uri, &mut self.neon_uri, &mut self.psql_command] {
+                *uri = uri.replacen(&pw, "@", 1);
+            }
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BranchEndpoint {
     pub port: u16,

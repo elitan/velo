@@ -3,8 +3,10 @@
 
 pub mod admin;
 pub mod cdc;
+pub mod cli;
 pub mod client;
 pub mod embed;
+mod http;
 pub mod manager;
 pub mod replication;
 pub mod tiering;
@@ -15,12 +17,15 @@ pub use client::{
     MAX_SQL_ROWS, OrphanGcReport, QueryStatRow, QueryStatsResult, RoleInfo, SchemaColumn,
     SchemaDiffResult, TableInfo, TableRowsPage, WireQueryResult, connect_local, create_database,
     create_role, delete_database, delete_role, disk_usage_for_path, execute_sql,
-    execute_sql_at_commit, get_table_rows, is_mutating_sql, list_databases,
+    execute_sql_at_commit, execute_sql_url, get_table_rows, is_mutating_sql, list_databases,
     list_databases_detailed, list_roles, list_schemas, list_tables, reset_role_password,
     sha256_path, verify_backup_sha256,
 };
 pub use embed::KvistDb;
-pub use kvist_sql::{DataType, QueryResult, Session, SqlError, SqlResult, Value};
+pub use kvist_sql::{
+    DataType, QueryResult, Session, SqlDiffRow, SqlError, SqlMergeConflict, SqlMergeReport,
+    SqlResult, Value,
+};
 pub use kvist_store::{
     BranchInfo, CommitId, DiffEntry, MergeStrategy, PAGE_SIZE, SnapshotInfo, StoreConfig,
 };

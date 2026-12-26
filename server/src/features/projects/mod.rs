@@ -3,7 +3,7 @@
 mod procedures;
 pub mod types;
 
-pub use procedures::create_project_inner;
+pub use procedures::{create_project_inner, delete_project_inner};
 
 use northstack::{Cron, Jobs, Rpc};
 

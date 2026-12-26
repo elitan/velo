@@ -85,6 +85,14 @@ pub async fn rows(ctx: Ctx<AppState>, input: ExplorerRowsInput) -> RpcResult<Exp
 
 pub async fn run_sql(ctx: Ctx<AppState>, input: RunSqlInput) -> RpcResult<RunSqlOutput> {
     let actor = require_auth(&ctx).await?;
+    run_sql_inner(&ctx.state, input, &actor).await
+}
+
+pub async fn run_sql_inner(
+    state: &AppState,
+    input: RunSqlInput,
+    actor: &str,
+) -> RpcResult<RunSqlOutput> {
     let sql = input.sql.trim();
     ensure!(!sql.is_empty(), "SQL query cannot be empty");
     ensure!(sql.len() <= 200_000, "SQL query is too large");
@@ -94,7 +102,7 @@ pub async fn run_sql(ctx: Ctx<AppState>, input: RunSqlInput) -> RpcResult<RunSql
         r#"SELECT * FROM branches WHERE id = $1"#,
         input.branch_id
     )
-    .fetch_optional(&ctx.state.db)
+    .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| RpcError::not_found("branch not found"))?;
 
@@ -106,7 +114,7 @@ pub async fn run_sql(ctx: Ctx<AppState>, input: RunSqlInput) -> RpcResult<RunSql
         )));
     }
 
-    let ep = ensure_branch_running(&ctx.state, input.branch_id)
+    let ep = ensure_branch_running(state, input.branch_id)
         .await
         .map_err(map_kvist_err)?;
     let db = input.database.as_deref().unwrap_or("postgres");
@@ -124,16 +132,15 @@ pub async fn run_sql(ctx: Ctx<AppState>, input: RunSqlInput) -> RpcResult<RunSql
     if !result.command.starts_with("SELECT")
         && !result.command.starts_with("SHOW")
         && !result.command.starts_with("EXPLAIN")
-        && let Some(rt) = ctx.realtime()
     {
-        rt.invalidate("explorer");
+        state.realtime.invalidate("explorer");
     }
 
     if branch.protected && mutating {
         let preview: String = sql.chars().take(160).collect();
         record_audit(
-            &ctx.state.db,
-            &actor,
+            &state.db,
+            actor,
             "explorer.sql_protected",
             &branch.slug,
             Some(&preview),

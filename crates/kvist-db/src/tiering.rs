@@ -10,8 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::TcpStream;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -179,99 +178,22 @@ impl S3HttpObjectStore {
         let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
         let (auth, payload_hash) = sign_s3_sigv4(&self.cfg, method, &uri, body, &amz_date);
 
-        let stream = TcpStream::connect(&self.cfg.endpoint_host)?;
-        stream.set_read_timeout(Some(self.cfg.timeout))?;
-        stream.set_write_timeout(Some(self.cfg.timeout))?;
-
-        let req = format!(
-            "{method} {uri} HTTP/1.1\r\n\
-             Host: {}\r\n\
-             Content-Length: {}\r\n\
-             x-amz-content-sha256: {payload_hash}\r\n\
-             x-amz-date: {amz_date}\r\n\
-             Authorization: {auth}\r\n\
-             Connection: close\r\n\r\n",
-            self.cfg.endpoint_host,
-            body.len()
-        );
-
-        if self.cfg.use_tls {
-            let host_only = self
-                .cfg
-                .endpoint_host
-                .split(':')
-                .next()
-                .unwrap_or(&self.cfg.endpoint_host)
-                .to_string();
-            let server_name = rustls::pki_types::ServerName::try_from(host_only)
-                .map_err(|e| TierError::Manifest(format!("invalid TLS server name: {e}")))?;
-            let roots = rustls::RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            };
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let tls_cfg = Arc::new(
-                rustls::ClientConfig::builder_with_provider(provider)
-                    .with_safe_default_protocol_versions()
-                    .map_err(|e| TierError::Manifest(format!("rustls config error: {e}")))?
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
-            );
-            let conn = rustls::ClientConnection::new(tls_cfg, server_name)
-                .map_err(|e| TierError::Manifest(format!("rustls handshake init: {e}")))?;
-            let mut tls_stream = rustls::StreamOwned::new(conn, stream);
-            tls_stream.write_all(req.as_bytes())?;
-            if !body.is_empty() {
-                tls_stream.write_all(body)?;
-            }
-            tls_stream.flush()?;
-            return read_http_response(tls_stream, method);
-        }
-
-        let mut stream = stream;
-        stream.write_all(req.as_bytes())?;
-        if !body.is_empty() {
-            stream.write_all(body)?;
-        }
-        stream.flush()?;
-        read_http_response(stream, method)
+        let (status, body) = crate::http::send(&crate::http::Request {
+            authority: &self.cfg.endpoint_host,
+            tls: self.cfg.use_tls,
+            method,
+            target: &uri,
+            headers: &[
+                ("x-amz-content-sha256", &payload_hash),
+                ("x-amz-date", &amz_date),
+                ("Authorization", &auth),
+            ],
+            body,
+            timeout: self.cfg.timeout,
+            max_response: u64::MAX - 1,
+        })?;
+        Ok((status, body))
     }
-}
-
-fn read_http_response<R: std::io::Read>(stream: R, method: &str) -> TierResult<(u16, Vec<u8>)> {
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line)?;
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(500);
-
-    let mut content_length: Option<usize> = None;
-    loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_length = v.trim().parse().ok();
-        }
-    }
-
-    let mut resp_body = Vec::new();
-    if method != "HEAD" {
-        if let Some(len) = content_length {
-            resp_body.resize(len, 0);
-            reader.read_exact(&mut resp_body)?;
-        } else {
-            reader.read_to_end(&mut resp_body)?;
-        }
-    }
-    Ok((status, resp_body))
 }
 
 impl ObjectStore for S3HttpObjectStore {

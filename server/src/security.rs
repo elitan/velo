@@ -3,32 +3,164 @@
 use argon2::Argon2;
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHasher, SaltString};
+use axum::http::{HeaderMap, header::AUTHORIZATION};
 use chrono::Utc;
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::features::api_keys::verify_bearer_token;
+use crate::db::{ApiKey, ApiKeyRole, Branch};
+use crate::features::api_keys::authenticate_api_key;
 
 const MIN_PASSWORD_LEN: usize = 8;
 const MAX_PASSWORD_LEN: usize = 128;
 
+/// Who sent a request, and what they may do.
+#[derive(Debug, Clone)]
+pub struct Principal {
+    /// Name for the audit log.
+    pub actor: String,
+    /// `None` has full access: a signed-in user, or a server with authentication turned off.
+    key: Option<ApiKey>,
+}
+
+/// `admin` includes `write`, which includes `read`.
+fn rank(role: ApiKeyRole) -> u8 {
+    match role {
+        ApiKeyRole::Read => 0,
+        ApiKeyRole::Write => 1,
+        ApiKeyRole::Admin => 2,
+    }
+}
+
+impl Principal {
+    fn full_access(actor: impl Into<String>) -> Self {
+        Self {
+            actor: actor.into(),
+            key: None,
+        }
+    }
+
+    fn has_role(&self, need: ApiKeyRole) -> bool {
+        self.key.as_ref().is_none_or(|k| rank(k.role) >= rank(need))
+    }
+
+    pub fn require_role(&self, need: ApiKeyRole) -> RpcResult<()> {
+        if self.has_role(need) {
+            return Ok(());
+        }
+        let need = match need {
+            ApiKeyRole::Read => "read",
+            ApiKeyRole::Write => "write",
+            ApiKeyRole::Admin => "admin",
+        };
+        Err(RpcError::forbidden(format!(
+            "This API key does not have the '{need}' role"
+        )))
+    }
+
+    /// Not limited to a project or to some branches.
+    pub fn is_unscoped(&self) -> bool {
+        self.project_scope().is_none() && self.branch_prefix().is_none()
+    }
+
+    pub fn project_scope(&self) -> Option<Uuid> {
+        self.key.as_ref().and_then(|k| k.project_id)
+    }
+
+    fn branch_prefix(&self) -> Option<&str> {
+        self.key.as_ref().and_then(|k| k.branch_prefix.as_deref())
+    }
+
+    /// Database passwords give write access, so a `read` key never sees them.
+    pub fn sees_passwords(&self) -> bool {
+        self.has_role(ApiKeyRole::Write)
+    }
+
+    pub fn can_see_project(&self, project_id: Uuid) -> bool {
+        self.project_scope().is_none_or(|id| id == project_id)
+    }
+
+    pub fn can_see_branch(&self, project_id: Uuid, slug: &str) -> bool {
+        self.can_see_project(project_id) && self.branch_prefix().is_none_or(|p| slug.starts_with(p))
+    }
+
+    /// For actions on everything in a project, which a key limited to some branches must not do.
+    pub fn require_whole_project(&self, project_id: Uuid, need: ApiKeyRole) -> RpcResult<()> {
+        self.require_role(need)?;
+        if self.can_see_project(project_id) && self.branch_prefix().is_none() {
+            return Ok(());
+        }
+        Err(RpcError::forbidden(
+            "This is outside the scope of this API key",
+        ))
+    }
+
+    pub fn require_branch(&self, project_id: Uuid, slug: &str, need: ApiKeyRole) -> RpcResult<()> {
+        self.require_role(need)?;
+        if self.can_see_branch(project_id, slug) {
+            return Ok(());
+        }
+        Err(RpcError::forbidden(format!(
+            "Branch '{slug}' is outside the scope of this API key"
+        )))
+    }
+
+    /// Whether data may be read *from* `branch` to create, reset or compare another branch. The
+    /// root branch is always allowed: a key for `agent-` branches needs something to branch from.
+    pub fn require_source(&self, branch: &Branch) -> RpcResult<()> {
+        if branch.is_root && self.can_see_project(branch.project_id) {
+            return Ok(());
+        }
+        self.require_branch(branch.project_id, &branch.slug, ApiKeyRole::Read)
+    }
+
+    /// For actions that no limited key may do, such as creating projects or managing API keys.
+    pub fn require_full_access(&self) -> RpcResult<()> {
+        if self.is_unscoped() && self.has_role(ApiKeyRole::Admin) {
+            return Ok(());
+        }
+        Err(RpcError::forbidden(
+            "This needs an API key with the 'admin' role and no project or branch scope",
+        ))
+    }
+}
+
+fn bearer_token(header: &str) -> Option<&str> {
+    header
+        .strip_prefix("Bearer ")
+        .or_else(|| header.strip_prefix("bearer "))
+        .map(str::trim)
+}
+
+/// Identify the API key behind a bearer token.
+pub async fn authenticate_token(db: &SqlitePool, token: &str) -> RpcResult<Principal> {
+    let key = authenticate_api_key(db, token).await?;
+    Ok(Principal {
+        actor: format!("api_key:{}", key.key_prefix),
+        key: Some(key),
+    })
+}
+
 /// Enforce authentication on RPC procedures when `state.config.auth_required` is enabled.
-/// Accepts either a valid `northstack` session cookie (`ctx.user()`) or an active
+/// Accepts either a valid `northstack` session cookie (`ctx.user()`) or an
 /// `Authorization: Bearer kvist_...` API key. Returns the actor identifier for audit logs.
+///
+/// RPC procedures belong to the dashboard and reach every project, so a key needs full access.
+/// Limited keys use `/api/v1`, which checks their role and scope for every request.
 pub async fn require_auth(ctx: &Ctx<AppState>) -> RpcResult<String> {
     if let Some(user) = ctx.user() {
         return Ok(user.email.clone());
     }
 
-    if let Some(auth_header) = ctx.header("authorization")
-        && let Some(token) = auth_header
-            .strip_prefix("Bearer ")
-            .or_else(|| auth_header.strip_prefix("bearer "))
-        && verify_bearer_token(&ctx.state.db, token).await
+    // A key that is sent has to be good, also when authentication is turned off.
+    if let Some(token) = ctx.header("authorization").and_then(bearer_token)
+        && token.starts_with("kvist_")
     {
-        return Ok(format!("api_key:{}", &token[..token.len().min(13)]));
+        let caller = authenticate_token(&ctx.state.db, token).await?;
+        caller.require_full_access()?;
+        return Ok(caller.actor);
     }
 
     if !ctx.state.config.auth_required {
@@ -38,6 +170,32 @@ pub async fn require_auth(ctx: &Ctx<AppState>) -> RpcResult<String> {
     Err(RpcError::unauthorized(
         "Authentication required. Sign in to Kvist first.",
     ))
+}
+
+/// Authenticate a `/api/v1` request. Only API keys work here, so a dashboard session cookie can not
+/// be used against it from another site.
+pub async fn authenticate_rest(state: &AppState, headers: &HeaderMap) -> RpcResult<Principal> {
+    // Expired keys count: a server must not open up because its last key ran out.
+    let keys = sqlx::query_scalar!(
+        r#"SELECT COUNT(*) AS "c!: i64" FROM api_keys WHERE revoked_at IS NULL"#
+    )
+    .fetch_one(&state.db)
+    .await?;
+    if keys == 0 {
+        if state.config.allow_open_api {
+            return Ok(Principal::full_access("open_api"));
+        }
+        return Err(RpcError::unauthorized(
+            "No API keys configured. Create an API key in the Kvist dashboard (or set KVIST_ALLOW_OPEN_API=1 for local dev).",
+        ));
+    }
+    let header = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| RpcError::unauthorized("Missing Authorization: Bearer <token> header"))?;
+    let token = bearer_token(header)
+        .ok_or_else(|| RpcError::unauthorized("Invalid Authorization scheme"))?;
+    authenticate_token(&state.db, token).await
 }
 
 /// Record a high-impact control-plane action into `audit_logs`.

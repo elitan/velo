@@ -1,144 +1,133 @@
 //! Public versioned REST API (`/api/v1/*`) + OpenAPI document for CI, CLI, and AI agents.
 //! Authenticated via `Authorization: Bearer kvist_...` API keys (or open on loopback if no keys exist).
+//!
+//! Every handler checks the key's role and scope before it looks anything up.
+
+mod extract;
+mod openapi;
 
 use axum::Router;
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, post};
-use serde::Deserialize;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Json};
+use axum::routing::{MethodRouter, delete, get, patch, post};
+use chrono::{DateTime, Utc};
+use kvist_db::admin::OnConflict;
+use kvist_db::is_mutating_sql;
+use northstack::RpcError;
+use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::AppState;
-use crate::db::{Branch, BranchCloneStrategy, Project, ProjectWalLevel};
-use crate::features::api_keys::verify_bearer_token;
-use crate::features::branches::types::CreateBranchInput;
-use crate::features::branches::{
-    create_branch_inner, delete_branch_inner, list_branches_inner, reset_branch_inner,
-    rotate_branch_password_inner,
+use self::extract::{
+    ApiJson, ApiQuery, BranchPath, Caller, RestError, RestResult, database_name, load_parent,
+    load_project, load_source,
 };
-use crate::features::projects::create_project_inner;
+use crate::AppState;
+use crate::db::{ApiKeyRole, Branch, BranchCloneStrategy, Project, ProjectWalLevel, Snapshot};
+use crate::features::branches::types::{BranchView, CreateBranchInput};
+use crate::features::branches::{
+    BranchPatch, branch_slug, create_branch_inner, data_diff_inner, delete_branch_inner,
+    expiry_from_ttl_hours, get_branch_inner, list_branches_inner, merge_branch_inner,
+    reset_branch_inner, rotate_branch_password_inner, update_branch_inner,
+};
+use crate::features::explorer::run_sql_inner;
+use crate::features::explorer::types::RunSqlInput;
+use crate::features::projects::{create_project_inner, delete_project_inner};
 use crate::features::snapshots::create_snapshot_inner;
 use crate::features::snapshots::types::CreateSnapshotInput;
-use crate::ops::{build_connection_info, is_default_project};
+use crate::ops::{build_connection_info, ensure_branch_running, is_default_project};
+use crate::security::{Principal, record_audit};
 
-fn rpc_error_response(err: northstack::RpcError) -> Response {
-    let status = match err.code {
-        northstack::ErrorCode::BadRequest => StatusCode::BAD_REQUEST,
-        northstack::ErrorCode::Unauthorized => StatusCode::UNAUTHORIZED,
-        northstack::ErrorCode::Forbidden => StatusCode::FORBIDDEN,
-        northstack::ErrorCode::NotFound => StatusCode::NOT_FOUND,
-        northstack::ErrorCode::Conflict => StatusCode::CONFLICT,
-        northstack::ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    (status, Json(json!({ "error": err.message }))).into_response()
+type Route = (&'static str, String, MethodRouter<AppState>);
+
+/// All endpoints as (method, path below `/api/v1`, handler). A test compares them to the spec.
+fn routes() -> Vec<Route> {
+    let mut routes: Vec<Route> = vec![
+        ("get", "/openapi.json".into(), get(openapi_spec)),
+        ("get", "/projects".into(), get(list_projects)),
+        ("post", "/projects".into(), post(create_project)),
+        ("get", "/projects/{slug}".into(), get(get_project)),
+        ("delete", "/projects/{slug}".into(), delete(delete_project)),
+        ("get", "/branches".into(), get(list_branches)),
+        ("post", "/branches".into(), post(create_branch)),
+        (
+            "get",
+            "/projects/{slug}/branches".into(),
+            get(list_project_branches),
+        ),
+        (
+            "post",
+            "/projects/{slug}/branches".into(),
+            post(create_project_branch),
+        ),
+    ];
+    for base in ["/branches/{slug}", "/projects/{slug}/branches/{branch}"] {
+        let on_branch: [(&'static str, &str, MethodRouter<AppState>); 15] = [
+            ("get", "", get(get_branch)),
+            ("patch", "", patch(update_branch)),
+            ("delete", "", delete(delete_branch)),
+            ("get", "/connection", get(get_connection)),
+            ("post", "/rotate-password", post(rotate_password)),
+            ("post", "/reset", post(reset_branch)),
+            ("get", "/snapshots", get(list_snapshots)),
+            ("post", "/snapshots", post(create_snapshot)),
+            ("get", "/schema-diff", get(get_schema_diff)),
+            ("get", "/data-diff", get(get_data_diff)),
+            ("post", "/merge", post(merge_branch)),
+            ("post", "/query", post(run_query)),
+            ("get", "/metrics", get(get_metrics)),
+            ("get", "/logs", get(get_logs)),
+            ("get", "/roles", get(get_roles)),
+        ];
+        for (method, action, handler) in on_branch {
+            routes.push((method, format!("{base}{action}"), handler));
+        }
+        routes.push(("get", format!("{base}/databases"), get(get_databases)));
+    }
+    routes
 }
 
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/api/v1/openapi.json", get(openapi_spec))
-        .route("/api/v1/projects", get(list_projects).post(create_project))
-        .route("/api/v1/branches", get(list_branches).post(create_branch))
-        .route(
-            "/api/v1/branches/{slug}",
-            get(get_branch).delete(delete_branch),
-        )
-        .route("/api/v1/branches/{slug}/connection", get(get_connection))
-        .route(
-            "/api/v1/branches/{slug}/rotate-password",
-            post(rotate_password),
-        )
-        .route("/api/v1/branches/{slug}/reset", post(reset_branch))
-        .route("/api/v1/branches/{slug}/snapshots", post(create_snapshot))
-        .route("/api/v1/branches/{slug}/schema-diff", get(get_schema_diff))
-        .route("/api/v1/branches/{slug}/metrics", get(get_metrics))
-        .route("/api/v1/branches/{slug}/logs", get(get_logs))
-        .route("/api/v1/branches/{slug}/roles", get(get_roles))
-        .route("/api/v1/branches/{slug}/databases", get(get_databases))
+    routes()
+        .into_iter()
+        .fold(Router::new(), |router, (_, path, handler)| {
+            router.route(&format!("/api/v1{path}"), handler)
+        })
 }
 
-async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
-    // Require Bearer key if at least one active API key is configured. Fail closed on DB errors.
-    let active_keys: i64 = match sqlx::query_scalar!(
-        r#"SELECT COUNT(*) AS "c!: i64" FROM api_keys WHERE revoked_at IS NULL"#
-    )
-    .fetch_one(&state.db)
-    .await
-    {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::error!(error = %err, "failed checking API key count");
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "Authentication backend unavailable" })),
-            )
-                .into_response());
-        }
-    };
-
-    if active_keys == 0 {
-        if state.config.allow_open_api {
-            return Ok("open_api".to_string());
-        }
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "error": "No API keys configured. Create an API key in the Kvist dashboard (or set KVIST_ALLOW_OPEN_API=1 for local dev)."
-            })),
-        )
-            .into_response());
-    }
-
-    let Some(auth) = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Missing Authorization: Bearer <token> header" })),
-        )
-            .into_response());
-    };
-
-    let Some(token) = auth
-        .strip_prefix("Bearer ")
-        .or_else(|| auth.strip_prefix("bearer "))
-    else {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Invalid Authorization scheme" })),
-        )
-            .into_response());
-    };
-
-    if !verify_bearer_token(&state.db, token).await {
-        return Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Invalid or revoked API key" })),
-        )
-            .into_response());
-    }
-
-    let prefix: String = token.chars().take(13).collect();
-    Ok(format!("api_key:{prefix}"))
+async fn openapi_spec() -> Json<serde_json::Value> {
+    Json(openapi::spec())
 }
 
-async fn list_projects(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
-        return resp;
+/// Hide the password from callers who must not write to the branch's database.
+fn show(caller: &Principal, mut view: BranchView) -> BranchView {
+    if !caller.sees_passwords() {
+        view.connection = view.connection.without_password();
     }
-    match sqlx::query_as!(Project, r#"SELECT * FROM projects ORDER BY created_at ASC"#)
-        .fetch_all(&state.db)
-        .await
-    {
-        Ok(projects) => Json(json!({ "projects": projects })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
-    }
+    view
+}
+
+/// Tell apart a field that is missing (`None`) and one that is `null` (`Some(None)`).
+fn nullable<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(de).map(Some)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------------------------
+
+async fn list_projects(State(state): State<AppState>, Caller(caller): Caller) -> RestResult {
+    let mut projects =
+        sqlx::query_as!(Project, r#"SELECT * FROM projects ORDER BY created_at ASC"#)
+            .fetch_all(&state.db)
+            .await?;
+    projects.retain(|p| caller.can_see_project(p.id));
+    Ok(Json(json!({ "projects": projects })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -152,88 +141,91 @@ struct RestCreateProject {
 
 async fn create_project(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<RestCreateProject>,
-) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
-        return resp;
-    }
-    match create_project_inner(
+    Caller(caller): Caller,
+    ApiJson(body): ApiJson<RestCreateProject>,
+) -> RestResult {
+    caller.require_full_access()?;
+    let out = create_project_inner(
         &state,
         &body.name,
         body.slug.as_deref(),
         body.seed_demo_data.unwrap_or(false),
         body.wal_level.unwrap_or(ProjectWalLevel::Replica),
     )
-    .await
-    {
-        Ok(out) => {
-            state
-                .realtime
-                .invalidate_many(["projects", "branches", "system"]);
-            (StatusCode::CREATED, Json(out)).into_response()
-        }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    .await?;
+    record_audit(
+        &state.db,
+        &caller.actor,
+        "projects.create",
+        &out.project.slug,
+        None,
+    )
+    .await;
+    state
+        .realtime
+        .invalidate_many(["projects", "branches", "system"]);
+    Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
-#[derive(Deserialize, Default)]
-struct ProjectQuery {
+async fn get_project(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(slug): Path<String>,
+) -> RestResult {
+    let project = load_project(&state, &caller, Some(&slug)).await?;
+    Ok(Json(json!({ "project": project })).into_response())
+}
+
+async fn delete_project(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(slug): Path<String>,
+) -> RestResult {
+    caller.require_role(ApiKeyRole::Admin)?;
+    let project = load_project(&state, &caller, Some(&slug)).await?;
+    caller.require_whole_project(project.id, ApiKeyRole::Admin)?;
+    let deleted = delete_project_inner(&state, project.id, &caller.actor).await?;
+    Ok(Json(json!({ "deleted": deleted, "slug": project.slug })).into_response())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Branches
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct ListBranchesQuery {
     project: Option<String>,
-}
-
-async fn resolve_project(state: &AppState, project_slug: Option<&str>) -> Option<Project> {
-    match project_slug {
-        Some(slug) => sqlx::query_as!(Project, r#"SELECT * FROM projects WHERE slug = $1"#, slug)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten(),
-        None => sqlx::query_as!(
-            Project,
-            r#"SELECT * FROM projects ORDER BY created_at ASC LIMIT 1"#
-        )
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten(),
-    }
 }
 
 async fn list_branches(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<ProjectQuery>,
-) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
-        return resp;
-    }
-    let project_id = if let Some(ref slug) = query.project {
-        match resolve_project(&state, Some(slug)).await {
-            Some(p) => Some(p.id),
-            None => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "error": format!("project '{slug}' not found") })),
-                )
-                    .into_response();
-            }
-        }
-    } else {
-        None
+    Caller(caller): Caller,
+    ApiQuery(query): ApiQuery<ListBranchesQuery>,
+) -> RestResult {
+    let project_id = match query.project {
+        Some(slug) => Some(load_project(&state, &caller, Some(&slug)).await?.id),
+        None => caller.project_scope(),
     };
-    match list_branches_inner(&state, project_id).await {
-        Ok(branches) => Json(json!({ "branches": branches })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
-    }
+    branch_list(&state, &caller, project_id).await
+}
+
+async fn list_project_branches(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(slug): Path<String>,
+) -> RestResult {
+    let project = load_project(&state, &caller, Some(&slug)).await?;
+    branch_list(&state, &caller, Some(project.id)).await
+}
+
+async fn branch_list(state: &AppState, caller: &Principal, project_id: Option<Uuid>) -> RestResult {
+    let branches: Vec<BranchView> = list_branches_inner(state, project_id)
+        .await?
+        .into_iter()
+        .filter(|b| caller.can_see_branch(b.branch.project_id, &b.branch.slug))
+        .map(|b| show(caller, b))
+        .collect();
+    Ok(Json(json!({ "branches": branches })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -242,6 +234,9 @@ struct RestCreateBranch {
     name: String,
     project: Option<String>,
     parent: Option<String>,
+    snapshot_id: Option<Uuid>,
+    at_timestamp: Option<DateTime<Utc>>,
+    at_commit: Option<i64>,
     strategy: Option<BranchCloneStrategy>,
     ttl_hours: Option<f64>,
     durable: Option<bool>,
@@ -249,305 +244,274 @@ struct RestCreateBranch {
 
 async fn create_branch(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<RestCreateBranch>,
-) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
-        return resp;
+    Caller(caller): Caller,
+    ApiJson(body): ApiJson<RestCreateBranch>,
+) -> RestResult {
+    new_branch(&state, &caller, body).await
+}
+
+async fn create_project_branch(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    Path(slug): Path<String>,
+    ApiJson(mut body): ApiJson<RestCreateBranch>,
+) -> RestResult {
+    if body.project.as_ref().is_some_and(|p| *p != slug) {
+        return Err(RestError::bad_request(
+            "'project' in the body is not the project in the URL",
+        ));
     }
+    body.project = Some(slug);
+    new_branch(&state, &caller, body).await
+}
 
-    let Some(project) = resolve_project(&state, body.project.as_deref()).await else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "project not found" })),
-        )
-            .into_response();
-    };
+async fn new_branch(state: &AppState, caller: &Principal, body: RestCreateBranch) -> RestResult {
+    caller.require_role(ApiKeyRole::Write)?;
+    let project = load_project(state, caller, body.project.as_deref()).await?;
+    caller.require_branch(project.id, &branch_slug(&body.name)?, ApiKeyRole::Write)?;
 
-    let parent_id: Option<Uuid> = match body.parent {
-        Some(ref parent_slug) => {
-            match sqlx::query_scalar!(
-                r#"SELECT id FROM branches WHERE project_id = $1 AND slug = $2"#,
-                project.id,
-                parent_slug
-            )
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
-            {
-                Some(id) => Some(id),
-                None => {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(json!({
-                            "error": format!(
-                                "parent branch '{}' not found in project '{}'",
-                                parent_slug, project.slug
-                            )
-                        })),
-                    )
-                        .into_response();
-                }
-            }
-        }
+    if body.snapshot_id.is_some()
+        && (body.parent.is_some() || body.at_timestamp.is_some() || body.at_commit.is_some())
+    {
+        return Err(RestError::bad_request(
+            "'snapshotId' can not be combined with 'parent', 'atTimestamp' or 'atCommit'",
+        ));
+    }
+    if let Some(id) = body.snapshot_id {
+        require_snapshot(state, caller, &project, id).await?;
+    }
+    let parent_branch_id = match &body.parent {
+        Some(slug) => Some(load_source(state, caller, &project, slug).await?.id),
         None => None,
     };
 
-    match create_branch_inner(
-        &state,
+    let out = create_branch_inner(
+        state,
         CreateBranchInput {
             project_id: project.id,
             name: body.name,
-            parent_branch_id: parent_id,
-            from_snapshot_id: None,
+            parent_branch_id,
+            from_snapshot_id: body.snapshot_id,
             strategy: body.strategy,
             ttl_hours: body.ttl_hours,
             auto_scale_to_zero: None,
             durable: body.durable,
+            at_timestamp: body.at_timestamp,
+            at_commit: body.at_commit,
         },
     )
-    .await
-    {
-        Ok(out) => {
-            state
-                .realtime
-                .invalidate_many(["branches", "projects", "system"]);
-            (StatusCode::CREATED, Json(out)).into_response()
-        }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    .await?;
+    record_audit(
+        &state.db,
+        &caller.actor,
+        "branches.create",
+        &out.branch.branch.slug,
+        None,
+    )
+    .await;
+    state
+        .realtime
+        .invalidate_many(["branches", "projects", "system"]);
+    Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
-async fn resolve_branch_by_slug(
+/// Fails unless the caller may read the branch the snapshot was taken of.
+async fn require_snapshot(
     state: &AppState,
-    slug: &str,
-    project_slug: Option<&str>,
-) -> Result<Branch, Response> {
-    let Some(project) = resolve_project(state, project_slug).await else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "project not found" })),
-        )
-            .into_response());
-    };
-    sqlx::query_as!(
+    caller: &Principal,
+    project: &Project,
+    id: Uuid,
+) -> RestResult<()> {
+    let source = sqlx::query_as!(
         Branch,
-        r#"SELECT * FROM branches WHERE project_id = $1 AND slug = $2 LIMIT 1"#,
-        project.id,
-        slug
+        r#"SELECT b.* FROM branches b JOIN snapshots s ON s.branch_id = b.id
+           WHERE s.id = $1 AND s.project_id = $2"#,
+        id,
+        project.id
     )
     .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
-    .ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({
-                "error": format!("branch '{}' not found in project '{}'", slug, project.slug)
-            })),
-        )
-            .into_response()
-    })
+    .await?;
+    // A snapshot outside the scope looks like one that does not exist: ids are not secret, and
+    // there is no name in the request to refuse.
+    match source {
+        Some(branch) if caller.require_source(&branch).is_ok() => Ok(()),
+        _ => Err(RpcError::not_found("snapshot not found").into()),
+    }
 }
 
 async fn get_branch(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(slug): Path<String>,
-    Query(query): Query<ProjectQuery>,
-) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
-        return resp;
+    Caller(caller): Caller,
+    path: BranchPath,
+) -> RestResult {
+    let (_, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
+    let view = show(&caller, get_branch_inner(&state, branch.id).await?);
+    Ok(Json(json!({ "branch": view })).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestUpdateBranch {
+    #[serde(default, deserialize_with = "nullable")]
+    expires_at: Option<Option<DateTime<Utc>>>,
+    ttl_hours: Option<f64>,
+    protected: Option<bool>,
+}
+
+async fn update_branch(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    path: BranchPath,
+    ApiJson(body): ApiJson<RestUpdateBranch>,
+) -> RestResult {
+    let (_, branch) = path.load(&state, &caller, ApiKeyRole::Write).await?;
+    if body.protected.is_some() {
+        caller.require_role(ApiKeyRole::Admin)?;
     }
-    let branch = match resolve_branch_by_slug(&state, &slug, query.project.as_deref()).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
+    let expires_at = match (body.expires_at, body.ttl_hours) {
+        (Some(_), Some(_)) => {
+            return Err(RestError::bad_request(
+                "use either 'expiresAt' or 'ttlHours'",
+            ));
+        }
+        (given, None) => given,
+        (None, Some(hours)) => Some(Some(expiry_from_ttl_hours(hours)?)),
     };
-    match list_branches_inner(&state, Some(branch.project_id)).await {
-        Ok(list) => match list.into_iter().find(|b| b.branch.id == branch.id) {
-            Some(view) => Json(json!({ "branch": view })).into_response(),
-            None => StatusCode::NOT_FOUND.into_response(),
-        },
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+    if expires_at.is_none() && body.protected.is_none() {
+        return Err(RestError::bad_request(
+            "nothing to change: give 'expiresAt', 'ttlHours' or 'protected'",
+        ));
     }
+    let patch = BranchPatch {
+        expires_at,
+        protected: body.protected,
+    };
+    let view = update_branch_inner(&state, branch.id, patch, &caller.actor).await?;
+    Ok(Json(json!({ "branch": show(&caller, view) })).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteBranchQuery {
+    expected_id: Option<Uuid>,
 }
 
 async fn delete_branch(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(slug): Path<String>,
-    Query(query): Query<ProjectQuery>,
-) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
-        return resp;
+    Caller(caller): Caller,
+    path: BranchPath,
+    ApiQuery(query): ApiQuery<DeleteBranchQuery>,
+) -> RestResult {
+    let (_, branch) = path.load(&state, &caller, ApiKeyRole::Write).await?;
+    if query.expected_id.is_some_and(|id| id != branch.id) {
+        return Err(RpcError::conflict(format!(
+            "branch '{}' was deleted and created again: its id is {}",
+            branch.slug, branch.id
+        ))
+        .into());
     }
-    let branch = match resolve_branch_by_slug(&state, &slug, query.project.as_deref()).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    match delete_branch_inner(&state, branch.id).await {
-        Ok(deleted) => {
-            state
-                .realtime
-                .invalidate_many(["branches", "projects", "system"]);
-            Json(json!({ "deleted": deleted, "slug": slug })).into_response()
-        }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
+    let deleted = delete_branch_inner(&state, branch.id).await?;
+    if deleted {
+        record_audit(
+            &state.db,
+            &caller.actor,
+            "branches.delete",
+            &branch.slug,
+            None,
         )
-            .into_response(),
+        .await;
     }
+    state
+        .realtime
+        .invalidate_many(["branches", "projects", "snapshots", "system"]);
+    Ok(Json(json!({ "deleted": deleted, "slug": branch.slug })).into_response())
 }
 
-#[derive(Deserialize, Default)]
-struct ConnectionQuery {
-    project: Option<String>,
+#[derive(Deserialize)]
+struct DatabaseQuery {
     database: Option<String>,
 }
 
 async fn get_connection(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(slug): Path<String>,
-    Query(query): Query<ConnectionQuery>,
-) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
-        return resp;
-    }
-    let Some(project) = resolve_project(&state, query.project.as_deref()).await else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "project not found" })),
-        )
-            .into_response();
-    };
-    let branch = match sqlx::query_as!(
-        Branch,
-        r#"SELECT * FROM branches WHERE project_id = $1 AND slug = $2 LIMIT 1"#,
-        project.id,
-        slug
-    )
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
-    {
-        Some(b) => b,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({
-                    "error": format!("branch '{}' not found in project '{}'", slug, project.slug)
-                })),
-            )
-                .into_response();
-        }
-    };
-
-    let is_default = is_default_project(&state.db, project.id).await;
-    let password = match state.kvistdb.branch_password(
+    Caller(caller): Caller,
+    path: BranchPath,
+    ApiQuery(query): ApiQuery<DatabaseQuery>,
+) -> RestResult {
+    // The password allows writes.
+    let (project, branch) = path.load(&state, &caller, ApiKeyRole::Write).await?;
+    let database = database_name(&project, query.database.as_deref())?;
+    let password = state.kvistdb.branch_password(
         &project.id.to_string(),
         &branch.slug,
         branch.password_version.max(1) as u64,
-    ) {
-        Ok(pw) => pw,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-    let database = match query
-        .database
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(raw) => match kvist_core::validate_identifier(raw) {
-            Ok(valid) => valid,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": format!("invalid database name: {e}") })),
-                )
-                    .into_response();
-            }
-        },
-        None => project.default_database.clone(),
-    };
+    )?;
     let info = build_connection_info(
         &state.config,
         &project.slug,
         &branch.slug,
         &database,
-        is_default,
+        is_default_project(&state.db, project.id).await,
         password,
         branch.password_version,
     );
-    Json(info).into_response()
+    Ok(Json(info).into_response())
 }
 
 async fn rotate_password(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(slug): Path<String>,
-    Query(query): Query<ProjectQuery>,
-) -> Response {
-    let actor = match authorize(&state, &headers).await {
-        Ok(actor) => actor,
-        Err(resp) => return resp,
-    };
-    let branch = match resolve_branch_by_slug(&state, &slug, query.project.as_deref()).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    match rotate_branch_password_inner(&state, branch.id, &actor).await {
-        Ok(out) => Json(json!({
-            "branch": out.branch,
-            "connection": out.branch.connection,
-        }))
-        .into_response(),
-        Err(err) => rpc_error_response(err),
-    }
+    Caller(caller): Caller,
+    path: BranchPath,
+) -> RestResult {
+    let (_, branch) = path.load(&state, &caller, ApiKeyRole::Write).await?;
+    let out = rotate_branch_password_inner(&state, branch.id, &caller.actor).await?;
+    Ok(Json(json!({
+        "connection": out.branch.connection,
+        "branch": out.branch,
+    }))
+    .into_response())
 }
 
 async fn reset_branch(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(slug): Path<String>,
-    Query(query): Query<ProjectQuery>,
-) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
-        return resp;
-    }
-    let branch = match resolve_branch_by_slug(&state, &slug, query.project.as_deref()).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    match reset_branch_inner(&state, branch.id).await {
-        Ok(out) => {
-            state.realtime.invalidate_many(["branches", "system"]);
-            Json(out).into_response()
-        }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    Caller(caller): Caller,
+    path: BranchPath,
+) -> RestResult {
+    let (_, branch) = path.load(&state, &caller, ApiKeyRole::Write).await?;
+    load_parent(&state, &caller, &branch).await?;
+    let out = reset_branch_inner(&state, branch.id).await?;
+    record_audit(
+        &state.db,
+        &caller.actor,
+        "branches.reset",
+        &branch.slug,
+        None,
+    )
+    .await;
+    state
+        .realtime
+        .invalidate_many(["branches", "explorer", "system"]);
+    Ok(Json(out).into_response())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Snapshots, diff, merge and SQL
+// ---------------------------------------------------------------------------------------------
+
+async fn list_snapshots(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    path: BranchPath,
+) -> RestResult {
+    let (_, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
+    let snapshots = sqlx::query_as!(
+        Snapshot,
+        r#"SELECT * FROM snapshots WHERE branch_id = $1 ORDER BY created_at DESC"#,
+        branch.id
+    )
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(json!({ "snapshots": snapshots })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -557,234 +521,223 @@ struct RestCreateSnapshot {
 
 async fn create_snapshot(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(slug): Path<String>,
-    Query(query): Query<ProjectQuery>,
-    Json(body): Json<RestCreateSnapshot>,
-) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
-        return resp;
-    }
-    let branch = match resolve_branch_by_slug(&state, &slug, query.project.as_deref()).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    match create_snapshot_inner(
+    Caller(caller): Caller,
+    path: BranchPath,
+    body: Option<ApiJson<RestCreateSnapshot>>,
+) -> RestResult {
+    let (_, branch) = path.load(&state, &caller, ApiKeyRole::Write).await?;
+    let out = create_snapshot_inner(
         &state,
         CreateSnapshotInput {
             branch_id: branch.id,
-            name: body.name,
+            name: body.and_then(|ApiJson(b)| b.name),
         },
     )
-    .await
-    {
-        Ok(out) => {
-            state
-                .realtime
-                .invalidate_many(["snapshots", "branches", "system"]);
-            (StatusCode::CREATED, Json(out)).into_response()
-        }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-    }
+    .await?;
+    record_audit(
+        &state.db,
+        &caller.actor,
+        "snapshots.create",
+        &out.snapshot.name,
+        Some(&format!("branch={}", branch.slug)),
+    )
+    .await;
+    state
+        .realtime
+        .invalidate_many(["snapshots", "branches", "system"]);
+    Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
-#[derive(Deserialize, Default)]
-struct SchemaDiffQuery {
-    project: Option<String>,
+#[derive(Deserialize)]
+struct DiffQuery {
     base: Option<String>,
     database: Option<String>,
 }
 
-async fn get_schema_diff(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(slug): Path<String>,
-    Query(query): Query<SchemaDiffQuery>,
-) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
-        return resp;
-    }
-    let target = match resolve_branch_by_slug(&state, &slug, query.project.as_deref()).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    let base = if let Some(ref base_slug) = query.base {
-        match resolve_branch_by_slug(&state, base_slug, query.project.as_deref()).await {
-            Ok(b) => b,
-            Err(resp) => return resp,
-        }
-    } else if let Some(pid) = target.parent_branch_id {
-        match sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, pid)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
-        {
-            Some(b) => b,
-            None => target.clone(),
-        }
-    } else {
-        target.clone()
-    };
-
-    let db = query.database.as_deref().unwrap_or("postgres");
-    match state.kvistdb.compute_schema_diff(
-        &target.project_id.to_string(),
-        &base.slug,
-        &target.slug,
-        db,
-    ) {
-        Ok(diff) => Json(diff).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+/// The branch to compare with: `base`, else the parent, else (for a root branch) the branch itself.
+async fn diff_base(
+    state: &AppState,
+    caller: &Principal,
+    project: &Project,
+    branch: &Branch,
+    base: Option<&str>,
+) -> RestResult<Branch> {
+    match base {
+        Some(slug) => load_source(state, caller, project, slug).await,
+        None => Ok(load_parent(state, caller, branch)
+            .await?
+            .unwrap_or_else(|| branch.clone())),
     }
 }
 
+async fn get_schema_diff(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    path: BranchPath,
+    ApiQuery(query): ApiQuery<DiffQuery>,
+) -> RestResult {
+    let (project, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
+    let base = diff_base(&state, &caller, &project, &branch, query.base.as_deref()).await?;
+    let database = database_name(&project, query.database.as_deref())?;
+    let diff = state.kvistdb.compute_schema_diff(
+        &project.id.to_string(),
+        &base.slug,
+        &branch.slug,
+        &database,
+    )?;
+    Ok(Json(diff).into_response())
+}
+
+async fn get_data_diff(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    path: BranchPath,
+    ApiQuery(query): ApiQuery<DiffQuery>,
+) -> RestResult {
+    let (project, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
+    let base = diff_base(&state, &caller, &project, &branch, query.base.as_deref()).await?;
+    Ok(Json(data_diff_inner(&state, &branch, &base)?).into_response())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestMerge {
+    target: Option<String>,
+    #[serde(default)]
+    strategy: OnConflict,
+    #[serde(default)]
+    confirm_protected_write: bool,
+}
+
+async fn merge_branch(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    path: BranchPath,
+    body: Option<ApiJson<RestMerge>>,
+) -> RestResult {
+    let body = body.map(|ApiJson(b)| b).unwrap_or_default();
+    let (project, source) = path.load(&state, &caller, ApiKeyRole::Write).await?;
+    let target = match &body.target {
+        Some(slug) => {
+            let target = BranchPath {
+                project: Some(project.slug.clone()),
+                branch: slug.clone(),
+            };
+            target.load(&state, &caller, ApiKeyRole::Write).await?.1
+        }
+        None => load_parent(&state, &caller, &source)
+            .await?
+            .ok_or_else(|| {
+                RestError::bad_request("the root branch has no parent: give a 'target'")
+            })?,
+    };
+    // `load_parent` only checked that the target may be read.
+    caller.require_branch(target.project_id, &target.slug, ApiKeyRole::Write)?;
+    if target.protected && !body.confirm_protected_write {
+        return Err(RpcError::forbidden(format!(
+            "Branch '{}' is protected. Send \"confirmProtectedWrite\": true to merge into it.",
+            target.slug
+        ))
+        .into());
+    }
+    let out = merge_branch_inner(&state, &source, &target, body.strategy, &caller.actor).await?;
+    state.realtime.invalidate("explorer");
+    Ok(Json(out).into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestQuery {
+    sql: String,
+    database: Option<String>,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    confirm_protected_write: bool,
+    as_of_commit: Option<i64>,
+}
+
+async fn run_query(
+    State(state): State<AppState>,
+    Caller(caller): Caller,
+    path: BranchPath,
+    ApiJson(body): ApiJson<RestQuery>,
+) -> RestResult {
+    let mutating = is_mutating_sql(&body.sql);
+    let need = if mutating {
+        ApiKeyRole::Write
+    } else {
+        ApiKeyRole::Read
+    };
+    let (project, branch) = path.load(&state, &caller, need).await?;
+    if mutating && body.read_only {
+        return Err(RestError::bad_request(
+            "'readOnly' is set, but this SQL is not a plain read",
+        ));
+    }
+    let input = RunSqlInput {
+        branch_id: branch.id,
+        database: Some(database_name(&project, body.database.as_deref())?),
+        sql: body.sql,
+        confirm_protected_write: Some(body.confirm_protected_write),
+        as_of_commit: body.as_of_commit,
+    };
+    let out = run_sql_inner(&state, input, &caller.actor).await?;
+    Ok(Json(out).into_response())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Inspecting a branch
+// ---------------------------------------------------------------------------------------------
+
 async fn get_metrics(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(slug): Path<String>,
-    Query(query): Query<ProjectQuery>,
-) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
-        return resp;
-    }
-    let branch = match resolve_branch_by_slug(&state, &slug, query.project.as_deref()).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
+    Caller(caller): Caller,
+    path: BranchPath,
+) -> RestResult {
+    let (project, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
+    let branch_id = branch.id.to_string();
     let active = state
         .routes
         .all_stats()
         .into_iter()
-        .find(|s| s.branch_id == branch.id.to_string())
-        .map(|s| s.active_connections as i64)
-        .unwrap_or(0);
-    match state
-        .kvistdb
-        .branch_observability(&branch.project_id.to_string(), "postgres", active)
-    {
-        Ok(m) => Json(m).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
-    }
+        .find(|s| s.branch_id == branch_id)
+        .map_or(0, |s| i64::from(s.active_connections));
+    let metrics = state.kvistdb.branch_observability(
+        &project.id.to_string(),
+        &project.default_database,
+        active,
+    )?;
+    Ok(Json(metrics).into_response())
 }
 
 async fn get_logs(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(slug): Path<String>,
-    Query(query): Query<ProjectQuery>,
-) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
-        return resp;
-    }
-    if let Err(resp) = resolve_branch_by_slug(&state, &slug, query.project.as_deref()).await {
-        return resp;
-    }
-    Json(json!({ "entries": [] })).into_response()
+    Caller(caller): Caller,
+    path: BranchPath,
+) -> RestResult {
+    path.load(&state, &caller, ApiKeyRole::Read).await?;
+    Ok(Json(json!({ "entries": [] })).into_response())
 }
 
 async fn get_roles(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(slug): Path<String>,
-    Query(query): Query<ProjectQuery>,
-) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
-        return resp;
-    }
-    let branch = match resolve_branch_by_slug(&state, &slug, query.project.as_deref()).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    let Ok(ep) = crate::ops::ensure_branch_running(&state, branch.id).await else {
-        return (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": "failed to wake branch" })),
-        )
-            .into_response();
-    };
-    match kvist_db::list_roles(ep.port, ep.password.as_deref()).await {
-        Ok(roles) => Json(json!({ "roles": roles })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
-    }
+    Caller(caller): Caller,
+    path: BranchPath,
+) -> RestResult {
+    let (_, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
+    let ep = ensure_branch_running(&state, branch.id).await?;
+    let roles = kvist_db::list_roles(ep.port, ep.password.as_deref()).await?;
+    Ok(Json(json!({ "roles": roles })).into_response())
 }
 
 async fn get_databases(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(slug): Path<String>,
-    Query(query): Query<ProjectQuery>,
-) -> Response {
-    if let Err(resp) = authorize(&state, &headers).await {
-        return resp;
-    }
-    let branch = match resolve_branch_by_slug(&state, &slug, query.project.as_deref()).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    let Ok(ep) = crate::ops::ensure_branch_running(&state, branch.id).await else {
-        return (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": "failed to wake branch" })),
-        )
-            .into_response();
-    };
-    match kvist_db::list_databases_detailed(ep.port, ep.password.as_deref()).await {
-        Ok(databases) => Json(json!({ "databases": databases })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-async fn openapi_spec() -> Json<serde_json::Value> {
-    Json(json!({
-        "openapi": "3.1.0",
-        "info": {
-            "title": "Kvist v3 API",
-            "version": "0.3.0",
-            "description": "High-speed self-hosted Copy-on-Write PostgreSQL branching API."
-        },
-        "servers": [{ "url": "/api/v1" }],
-        "paths": {
-            "/projects": {
-                "get": { "summary": "List KvistDB projects" },
-                "post": { "summary": "Create a new KvistDB project" }
-            },
-            "/branches": {
-                "get": { "summary": "List all branches with live telemetry and proxy connection strings" },
-                "post": { "summary": "Create a new Copy-on-Write branch" }
-            },
-            "/branches/{slug}": {
-                "get": { "summary": "Get a branch by slug" },
-                "delete": { "summary": "Delete a branch and reclaim COW storage" }
-            },
-            "/branches/{slug}/connection": {
-                "get": { "summary": "Get copyable per-branch connection strings and SCRAM-SHA-256 password" }
-            },
-            "/branches/{slug}/rotate-password": {
-                "post": { "summary": "Rotate a branch's database password and disconnect existing sessions" }
-            },
-            "/branches/{slug}/reset": { "post": { "summary": "Atomically reset a branch to its parent with zero connection-string change" } },
-            "/branches/{slug}/snapshots": { "post": { "summary": "Capture an instant COW snapshot of a branch" } }
-        }
-    }))
+    Caller(caller): Caller,
+    path: BranchPath,
+) -> RestResult {
+    let (_, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
+    let ep = ensure_branch_running(&state, branch.id).await?;
+    let databases = kvist_db::list_databases_detailed(ep.port, ep.password.as_deref()).await?;
+    Ok(Json(json!({ "databases": databases })).into_response())
 }

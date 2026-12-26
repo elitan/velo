@@ -140,6 +140,19 @@ pub enum Statement {
     Empty,
 }
 
+impl Statement {
+    /// True if running this can never change data, schema or settings. Data-modifying CTEs are only
+    /// allowed at the top level of a query, so nothing deeper has to be checked.
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            Self::Query(q) => q.with.iter().all(|c| matches!(c.body, CteBody::Query(_))),
+            Self::Explain { inner, .. } => inner.is_read_only(),
+            Self::Show { .. } | Self::Empty => true,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CreateTableStmt {
     pub schema: Option<String>,

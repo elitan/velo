@@ -2,4 +2,8 @@
 import type { DataDiffRowView } from "./DataDiffRowView";
 import type { MergeConflictView } from "./MergeConflictView";
 
-export type DataDiffOutput = { available: boolean, sourceSlug: string, targetSlug: string, durationMs: number, rows: Array<DataDiffRowView>, schemaMerges: number, columnMerges: number, conflicts: Array<MergeConflictView>, };
+export type DataDiffOutput = { available: boolean, sourceSlug: string, targetSlug: string, durationMs: number, rows: Array<DataDiffRowView>, 
+/**
+ * There are more changes than `rows` lists.
+ */
+truncated: boolean, schemaMerges: number, columnMerges: number, conflicts: Array<MergeConflictView>, };

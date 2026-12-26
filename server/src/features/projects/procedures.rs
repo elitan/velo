@@ -332,24 +332,37 @@ pub async fn create_project_inner(
 
 pub async fn delete(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<DeleteProjectOutput> {
     let actor = require_auth(&ctx).await?;
-    let project = sqlx::query_as!(Project, r#"SELECT * FROM projects WHERE id = $1"#, input.id)
-        .fetch_optional(&ctx.state.db)
-        .await?
-        .ok_or_else(|| RpcError::not_found("project not found"))?;
+    let deleted = delete_project_inner(&ctx.state, input.id, &actor).await?;
+    Ok(DeleteProjectOutput { deleted })
+}
+
+pub async fn delete_project_inner(
+    state: &AppState,
+    project_id: Uuid,
+    actor: &str,
+) -> RpcResult<bool> {
+    let project = sqlx::query_as!(
+        Project,
+        r#"SELECT * FROM projects WHERE id = $1"#,
+        project_id
+    )
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| RpcError::not_found("project not found"))?;
 
     let branches = sqlx::query_as!(
         Branch,
         r#"SELECT * FROM branches WHERE project_id = $1"#,
         project.id
     )
-    .fetch_all(&ctx.state.db)
+    .fetch_all(&state.db)
     .await?;
 
     let snapshots = sqlx::query!(
         r#"SELECT slot_id FROM snapshots WHERE project_id = $1"#,
         project.id
     )
-    .fetch_all(&ctx.state.db)
+    .fetch_all(&state.db)
     .await?;
 
     let backup_policy = sqlx::query_as!(
@@ -357,22 +370,22 @@ pub async fn delete(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<Dele
         r#"SELECT * FROM backup_policies WHERE project_id = $1"#,
         project.id
     )
-    .fetch_optional(&ctx.state.db)
+    .fetch_optional(&state.db)
     .await?;
 
     let backups = sqlx::query!(
         r#"SELECT archive_path, s3_key FROM backups WHERE project_id = $1"#,
         project.id
     )
-    .fetch_all(&ctx.state.db)
+    .fetch_all(&state.db)
     .await?;
 
-    let was_default = is_default_project(&ctx.state.db, project.id).await;
+    let was_default = is_default_project(&state.db, project.id).await;
 
     // Delete the SQLite row first so concurrent list requests cannot reopen the deleted store.
     // Clear self-referential parent_branch_id links first because `ON DELETE RESTRICT` blocks
     // cascading `DELETE FROM projects` when child branches exist.
-    let mut tx = northstack::db::begin(&ctx.state.db).await?;
+    let mut tx = northstack::db::begin(&state.db).await?;
     sqlx::query!(
         r#"UPDATE branches SET parent_branch_id = NULL WHERE project_id = $1"#,
         project.id
@@ -387,9 +400,8 @@ pub async fn delete(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<Dele
     tx.commit().await?;
 
     for branch in &branches {
-        ctx.state.routes.remove(&branch.id.to_string());
-        let _ = ctx
-            .state
+        state.routes.remove(&branch.id.to_string());
+        let _ = state
             .kvistdb
             .delete_branch(
                 &project.id.to_string(),
@@ -399,27 +411,19 @@ pub async fn delete(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<Dele
             .await;
     }
     for snap in &snapshots {
-        let _ = ctx
-            .state
+        let _ = state
             .kvistdb
             .delete_snapshot(&project.id.to_string(), &snap.slot_id);
     }
-    ctx.state
-        .kvistdb
-        .delete_project(&project.id.to_string())
-        .await;
+    state.kvistdb.delete_project(&project.id.to_string()).await;
 
     let s3_storage = backup_policy
         .as_ref()
         .filter(|p| p.s3_bucket.as_deref().is_some_and(|s| !s.trim().is_empty()))
         .and_then(|p| {
-            crate::features::backups::s3::resolve_s3_storage_with_config(
-                p,
-                &ctx.state.config,
-                false,
-            )
-            .ok()
-            .flatten()
+            crate::features::backups::s3::resolve_s3_storage_with_config(p, &state.config, false)
+                .ok()
+                .flatten()
         });
     for b in &backups {
         if let (Some(s3), Some(key)) = (&s3_storage, b.s3_key.as_deref())
@@ -435,8 +439,7 @@ pub async fn delete(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<Dele
         let _ = tokio::fs::remove_file(&b.archive_path).await;
         let _ = tokio::fs::remove_dir_all(&b.archive_path).await;
     }
-    let project_backups_dir = ctx
-        .state
+    let project_backups_dir = state
         .kvistdb
         .data_dir()
         .join("backups")
@@ -451,7 +454,7 @@ pub async fn delete(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<Dele
             Project,
             r#"SELECT * FROM projects ORDER BY created_at ASC LIMIT 1"#
         )
-        .fetch_optional(&ctx.state.db)
+        .fetch_optional(&state.db)
         .await?
     {
         let next_branches = sqlx::query_as!(
@@ -459,34 +462,28 @@ pub async fn delete(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<Dele
             r#"SELECT * FROM branches WHERE project_id = $1 ORDER BY is_root DESC, created_at ASC"#,
             next_default.id
         )
-        .fetch_all(&ctx.state.db)
+        .fetch_all(&state.db)
         .await?;
         for b in &next_branches {
-            ctx.state
+            state
                 .routes
                 .upsert(build_branch_route(&next_default, b, true));
             if b.is_root {
-                ctx.state.routes.set_default_branch(Some(b.id.to_string()));
+                state.routes.set_default_branch(Some(b.id.to_string()));
             }
         }
     }
 
     if deleted {
-        record_audit(
-            &ctx.state.db,
-            &actor,
-            "projects.delete",
-            &project.slug,
-            None,
-        )
-        .await;
+        record_audit(&state.db, actor, "projects.delete", &project.slug, None).await;
     }
 
-    if let Some(rt) = ctx.realtime() {
-        rt.invalidate_many(["projects", "branches", "snapshots", "system"]);
-    }
+    // API keys limited to this project went with it.
+    state
+        .realtime
+        .invalidate_many(["projects", "branches", "snapshots", "apiKeys", "system"]);
 
-    Ok(DeleteProjectOutput { deleted })
+    Ok(deleted)
 }
 
 pub async fn update_wal_level(

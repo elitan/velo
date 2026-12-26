@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::AppState;
 use crate::db::{Branch, Project};
-use crate::features::api_keys::verify_bearer_token;
+use crate::security::authenticate_token;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -37,7 +37,10 @@ async fn authorize_metrics(state: &AppState, headers: &HeaderMap) -> bool {
         {
             return true;
         }
-        if verify_bearer_token(&state.db, token).await {
+        // Metrics name every project and branch, so a scoped key must not read them.
+        if let Ok(caller) = authenticate_token(&state.db, token).await
+            && caller.is_unscoped()
+        {
             return true;
         }
     }

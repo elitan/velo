@@ -7,35 +7,42 @@
 //! The protocol is one line of JSON each way: a [`BranchCommand`], answered by `{"ok": ...}` or
 //! `{"error": "..."}`. The TypeScript SDK (`packages/kvist-live`) uses it too.
 
+use std::collections::BTreeMap;
 use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use kvist_core::naming::normalize_slug;
 use kvist_sql::commit_touches_catalog;
 use kvist_sql::types::parse_as_of_timestamp_ms;
-use kvist_store::{CommitId, KvistStore, StoreError};
+use kvist_sql::{SqlDiffRow, SqlMergeConflict};
+use kvist_store::{BranchInfo, CommitId, KvistStore, MergeStrategy, StoreError};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 
+use crate::manager::schema_diff_result;
 use crate::tiering::hmac_sha256;
 
 const SOCKET_FILE: &str = "kvistdb.sock";
 const LOCK_FILE: &str = "kvistdb.lock";
 const SECRET_FILE: &str = "kvistdb.secret";
+const EXPIRY_FILE: &str = "kvistdb.expiry.json";
 /// The operating system limit for socket paths, without the ending zero byte.
 const MAX_SOCKET_PATH: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
 const MAX_REQUEST_BYTES: u64 = 16 * 1024;
 const MAX_COMMITS: usize = 500;
+/// Changes returned by [`BranchCommand::Diff`].
+const MAX_DIFF_ROWS: usize = 500;
+const REAP_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_BRANCH: &str = "main";
 
 /// One branch command, sent as a single line of JSON.
@@ -51,8 +58,21 @@ pub enum BranchCommand {
         /// Exact commit in the source branch's history. Cannot be combined with `at`.
         #[serde(default)]
         at_commit: Option<u64>,
+        /// Delete the branch after this many seconds.
+        #[serde(default)]
+        ttl_secs: Option<u64>,
     },
     List,
+    /// One branch, including its connection string.
+    Info {
+        name: String,
+    },
+    /// Delete the branch `ttl_secs` from now, or never if it is `None`.
+    SetTtl {
+        name: String,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+    },
     /// The newest commits on one branch.
     Commits {
         name: String,
@@ -67,7 +87,46 @@ pub enum BranchCommand {
     },
     Delete {
         name: String,
+        /// Only delete the branch if it still has this [`BranchEntry::id`].
+        #[serde(default)]
+        id: Option<u64>,
     },
+    /// What `name` changed compared to `base`.
+    Diff {
+        name: String,
+        base: String,
+    },
+    SchemaDiff {
+        name: String,
+        base: String,
+    },
+    Merge {
+        source: String,
+        target: String,
+        #[serde(default)]
+        on_conflict: OnConflict,
+    },
+}
+
+/// Which side of a merge wins when both branches changed the same thing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnConflict {
+    /// Change nothing and report the conflict.
+    #[default]
+    Abort,
+    Source,
+    Target,
+}
+
+impl From<OnConflict> for MergeStrategy {
+    fn from(v: OnConflict) -> Self {
+        match v {
+            OnConflict::Abort => Self::AbortOnConflict,
+            OnConflict::Source => Self::SourceWins,
+            OnConflict::Target => Self::TargetWins,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -83,6 +142,30 @@ enum Reply {
 pub struct BranchEntry {
     pub name: String,
     pub head_commit: u64,
+    /// Never reused, so it tells a branch apart from a later one with the same name.
+    pub id: u64,
+    pub created_at_ms: u64,
+    pub expires_at_ms: Option<u64>,
+}
+
+/// Reply to [`BranchCommand::Info`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchDetails {
+    #[serde(flatten)]
+    pub entry: BranchEntry,
+    pub url: String,
+}
+
+/// Reply to [`BranchCommand::Diff`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiffReply {
+    pub base: String,
+    pub name: String,
+    pub rows: Vec<SqlDiffRow>,
+    pub truncated: bool,
+    /// What a merge of `name` into `base` would conflict on.
+    pub conflicts: Vec<SqlMergeConflict>,
 }
 
 /// Entry in the reply to [`BranchCommand::Commits`], newest first.
@@ -193,6 +276,95 @@ impl BranchPasswords {
     }
 }
 
+/// When branches expire, by branch id. Ids are never reused, so an entry that outlives its branch can
+/// not affect a later branch with the same name.
+struct Expiries {
+    path: PathBuf,
+    by_id: Mutex<BTreeMap<u64, u64>>,
+}
+
+impl Expiries {
+    fn load(data_dir: &Path) -> std::io::Result<Self> {
+        let path = data_dir.join(EXPIRY_FILE);
+        let by_id = match std::fs::read(&path) {
+            Ok(raw) => serde_json::from_slice(&raw).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{} is damaged: {e}", path.display()),
+                )
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            path,
+            by_id: Mutex::new(by_id),
+        })
+    }
+
+    /// Hold this while deleting a branch, so its expiry cannot change halfway.
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<u64, u64>> {
+        self.by_id.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Set or clear one expiry. It is on disk when this returns; on an error nothing has changed.
+    fn set(
+        &self,
+        by_id: &mut BTreeMap<u64, u64>,
+        id: u64,
+        expires_at_ms: Option<u64>,
+    ) -> std::io::Result<()> {
+        let before = match expires_at_ms {
+            Some(at) => by_id.insert(id, at),
+            None => by_id.remove(&id),
+        };
+        if before == expires_at_ms {
+            return Ok(());
+        }
+        self.save(by_id).inspect_err(|_| {
+            match before {
+                Some(at) => by_id.insert(id, at),
+                None => by_id.remove(&id),
+            };
+        })
+    }
+
+    fn save(&self, by_id: &BTreeMap<u64, u64>) -> std::io::Result<()> {
+        let tmp = self.path.with_extension("json.tmp");
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(&serde_json::to_vec(by_id)?)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &self.path)?;
+        match self.path.parent() {
+            Some(dir) => File::open(dir)?.sync_all(),
+            None => Ok(()),
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
+}
+
+fn expiry_from_ttl(ttl_secs: u64) -> Result<u64, String> {
+    if ttl_secs == 0 {
+        return Err("a time limit must be longer than zero".into());
+    }
+    ttl_secs
+        .checked_mul(1000)
+        .and_then(|ms| ms.checked_add(now_ms()))
+        // Has to be a valid date as well.
+        .filter(|ms| {
+            i64::try_from(*ms).is_ok_and(|ms| chrono::DateTime::from_timestamp_millis(ms).is_some())
+        })
+        .ok_or_else(|| "that time limit is too long".into())
+}
+
 /// Serves [`BranchCommand`]s for a running `kvistdb`.
 pub struct AdminServer {
     listener: UnixListener,
@@ -200,6 +372,7 @@ pub struct AdminServer {
     store: KvistStore,
     passwords: Option<BranchPasswords>,
     pg_addr: SocketAddr,
+    expiries: Expiries,
 }
 
 /// Claim `data_dir` for this process, or fail if another server is using it. Call this before
@@ -377,19 +550,59 @@ impl AdminServer {
         drop(bind_path);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
-        Ok(Self {
+        let this = Self {
             listener: UnixListener::from_std(listener)?,
             path,
             store,
             passwords,
             pg_addr,
-        })
+            expiries: Expiries::load(&real_dir)?,
+        };
+        // Branches that expired while the server was down must not open again.
+        this.reap_expired();
+        Ok(this)
+    }
+
+    /// Delete every branch whose time is up.
+    fn reap_expired(&self) {
+        let mut by_id = self.expiries.lock();
+        let now = now_ms();
+        if by_id.values().all(|at| *at > now) {
+            return;
+        }
+        for branch in self.store.list_branches() {
+            let expired = by_id.get(&branch.id).is_some_and(|at| *at <= now);
+            if !expired || branch.name == DEFAULT_BRANCH {
+                continue;
+            }
+            if let Err(e) = self.store.delete_branch(&branch.name) {
+                eprintln!("kvistdb: cannot delete expired branch {}: {e}", branch.name);
+                continue;
+            }
+            tracing::info!(branch = %branch.name, "deleted expired branch");
+        }
+        // Forget branches that are gone. A failed deletion stays, to be tried again.
+        let live: Vec<u64> = self.store.list_branches().iter().map(|b| b.id).collect();
+        by_id.retain(|id, _| live.contains(id));
+        if let Err(e) = self.expiries.save(&by_id) {
+            tracing::warn!(error = %e, "cannot save branch expiry times");
+        }
     }
 
     pub async fn serve(self) {
         let this = Arc::new(self);
+        let mut reap = tokio::time::interval(REAP_INTERVAL);
+        reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let stream = match this.listener.accept().await {
+            let accepted = tokio::select! {
+                accepted = this.listener.accept() => accepted,
+                _ = reap.tick() => {
+                    let this = Arc::clone(&this);
+                    let _ = tokio::task::spawn_blocking(move || this.reap_expired()).await;
+                    continue;
+                }
+            };
+            let stream = match accepted {
                 Ok((stream, _)) => stream,
                 Err(e) => {
                     tracing::warn!(error = %e, "branch command socket failed to accept");
@@ -432,14 +645,61 @@ impl AdminServer {
         normalize_slug(&name).unwrap_or(name)
     }
 
+    fn entry(&self, branch: BranchInfo, by_id: &BTreeMap<u64, u64>) -> BranchEntry {
+        BranchEntry {
+            expires_at_ms: by_id.get(&branch.id).copied(),
+            name: branch.name,
+            head_commit: branch.head.0,
+            id: branch.id,
+            created_at_ms: branch.created_at_ms,
+        }
+    }
+
+    fn existing_id(&self, name: &str) -> Result<u64, String> {
+        self.store
+            .branch_id(name)
+            .ok_or_else(|| StoreError::BranchNotFound(name.to_string()).to_string())
+    }
+
+    fn set_ttl(&self, name: &str, ttl_secs: Option<u64>) -> Result<(), String> {
+        if name == DEFAULT_BRANCH {
+            return Err(format!("{DEFAULT_BRANCH} cannot expire"));
+        }
+        let expires_at_ms = ttl_secs.map(expiry_from_ttl).transpose()?;
+        let mut by_id = self.expiries.lock();
+        let id = self.existing_id(name)?;
+        self.expiries
+            .set(&mut by_id, id, expires_at_ms)
+            .map_err(|e| format!("cannot save when {name} expires: {e}"))
+    }
+
+    fn delete(&self, name: &str, expected_id: Option<u64>) -> Result<(), String> {
+        let mut by_id = self.expiries.lock();
+        let id = self.existing_id(name)?;
+        if expected_id.is_some_and(|want| want != id) {
+            return Err(StoreError::BranchNotFound(name.to_string()).to_string());
+        }
+        self.store.delete_branch(name).map_err(|e| e.to_string())?;
+        // The branch is gone either way, and its id is never used again.
+        if let Err(e) = self.expiries.set(&mut by_id, id, None) {
+            tracing::warn!(error = %e, "cannot save branch expiry times");
+        }
+        Ok(())
+    }
+
     fn run(&self, cmd: BranchCommand) -> Result<serde_json::Value, String> {
+        self.reap_expired();
         match cmd {
             BranchCommand::Create {
                 name,
                 from,
                 at,
                 at_commit,
+                ttl_secs,
             } => {
+                if let Some(ttl) = ttl_secs {
+                    expiry_from_ttl(ttl)?;
+                }
                 let name = normalize_slug(&name).map_err(|e| e.to_string())?;
                 let from = self.find(from);
                 let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
@@ -477,19 +737,41 @@ impl AdminServer {
                     (None, None) => self.store.create_branch(&name, &from),
                 }
                 .map_err(|e| e.to_string())?;
+                if ttl_secs.is_some()
+                    && let Err(e) = self.set_ttl(&name, ttl_secs)
+                {
+                    let _ = self.delete(&name, None);
+                    return Err(e);
+                }
                 self.url(&name).map(Into::into)
             }
-            BranchCommand::List => to_value(
-                &self
-                    .store
-                    .list_branches()
+            BranchCommand::List => {
+                let by_id = self.expiries.lock();
+                let branches = self.store.list_branches();
+                to_value(
+                    &branches
+                        .into_iter()
+                        .map(|b| self.entry(b, &by_id))
+                        .collect::<Vec<_>>(),
+                )
+            }
+            BranchCommand::Info { name } => {
+                let name = self.find(name);
+                let by_id = self.expiries.lock();
+                let branches = self.store.list_branches();
+                let branch = branches
                     .into_iter()
-                    .map(|b| BranchEntry {
-                        name: b.name,
-                        head_commit: b.head.0,
-                    })
-                    .collect::<Vec<_>>(),
-            ),
+                    .find(|b| b.name == name)
+                    .ok_or_else(|| StoreError::BranchNotFound(name.clone()).to_string())?;
+                to_value(&BranchDetails {
+                    url: self.url(&name)?,
+                    entry: self.entry(branch, &by_id),
+                })
+            }
+            BranchCommand::SetTtl { name, ttl_secs } => {
+                self.set_ttl(&self.find(name), ttl_secs)?;
+                Ok(serde_json::Value::Null)
+            }
             BranchCommand::Commits { name, limit } => to_value(
                 &self
                     .store
@@ -518,10 +800,51 @@ impl AdminServer {
                     .map_err(|e| e.to_string())?;
                 Ok(format!("Reset {name} to {from}").into())
             }
-            BranchCommand::Delete { name } => {
+            BranchCommand::Delete { name, id } => {
                 let name = self.find(name);
-                self.store.delete_branch(&name).map_err(|e| e.to_string())?;
+                self.delete(&name, id)?;
                 Ok(format!("Deleted {name}").into())
+            }
+            BranchCommand::Diff { name, base } => {
+                let (name, base) = (self.find(name), self.find(base));
+                let mut rows = kvist_sql::compute_sql_diff(&self.store, &base, &name, None)
+                    .map_err(|e| e.to_string())?;
+                let (_, _, conflicts) = kvist_sql::preview_sql_merge(&self.store, &name, &base)
+                    .map_err(|e| e.to_string())?;
+                let truncated = rows.len() > MAX_DIFF_ROWS;
+                rows.truncate(MAX_DIFF_ROWS);
+                to_value(&DiffReply {
+                    base,
+                    name,
+                    rows,
+                    truncated,
+                    conflicts,
+                })
+            }
+            BranchCommand::SchemaDiff { name, base } => {
+                let started = Instant::now();
+                let (name, base) = (self.find(name), self.find(base));
+                let rows = kvist_sql::compute_sql_diff(&self.store, &base, &name, None)
+                    .map_err(|e| e.to_string())?;
+                to_value(&schema_diff_result(rows, &base, &name, "postgres", started))
+            }
+            BranchCommand::Merge {
+                source,
+                target,
+                on_conflict,
+            } => {
+                let (source, target) = (self.find(source), self.find(target));
+                if source == target {
+                    return Err(format!("cannot merge '{source}' into itself"));
+                }
+                let report = kvist_sql::sql_three_way_merge(
+                    &self.store,
+                    &source,
+                    &target,
+                    on_conflict.into(),
+                )
+                .map_err(|e| e.to_string())?;
+                to_value(&report)
             }
         }
     }
