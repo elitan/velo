@@ -1197,6 +1197,9 @@ fn a_shortened_scan_reads_part_of_a_value_and_survives_vacuum() {
         }
         let limited = snap.range_shortened(Some(b"k03"), None, Some(2), &shorten);
         assert_eq!(limited.unwrap().len(), 2);
+        let backward = snap.range_rev_shortened(None, None, 20, &shorten).unwrap();
+        let backward: Vec<Vec<u8>> = backward.into_iter().rev().map(|(_, v)| v).collect();
+        assert_eq!(backward, expected);
     }
 
     // Replace and vacuum every value while a scan is part of the way through one.

@@ -415,8 +415,9 @@ fn scan_with_overlay(
 ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
     let limit = limit.unwrap_or(usize::MAX);
     let scan = |start: Option<&[u8]>, end: Option<&[u8]>, n: usize| match columns {
-        _ if rev => base.kv_range_rev_limit(start, end, n),
+        Some(columns) if rev => base.kv_range_rev_columns(start, end, n, columns),
         Some(columns) => base.kv_range_columns(start, end, Some(n), columns),
+        None if rev => base.kv_range_rev_limit(start, end, n),
         None => base.kv_range_limit(start, end, Some(n)),
     };
     if overlay_range(overlay, start, end).next().is_none() {
@@ -724,6 +725,20 @@ impl KvView for TxView<'_> {
         Ok(rows)
     }
 
+    fn kv_range_rev_columns(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+        columns: &Columns<'_>,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let (limit, columns) = (Some(limit), Some(columns));
+        let (base, overlay) = (&*self.tx.snapshot, self.overlay);
+        let rows = scan_with_overlay(base, overlay, start, end, limit, true, columns)?;
+        (self.tx).record_scan(start, end, stopped_at(&rows, limit), true);
+        Ok(rows)
+    }
+
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         self.tx.record_range(start, end);
         estimate_with_overlay(&*self.tx.snapshot, self.overlay, start, end)
@@ -827,6 +842,21 @@ impl KvView for TrackingSnapshotView<'_> {
         let rows = self.snap.kv_range_columns(start, end, limit, columns)?;
         if let Some(rs) = self.read_set.borrow_mut().as_mut() {
             let (lo, hi) = scanned_span(start, end, stopped_at(&rows, limit), false);
+            rs.record_range(lo, hi);
+        }
+        Ok(rows)
+    }
+
+    fn kv_range_rev_columns(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+        columns: &Columns<'_>,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let rows = (self.snap).kv_range_rev_columns(start, end, limit, columns)?;
+        if let Some(rs) = self.read_set.borrow_mut().as_mut() {
+            let (lo, hi) = scanned_span(start, end, stopped_at(&rows, Some(limit)), true);
             rs.record_range(lo, hi);
         }
         Ok(rows)
@@ -6518,9 +6548,8 @@ impl Session {
                     || (self.tx.as_ref())
                         .is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
                 let walked = match &ordered {
-                    Some(scan) if !tracks_reads || scan.other.is_none() => self.try_plan(|| {
-                        ordered::run(self, scan, row_view, &tbl, alias, wc, params)
-                    })?,
+                    Some(scan) if !tracks_reads || scan.other.is_none() => self
+                        .try_plan(|| ordered::run(self, scan, row_view, &tbl, alias, wc, params))?,
                     _ => None,
                 };
                 self.where_done.set(walked.is_some());

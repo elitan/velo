@@ -1013,6 +1013,7 @@ pub fn btree_range_limit(
 
 /// Like [`btree_range_limit`] from the other end: the last `limit` entries of `[start, end)`, in
 /// descending key order.
+#[allow(clippy::too_many_arguments)]
 pub fn btree_range_rev_limit(
     io: &dyn StorageIo,
     cache: &PageCache,
@@ -1020,6 +1021,7 @@ pub fn btree_range_rev_limit(
     start: Option<&[u8]>,
     end: Option<&[u8]>,
     limit: usize,
+    shorten: Option<&Shorten<'_>>,
     out: &mut Vec<(Vec<u8>, Vec<u8>)>,
 ) -> Result<()> {
     if root == 0 || out.len() >= limit {
@@ -1054,14 +1056,7 @@ pub fn btree_range_rev_limit(
                     if start.is_some_and(|s| k < s) {
                         return Ok(());
                     }
-                    let val = match vref {
-                        LeafValueRef::Inline(b) => b.to_vec(),
-                        LeafValueRef::Overflow {
-                            total_len,
-                            first_page,
-                        } => read_overflow(io, cache, first_page, total_len as usize)?,
-                    };
-                    out.push((k.to_vec(), val));
+                    out.push((k.to_vec(), read_value(io, cache, &vref, shorten)?));
                     if out.len() >= limit {
                         return Ok(());
                     }

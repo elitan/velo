@@ -51,6 +51,13 @@ fn setup(st: &KvistStore) {
 const QUERIES: &[&str] = &[
     "SELECT id, title FROM {docs} ORDER BY id LIMIT 5",
     "SELECT id, title FROM {docs} ORDER BY id LIMIT 5 OFFSET 3",
+    "SELECT id, title FROM {docs} ORDER BY id DESC LIMIT 5",
+    "SELECT title, note FROM {docs} WHERE id < 20 ORDER BY id DESC LIMIT 5 OFFSET 3",
+    "SELECT title FROM {docs} WHERE owner = 2 ORDER BY id DESC LIMIT 3",
+    "SELECT id, tags FROM {docs} WHERE note LIKE 'n%' ORDER BY owner DESC, id LIMIT 4",
+    "SELECT * FROM {docs} WHERE length(title) > 6 AND views > 3 ORDER BY id DESC LIMIT 3",
+    "SELECT * FROM {docs} WHERE views = 7 ORDER BY owner DESC, id LIMIT 2",
+    "SELECT length(body) FROM {docs} WHERE views > 3 ORDER BY owner, id DESC LIMIT 6",
     "SELECT 1 FROM {docs}",
     "SELECT * FROM {docs} ORDER BY id",
     "SELECT docs.* FROM {docs} ORDER BY id",
@@ -287,6 +294,11 @@ fn large_columns_behind_the_used_ones_are_not_read() {
     for sql in [
         "SELECT id, title FROM d",
         "SELECT id, title FROM d ORDER BY id LIMIT 50",
+        "SELECT id, title FROM d ORDER BY id DESC LIMIT 50",
+        "SELECT id, title FROM d ORDER BY kind DESC LIMIT 50",
+        "SELECT id FROM d WHERE title LIKE 't_' ORDER BY id DESC LIMIT 50",
+        "BEGIN; SELECT id, title FROM d ORDER BY id DESC LIMIT 50; COMMIT; SELECT 1",
+        "SET kvist.track_reads = on; SELECT id, title FROM d ORDER BY id DESC LIMIT 50",
         "SELECT id FROM d WHERE title = 't7'",
         "SELECT title FROM d WHERE kind = 1",
         "SELECT kind, count(*) FROM d GROUP BY kind",
@@ -408,6 +420,7 @@ fn large_columns_of_rows_that_do_not_match_are_not_read() {
     for sql in [
         "SELECT * FROM d WHERE kind = 7",
         "SELECT * FROM d WHERE kind = 7 ORDER BY id LIMIT 5",
+        "SELECT * FROM d WHERE kind = 7 ORDER BY id DESC LIMIT 5",
         "SELECT body FROM d WHERE kind = 7 AND id > 10",
         "SELECT length(body) FROM d WHERE kind IN (7, 8)",
         "SELECT * FROM d WHERE kind = 7 FOR UPDATE",

@@ -1456,6 +1456,29 @@ impl ReadSnapshot {
             start,
             end,
             limit,
+            None,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    /// Like [`Self::range_rev_limit`], for a reader that does not need the whole values.
+    pub fn range_rev_shortened(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+        shorten: &Shorten<'_>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        btree_range_rev_limit(
+            &*self.shared.data_io,
+            &self.shared.cache,
+            self.root_page,
+            start,
+            end,
+            limit,
+            Some(shorten),
             &mut out,
         )?;
         Ok(out)

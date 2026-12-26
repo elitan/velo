@@ -571,8 +571,11 @@ impl Walk<'_> {
             };
             (row_key, self.filter.read(&raw))
         };
-        if row.is_err() && !self.scan.within_base {
-            return Ok(false);
+        match &row {
+            // Then the whole statement has to read more columns.
+            Err(SqlError::ColumnNotRead { .. }) => {}
+            Err(_) if !self.scan.within_base => return Ok(false),
+            _ => {}
         }
         self.rows.extend(row?.map(|r| (row_key, r)));
         Ok(true)
@@ -715,7 +718,7 @@ pub(super) fn run(
             },
             conditions,
             mask,
-            row: vec![Value::Null; names.len()],
+            row: row_not_loaded(schema.id, names.len()),
             ctes: CteMap::new(),
         },
         rows: Vec::new(),

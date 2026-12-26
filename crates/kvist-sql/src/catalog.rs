@@ -886,6 +886,17 @@ pub trait KvView {
         let _ = columns;
         self.kv_range_limit(start, end, limit)
     }
+    /// Like `kv_range_rev_limit` for rows, but columns that are not in `columns` may be left out.
+    fn kv_range_rev_columns(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+        columns: &Columns<'_>,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let _ = columns;
+        self.kv_range_rev_limit(start, end, limit)
+    }
 }
 
 impl KvView for ReadSnapshot {
@@ -943,6 +954,16 @@ impl KvView for ReadSnapshot {
         columns: &Columns<'_>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         Ok(self.range_shortened(start, end, limit, &|row| columns.shorten(row))?)
+    }
+
+    fn kv_range_rev_columns(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+        columns: &Columns<'_>,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(self.range_rev_shortened(start, end, limit, &|row| columns.shorten(row))?)
     }
 }
 
@@ -1092,6 +1113,18 @@ impl<V: KvView + ?Sized> KvView for DbScopedView<'_, V> {
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         let (s, e) = self.scope_range(start, end);
         let entries = (self.inner).kv_range_columns(Some(&s), e.as_deref(), limit, columns)?;
+        Ok(self.unscope_entries(entries))
+    }
+
+    fn kv_range_rev_columns(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+        columns: &Columns<'_>,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let (s, e) = self.scope_range(start, end);
+        let entries = (self.inner).kv_range_rev_columns(Some(&s), e.as_deref(), limit, columns)?;
         Ok(self.unscope_entries(entries))
     }
 }
