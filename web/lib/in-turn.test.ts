@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { inTurn } from "./in-turn";
 
 beforeEach(() => void jest.useFakeTimers());
@@ -14,12 +13,12 @@ const advance = async (ms: number) => {
 
 /** A server that takes `ms` for each answer, and answers with what it knew when asked. */
 function server(ms: number) {
-  const log = { value: 0, asked: 0, aborted: 0, isDown: false };
+  const log = { value: 0, asked: 0, aborted: 0 };
   const request = (signal: AbortSignal) => {
     log.asked++;
-    const { value, isDown } = log;
+    const { value } = log;
     return new Promise<number>((resolve, reject) => {
-      if (!isDown) setTimeout(() => resolve(value), ms);
+      setTimeout(() => resolve(value), ms);
       signal.addEventListener("abort", () => {
         log.aborted++;
         reject(signal.reason);
@@ -32,7 +31,7 @@ function server(ms: number) {
 test("one request at a time is just a request", async () => {
   const { log, request } = server(400);
   const early: number[] = [];
-  const ask = inTurn(request, (n) => early.push(n));
+  const { ask } = inTurn(request, (n) => early.push(n));
   for (log.value = 1; log.value <= 3; log.value++) {
     const answer = ask();
     await advance(500);
@@ -44,7 +43,7 @@ test("one request at a time is just a request", async () => {
 
 test("a burst starts over and only the last request is answered", async () => {
   const { log, request } = server(400);
-  const ask = inTurn(request, () => {});
+  const { ask } = inTurn(request, () => {});
   void ask().catch(() => {});
   await advance(20);
   log.value = 1;
@@ -57,7 +56,7 @@ test("a burst starts over and only the last request is answered", async () => {
 test("who asks while a request is busy shares the next one, which sees every change", async () => {
   const { log, request } = server(1_000);
   const early: number[] = [];
-  const ask = inTurn(request, (n) => early.push(n));
+  const { ask } = inTurn(request, (n) => early.push(n));
   const first = ask();
   await advance(500);
   log.value = 1;
@@ -75,7 +74,7 @@ test("who asks while a request is busy shares the next one, which sees every cha
 
 test("a failed request doesn't hold up the next", async () => {
   let asked = 0;
-  const ask = inTurn(async () => {
+  const { ask } = inTurn(async () => {
     await new Promise((resolve) => setTimeout(resolve, 400));
     if (++asked === 1) throw new Error("dropped");
     return asked;
@@ -88,36 +87,92 @@ test("a failed request doesn't hold up the next", async () => {
   expect(await second).toBe(2);
 });
 
-test("a connection that went silent is given up", async () => {
-  const { log, request } = server(100);
-  const ask = inTurn(request, () => {});
-  log.isDown = true;
-  const lost = ask().catch((error: Error) => error.message);
+/** A server that never answers the requests that `hangs` picks. */
+function flaky(hangs: (asked: number) => boolean, ms: number) {
+  const log = { asked: 0, startedAt: [] as number[] };
+  const request = (signal: AbortSignal) => {
+    const asked = ++log.asked;
+    log.startedAt.push(Date.now());
+    return new Promise<number>((resolve, reject) => {
+      if (!hangs(asked)) setTimeout(() => resolve(asked), ms);
+      signal.addEventListener("abort", () => reject(signal.reason));
+    });
+  };
+  return { log, request };
+}
+
+const outcome = (answer: Promise<number>) => answer.catch((error: Error) => error.message);
+
+test("a silent request holds up the next one for five seconds, not longer", async () => {
+  const { log, request } = flaky((asked) => asked === 1, 100);
+  const { ask } = inTurn(request, () => {});
+  const start = Date.now();
+  const lost = outcome(ask());
   await advance(1_000);
-  log.isDown = false;
   const next = ask();
-  await advance(31_000);
+  await advance(6_000);
   expect(await lost).toBe("The server did not answer.");
-  expect(await next).toBe(0);
+  expect(await next).toBe(2);
+  expect((log.startedAt[1] ?? 0) - start).toBeLessThanOrEqual(6_600);
 });
 
-test("a query that is invalidated faster than it is answered still moves on", async () => {
-  const { log, request } = server(600);
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const load = inTurn(request, (n) => client.setQueryData(["list"], n));
-  const query = new QueryObserver<number>(client, { queryKey: ["list"], queryFn: load });
-  const seen = new Set<number | undefined>();
-  const stop = query.subscribe(({ data }) => void seen.add(data));
+test("a silent request that nobody waits behind is given up too", async () => {
+  const { request } = flaky(() => true, 0);
+  const { ask } = inTurn(request, () => {});
+  const lost = outcome(ask());
+  await advance(29_000);
+  expect(await Promise.race([lost, "busy"])).toBe("busy");
+  await advance(2_000);
+  expect(await lost).toBe("The server did not answer.");
+});
+
+test("a list that takes longer than the limit is given more time until it loads", async () => {
+  const { log, request } = flaky(() => false, 50_000);
+  const { ask } = inTurn(request, () => {});
+  const first = outcome(ask());
+  await advance(31_000);
+  expect(await first).toBe("The server did not answer.");
+  const second = outcome(ask());
+  await advance(51_000);
+  expect(await second).toBe(2);
+
+  // Now it knows how slow this connection is, and changes don't cut it short.
+  const third = outcome(ask());
   await advance(1_000);
-  for (log.value = 1; log.value < 100; log.value++) {
-    void client.invalidateQueries({ queryKey: ["list"] });
-    await advance(100);
-  }
-  void client.invalidateQueries({ queryKey: ["list"] });
-  await advance(3_000);
-  stop();
-  client.clear();
-  expect(query.getCurrentResult().data).toBe(100);
-  expect(seen.size).toBeGreaterThan(5);
-  expect(log.asked).toBeLessThan(20);
+  const fourth = outcome(ask());
+  await advance(105_000);
+  expect(await third).toBe(3);
+  expect(await fourth).toBe(4);
+  expect(log.asked).toBe(4);
+});
+
+test("a request from before a reconnect doesn't hold up the next one", async () => {
+  const { request } = flaky((asked) => asked === 1, 100);
+  const { ask, setConnected } = inTurn(request, () => {});
+  setConnected(true);
+  const lost = outcome(ask());
+  await advance(1_000);
+  setConnected(false);
+  await advance(1_000);
+  const next = ask();
+  setConnected(true);
+  await advance(700);
+  expect(await lost).toBe("The connection was lost.");
+  expect(await next).toBe(2);
+});
+
+test("connecting, and a request from after the loss, stop nothing", async () => {
+  const { request } = flaky(() => false, 400);
+  const { ask, setConnected } = inTurn(request, () => {});
+  const first = outcome(ask());
+  setConnected(false);
+  setConnected(true);
+  await advance(500);
+  expect(await first).toBe(1);
+
+  setConnected(false);
+  const second = outcome(ask());
+  setConnected(true);
+  await advance(500);
+  expect(await second).toBe(2);
 });

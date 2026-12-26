@@ -2,8 +2,6 @@
 import type { ListedBranch } from "./ListedBranch";
 
 /**
- * A branch as the dashboard lists it: the part of [`BranchView`] that a list shows. Every page
- * loads all branches, so connection strings, which are long and hold the password, are only in
- * the answer about one branch.
+ * The part of [`BranchView`] that a list shows.
  */
 export type BranchListItem = { branch: ListedBranch, projectSlug: string, parentSlug: string | null, activeConnections: number, snapshotCount: number, warmStandbyReady: boolean, };

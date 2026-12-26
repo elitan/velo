@@ -1,8 +1,8 @@
 import { useState, type FormEvent } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   api,
   navigate,
-  refresh,
   type BranchCloneStrategy,
   type BranchListItem,
   type Snapshot,
@@ -29,11 +29,12 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { describePhases, formatDateTime, formatMs, previewSlug } from "@/lib/format";
+import { refreshUntil } from "@/lib/steady-query";
 import { cn } from "@/lib/utils";
 import { FormError } from "./confirm-dialog";
 import { TTL_PRESETS } from "./expiry-dialog";
 import { StatusDot } from "./status";
-import { useProjectBranches } from "./use-active-project";
+import { isBranchListed, useProjectBranches } from "./use-active-project";
 import { useIsNativeEngine } from "./use-native-engine";
 
 const STRATEGIES: Array<{
@@ -77,6 +78,7 @@ export function CreateBranchDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
+  const client = useQueryClient();
   const isNative = useIsNativeEngine();
   const branches = useProjectBranches(projectId);
   const root = branches.find((b) => b.branch.isRoot);
@@ -90,7 +92,7 @@ export function CreateBranchDialog({
 
   const create = api.branches.create.useMutation({
     onSuccess: async ({ branch, timings }) => {
-      await refresh();
+      await refreshUntil(client, () => isBranchListed(client, branch.branch.id));
       onOpenChange(false);
       navigate(`/branches/${branch.branch.id}`);
       toast.success(

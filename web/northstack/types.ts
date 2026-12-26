@@ -29,6 +29,7 @@ export type { BranchLogsInput } from "./types/BranchLogsInput";
 export type { BranchLogsOutput } from "./types/BranchLogsOutput";
 export type { BranchObservability } from "./types/BranchObservability";
 export type { BranchObservabilityInput } from "./types/BranchObservabilityInput";
+export type { BranchOverview } from "./types/BranchOverview";
 export type { BranchStatus } from "./types/BranchStatus";
 export type { BranchView } from "./types/BranchView";
 export type { CancelQueryInput } from "./types/CancelQueryInput";

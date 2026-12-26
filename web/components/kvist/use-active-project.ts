@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { useSuspenseQuery, type QueryClient } from "@tanstack/react-query";
 import {
   api,
@@ -6,32 +6,34 @@ import {
   useParams,
   usePathname,
   useSearchParams,
-  type ListBranchesOutput,
+  type BranchOverview,
   type ProjectSummary,
+  type RealtimeStatus,
   type RpcClientError,
 } from "northstack";
-import { inTurn } from "@/lib/in-turn";
+import { steadyQuery } from "@/lib/steady-query";
 
-const LIST_KEY = ["branches", "list", {}];
-
-let listClient: QueryClient | undefined;
-const loadList = inTurn(
-  (signal) => call("branches.list", {}, { signal }),
-  (list) => listClient?.setQueryData<ListBranchesOutput>(LIST_KEY, list),
+const { setConnected, ...overviewQuery } = steadyQuery(["branches", "overview", null], (signal) =>
+  call("branches.overview", null, { signal }),
 );
 
 /**
- * Not `api.branches.list.useQuery`: that starts over on every change to any branch,
+ * Not `api.branches.overview.useQuery`: that starts over on every change to any branch,
  * so a long list would stand still for as long as someone keeps creating branches.
  */
-export function useBranchList(): ListBranchesOutput {
-  return useSuspenseQuery<ListBranchesOutput, RpcClientError>({
-    queryKey: LIST_KEY,
-    queryFn: ({ client }) => {
-      listClient = client;
-      return loadList();
-    },
-  }).data;
+export function useBranchList(): BranchOverview {
+  return useSuspenseQuery<BranchOverview, RpcClientError>(overviewQuery).data;
+}
+
+/** A request from before the connection was lost may hang. Asks again once it is back. */
+export function useBranchListReconnect(status: RealtimeStatus) {
+  useEffect(() => setConnected(status === "open"), [status]);
+}
+
+/** Whether the loaded list has this branch. */
+export function isBranchListed(client: QueryClient, id: string): boolean {
+  const list = client.getQueryData<BranchOverview>(overviewQuery.queryKey);
+  return list?.branches.some(({ branch }) => branch.id === id) ?? false;
 }
 
 /** Every branch on the engine. One shared query: the sidebar and tree filter it locally. */

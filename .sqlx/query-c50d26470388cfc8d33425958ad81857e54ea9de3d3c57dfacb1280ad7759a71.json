@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id, project_id, parent_branch_id, slug, name, is_root, status, clone_strategy,\n                  last_create_ms, last_wake_ms, expires_at, last_active_at, created_at, protected\n           FROM branches WHERE $1 IS NULL OR project_id = $1\n           ORDER BY is_root DESC, created_at ASC",
+  "query": "SELECT id, project_id, parent_branch_id, slug, name, is_root, status, clone_strategy,\n                  last_create_ms, last_wake_ms, expires_at, last_active_at, created_at, protected\n           FROM branches ORDER BY is_root DESC, created_at ASC",
   "describe": {
     "columns": [
       {
@@ -159,7 +159,7 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 0
     },
     "nullable": [
       false,
@@ -178,5 +178,5 @@
       false
     ]
   },
-  "hash": "e1d93a08abb64380c663350ff0ce950eddccceffcde39cde7c244a7b5821e470"
+  "hash": "c50d26470388cfc8d33425958ad81857e54ea9de3d3c57dfacb1280ad7759a71"
 }

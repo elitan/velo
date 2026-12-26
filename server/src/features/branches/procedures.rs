@@ -20,6 +20,12 @@ use crate::security::{audit, require_auth};
 
 pub async fn list(ctx: Ctx<AppState>, input: ListBranchesInput) -> RpcResult<ListBranchesOutput> {
     require_auth(&ctx).await?;
+    let branches = list_branches_inner(&ctx.state, input.project_id).await?;
+    Ok(ListBranchesOutput { branches })
+}
+
+pub async fn overview(ctx: Ctx<AppState>, _input: ()) -> RpcResult<BranchOverview> {
+    require_auth(&ctx).await?;
     let state = &ctx.state;
     let projects = sqlx::query!(r#"SELECT id, slug FROM projects"#)
         .fetch_all(&state.db)
@@ -30,9 +36,7 @@ pub async fn list(ctx: Ctx<AppState>, input: ListBranchesInput) -> RpcResult<Lis
         ListedBranch,
         r#"SELECT id, project_id, parent_branch_id, slug, name, is_root, status, clone_strategy,
                   last_create_ms, last_wake_ms, expires_at, last_active_at, created_at, protected
-           FROM branches WHERE $1 IS NULL OR project_id = $1
-           ORDER BY is_root DESC, created_at ASC"#,
-        input.project_id
+           FROM branches ORDER BY is_root DESC, created_at ASC"#
     )
     .fetch_all(&state.db)
     .await?;
@@ -65,7 +69,7 @@ pub async fn list(ctx: Ctx<AppState>, input: ListBranchesInput) -> RpcResult<Lis
             })
         })
         .collect();
-    Ok(ListBranchesOutput {
+    Ok(BranchOverview {
         branches,
         has_passwords: state.kvistdb.auth_enabled(),
     })

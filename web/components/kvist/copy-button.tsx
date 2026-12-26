@@ -28,6 +28,23 @@ async function writeClipboard(value: string | Promise<string>): Promise<void> {
   if (!ok) throw new Error("copy failed");
 }
 
+/** Browsers only allow a copy shortly after a click, and loading the text may have taken longer. */
+function offerCopy(text: string, label: string) {
+  toast(`The ${label} is ready`, {
+    id: `copy ${label}`,
+    duration: Infinity,
+    closeButton: true,
+    action: {
+      label: "Copy",
+      onClick: () =>
+        void writeClipboard(text).then(
+          () => toast.success(`Copied the ${label}`),
+          () => toast.error(`Could not copy the ${label}`),
+        ),
+    },
+  });
+}
+
 /**
  * Copies `value`, or what `value` loads when clicked. Icon-only by default; pass
  * `children` for a labelled button.
@@ -63,8 +80,9 @@ export function CopyButton({
     // Handled below, but only after the text itself has loaded.
     written.catch(() => {});
     setIsLoading(true);
+    let loaded: string;
     try {
-      await text;
+      loaded = await text;
     } catch (error) {
       toast.error(`Could not load the ${label}`, { description: (error as Error).message });
       return;
@@ -75,6 +93,7 @@ export function CopyButton({
       await written;
       setCopied(true);
     } catch {
+      if (typeof value !== "string") return offerCopy(loaded, label);
       toast.error(`Could not copy the ${label}`, {
         description: "The browser blocked clipboard access. Select the text and copy it instead.",
       });

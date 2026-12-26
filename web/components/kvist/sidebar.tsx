@@ -31,7 +31,12 @@ import { CommandButton } from "./command-palette";
 import { useOpenDialog } from "./dialogs";
 import { PanelBoundary, SkeletonRows } from "./panel-boundary";
 import { StatusDot } from "./status";
-import { projectHref, useActiveProject, useProjectBranches } from "./use-active-project";
+import {
+  projectHref,
+  useActiveProject,
+  useBranchListReconnect,
+  useProjectBranches,
+} from "./use-active-project";
 import { useRowWindow } from "./use-row-window";
 
 export function Sidebar() {
@@ -276,6 +281,7 @@ const REALTIME: Record<RealtimeStatus, { label: string; dot: string }> = {
 /** Mounted in the shell, so one SSE stream stays open for the whole app. */
 function LiveIndicator() {
   const status = useRealtime();
+  useBranchListReconnect(status);
   const { label, dot } = REALTIME[status];
   return (
     <div

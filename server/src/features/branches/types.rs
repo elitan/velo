@@ -33,14 +33,21 @@ pub struct ListBranchesInput {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ListBranchesOutput {
+    pub branches: Vec<BranchView>,
+}
+
+/// Every branch, as the dashboard lists them. Each page loads this, so it is much smaller than
+/// [`ListBranchesOutput`]: connection strings, which are long and hold the password, are only in
+/// the answer about one branch.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchOverview {
     pub branches: Vec<BranchListItem>,
     /// Branches have a password of their own, see `BranchConnectionInfo`.
     pub has_passwords: bool,
 }
 
-/// A branch as the dashboard lists it: the part of [`BranchView`] that a list shows. Every page
-/// loads all branches, so connection strings, which are long and hold the password, are only in
-/// the answer about one branch.
+/// The part of [`BranchView`] that a list shows.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchListItem {
