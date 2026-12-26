@@ -244,3 +244,48 @@ async fn full_branching_snapshot_sql_and_benchmark_lifecycle() {
 
     h.kvistdb.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn duplicate_project_slug_leaves_no_leaked_store_directory() {
+    let h = setup().await;
+    let first: CreateProjectOutput = h
+        .client
+        .call("projects.create", &json!({ "name": "Unique App" }))
+        .await
+        .unwrap();
+    assert_eq!(first.project.slug, "unique-app");
+
+    let count_dirs = || {
+        std::fs::read_dir(h.kvistdb.data_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .count()
+    };
+    let before = count_dirs();
+
+    let dup: Result<CreateProjectOutput, _> = h
+        .client
+        .call("projects.create", &json!({ "name": "Unique App" }))
+        .await;
+    assert!(dup.is_err(), "duplicate slug must fail");
+    assert_eq!(
+        count_dirs(),
+        before,
+        "failed duplicate project creation must not leak a store directory"
+    );
+
+    let _: serde_json::Value = h
+        .client
+        .call("projects.delete", &json!({ "id": first.project.id }))
+        .await
+        .unwrap();
+    assert!(
+        !h.kvistdb
+            .project_dir(&first.project.id.to_string())
+            .exists(),
+        "deleting a project must remove its on-disk store directory"
+    );
+
+    h.kvistdb.shutdown_all().await;
+}

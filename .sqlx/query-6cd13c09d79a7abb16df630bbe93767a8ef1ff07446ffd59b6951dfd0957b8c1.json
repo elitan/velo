@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "INSERT INTO backups\n           (id, project_id, branch_id, branch_slug, name, kind, status, storage_backend,\n            archive_path, logical_bytes, compressed_bytes, wal_lsn, duration_ms, pinned,\n            error_message, expires_at, created_at, sha256, s3_key, verified_at)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, $15, $16, $17, $18, $19)\n           RETURNING *",
+  "query": "INSERT INTO backups\n           (id, project_id, branch_id, branch_slug, name, kind, status, storage_backend,\n            archive_path, logical_bytes, compressed_bytes, wal_lsn, duration_ms, pinned,\n            error_message, expires_at, created_at, sha256, s3_key, verified_at)\n           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)\n           RETURNING *",
   "describe": {
     "columns": [
       {
@@ -225,7 +225,7 @@
       }
     ],
     "parameters": {
-      "Right": 19
+      "Right": 20
     },
     "nullable": [
       false,
@@ -250,5 +250,5 @@
       true
     ]
   },
-  "hash": "8e744a3ba91487f5f520afb53791c287e22b2ec88b786676016af43d5f0ad5e0"
+  "hash": "6cd13c09d79a7abb16df630bbe93767a8ef1ff07446ffd59b6951dfd0957b8c1"
 }

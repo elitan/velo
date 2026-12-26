@@ -28,7 +28,7 @@ mod writeback;
 pub use btree::{BTreeCursor, DiffEntry, DiffStats, MergeConflict};
 pub use dag::{BranchInfo, CommitId, CommitNode, MergeStrategy, SnapshotInfo};
 pub use error::{Result, StoreError};
-pub use io::{Clock, OsFileIo, SimClock, SimIo, StorageIo, SystemClock};
+pub use io::{Clock, DirLock, OsFileIo, SimClock, SimIo, StorageIo, SystemClock};
 pub use locks::{LOCK_POLL, RowLockFuture, RowLockGuard};
 pub use page::{PAGE_SIZE, PageId};
 pub use reactive::{CommitEvent, KeyRange, ReactiveRegistry, ReadSet, RegisterSummary};

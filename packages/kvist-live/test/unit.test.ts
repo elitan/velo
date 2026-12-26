@@ -106,6 +106,47 @@ describe("@kvist/live unit tests", () => {
       expect(ended).toBe(true);
     });
 
+    it("pgPoolAdapter.runMutation captures exact post-COMMIT kvist_last_commit on same connection", async () => {
+      const queries: string[] = [];
+      let commitCounter = 10;
+      const client = Object.assign(new EventEmitter(), {
+        query: async (sql: string) => {
+          queries.push(sql);
+          if (sql.includes("last_cid")) {
+            return { rows: [{ last_cid: String(commitCounter), cur_cid: String(commitCounter + 5) }] };
+          }
+          if (sql.includes("kvist_last_commit")) {
+            return { rows: [{ cid: String(commitCounter) }] };
+          }
+          if (sql === "COMMIT") {
+            commitCounter = 11;
+          }
+          return { rows: [] };
+        },
+        release: () => {},
+      });
+      const pool = Object.assign(new EventEmitter(), {
+        connect: async () => client,
+        query: async () => ({ rows: [] }),
+        end: async () => {},
+      });
+
+      const runner = pgPoolAdapter(pool as unknown as Pool);
+      const res = await runner.runMutation!(async ({ execRaw }) => {
+        await execRaw("INSERT INTO t VALUES (1)");
+        return "done";
+      });
+      // Must return exact `last_cid` (11), NOT a concurrent `cur_cid` (16)!
+      expect(res).toEqual({ result: "done", commitId: 11 });
+      expect(queries).toEqual([
+        "SELECT kvist_last_commit() AS cid",
+        "BEGIN",
+        "INSERT INTO t VALUES (1)",
+        "COMMIT",
+        "SELECT kvist_last_commit() AS last_cid, kvist_current_commit() AS cur_cid",
+      ]);
+    });
+
     it("kyselyAdapter executes raw queries on the pinned transaction and calls destroy on close", async () => {
       const calls: Array<{ sql: string; parameters: readonly unknown[] }> = [];
       let destroyed = false;
@@ -203,6 +244,8 @@ describe("@kvist/live unit tests", () => {
       );
 
       await sess.handleRawMessage("{not valid json");
+      await sess.handleRawMessage("null");
+      await sess.handleRawMessage("42");
       await sess.handleRawMessage(JSON.stringify({ type: "set_time_travel", commitId: 1 }));
       await sess.handleRawMessage(JSON.stringify({ type: "set_branch", branch: "dev" }));
       await sess.handleRawMessage(JSON.stringify({ type: "get_dev_state" }));
@@ -212,12 +255,14 @@ describe("@kvist/live unit tests", () => {
 
       expect(sent.map((m) => m.message)).toEqual([
         "Invalid JSON message",
+        "Invalid JSON message",
+        "Invalid JSON message",
         "DevTools time-travel is disabled",
         "DevTools branch switching is disabled",
         "DevTools is disabled",
         "DevTools fork is disabled",
       ]);
-      expect(sent[4]?.requestId).toBe("req_1");
+      expect(sent[6]?.requestId).toBe("req_1");
 
       await sess.close();
       await engine.close();

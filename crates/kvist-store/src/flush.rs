@@ -143,16 +143,16 @@ impl Flusher {
     }
 
     /// Append `op` to the WAL. Call `flush` afterwards.
-    pub fn append(&self, wal: &mut Wal, op: &WalOp) -> u64 {
+    pub fn append(&self, wal: &mut Wal, op: &WalOp) -> Result<u64> {
         let mut st = self.shared.state.lock();
         let was_empty = st.pending.is_empty();
-        let (lsn, at) = wal.encode_op_into(op, &mut st.pending);
+        let (lsn, at) = wal.encode_op_into(op, &mut st.pending)?;
         if was_empty {
             st.pending_at = at;
         }
         st.written_lsn = lsn;
         st.has_work = true;
-        lsn
+        Ok(lsn)
     }
 
     /// Start writing everything appended so far.

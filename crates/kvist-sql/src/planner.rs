@@ -125,8 +125,13 @@ impl ScanPlan {
 }
 
 /// Choose the optimal scan operator for a single table given `WHERE`, `ORDER BY`, and `LIMIT`.
+///
+/// `alias` is the scan's table alias if one was specified (otherwise `None`, matching `schema.name`).
+/// Only columns belonging to this scan are accepted, so outer-table predicates in correlated
+/// subqueries are never mistaken for predicates on the inner table.
 pub fn plan_table_scan(
     schema: &TableSchema,
+    alias: Option<&str>,
     where_clause: Option<&Expr>,
     order_by: &[OrderByExpr],
     limit_hint: Option<usize>,
@@ -136,7 +141,7 @@ pub fn plan_table_scan(
         && first_ord.asc
         && let Expr::Binary { left, op, right } = &first_ord.expr
         && matches!(op, BinaryOp::VecL2 | BinaryOp::VecCosine)
-        && let Some(col_name) = extract_col_name(left)
+        && let Some(col_name) = extract_col_for_scan(left, schema, alias)
         && let Some(col_idx) = schema.col_index(col_name)
         && let Some(idx) = schema.indexes.iter().find(|i| {
             i.method == IndexMethod::Hnsw && i.where_clause.is_none() && i.columns == vec![col_idx]
@@ -162,7 +167,7 @@ pub fn plan_table_scan(
         && let Expr::Function { name, args, .. } = &first_ord.expr
         && name.eq_ignore_ascii_case("bm25_score")
         && args.len() == 2
-        && let Some(col_name) = extract_col_name(&args[0])
+        && let Some(col_name) = extract_col_for_scan(&args[0], schema, alias)
         && let Some(col_idx) = schema.col_index(col_name)
         && let Some(idx) = schema.indexes.iter().find(|i| {
             i.method == IndexMethod::Bm25 && i.where_clause.is_none() && i.columns == vec![col_idx]
@@ -181,7 +186,14 @@ pub fn plan_table_scan(
     let mut range_preds: Vec<(&str, BinaryOp, &Expr)> = Vec::new();
     let mut gin_preds: Vec<(&str, &Expr)> = Vec::new();
     if let Some(w) = where_clause {
-        collect_predicates(w, &mut eq_preds, &mut range_preds, &mut gin_preds);
+        collect_predicates(
+            w,
+            schema,
+            alias,
+            &mut eq_preds,
+            &mut range_preds,
+            &mut gin_preds,
+        );
     }
 
     // 3. Primary Key single-column equality lookup (O(log N) fastest path!)
@@ -282,7 +294,7 @@ pub fn plan_table_scan(
         && order_by.len() == 1
         && first_ord.asc
         && first_ord.nulls_first != Some(true)
-        && let Some(col_name) = extract_col_name(&first_ord.expr)
+        && let Some(col_name) = extract_col_for_scan(&first_ord.expr, schema, alias)
     {
         if schema.primary_key.len() == 1
             && schema.columns[schema.primary_key[0]]
@@ -354,6 +366,8 @@ fn build_range_bounds(
 
 fn collect_predicates<'a>(
     expr: &'a Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
     eq_out: &mut Vec<(&'a str, &'a Expr)>,
     range_out: &mut Vec<(&'a str, BinaryOp, &'a Expr)>,
     gin_out: &mut Vec<(&'a str, &'a Expr)>,
@@ -364,19 +378,19 @@ fn collect_predicates<'a>(
             op: BinaryOp::And,
             right,
         } => {
-            collect_predicates(left, eq_out, range_out, gin_out);
-            collect_predicates(right, eq_out, range_out, gin_out);
+            collect_predicates(left, schema, alias, eq_out, range_out, gin_out);
+            collect_predicates(right, schema, alias, eq_out, range_out, gin_out);
         }
         Expr::Binary {
             left,
             op: BinaryOp::Eq,
             right,
         } => {
-            if let Some(c) = extract_col_name(left)
+            if let Some(c) = extract_col_for_scan(left, schema, alias)
                 && is_const_or_param(right)
             {
                 eq_out.push((c, right));
-            } else if let Some(c) = extract_col_name(right)
+            } else if let Some(c) = extract_col_for_scan(right, schema, alias)
                 && is_const_or_param(left)
             {
                 eq_out.push((c, left));
@@ -387,11 +401,11 @@ fn collect_predicates<'a>(
             op: op @ (BinaryOp::Gt | BinaryOp::Gte | BinaryOp::Lt | BinaryOp::Lte),
             right,
         } => {
-            if let Some(c) = extract_col_name(left)
+            if let Some(c) = extract_col_for_scan(left, schema, alias)
                 && is_const_or_param(right)
             {
                 range_out.push((c, *op, right));
-            } else if let Some(c) = extract_col_name(right)
+            } else if let Some(c) = extract_col_for_scan(right, schema, alias)
                 && is_const_or_param(left)
             {
                 let flipped = match op {
@@ -409,7 +423,7 @@ fn collect_predicates<'a>(
             op: BinaryOp::JsonContains,
             right,
         } => {
-            if let Some(c) = extract_col_name(left)
+            if let Some(c) = extract_col_for_scan(left, schema, alias)
                 && is_const_or_param(right)
             {
                 gin_out.push((c, right));
@@ -421,7 +435,7 @@ fn collect_predicates<'a>(
             high,
             negated: false,
         } => {
-            if let Some(c) = extract_col_name(expr)
+            if let Some(c) = extract_col_for_scan(expr, schema, alias)
                 && is_const_or_param(low)
                 && is_const_or_param(high)
             {
@@ -433,10 +447,31 @@ fn collect_predicates<'a>(
     }
 }
 
-fn extract_col_name(expr: &Expr) -> Option<&str> {
+/// Extract a column name only if `expr` unambiguously refers to this table scan.
+pub(crate) fn extract_col_for_scan<'a>(
+    expr: &'a Expr,
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> Option<&'a str> {
     match expr {
-        Expr::Identifier(s) => Some(s.as_str()),
-        Expr::CompoundIdent(parts) => parts.last().map(|s| s.as_str()),
+        Expr::Identifier(s) => schema.col_index(s).map(|_| s.as_str()),
+        Expr::CompoundIdent(parts) => match parts.as_slice() {
+            [col] => schema.col_index(col).map(|_| col.as_str()),
+            [qual, col] => {
+                let matches_qual = match alias {
+                    Some(a) => a.eq_ignore_ascii_case(qual),
+                    None => schema.name.eq_ignore_ascii_case(qual),
+                };
+                (matches_qual && schema.col_index(col).is_some()).then_some(col.as_str())
+            }
+            [sch, tbl, col] => {
+                let matches_qual = alias.is_none()
+                    && schema.schema.eq_ignore_ascii_case(sch)
+                    && schema.name.eq_ignore_ascii_case(tbl);
+                (matches_qual && schema.col_index(col).is_some()).then_some(col.as_str())
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -471,6 +506,11 @@ pub fn format_explain_query(
                 &mut lines,
                 1,
             );
+        }
+        SetExpr::Query(q) => {
+            for line in format_explain_query(q, lookup_table) {
+                lines.push(format!("  {line}"));
+            }
         }
         SetExpr::Union { all, .. } => {
             lines.push(format!("  Union (all={all})"));
@@ -528,10 +568,18 @@ fn format_explain_select(
     };
     for tf in &sel.from {
         match tf {
-            TableFactor::Table { name, as_of, .. } => {
+            TableFactor::Table {
+                name, alias, as_of, ..
+            } => {
                 let mut desc = if let Some(schema) = lookup_table(name) {
-                    plan_table_scan(&schema, sel.where_clause.as_ref(), order_by, lim_hint)
-                        .describe()
+                    plan_table_scan(
+                        &schema,
+                        alias.as_deref(),
+                        sel.where_clause.as_ref(),
+                        order_by,
+                        lim_hint,
+                    )
+                    .describe()
                 } else {
                     format!("VirtualScan on {name}")
                 };

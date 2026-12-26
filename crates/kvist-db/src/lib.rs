@@ -34,7 +34,8 @@ pub use replication::{ReplicaSyncReport, ReplicationPrimary, ReplicationReplica}
 pub use tiering::{
     LocalObjectStore, ObjectStore, RemoteBranchRef, S3Config, S3HttpObjectStore, TierError,
     TierManifest, TierSyncReport, TieredIoStats, TieredStorageIo, cold_recover_from_object_store,
-    open_lazy_from_object_store, pull_branch_delta, push_branch_delta, push_to_object_store,
+    open_lazy_from_object_store, pull_branch_delta, push_branch_delta, push_tiered_branch_delta,
+    push_to_object_store,
 };
 
 #[cfg(test)]

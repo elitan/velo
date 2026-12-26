@@ -144,13 +144,19 @@ async fn multi_database_and_multi_schema_isolation() {
 
     sqlx::raw_sql(
         "CREATE TABLE items (id INT PRIMARY KEY, label TEXT);
-         INSERT INTO items VALUES (1, 'from-postgres-db');
-         CREATE DATABASE shadow_db;
-         CREATE DATABASE cloned_db WITH TEMPLATE postgres;",
+         INSERT INTO items VALUES (1, 'from-postgres-db');",
     )
     .execute(&pg_pool)
     .await
     .unwrap();
+    sqlx::raw_sql("CREATE DATABASE shadow_db;")
+        .execute(&pg_pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql("CREATE DATABASE cloned_db WITH TEMPLATE postgres;")
+        .execute(&pg_pool)
+        .await
+        .unwrap();
 
     // Connect to `shadow_db` — must NOT see `items` from `postgres`!
     let shadow_url = format!("postgresql://postgres@127.0.0.1:{port}/shadow_db?sslmode=disable");

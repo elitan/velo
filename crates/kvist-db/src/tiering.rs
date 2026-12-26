@@ -13,11 +13,12 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use kvist_store::{
-    CommitId, KvistStore, OsFileIo, PAGE_SIZE, PageId, StorageIo, StoreConfig, SystemClock,
+    CheckpointReader, CommitId, DirLock, KvistStore, OsFileIo, PAGE_SIZE, PageId, SimIo, StorageIo,
+    StoreConfig, SystemClock,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -249,15 +250,57 @@ impl LocalObjectStore {
     }
 }
 
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(path)
+}
+
+fn unique_tmp_path(target: &Path, tag: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    target.with_file_name(format!("{name}.{tag}.{pid}.{seq}.tmp"))
+}
+
 impl ObjectStore for LocalObjectStore {
     fn put_object(&self, key: &str, bytes: &[u8]) -> TierResult<()> {
         let p = self.path_for(key);
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = p.with_extension("tmp");
-        fs::write(&tmp, bytes)?;
-        fs::rename(tmp, p)?;
+        let tmp = unique_tmp_path(&p, "put");
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = create_private_file(&tmp)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, &p)?;
+            sync_parent_dir(&p)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        write_res?;
         Ok(())
     }
 
@@ -304,16 +347,15 @@ pub struct RemoteBranchRef {
     pub head_commit: u64,
     pub generation: u64,
     pub total_pages: u64,
+    #[serde(default)]
+    pub manifest_key: Option<String>,
 }
 
-/// Checkpoint `store` and incrementally upload all immutable 4KB pages to `object_store`.
-/// Pages already present by content hash are skipped (deduplicated!).
-pub fn push_to_object_store(
-    store: &KvistStore,
+fn push_checkpoint_to_object_store(
+    checkpoint: &CheckpointReader<'_>,
     db_id: &str,
     object_store: &dyn ObjectStore,
-) -> TierResult<TierSyncReport> {
-    let checkpoint = store.read_checkpoint()?;
+) -> TierResult<(TierSyncReport, String)> {
     let (generation, total_pages) = (checkpoint.generation(), checkpoint.total_pages());
 
     let mut uploaded = 0usize;
@@ -347,17 +389,43 @@ pub fn push_to_object_store(
     };
     let manifest_bytes =
         serde_json::to_vec_pretty(&manifest).map_err(|e| TierError::Manifest(e.to_string()))?;
+    // Publish a content-addressed immutable manifest first so divergent writers producing the
+    // same generation number can never overwrite each other's branch-ref manifest.
+    let manifest_sha = sha256_hex(&manifest_bytes);
+    let gen_manifest_key = format!("{db_id}/manifests/{manifest_sha}.json");
+    if !object_store.exists(&gen_manifest_key)? {
+        object_store.put_object(&gen_manifest_key, &manifest_bytes)?;
+    }
     object_store.put_object(&format!("{db_id}/manifest.json"), &manifest_bytes)?;
 
-    Ok(TierSyncReport {
-        generation,
-        total_pages,
-        uploaded_pages: uploaded,
-        skipped_immutable_pages: skipped,
-    })
+    Ok((
+        TierSyncReport {
+            generation,
+            total_pages,
+            uploaded_pages: uploaded,
+            skipped_immutable_pages: skipped,
+        },
+        gen_manifest_key,
+    ))
+}
+
+/// Checkpoint `store` and incrementally upload all immutable 4KB pages to `object_store`.
+/// Pages already present by content hash are skipped (deduplicated!).
+pub fn push_to_object_store(
+    store: &KvistStore,
+    db_id: &str,
+    object_store: &dyn ObjectStore,
+) -> TierResult<TierSyncReport> {
+    let checkpoint = store.read_checkpoint()?;
+    let (report, _) = push_checkpoint_to_object_store(&checkpoint, db_id, object_store)?;
+    Ok(report)
 }
 
 /// Cold-recover a complete `KvistStore` eagerly from an `ObjectStore`, verifying every SHA-256!
+///
+/// Stages the entire restored database into a temporary file and validates it before replacing
+/// any existing files in `target_dir`, so a failed or interrupted recovery never destroys an
+/// existing database.
 pub fn cold_recover_from_object_store(
     db_id: &str,
     object_store: &dyn ObjectStore,
@@ -368,30 +436,148 @@ pub fn cold_recover_from_object_store(
         serde_json::from_slice(&manifest_bytes).map_err(|e| TierError::Manifest(e.to_string()))?;
 
     fs::create_dir_all(target_dir)?;
-    // A WAL left over from an earlier database here must not be replayed onto the restored pages.
-    match fs::remove_file(target_dir.join("kvist.wal")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
+    // Acquire the exclusive directory lock BEFORE staging/swapping files so an already-open
+    // writer cannot keep mutating an unlinked inode during recovery.
+    let dir_lock = DirLock::acquire(target_dir)?;
     let data_path = target_dir.join("kvist.data");
-    let mut file = File::create(&data_path)?;
-    file.set_len(manifest.total_pages * PAGE_SIZE as u64)?;
+    let wal_path = target_dir.join("kvist.wal");
+    let staged_path = unique_tmp_path(&data_path, "recover");
 
-    for entry in &manifest.pages {
-        let bytes = object_store.get_object(&entry.object_key)?;
-        if bytes.len() != PAGE_SIZE || sha256_hex(&bytes) != entry.sha256_hex {
-            return Err(TierError::ChecksumMismatch {
-                page_id: entry.page_id,
-            });
+    let stage_res: TierResult<()> = (|| {
+        let mut file = create_private_file(&staged_path)?;
+        file.set_len(manifest.total_pages * PAGE_SIZE as u64)?;
+
+        for entry in &manifest.pages {
+            let bytes = object_store.get_object(&entry.object_key)?;
+            if bytes.len() != PAGE_SIZE || sha256_hex(&bytes) != entry.sha256_hex {
+                return Err(TierError::ChecksumMismatch {
+                    page_id: entry.page_id,
+                });
+            }
+            file.seek(SeekFrom::Start(entry.page_id * PAGE_SIZE as u64))?;
+            file.write_all(&bytes)?;
         }
-        file.seek(SeekFrom::Start(entry.page_id * PAGE_SIZE as u64))?;
-        file.write_all(&bytes)?;
-    }
-    file.sync_all()?;
+        file.sync_all()?;
+        drop(file);
 
-    let store = KvistStore::open(target_dir, StoreConfig::default())?;
+        // Validate that the staged data file has a valid superblock and decodable DAG before
+        // touching the existing database in `target_dir`.
+        let staged_io = Arc::new(OsFileIo::open_read_only(&staged_path)?);
+        let validated = KvistStore::open_with_io(
+            staged_io,
+            Arc::new(SimIo::new()),
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        )?;
+        drop(validated);
+        Ok(())
+    })();
+
+    if let Err(e) = stage_res {
+        let _ = fs::remove_file(&staged_path);
+        return Err(e);
+    }
+
+    // If an existing database has uncheckpointed WAL records, checkpoint it first under our
+    // held `DirLock` so parking/removing `kvist.wal` before replacing `kvist.data` can NEVER
+    // lose committed records even if power is cut between the two renames!
+    let has_nonempty_wal = match fs::metadata(&wal_path) {
+        Ok(m) => m.len() > 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = fs::remove_file(&staged_path);
+            return Err(e.into());
+        }
+    };
+    if data_path.exists() && has_nonempty_wal {
+        let existing_data: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&data_path)?);
+        let existing_wal: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&wal_path)?);
+        match KvistStore::open_with_io(
+            existing_data,
+            existing_wal,
+            Arc::new(SystemClock),
+            StoreConfig::default(),
+        ) {
+            Ok(existing_store) => {
+                if let Err(e) = existing_store.checkpoint() {
+                    let _ = fs::remove_file(&staged_path);
+                    return Err(e.into());
+                }
+            }
+            Err(
+                kvist_store::StoreError::CorruptPage { .. }
+                | kvist_store::StoreError::CorruptSuperblock { .. }
+                | kvist_store::StoreError::Serialization(_),
+            ) => {
+                // Target database is already corrupt; proceed with cold disaster recovery.
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&staged_path);
+                return Err(e.into());
+            }
+        }
+    }
+
+    // Park any existing WAL aside before swapping `kvist.data`:
+    // - If `rename(staged_path, data_path)` fails, we restore the original WAL intact.
+    // - If we crash after `rename`, `KvistStore::open` will never replay `kvist.wal.recover_bak`.
+    let wal_bak = target_dir.join("kvist.wal.recover_bak");
+    let parked_wal = match fs::rename(&wal_path, &wal_bak) {
+        Ok(()) => {
+            if let Err(e) = sync_parent_dir(&data_path) {
+                let _ = fs::remove_file(&staged_path);
+                let _ = fs::rename(&wal_bak, &wal_path);
+                return Err(e.into());
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = fs::remove_file(&staged_path);
+            return Err(e.into());
+        }
+    };
+
+    if let Err(e) = fs::rename(&staged_path, &data_path) {
+        let _ = fs::remove_file(&staged_path);
+        if parked_wal {
+            let _ = fs::rename(&wal_bak, &wal_path);
+            let _ = sync_parent_dir(&data_path);
+        }
+        return Err(e.into());
+    }
+    sync_parent_dir(&data_path)?;
+    if parked_wal {
+        let _ = fs::remove_file(&wal_bak);
+        let _ = sync_parent_dir(&data_path);
+    }
+
+    let data_io: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&data_path)?);
+    let wal_io: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&wal_path)?);
+    sync_parent_dir(&data_path)?;
+    let store = KvistStore::open_with_io_and_lock(
+        data_io,
+        wal_io,
+        Arc::new(SystemClock),
+        StoreConfig::default(),
+        dir_lock,
+    )?;
     Ok(store)
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TieredLocalMeta {
+    db_id: String,
+    generation: u64,
+    #[serde(default)]
+    manifest_sha256: String,
+    logical_len: u64,
+    materialized: Vec<PageId>,
+    #[serde(default)]
+    local_dirty: bool,
+}
+
+const PAGE_LOCK_STRIPES: usize = 64;
 
 /// Bottomless lazy on-demand 4KB page-faulting `StorageIo`!
 ///
@@ -400,10 +586,21 @@ pub fn cold_recover_from_object_store(
 /// caches it to the local NVMe file, and serves all subsequent reads from local NVMe!
 pub struct TieredStorageIo {
     local: OsFileIo,
+    meta_path: PathBuf,
+    db_id: String,
+    generation: AtomicU64,
+    manifest_sha256: RwLock<String>,
     remote: Arc<dyn ObjectStore>,
     manifest_map: HashMap<PageId, TieredPageEntry>,
     materialized: RwLock<HashSet<PageId>>,
+    /// Striped per-page locks serializing remote page faults against concurrent local writes so
+    /// a stale remote page can never overwrite a newer local write.
+    page_locks: Box<[Mutex<()>; PAGE_LOCK_STRIPES]>,
     logical_len: AtomicU64,
+    local_dirty: std::sync::atomic::AtomicBool,
+    write_epoch: AtomicU64,
+    /// Serializes `write_at`/`truncate` epoch updates with `sync()` and `mark_pushed()` metadata writes.
+    meta_lock: Mutex<()>,
     local_hits: AtomicU64,
     remote_faults: AtomicU64,
 }
@@ -422,35 +619,211 @@ impl TieredStorageIo {
         remote: Arc<dyn ObjectStore>,
         manifest: TierManifest,
     ) -> TierResult<Self> {
+        let manifest_sha = serde_json::to_vec_pretty(&manifest)
+            .map(|b| sha256_hex(&b))
+            .map_err(|e| TierError::Manifest(e.to_string()))?;
+        Self::open_lazy_with_digest(local_cache_file, remote, manifest, manifest_sha)
+    }
+
+    fn open_lazy_with_digest(
+        local_cache_file: &Path,
+        remote: Arc<dyn ObjectStore>,
+        manifest: TierManifest,
+        manifest_sha256: String,
+    ) -> TierResult<Self> {
         if let Some(parent) = local_cache_file.parent() {
             fs::create_dir_all(parent)?;
         }
-        // Pre-allocate sparse local NVMe cache file matching logical page count (0 data fetched yet!)
-        let f = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(local_cache_file)?;
-        let logical_bytes = manifest.total_pages * PAGE_SIZE as u64;
-        if f.metadata()?.len() < logical_bytes {
-            f.set_len(logical_bytes)?;
-        }
-        drop(f);
+        let meta_path = local_cache_file.with_extension("meta");
+        let wal_path = local_cache_file.with_file_name("kvist.wal");
+        let manifest_bytes = manifest.total_pages * PAGE_SIZE as u64;
+
+        // Distinguish missing vs corrupt metadata, refuse to wipe an existing non-tiered DB
+        // lacking `.meta`, and refuse to discard unpublished dirty local writes on mismatch.
+        let existing_meta: Option<TieredLocalMeta> = match fs::read(&meta_path) {
+            Ok(bytes) => {
+                let parsed: TieredLocalMeta = serde_json::from_slice(&bytes).map_err(|e| {
+                    TierError::Manifest(format!("corrupt tiered cache metadata: {e}"))
+                })?;
+                Some(parsed)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+
+        let has_nonempty_wal = fs::metadata(&wal_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+        let has_nonempty_data = fs::metadata(local_cache_file)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+
+        let matching_meta = match existing_meta {
+            Some(meta)
+                if meta.db_id == manifest.db_id
+                    && meta.generation == manifest.generation
+                    && !meta.manifest_sha256.is_empty()
+                    && meta.manifest_sha256.eq_ignore_ascii_case(&manifest_sha256) =>
+            {
+                Some(meta)
+            }
+            Some(meta) => {
+                if meta.local_dirty || has_nonempty_wal {
+                    return Err(TierError::Manifest(format!(
+                        "tiered cache for '{}' gen {} has unpublished local writes; push or clear cache before opening '{}' gen {}",
+                        meta.db_id, meta.generation, manifest.db_id, manifest.generation
+                    )));
+                }
+                None
+            }
+            None => {
+                if has_nonempty_data || has_nonempty_wal {
+                    return Err(TierError::Manifest(
+                        "target cache directory contains existing database files without tiered cache metadata"
+                            .into(),
+                    ));
+                }
+                None
+            }
+        };
+
+        let (initial_mat, logical_bytes, initial_dirty) = if let Some(meta) = matching_meta
+            && local_cache_file.exists()
+        {
+            let mat: HashSet<PageId> = meta.materialized.into_iter().collect();
+            let len = meta.logical_len.max(manifest_bytes);
+            (mat, len, meta.local_dirty)
+        } else {
+            // Write `.meta` FIRST (empty materialized set, clean) so a crash before/during
+            // `kvist.data` creation can never leave a non-empty data file without `.meta`!
+            let init_meta = TieredLocalMeta {
+                db_id: manifest.db_id.clone(),
+                generation: manifest.generation,
+                manifest_sha256: manifest_sha256.clone(),
+                logical_len: manifest_bytes,
+                materialized: Vec::new(),
+                local_dirty: false,
+            };
+            let meta_bytes =
+                serde_json::to_vec(&init_meta).map_err(|e| TierError::Manifest(e.to_string()))?;
+            let tmp = unique_tmp_path(&meta_path, "meta");
+            let write_res = (|| -> std::io::Result<()> {
+                let mut f = create_private_file(&tmp)?;
+                f.write_all(&meta_bytes)?;
+                f.sync_all()?;
+                drop(f);
+                fs::rename(&tmp, &meta_path)?;
+                sync_parent_dir(&meta_path)?;
+                Ok(())
+            })();
+            if write_res.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            write_res?;
+
+            match fs::remove_file(&wal_path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+            let mut opts = OpenOptions::new();
+            opts.create(true).read(true).write(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            let f = opts.open(local_cache_file)?;
+            f.set_len(manifest_bytes)?;
+            f.sync_all()?;
+            drop(f);
+            sync_parent_dir(local_cache_file)?;
+            (HashSet::new(), manifest_bytes, false)
+        };
 
         let local = OsFileIo::open(local_cache_file)?;
         let manifest_map: HashMap<PageId, TieredPageEntry> =
             manifest.pages.into_iter().map(|e| (e.page_id, e)).collect();
 
-        Ok(Self {
+        let page_locks: Box<[Mutex<()>; PAGE_LOCK_STRIPES]> =
+            Box::new(std::array::from_fn(|_| Mutex::new(())));
+
+        let io = Self {
             local,
+            meta_path,
+            db_id: manifest.db_id,
+            generation: AtomicU64::new(manifest.generation),
+            manifest_sha256: RwLock::new(manifest_sha256),
             remote,
             manifest_map,
-            materialized: RwLock::new(HashSet::new()),
+            materialized: RwLock::new(initial_mat),
+            page_locks,
             logical_len: AtomicU64::new(logical_bytes),
+            local_dirty: std::sync::atomic::AtomicBool::new(initial_dirty),
+            write_epoch: AtomicU64::new(0),
+            meta_lock: Mutex::new(()),
             local_hits: AtomicU64::new(0),
             remote_faults: AtomicU64::new(0),
-        })
+        };
+        Ok(io)
+    }
+
+    /// Monotonic counter incremented on every local write/truncate, used with [`Self::mark_pushed`].
+    pub fn write_epoch(&self) -> u64 {
+        self.write_epoch.load(Ordering::Acquire)
+    }
+
+    /// Record that a checkpoint was pushed to remote object storage, advancing the local cache's
+    /// tracked generation/manifest digest and clearing `local_dirty` if no newer local writes landed.
+    pub fn mark_pushed(
+        &self,
+        new_generation: u64,
+        new_manifest_sha256: &str,
+        before_epoch: u64,
+    ) -> TierResult<()> {
+        let _guard = self.meta_lock.lock().unwrap();
+        let materialized: Vec<PageId> = self.materialized.read().unwrap().iter().copied().collect();
+        let logical_len = self.logical_len.load(Ordering::Acquire);
+        self.local
+            .sync()
+            .map_err(|e| TierError::Io(std::io::Error::other(e.to_string())))?;
+        self.generation.store(new_generation, Ordering::Release);
+        *self.manifest_sha256.write().unwrap() = new_manifest_sha256.to_string();
+        if self.write_epoch.load(Ordering::Acquire) == before_epoch {
+            self.local_dirty.store(false, Ordering::Release);
+        }
+        let dirty = self.local_dirty.load(Ordering::Acquire);
+        self.persist_meta_snapshot(materialized, logical_len, dirty)
+            .map_err(|e| TierError::Io(std::io::Error::other(e.to_string())))
+    }
+
+    fn persist_meta_snapshot(
+        &self,
+        materialized: Vec<PageId>,
+        logical_len: u64,
+        local_dirty: bool,
+    ) -> kvist_store::Result<()> {
+        let meta = TieredLocalMeta {
+            db_id: self.db_id.clone(),
+            generation: self.generation.load(Ordering::Acquire),
+            manifest_sha256: self.manifest_sha256.read().unwrap().clone(),
+            logical_len,
+            materialized,
+            local_dirty,
+        };
+        let bytes = serde_json::to_vec(&meta)
+            .map_err(|e| kvist_store::StoreError::Serialization(e.to_string()))?;
+        let tmp = unique_tmp_path(&self.meta_path, "meta");
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = create_private_file(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, &self.meta_path)?;
+            sync_parent_dir(&self.meta_path)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        write_res?;
+        Ok(())
     }
 
     pub fn stats(&self) -> TieredIoStats {
@@ -480,6 +853,15 @@ impl TieredStorageIo {
                     reason: "remote page failed SHA-256 verification".into(),
                 });
             }
+            let _stripe = self.page_locks[(pid as usize) & (PAGE_LOCK_STRIPES - 1)]
+                .lock()
+                .unwrap();
+            // Re-check under the page stripe lock: a concurrent `write_at` or peer faulter may
+            // have already written newer data to this page while the remote GET was in flight.
+            if self.materialized.read().unwrap().contains(&pid) {
+                self.local_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
             self.local.write_at(pid * PAGE_SIZE as u64, &bytes)?;
             self.materialized.write().unwrap().insert(pid);
             self.remote_faults.fetch_add(1, Ordering::Relaxed);
@@ -505,9 +887,19 @@ impl StorageIo for TieredStorageIo {
         if buf.is_empty() {
             return Ok(());
         }
-        self.local.write_at(offset, buf)?;
         let first_page = offset / PAGE_SIZE as u64;
         let last_page = (offset + buf.len() as u64 - 1) / PAGE_SIZE as u64;
+        let mut stripes: Vec<usize> = (first_page..=last_page)
+            .map(|pid| (pid as usize) & (PAGE_LOCK_STRIPES - 1))
+            .collect();
+        stripes.sort_unstable();
+        stripes.dedup();
+        let _guards: Vec<_> = stripes
+            .into_iter()
+            .map(|s| self.page_locks[s].lock().unwrap())
+            .collect();
+
+        self.local.write_at(offset, buf)?;
         {
             let mut mat = self.materialized.write().unwrap();
             for pid in first_page..=last_page {
@@ -515,23 +907,82 @@ impl StorageIo for TieredStorageIo {
             }
         }
         let end = offset + buf.len() as u64;
-        self.logical_len.fetch_max(end, Ordering::Relaxed);
+        self.logical_len.fetch_max(end, Ordering::Release);
+        {
+            let _mg = self.meta_lock.lock().unwrap();
+            self.write_epoch.fetch_add(1, Ordering::AcqRel);
+            self.local_dirty.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
     fn sync(&self) -> kvist_store::Result<()> {
-        self.local.sync()
+        let _mg = self.meta_lock.lock().unwrap();
+        // Snapshot the materialized set BEFORE syncing the file so pages faulted concurrently
+        // during `local.sync()` are never recorded in `.meta` before their bytes are durable.
+        let materialized: Vec<PageId> = self.materialized.read().unwrap().iter().copied().collect();
+        let logical_len = self.logical_len.load(Ordering::Acquire);
+        let local_dirty = self.local_dirty.load(Ordering::Acquire);
+        self.local.sync()?;
+        self.persist_meta_snapshot(materialized, logical_len, local_dirty)
     }
 
     fn len(&self) -> kvist_store::Result<u64> {
-        Ok(self.logical_len.load(Ordering::Relaxed))
+        Ok(self.logical_len.load(Ordering::Acquire))
     }
 
     fn truncate(&self, len: u64) -> kvist_store::Result<()> {
         self.local.truncate(len)?;
-        self.logical_len.store(len, Ordering::Relaxed);
+        self.logical_len.store(len, Ordering::Release);
+        {
+            let _mg = self.meta_lock.lock().unwrap();
+            self.write_epoch.fetch_add(1, Ordering::AcqRel);
+            self.local_dirty.store(true, Ordering::Release);
+        }
         Ok(())
     }
+}
+
+fn open_lazy_from_manifest(
+    manifest_key: &str,
+    object_store: Arc<dyn ObjectStore>,
+    cache_dir: &Path,
+) -> TierResult<(KvistStore, Arc<TieredStorageIo>)> {
+    let manifest_bytes = object_store.get_object(manifest_key)?;
+    let manifest_sha = sha256_hex(&manifest_bytes);
+    // Verify integrity when pulling a content-addressed manifest (`.../manifests/<64-hex>.json`).
+    if let Some(stem) = manifest_key
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.strip_suffix(".json"))
+        && stem.len() == 64
+        && stem.bytes().all(|b| b.is_ascii_hexdigit())
+        && !manifest_sha.eq_ignore_ascii_case(stem)
+    {
+        return Err(TierError::Manifest(format!(
+            "manifest '{manifest_key}' failed SHA-256 verification"
+        )));
+    }
+    let manifest: TierManifest =
+        serde_json::from_slice(&manifest_bytes).map_err(|e| TierError::Manifest(e.to_string()))?;
+
+    fs::create_dir_all(cache_dir)?;
+    let dir_lock = DirLock::acquire(cache_dir)?;
+    let data_io = Arc::new(TieredStorageIo::open_lazy_with_digest(
+        &cache_dir.join("kvist.data"),
+        object_store,
+        manifest,
+        manifest_sha,
+    )?);
+    let wal_io = Arc::new(OsFileIo::open(cache_dir.join("kvist.wal"))?);
+    let store = KvistStore::open_with_io_and_lock(
+        data_io.clone(),
+        wal_io,
+        Arc::new(SystemClock),
+        StoreConfig::default(),
+        dir_lock,
+    )?;
+    Ok((store, data_io))
 }
 
 /// Open a `KvistStore` instantaneously from an `ObjectStore` with **0 eager page downloads**!
@@ -541,24 +992,7 @@ pub fn open_lazy_from_object_store(
     object_store: Arc<dyn ObjectStore>,
     cache_dir: &Path,
 ) -> TierResult<(KvistStore, Arc<TieredStorageIo>)> {
-    let manifest_bytes = object_store.get_object(&format!("{db_id}/manifest.json"))?;
-    let manifest: TierManifest =
-        serde_json::from_slice(&manifest_bytes).map_err(|e| TierError::Manifest(e.to_string()))?;
-
-    fs::create_dir_all(cache_dir)?;
-    let data_io = Arc::new(TieredStorageIo::open_lazy(
-        &cache_dir.join("kvist.data"),
-        object_store,
-        manifest,
-    )?);
-    let wal_io = Arc::new(OsFileIo::open(cache_dir.join("kvist.wal"))?);
-    let store = KvistStore::open_with_io(
-        data_io.clone(),
-        wal_io,
-        Arc::new(SystemClock),
-        StoreConfig::default(),
-    )?;
-    Ok((store, data_io))
+    open_lazy_from_manifest(&format!("{db_id}/manifest.json"), object_store, cache_dir)
 }
 
 /// `git push` for databases: incrementally uploads ONLY newly allocated immutable CoW pages
@@ -569,18 +1003,56 @@ pub fn push_branch_delta(
     branch: &str,
     object_store: &dyn ObjectStore,
 ) -> TierResult<(TierSyncReport, RemoteBranchRef)> {
-    let head: CommitId = store.branch_head(branch)?;
-    let report = push_to_object_store(store, db_id, object_store)?;
+    let checkpoint = store.read_checkpoint()?;
+    let head: CommitId = checkpoint.branch_head(branch)?;
+    let (report, manifest_key) = push_checkpoint_to_object_store(&checkpoint, db_id, object_store)?;
     let bref = RemoteBranchRef {
         db_id: db_id.to_string(),
         branch: branch.to_string(),
         head_commit: head.0,
         generation: report.generation,
         total_pages: report.total_pages,
+        manifest_key: Some(manifest_key),
     };
     let ref_bytes =
         serde_json::to_vec_pretty(&bref).map_err(|e| TierError::Manifest(e.to_string()))?;
     object_store.put_object(&format!("{db_id}/refs/branches/{branch}.json"), &ref_bytes)?;
+    Ok((report, bref))
+}
+
+/// Push a branch delta from a lazily tiered store and mark its local cache clean so subsequent
+/// reopens against the new remote manifest succeed without a false dirty-cache error.
+pub fn push_tiered_branch_delta(
+    store: &KvistStore,
+    tiered_io: &TieredStorageIo,
+    db_id: &str,
+    branch: &str,
+    object_store: &dyn ObjectStore,
+) -> TierResult<(TierSyncReport, RemoteBranchRef)> {
+    let checkpoint = store.read_checkpoint()?;
+    let before_epoch = tiered_io.write_epoch();
+    let still_same_gen = store.stats().checkpoint_generation == checkpoint.generation();
+    let head: CommitId = checkpoint.branch_head(branch)?;
+    let (report, manifest_key) = push_checkpoint_to_object_store(&checkpoint, db_id, object_store)?;
+    let bref = RemoteBranchRef {
+        db_id: db_id.to_string(),
+        branch: branch.to_string(),
+        head_commit: head.0,
+        generation: report.generation,
+        total_pages: report.total_pages,
+        manifest_key: Some(manifest_key.clone()),
+    };
+    let ref_bytes =
+        serde_json::to_vec_pretty(&bref).map_err(|e| TierError::Manifest(e.to_string()))?;
+    object_store.put_object(&format!("{db_id}/refs/branches/{branch}.json"), &ref_bytes)?;
+    if still_same_gen
+        && let Some(sha) = manifest_key
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.strip_suffix(".json"))
+    {
+        tiered_io.mark_pushed(report.generation, sha, before_epoch)?;
+    }
     Ok((report, bref))
 }
 
@@ -595,7 +1067,16 @@ pub fn pull_branch_delta(
     let ref_bytes = object_store.get_object(&format!("{db_id}/refs/branches/{branch}.json"))?;
     let bref: RemoteBranchRef =
         serde_json::from_slice(&ref_bytes).map_err(|e| TierError::Manifest(e.to_string()))?;
-    let (store, io) = open_lazy_from_object_store(db_id, object_store, cache_dir)?;
+    let fallback_key = format!("{db_id}/manifest.json");
+    let manifest_key = bref.manifest_key.as_deref().unwrap_or(&fallback_key);
+    let (store, io) = open_lazy_from_manifest(manifest_key, object_store, cache_dir)?;
+    let actual_head = store.branch_head(branch)?;
+    if actual_head.0 != bref.head_commit {
+        return Err(TierError::Manifest(format!(
+            "branch '{branch}' ref commit {} does not match manifest commit {}",
+            bref.head_commit, actual_head.0
+        )));
+    }
     Ok((store, io, bref))
 }
 

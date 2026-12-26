@@ -854,12 +854,17 @@ pub async fn delete_branch_if(
     tx.commit().await?;
     state.routes.remove(&branch.id.to_string());
 
+    if !deleted {
+        return Ok(false);
+    }
+
     state
         .kvistdb
-        .delete_branch(
+        .delete_branch_checked(
             &branch.project_id.to_string(),
             &branch.id.to_string(),
             &branch.slug,
+            branch.store_branch_id.and_then(|v| u64::try_from(v).ok()),
         )
         .await
         .map_err(map_kvist_err)?;
@@ -869,21 +874,19 @@ pub async fn delete_branch_if(
             .delete_snapshot(&branch.project_id.to_string(), &snap.slot_id);
     }
 
-    if deleted {
-        log_branch_event(
-            &state.db,
-            branch.project_id,
-            None,
-            &branch.slug,
-            BranchEventType::Deleted,
-            Some("kvistdb_cow_dag"),
-            None,
-            Some("Deleted branch and scheduled epoch CoW page reclamation"),
-        )
-        .await;
-    }
+    log_branch_event(
+        &state.db,
+        branch.project_id,
+        None,
+        &branch.slug,
+        BranchEventType::Deleted,
+        Some("kvistdb_cow_dag"),
+        None,
+        Some("Deleted branch and scheduled epoch CoW page reclamation"),
+    )
+    .await;
 
-    Ok(deleted)
+    Ok(true)
 }
 
 pub async fn events(ctx: Ctx<AppState>, input: ListEventsInput) -> RpcResult<ListEventsOutput> {

@@ -671,66 +671,48 @@ pub async fn list_roles(port: u16, password: Option<&str>) -> Result<Vec<RoleInf
 }
 
 pub async fn create_role(
-    port: u16,
-    branch_password: Option<&str>,
+    _port: u16,
+    _branch_password: Option<&str>,
     role_name: &str,
-    password: &str,
-    superuser: bool,
-    can_create_db: bool,
+    _password: &str,
+    _superuser: bool,
+    _can_create_db: bool,
 ) -> Result<()> {
-    let name = validate_identifier(role_name)?;
-    let ident = quote_pg_ident(&name);
-    let escaped_pw = password.replace('\'', "''");
-    let mut attrs = vec!["LOGIN"];
-    if superuser {
-        attrs.push("SUPERUSER");
-    }
-    if can_create_db {
-        attrs.push("CREATEDB");
-    }
-    let sql = format!(
-        "CREATE ROLE {ident} WITH {} PASSWORD '{escaped_pw}';",
-        attrs.join(" ")
-    );
-    let client = connect_local(port, "postgres", branch_password).await?;
-    client
-        .batch_execute(&sql)
-        .await
-        .map_err(|e| KvistError::Postgres(format!("create role failed: {}", format_pg_error(&e))))
+    let _ = validate_identifier(role_name)?;
+    Err(KvistError::InvalidInput(
+        "SQL role management (CREATE ROLE) is not supported in KvistDB; use per-branch passwords instead"
+            .into(),
+    ))
 }
 
 pub async fn reset_role_password(
-    port: u16,
-    branch_password: Option<&str>,
+    _port: u16,
+    _branch_password: Option<&str>,
     role_name: &str,
-    new_password: &str,
+    _new_password: &str,
 ) -> Result<()> {
-    let name = validate_identifier(role_name)?;
-    let ident = quote_pg_ident(&name);
-    let escaped_pw = new_password.replace('\'', "''");
-    let sql = format!("ALTER ROLE {ident} WITH PASSWORD '{escaped_pw}';");
-    let client = connect_local(port, "postgres", branch_password).await?;
-    client.batch_execute(&sql).await.map_err(|e| {
-        KvistError::Postgres(format!(
-            "reset role password failed: {}",
-            format_pg_error(&e)
-        ))
-    })
+    let _ = validate_identifier(role_name)?;
+    Err(KvistError::InvalidInput(
+        "SQL role management (ALTER ROLE) is not supported in KvistDB; rotate the branch password instead"
+            .into(),
+    ))
 }
 
-pub async fn delete_role(port: u16, branch_password: Option<&str>, role_name: &str) -> Result<()> {
+pub async fn delete_role(
+    _port: u16,
+    _branch_password: Option<&str>,
+    role_name: &str,
+) -> Result<()> {
     let name = validate_identifier(role_name)?;
     if name == "postgres" {
         return Err(KvistError::InvalidInput(
             "cannot delete built-in 'postgres' role".into(),
         ));
     }
-    let ident = quote_pg_ident(&name);
-    let client = connect_local(port, "postgres", branch_password).await?;
-    client
-        .batch_execute(&format!("DROP ROLE {ident};"))
-        .await
-        .map_err(|e| KvistError::Postgres(format!("drop role failed: {}", format_pg_error(&e))))
+    Err(KvistError::InvalidInput(
+        "SQL role management (DROP ROLE) is not supported in KvistDB; use per-branch passwords instead"
+            .into(),
+    ))
 }
 
 pub async fn list_databases_detailed(

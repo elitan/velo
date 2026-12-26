@@ -462,8 +462,9 @@ impl Value {
             Self::Uuid(u) => u.to_string(),
             Self::Date(days) => {
                 let base = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-                let d = base + chrono::Duration::days(*days as i64);
-                d.format("%Y-%m-%d").to_string()
+                base.checked_add_signed(chrono::Duration::days(*days as i64))
+                    .map(|d| d.format("%Y-%m-%d").to_string())
+                    .unwrap_or_else(|| format!("date({days})"))
             }
             Self::Interval(iv) => iv.to_pg_text(),
             Self::Timestamp(us) => {
@@ -514,6 +515,14 @@ impl Value {
             (Self::Uuid(a), Self::Uuid(b)) => Some(a.cmp(b)),
             (Self::Timestamp(a), Self::Timestamp(b)) => Some(a.cmp(b)),
             (Self::Date(a), Self::Date(b)) => Some(a.cmp(b)),
+            (Self::Date(d), Self::Timestamp(us)) => {
+                let d_us = (*d as i64).saturating_mul(crate::interval::MICROS_PER_DAY);
+                Some(d_us.cmp(us))
+            }
+            (Self::Timestamp(us), Self::Date(d)) => {
+                let d_us = (*d as i64).saturating_mul(crate::interval::MICROS_PER_DAY);
+                Some(us.cmp(&d_us))
+            }
             (Self::Jsonb(a), Self::Jsonb(b)) => Some(a.to_string().cmp(&b.to_string())),
             (Self::Text(a), b) => b.cmp_literal(a).map(Ordering::reverse),
             (a, Self::Text(b)) => a.cmp_literal(b),

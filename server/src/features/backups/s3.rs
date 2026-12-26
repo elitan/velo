@@ -163,7 +163,7 @@ fn resolve_s3_storage_with_credentials(
 }
 
 pub fn backup_s3_key(project_id: Uuid, backup_id: Uuid) -> String {
-    format!("{project_id}/archives/{backup_id}.tar.gz")
+    format!("{project_id}/archives/{backup_id}.kvistbk")
 }
 
 pub fn wal_s3_key(project_id: Uuid, segment_name: &str) -> String {
@@ -528,12 +528,25 @@ pub(crate) fn pack_dir_to_tar_gz(dir: &Path) -> anyhow::Result<Vec<u8>> {
     let mut files = Vec::new();
     collect_dir_files_sorted(dir, dir, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
+    ensure!(
+        files.len() <= MAX_ARCHIVE_ENTRIES,
+        "backup vault exceeds maximum entry limit ({MAX_ARCHIVE_ENTRIES})"
+    );
 
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
     let mut buf = [0u8; 64 * 1024];
+    let mut total_bytes = 0u64;
 
     for (rel, abs) in files {
         let size = std::fs::metadata(&abs)?.len();
+        total_bytes = total_bytes
+            .checked_add(size)
+            .filter(|&n| n <= MAX_UNPACKED_ARCHIVE_BYTES)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "backup vault exceeds maximum archive size ({MAX_UNPACKED_ARCHIVE_BYTES} bytes)"
+                )
+            })?;
         let header = build_ustar_header(&rel, size)?;
         gz.write_all(&header)?;
 
