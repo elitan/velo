@@ -25,6 +25,10 @@ pub enum KvistError {
     #[error("postgres query error: {0}")]
     Postgres(String),
 
+    /// SQL that only turned out to be a write when it ran.
+    #[error("postgres query error: {0}")]
+    ReadOnly(String),
+
     #[error("proxy error: {0}")]
     Proxy(String),
 

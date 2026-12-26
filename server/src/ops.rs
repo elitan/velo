@@ -16,7 +16,7 @@ use crate::db::{
 };
 use crate::state::{AppState, KvistRuntimeConfig};
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchConnectionInfo {
     pub proxy_host: String,
@@ -32,6 +32,18 @@ pub struct BranchConnectionInfo {
     pub neon_uri: String,
     /// Ready-to-paste `psql` CLI invocation.
     pub psql_command: String,
+}
+
+// Written by hand to keep secrets out of logs.
+impl std::fmt::Debug for BranchConnectionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BranchConnectionInfo")
+            .field("proxy_host", &self.proxy_host)
+            .field("proxy_port", &self.proxy_port)
+            .field("route_key", &self.route_key)
+            .field("password_version", &self.password_version)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BranchConnectionInfo {

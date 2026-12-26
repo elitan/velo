@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use kvist_core::{KvistError, Result, naming::quote_pg_ident, validate_identifier};
+use kvist_sql::ast::Statement;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{NoTls, SimpleQueryMessage};
 use ts_rs::TS;
 
@@ -405,15 +407,19 @@ pub async fn execute_sql(
     sql_text: &str,
     timeout: Duration,
 ) -> Result<WireQueryResult> {
-    execute_sql_at_commit(backend, database, password, sql_text, None, timeout).await
+    execute_sql_at_commit(backend, database, password, sql_text, None, false, timeout).await
 }
 
+/// With `read_only`, statements that would change data fail with [`KvistError::ReadOnly`], also when
+/// they do so through a view. Check the SQL itself with [`is_mutating_sql`] first: it could turn this
+/// off again, and that also finds functions that change locks or live queries.
 pub async fn execute_sql_at_commit(
     backend: &BranchBackend,
     database: &str,
     password: Option<&str>,
     sql_text: &str,
     as_of_commit: Option<i64>,
+    read_only: bool,
     timeout: Duration,
 ) -> Result<WireQueryResult> {
     let sql_trimmed = sql_text.trim();
@@ -422,13 +428,15 @@ pub async fn execute_sql_at_commit(
     }
 
     let client = connect_local(backend, database, password).await?;
-    execute_sql_on(&client, sql_trimmed, as_of_commit, timeout).await
+    execute_sql_on(&client, sql_trimmed, as_of_commit, read_only, timeout).await
 }
 
-/// Execute arbitrary SQL on a branch given its connection string.
+/// Execute arbitrary SQL on a branch given its connection string. For `read_only`, see
+/// [`execute_sql_at_commit`].
 pub async fn execute_sql_url(
     url: &str,
     sql_text: &str,
+    read_only: bool,
     timeout: Duration,
 ) -> Result<WireQueryResult> {
     let connect = tokio_postgres::connect(url, NoTls);
@@ -437,15 +445,31 @@ pub async fn execute_sql_url(
         .map_err(|_| KvistError::Postgres("connect timed out".into()))?
         .map_err(|e| KvistError::Postgres(format!("connect failed: {}", format_pg_error(&e))))?;
     tokio::spawn(connection);
-    execute_sql_on(&client, sql_text.trim(), None, timeout).await
+    execute_sql_on(&client, sql_text.trim(), None, read_only, timeout).await
 }
 
 async fn execute_sql_on(
     client: &tokio_postgres::Client,
     sql_trimmed: &str,
     as_of_commit: Option<i64>,
+    read_only: bool,
     timeout: Duration,
 ) -> Result<WireQueryResult> {
+    let stmts = kvist_sql::parse_sql(sql_trimmed).unwrap_or_default();
+    if stmts.iter().any(|s| {
+        matches!(
+            s,
+            Statement::CopyToStdout { .. } | Statement::CopyFromStdin { .. }
+        )
+    }) {
+        return Err(KvistError::InvalidInput(
+            "COPY does not work here; use SELECT or INSERT, or connect with a PostgreSQL client"
+                .into(),
+        ));
+    }
+    // `INSERT … RETURNING` returns rows too, but is not a read.
+    let ends_with_read = stmts.last().is_some_and(Statement::is_read_only);
+    drop(stmts);
     let timeout_ms = timeout.as_millis().min(300_000);
     let _ = client
         .batch_execute(&format!("SET statement_timeout = {timeout_ms};"))
@@ -463,11 +487,24 @@ async fn execute_sql_on(
             .map_err(|e| KvistError::Postgres(format_pg_error(&e)))?;
     }
 
+    if read_only {
+        client
+            .batch_execute("SET default_transaction_read_only = on;")
+            .await
+            .map_err(|e| KvistError::Postgres(format_pg_error(&e)))?;
+    }
+
     let started = Instant::now();
-    let mut result = tokio::time::timeout(timeout, read_result(client, sql_trimmed))
-        .await
-        .map_err(|_| KvistError::Postgres(format!("query timed out after {timeout_ms}ms")))?
-        .map_err(|e| KvistError::Postgres(format_pg_error(&e)))?;
+    let mut result =
+        tokio::time::timeout(timeout, read_result(client, sql_trimmed, ends_with_read))
+            .await
+            .map_err(|_| KvistError::Postgres(format!("query timed out after {timeout_ms}ms")))?
+            .map_err(|e| match e.code() {
+                Some(&SqlState::READ_ONLY_SQL_TRANSACTION) => {
+                    KvistError::ReadOnly(format_pg_error(&e))
+                }
+                _ => KvistError::Postgres(format_pg_error(&e)),
+            })?;
     result.duration_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(result)
 }
@@ -477,10 +514,8 @@ async fn execute_sql_on(
 async fn read_result(
     client: &tokio_postgres::Client,
     sql: &str,
+    ends_with_read: bool,
 ) -> std::result::Result<WireQueryResult, tokio_postgres::Error> {
-    // `INSERT … RETURNING` returns rows too, but is not a read.
-    let ends_with_read = kvist_sql::parse_sql(sql)
-        .is_ok_and(|stmts| stmts.last().is_some_and(|stmt| stmt.is_read_only()));
     let mut columns: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
     let mut total_bytes: usize = 0;
@@ -919,6 +954,8 @@ mod tests {
             "SELECT CASE WHEN true THEN pg_try_advisory_xact_lock(1) END",
             "SELECT * FROM t FOR UPDATE",
             "SELECT * FROM (SELECT * FROM t FOR SHARE) s",
+            // Like `SET`.
+            "SELECT set_config('default_transaction_read_only', 'off', false)",
         ] {
             assert!(kvist_sql::parse_sql(sql).is_ok(), "{sql}");
             assert!(is_mutating_sql(sql), "{sql}");

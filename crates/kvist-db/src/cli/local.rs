@@ -182,7 +182,7 @@ impl Backend for Local {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?
-            .block_on(execute_sql_url(&url, sql, QUERY_TIMEOUT))
+            .block_on(execute_sql_url(&url, sql, read_only, QUERY_TIMEOUT))
             .map_err(|e| e.to_string())
     }
 }

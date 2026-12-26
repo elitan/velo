@@ -45,6 +45,8 @@ impl TierError {
     fn is_transient(&self) -> bool {
         use std::io::ErrorKind::*;
         match self {
+            // S3 answers 400 to an upload that stalled.
+            TierError::Http { status: 400, body } => body.contains("RequestTimeout"),
             TierError::Http { status, .. } => matches!(status, 408 | 429 | 500..=599),
             TierError::Io(e) => matches!(
                 e.kind(),
@@ -124,7 +126,7 @@ fn get_page(object_store: &dyn ObjectStore, entry: &TieredPageEntry) -> TierResu
 // 1. Pure-Rust RFC 2104 HMAC-SHA256 & AWS Signature Version 4 S3 HTTP Client
 // ============================================================================
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct S3Config {
     /// Host and optional port, e.g. `"127.0.0.1:9000"` or `"s3.us-east-1.amazonaws.com:443"`.
     pub endpoint_host: String,
@@ -135,6 +137,20 @@ pub struct S3Config {
     pub timeout: Duration,
     /// Enable TLS (`https://`) via `rustls` + `webpki-roots` for live AWS S3 / Cloudflare R2.
     pub use_tls: bool,
+}
+
+// Written by hand to keep secrets out of logs.
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint_host", &self.endpoint_host)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field("timeout", &self.timeout)
+            .field("use_tls", &self.use_tls)
+            .finish_non_exhaustive()
+    }
 }
 
 impl S3Config {
@@ -1356,6 +1372,18 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn only_a_stalled_upload_makes_a_400_worth_another_try() {
+        let error = |status, code: &str| TierError::Http {
+            status,
+            body: format!("<Error><Code>{code}</Code></Error>"),
+        };
+        assert!(error(400, "RequestTimeout").is_transient());
+        assert!(!error(400, "InvalidRequest").is_transient());
+        assert!(!error(403, "AccessDenied").is_transient());
+        assert!(error(503, "SlowDown").is_transient());
+    }
 
     #[test]
     fn aws_sigv4_signing_and_http_s3_client_roundtrip() {

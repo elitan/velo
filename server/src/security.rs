@@ -128,11 +128,12 @@ impl Principal {
     }
 }
 
-fn bearer_token(header: &str) -> Option<&str> {
-    header
-        .strip_prefix("Bearer ")
-        .or_else(|| header.strip_prefix("bearer "))
-        .map(str::trim)
+/// The token in an `Authorization` header. The scheme may have any case (RFC 9110).
+pub fn bearer_token(header: &str) -> Option<&str> {
+    let (scheme, token) = header.trim_start().split_once([' ', '\t'])?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then_some(token.trim())
 }
 
 /// Identify the API key behind a bearer token.

@@ -52,13 +52,25 @@ struct RunningBranch {
 }
 
 /// Result of creating a branch on KvistDB (mirrors `kvist_engine::BranchCreated`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KvistDbBranchCreated {
     pub slot_id: String,
     pub handle: ComputeHandle,
     pub timings: PhaseTimings,
     pub password: Option<String>,
     pub store_branch_id: u64,
+}
+
+// Written by hand to keep the password out of logs.
+impl std::fmt::Debug for KvistDbBranchCreated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KvistDbBranchCreated")
+            .field("slot_id", &self.slot_id)
+            .field("handle", &self.handle)
+            .field("timings", &self.timings)
+            .field("store_branch_id", &self.store_branch_id)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone)]

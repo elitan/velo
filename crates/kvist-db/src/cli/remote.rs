@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::{Backend, Branch, Conflict, Diff, DiffRow, Merged, rfc3339};
+use super::{Backend, Branch, Conflict, Diff, DiffRow, Merged, rfc3339, without_secrets};
 use crate::admin::OnConflict;
 use crate::http;
 use crate::{SchemaDiffResult, WireQueryResult};
@@ -147,7 +147,7 @@ impl Remote {
         api_key: Option<String>,
         project: Option<String>,
     ) -> Result<Self, String> {
-        let bad = |why: &str| format!("invalid server URL {url}: {why}");
+        let bad = |why: &str| format!("invalid server URL {}: {why}", without_secrets(url));
         let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
             (true, rest)
         } else if let Some(rest) = url.strip_prefix("http://") {
@@ -170,13 +170,9 @@ impl Remote {
             return Err(bad("the host is missing"));
         }
         // Accept the address of the API as well as that of the server.
-        let path = path.trim_end_matches('/').trim_end_matches("api/v1");
-        let path = path.trim_end_matches('/');
-        let base = if path.is_empty() {
-            "/api/v1".to_string()
-        } else {
-            format!("/{path}/api/v1")
-        };
+        let path = format!("/{}", path.trim_end_matches('/'));
+        let path = path.strip_suffix("/api/v1").unwrap_or(&path);
+        let base = format!("{}/api/v1", path.trim_end_matches('/'));
         if api_key.as_deref().is_some_and(|k| !printable(k)) {
             return Err("the API key has characters that no API key has".into());
         }

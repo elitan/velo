@@ -15,7 +15,7 @@ pub struct AuthStatusOutput {
     pub user_email: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct SetupAdminInput {
     pub email: String,
@@ -23,6 +23,16 @@ pub struct SetupAdminInput {
     #[serde(default)]
     #[ts(optional)]
     pub name: Option<String>,
+}
+
+// Written by hand to keep secrets out of logs.
+impl std::fmt::Debug for SetupAdminInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupAdminInput")
+            .field("email", &self.email)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
