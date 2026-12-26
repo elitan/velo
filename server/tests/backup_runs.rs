@@ -31,6 +31,8 @@ struct Remote {
     objects: Mutex<BTreeSet<String>>,
     uploads_started: AtomicUsize,
     refuse_deletes: AtomicBool,
+    /// Alerts wait for a permit too.
+    hold_alerts: AtomicBool,
     alerts: Mutex<Vec<String>>,
 }
 
@@ -67,6 +69,9 @@ impl Env {
                             .lock()
                             .unwrap()
                             .push(String::from_utf8(body.to_vec()).unwrap());
+                        if seen.hold_alerts.load(Ordering::SeqCst) {
+                            gate.acquire().await.unwrap().forget();
+                        }
                     } else if method == Method::PUT {
                         seen.uploads_started.fetch_add(1, Ordering::SeqCst);
                         gate.acquire().await.unwrap().forget();
@@ -514,6 +519,7 @@ async fn maintenance_takes_the_scheduled_backup() {
     env.uploads.add_permits(1);
     for _ in 0..2 {
         env.maintain().await.unwrap();
+        env.run_ended().await;
     }
     let backups = env.list().await;
     assert_eq!(backups.len(), 1, "the second run finds nothing due");
@@ -521,13 +527,49 @@ async fn maintenance_takes_the_scheduled_backup() {
     assert!(backups[0].name.starts_with("daily-"));
 }
 
-/// The first project's backup hangs in its upload while the second project waits for its turn.
+#[tokio::test]
+async fn a_slow_upload_does_not_hold_up_other_projects() {
+    let env = Env::new(Duration::from_secs(20), Duration::from_secs(30)).await;
+    let second = env.second_project().await;
+    env.maintain().await.unwrap();
+    let input = json!({ "projectId": second.project.id });
+    let out: ListBackupsOutput = env.client.call("backups.list", &input).await.unwrap();
+    assert_eq!(out.backups.len(), 1);
+    assert_eq!(out.backups[0].status, BackupStatus::Ready);
+
+    // The next run does not start a second one next to the upload.
+    env.upload_started().await;
+    env.maintain().await.unwrap();
+    let backups = env.list().await;
+    assert_eq!(backups.len(), 1);
+    assert_eq!(backups[0].status, BackupStatus::Running);
+    env.uploads.add_permits(1);
+    env.run_ended().await;
+    assert_eq!(env.list().await[0].status, BackupStatus::Ready);
+}
+
+/// The first project's backup fails, and its alert hangs while the second project waits.
 #[tokio::test]
 async fn a_scheduled_backup_that_is_no_longer_due_is_not_taken() {
     let env = Env::new(Duration::from_secs(20), Duration::from_secs(30)).await;
     let second = env.second_project().await;
+    sqlx::query("UPDATE backup_policies SET s3_enabled = false")
+        .execute(&env.state.db)
+        .await
+        .unwrap();
+    let vaults = env.vault(Uuid::nil()).parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(vaults.parent().unwrap()).unwrap();
+    std::fs::write(&vaults, "not a folder").unwrap();
+    env.remote.hold_alerts.store(true, Ordering::SeqCst);
     let job = env.maintain();
-    env.upload_started().await;
+    for _ in 0..500 {
+        if !env.remote.alerts.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let alerts = env.remote.alerts.lock().unwrap().clone();
+    assert!(alerts[0].contains("backup.scheduled_failed"), "{alerts:?}");
     sqlx::query(
         "INSERT INTO backups (id, project_id, branch_id, branch_slug, name, kind, status,
                               storage_backend, archive_path, created_at)
@@ -559,6 +601,7 @@ async fn shutdown_raises_no_alert_about_scheduled_backups() {
     env.state.kvistdb.shutdown_all().await;
     env.uploads.add_permits(1);
     job.await.unwrap();
+    env.run_ended().await;
     let alerts = env.remote.alerts.lock().unwrap().clone();
     assert!(alerts.is_empty(), "{alerts:?}");
 }

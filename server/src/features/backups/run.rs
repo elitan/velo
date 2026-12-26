@@ -19,7 +19,7 @@ use kvist_core::naming::display_name;
 use kvist_db::{BackupExport, partial_backup_id};
 use northstack::{RpcError, RpcResult, S3Config};
 use serde_json::json;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -33,13 +33,30 @@ use crate::db::{
     Backup, BackupKind, BackupPolicy, BackupStatus, BackupStorage, Branch, BranchEventType,
 };
 use crate::errors::map_kvist_err;
+use crate::lifecycle::ProjectLocks;
 use crate::ops::log_branch_event;
 
+/// How many scheduled backups can be in their upload at once. Each one holds its archive in memory.
+const SCHEDULED_UPLOADS: usize = 4;
+
 /// Which backups run right now in this process.
-#[derive(Default)]
 pub struct BackupRuns {
     projects: DashMap<Uuid, Arc<Mutex<()>>>,
+    /// Projects whose store is being copied. The upload after that does not use the store.
+    copying: ProjectLocks,
     scheduled: Arc<Mutex<()>>,
+    scheduled_uploads: Semaphore,
+}
+
+impl Default for BackupRuns {
+    fn default() -> Self {
+        Self {
+            projects: DashMap::default(),
+            copying: ProjectLocks::default(),
+            scheduled: Arc::default(),
+            scheduled_uploads: Semaphore::new(SCHEDULED_UPLOADS),
+        }
+    }
 }
 
 impl BackupRuns {
@@ -47,6 +64,10 @@ impl BackupRuns {
         self.projects
             .get(&project_id)
             .is_some_and(|slot| slot.try_lock().is_err())
+    }
+
+    pub(super) fn is_copying(&self, project_id: Uuid) -> bool {
+        self.copying.is_used(project_id)
     }
 
     /// Held by the task that works through the scheduled backups, so that there is only one.
@@ -71,7 +92,7 @@ impl BackupRuns {
 pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> RpcResult<Backup> {
     let wait = state.config.backup_wait;
     let deadline = tokio::time::Instant::now() + wait;
-    let (id, run) = start_backup(state, input, wait).await?;
+    let StartedBackup { id, run, .. } = start_backup(state, input, wait).await?;
     if let Ok(finished) = tokio::time::timeout_at(deadline, run).await {
         return finished.map_err(RpcError::internal)?;
     }
@@ -81,12 +102,19 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
         .ok_or_else(|| RpcError::conflict("the backup is still starting, check the list later"))
 }
 
+pub(super) struct StartedBackup {
+    pub id: Uuid,
+    pub run: JoinHandle<RpcResult<Backup>>,
+    /// Gets a message when only the upload is left. A backup without an upload never sends one.
+    pub uploading: oneshot::Receiver<()>,
+}
+
 /// Start a backup in a task of its own. Waits up to `wait` for another backup of the project.
 pub(super) async fn start_backup(
     state: &AppState,
     input: CreateBackupInput,
     wait: Duration,
-) -> RpcResult<(Uuid, JoinHandle<RpcResult<Backup>>)> {
+) -> RpcResult<StartedBackup> {
     let policy = ensure_backup_policy(&state.db, input.project_id).await?;
     let branch = match input.branch_id {
         Some(bid) => sqlx::query_as!(
@@ -134,13 +162,14 @@ pub(super) async fn start_backup(
         s3,
     };
     let state = state.clone();
+    let (copied, uploading) = oneshot::channel();
     let run = tokio::spawn(async move {
-        let res = plan.run(&state).await;
+        let res = plan.run(&state, copied).await;
         drop(slot);
         state.realtime.invalidate_many(["backups", "system"]);
         res
     });
-    Ok((id, run))
+    Ok(StartedBackup { id, run, uploading })
 }
 
 struct BackupPlan {
@@ -189,14 +218,22 @@ impl From<anyhow::Error> for BackupFailure {
 }
 
 impl BackupPlan {
-    async fn run(self, state: &AppState) -> RpcResult<Backup> {
+    async fn run(self, state: &AppState, copied: oneshot::Sender<()>) -> RpcResult<Backup> {
         self.insert_row(state).await?;
         state.realtime.invalidate("backups");
-        let (failure, uploaded) = match self.export(state).await {
-            Ok(export) => match self.replicate_and_publish(state, &export).await {
-                Ok(()) => return self.finish(state, &export).await,
-                Err(failure) => (failure, true),
-            },
+        let copying = state.backups.copying.lock(self.branch.project_id).await;
+        let exported = self.export(state).await;
+        drop(copying);
+        let (failure, uploaded) = match exported {
+            Ok(export) => {
+                if self.s3.is_some() {
+                    let _ = copied.send(());
+                }
+                match self.replicate_and_publish(state, &export).await {
+                    Ok(()) => return self.finish(state, &export).await,
+                    Err(failure) => (failure, true),
+                }
+            }
             Err(failure) => (failure, false),
         };
         if state.kvistdb.is_closing() {
@@ -298,6 +335,10 @@ impl BackupPlan {
             let kvistdb = Arc::clone(&state.kvistdb);
             let pid = project.clone();
             let stopped = move || kvistdb.backup_stopped(&pid);
+            let _turn = match self.kind {
+                BackupKind::Scheduled => state.backups.scheduled_uploads.acquire().await.ok(),
+                _ => None,
+            };
             if let Err(err) = upload_backup_to_s3(s3, &export.staging_dir, key, stopped).await {
                 let message = format!("S3 backup upload failed: {err:#}");
                 if !state.kvistdb.backup_stopped(&project) {

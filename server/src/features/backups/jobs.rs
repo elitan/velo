@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::leftovers::{queue_s3_deletes, remove_old_temporary_files};
 use super::procedures::ensure_backup_policy;
-use super::run::start_backup;
+use super::run::{StartedBackup, start_backup};
 use super::types::CreateBackupInput;
 use crate::AppState;
 use crate::alerts::{AlertSeverity, send_alert};
@@ -64,7 +64,7 @@ pub async fn run_backup_maintenance(
         }
     }
 
-    // 5. Take the due backups, one after the other. They can take longer than this job may, so they
+    // 5. Copy the due backups, one after the other. They can take longer than this job may, so they
     // go on without it. If the last run's are not done yet, a later run takes the ones that remain.
     if !due_backups.is_empty()
         && let Some(turn) = state.backups.scheduled_turn()
@@ -75,8 +75,8 @@ pub async fn run_backup_maintenance(
 
     // 6. Forget history outside the PITR window so its disk space can be reused
     for (project_id, slug, pitr_hours) in histories {
-        // The vacuum would wait until the backup is done. A later run gets it.
-        if state.backups.is_running(project_id) {
+        // The vacuum would wait until the copy is done. A later run gets it.
+        if state.backups.is_copying(project_id) {
             continue;
         }
         let project_id = project_id.to_string();
@@ -303,8 +303,8 @@ async fn run_scheduled_backups(
         if state.kvistdb.is_closing() {
             return;
         }
-        // Earlier backups may have taken hours: the project or its schedule can be gone by now, or
-        // the backup already taken. If a manual one is running, the next maintenance run tries again.
+        // Earlier backups may have taken long: the project or its schedule can be gone by now, or
+        // the backup already taken. A manual backup does not count as one. If a manual one is running, the next maintenance run tries again.
         let due = scheduled_backup_is_due(&state.db, project.id).await;
         if !matches!(due, Ok(true)) || state.backups.is_running(project.id) {
             continue;
@@ -316,28 +316,45 @@ async fn run_scheduled_backups(
             kind: Some(BackupKind::Scheduled),
             pinned: Some(false),
         };
-        let res = match start_backup(&state, input, Duration::ZERO).await {
-            Ok((_, run)) => run.await.unwrap_or_else(|err| Err(RpcError::internal(err))),
+        let started = start_backup(&state, input, Duration::ZERO).await;
+        let StartedBackup { run, uploading, .. } = match started {
+            Ok(started) => started,
             // A manual backup was faster. The next maintenance run tries again.
             Err(err) if err.code == ErrorCode::Conflict => continue,
-            Err(err) => Err(err),
+            Err(err) => {
+                report_scheduled_failure(&state, &project, &err).await;
+                continue;
+            }
         };
-        // An interrupted backup is no failure: the next start settles it, and takes a new one.
-        if let Err(err) = res
-            && !state.kvistdb.is_closing()
-        {
-            tracing::warn!(project = %project.slug, error = %err, "scheduled backup failed");
-            send_alert(
-                &state.config,
-                AlertSeverity::Critical,
-                "backup.scheduled_failed",
-                &format!(
-                    "Scheduled backup failed for project '{}': {err}",
-                    project.slug
-                ),
-                json!({ "project": project.slug, "projectId": project.id }),
-            )
-            .await;
+        let owned = state.clone();
+        let end = tokio::spawn(async move {
+            let res = run.await;
+            if let Err(err) = res.unwrap_or_else(|err| Err(RpcError::internal(err))) {
+                report_scheduled_failure(&owned, &project, &err).await;
+            }
+        });
+        // An upload can take hours, and the other projects do not have to wait for it.
+        if uploading.await.is_err() {
+            let _ = end.await;
         }
     }
+}
+
+async fn report_scheduled_failure(state: &AppState, project: &Project, err: &RpcError) {
+    // An interrupted backup is no failure: the next start settles it, and takes a new one.
+    if state.kvistdb.is_closing() {
+        return;
+    }
+    tracing::warn!(project = %project.slug, error = %err, "scheduled backup failed");
+    send_alert(
+        &state.config,
+        AlertSeverity::Critical,
+        "backup.scheduled_failed",
+        &format!(
+            "Scheduled backup failed for project '{}': {err}",
+            project.slug
+        ),
+        json!({ "project": project.slug, "projectId": project.id }),
+    )
+    .await;
 }
