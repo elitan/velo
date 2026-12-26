@@ -43,7 +43,7 @@ function page(ms: number, isHung = false) {
     server.value++;
     void client.invalidateQueries({ queryKey: ["list"] });
   };
-  return { server, client, seen, change, setConnected };
+  return { server, client, query, seen, change, setConnected };
 }
 
 test("a list that changes faster than it loads still moves on", async () => {
@@ -96,14 +96,58 @@ test("a refetch that hangs when the connection drops is replaced on reconnect", 
   expect(seen).toEqual([0, 2]);
 });
 
-test("a first load that hangs when the connection drops is replaced on reconnect", async () => {
+test("a first load that hangs when the connection drops is asked again soon after a reconnect", async () => {
   const { server, seen, setConnected } = page(100, true);
   setConnected(true);
   await advance(1_000);
   setConnected(false);
   server.isHung = false;
   setConnected(true);
-  await advance(1_500);
+  await advance(15_200);
+  expect(seen).toEqual([0]);
+});
+
+test("reconnects during a slow first load neither fail it nor start it over", async () => {
+  const { server, seen, setConnected } = page(12_000);
+  setConnected(true);
+  for (let i = 0; i < 6; i++) {
+    await advance(1_500);
+    setConnected(false);
+    await advance(300);
+    setConnected(true);
+  }
+  await advance(2_000);
+  expect(seen).toEqual([0]);
+  expect(server.asked).toBe(1);
+});
+
+test("one reconnect doesn't start a slow first load over", async () => {
+  const { server, seen, setConnected } = page(12_000);
+  setConnected(true);
+  await advance(1_000);
+  setConnected(false);
+  setConnected(true);
+  await advance(11_500);
+  expect(seen).toEqual([0]);
+  expect(server.asked).toBe(1);
+});
+
+test("giving up a first load after a reconnect isn't a failed try", async () => {
+  const { server, seen, setConnected, query } = page(100, true);
+  for (let i = 0; i < 4; i++) {
+    setConnected(true);
+    await advance(1_000);
+    setConnected(false);
+    await advance(100);
+    setConnected(true);
+    await advance(15_000 * 2 ** i);
+  }
+  expect(server.asked).toBe(5);
+  expect(query.getCurrentResult()).toMatchObject({ status: "pending", failureCount: 0 });
+  server.isHung = false;
+  setConnected(false);
+  setConnected(true);
+  await advance(181_000);
   expect(seen).toEqual([0]);
 });
 

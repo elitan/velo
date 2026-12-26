@@ -146,6 +146,21 @@ test("a list that takes longer than the limit is given more time until it loads"
   expect(log.asked).toBe(4);
 });
 
+test("a laptop that slept during a request doesn't make the next limit hours long", async () => {
+  const { log, request } = flaky((asked) => asked > 1, 1_000);
+  const { ask } = inTurn(request, () => {});
+  const first = outcome(ask());
+  await advance(500);
+  jest.setSystemTime(Date.now() + 8 * 3_600_000);
+  await advance(600);
+  expect(await first).toBe(1);
+
+  const second = outcome(ask());
+  await advance(180_100);
+  expect(await second).toBe("The server did not answer.");
+  expect(log.asked).toBe(2);
+});
+
 test("a request from before a reconnect doesn't hold up the next one", async () => {
   const { request } = flaky((asked) => asked === 1, 100);
   const { ask, setConnected } = inTurn(request, () => {});

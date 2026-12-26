@@ -6,12 +6,18 @@ const PAUSE_MS = 500;
 const PATIENCE_MS = 5_000;
 /** A request that holds up nobody may take this much longer. */
 const ALONE = 6;
+/** And this much longer once the connection was lost and is back. */
+const AFTER_RECONNECT = 3;
+/** No request gets more than this. A laptop that slept during one seems very slow. */
+const LIMIT_MS = 180_000;
 
 type Turn<T> = {
   /** Until then a new request replaces this one. */
   burstEnds: number;
   abort: AbortController;
   timer?: ReturnType<typeof setTimeout>;
+  /** The connection was lost meanwhile, so the next timeout asks again and is no failure. */
+  mayRestart: boolean;
   answer: Promise<T>;
   /** The one after this, shared by all who asked while this one was busy. */
   next?: Promise<T>;
@@ -42,23 +48,34 @@ export function inTurn<T>(
   function giveUpAfter(turn: Turn<T>, ms: number) {
     clearTimeout(turn.timer);
     turn.timer = setTimeout(() => {
-      patience *= 2;
+      patience = Math.min(2 * patience, LIMIT_MS);
       turn.abort.abort(new Error("The server did not answer."));
     }, ms);
   }
 
   function start(burstEnds: number): Promise<T> {
-    const abort = new AbortController();
-    const startedAt = Date.now();
-    const turn: Turn<T> = { burstEnds, abort, answer: request(abort.signal) };
+    const turn = { burstEnds } as Turn<T>;
     current = turn;
-    giveUpAfter(turn, patience * ALONE);
+    async function load(): Promise<T> {
+      const startedAt = Date.now();
+      turn.abort = new AbortController();
+      turn.mayRestart = false;
+      giveUpAfter(turn, Math.min(patience * ALONE, LIMIT_MS));
+      try {
+        const answer = await request(turn.abort.signal);
+        patience = Math.min(Math.max(PATIENCE_MS, 2 * (Date.now() - startedAt)), LIMIT_MS);
+        return answer;
+      } catch (error) {
+        if (turn.mayRestart && !turn.next && turn === current) return load();
+        throw error;
+      }
+    }
+    turn.answer = load();
     function finish() {
       clearTimeout(turn.timer);
       if (current === turn && !turn.next) current = undefined;
     }
     turn.answer.then((answer) => {
-      patience = Math.max(PATIENCE_MS, 2 * (Date.now() - startedAt));
       if (turn.next) onEarlyAnswer(answer);
       finish();
     }, finish);
@@ -85,8 +102,12 @@ export function inTurn<T>(
     if (!isConnected) {
       suspect = current;
     } else if (suspect && suspect === current) {
-      // Asked over the lost connection, so the answer may never come.
-      suspect.abort.abort(new Error("The connection was lost."));
+      // Asked over the lost connection, so the answer may never come. If another
+      // request is waiting, start that. If not, this may be a slow first load that
+      // is doing fine, so let it go on for a while.
+      if (suspect.next) return suspect.abort.abort(new Error("The connection was lost."));
+      suspect.mayRestart = true;
+      giveUpAfter(suspect, Math.min(patience * AFTER_RECONNECT, LIMIT_MS));
     }
   }
 

@@ -15,7 +15,7 @@ import {
   Trash2Icon,
   ZapIcon,
 } from "lucide-react";
-import { api, type BranchListItem, type BranchStatus } from "northstack";
+import { call, type BranchListItem, type BranchStatus } from "northstack";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -333,8 +333,9 @@ const BranchRow = memo(function BranchRow({
             <TooltipContent>Branch from here</TooltipContent>
           </Tooltip>
           <CopyButton
-            value={() => loadConnectionUri(branch.id)}
+            value={(signal) => loadConnectionUri(branch.id, signal)}
             label="connection URI"
+            owner={branch.name}
             className="hidden sm:inline-flex"
           />
           <BranchMenu view={view} hasPassword={hasPassword} />
@@ -345,8 +346,8 @@ const BranchRow = memo(function BranchRow({
 });
 
 /** The list leaves connection strings out, since they hold passwords. */
-async function loadConnectionUri(id: string): Promise<string> {
-  return (await api.branches.get.call({ id })).connection.uri;
+async function loadConnectionUri(id: string, signal: AbortSignal): Promise<string> {
+  return (await call("branches.get", { id }, { signal })).connection.uri;
 }
 
 function Quiet({ value }: { value: number }) {
