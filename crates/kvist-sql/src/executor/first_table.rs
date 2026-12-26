@@ -36,10 +36,11 @@ impl Session {
             if !has_lateral && (all_inner || condition.is_some()) {
                 let bound = (condition.as_ref())
                     .map(|c| bind_outer_refs(c, &table, Some(qual), &early.outer));
-                // Without a plan, a key could not be computed.
-                let plan = self
-                    .plan_early_scan(&table, qual, bound.as_ref(), params)
-                    .ok();
+                let plan = match self.plan_early_scan(&table, qual, bound.as_ref(), params) {
+                    Ok(plan) => Some(plan),
+                    // A key could not be computed.
+                    Err(e) => self.if_retry_may_help(e).map(|()| None)?,
+                };
                 if !matches!(plan, Some((_, true))) {
                     let conjuncts: Vec<&Expr> = early.conjuncts.iter().map(|c| &**c).collect();
                     let before = used.to_vec();
@@ -53,8 +54,8 @@ impl Session {
                             return Ok((names, types, rows));
                         }
                         // Maybe for a row without a match, which must not fail.
-                        Err(_) if !all_inner => {
-                            self.interrupt.check()?;
+                        Err(e) if !all_inner => {
+                            self.if_retry_may_help(e)?;
                             used.copy_from_slice(&before);
                         }
                         Err(e) => return Err(e),
@@ -71,14 +72,23 @@ impl Session {
         let scan = |c| self.scan_table_factor(first, columns, c, &[], None, params, ctes);
         let (names, types, mut rows) = match scan(condition.as_ref()) {
             // Maybe only the key is invalid, and other conditions leave out all rows.
-            Err(_) if condition.is_some() => {
-                self.interrupt.check()?;
+            Err(e) if condition.is_some() => {
+                self.if_retry_may_help(e)?;
                 scan(None)?
             }
             res => res?,
         };
         self.filter_early(&mut rows, early, (&names, &types), names.len(), used, ctes)?;
         Ok((names, types, rows))
+    }
+
+    /// May the scan that failed with `e` work without the condition? Not if the statement was stopped
+    /// or has to run again.
+    fn if_retry_may_help(&self, e: SqlError) -> SqlResult<()> {
+        if matches!(e, SqlError::ColumnNotRead { .. } | SqlError::Store(_)) {
+            return Err(e);
+        }
+        self.interrupt.check()
     }
 
     /// How to find the rows of `table` that meet `condition`, and whether that is faster than
