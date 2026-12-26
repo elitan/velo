@@ -11,6 +11,15 @@ use tokio_postgres::{AsyncMessage, NoTls};
 mod common;
 use common::{BIN, Server, connect, count, spawn};
 
+/// Newest first.
+fn commits(srv: &Server, name: &str) -> Vec<CommitEntry> {
+    let cmd = BranchCommand::Commits {
+        name: name.into(),
+        limit: 50,
+    };
+    serde_json::from_value(send_command(&srv.dir, &cmd).unwrap()).unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_branch_has_its_own_password() {
     let mut srv = Server::start("pw", &[]);
@@ -112,13 +121,18 @@ async fn branch_from_the_past_and_no_password_mode() {
     main.batch_execute("INSERT INTO t VALUES (1);")
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The exact time of the INSERT, and a DELETE that is certainly later than that.
+    let inserted_ms = commits(&srv, "main")[0].timestamp_ms;
+    while chrono::Utc::now().timestamp_millis() as u64 <= inserted_ms {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     main.batch_execute("DELETE FROM t").await.unwrap();
+    assert!(commits(&srv, "main")[0].timestamp_ms > inserted_ms);
 
     let too_early = srv.try_branch(&["create", "x", "--at", "-30d"]);
     assert!(!too_early.status.success());
     assert!(String::from_utf8_lossy(&too_early.stderr).contains("no history that far back"));
-    let before = srv.branch(&["create", "before", "--at", "-1s"]);
+    let before = srv.branch(&["create", "before", "--at", &inserted_ms.to_string()]);
     assert_eq!(count(&connect(&before).await.unwrap()).await, 1);
     srv.branch(&["reset", "main", "--from", "before"]);
     assert_eq!(count(&main).await, 1);
@@ -157,13 +171,7 @@ async fn branch_from_a_commit_and_list_history() {
     main.batch_execute("INSERT INTO t VALUES (1);")
         .await
         .unwrap();
-    let commits = |name: &str| -> Vec<CommitEntry> {
-        let cmd = BranchCommand::Commits {
-            name: name.into(),
-            limit: 50,
-        };
-        serde_json::from_value(send_command(&srv.dir, &cmd).unwrap()).unwrap()
-    };
+    let commits = |name: &str| commits(&srv, name);
     let create = |name: &str, from: &str, commit: u64| {
         let cmd = BranchCommand::Create {
             name: name.into(),
@@ -449,4 +457,17 @@ async fn long_data_dir_paths_work_and_stay_isolated() {
     drop(srv_a);
     drop(srv_b);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// What `--at` accepts.
+#[test]
+fn times_in_the_past() {
+    let parse = |at: &str| kvist_sql::types::parse_as_of_timestamp_ms(at, 100_000_000).ok();
+    assert_eq!(parse("-1s"), Some(99_999_000));
+    assert_eq!(parse("-2m"), Some(99_880_000));
+    assert_eq!(parse("-1d"), Some(13_600_000));
+    assert_eq!(parse("1970-01-01T00:00:01.234Z"), Some(1_234));
+    for bad in ["", "-", "-1", "-1y", "--1s", "-s", "yesterday"] {
+        assert_eq!(parse(bad), None, "{bad}");
+    }
 }

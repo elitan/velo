@@ -470,6 +470,166 @@ async fn mcp_tools_work_on_branches_and_protect_main() {
     assert!(mcp.child.wait().unwrap().success());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_answers_nonsense_and_goes_on() {
+    let srv = Server::start("mcp-bad", &[]);
+    seed(&srv).await;
+    let mut mcp = Mcp::start(&srv);
+    let mut raw = |line: &[u8]| -> Value {
+        let stdin = mcp.child.stdin.as_mut().unwrap();
+        stdin.write_all(line).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        let mut answer = String::new();
+        mcp.stdout.read_line(&mut answer).unwrap();
+        serde_json::from_str(&answer).unwrap()
+    };
+    let deep = [b"[".repeat(100_000), b"]".repeat(100_000)].concat();
+    for (line, code) in [
+        (&b"{\"jsonrpc\": \"2.0\", "[..], -32700),
+        (b"\xff\xfe", -32700),
+        (&deep, -32700),
+        (b"\"hello\"", -32600),
+        (br#"{"jsonrpc":"2.0","id":{},"method":"ping"}"#, -32600),
+        (br#"{"jsonrpc":"2.0","id":1,"method":7}"#, -32600),
+        (br#"{"jsonrpc":"2.0","id":1,"method":"tools/drop"}"#, -32601),
+        (br#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#, -32602),
+        (
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":[1]}"#,
+            -32602,
+        ),
+        (
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":7}}"#,
+            -32602,
+        ),
+    ] {
+        let answer = raw(line);
+        let line = String::from_utf8_lossy(&line[..line.len().min(80)]).into_owned();
+        assert_eq!(answer["error"]["code"], code, "{line}: {answer}");
+    }
+    // `params` of another type do not matter where none are needed.
+    let pong = raw(br#"{"jsonrpc":"2.0","id":"x","method":"ping","params":[]}"#);
+    assert_eq!(pong, json!({ "jsonrpc": "2.0", "id": "x", "result": {} }));
+    let hello = raw(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":"x"}"#);
+    assert!(hello["result"]["protocolVersion"].is_string(), "{hello}");
+
+    for (tool, arguments) in [
+        ("list_branches", json!([])),
+        ("list_branches", json!({ "all": true })),
+        ("create_branch", json!({})),
+        ("create_branch", json!({ "name": null })),
+        ("create_branch", json!({ "name": ["a"] })),
+        ("create_branch", json!({ "name": "" })),
+        (
+            "create_branch",
+            json!({ "name": "../../etc" , "from": "nope" }),
+        ),
+        ("create_branch", json!({ "name": "a\u{0}b" })),
+        ("create_branch", json!({ "name": "x".repeat(20_000) })),
+        ("create_branch", json!({ "name": "a", "ttl": "-1h" })),
+        ("create_branch", json!({ "name": "a", "ttl": 60 })),
+        (
+            "create_branch",
+            json!({ "name": "a", "at": "yesterday-ish" }),
+        ),
+        ("delete_branch", json!({ "name": "nope" })),
+        ("delete_branch", json!({ "name": "main", "force": true })),
+        ("reset_branch", json!({ "name": "nope" })),
+        ("query_sql", json!({ "branch": "main" })),
+        (
+            "query_sql",
+            json!({ "branch": "main", "sql": "SELECT 1", "max_rows": 0 }),
+        ),
+        (
+            "query_sql",
+            json!({ "branch": "main", "sql": "SELECT 1", "max_rows": -1 }),
+        ),
+        (
+            "query_sql",
+            json!({ "branch": "main", "sql": "SELECT 1", "max_rows": 1001 }),
+        ),
+        (
+            "query_sql",
+            json!({ "branch": "main", "sql": "SELECT 1", "read_only": "no" }),
+        ),
+        ("schema_diff", json!({ "branch": "main", "base": "nope" })),
+    ] {
+        let err = mcp.call(tool, arguments.clone());
+        assert!(err.is_err(), "{tool} {arguments}: {err:?}");
+    }
+    // Every way to change data that starts out like a read.
+    for sql in [
+        "WITH gone AS (DELETE FROM t RETURNING *) SELECT * FROM gone",
+        "EXPLAIN ANALYZE DELETE FROM t",
+        "SELECT 1; DELETE FROM t",
+        "SELECT * FROM t FOR UPDATE",
+        "SELECT * INTO copy FROM t",
+        "COPY t FROM stdin",
+        "SET default_transaction_read_only = off",
+        "/* SELECT */ TRUNCATE t",
+        "PREPARE p AS DELETE FROM t",
+        "SELECT pg_advisory_lock(1)",
+        "",
+    ] {
+        let query = json!({ "branch": "main", "sql": sql });
+        assert!(mcp.call("query_sql", query).is_err(), "{sql}");
+    }
+    let rows = json!({ "branch": "main", "sql": "SELECT count(*) FROM t" });
+    assert_eq!(mcp.call("query_sql", rows).unwrap()["rows"], json!([["1"]]));
+    assert_eq!(names(&srv), "main");
+
+    // Many requests at once are answered in order, and also after the input ended.
+    for id in 0..30 {
+        let arguments = json!({ "name": format!("many-{}", id / 2) });
+        let tool = ["create_branch", "delete_branch"][id % 2];
+        let params = json!({ "name": tool, "arguments": arguments });
+        mcp.send(json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params }));
+    }
+    drop(mcp.child.stdin.take());
+    for id in 0..30 {
+        let mut line = String::new();
+        mcp.stdout.read_line(&mut line).unwrap();
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(answer["id"], id);
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+    }
+    assert!(mcp.child.wait().unwrap().success());
+    assert_eq!(names(&srv), "main");
+}
+
+/// Two agents with their own server process, working on the same data directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_servers_can_run_side_by_side() {
+    let srv = Server::start("mcp-two", &[]);
+    seed(&srv).await;
+    std::thread::scope(|scope| {
+        for agent in ["a", "b"] {
+            let mut mcp = Mcp::start(&srv);
+            scope.spawn(move || {
+                for i in 0..8 {
+                    let name = format!("{agent}-{i}");
+                    mcp.call("create_branch", json!({ "name": name })).unwrap();
+                    // Both want this one: one gets it, and nobody waits forever.
+                    let _ = mcp.call("create_branch", json!({ "name": "shared" }));
+                    let sql =
+                        format!("INSERT INTO t SELECT g, '{agent}' FROM generate_series(2, 9) g");
+                    mcp.call("query_sql", json!({ "branch": name, "sql": sql }))
+                        .unwrap();
+                    let sql = "SELECT count(*) FROM t";
+                    let got = mcp.call("query_sql", json!({ "branch": name, "sql": sql }));
+                    assert_eq!(got.unwrap()["rows"], json!([["9"]]));
+                    let _ = mcp.call("delete_branch", json!({ "name": "shared" }));
+                    mcp.call("reset_branch", json!({ "name": name })).unwrap();
+                    mcp.call("delete_branch", json!({ "name": name })).unwrap();
+                }
+                drop(mcp.child.stdin.take());
+                assert!(mcp.child.wait().unwrap().success());
+            });
+        }
+    });
+    let left = names(&srv);
+    assert!(["main", "main shared"].contains(&left.as_str()), "{left}");
+}
+
 /// Answers one request with `response` and returns what was asked.
 fn answer_once(response: &'static str) -> (String, std::thread::JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

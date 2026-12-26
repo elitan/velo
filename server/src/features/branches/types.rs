@@ -254,6 +254,10 @@ pub struct MergeBranchInput {
     #[serde(default)]
     #[ts(optional)]
     pub strategy: Option<String>,
+    /// Needed to merge into a protected branch.
+    #[serde(default)]
+    #[ts(optional)]
+    pub confirm_protected_write: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

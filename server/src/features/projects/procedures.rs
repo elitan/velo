@@ -1,9 +1,10 @@
 use std::time::Duration;
 
 use chrono::Utc;
+use kvist_core::naming::display_name;
 use kvist_core::normalize_slug;
 use kvist_db::execute_sql;
-use northstack::{Ctx, RpcError, RpcResult, ensure};
+use northstack::{Ctx, RpcError, RpcResult};
 use uuid::Uuid;
 
 use super::types::*;
@@ -12,7 +13,11 @@ use crate::db::{
     Branch, BranchCloneStrategy, BranchEventType, BranchStatus, Project, ProjectWalLevel,
 };
 use crate::errors::map_kvist_err;
-use crate::ops::{build_branch_route, build_connection_info, is_default_project, log_branch_event};
+use crate::lifecycle::{change_project, finish};
+use crate::ops::{
+    build_branch_route, build_connection_info, is_default_project, listed_password,
+    log_branch_event,
+};
 use crate::security::{audit, require_auth};
 
 pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListProjectsOutput> {
@@ -48,15 +53,7 @@ pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListProjectsOutpu
         let root_branch = branches.into_iter().find(|b| b.is_root);
         let root_connection = match root_branch.as_ref() {
             Some(b) => {
-                let password = ctx
-                    .state
-                    .kvistdb
-                    .branch_password(
-                        &project.id.to_string(),
-                        &b.slug,
-                        b.password_version.max(1) as u64,
-                    )
-                    .map_err(map_kvist_err)?;
+                let password = listed_password(&ctx.state, b).map_err(map_kvist_err)?;
                 Some(build_connection_info(
                     &ctx.state.config,
                     &project.slug,
@@ -118,15 +115,7 @@ pub async fn get(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<Project
     let root_branch = branches.into_iter().find(|b| b.is_root);
     let root_connection = match root_branch.as_ref() {
         Some(b) => {
-            let password = ctx
-                .state
-                .kvistdb
-                .branch_password(
-                    &project.id.to_string(),
-                    &b.slug,
-                    b.password_version.max(1) as u64,
-                )
-                .map_err(map_kvist_err)?;
+            let password = listed_password(&ctx.state, b).map_err(map_kvist_err)?;
             Some(build_connection_info(
                 &ctx.state.config,
                 &project.slug,
@@ -156,27 +145,15 @@ pub async fn create(
     input: CreateProjectInput,
 ) -> RpcResult<CreateProjectOutput> {
     let actor = require_auth(&ctx).await?;
-    let out = create_project_inner(
+    create_project_inner(
         &ctx.state,
         &input.name,
         input.slug.as_deref(),
         input.seed_demo_data.unwrap_or(false),
         input.wal_level.unwrap_or(ProjectWalLevel::Replica),
+        Some(&actor),
     )
-    .await?;
-    audit(
-        &ctx.state,
-        &out.project,
-        &actor,
-        "projects.create",
-        &out.project.slug,
-        None,
-    )
-    .await;
-    if let Some(rt) = ctx.realtime() {
-        rt.invalidate_many(["projects", "branches", "system"]);
-    }
-    Ok(out)
+    .await
 }
 
 pub async fn create_project_inner(
@@ -185,12 +162,11 @@ pub async fn create_project_inner(
     raw_slug: Option<&str>,
     seed_demo_data: bool,
     wal_level: ProjectWalLevel,
+    actor: Option<&str>,
 ) -> RpcResult<CreateProjectOutput> {
-    let name = raw_name.trim();
-    ensure!(!name.is_empty(), "project name is required");
-    ensure!(name.chars().count() <= 80, "project name is too long");
+    let name = display_name(raw_name, "project", 80).map_err(map_kvist_err)?;
 
-    let slug_source = raw_slug.unwrap_or(name);
+    let slug_source = raw_slug.unwrap_or(&name);
     let slug = normalize_slug(&slug_source.to_ascii_lowercase().replace(
         |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
         "-",
@@ -207,6 +183,39 @@ pub async fn create_project_inner(
     }
 
     let project_id = Uuid::now_v7();
+    let (owned, actor) = (state.clone(), actor.map(str::to_string));
+    change_project(state, project_id, async move {
+        let state = owned;
+        let out = create_project_locked(&state, project_id, name, slug, seed_demo_data, wal_level)
+            .await?;
+        if let Some(actor) = actor {
+            let project = &out.project;
+            audit(
+                &state,
+                project,
+                &actor,
+                "projects.create",
+                &project.slug,
+                None,
+            )
+            .await;
+        }
+        state
+            .realtime
+            .invalidate_many(["projects", "branches", "system"]);
+        Ok(out)
+    })
+    .await
+}
+
+async fn create_project_locked(
+    state: &AppState,
+    project_id: Uuid,
+    name: String,
+    slug: String,
+    seed_demo_data: bool,
+    wal_level: ProjectWalLevel,
+) -> RpcResult<CreateProjectOutput> {
     let root_branch_id = Uuid::now_v7();
 
     let created = state
@@ -360,6 +369,83 @@ pub async fn delete_project_inner(
     project_id: Uuid,
     actor: &str,
 ) -> RpcResult<bool> {
+    let (owned, actor) = (state.clone(), actor.to_string());
+    let lock = state.project_locks.lock(project_id).await;
+    finish(async move {
+        let deleted = delete_project_locked(&owned, project_id, &actor).await?;
+        // The next default project has its own lock. Holding both could end in a deadlock.
+        drop(lock);
+        let promoted = promote_default_project(&owned).await;
+        // API keys limited to this project went with it.
+        owned
+            .realtime
+            .invalidate_many(["projects", "branches", "snapshots", "apiKeys", "system"]);
+        delete_backup_files(&owned, &deleted).await;
+        promoted.map(|()| true)
+    })
+    .await
+}
+
+/// Give the oldest project the short route names, after the one that had them was deleted.
+async fn promote_default_project(state: &AppState) -> RpcResult<()> {
+    while state.routes.default_branch().is_none() {
+        let Some(oldest) = oldest_project(state).await? else {
+            break;
+        };
+        let owned = state.clone();
+        let done = change_project(state, oldest.id, async move {
+            // Deleted while we waited: the next one is the oldest now.
+            if oldest_project(&owned).await?.map(|p| p.id) != Some(oldest.id) {
+                return Ok(false);
+            }
+            let branches = sqlx::query_as!(
+                Branch,
+                r#"SELECT * FROM branches WHERE project_id = $1"#,
+                oldest.id
+            )
+            .fetch_all(&owned.db)
+            .await?;
+            for b in &branches {
+                let id = b.id.to_string();
+                let route = build_branch_route(&oldest, b, true);
+                owned.routes.set_route_keys(&id, route.route_keys);
+                if b.is_root {
+                    owned.routes.set_default_branch(Some(id));
+                }
+            }
+            Ok(true)
+        })
+        .await?;
+        if done {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn oldest_project(state: &AppState) -> RpcResult<Option<Project>> {
+    let project = sqlx::query_as!(
+        Project,
+        r#"SELECT * FROM projects ORDER BY created_at ASC LIMIT 1"#
+    )
+    .fetch_optional(&state.db)
+    .await?;
+    Ok(project)
+}
+
+/// What is left to clean up after a project.
+struct DeletedProject {
+    project: Project,
+    backup_policy: Option<crate::db::BackupPolicy>,
+    /// Local path and S3 key.
+    backups: Vec<(String, Option<String>)>,
+}
+
+async fn delete_project_locked(
+    state: &AppState,
+    project_id: Uuid,
+    actor: &str,
+) -> RpcResult<DeletedProject> {
     let project = sqlx::query_as!(
         Project,
         r#"SELECT * FROM projects WHERE id = $1"#,
@@ -399,8 +485,6 @@ pub async fn delete_project_inner(
     .fetch_all(&state.db)
     .await?;
 
-    let was_default = is_default_project(&state.db, project.id).await;
-
     // Delete the SQLite row first so concurrent list requests cannot reopen the deleted store.
     // Clear self-referential parent_branch_id links first because `ON DELETE RESTRICT` blocks
     // cascading `DELETE FROM projects` when child branches exist.
@@ -422,11 +506,9 @@ pub async fn delete_project_inner(
     )
     .execute(&mut *tx)
     .await?;
-    let deleted = sqlx::query!(r#"DELETE FROM projects WHERE id = $1"#, project.id)
+    sqlx::query!(r#"DELETE FROM projects WHERE id = $1"#, project.id)
         .execute(&mut *tx)
-        .await?
-        .rows_affected()
-        > 0;
+        .await?;
     tx.commit().await?;
 
     for branch in &branches {
@@ -446,8 +528,28 @@ pub async fn delete_project_inner(
             .delete_snapshot(&project.id.to_string(), &snap.slot_id);
     }
     state.kvistdb.delete_project(&project.id.to_string()).await;
+    audit(
+        state,
+        &project,
+        actor,
+        "projects.delete",
+        &project.slug,
+        None,
+    )
+    .await;
+    Ok(DeletedProject {
+        project,
+        backup_policy,
+        backups: (backups.into_iter())
+            .map(|b| (b.archive_path, b.s3_key))
+            .collect(),
+    })
+}
 
-    let s3_storage = backup_policy
+/// Can take long with S3, so nothing else waits for it.
+async fn delete_backup_files(state: &AppState, deleted: &DeletedProject) {
+    let project = &deleted.project;
+    let s3_storage = (deleted.backup_policy)
         .as_ref()
         .filter(|p| p.s3_bucket.as_deref().is_some_and(|s| !s.trim().is_empty()))
         .and_then(|p| {
@@ -455,8 +557,8 @@ pub async fn delete_project_inner(
                 .ok()
                 .flatten()
         });
-    for b in &backups {
-        if let (Some(s3), Some(key)) = (&s3_storage, b.s3_key.as_deref())
+    for (archive_path, s3_key) in &deleted.backups {
+        if let (Some(s3), Some(key)) = (&s3_storage, s3_key.as_deref())
             && let Err(err) = crate::features::backups::s3::delete_backup_from_s3(s3, key).await
         {
             tracing::warn!(
@@ -466,8 +568,8 @@ pub async fn delete_project_inner(
                 "failed deleting S3 backup object during project deletion"
             );
         }
-        let _ = tokio::fs::remove_file(&b.archive_path).await;
-        let _ = tokio::fs::remove_dir_all(&b.archive_path).await;
+        let _ = tokio::fs::remove_file(archive_path).await;
+        let _ = tokio::fs::remove_dir_all(archive_path).await;
     }
     let project_backups_dir = state
         .kvistdb
@@ -475,53 +577,6 @@ pub async fn delete_project_inner(
         .join("backups")
         .join(project.id.to_string());
     let _ = tokio::fs::remove_dir_all(&project_backups_dir).await;
-
-    // If the default project was removed, promote the next oldest project's short route aliases
-    // and default branch immediately so advertised short URIs keep working without a restart.
-    if deleted
-        && was_default
-        && let Some(next_default) = sqlx::query_as!(
-            Project,
-            r#"SELECT * FROM projects ORDER BY created_at ASC LIMIT 1"#
-        )
-        .fetch_optional(&state.db)
-        .await?
-    {
-        let next_branches = sqlx::query_as!(
-            Branch,
-            r#"SELECT * FROM branches WHERE project_id = $1 ORDER BY is_root DESC, created_at ASC"#,
-            next_default.id
-        )
-        .fetch_all(&state.db)
-        .await?;
-        for b in &next_branches {
-            state
-                .routes
-                .upsert(build_branch_route(&next_default, b, true));
-            if b.is_root {
-                state.routes.set_default_branch(Some(b.id.to_string()));
-            }
-        }
-    }
-
-    if deleted {
-        audit(
-            state,
-            &project,
-            actor,
-            "projects.delete",
-            &project.slug,
-            None,
-        )
-        .await;
-    }
-
-    // API keys limited to this project went with it.
-    state
-        .realtime
-        .invalidate_many(["projects", "branches", "snapshots", "apiKeys", "system"]);
-
-    Ok(deleted)
 }
 
 pub async fn update_wal_level(

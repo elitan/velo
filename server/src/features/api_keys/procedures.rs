@@ -1,4 +1,5 @@
 use chrono::Utc;
+use kvist_core::naming::display_name;
 use kvist_core::normalize_slug;
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use rand::Rng;
@@ -25,9 +26,7 @@ pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListApiKeysOutput
 
 pub async fn create(ctx: Ctx<AppState>, input: CreateApiKeyInput) -> RpcResult<CreateApiKeyOutput> {
     let actor = require_auth(&ctx).await?;
-    let name = input.name.trim();
-    ensure!(!name.is_empty(), "API key name is required");
-    ensure!(name.chars().count() <= 80, "API key name is too long");
+    let name = display_name(&input.name, "API key", 80).map_err(map_kvist_err)?;
     if let Some(project_id) = input.project_id {
         sqlx::query_scalar!(r#"SELECT id FROM projects WHERE id = $1"#, project_id)
             .fetch_optional(&ctx.state.db)
@@ -56,7 +55,7 @@ pub async fn create(ctx: Ctx<AppState>, input: CreateApiKeyInput) -> RpcResult<C
 
     let key = ApiKey {
         id: Uuid::now_v7(),
-        name: name.into(),
+        name,
         key_prefix: prefix,
         key_hash: sha256_hex(&token),
         last_used_at: None,

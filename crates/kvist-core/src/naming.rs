@@ -29,15 +29,24 @@ pub fn normalize_slug(raw: &str) -> Result<String> {
     Ok(normalized)
 }
 
+/// A name that people see, of a branch or a snapshot for example. Any text on one line will do.
+pub fn display_name(raw: &str, what: &str, max_chars: usize) -> Result<String> {
+    let name = raw.trim();
+    let problem = if name.is_empty() {
+        "is required"
+    } else if name.chars().count() > max_chars {
+        "is too long"
+    } else if name.contains(char::is_control) {
+        "must not contain control characters"
+    } else {
+        return Ok(name.to_string());
+    };
+    Err(KvistError::InvalidInput(format!("{what} name {problem}")))
+}
+
 /// The slug that a Kvist server gives a branch called `name`: `Feature/Login` becomes `feature-login`.
 pub fn branch_slug(name: &str) -> Result<String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err(KvistError::InvalidInput("branch name is required".into()));
-    }
-    if name.chars().count() > 63 {
-        return Err(KvistError::InvalidInput("branch name is too long".into()));
-    }
+    let name = display_name(name, "branch", 63)?;
     normalize_slug(&name.replace(
         |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
         "-",

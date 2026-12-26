@@ -235,6 +235,10 @@ fn tools() -> Value {
 
 fn args<T: DeserializeOwned>(value: Value) -> Result<T, String> {
     let value = if value.is_null() { json!({}) } else { value };
+    // Serde would take the fields of a struct from a list as well.
+    if !value.is_object() {
+        return Err("invalid arguments: not an object".into());
+    }
     serde_json::from_value(value).map_err(|e| format!("invalid arguments: {e}"))
 }
 
