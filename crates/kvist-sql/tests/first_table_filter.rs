@@ -1,4 +1,4 @@
-//! `WHERE` runs on the first table before it is joined, and never changes the result.
+//! Filtering tables before a join and reading them by key never changes the result.
 
 mod common;
 
@@ -558,6 +558,98 @@ fn rows_filtered_before_a_join_are_still_tracked() {
 }
 
 #[test]
+fn only_joins_of_few_rows_read_by_key() {
+    let st = orders(4000);
+    let mut s = sess(&st);
+    for (join, filter) in [
+        ("JOIN o ON o.c_id = c.id", "c.email = 'u3000'"),
+        ("LEFT JOIN o ON o.c_id = c.id", "c.email = 'u3000'"),
+        ("LEFT JOIN o ON o.c_id = c.id AND o.v = 0", "c.id = 3000"),
+        (", o", "o.c_id = c.id AND c.id = 3000"),
+    ] {
+        let sql = format!("SELECT c.id, o.id FROM c {join} WHERE {filter}");
+        assert_eq!(q(&mut s, &sql), "3000|1000", "{sql}");
+        let summary = tracked(&mut s, &sql, "few");
+        assert!(summary.full_table_scans.is_empty(), "{sql}: {summary:?}");
+    }
+    let sql = "SELECT count(*) FROM c JOIN o ON o.c_id = c.id";
+    assert_eq!(q(&mut s, sql), "2000");
+    assert_eq!(tracked(&mut s, sql, "many").full_table_scans, ["c", "o"]);
+    // One value, but too many rows.
+    run(&mut s, "UPDATE o SET c_id = 1");
+    let sql = "SELECT count(*) FROM c JOIN o ON o.c_id = c.id WHERE c.id = 1";
+    assert_eq!(q(&mut s, sql), "4000");
+    assert_eq!(tracked(&mut s, sql, "skewed").full_table_scans, ["o"]);
+}
+
+#[test]
+fn looked_up_keys_are_watched_even_if_nothing_was_found() {
+    let st = orders(4000);
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = events.clone();
+    st.on_commit_event(move |ev| log.lock().unwrap().push(ev.clone()));
+    let mut s = sess(&st);
+    // `c` 5 has no rows in `o`.
+    let sql = "SELECT o.id FROM c LEFT JOIN o ON o.c_id = c.id WHERE c.email = 'u5'";
+    assert_eq!(q(&mut s, sql), "NULL");
+    tracked(&mut s, sql, "sub");
+    let mut hit = |sql: &str| {
+        run(&mut s, sql);
+        let last = events.lock().unwrap().last().unwrap().clone();
+        !st.reactive().match_commit(&last).is_empty()
+    };
+    assert!(!hit("INSERT INTO o VALUES (9001, 6, 0)"));
+    assert!(!hit("UPDATE o SET v = 1 WHERE id = 7"));
+    assert!(hit("INSERT INTO o VALUES (9002, 5, 0)"));
+}
+
+#[test]
+fn serializable_joins_conflict_only_on_the_keys_they_looked_up() {
+    for (c_id, want) in [(5, "40001"), (6, "ok")] {
+        let st = orders(4000);
+        let (mut a, mut b) = (sess(&st), sess(&st));
+        run(&mut a, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+        let sql = "SELECT count(o.id) FROM c LEFT JOIN o ON o.c_id = c.id WHERE c.email = 'u5'";
+        assert_eq!(q(&mut a, sql), "0");
+        run(&mut a, "UPDATE c SET email = 'none' WHERE id = 5");
+        run(&mut b, &format!("INSERT INTO o VALUES (9001, {c_id}, 0)"));
+        assert_eq!(code(&mut a, "COMMIT"), want, "insert for {c_id}");
+    }
+}
+
+#[test]
+fn joins_for_update_lock_the_rows_they_looked_up() {
+    let st = orders(4000);
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(&mut a, "BEGIN");
+    let sql = "SELECT o.id FROM c JOIN o ON o.c_id = c.id WHERE c.email = 'u3000' FOR UPDATE";
+    assert_eq!(q(&mut a, sql), "1000");
+    let lock = |id: i32| format!("SELECT 1 FROM o WHERE id = {id} FOR UPDATE NOWAIT");
+    assert_eq!(code(&mut b, &lock(1000)), "55P03");
+    assert_eq!(code(&mut b, &lock(1001)), "ok");
+    run(&mut a, "COMMIT");
+}
+
+/// Without a primary key, rows are locked by their `ctid`.
+#[test]
+fn joins_for_update_lock_rows_without_a_primary_key() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(
+        &mut a,
+        "CREATE TABLE c (id INT PRIMARY KEY); CREATE TABLE o (c_id INT, v INT);
+         CREATE INDEX o_c ON o (c_id);
+         INSERT INTO c VALUES (1), (2); INSERT INTO o VALUES (2, 20), (1, 10), (2, 21)",
+    );
+    run(&mut a, "BEGIN");
+    let sql = "SELECT v FROM c JOIN o ON c_id = id WHERE id = 1 FOR UPDATE";
+    assert_eq!(q(&mut a, sql), "10");
+    let lock = |v: i32| format!("SELECT 1 FROM o WHERE v = {v} FOR UPDATE NOWAIT");
+    assert_eq!(code(&mut b, &lock(10)), "55P03");
+    assert_eq!(code(&mut b, &lock(21)), "ok");
+}
+
+#[test]
 fn where_is_not_applied_before_a_right_join() {
     let st = store();
     let mut s = sess(&st);
@@ -582,8 +674,8 @@ fn views_and_ctes_hide_tables() {
          INSERT INTO t VALUES (1, 1); INSERT INTO l VALUES (1);
          CREATE VIEW w.t AS SELECT 1 AS id, 2 AS v; SET search_path = w, public",
     );
-    for join in ["JOIN", "LEFT JOIN"] {
-        let sql = format!("SELECT t.v FROM t {join} l ON t.id = l.id WHERE t.id = 1");
+    for from in ["t JOIN l", "t LEFT JOIN l", "l LEFT JOIN t"] {
+        let sql = format!("SELECT t.v FROM {from} ON t.id = l.id WHERE t.id = 1");
         assert_eq!(q(&mut s, &sql), "2");
         let cte = format!("WITH t AS (SELECT 1 AS id, 3 AS v) {sql}");
         assert_eq!(q(&mut s, &cte), "3");
@@ -733,5 +825,98 @@ fn names_that_swap_columns_are_resolved_once_in_order_by() {
             let sql = format!("SELECT t.v AS id, t.id AS v FROM {from} ORDER BY {order} LIMIT 1");
             assert_eq!(q(&mut s, &sql), row, "{sql}");
         }
+    }
+}
+
+/// With an index on `(tenant, c_id)`, neither column alone finds few rows.
+#[test]
+fn joins_use_constants_and_joined_columns_of_one_index() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE c (id INT PRIMARY KEY); CREATE TABLE o (tenant INT, c_id BIGINT, v INT);
+         CREATE INDEX o_tc ON o (tenant, c_id);
+         INSERT INTO c SELECT g FROM generate_series(1, 4000) g;
+         INSERT INTO o SELECT g % 2, g / 2, g FROM generate_series(1, 4000) g",
+    );
+    for sql in [
+        "SELECT o.v FROM c JOIN o ON o.c_id = c.id AND o.tenant = 1 WHERE c.id = 7",
+        "SELECT o.v FROM c JOIN o ON o.c_id = c.id WHERE c.id = 7 AND o.tenant = 1",
+        "SELECT o.v FROM c LEFT JOIN o ON o.c_id = c.id AND o.tenant = 1 WHERE c.id = 7",
+    ] {
+        assert_eq!(q(&mut s, sql), "15", "{sql}");
+        let scans = tracked(&mut s, sql, "few").full_table_scans;
+        assert!(scans.is_empty(), "{sql}: {scans:?}");
+    }
+}
+
+/// A scan by key leaves out large columns of rows that cannot match. Those must not reach the join.
+#[test]
+fn large_columns_of_joined_rows_are_only_left_out_if_they_cannot_match() {
+    let st = store();
+    let mut s = sess(&st);
+    let big = "x".repeat(9000);
+    run(
+        &mut s,
+        &format!(
+            "CREATE TABLE u (id INT PRIMARY KEY, body TEXT); CREATE INDEX u_id ON u (id);
+             CREATE TABLE d (id INT PRIMARY KEY, body TEXT, u_id INT, kind INT);
+             CREATE INDEX d_u ON d (u_id);
+             INSERT INTO u SELECT i, '{big}' || i FROM generate_series(1, 100) i;
+             INSERT INTO d SELECT i, '{big}' || i / 2, i / 2, i % 2 FROM generate_series(1, 199) i"
+        ),
+    );
+    for (join, want) in [
+        ("JOIN d ON d.u_id = u.id AND d.body = u.body", "14;15"),
+        ("JOIN d ON d.u_id = u.id AND d.kind = 1", "15"),
+        (
+            "LEFT JOIN d ON d.u_id = u.id AND d.kind = 1 AND d.body = u.body",
+            "15",
+        ),
+        (
+            "LEFT JOIN d ON d.u_id = u.id AND d.kind = 2 AND d.body = u.body",
+            "NULL",
+        ),
+        (
+            "LEFT JOIN d ON d.u_id = u.id AND d.kind + 1 = u.id - 5 AND d.body = u.body",
+            "15",
+        ),
+        ("JOIN d USING (body)", "14;15"),
+        (", d", "14;15"),
+    ] {
+        let filter = if join == ", d" {
+            "d.u_id = u.id AND d.body = u.body AND "
+        } else {
+            ""
+        };
+        for columns in ["d.id", "d.id, length(d.body) > 0"] {
+            let sql = format!("SELECT {columns} FROM u {join} WHERE {filter}u.id = 7 ORDER BY 1");
+            let ids: Vec<String> = (q(&mut s, &sql).split(';'))
+                .map(|r| r.split('|').next().unwrap().into())
+                .collect();
+            assert_eq!(ids.join(";"), want, "{sql}");
+        }
+    }
+}
+
+/// The subquery uses the outer row only in a condition on the joined table.
+#[test]
+fn joined_rows_depend_on_each_outer_row() {
+    let st = orders(400);
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE w (id INT PRIMARY KEY, o_id INT);
+         INSERT INTO w VALUES (1, 10), (2, 11), (3, NULL), (4, 9999), (5, 10)",
+    );
+    for from in [
+        "c JOIN o ON o.c_id = c.id WHERE o.id = w.o_id",
+        "c JOIN o ON o.c_id = c.id AND o.id = w.o_id",
+        "c, o WHERE o.c_id = c.id AND o.id = w.o_id",
+        "c LEFT JOIN o ON o.c_id = c.id AND o.id = w.o_id WHERE o.id IS NOT NULL",
+    ] {
+        let sql = format!("SELECT w.id, (SELECT max(o.id) FROM {from}) FROM w ORDER BY 1");
+        assert_eq!(q(&mut s, &sql), "1|10;2|11;3|NULL;4|NULL;5|10", "{sql}");
     }
 }
