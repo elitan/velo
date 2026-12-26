@@ -20,5 +20,6 @@
       "@/*": ["./*"]
     }
   },
-  "include": ["app", "components", "lib", "northstack", "vite.config.ts"]
+  "include": ["app", "components", "lib", "northstack", "vite.config.ts"],
+  "exclude": ["**/*.test.ts"]
 }

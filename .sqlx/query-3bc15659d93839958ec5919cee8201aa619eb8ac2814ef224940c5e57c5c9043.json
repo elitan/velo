@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT created_at FROM snapshots\n                       WHERE branch_id = $1 AND name LIKE 'pitr-anchor-%' AND created_at <= $2\n                       ORDER BY created_at DESC LIMIT 1",
+  "query": "SELECT created_at FROM backups\n               WHERE project_id = $1 AND status = 'ready' AND kind = 'scheduled'\n               ORDER BY created_at DESC LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -9,18 +9,18 @@
         "type_info": "Datetime",
         "origin": {
           "Table": {
-            "table": "snapshots",
+            "table": "backups",
             "name": "created_at"
           }
         }
       }
     ],
     "parameters": {
-      "Right": 2
+      "Right": 1
     },
     "nullable": [
       false
     ]
   },
-  "hash": "01ae38b80fd79fe1de574c5a99f9736dbd78079676071e0251ee4c8005635600"
+  "hash": "3bc15659d93839958ec5919cee8201aa619eb8ac2814ef224940c5e57c5c9043"
 }

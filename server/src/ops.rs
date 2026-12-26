@@ -1,9 +1,10 @@
 //! Shared control-plane orchestration bridging SQLite, `KvistDbManager`, and `kvist-proxy`.
 
-use chrono::Utc;
+use chrono::{DateTime, Datelike, Utc};
 use kvist_core::{BranchLifecycleState, KvistError, Result};
 use kvist_db::BranchBackend;
 use kvist_proxy::BranchRoute;
+use northstack::{RpcResult, ensure};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::sync::OwnedMutexGuard;
@@ -62,6 +63,18 @@ pub fn percent_encode_uri_component(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Check a time limit that somebody chose. None means that there is no limit.
+pub fn check_expiry(expires_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> RpcResult<()> {
+    let Some(at) = expires_at else { return Ok(()) };
+    ensure!(at > now, "the expiry time must be in the future");
+    // Later years do not sort correctly as text in SQLite, so they would count as expired.
+    ensure!(
+        at.year() <= 9999,
+        "the expiry time must be before the end of the year 9999"
+    );
+    Ok(())
 }
 
 /// The words of a search as a JSON array, for `json_each` in a query.

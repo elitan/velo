@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM backups\n               WHERE id = $1 AND pinned = false AND expires_at IS NOT NULL AND expires_at <= $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "5696061f53e577f2caff72171e58b5eff6371cee468e90f8e8137e3a4a5ae830"
+}

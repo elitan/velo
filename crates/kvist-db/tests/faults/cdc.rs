@@ -332,6 +332,8 @@ fn a_mirror_never_differs_from_the_table() {
         let store = db.store().clone();
         db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT); CREATE INDEX ON t (v)")
             .unwrap();
+        // A reset never goes back to before the table.
+        let with_table = store.branch_head("main").unwrap().0;
         let mut mirror = Mirror {
             cursor: 1,
             ..Mirror::default()
@@ -372,7 +374,7 @@ fn a_mirror_never_differs_from_the_table() {
                 }
                 8 => {
                     let head = store.branch_head("main").unwrap();
-                    let back = CommitId(rng.random_range(3..=head.0));
+                    let back = CommitId(rng.random_range(with_table..=head.0));
                     if store.branch_contains_commit("main", back).unwrap() {
                         store.reset_branch("main", back).unwrap();
                     }

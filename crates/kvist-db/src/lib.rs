@@ -29,6 +29,7 @@ pub use kvist_sql::{
 };
 pub use kvist_store::{
     BranchInfo, CommitId, DiffEntry, MergeStrategy, PAGE_SIZE, SnapshotInfo, StoreConfig,
+    StoreError,
 };
 pub use kvist_wire::redact_sql;
 pub use kvist_wire::telemetry::{CancelOutcome, MAX_LOG_ENTRIES, MAX_STATEMENTS};

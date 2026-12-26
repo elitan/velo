@@ -113,6 +113,8 @@ pub async fn run_sql_inner(
 
     let mutating = is_mutating_sql(sql);
     if branch.protected && mutating && input.confirm_protected_write != Some(true) {
+        // SQL that can't be read counts as a write, but agreeing to it would not help.
+        kvist_db::check_syntax(sql).map_err(map_kvist_err)?;
         return Err(RpcError::forbidden(format!(
             "Branch '{}' is protected. Confirm protected write before running mutating SQL.",
             branch.slug

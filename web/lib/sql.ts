@@ -13,15 +13,46 @@ const KEYWORDS = new Set(
   ).split(" "),
 );
 
+/** Words Postgres does not take as a name without quotes, on top of the ones in `KEYWORDS`. */
+const RESERVED = new Set(
+  (
+    "analyse any array asymmetric authorization binary both collate collation concurrently " +
+    "current_catalog current_date current_role current_schema current_time current_timestamp " +
+    "current_user deferrable fetch freeze initially isnull leading localtime localtimestamp " +
+    "natural notnull only overlaps placing session_user similar some symmetric " +
+    "system_user tablesample trailing user variadic verbose window"
+  ).split(" "),
+);
+
+// In order: line comment, start of a block comment, string (escape, plain or dollar-quoted), quoted
+// name, number, word. Every other character stands alone.
 const TOKEN =
-  /(--[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|('(?:[^']|'')*(?:'|$)|\$(\w*)\$[\s\S]*?(?:\$\3\$|$))|("(?:[^"]|"")*(?:"|$))|(\b\d+(?:\.\d+)?\b)|([A-Za-z_][\w$]*)|[\s\S]/g;
+  /(--[^\n]*)|(\/\*)|([eE]'(?:[^'\\]|\\[\s\S]?|'')*(?:'|$)|'(?:[^']|'')*(?:'|$)|\$((?:[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]*)?)\$[\s\S]*?(?:\$\4\$|$))|("(?:[^"]|"")*(?:"|$))|(\b\d+(?:\.\d+)?\b)|([A-Za-z_\u0080-\uffff][\w$\u0080-\uffff]*)|[\s\S]/y;
+
+/** Where the block comment that starts at `start` ends. They nest in Postgres. */
+function commentEnd(sql: string, start: number): number {
+  const mark = /\/\*|\*\//g;
+  mark.lastIndex = start;
+  let depth = 0;
+  for (let found = mark.exec(sql); found; found = mark.exec(sql)) {
+    depth += found[0] === "/*" ? 1 : -1;
+    if (depth === 0) return mark.lastIndex;
+  }
+  return sql.length;
+}
 
 /** Splits SQL for coloring. Joining every `text` gives back the exact input. */
 export function tokenizeSql(sql: string): SqlToken[] {
   const tokens: SqlToken[] = [];
-  for (const match of sql.matchAll(TOKEN)) {
-    const [text, comment, string, , , number, word] = match;
-    const kind: SqlTokenKind = comment
+  for (let at = 0; at < sql.length; ) {
+    TOKEN.lastIndex = at;
+    const match = TOKEN.exec(sql);
+    if (!match) break;
+    const [, line, block, string, , , number, word] = match;
+    const end = block ? commentEnd(sql, at) : TOKEN.lastIndex;
+    const text = sql.slice(at, end);
+    at = end;
+    const kind: SqlTokenKind = line || block
       ? "comment"
       : string
         ? "string"
@@ -55,9 +86,9 @@ export function isReadOnly(sql: string): boolean {
   return READS.test(code) && !WRITES.test(code) && !code.includes(";");
 }
 
-/** `"Name"` only where Postgres needs it. */
+/** `"Name"` only where Postgres may need it. */
 export function quoteIdent(name: string): string {
-  return /^[a-z_][a-z0-9_]*$/.test(name) && !KEYWORDS.has(name)
+  return /^[a-z_][a-z0-9_]*$/.test(name) && !KEYWORDS.has(name) && !RESERVED.has(name)
     ? name
     : `"${name.replaceAll('"', '""')}"`;
 }

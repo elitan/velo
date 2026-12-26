@@ -63,8 +63,9 @@ test-rust:
 test-install:
     sh scripts/test-install.sh
 
-# Run TypeScript/React SDK typechecks, unit tests, and live ORM compatibility tests.
+# Run web unit tests, TypeScript/React SDK typechecks and tests, and live ORM compatibility tests.
 test-sdk:
+    cd web && bun run test
     cargo build -p kvist-db --bin kvistdb
     cd packages && bun run typecheck && bun run test
 

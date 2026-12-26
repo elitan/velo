@@ -28,6 +28,7 @@ dashmap.workspace = true
 chrono.workspace = true
 libc.workspace = true
 tracing.workspace = true
+futures-util = { version = "0.3", default-features = false }
 ts-rs.workspace = true
 
 [dev-dependencies]

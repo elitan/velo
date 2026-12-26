@@ -100,6 +100,20 @@ impl<T: DeserializeOwned> FromRequestParts<AppState> for ApiQuery<T> {
     }
 }
 
+/// The project named in the URL, with errors in the shape of this API.
+pub struct ProjectSlug(pub String);
+
+impl FromRequestParts<AppState> for ProjectSlug {
+    type Rejection = RestError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> RestResult<Self> {
+        let Path(slug) = Path::from_request_parts(parts, state)
+            .await
+            .map_err(|e| RestError::new(e.status(), e.body_text()))?;
+        Ok(Self(slug))
+    }
+}
+
 /// `Json`, with errors in the shape of this API.
 pub struct ApiJson<T>(pub T);
 
