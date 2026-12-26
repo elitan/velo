@@ -289,7 +289,7 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
                     .vacuum()
                     .unwrap_or_else(|e| panic!("seed={seed} step={step}: vacuum: {e}"));
                 assert_eq!(before, observe(), "seed={seed} step={step}: vacuum");
-                if step < AUDIT_ALWAYS || vacuums % 20 == 0 {
+                if step < AUDIT_ALWAYS || vacuums.is_multiple_of(20) {
                     audit(&store, &format!("seed={seed} step={step}: vacuum"));
                 }
                 vacuums += 1;
@@ -319,7 +319,7 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
                 )
                 .unwrap_or_else(|e| panic!("seed={seed} step={step}: crash recovery failed: {e}"));
                 report.crashes_survived += 1;
-                if step < AUDIT_ALWAYS || report.crashes_survived % 20 == 0 {
+                if step < AUDIT_ALWAYS || report.crashes_survived.is_multiple_of(20) {
                     audit(&store, &format!("seed={seed} step={step}: post-crash"));
                 }
 
