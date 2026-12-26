@@ -331,16 +331,7 @@ impl PageCache {
 
         // Cache miss: read from StorageIo outside any lock!
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let mut buf = [0u8; PAGE_SIZE];
-        let offset = page_id * PAGE_SIZE as u64;
-        let n = io.read_at(offset, &mut buf)?;
-        if n < PAGE_SIZE {
-            return Err(crate::error::StoreError::CorruptPage {
-                page_id,
-                reason: format!("short read ({n} < {PAGE_SIZE})"),
-            });
-        }
-        let page = Arc::new(Page::from_bytes(page_id, buf)?);
+        let page = Self::read(io, page_id)?;
 
         let mut shard = shard_lock.write();
         if let Some(existing) = shard.pages.get(&page_id) {
@@ -358,10 +349,30 @@ impl PageCache {
         Ok(page)
     }
 
-    /// The page if it is in memory, without counting as a use of it.
-    pub(crate) fn peek(&self, page_id: PageId) -> Option<Arc<Page>> {
-        let shard = self.shard(page_id).read();
-        shard.pages.get(&page_id).map(|e| Arc::clone(&e.page))
+    fn read(io: &dyn StorageIo, page_id: PageId) -> Result<Arc<Page>> {
+        let mut buf = [0u8; PAGE_SIZE];
+        let offset = page_id * PAGE_SIZE as u64;
+        let n = io.read_at(offset, &mut buf)?;
+        if n < PAGE_SIZE {
+            return Err(crate::error::StoreError::CorruptPage {
+                page_id,
+                reason: format!("short read ({n} < {PAGE_SIZE})"),
+            });
+        }
+        Ok(Arc::new(Page::from_bytes(page_id, buf)?))
+    }
+
+    /// For going through lots of pages without pushing out those that queries need.
+    pub(crate) fn get_without_caching(
+        &self,
+        io: &dyn StorageIo,
+        page_id: PageId,
+    ) -> Result<Arc<Page>> {
+        let cached = {
+            let shard = self.shard(page_id).read();
+            shard.pages.get(&page_id).map(|e| Arc::clone(&e.page))
+        };
+        cached.map_or_else(|| Self::read(io, page_id), Ok)
     }
 
     /// Fast 16-byte Merkle-lite subtree hash lookup without cloning `Arc<Page>` on cache hit!

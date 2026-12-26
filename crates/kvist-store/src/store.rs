@@ -20,7 +20,7 @@ use crate::cache::{FxHashMap, PageCache};
 use crate::dag::{BranchInfo, CommitId, CommitNode, DagState, MergeStrategy, SnapshotInfo};
 use crate::error::{Result, StoreError};
 use crate::flush::Flusher;
-use crate::gc::{GcState, PageReader, PageRefs, Prune, Pruned};
+use crate::gc::{GcState, PageRefs, Pages, Prune, Pruned};
 use crate::io::{Clock, DirLock, OsFileIo, StorageIo, SystemClock, sync_dir};
 use crate::locks::{AdvisoryKey, LockKey, LockTable, RowLockFuture, RowLockGuard};
 use crate::page::{PAGE_SIZE, Page, PageId, PageKind};
@@ -900,13 +900,16 @@ impl StoreShared {
     /// candidates.
     fn collect_garbage(&self, prune: Prune) -> Result<VacuumReport> {
         let mut gc = self.gc_lock.write();
+        // If anything goes wrong, the next GC looks at everything.
+        let known_refs = gc.refs.take();
 
-        let (known_refs, kept, dropped, not_in_trees, end, next_commit) = {
+        let (kept, dropped, not_in_trees, end, next_commit) = {
             let mut ws = self.write_state.lock();
             self.check_writable()?;
             let mut dag = self.dag.write();
             let dropped = self.prune_commits(&mut gc, ws.wal.current_lsn(), &mut dag, prune);
-            if dropped.is_empty() && gc.refs.is_some() {
+            if dropped.is_empty() && known_refs.is_some() {
+                gc.refs = known_refs;
                 drop(dag);
                 let report = VacuumReport {
                     commits_removed: 0,
@@ -925,8 +928,6 @@ impl StoreShared {
             let lists = [&ws.free_pages, &ws.freed_meta, &ws.old_meta, &ws.meta_pages];
             let not_in_trees: Vec<PageId> = lists.into_iter().flatten().copied().collect();
             (
-                // If anything fails from here on, the next GC looks at everything.
-                gc.refs.take(),
                 roots(&dag),
                 dropped,
                 not_in_trees,
@@ -935,17 +936,15 @@ impl StoreShared {
             )
         };
 
-        // From here on, everything we need to read is on disk, and does not change there.
-        {
-            let _file = self.writeback.pause()?;
-            self.poison_on_err(self.cache.flush_dirty(&*self.data_io))?;
-        }
-        let pages = PageReader::new(&*self.data_io, &self.cache);
+        let pages = Pages {
+            io: &*self.data_io,
+            cache: &self.cache,
+        };
         let refs =
-            known_refs.and_then(|refs| refs.update(&pages, gc.counted_until, &kept, &dropped, end));
+            known_refs.and_then(|refs| refs.update(pages, gc.counted_until, &kept, &dropped, end));
         let refs = match refs {
             Some(refs) => refs,
-            None => PageRefs::of_all(&pages, &kept, end)?,
+            None => PageRefs::of_all(pages, &kept, end)?,
         };
         let mut is_candidate = vec![true; end as usize];
         for pid in not_in_trees {

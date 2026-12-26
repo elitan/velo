@@ -1,18 +1,22 @@
 //! Vacuum only looks at what changed since the last one, and still finds every unused page.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
 use kvist_store::{
     KvistStore, MergeStrategy, PAGE_SIZE, PageAudit, SimClock, SimIo, StorageIo, StoreConfig,
-    WriteBatch,
+    StoreError, SystemClock, WriteBatch,
 };
+use rand::prelude::*;
+use rand::rngs::StdRng;
 
 /// Counts how often the data file is used.
 #[derive(Default)]
 struct CountingIo {
     disk: SimIo,
+    /// The page that cannot be read, if any.
+    bad_page: AtomicU64,
     reads: AtomicU64,
     writes: AtomicU64,
 }
@@ -20,6 +24,11 @@ struct CountingIo {
 impl StorageIo for CountingIo {
     fn read_at(&self, o: u64, b: &mut [u8]) -> kvist_store::Result<usize> {
         self.reads.fetch_add(1, SeqCst);
+        let pages = o / PAGE_SIZE as u64..(o + b.len() as u64).div_ceil(PAGE_SIZE as u64);
+        let bad = self.bad_page.load(SeqCst);
+        if bad > 0 && pages.contains(&bad) {
+            return Err(std::io::Error::other("bad sector").into());
+        }
         self.disk.read_at(o, b)
     }
     fn write_at(&self, o: u64, b: &[u8]) -> kvist_store::Result<()> {
@@ -411,4 +420,134 @@ fn a_vacuum_with_nothing_to_free_makes_commits_durable() {
     disks.wal.drop_unsynced();
     drop(store);
     assert_eq!(disks.open().stats().commits, 12);
+}
+
+#[test]
+fn unreadable_pages_only_matter_while_they_are_used() {
+    let mut failed = 0;
+    for seed in 0..8 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let disks = Disks::new(Some(Duration::from_millis(50)));
+        let store = disks.open();
+        load(&store);
+        for round in 0..12 {
+            let ctx = format!("seed={seed} round={round}");
+            for _ in 0..rng.random_range(1..60) {
+                disks.clock.advance(1);
+                let mut wb = WriteBatch::new("main");
+                for _ in 0..rng.random_range(1..20) {
+                    wb.put(format!("{:05}", rng.random_range(0..3_000)), vec![1; 300]);
+                }
+                store.commit(wb).unwrap();
+            }
+            store.checkpoint().unwrap();
+            let bad = rng.random_range(3..store.stats().next_page_id);
+            disks.data.bad_page.store(bad, SeqCst);
+            let first = store.vacuum();
+            disks.data.bad_page.store(0, SeqCst);
+            failed += u32::from(first.is_err());
+            // Whatever the one before has missed.
+            store.vacuum().unwrap();
+            exact_audit(&store, &ctx);
+        }
+    }
+    assert!(failed > 0);
+
+    let disks = Disks::new(None);
+    let store = disks.open();
+    load(&store);
+    store.create_branch("dev", "main").unwrap();
+    disks.commits(&store, "dev", 1_500);
+    let unused = store.stats().next_page_id - 10;
+    disks.commits(&store, "main", 1_000);
+    store.checkpoint().unwrap();
+    store.delete_branch("dev").unwrap();
+    disks.data.bad_page.store(unused, SeqCst);
+    assert!(store.gc_pages(true).unwrap() > 1_500);
+}
+
+/// Commits that are made while GC runs are not part of what it has counted.
+#[test]
+fn vacuums_run_while_branches_come_and_go() {
+    const KEYS: u32 = 1_000;
+    let value = |key: u32, times: usize| format!("{key:05}").repeat(times);
+    for retention_ms in [0, 30] {
+        let config = StoreConfig {
+            cache_pages: 64,
+            sync_wal_on_commit: false,
+            auto_checkpoint_wal_bytes: 200_000,
+            history_retention: Some(Duration::from_millis(retention_ms)),
+        };
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let store = KvistStore::open_with_io(data, wal, Arc::new(SystemClock), config).unwrap();
+        let mut wb = WriteBatch::new("main");
+        for key in 0..KEYS {
+            wb.put(format!("{key:05}"), value(key, 30));
+        }
+        store.commit(wb).unwrap();
+
+        let stop = AtomicBool::new(false);
+        /// Also if there is a panic, or the others would never end.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst);
+            }
+        }
+        std::thread::scope(|scope| {
+            for t in 0..3u64 {
+                let (store, stop) = (&store, &stop);
+                scope.spawn(move || {
+                    let _stop = Stop(stop);
+                    let mut rng = StdRng::seed_from_u64(t);
+                    let mine = format!("t{t}");
+                    while !stop.load(SeqCst) {
+                        match store.create_branch(&mine, "main") {
+                            Ok(_) | Err(StoreError::BranchAlreadyExists(_)) => {}
+                            // The head has moved on, and a vacuum dropped it.
+                            Err(StoreError::CommitNotFound(_)) => continue,
+                            Err(e) => panic!("{e}"),
+                        }
+                        for _ in 0..rng.random_range(1..40) {
+                            let on = if rng.random_bool(0.3) { "main" } else { &mine };
+                            let mut wb = WriteBatch::new(on);
+                            for _ in 0..rng.random_range(1..6) {
+                                let key = rng.random_range(0..KEYS);
+                                let times = if rng.random_bool(0.05) { 2_000 } else { 30 };
+                                wb.put(format!("{key:05}"), value(key, times));
+                            }
+                            store.commit(wb).unwrap();
+                        }
+                        let snapshot = store.read_branch(&mine).unwrap();
+                        if rng.random_bool(0.7) {
+                            store.delete_branch(&mine).unwrap();
+                        }
+                        let rows = snapshot.range(None, None).unwrap();
+                        assert_eq!(rows.len(), KEYS as usize);
+                        for (key, value) in rows {
+                            assert!(value.chunks(5).all(|part| part == key), "{key:?}");
+                        }
+                    }
+                });
+            }
+            let _stop = Stop(&stop);
+            let end = std::time::Instant::now() + Duration::from_secs(3);
+            for i in 0.. {
+                if std::time::Instant::now() > end || stop.load(SeqCst) {
+                    break;
+                }
+                match i % 5 {
+                    0 => assert!(store.gc_pages(true).is_ok()),
+                    1 => assert!(store.gc_pages(false).is_ok()),
+                    _ => assert!(store.vacuum().is_ok()),
+                }
+                if i % 3 == 0 {
+                    assert_eq!(store.audit().unwrap().leaked, []);
+                }
+            }
+        });
+        store.gc_pages(true).unwrap();
+        store.vacuum().unwrap();
+        exact_audit(&store, "at the end");
+    }
 }
