@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -382,12 +383,13 @@ fn subqueries_that_never_read_the_outer_row_run_once() {
     let mut s = sess(&store());
     run(
         &mut s,
-        "CREATE TABLE u (id INT PRIMARY KEY, n INT);
-         CREATE TABLE p (id INT PRIMARY KEY, user_id INT, kind INT, deleted BOOL);
+        "CREATE TABLE u (id INT PRIMARY KEY, n INT, kind INT);
+         CREATE TABLE p (id INT PRIMARY KEY, user_id INT, kind INT, deleted BOOL, team INT);
          CREATE INDEX p_kind ON p (kind);
+         CREATE INDEX p_team ON p (team);
          CREATE TABLE none (id INT PRIMARY KEY, user_id INT);
-         INSERT INTO u SELECT g, g FROM generate_series(1, 1000) g;
-         INSERT INTO p SELECT g, g, 7, false FROM generate_series(1, 5000) g;",
+         INSERT INTO u SELECT g, g, 7 FROM generate_series(1, 1000) g;
+         INSERT INTO p SELECT g, g, 7, false, g % 200 FROM generate_series(1, 5000) g;",
     );
     for (sql, want) in [
         (
@@ -409,6 +411,25 @@ fn subqueries_that_never_read_the_outer_row_run_once() {
         // An index gives the rows, but not by the outer value.
         (
             "EXISTS (SELECT 1 FROM p WHERE p.kind = 7 AND p.deleted AND p.user_id = u.id)",
+            "0",
+        ),
+        // An index gives many rows by the outer value, and none of them pass.
+        (
+            "EXISTS (SELECT 1 FROM p WHERE p.deleted AND p.kind = u.kind)",
+            "0",
+        ),
+        // A search for the first row applies the whole WHERE clause itself.
+        (
+            "(SELECT p.id FROM p WHERE p.deleted AND p.user_id = u.id LIMIT 1) IS NULL",
+            "1000",
+        ),
+        (
+            "(SELECT p.id FROM p WHERE p.deleted AND p.kind = u.kind ORDER BY p.id DESC LIMIT 1) = 1",
+            "0",
+        ),
+        // An index gives few rows for each outer value, but there are many of those.
+        (
+            "EXISTS (SELECT 1 FROM p WHERE p.deleted AND p.team = u.id % 200)",
             "0",
         ),
         // The empty table is first, so the other one is what is read for nothing.
@@ -438,6 +459,268 @@ fn subqueries_that_never_read_the_outer_row_run_once() {
         let scans = scans(&mut s, &sql);
         assert!(scans < 100, "{sql}: {scans} scans");
     }
+}
+
+/// What other sessions do must not change how often a subquery runs.
+#[test]
+fn volatile_functions_of_other_sessions_do_not_matter() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE u (id INT PRIMARY KEY);
+         CREATE TABLE p (id INT PRIMARY KEY, user_id INT, deleted BOOL);
+         INSERT INTO u SELECT g FROM generate_series(1, 1000) g;
+         INSERT INTO p SELECT g, g, false FROM generate_series(1, 5000) g;",
+    );
+    let stop = AtomicBool::new(false);
+    let scans = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut other = sess(&store());
+            while !stop.load(Ordering::Relaxed) {
+                run(
+                    &mut other,
+                    "SELECT count(random()) FROM generate_series(1, 1000)",
+                );
+            }
+        });
+        let sql = "SELECT count(*) FROM u WHERE EXISTS
+                       (SELECT 1 FROM p WHERE p.deleted AND p.user_id = u.id)";
+        let scans = scans(&mut s, sql);
+        stop.store(true, Ordering::Relaxed);
+        scans
+    });
+    assert!(scans < 100, "{scans} scans");
+}
+
+/// Looking up rows by the outer value may cost more than one scan that needs no such value. That
+/// scan also gets to rows that fail, which must not matter.
+#[test]
+fn a_scan_instead_of_an_index_does_not_change_the_answer() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE u (id INT PRIMARY KEY, kind INT);
+         CREATE TABLE p (id INT PRIMARY KEY, kind INT, n INT, deleted BOOL);
+         CREATE INDEX ON p (kind);
+         INSERT INTO u SELECT g, g % 2 FROM generate_series(1, 20) g;
+         INSERT INTO p SELECT g, g % 2, 1, false FROM generate_series(1, 600) g;
+         INSERT INTO p VALUES (601, 5, 0, false);
+         INSERT INTO u VALUES (21, 5), (22, 6);",
+    );
+    let sql = "SELECT count(*) FROM u WHERE EXISTS
+                   (SELECT 1 FROM p WHERE 1 / p.n = 2 AND p.kind = u.kind) AND id < 21";
+    assert_eq!(q(&mut s, sql), "0");
+    // One row passes, but only for one of the last outer rows.
+    run(
+        &mut s,
+        "UPDATE p SET n = 1; UPDATE p SET deleted = true WHERE id = 601",
+    );
+    let sql = "SELECT string_agg(id::text, ',' ORDER BY id) FROM u WHERE EXISTS
+                   (SELECT 1 FROM p WHERE p.deleted AND p.kind = u.kind)";
+    assert_eq!(q(&mut s, sql), "21");
+}
+
+/// A search that ends at a LIMIT applies WHERE before anything can see that it reads outer values.
+#[test]
+fn searches_with_a_limit_depend_on_the_outer_row() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE u (id INT PRIMARY KEY, cat INT);
+         CREATE TABLE d (id INT PRIMARY KEY, cat INT, n INT, hot BOOL);
+         CREATE INDEX ON d (n);
+         INSERT INTO u VALUES (1, 9), (2, 1), (3, NULL), (4, 2), (5, 1);
+         INSERT INTO d SELECT g, g % 3, 1000 - g, g % 10 = 0 FROM generate_series(1, 600) g;",
+    );
+    for (rest, want) in [
+        ("d.cat = u.cat LIMIT 1", "1|NULL;2|1;3|NULL;4|2;5|1"),
+        (
+            "d.cat = u.cat ORDER BY d.id DESC LIMIT 1",
+            "1|NULL;2|598;3|NULL;4|599;5|598",
+        ),
+        (
+            "d.hot AND d.cat = u.cat ORDER BY d.id LIMIT 1",
+            "1|NULL;2|10;3|NULL;4|20;5|10",
+        ),
+        (
+            "d.hot AND d.cat = u.cat ORDER BY d.n LIMIT 1",
+            "1|NULL;2|580;3|NULL;4|590;5|580",
+        ),
+        // The first row passes without the outer value, but not for every order of the rows.
+        (
+            "(d.id = 5 OR d.cat = u.cat) ORDER BY d.id LIMIT 1",
+            "1|5;2|1;3|5;4|2;5|1",
+        ),
+        (
+            "d.id > 600 - u.id ORDER BY d.id LIMIT 1",
+            "1|600;2|599;3|598;4|597;5|596",
+        ),
+    ] {
+        for begin in ["", "BEGIN", "BEGIN ISOLATION LEVEL SERIALIZABLE"] {
+            run(&mut s, begin);
+            let sql = format!("SELECT u.id, (SELECT d.id FROM d WHERE {rest}) FROM u ORDER BY 1");
+            assert_eq!(q(&mut s, &sql), want, "{begin}: {rest}");
+            run(&mut s, "ROLLBACK");
+        }
+    }
+}
+
+/// The plan of a vector search does not say that its rows also depend on other conditions.
+#[test]
+fn vector_searches_depend_on_the_outer_row() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE users (id INT PRIMARY KEY, cat INT);
+         CREATE TABLE docs (id INT PRIMARY KEY, cat INT, hot BOOL, v VECTOR(2));
+         CREATE INDEX ON docs (cat);
+         CREATE INDEX ON docs USING hnsw (v vector_l2_ops);
+         INSERT INTO users VALUES (1, 9), (2, 1), (3, 2), (4, NULL);
+         INSERT INTO docs SELECT g, g % 3, g % 50 = 0, ('[' || g || ',0]')::vector
+           FROM generate_series(1, 600) g;",
+    );
+    for (sql, want) in [
+        (
+            "SELECT u.id, (SELECT d.id FROM docs d WHERE d.cat = u.cat ORDER BY d.v <-> '[1,0]' LIMIT 1)
+             FROM users u ORDER BY 1",
+            "1|NULL;2|1;3|2;4|NULL",
+        ),
+        // The rows found first are hot, so they pass without the outer value.
+        (
+            "SELECT u.id, (SELECT d.id FROM docs d WHERE d.hot OR d.cat = u.cat
+                           ORDER BY d.v <-> '[50,0]' LIMIT 1)
+             FROM users u ORDER BY 1",
+            "1|50;2|50;3|50;4|50",
+        ),
+        (
+            "SELECT u.id, (SELECT d.id FROM docs d WHERE d.hot OR d.cat = u.cat
+                           ORDER BY d.v <-> '[48.6,0]' LIMIT 1)
+             FROM users u ORDER BY 1",
+            "1|50;2|49;3|50;4|50",
+        ),
+    ] {
+        assert_eq!(q(&mut s, sql), want, "{sql}");
+    }
+}
+
+/// Indexes must not change what correlated subqueries return, whichever way they are used. The
+/// first outer rows find nothing, which is where a result may be kept by mistake.
+#[test]
+fn indexes_do_not_change_correlated_subqueries() {
+    let data = "CREATE TABLE u (id INT PRIMARY KEY, cat INT, n INT, ref INT, v VECTOR(2), tag JSONB, w TEXT);
+         CREATE TABLE d (id INT PRIMARY KEY, cat INT, n INT, hot BOOL, v VECTOR(2), tags JSONB,
+                         body TEXT, tsv TSVECTOR);
+         INSERT INTO u VALUES
+           (1, 99, 999, -1, '[900,1]', '{\"k\": 99}', 'nothing'), (2, NULL, NULL, NULL, NULL, NULL, NULL),
+           (3, 1, 10, 7, '[3,1]', '{\"k\": 1}', 'red'), (4, 2, 3, 8, '[40,1]', '{\"k\": 2}', 'blue'),
+           (5, 1, 0, 9, '[150,1]', '{\"k\": 0}', 'red'), (6, 0, 17, 300, '[77,1]', '{}', 'green');
+         INSERT INTO d SELECT g, g % 2, g * 7 % 20, g % 40 = 0, ('[' || g || ',0]')::vector,
+             jsonb_build_object('k', g % 4), w, to_tsvector('simple', w)
+           FROM (SELECT g, CASE g % 3 WHEN 0 THEN 'red' WHEN 1 THEN 'blue' ELSE 'red green' END AS w
+                 FROM generate_series(1, 300) g) x;
+         INSERT INTO d VALUES (301, NULL, NULL, NULL, NULL, NULL, NULL, NULL);";
+    let mut plain = sess(&store());
+    let mut indexed = sess(&store());
+    run(&mut plain, data);
+    run(&mut indexed, data);
+    run(
+        &mut indexed,
+        "CREATE INDEX ON d (cat, n); CREATE INDEX ON d (cat); CREATE INDEX ON d (n);
+         CREATE INDEX ON d USING hnsw (v vector_l2_ops);
+         CREATE INDEX ON d USING gin (tags); CREATE INDEX ON d USING gin (tsv);
+         CREATE INDEX ON d USING bm25 (body);",
+    );
+    let conditions = [
+        "d.cat = u.cat",
+        "d.cat = 1",
+        "d.cat IN (1, 3)",
+        "d.cat = u.cat AND d.n = u.n",
+        "(d.cat = u.cat OR d.cat = 4)",
+        "(d.hot OR d.cat = u.cat)",
+        "(d.n = 3 OR d.cat = u.cat)",
+        "d.cat = ANY (ARRAY[u.cat, 2])",
+        "d.n > u.n",
+        "d.n BETWEEN u.n AND 12",
+        "d.n < 5",
+        "d.id = u.ref",
+        "d.id > u.ref",
+        "d.id <= 20",
+        "d.hot",
+        "NOT d.hot",
+        "d.hot IS NULL",
+        "false",
+        "d.tags @> u.tag",
+        "d.tags @> '{\"k\": 1}'",
+        "d.tsv @@ to_tsquery('simple', u.w)",
+        "d.tsv @@ to_tsquery('simple', 'red')",
+        "u.cat = 1",
+        "u.id > 3",
+        "d.id < 15 AND EXISTS (SELECT 1 FROM d e WHERE e.id = d.id + 1 AND e.cat = u.cat)",
+        "d.n IN (SELECT e.n FROM d e WHERE e.cat = u.cat AND e.hot)",
+    ];
+    // With a last key, so that the answer does not depend on the order of the rows.
+    let orders = [
+        "d.v <-> '[1,0]', d.id",
+        "d.v <-> '[120,0]', d.id",
+        "d.v <-> u.v, d.id",
+        "bm25_score(d.body, 'green') DESC, d.id",
+        "d.n, d.id",
+        "d.n DESC NULLS LAST, d.id",
+        "d.id",
+        "d.id, d.ctid",
+    ];
+    // Not `rand`, so that a failure can be repeated.
+    let mut seed = 7_u64;
+    let mut pick = |n: usize| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n
+    };
+    let mut wrong = Vec::new();
+    for i in 0..400 {
+        if i == 150 {
+            // From here on, some rows are only in the transaction.
+            for s in [&mut plain, &mut indexed] {
+                run(
+                    s,
+                    "BEGIN;
+                     INSERT INTO d SELECT id + 400, 2, n, true, v, '{\"k\": 1}', 'green', 'green'::tsvector
+                       FROM d WHERE id % 9 = 0;
+                     UPDATE d SET cat = 4, n = n + 1, v = '[2,2]', tags = '{\"k\": 2}' WHERE id % 11 = 0;
+                     UPDATE d SET body = 'blue', tsv = 'blue'::tsvector WHERE id % 13 = 0;
+                     DELETE FROM d WHERE id % 7 = 0;
+                     UPDATE u SET cat = 2, ref = 409 WHERE id = 6",
+                );
+            }
+        }
+        let mut filter = conditions[pick(conditions.len())].to_string();
+        for _ in 0..pick(3) {
+            filter = format!("{filter} AND {}", conditions[pick(conditions.len())]);
+        }
+        let order = orders[pick(orders.len())];
+        let limit = [1, 1, 2, 10][pick(4)];
+        let list = format!("SELECT d.id FROM d WHERE {filter} ORDER BY {order} LIMIT {limit}");
+        let sub = match pick(7) {
+            0 => format!("EXISTS (SELECT 1 FROM d WHERE {filter})"),
+            1 => format!("(SELECT count(*) FROM d WHERE {filter})"),
+            2 => format!("(SELECT max(d.id) FROM d JOIN d e ON e.id = d.id WHERE {filter})"),
+            3 => format!("u.ref IN ({list})"),
+            4 => format!("3 <> ALL ({list})"),
+            _ => format!("ARRAY({list})"),
+        };
+        let sql = match i % 3 {
+            0 => format!("SELECT u.id FROM u WHERE ({sub})::text > 'f' ORDER BY 1"),
+            _ => format!("SELECT u.id, {sub} FROM u ORDER BY 1"),
+        };
+        let (want, got) = (answer(&mut plain, &sql), answer(&mut indexed, &sql));
+        if want != got || want.starts_with("error") {
+            wrong.push(format!("{sql}\n  plain   {want}\n  indexed {got}"));
+        }
+    }
+    let n = wrong.len();
+    wrong.truncate(10);
+    assert!(wrong.is_empty(), "{n} differ:\n{}", wrong.join("\n"));
 }
 
 /// A result may only be kept if no value from outside went into it, by any way.

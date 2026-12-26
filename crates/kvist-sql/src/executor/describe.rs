@@ -337,7 +337,8 @@ impl<'a> Describer<'a> {
         let subquery = |q: &Query, env: &TypeEnv<'_>| self.query_types_in(q, env);
         let env = self.env(left, parent, &subquery);
         if let Some((from, joins)) = tf.as_joins() {
-            return self.from(from, joins, Some(&env));
+            // `ON` in the parentheses does not see the tables before them.
+            return self.from(from, joins, parent);
         }
         match tf {
             TableFactor::Table {
@@ -454,6 +455,10 @@ impl<'a> Describer<'a> {
         if let Some(columns) = self.session.virtual_columns.borrow().get(&key) {
             self.unsure();
             return columns.clone();
+        }
+        if self.depth >= MAX_VIEW_DEPTH {
+            // Running the query fails here too.
+            return self.unsure();
         }
         let view_key = (key.0.clone(), key.1.clone(), self.depth);
         if let Some(columns) = self.views.borrow().get(&view_key) {
@@ -914,7 +919,7 @@ impl Describer<'_> {
             let env = self.env(&left, parent, &subquery);
             let tf = from.get(i).unwrap_or_else(|| &joins[i - from.len()].right);
             if let Some((from, joins)) = tf.as_joins() {
-                self.visit_from(from, joins, Some(&env));
+                self.visit_from(from, joins, parent);
                 continue;
             }
             match tf {

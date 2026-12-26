@@ -12,12 +12,58 @@ pub(super) struct Subquery {
     /// It read the row it was run for. Then it does so for every row: up to there, all runs are
     /// the same.
     reads_row: bool,
+    /// A value of that row chose what to read from an index.
+    chooses_rows: bool,
+    /// Rows that came from indexes for nothing: no run needed an outer value to reject them all.
+    wasted: u64,
+    /// This is so many that the next run should scan. If that needs no outer value, its result is
+    /// the same for every row.
+    scan_next: bool,
     /// Kept if it is the same for every row.
     result: Option<Arc<QueryResult>>,
     /// The `kinds` of all values in the first column of `result`.
     kinds: Option<u16>,
     /// `result` as the list of `IN`, with keys that are floats or not.
     lists: [Option<Arc<InList>>; 2],
+}
+
+/// How to run a subquery that has no result to reuse.
+struct State {
+    ignores_row: bool,
+    reads_row: bool,
+    chooses_rows: bool,
+    /// Without using outer values to find rows in indexes.
+    scans: bool,
+    wasted: u64,
+}
+
+impl Subquery {
+    fn state(&self) -> (State, Option<Arc<QueryResult>>) {
+        let state = State {
+            ignores_row: self.needs.as_ref().is_some_and(|n| !n.outer_row),
+            reads_row: self.reads_row,
+            chooses_rows: self.chooses_rows,
+            scans: self.scan_next,
+            wasted: self.wasted,
+        };
+        (state, self.result.clone())
+    }
+}
+
+/// Fewer rows from indexes do not matter.
+const MANY_INDEX_ROWS: u64 = 100;
+/// Reading a row from an index costs about as much as scanning this many.
+const SCANNED_PER_INDEX_ROW: u64 = 10;
+
+/// How a subquery uses indexes to find rows by outer values.
+#[derive(Clone, Copy, Default)]
+pub(super) struct IndexUse {
+    /// It does not, for tables inside of this many outer rows.
+    pub off_at: Option<usize>,
+    /// How many rows that gave in the runs that did not need them, and in this one.
+    rows: u64,
+    /// How many rows the tables have, once `rows` are many.
+    table_rows: u64,
 }
 
 /// The hashed list of `x IN (SELECT ...)`.
@@ -52,6 +98,24 @@ impl InList {
 }
 
 impl Session {
+    /// Remember that an index gave `rows` rows of a table for an outer value.
+    pub(super) fn count_index_rows(
+        &self,
+        view: &dyn KvView,
+        table: u32,
+        rows: usize,
+    ) -> SqlResult<()> {
+        let mut index_use = self.index_use.get();
+        index_use.rows += rows as u64;
+        if rows > 0 && index_use.rows > MANY_INDEX_ROWS {
+            let start = row_prefix(table);
+            let end = next_prefix(&start);
+            index_use.table_rows += view.kv_rough_size(Some(&start), end.as_deref())?;
+        }
+        self.index_use.set(index_use);
+        Ok(())
+    }
+
     /// Rows of the surrounding queries.
     pub(super) fn outer(&self) -> Arc<Vec<OuterRow>> {
         Arc::clone(&self.outer_scope.borrow())
@@ -75,8 +139,35 @@ impl Session {
             if copy.was_read.get() {
                 row.was_read.set();
             }
+            if copy.chose_rows.get() {
+                row.chose_rows.set();
+            }
         }
         (res, stack)
+    }
+
+    /// What earlier runs of a subquery told, or without any, its names.
+    fn subquery_state(
+        &self,
+        sq: &Query,
+        ctes: &CteMap,
+    ) -> SqlResult<(State, Option<Arc<QueryResult>>)> {
+        if let Some(known) = self.subqueries.borrow().get(&sq.id) {
+            return Ok(known.state());
+        }
+        let new = Subquery {
+            needs: self.query_needs(sq, ctes)?,
+            reads_row: false,
+            chooses_rows: false,
+            wasted: 0,
+            scan_next: false,
+            result: None,
+            kinds: None,
+            lists: Default::default(),
+        };
+        let state = new.state();
+        self.subqueries.borrow_mut().insert(sq.id, new);
+        Ok(state)
     }
 
     /// Run a subquery used in an expression, once per statement if it ignores the outer row.
@@ -86,56 +177,75 @@ impl Session {
         env: &RowEnv<'_>,
         ctes: &CteMap,
     ) -> SqlResult<Arc<QueryResult>> {
-        let known = (self.subqueries.borrow().get(&sq.id)).map(|s| {
-            let ignores_row = s.needs.as_ref().is_some_and(|n| !n.outer_row);
-            (ignores_row, s.reads_row, s.result.clone())
-        });
-        let (ignores_row, reads_row) = match known {
-            Some((_, _, Some(qr))) => return Ok(qr),
-            Some((ignores_row, reads_row, None)) => (ignores_row, reads_row),
-            None => {
-                let needs = self.query_needs(sq, ctes)?;
-                let ignores_row = needs.as_ref().is_some_and(|n| !n.outer_row);
-                let new = Subquery {
-                    needs,
-                    reads_row: false,
-                    result: None,
-                    kinds: None,
-                    lists: Default::default(),
-                };
-                self.subqueries.borrow_mut().insert(sq.id, new);
-                (ignores_row, false)
-            }
+        let state = match self.subquery_state(sq, ctes)? {
+            (_, Some(qr)) => return Ok(qr),
+            (state, None) => state,
         };
-        let (qr, reads_row, is_same) = if ignores_row {
+        if state.ignores_row {
             // Some fast scans only run without outer rows.
             let outer = self.outer_scope.take();
             let res = self.exec_query_with_ctes(sq, env.params, ctes);
             self.outer_scope.replace(outer);
-            (res?, false, true)
-        } else {
-            let row = OuterRow {
-                names: env.col_names.to_vec(),
-                values: env.values.to_vec(),
-                types: env.types.to_vec(),
-                was_read: WasRead::default(),
-            };
-            if reads_row {
-                row.was_read.set();
+            let qr = Arc::new(res?);
+            if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
+                entry.result = Some(Arc::clone(&qr));
             }
-            let calls = volatile_calls();
-            let (res, rows) = self.with_outer_row(env.outer, row, || {
-                self.exec_query_with_ctes(sq, env.params, ctes)
-            });
-            // It may never get to where it needs an outer row, for example because WHERE left out
-            // all rows before. Then the next run is the same.
-            let is_same = !rows.iter().any(|r| r.was_read.get()) && calls == volatile_calls();
-            (res?, rows.last().is_some_and(|r| r.was_read.get()), is_same)
+            return Ok(qr);
+        }
+        let row = OuterRow {
+            names: env.col_names.to_vec(),
+            values: env.values.to_vec(),
+            types: env.types.to_vec(),
+            was_read: WasRead::default(),
+            chose_rows: WasRead::default(),
         };
-        let qr = Arc::new(qr);
-        if let Some(entry) = self.subqueries.borrow_mut().get_mut(&sq.id) {
-            entry.reads_row = reads_row;
-            entry.result = is_same.then(|| Arc::clone(&qr));
+        if state.reads_row {
+            row.was_read.set();
+        }
+        if state.chooses_rows && !state.scans {
+            row.chose_rows.set();
+        }
+        let calls = volatile_calls();
+        let before = self.index_use.replace(IndexUse {
+            off_at: state.scans.then_some(env.outer.len() + 1),
+            rows: state.wasted,
+            table_rows: 0,
+        });
+        let (res, rows) = self.with_outer_row(env.outer, row, || {
+            self.exec_query_with_ctes(sq, env.params, ctes)
+        });
+        let index_use = self.index_use.replace(before);
+        // It may never get to where it needs an outer row, for example because WHERE left out all
+        // rows before. Then the next run is the same.
+        let is_pure = calls == volatile_calls();
+        let was_read = rows.iter().any(|r| r.was_read.get());
+        let chose_rows = rows.iter().any(|r| r.chose_rows.get());
+        let mut subqueries = self.subqueries.borrow_mut();
+        let entry = subqueries.get_mut(&sq.id);
+        if state.scans && res.is_err() {
+            // The index may leave out the rows that this fails for.
+            if let Some(entry) = entry {
+                entry.scan_next = false;
+                entry.reads_row = true;
+            }
+            drop(subqueries);
+            return self.exec_subquery(sq, env, ctes);
+        }
+        let qr = Arc::new(res?);
+        if let Some(entry) = entry {
+            let innermost = rows.last();
+            // Do not scan twice.
+            entry.reads_row = state.scans || innermost.is_some_and(|r| r.was_read.get());
+            entry.chooses_rows = innermost.is_some_and(|r| r.chose_rows.get());
+            entry.result = (is_pure && !was_read && !chose_rows).then(|| Arc::clone(&qr));
+            if is_pure && !was_read {
+                entry.wasted = index_use.rows;
+            }
+            entry.scan_next = !entry.reads_row
+                && is_pure
+                && !was_read
+                && index_use.table_rows > 0
+                && entry.wasted * SCANNED_PER_INDEX_ROW >= index_use.table_rows;
         }
         Ok(qr)
     }

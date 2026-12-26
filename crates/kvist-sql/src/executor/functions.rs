@@ -1872,12 +1872,14 @@ impl Session {
         let outer = self.outer_scope.take();
         let types = self.param_types.replace(params.types.clone());
         let subqueries = self.subqueries.take();
+        let index_use = self.index_use.take();
         let (needs_ctid, where_done) = (self.needs_ctid.get(), self.where_done.take());
         let ctid_use = self.set_ctid_use(CtidUse::default());
         let result = f();
         self.outer_scope.replace(outer);
         self.param_types.replace(types);
         self.subqueries.replace(subqueries);
+        self.index_use.set(index_use);
         self.set_ctid_use(ctid_use);
         self.needs_ctid.set(needs_ctid);
         self.where_done.set(where_done);
@@ -1943,6 +1945,7 @@ impl Session {
     fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
         self.outer_scope.take();
         self.subqueries.get_mut().clear();
+        self.index_use.take();
         self.set_ctid_use(CtidUse::default());
         // Earlier statements of the function could have changed them.
         let _trgm_guard = trgm::use_session(
@@ -2039,6 +2042,7 @@ impl Session {
             view_depth: self.view_depth.clone(),
             enums_of_views: RefCell::default(),
             subqueries: RefCell::default(),
+            index_use: Cell::default(),
             pending_locks: RefCell::default(),
             needs_ctid: Cell::new(false),
             ctid_use: RefCell::default(),

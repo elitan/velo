@@ -103,7 +103,7 @@ pub(crate) use select::{
 };
 pub(crate) use sequences::for_each_sequence_name;
 use sequences::{UsedSequences, is_sequence_function, save_sequence, sequence_columns};
-use subquery::Subquery;
+use subquery::{IndexUse, Subquery};
 
 /// Results of `WITH` queries by lower-case name.
 type CteMap = HashMap<String, CteResult>;
@@ -1098,6 +1098,8 @@ pub struct Session {
     /// Those that the running search for enums has seen. Without this, views that name each other
     /// several times would take exponential time.
     enums_of_views: RefCell<Option<enums::EnumsOfViews>>,
+    /// Of the running subquery, not counting those inside of it.
+    index_use: Cell<IndexUse>,
     /// Subqueries of the running statement, with the results that do not depend on an outer row.
     subqueries: RefCell<HashMap<QueryId, Subquery>>,
     /// Rows locked by `SELECT ... FOR UPDATE` in the running statement.
@@ -1304,6 +1306,7 @@ impl Session {
             retry: Cell::new(false),
             view_depth: Cell::new(0),
             enums_of_views: RefCell::default(),
+            index_use: Cell::default(),
             subqueries: RefCell::default(),
             pending_locks: RefCell::default(),
             needs_ctid: Cell::new(false),
@@ -1785,6 +1788,7 @@ impl Session {
             self.changed_session_locks.set(false);
             self.set_ctid_use(CtidUse::default());
             self.outer_scope.take();
+            self.index_use.take();
             self.view_depth.set(0);
             *self.statement.get_mut() = StatementState::default();
             self.in_statement = true;
@@ -6424,6 +6428,7 @@ impl Session {
                 values: lrow.clone(),
                 types: left_types.to_vec(),
                 was_read: WasRead::default(),
+                chose_rows: WasRead::default(),
             };
             let (rres, _) = self.with_outer_row(&outer, row, || {
                 self.scan_table_factor(&join.right, None, None, &[], None, params, ctes)
@@ -6735,129 +6740,19 @@ impl Session {
                         .unzip();
                     return Ok((names, types, vec![self.sequence_row(&seq)?]));
                 };
-                let mut names = column_bindings(&tbl, &qual);
-                let mut types = column_types(&tbl);
-                let where_clause = match where_clause {
-                    Some(wc) => Some(self.resolve_condition(wc, "WHERE", &names, &types, ctes)?),
-                    None => None,
-                };
-                let where_clause = where_clause.as_deref();
-                // Bind outer-row column values (for correlated subqueries / LATERAL) into literals
-                // so `plan_table_scan` can use PK/secondary indexes instead of O(N*M) SeqScans.
-                let outer = self.outer();
-                let bound_rows = RefCell::new(Vec::new());
-                let bind =
-                    |e: &Expr| bind_outer_refs(e, &tbl, alias.as_deref(), &outer, &bound_rows);
-                let bound_where = where_clause.filter(|_| !outer.is_empty()).map(bind);
-                let bound_order_by: Option<Vec<OrderByExpr>> = (!outer.is_empty()).then(|| {
-                    let bind = |o: &OrderByExpr| OrderByExpr {
-                        expr: bind(&o.expr),
-                        ..o.clone()
-                    };
-                    order_by.iter().map(bind).collect()
-                });
-                let effective_where = bound_where.as_ref().or(where_clause);
-                let mut columns = used.and_then(|u| u.columns_of(&qual, &tbl));
-                let has_rowid = tbl.primary_key.is_empty();
-                let by_position = self.has_positional_ctid(&tbl, &qual);
-                let filter = effective_where.filter(|_| used.is_some() && !by_position);
-                if let Some(where_clause) = filter {
-                    let all = || Columns::new(tbl.id, vec![true; tbl.columns.len()]);
-                    columns = Some(columns.unwrap_or_else(all).with_filter(LazyFilter {
-                        where_clause,
-                        table: &tbl,
-                        names: &names,
-                        params,
-                        made: OnceLock::new(),
-                    }));
-                }
-                let columns_view = columns.map(|c| RowColumnsView::new(&scoped_view, &tbl, c));
-                let row_view: &dyn KvView = match &columns_view {
-                    Some(v) => v,
-                    None => &scoped_view,
-                };
-                let mut was_full_scan = false;
-                let own_order_by = order_by;
-                let order_by = bound_order_by.as_deref().unwrap_or(order_by);
-                let limit = limit_hint.filter(|_| !by_position);
-                let planning = Planning {
-                    view: &scoped_view,
-                    env: &RowEnv::empty(params, &self.branch),
-                    interrupt: &self.interrupt,
-                    max_lookup_cost: u64::MAX,
-                };
-                let (alias, wc) = (alias.as_deref(), effective_where);
-                let (wc, order_by) = match by_position {
-                    true => (None, &[][..]),
-                    false => (wc, order_by),
-                };
-                let base = plan_table_scan(&planning, &tbl, alias, wc, order_by, limit)?;
-                let bound_rows = bound_rows.into_inner();
-                let bound_plan = (!bound_rows.is_empty()).then(|| format!("{base:?}"));
-                let ordered = (!by_position)
-                    .then(|| plan_ordered_scan(&tbl, alias, wc, order_by, limit, &base))
-                    .flatten();
-                let tracks_reads = self.is_tracking_reads()
-                    || (self.tx.as_ref())
-                        .is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
-                let walked = match &ordered {
-                    Some(scan) if !tracks_reads || scan.other.is_none() => self
-                        .try_plan(|| ordered::run(self, scan, row_view, &tbl, alias, wc, params))?,
-                    _ => None,
-                };
-                self.where_done.set(walked.is_some());
-                let mut scanned = match walked {
-                    Some((rows, full_scan)) => {
-                        was_full_scan = full_scan;
-                        rows
-                    }
-                    None => run_table_scan(
-                        base,
-                        row_view,
-                        &tbl,
-                        alias,
-                        wc,
-                        order_by,
-                        params,
-                        &self.branch,
-                        &self.interrupt,
-                        &mut was_full_scan,
-                    )?,
-                };
-                if ordered.is_some_and(|scan| scan.sorted) {
-                    // Rows that tie in `ORDER BY` stay in this order, whichever way they were found.
-                    scanned.sort_by(|(a, _), (b, _)| a.cmp(b));
-                }
-                let depends = match bound_plan {
-                    None => false,
-                    // The WHERE clause is done, with the outer values in it.
-                    Some(_) if self.where_done.get() => true,
-                    Some(_) if was_full_scan => false,
-                    // Outer values that only take part in WHERE are looked up when it runs. Here
-                    // those count that decide what to read from the index.
-                    Some(bound) => {
-                        let (wc, order_by) = (where_clause, own_order_by);
-                        let own = plan_table_scan(&planning, &tbl, alias, wc, order_by, limit)?;
-                        bound != format!("{own:?}")
-                    }
-                };
-                if depends {
-                    bound_rows.iter().for_each(|row| row.was_read.set());
-                }
-                if was_full_scan && self.is_tracking_reads() {
-                    self.record_full_table_scan(&tbl.name);
-                }
-                names.push((Some(qual.clone()), "ctid".into()));
-                types.push(DataType::Text);
-                let rows = scanned
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (rk, mut r))| {
-                        r.push(ctid(&rk, has_rowid, i));
-                        r
-                    })
-                    .collect();
-                Ok((names, types, rows))
+                let alias = alias.as_deref();
+                self.scan_table(
+                    &scoped_view,
+                    &tbl,
+                    &qual,
+                    alias,
+                    used,
+                    where_clause,
+                    order_by,
+                    limit_hint,
+                    params,
+                    ctes,
+                )
             }
         }
     }
@@ -6872,6 +6767,160 @@ impl Session {
     fn set_ctid_use(&self, ctid_use: CtidUse) -> CtidUse {
         self.needs_ctid.set(ctid_use.anywhere);
         self.ctid_use.replace(ctid_use)
+    }
+
+    /// `scan_table_factor` for a table. It is a function of its own to need less stack for views.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn scan_table(
+        &self,
+        view: &dyn KvView,
+        tbl: &TableSchema,
+        qual: &str,
+        alias: Option<&str>,
+        used: Option<&UsedNames<'_>>,
+        where_clause: Option<&Expr>,
+        order_by: &[OrderByExpr],
+        limit_hint: Option<usize>,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<(
+        Vec<(Option<String>, String)>,
+        Vec<DataType>,
+        Vec<Vec<Value>>,
+    )> {
+        let mut names = column_bindings(tbl, qual);
+        let mut types = column_types(tbl);
+        let where_clause = match where_clause {
+            Some(wc) => Some(self.resolve_condition(wc, "WHERE", &names, &types, ctes)?),
+            None => None,
+        };
+        let where_clause = where_clause.as_deref();
+        // Bind outer-row column values (for correlated subqueries / LATERAL) into literals
+        // so `plan_table_scan` can use PK/secondary indexes instead of O(N*M) SeqScans.
+        let outer = self.outer();
+        let bound_rows = RefCell::new(Vec::new());
+        let bind = |e: &Expr| bind_outer_refs(e, tbl, alias, &outer, &bound_rows);
+        let binds = !outer.is_empty() && self.index_use.get().off_at != Some(outer.len());
+        let bound_where = where_clause.filter(|_| binds).map(bind);
+        let bound_order_by: Option<Vec<OrderByExpr>> = binds.then(|| {
+            let bind = |o: &OrderByExpr| OrderByExpr {
+                expr: bind(&o.expr),
+                ..o.clone()
+            };
+            order_by.iter().map(bind).collect()
+        });
+        let effective_where = bound_where.as_ref().or(where_clause);
+        let mut columns = used.and_then(|u| u.columns_of(qual, tbl));
+        let has_rowid = tbl.primary_key.is_empty();
+        let by_position = self.has_positional_ctid(tbl, qual);
+        let filter = effective_where.filter(|_| used.is_some() && !by_position);
+        if let Some(where_clause) = filter {
+            let all = || Columns::new(tbl.id, vec![true; tbl.columns.len()]);
+            columns = Some(columns.unwrap_or_else(all).with_filter(LazyFilter {
+                where_clause,
+                table: tbl,
+                names: &names,
+                params,
+                made: OnceLock::new(),
+            }));
+        }
+        let columns_view = columns.map(|c| RowColumnsView::new(view, tbl, c));
+        let row_view: &dyn KvView = match &columns_view {
+            Some(v) => v,
+            None => view,
+        };
+        let mut was_full_scan = false;
+        let own_order_by = order_by;
+        let order_by = bound_order_by.as_deref().unwrap_or(order_by);
+        let limit = limit_hint.filter(|_| !by_position);
+        let planning = Planning {
+            view,
+            env: &RowEnv::empty(params, &self.branch),
+            interrupt: &self.interrupt,
+            max_lookup_cost: u64::MAX,
+        };
+        let plan = |wc, order_by| plan_table_scan(&planning, tbl, alias, wc, order_by, limit);
+        let (wc, order_by) = match by_position {
+            true => (None, &[][..]),
+            false => (effective_where, order_by),
+        };
+        let base = plan(wc, order_by)?;
+        let bound_rows = bound_rows.into_inner();
+        // If the plan alone tells which rows it reads, it can be compared.
+        let bound_plan =
+            (!bound_rows.is_empty() && base.decides_rows()).then(|| format!("{base:?}"));
+        let ordered = (!by_position)
+            .then(|| plan_ordered_scan(tbl, alias, wc, order_by, limit, &base))
+            .flatten();
+        let tracks_reads = self.is_tracking_reads()
+            || (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
+        let walked = match &ordered {
+            Some(scan) if !tracks_reads || scan.other.is_none() => {
+                self.try_plan(|| ordered::run(self, scan, row_view, tbl, alias, wc, params))?
+            }
+            _ => None,
+        };
+        self.where_done.set(walked.is_some());
+        let mut scanned = match walked {
+            Some(walked) => {
+                was_full_scan = walked.full_scan;
+                // This has applied WHERE with the outer values in it. If a row passed, they were
+                // needed. If none did, that may have other reasons.
+                for row in &bound_rows {
+                    if walked.rows.is_empty() {
+                        row.chose_rows.set();
+                    } else {
+                        row.was_read.set();
+                    }
+                }
+                if !bound_rows.is_empty() {
+                    self.count_index_rows(view, tbl.id, walked.seen)?;
+                }
+                walked.rows
+            }
+            None => {
+                let rows = run_table_scan(
+                    base,
+                    row_view,
+                    tbl,
+                    alias,
+                    wc,
+                    order_by,
+                    params,
+                    &self.branch,
+                    &self.interrupt,
+                    &mut was_full_scan,
+                )?;
+                if !was_full_scan && !bound_rows.is_empty() {
+                    // Outer values that only take part in WHERE are looked up when it runs. Here
+                    // those count that may decide what to read from the index.
+                    let own = || plan(where_clause, own_order_by).map(|own| format!("{own:?}"));
+                    if bound_plan.is_none() || bound_plan != Some(own()?) {
+                        bound_rows.iter().for_each(|row| row.chose_rows.set());
+                    }
+                    self.count_index_rows(view, tbl.id, rows.len())?;
+                }
+                rows
+            }
+        };
+        if ordered.is_some_and(|scan| scan.sorted) {
+            // Rows that tie in `ORDER BY` stay in this order, whichever way they were found.
+            scanned.sort_by(|(a, _), (b, _)| a.cmp(b));
+        }
+        if was_full_scan && self.is_tracking_reads() {
+            self.record_full_table_scan(&tbl.name);
+        }
+        names.push((Some(qual.to_string()), "ctid".into()));
+        types.push(DataType::Text);
+        let rows = scanned
+            .into_iter()
+            .enumerate()
+            .map(|(i, (rk, mut r))| {
+                r.push(ctid(&rk, has_rowid, i));
+                r
+            })
+            .collect();
+        Ok((names, types, rows))
     }
 
     /// The values of `generate_series(start, stop [, step])`, and their type.
@@ -9570,7 +9619,7 @@ fn bind_outer_refs<'a>(
         let Some((row, value)) = found.filter(|(_, v)| v.loaded().is_ok()) else {
             return expr.clone();
         };
-        if !row.was_read.get() {
+        if !row.was_read.get() && !row.chose_rows.get() {
             bound_rows.borrow_mut().push(row);
         }
         Expr::Literal(value.clone())

@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use chrono::Utc;
 use uuid::Uuid;
@@ -55,6 +55,8 @@ pub struct OuterRow {
     /// Their types, see `RowEnv::types`.
     pub types: Vec<DataType>,
     pub was_read: WasRead,
+    /// Whether a value decided which rows to read from an index. `was_read` does not cover that.
+    pub chose_rows: WasRead,
 }
 
 /// Whether a value of a row was used. A copy starts without that.
@@ -77,16 +79,17 @@ impl Clone for WasRead {
     }
 }
 
-/// Calls of functions that can return something else the next time, or do something.
-static VOLATILE_CALLS: AtomicU64 = AtomicU64::new(0);
+// Per thread, because a statement stays on its thread and others must not matter.
+thread_local!(static VOLATILE_CALLS: Cell<u64> = const { Cell::new(0) });
 
-/// If this did not change, no volatile function was called. Others may have done it, too.
+/// Calls of functions that can return something else the next time, or do something. If this did
+/// not change, there was none.
 pub(crate) fn volatile_calls() -> u64 {
-    VOLATILE_CALLS.load(Relaxed)
+    VOLATILE_CALLS.get()
 }
 
 pub(crate) fn count_volatile_call() {
-    VOLATILE_CALLS.fetch_add(1, Relaxed);
+    VOLATILE_CALLS.set(VOLATILE_CALLS.get() + 1);
 }
 
 /// Row binding environment for expression evaluation (supports qualified `alias.col` and unqualified `col`).

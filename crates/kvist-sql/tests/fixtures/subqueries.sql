@@ -215,6 +215,12 @@ SELECT p.id, u.id FROM posts p JOIN users u ON u.id = p.author_id AND EXISTS (SE
 => 1|1;3|2;77|2
 SELECT p.id FROM posts p JOIN users u ON u.id = p.author_id WHERE p.id IN (SELECT post_id FROM comments) AND u.id = (SELECT min(b.id) FROM users b WHERE b.id >= u.id) ORDER BY 1
 => 1;3;4;77
+SELECT x.id, (SELECT count(*) FROM users x, (posts p JOIN comments c ON c.user_id = x.id)) FROM users x ORDER BY 1
+=> 1|70;2|70;3|35;4|0;5|35
+SELECT x.id, (SELECT count(*) FROM users x JOIN (posts p JOIN comments c ON c.user_id = x.id) ON true) FROM users x ORDER BY 1
+=> 1|70;2|70;3|35;4|0;5|35
+SELECT x.id, (SELECT count(*) FROM users x, (posts p JOIN comments c ON c.user_id = boss)) FROM users x ORDER BY 1
+=> 1|0;2|70;3|70;4|70;5|0
 
 -- errors
 SELECT u.id, (SELECT p.id FROM posts p WHERE p.author_id = u.id) FROM users u

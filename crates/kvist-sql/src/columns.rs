@@ -564,6 +564,15 @@ mod tests {
                 "title",
                 "SELECT (SELECT max(docs.title) FROM users u LIMIT 1) FROM docs",
             ),
+            // Without the column, the subquery cannot look in the index, and must not keep a result.
+            (
+                "owner",
+                "SELECT id, (SELECT name FROM users u WHERE u.owner = docs.owner) FROM docs ORDER BY id",
+            ),
+            (
+                "title",
+                "SELECT id FROM docs WHERE EXISTS (SELECT 1 FROM users u WHERE u.owner = 2 AND docs.title = 'two')",
+            ),
             ("*", "SELECT * FROM docs ORDER BY id"),
             ("*", "SELECT docs.* FROM docs ORDER BY id"),
             ("docs", "SELECT docs FROM docs ORDER BY id"),
