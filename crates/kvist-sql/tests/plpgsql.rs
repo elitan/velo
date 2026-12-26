@@ -1941,6 +1941,9 @@ fn endless_loops_fail() {
     assert_eq!(budget.steps(), 402);
     assert!(f.call(&mut db, vec![], &budget).is_ok());
     assert!(f.call(&mut db, vec![], &budget).is_err());
+    // Triggers that fire one after the other are not.
+    budget.restart_if_idle();
+    assert!(f.call(&mut db, vec![], &budget).is_ok());
 }
 
 #[test]

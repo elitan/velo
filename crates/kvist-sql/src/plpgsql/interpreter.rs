@@ -5,6 +5,8 @@ use std::ops::{ControlFlow, Deref};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use super::ast::*;
 use super::bind::{
     Bound, LateBinding, Named, Plan, Reference, Scope, Scopes, Sql, SqlKind, sql_text,
@@ -67,14 +69,14 @@ pub enum TriggerEvent {
     Truncate,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TriggerTime {
     Before,
     After,
     InsteadOf,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TriggerLevel {
     Row,
     Statement,

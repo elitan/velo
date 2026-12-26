@@ -273,6 +273,80 @@ fn still_referenced(
     .on_constraint(child, &constraint)
 }
 
+/// A row of a child table that a foreign key changes or, if `new` is `None`, deletes.
+pub(crate) struct ChildRow {
+    pub key: Vec<u8>,
+    pub old: Row,
+    pub new: Option<Row>,
+}
+
+/// What `ON DELETE` / `ON UPDATE` actions work on.
+pub(crate) trait Cascade {
+    /// Read the tables as they are now.
+    fn read(&self, f: &mut dyn FnMut(&dyn KvView) -> SqlResult<()>) -> SqlResult<()>;
+
+    /// The tables with a foreign key to `parent`.
+    fn children(&self, parent: &TableSchema) -> SqlResult<Vec<Arc<TableSchema>>>;
+
+    /// Change rows of `child`, all in the same way: either delete them, or set `columns`. Returns
+    /// what has changed, with the new keys of updated rows.
+    fn change(
+        &mut self,
+        child: &Arc<TableSchema>,
+        columns: &[usize],
+        rows: Vec<ChildRow>,
+        effects: &mut Effects,
+    ) -> SqlResult<Vec<(Vec<u8>, ParentChange)>>;
+}
+
+/// Changes child tables in the batch of a statement.
+struct InBatch<'a, 'v> {
+    ov: &'a mut OverlayView<'v>,
+    batch: &'a mut WriteBatch,
+    referencing: &'a dyn Fn(&TableSchema) -> SqlResult<Vec<Arc<TableSchema>>>,
+    branch: &'a str,
+    interrupt: &'a Interrupt,
+}
+
+impl Cascade for InBatch<'_, '_> {
+    fn read(&self, f: &mut dyn FnMut(&dyn KvView) -> SqlResult<()>) -> SqlResult<()> {
+        f(&*self.ov)
+    }
+
+    fn children(&self, parent: &TableSchema) -> SqlResult<Vec<Arc<TableSchema>>> {
+        (self.referencing)(parent)
+    }
+
+    fn change(
+        &mut self,
+        child: &Arc<TableSchema>,
+        _: &[usize],
+        rows: Vec<ChildRow>,
+        effects: &mut Effects,
+    ) -> SqlResult<Vec<(Vec<u8>, ParentChange)>> {
+        let mut changes = Vec::with_capacity(rows.len());
+        for ChildRow { key, old, new } in rows {
+            self.interrupt.tick()?;
+            let Some(mut new) = new else {
+                let mut step = WriteBatch::new(self.branch);
+                delete_all_indexes(self.ov, &mut step, child, &key, &old)?;
+                step.delete(key.clone());
+                self.ov.apply_batch(&step);
+                copy_ops(&step, self.batch);
+                changes.push((key, ParentChange { old, new: None }));
+                continue;
+            };
+            compute_generated(child, [&mut new], self.branch)?;
+            validate_row(child, &new, &[], self.branch)?;
+            let row = (&key[..], &old[..]);
+            let key = replace_row(self.ov, self.batch, effects, child, row, &new, self.branch)?;
+            let new = Some(new);
+            changes.push((key, ParentChange { old, new }));
+        }
+        Ok(changes)
+    }
+}
+
 /// Apply `ON DELETE` / `ON UPDATE` actions after the rows of `parent` in `changes` were changed.
 /// `referencing` finds the tables with a foreign key to a table, by id.
 pub(crate) fn apply_parent_changes(
@@ -284,13 +358,30 @@ pub(crate) fn apply_parent_changes(
     referencing: &dyn Fn(&TableSchema) -> SqlResult<Vec<Arc<TableSchema>>>,
     (branch, interrupt): (&str, &Interrupt),
 ) -> SqlResult<()> {
+    let mut tables = InBatch {
+        ov,
+        batch,
+        referencing,
+        branch,
+        interrupt,
+    };
+    cascade(&mut tables, effects, parent, changes)
+}
+
+/// The same for tables that are changed in some other way.
+pub(crate) fn cascade(
+    tables: &mut dyn Cascade,
+    effects: &mut Effects,
+    parent: &TableSchema,
+    changes: Vec<ParentChange>,
+) -> SqlResult<()> {
     if changes.is_empty() {
         return Ok(());
     }
     // Tables referencing a table, by its id.
     let mut children = HashMap::new();
     // `NO ACTION` is checked last: cascades may remove the reference or restore the key.
-    let mut no_action = Vec::new();
+    let mut no_action: Vec<NoAction> = Vec::new();
     // Keys of the updated rows of each table.
     let mut updated: BTreeMap<u32, (Arc<TableSchema>, BTreeSet<Vec<u8>>)> = BTreeMap::new();
     // A work list instead of recursion: cascades can be as long as the table.
@@ -302,7 +393,7 @@ pub(crate) fn apply_parent_changes(
         }
         let children = match children.entry(parent.id) {
             Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(referencing(parent)?),
+            Entry::Vacant(e) => e.insert(tables.children(parent)?),
         };
         for child in children.iter() {
             for fk in &child.foreign_keys {
@@ -356,9 +447,13 @@ pub(crate) fn apply_parent_changes(
                     ));
                     continue;
                 }
-                let mut child_changes = Vec::new();
-                for (rk, row, enc) in referencing_rows(ov, child, &fk.columns, &keys)? {
-                    interrupt.tick()?;
+                let mut found = Vec::new();
+                tables.read(&mut |view| {
+                    found = referencing_rows(view, child, &fk.columns, &keys)?;
+                    Ok(())
+                })?;
+                let mut rows = Vec::with_capacity(found.len());
+                for (key, old, enc) in found {
                     let new_key = match action {
                         ForeignKeyAction::Cascade => {
                             keys[&enc].1.as_ref().map(to_child).transpose()?
@@ -370,72 +465,84 @@ pub(crate) fn apply_parent_changes(
                             return Err(still_referenced(parent, vals, child, fk, action));
                         }
                     };
-                    let Some(new_key) = new_key else {
-                        let mut step = WriteBatch::new(branch);
-                        delete_all_indexes(ov, &mut step, child, &rk, &row)?;
-                        step.delete(rk);
-                        ov.apply_batch(&step);
-                        copy_ops(&step, batch);
-                        child_changes.push(ParentChange {
-                            old: row,
-                            new: None,
-                        });
-                        continue;
-                    };
-                    let mut new_row = row.clone();
-                    for (&c, v) in fk.columns.iter().zip(new_key) {
-                        new_row[c] = v;
-                    }
-                    compute_generated(child, [&mut new_row], branch)?;
-                    validate_row(child, &new_row, &[], branch)?;
-                    let new_rk =
-                        replace_row(ov, batch, effects, child, (&rk, &row), &new_row, branch)?;
+                    let new = new_key.map(|new_key| {
+                        let mut row = old.clone();
+                        for (&c, v) in fk.columns.iter().zip(new_key) {
+                            row[c] = v;
+                        }
+                        row
+                    });
+                    rows.push(ChildRow { key, old, new });
+                }
+                if rows.is_empty() {
+                    continue;
+                }
+                let old_keys: Vec<Vec<u8>> = match rows[0].new {
+                    Some(_) => rows.iter().map(|r| r.key.clone()).collect(),
+                    None => Vec::new(),
+                };
+                let changed = tables.change(child, &fk.columns, rows, effects)?;
+                if !old_keys.is_empty() {
                     let (_, rows) = updated
                         .entry(child.id)
                         .or_insert_with(|| (Arc::clone(child), BTreeSet::new()));
-                    rows.remove(&rk);
-                    rows.insert(new_rk);
-                    child_changes.push(ParentChange {
-                        old: row,
-                        new: Some(new_row),
-                    });
+                    old_keys.iter().for_each(|key| _ = rows.remove(key));
+                    rows.extend(changed.iter().map(|(key, _)| key.clone()));
                 }
+                let child_changes: Vec<_> = changed.into_iter().map(|(_, c)| c).collect();
                 if !child_changes.is_empty() {
                     pending.push((Arc::clone(child), child_changes));
                 }
             }
         }
     }
-    for (parent, ref_cols, child, fk, mut keys) in no_action {
+    tables.read(&mut |view| {
+        check_no_action(view, std::mem::take(&mut no_action))?;
+        // Cascaded columns may be part of other foreign keys, or not fit the new value exactly.
+        for (child, keys) in std::mem::take(&mut updated).into_values() {
+            let mut rows = Vec::new();
+            for rk in keys {
+                rows.extend(
+                    view.kv_get(&rk)?
+                        .map(|raw| child.decode_row(&raw))
+                        .transpose()?,
+                );
+            }
+            check_references(view, effects, &child, &rows)?;
+        }
+        Ok(())
+    })
+}
+
+/// A foreign key with `NO ACTION`: the parent, the columns that are referenced there, the child,
+/// and the old keys with what replaced them.
+type NoAction = (
+    Arc<TableSchema>,
+    Vec<usize>,
+    Arc<TableSchema>,
+    ForeignKeyConstraint,
+    HashMap<Vec<u8>, (Row, Option<Row>)>,
+);
+
+fn check_no_action(view: &dyn KvView, keys: Vec<NoAction>) -> SqlResult<()> {
+    for (parent, ref_cols, child, fk, mut keys) in keys {
         let mut gone = HashMap::new();
         for (enc, (old, new)) in keys.drain() {
             let vals = (old.iter().zip(&ref_cols))
                 .map(|(v, &c)| v.cast_to(&parent.columns[c].data_type))
                 .collect::<SqlResult<Row>>()?;
-            if !key_exists(ov, &parent, &ref_cols, &vals)? {
+            if !key_exists(view, &parent, &ref_cols, &vals)? {
                 gone.insert(enc, (old, new));
             }
         }
         if gone.is_empty() {
             continue;
         }
-        if let Some((_, _, enc)) = referencing_rows(ov, &child, &fk.columns, &gone)?.first() {
+        if let Some((_, _, enc)) = referencing_rows(view, &child, &fk.columns, &gone)?.first() {
             let parent = (&*parent, ref_cols.as_slice());
             let action = ForeignKeyAction::NoAction;
             return Err(still_referenced(parent, &gone[enc].0, &child, &fk, action));
         }
-    }
-    // Cascaded columns may be part of other foreign keys, or not fit the new value exactly.
-    for (child, keys) in updated.into_values() {
-        let mut rows = Vec::new();
-        for rk in keys {
-            rows.extend(
-                ov.kv_get(&rk)?
-                    .map(|raw| child.decode_row(&raw))
-                    .transpose()?,
-            );
-        }
-        check_references(ov, effects, &child, &rows)?;
     }
     Ok(())
 }

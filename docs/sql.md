@@ -94,7 +94,28 @@ END $$;
 SELECT * FROM greetings(5);
 ```
 
-Overloads, default and named arguments, `OUT`, `VARIADIC`, `STRICT` and `SETOF` work. `SECURITY DEFINER` changes nothing, as every connection to a branch can do everything on it. A function can return `TRIGGER`, but `CREATE TRIGGER` is missing.
+Overloads, default and named arguments, `OUT`, `VARIADIC`, `STRICT` and `SETOF` work. `SECURITY DEFINER` changes nothing, as every connection to a branch can do everything on it. A function that returns `TRIGGER` is for [triggers](#triggers).
+
+## Triggers
+
+`CREATE TRIGGER` works like in PostgreSQL. Triggers are part of a branch, like their table.
+
+```sql
+CREATE FUNCTION touch() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.updated_at := now();
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER touch BEFORE UPDATE ON orders
+FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*)
+EXECUTE FUNCTION touch();
+```
+
+- `BEFORE` and `AFTER` work for `INSERT`, `UPDATE [OF columns]`, `DELETE` and `TRUNCATE`, `FOR EACH ROW` or `FOR EACH STATEMENT`. `INSTEAD OF` works on views.
+- `AFTER` triggers can read all changed rows with `REFERENCING OLD TABLE AS a NEW TABLE AS b`.
+- Triggers fire in the order of their names. If one fails, the whole statement is undone.
+- Merging, resetting or restoring a branch does not fire triggers.
 
 ## Extensions
 

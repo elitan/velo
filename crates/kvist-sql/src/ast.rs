@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::builtins::is_builtin;
 use crate::multimodal::VectorMetric;
+use crate::plpgsql::{TriggerEvent, TriggerLevel, TriggerTime};
 use crate::types::{DataType, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -138,6 +139,13 @@ pub enum Statement {
         cascade: bool,
     },
     CreateFunction(Box<CreateFunctionStmt>),
+    CreateTrigger(Box<CreateTriggerStmt>),
+    DropTrigger {
+        name: String,
+        schema: Option<String>,
+        table: String,
+        if_exists: bool,
+    },
     DropFunctions {
         functions: Vec<FunctionRef>,
         if_exists: bool,
@@ -306,6 +314,53 @@ pub enum ParallelSafety {
     Unsafe,
     Restricted,
     Safe,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateTriggerStmt {
+    pub name: String,
+    pub or_replace: bool,
+    /// The table or view.
+    pub schema: Option<String>,
+    pub table: String,
+    pub time: TriggerTime,
+    pub level: TriggerLevel,
+    pub events: TriggerEvents,
+    /// The names in `REFERENCING OLD TABLE AS a NEW TABLE AS b`.
+    pub old_table: Option<String>,
+    pub new_table: Option<String>,
+    /// `WHEN (...)`
+    pub condition: Option<Expr>,
+    pub function_schema: Option<String>,
+    pub function: String,
+    pub args: Vec<String>,
+}
+
+/// What a trigger waits for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerEvents {
+    #[serde(default)]
+    pub insert: bool,
+    #[serde(default)]
+    pub update: bool,
+    #[serde(default)]
+    pub delete: bool,
+    #[serde(default)]
+    pub truncate: bool,
+    /// `UPDATE OF a, b`. Empty for all columns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<String>,
+}
+
+impl TriggerEvents {
+    pub fn includes(&self, event: TriggerEvent) -> bool {
+        match event {
+            TriggerEvent::Insert => self.insert,
+            TriggerEvent::Update => self.update,
+            TriggerEvent::Delete => self.delete,
+            TriggerEvent::Truncate => self.truncate,
+        }
+    }
 }
 
 /// A function that `DROP FUNCTION` names.

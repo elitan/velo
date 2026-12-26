@@ -677,6 +677,10 @@ impl Session {
     }
 
     pub(super) fn drop_function(&mut self, f: &FunctionSchema, cascade: bool) -> SqlResult<()> {
+        if f.is_trigger() {
+            let fires = |t: &TriggerSchema| t.function_schema == f.schema && t.function == f.name;
+            self.drop_triggers_of_function(f, cascade, &fires)?;
+        }
         // Another function with the same name may do for those that use it.
         if self
             .functions()?
@@ -695,6 +699,9 @@ impl Session {
     /// Column defaults and views that call a function.
     fn drop_users_of_function(&mut self, f: &FunctionSchema, cascade: bool) -> SqlResult<()> {
         let names = [f.name.clone(), format!("{}.{}", f.schema, f.name)];
+        let in_condition =
+            |t: &TriggerSchema| t.condition.as_ref().is_some_and(|e| calls(e, &names));
+        self.drop_triggers_of_function(f, cascade, &in_condition)?;
         let (tables, views) = self.with_view(|v| Ok((list_tables(v)?, list_views(v)?)))?;
         let mut defaults = Vec::new();
         for t in &tables {
@@ -1227,8 +1234,11 @@ impl Session {
     /// Run a trigger function, which is found by its name. The result is the row to go on with, or
     /// `None` for NULL: a `BEFORE` trigger then skips the row. What the function writes belongs to
     /// the running statement, like for any other function.
+    ///
+    /// Nothing else happens in the session meanwhile, so it does not need a fork.
+    #[inline(never)]
     pub fn execute_trigger_function(
-        &self,
+        &mut self,
         schema: Option<&str>,
         name: &str,
         trigger: TriggerCall,
@@ -1242,11 +1252,71 @@ impl Session {
             .ok_or_else(|| Self::undefined_function(&full_name, &[]))?;
         let body = function.compiled()?;
         self.check_stack()?;
+        // What functions in expressions have done comes first.
+        self.end_functions(Ok(()))?;
         let budget = self.budget();
+        // A statement may change any number of rows, so the limit is for each of them.
+        budget.restart_if_idle();
         let settings = &function.schema.options.settings;
-        let mut host = Host::start(Target::Shared(self), settings)?;
-        let result = body.fire(&mut host, trigger, &budget);
-        host.finish(result)
+        self.interrupted(|s| {
+            let mut host = Host::start(Target::Fork(s), settings)?;
+            let result = body.fire(&mut host, trigger, &budget);
+            host.finish(result)
+        })
+    }
+
+    /// Run other statements in the middle of the running one, which then goes on.
+    fn interrupted<T>(&mut self, f: impl FnOnce(&mut Self) -> SqlResult<T>) -> SqlResult<T> {
+        let settings = &self.settings;
+        let tx = (self.tx.as_mut())
+            .ok_or_else(|| SqlError::internal("a trigger without a transaction"))?;
+        let mut statement = self.statement.take();
+        statement
+            .before_functions
+            .get_or_insert_with(|| BeforeFunctions {
+                channel_actions: tx.channel_actions.clone(),
+                local_settings: tx.local_settings.clone(),
+                rollback_settings: tx.rollback_settings.clone(),
+                settings: settings.clone(),
+            });
+        // It notes what `f` replaces.
+        let savepoint = tx.savepoint(String::new(), Vec::new());
+        tx.savepoints.push(savepoint);
+        // `f` may move on to newer commits, but the statement has already read its rows.
+        let snapshot = (Arc::clone(&tx.snapshot), tx.cat_ver);
+        let outer = self.outer_scope.take();
+        let types = self.param_types.take();
+        let subqueries = self.subqueries.take();
+        let index_use = self.index_use.take();
+        let (needs_ctid, where_done) = (self.needs_ctid.get(), self.where_done.take());
+        let ctid_use = self.set_ctid_use(CtidUse::default());
+        let inserting = self.inserting.take();
+        let depth = self.trigger_depth.get();
+        self.trigger_depth.set(depth + 1);
+
+        let result = f(self);
+
+        let done = self.tx.as_mut().and_then(|tx| {
+            (tx.snapshot, tx.cat_ver) = snapshot;
+            tx.savepoints.pop()
+        });
+        self.trigger_depth.set(depth);
+        self.inserting.set(inserting);
+        self.set_ctid_use(ctid_use);
+        self.needs_ctid.set(needs_ctid);
+        self.where_done.set(where_done);
+        self.index_use.set(index_use);
+        self.subqueries.replace(subqueries);
+        self.param_types.replace(types);
+        self.outer_scope.replace(outer);
+        if let Some(done) = done {
+            statement.replaced.extend(done.undo.into_replaced());
+        }
+        statement
+            .new_deps
+            .append(&mut self.statement.get_mut().new_deps);
+        self.statement.replace(statement);
+        result
     }
 
     /// What the functions of a statement may do together.
@@ -1268,6 +1338,28 @@ impl Session {
             message: "stack depth limit exceeded".into(),
         }
         .with_hint("The function may call itself without an end."))
+    }
+
+    /// The function for a new trigger.
+    pub(super) fn trigger_function(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+    ) -> SqlResult<FunctionSchema> {
+        let full_name = match schema {
+            Some(schema) => format!("{schema}.{name}"),
+            None => name.to_string(),
+        };
+        let found = self.functions_named(&full_name)?;
+        let function = (found.iter().find(|f| f.schema.args.is_empty()))
+            .ok_or_else(|| Self::undefined_function(&full_name, &[]))?;
+        if !function.schema.is_trigger() {
+            return Err(SqlError::Pg {
+                code: "42P17",
+                message: format!("function {name} must return type trigger"),
+            });
+        }
+        Ok(function.schema.clone())
     }
 
     /// Messages of `RAISE NOTICE` and the like since the last call, also of a statement that failed.
@@ -1332,12 +1424,20 @@ fn call(target: Target<'_>, function: &UserFunction, values: Vec<Value>) -> SqlR
         (Target::Shared(session), Some(_)) => Some(*session),
         _ => None,
     };
+    // Only the trigger function itself can read its transition tables.
+    let transitions = session.transitions.take();
+    let mut target = target;
     let result = (|| {
+        let target = match &mut target {
+            Target::Shared(session) => Target::Shared(session),
+            Target::Fork(session) => Target::Fork(session),
+        };
         let mut host = Host::start(target, &function.schema.options.settings)?;
         host.may_write = is_volatile;
         let result = body.call(&mut host, values, &budget);
         host.finish(result)
     })();
+    target.session().transitions.replace(transitions);
     if let Some(session) = shared {
         session.statement.borrow_mut().before = before;
     }
@@ -1892,7 +1992,7 @@ impl Session {
     /// The value of `SELECT expr`.
     fn eval_apart(&self, expr: &Expr, params: &Params) -> SqlResult<Value> {
         self.apart(params, || {
-            let ctes = CteMap::new();
+            let ctes = self.initial_ctes();
             if contains_aggregate(expr) || contains_window(expr) || contains_srf(expr) {
                 let q = select_expr(expr.clone());
                 let result = self.exec_query_with_ctes(&q, &params.values, &ctes)?;
@@ -1920,7 +2020,9 @@ impl Session {
                 && q.order_by.is_empty()
                 && q.limit.is_none()
                 && q.offset.is_none();
+            let ctes = self.initial_ctes();
             if is_plain
+                && ctes.is_empty()
                 && !self.is_as_of_pinned()
                 && !self.is_tracking_reads()
                 && let Some(result) = self.try_fast_pk_select(q, &params.values)?
@@ -1939,7 +2041,7 @@ impl Session {
                 }
                 _ => q,
             };
-            self.exec_query_with_ctes(q, &params.values, &CteMap::new())
+            self.exec_query_with_ctes(q, &params.values, &ctes)
         })
     }
 
@@ -1955,7 +2057,7 @@ impl Session {
             trgm::Limits::from_settings(|n| self.setting(n)),
             self.interrupt.clone(),
         );
-        *self.statement.get_mut() = StatementState::default();
+        self.start_nested();
         let result = f(self);
         self.keep_pending_locks(result.is_ok());
         let mut result = self.end_functions(result);
@@ -1966,11 +2068,24 @@ impl Session {
                 result = Err(e);
             }
         }
-        let done = std::mem::take(self.statement.get_mut());
+        let done = self.start_nested();
         if let Some(sp) = self.tx.as_mut().and_then(|tx| tx.savepoints.last_mut()) {
             sp.undo.record(done.replaced);
         }
         result
+    }
+
+    /// Forget the state of a statement, except for what the one around it has to take back.
+    fn start_nested(&mut self) -> StatementState {
+        let statement = self.statement.get_mut();
+        let new_deps = std::mem::take(&mut statement.new_deps);
+        std::mem::replace(
+            statement,
+            StatementState {
+                new_deps,
+                ..StatementState::default()
+            },
+        )
     }
 
     /// Call a function without another fork, if it is a function with a single result.
@@ -1982,7 +2097,7 @@ impl Session {
     ) -> SqlResult<Option<Value>> {
         let (function, values) = self.nested(|s| {
             let types = || {
-                s.with_types(&[], &[], &CteMap::new(), |types| {
+                s.with_types(&[], &[], &s.initial_ctes(), |types| {
                     args.iter().map(|a| static_type(a, types)).collect()
                 })
             };
@@ -2060,6 +2175,8 @@ impl Session {
             used_sequences: RefCell::default(),
             inserting: Cell::default(),
             interrupt: Arc::clone(&self.interrupt),
+            transitions: RefCell::default(),
+            trigger_depth: self.trigger_depth.clone(),
             functions_cache: self.functions_cache.clone(),
             function_budget: RefCell::new(Some(self.budget())),
             function_may_write: Cell::new(false),
@@ -2115,10 +2232,7 @@ impl Session {
         };
         let statement = self.statement.get_mut();
         for sp in done.savepoints {
-            // In this order, see `UndoLog::undo`.
-            let added = sp.undo.added.into_iter().map(|key| (key, None));
-            let replaced = (sp.undo.replaced.into_iter()).map(|(key, old)| (key, Some(old)));
-            statement.replaced.extend(added.chain(replaced));
+            statement.replaced.extend(sp.undo.into_replaced());
         }
         for (key, seen) in done.schema_deps {
             if let std::collections::btree_map::Entry::Vacant(e) = tx.schema_deps.entry(key) {
@@ -2262,7 +2376,7 @@ fn select_expr(expr: Expr) -> Query {
     }
 }
 
-fn table_changed_by_function() -> SqlError {
+pub(super) fn table_changed_by_function() -> SqlError {
     SqlError::Pg {
         code: "55006",
         message: "a function cannot change a table that is being used by the statement that calls \
@@ -2271,7 +2385,7 @@ fn table_changed_by_function() -> SqlError {
     }
 }
 
-fn modified_by_function() -> SqlError {
+pub(super) fn modified_by_function() -> SqlError {
     SqlError::Pg {
         code: "27000",
         message: "tuple to be updated was already modified by an operation triggered by the \

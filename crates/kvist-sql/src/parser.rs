@@ -9,6 +9,7 @@ use crate::executor::{
 use crate::geo::{GeometryTypeConstraint, SpatialKind};
 use crate::lexer::{Token, tokenize};
 use crate::multimodal::VectorMetric;
+use crate::plpgsql::{TriggerLevel, TriggerTime};
 use crate::types::{DataType, Value};
 
 type ParsedDataType = (
@@ -724,7 +725,7 @@ fn join_group(first: TableFactor, joins: Vec<Join>) -> TableFactor {
     }
 }
 
-fn select_all(first: TableFactor, joins: Vec<Join>) -> Query {
+pub(crate) fn select_all(first: TableFactor, joins: Vec<Join>) -> Query {
     simple_select(vec![SelectItem::Wildcard], vec![first], joins, None)
 }
 
@@ -1637,6 +1638,13 @@ impl Parser {
         if self.eat_kw("FUNCTION") {
             return self.parse_create_function(or_replace);
         }
+        if self.eat_kw("TRIGGER") {
+            return self.parse_create_trigger(or_replace);
+        }
+        if self.eat_kw("CONSTRAINT") {
+            self.expect_kw("TRIGGER")?;
+            return Err(SqlError::feature_not_supported("CREATE CONSTRAINT TRIGGER"));
+        }
         self.expect_kw("TABLE")?;
         let if_not_exists = self.parse_if_not_exists()?;
         let (schema, name) = self.parse_object_name()?;
@@ -1759,6 +1767,141 @@ impl Parser {
             language,
             body,
             options,
+        })))
+    }
+
+    /// What follows `CREATE [OR REPLACE] TRIGGER`.
+    #[inline(never)]
+    fn parse_create_trigger(&mut self, or_replace: bool) -> SqlResult<Statement> {
+        let name = self.parse_ident()?;
+        let time = if self.eat_kw("BEFORE") {
+            TriggerTime::Before
+        } else if self.eat_kw("AFTER") {
+            TriggerTime::After
+        } else {
+            self.expect_kw("INSTEAD")?;
+            self.expect_kw("OF")?;
+            TriggerTime::InsteadOf
+        };
+        let mut events = TriggerEvents::default();
+        loop {
+            let event = self.next();
+            let word = match &event {
+                Token::Ident(word) => word.to_ascii_uppercase(),
+                _ => String::new(),
+            };
+            let seen = match word.as_str() {
+                "INSERT" => &mut events.insert,
+                "UPDATE" => &mut events.update,
+                "DELETE" => &mut events.delete,
+                "TRUNCATE" => &mut events.truncate,
+                _ => {
+                    return Err(SqlError::syntax(format!(
+                        "expected INSERT, UPDATE, DELETE or TRUNCATE, found {event:?}"
+                    )));
+                }
+            };
+            if std::mem::replace(seen, true) {
+                return Err(SqlError::syntax(format!(
+                    "duplicate trigger events specified at or near \"{word}\""
+                )));
+            }
+            if word == "UPDATE" && self.eat_kw("OF") {
+                events.columns.push(self.parse_ident()?);
+                while self.eat(&Token::Comma) {
+                    events.columns.push(self.parse_ident()?);
+                }
+            }
+            if !self.eat_kw("OR") {
+                break;
+            }
+        }
+        self.expect_kw("ON")?;
+        let (schema, table) = self.parse_object_name()?;
+        let (mut old_table, mut new_table) = (None, None);
+        if self.eat_kw("REFERENCING") {
+            loop {
+                let is_new = self.eat_kw("NEW");
+                if !is_new && !self.eat_kw("OLD") {
+                    break;
+                }
+                if self.eat_kw("ROW") || !self.eat_kw("TABLE") {
+                    return Err(SqlError::feature_not_supported(
+                        "ROW variable naming in the REFERENCING clause is not supported",
+                    )
+                    .with_hint("Use OLD TABLE or NEW TABLE for naming transition tables."));
+                }
+                let _ = self.eat_kw("AS");
+                let alias = self.parse_ident()?;
+                let (slot, word) = match is_new {
+                    true => (&mut new_table, "NEW"),
+                    false => (&mut old_table, "OLD"),
+                };
+                if slot.replace(alias).is_some() {
+                    return Err(SqlError::Pg {
+                        code: "42P17",
+                        message: format!("{word} TABLE cannot be specified multiple times"),
+                    });
+                }
+            }
+            if old_table.is_none() && new_table.is_none() {
+                return Err(SqlError::syntax(
+                    "expected OLD TABLE or NEW TABLE after REFERENCING",
+                ));
+            }
+        }
+        let mut level = TriggerLevel::Statement;
+        if self.eat_kw("FOR") {
+            let _ = self.eat_kw("EACH");
+            if self.eat_kw("ROW") {
+                level = TriggerLevel::Row;
+            } else {
+                self.expect_kw("STATEMENT")?;
+            }
+        }
+        let mut condition = None;
+        if self.eat_kw("WHEN") {
+            self.expect(&Token::LParen)?;
+            condition = Some(self.parse_expr()?);
+            self.expect(&Token::RParen)?;
+        }
+        self.expect_kw("EXECUTE")?;
+        if !self.eat_kw("FUNCTION") {
+            self.expect_kw("PROCEDURE")?;
+        }
+        let (function_schema, function) = self.parse_object_name()?;
+        self.expect(&Token::LParen)?;
+        let mut args = Vec::new();
+        while !self.eat(&Token::RParen) {
+            if !args.is_empty() {
+                self.expect(&Token::Comma)?;
+            }
+            args.push(match self.next() {
+                Token::StringLit(s) | Token::QuotedIdent(s) | Token::NumericLit(s) => s,
+                Token::Ident(s) => s.to_ascii_lowercase(),
+                Token::IntLit(n) => n.to_string(),
+                Token::FloatLit(n) => n.to_string(),
+                other => {
+                    return Err(SqlError::syntax(format!(
+                        "expected a literal as the argument of a trigger, found {other:?}"
+                    )));
+                }
+            });
+        }
+        Ok(Statement::CreateTrigger(Box::new(CreateTriggerStmt {
+            name,
+            or_replace,
+            schema,
+            table,
+            time,
+            level,
+            events,
+            old_table,
+            new_table,
+            condition,
+            function_schema,
+            function,
+            args,
         })))
     }
 
@@ -2614,6 +2757,19 @@ impl Parser {
             return Ok(Statement::DropView {
                 schema,
                 name,
+                if_exists,
+            });
+        }
+        if self.eat_kw("TRIGGER") {
+            let if_exists = self.parse_if_exists()?;
+            let name = self.parse_ident()?;
+            self.expect_kw("ON")?;
+            let (schema, table) = self.parse_object_name()?;
+            let _ = self.eat_kw("CASCADE") || self.eat_kw("RESTRICT");
+            return Ok(Statement::DropTrigger {
+                name,
+                schema,
+                table,
                 if_exists,
             });
         }

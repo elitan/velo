@@ -9,9 +9,10 @@ use kvist_store::{SequenceState, next_prefix};
 
 use crate::ast::{ColumnDef, Expr, ForeignKeyAction, Identity, IndexMethod};
 use crate::catalog::{
-    ColumnInfo, EnumSchema, KvView, SequenceSchema, TableSchema, ViewSchema, collect_column_names,
-    encode_numeric_typmod, format_expr_sql, is_trigram_class, list_databases, list_enums,
-    list_schemas, list_sequences, list_tables, list_views, row_prefix, schema_oid,
+    ColumnInfo, EnumSchema, KvView, SequenceSchema, TableSchema, TriggerSchema, ViewSchema,
+    collect_column_names, encode_numeric_typmod, format_expr_sql, is_trigram_class, list_databases,
+    list_enums, list_functions, list_schemas, list_sequences, list_tables, list_views, row_prefix,
+    schema_oid,
 };
 use crate::deparse::{format_view_sql, quoted_list, relation_name};
 use crate::error::SqlResult;
@@ -19,6 +20,7 @@ use crate::eval::{has_outer_parens, pg_quote_ident};
 use crate::executor::for_each_sequence_name;
 use crate::extensions::{self, list_extensions};
 use crate::geo::SpatialKind;
+use crate::plpgsql::{TriggerLevel, TriggerTime};
 use crate::types::{DataType, Value};
 
 /// Case-insensitive lookup key of a table.
@@ -76,6 +78,66 @@ pub fn sec_index_oid(table_id: u32, index_id: u32) -> i64 {
         // Others are unique in the database, but would run into those of the next tables.
         _ => 1_000_000_000 + i64::from(index_id),
     }
+}
+
+/// Deterministic OID for a trigger.
+#[inline]
+pub fn trigger_oid(trigger_id: u32) -> i64 {
+    200_000_000 + i64::from(trigger_id)
+}
+
+/// `pg_trigger.tgtype`
+fn trigger_type(trigger: &TriggerSchema) -> i64 {
+    let events = &trigger.events;
+    [
+        trigger.level == TriggerLevel::Row,
+        trigger.time == TriggerTime::Before,
+        events.insert,
+        events.delete,
+        events.update,
+        events.truncate,
+        trigger.time == TriggerTime::InsteadOf,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(bit, is_set)| i64::from(is_set) << bit)
+    .sum()
+}
+
+/// A row of `pg_trigger`. `position` finds the number of a column.
+fn trigger_row(
+    trigger: &TriggerSchema,
+    relation: i64,
+    function: Option<i64>,
+    position: impl Fn(&str) -> Option<usize>,
+) -> Vec<Value> {
+    let name = |name: &Option<String>| name.clone().map_or(Value::Null, Value::Text);
+    let columns = (trigger.events.columns.iter())
+        .filter_map(|c| position(c))
+        .map(|c| Value::Int64(c as i64 + 1));
+    let args = (trigger.args.iter()).flat_map(|arg| arg.bytes().chain([0]));
+    let condition = trigger.condition.as_ref().map(format_expr_sql);
+    vec![
+        Value::Int64(trigger_oid(trigger.id)),
+        Value::Int64(relation),
+        Value::Int64(0),
+        Value::Text(trigger.name.clone()),
+        Value::Int64(function.unwrap_or(0)),
+        Value::Int64(trigger_type(trigger)),
+        Value::Text("O".into()),
+        Value::Bool(false),
+        Value::Int64(0),
+        Value::Int64(0),
+        Value::Int64(0),
+        Value::Bool(false),
+        Value::Bool(false),
+        Value::Int64(trigger.args.len() as i64),
+        Value::Array(columns.collect()),
+        Value::Bytea(args.collect()),
+        condition.map_or(Value::Null, Value::Text),
+        name(&trigger.old_table),
+        name(&trigger.new_table),
+    ]
 }
 
 /// Deterministic OID for a view (`24576 + idx`).
@@ -1434,7 +1496,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Null,
                             Value::Bool(!t.indexes.is_empty() || !t.primary_key.is_empty()),
                             Value::Bool(false),
-                            Value::Bool(false),
+                            Value::Bool(!t.triggers.is_empty()),
                             Value::Bool(false),
                         ]
                     })
@@ -1584,7 +1646,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             columns: t.columns.len(),
                             checks: t.check_constraints.len(),
                             has_index: !t.indexes.is_empty() || !t.primary_key.is_empty(),
-                            has_triggers: !t.foreign_keys.is_empty()
+                            has_triggers: !t.triggers.is_empty()
+                                || !t.foreign_keys.is_empty()
                                 || fk_targets.contains(&table_key(&t.schema, &t.name)),
                             ..ClassRow::new(table_oid(t.id), &t.name, namespace, "r")
                         }
@@ -1619,6 +1682,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         ClassRow {
                             row_type: view_oid(i),
                             columns: view_columns(v).len(),
+                            has_triggers: !v.triggers.is_empty(),
                             ..ClassRow::new(view_oid(i), &v.name, namespace, "v")
                         }
                         .into_row(),
@@ -2275,6 +2339,57 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     rows,
                 }));
             }
+            "pg_trigger" => {
+                let mut rows = Vec::new();
+                let functions = match tables.iter().any(|t| !t.triggers.is_empty())
+                    || list_views(view)?.iter().any(|v| !v.triggers.is_empty())
+                {
+                    true => list_functions(view)?,
+                    false => Vec::new(),
+                };
+                let function = |t: &TriggerSchema| {
+                    let found = functions.iter().find(|f| {
+                        f.schema == t.function_schema && f.name == t.function && f.args.is_empty()
+                    });
+                    found.map(|f| function_oid(f.id))
+                };
+                for t in &tables {
+                    rows.extend((t.triggers.iter()).map(|trigger| {
+                        let oid = function(trigger);
+                        trigger_row(trigger, table_oid(t.id), oid, |c| t.col_index(c))
+                    }));
+                }
+                for (i, v) in list_views(view)?.iter().enumerate() {
+                    rows.extend(
+                        (v.triggers.iter())
+                            .map(|t| trigger_row(t, view_oid(i), function(t), |_| None)),
+                    );
+                }
+                return Ok(Some(VirtualTable {
+                    columns: vec![
+                        col("oid", DataType::Int4),
+                        col("tgrelid", DataType::Int4),
+                        col("tgparentid", DataType::Int4),
+                        col("tgname", DataType::Text),
+                        col("tgfoid", DataType::Int4),
+                        col("tgtype", DataType::Int2),
+                        col("tgenabled", DataType::Text),
+                        col("tgisinternal", DataType::Bool),
+                        col("tgconstrrelid", DataType::Int4),
+                        col("tgconstrindid", DataType::Int4),
+                        col("tgconstraint", DataType::Int4),
+                        col("tgdeferrable", DataType::Bool),
+                        col("tginitdeferred", DataType::Bool),
+                        col("tgnargs", DataType::Int2),
+                        col("tgattr", DataType::Array(Box::new(DataType::Int2))),
+                        col("tgargs", DataType::Bytea),
+                        col("tgqual", DataType::Text),
+                        col("tgoldtable", DataType::Text),
+                        col("tgnewtable", DataType::Text),
+                    ],
+                    rows,
+                }));
+            }
             "pg_stat_user_indexes" | "pg_stat_all_indexes" => {
                 let cols = vec![
                     col("relid", DataType::Int4),
@@ -2816,18 +2931,6 @@ fn empty_catalog(name: &str) -> Option<Vec<ColumnInfo>> {
             col("stxnamespace", DataType::Int4),
             col("stxkeys", DataType::Array(Box::new(DataType::Int2))),
             col("stxkind", DataType::Array(Box::new(DataType::Text))),
-        ],
-        "pg_trigger" => vec![
-            col("oid", DataType::Int4),
-            col("tgrelid", DataType::Int4),
-            col("tgparentid", DataType::Int4),
-            col("tgname", DataType::Text),
-            col("tgfoid", DataType::Int4),
-            col("tgtype", DataType::Int2),
-            col("tgenabled", DataType::Text),
-            col("tgisinternal", DataType::Bool),
-            col("tgconstrrelid", DataType::Int4),
-            col("tgconstraint", DataType::Int4),
         ],
         _ => return None,
     })

@@ -1,12 +1,12 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use kvist_store::{ReadSnapshot, SequenceState, WriteBatch, next_prefix};
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 
 use crate::ast::{
     ColumnDef, Expr, ForeignKeyAction, FunctionArg, FunctionOptions, FunctionReturns, FunctionType,
-    IndexMethod, Query, TableConstraint, UnaryOp,
+    IndexMethod, Query, TableConstraint, TriggerEvents, UnaryOp,
 };
 use crate::deparse::{format_call, format_query_expr, relation_name};
 use crate::error::{SqlError, SqlResult};
@@ -15,6 +15,7 @@ use crate::executor::{enum_call_argument, for_each_child};
 use crate::geo::GeometryTypeConstraint;
 use crate::multimodal::VectorMetric;
 use crate::pg_catalog::{VECTOR_ARRAY_OID, VECTOR_OID, enum_array_type_oid, enum_type_oid};
+use crate::plpgsql::{TriggerLevel, TriggerTime};
 use crate::types::{
     Columns, DataType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_sort_key,
     row_not_loaded, sort_key_value_len, split_shortened,
@@ -199,6 +200,30 @@ pub struct TableSchema {
     #[serde(default)]
     pub check_names: Vec<String>,
     pub indexes: Vec<IndexSchema>,
+    /// Sorted by name, which is the order they fire in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<TriggerSchema>,
+}
+
+/// A trigger of a table or view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TriggerSchema {
+    pub id: u32,
+    pub name: String,
+    pub time: TriggerTime,
+    pub level: TriggerLevel,
+    pub events: TriggerEvents,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<Expr>,
+    /// The function has no arguments, so its name is enough to find it.
+    pub function_schema: String,
+    pub function: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,6 +254,8 @@ pub struct ViewSchema {
     pub schema: String,
     pub name: String,
     pub query: Query,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<TriggerSchema>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -447,9 +474,11 @@ impl TableSchema {
                 || first.is_some_and(|&c| self.columns[c].data_type == DataType::TsVector))
     }
 
-    /// Do values of some columns have to be checked or computed, besides their constraints?
+    /// Do values of some columns have to be checked or computed, besides their constraints? Or does
+    /// a trigger want to know about them?
     pub fn has_row_rules(&self) -> bool {
-        (self.columns.iter()).any(|c| c.generated_expr.is_some() || c.type_display.is_some())
+        !self.triggers.is_empty()
+            || (self.columns.iter()).any(|c| c.generated_expr.is_some() || c.type_display.is_some())
     }
 
     pub fn col_index(&self, name: &str) -> Option<usize> {
@@ -535,6 +564,7 @@ impl TableSchema {
             check_names: parts.checks.iter().map(|(n, _)| n.clone()).collect(),
             check_constraints: parts.checks.into_iter().map(|(_, e)| e).collect(),
             indexes,
+            triggers: Vec::new(),
         })
     }
 
@@ -1829,6 +1859,7 @@ type TableName = (String, String);
 pub(crate) struct References {
     /// Id, schema and name of the tables referencing a table.
     children: HashMap<TableName, Vec<(u32, String, String)>>,
+    with_triggers: HashSet<TableName>,
 }
 
 impl References {
@@ -1841,6 +1872,8 @@ impl References {
             schema: String,
             name: String,
             foreign_keys: Vec<Reference>,
+            #[serde(default)]
+            triggers: Vec<IgnoredAny>,
         }
         #[derive(Deserialize)]
         struct Reference {
@@ -1851,6 +1884,9 @@ impl References {
         let mut refs = Self::default();
         for (_, bytes) in view.kv_scan_prefix(PREFIX_CAT_TABLE)? {
             let t: Table = from_json(&bytes)?;
+            if !t.triggers.is_empty() {
+                refs.with_triggers.insert(Self::key(&t.schema, &t.name));
+            }
             for fk in &t.foreign_keys {
                 let parent = Self::key(&fk.ref_schema, &fk.ref_table);
                 let children = refs.children.entry(parent).or_default();
@@ -1872,6 +1908,27 @@ impl References {
     pub fn children(&self, parent: &TableSchema) -> &[(u32, String, String)] {
         let key = Self::key(&parent.schema, &parent.name);
         self.children.get(&key).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether changes to `parent` can cascade to a table with triggers.
+    pub fn reaches_triggers(&self, parent: &TableSchema) -> bool {
+        if self.with_triggers.is_empty() {
+            return false;
+        }
+        let mut pending = vec![Self::key(&parent.schema, &parent.name)];
+        let mut seen = HashSet::new();
+        while let Some(table) = pending.pop() {
+            for (_, schema, name) in self.children.get(&table).into_iter().flatten() {
+                let child = Self::key(schema, name);
+                if self.with_triggers.contains(&child) {
+                    return true;
+                }
+                if seen.insert(child.clone()) {
+                    pending.push(child);
+                }
+            }
+        }
+        false
     }
 }
 
@@ -1974,8 +2031,11 @@ pub fn format_expr_sql(expr: &Expr) -> String {
         Expr::Param(n) => format!("${n}"),
         Expr::Identifier(id) => pg_quote_ident(id),
         Expr::CompoundIdent(parts) => {
-            let parts: Vec<String> = parts.iter().map(|p| pg_quote_ident(p)).collect();
-            parts.join(".")
+            let quote = |part: &String| match part.as_str() {
+                "*" => "*".into(),
+                part => pg_quote_ident(part),
+            };
+            parts.iter().map(quote).collect::<Vec<_>>().join(".")
         }
         Expr::Unary { op, expr } => {
             let s = format_expr_sql(expr);

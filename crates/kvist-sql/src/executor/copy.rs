@@ -248,6 +248,9 @@ impl Session {
         let schema = self
             .resolve_table_cached(copy.schema.as_deref(), &copy.table)?
             .ok_or_else(|| SqlError::undefined_table(&copy.table))?;
+        if !schema.triggers.is_empty() && self.tx.is_none() {
+            return self.run_atomic_stmt("COPY", |s| s.insert_copied(copy));
+        }
         let target_cols = insert_columns(&schema, &copy.columns)?;
         let rules = self.row_rules(&schema)?;
         let (records, buf) = copy.reader.records();
@@ -274,7 +277,9 @@ impl Session {
         };
         let none = CteMap::new();
         self.inserting.set(None);
-        let res = self.insert_rows(&ins, &schema, &target_cols, rows, &defaults, &[], &none);
+        let res = self
+            .insert_rows(&ins, &schema, &target_cols, rows, &defaults, &[], &none)
+            .and_then(|res| self.fire_waiting().map(|()| res));
         match res {
             Ok(res) => Ok(res.rows_affected),
             Err(e) => Err(match self.inserting.take().and_then(|i| records.get(i)) {

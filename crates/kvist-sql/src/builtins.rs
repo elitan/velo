@@ -28,7 +28,7 @@ static NAMES: LazyLock<HashSet<&str>> = LazyLock::new(|| {
     pg_get_triggerdef pg_get_userbyid pg_get_viewdef pg_is_in_recovery pg_last_wal_replay_lsn
     pg_partition_ancestors pg_partition_tree pg_postmaster_start_time pg_relation_is_publishable pg_relation_size
     pg_sequence_last_value pg_size_pretty pg_table_is_visible pg_table_size pg_total_relation_size
-    pg_try_advisory_lock pg_try_advisory_xact_lock pg_type_is_visible pg_typeof position pow power
+    pg_trigger_depth pg_try_advisory_lock pg_try_advisory_xact_lock pg_type_is_visible pg_typeof position pow power
     quote_ident quote_literal quote_nullable random rank replace right round row row_number
     row_to_json rrf_score rtrim session_user set_config set_limit setval shobj_description split_part sqrt
     statement_timestamp string_to_array strpos substr substring timezone to_json to_jsonb
