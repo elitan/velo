@@ -8,8 +8,11 @@ export type StreamGate = {
   isOpen: () => boolean;
   subscribe: (listener: () => void) => () => void;
   setVisible: (isVisible: boolean) => void;
-  /** Tell it every change. Returns whether the server just refused the stream. */
-  setStatus: (status: RealtimeStatus) => boolean;
+  /**
+   * Tell it every change. Returns "back" when the stream is open after a time in which
+   * events were missed, and "refused" when the server didn't accept it.
+   */
+  setStatus: (status: RealtimeStatus) => "back" | "refused" | undefined;
   stop: () => void;
 };
 
@@ -20,10 +23,8 @@ export type StreamGate = {
  *
  * The browser gives up on a stream when it gets an error page, such as the 502 of
  * a proxy while the server restarts. This tries again, less and less often.
- *
- * `catchUp` runs when the stream is back after a time in which events were missed.
  */
-export function streamGate(isVisible: boolean, catchUp: () => void): StreamGate {
+export function streamGate(isVisible: boolean): StreamGate {
   const listeners = new Set<() => void>();
   let hasMissed = !isVisible;
   let status: RealtimeStatus = "idle";
@@ -73,15 +74,15 @@ export function streamGate(isVisible: boolean, catchUp: () => void): StreamGate 
       status = next;
       if (next === "open") {
         retries = 0;
-        if (hasMissed) {
-          hasMissed = false;
-          catchUp();
-        }
+        const isBack = hasMissed;
+        hasMissed = false;
+        return isBack ? "back" : undefined;
       }
       // Idle while the gate is open: the browser gave up.
-      const isRefused = next === "idle" && wasTrying && isOpen();
-      if (isRefused) retryLater();
-      return isRefused;
+      if (next === "idle" && wasTrying && isOpen()) {
+        retryLater();
+        return "refused";
+      }
     },
     stop() {
       forgetRetry();

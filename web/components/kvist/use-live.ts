@@ -1,10 +1,11 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { refresh, useRealtime, type RealtimeStatus } from "northstack";
+import { useRealtime, type RealtimeStatus } from "northstack";
+import { refetchAfterAbsence } from "@/lib/commit-refetch";
 import { streamGate } from "@/lib/stream-gate";
 
 const isVisible = () => document.visibilityState === "visible";
-const gate = streamGate(isVisible(), () => void refresh());
+const gate = streamGate(isVisible());
 
 /**
  * `useRealtime` for this app. Always use this one: a single `useRealtime` keeps the
@@ -33,8 +34,10 @@ export function useStreamGate() {
     };
   }, []);
   useEffect(() => {
-    // Maybe because somebody signed out in another tab. Then the shell shows the login page.
-    if (gate.setStatus(status)) {
+    const change = gate.setStatus(status);
+    if (change === "back") void refetchAfterAbsence(client);
+    if (change === "refused") {
+      // Maybe because somebody signed out in another tab. Then the shell shows the login page.
       void client.invalidateQueries({ queryKey: ["system", "authStatus"] });
     }
   }, [client, status]);

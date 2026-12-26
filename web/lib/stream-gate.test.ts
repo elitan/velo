@@ -5,8 +5,8 @@ beforeEach(() => void jest.useFakeTimers());
 afterEach(() => void jest.useRealTimers());
 
 function setUp(isVisible = true) {
-  const seen = { catchUps: 0, changes: 0 };
-  const gate = streamGate(isVisible, () => void seen.catchUps++);
+  const seen = { changes: 0 };
+  const gate = streamGate(isVisible);
   gate.subscribe(() => void seen.changes++);
   return { gate, seen };
 }
@@ -16,9 +16,9 @@ test("a visible tab holds the stream, and its first one has nothing to catch up 
   expect(gate.isOpen()).toBe(true);
   gate.setStatus("idle");
   gate.setStatus("connecting");
-  gate.setStatus("open");
+  expect(gate.setStatus("open")).toBeUndefined();
   expect(gate.isOpen()).toBe(true);
-  expect(seen).toEqual({ catchUps: 0, changes: 0 });
+  expect(seen.changes).toBe(0);
 });
 
 test("a hidden tab lets go of it, and catches up when it is back", () => {
@@ -26,35 +26,36 @@ test("a hidden tab lets go of it, and catches up when it is back", () => {
   gate.setStatus("open");
   gate.setVisible(false);
   expect(gate.isOpen()).toBe(false);
-  expect(gate.setStatus("idle")).toBe(false);
+  expect(gate.setStatus("idle")).toBeUndefined();
   jest.advanceTimersByTime(60_000);
   expect(gate.isOpen()).toBe(false);
   expect(jest.getTimerCount()).toBe(0);
 
   gate.setVisible(true);
   expect(gate.isOpen()).toBe(true);
-  gate.setStatus("connecting");
-  expect(seen.catchUps).toBe(0);
-  gate.setStatus("open");
-  expect(seen).toEqual({ catchUps: 1, changes: 2 });
+  expect(gate.setStatus("connecting")).toBeUndefined();
+  expect(gate.setStatus("open")).toBe("back");
+  expect(seen.changes).toBe(2);
+  // The browser's own reconnect refetches by itself.
+  gate.setStatus("reconnecting");
+  expect(gate.setStatus("open")).toBeUndefined();
 });
 
 test("a tab opened in the background catches up when it is first looked at", () => {
-  const { gate, seen } = setUp(false);
+  const { gate } = setUp(false);
   expect(gate.isOpen()).toBe(false);
   gate.setVisible(true);
   gate.setStatus("connecting");
-  gate.setStatus("open");
-  expect(seen.catchUps).toBe(1);
+  expect(gate.setStatus("open")).toBe("back");
 });
 
 test("a rejected stream is tried again until it works, less and less often", () => {
-  const { gate, seen } = setUp();
+  const { gate } = setUp();
   gate.setStatus("open");
   gate.setStatus("reconnecting");
   const waits: number[] = [];
   for (let i = 0; i < 8; i++) {
-    expect(gate.setStatus("idle")).toBe(true);
+    expect(gate.setStatus("idle")).toBe("refused");
     expect(gate.isOpen()).toBe(false);
     let wait = 0;
     for (; !gate.isOpen(); wait += 50) jest.advanceTimersByTime(50);
@@ -66,8 +67,7 @@ test("a rejected stream is tried again until it works, less and less often", () 
   expect(waits[2]).toBeGreaterThan(waits[0]!);
   expect(Math.max(...waits)).toBeLessThanOrEqual(18_800);
   expect(waits.at(-1)).toBeGreaterThanOrEqual(11_250);
-  gate.setStatus("open");
-  expect(seen.catchUps).toBe(1);
+  expect(gate.setStatus("open")).toBe("back");
 
   // It worked, so the next time starts with a short wait again.
   gate.setStatus("idle");

@@ -1,4 +1,4 @@
-import type { QueryClient, QueryFilters } from "@tanstack/react-query";
+import type { QueryClient, QueryFilters, QueryKey } from "@tanstack/react-query";
 import type {
   CommitDagInput,
   DataDiffInput,
@@ -82,6 +82,43 @@ export async function refetchAfterCommits(client: QueryClient, commits: CommitsE
     queryKey: ["explorer"],
     predicate: ({ queryKey }) => isChanged((queryKey[2] as ExplorerMetadataInput).branchId),
   });
+}
+
+/** A request from before a laptop slept may never get an answer, so don't wait for it forever. */
+const PATIENCE_MS = 5_000;
+
+/**
+ * Brings the cache up to date after a time in which events were missed. Lets the
+ * requests in flight finish, as `refetchInTurn` does, but each query on its own,
+ * so a slow one doesn't hold back the others.
+ *
+ * Diffs and commit lists on screen are left to `useDiffSync` and `useCommitListSync`,
+ * which also run then. They only ask for a diff again if a commit was made.
+ */
+export async function refetchAfterAbsence(client: QueryClient): Promise<void> {
+  const queries = client.getQueryCache().getAll();
+  const [costly, others] = [queries.filter(isCostly), queries.filter((query) => !isCostly(query))];
+  const unseen = new Set(costly.filter((query) => !query.isActive()));
+  void markStale(client, { predicate: (query) => unseen.has(query) });
+
+  await Promise.all(
+    others.map(async ({ queryKey }) => {
+      const filters = { queryKey, exact: true };
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const isLate = await Promise.race([
+        requestsInFlight(client, filters).then(() => false),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(true), PATIENCE_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+      await client.invalidateQueries(filters, { cancelRefetch: isLate });
+    }),
+  );
+}
+
+function isCostly({ queryKey: [feature, name] }: { queryKey: QueryKey }): boolean {
+  return feature === "branches" && (name === "dataDiff" || name === "commitDag");
 }
 
 /** An answer that arrives makes a query fresh again, so this waits for it too. */
