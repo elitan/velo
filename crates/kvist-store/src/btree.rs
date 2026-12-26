@@ -595,6 +595,39 @@ pub fn btree_collect_range_subtrees(
     Ok(frontier)
 }
 
+/// Whether scanning `subtrees` takes less time than starting threads for it. Counts rows, because
+/// the pages of wide rows are read much faster than those of narrow ones.
+pub fn btree_is_short_scan(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    subtrees: &[PageId],
+) -> Result<bool> {
+    // Tests have small tables, and should use threads too.
+    const FEW_ROWS: usize = if cfg!(debug_assertions) { 100 } else { 2000 };
+    // Copying this much of a value that has its own pages takes about as long as a row.
+    const OVERFLOW_BYTES_PER_ROW: usize = 1024;
+    let mut rows = 0;
+    for &pid in subtrees {
+        let page = cache.get(io, pid)?;
+        // Below an internal page there are many rows.
+        if page.kind() != PageKind::Leaf {
+            return Ok(false);
+        }
+        for i in 0..page.entry_count() {
+            rows += match page.leaf_entry(i).1 {
+                LeafValueRef::Inline(_) => 1,
+                LeafValueRef::Overflow { total_len, .. } => {
+                    1 + total_len as usize / OVERFLOW_BYTES_PER_ROW
+                }
+            };
+        }
+        if rows >= FEW_ROWS {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Roughly how many entries `[start, end)` holds, for choosing a plan for each query. Reads about one
 /// page per tree level, while [`btree_estimate_range`] is closer but may read hundreds: the fan-out of
 /// one node stands for that of its siblings.

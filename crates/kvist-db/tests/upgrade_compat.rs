@@ -4,10 +4,12 @@
 //! `fixtures/first_release.bin` is what the first version (commit f838cdc97) made of
 //! `fixtures/first_release.sql`. The last six lines are only in its log.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use kvist_db::{KvistDb, KvistDbManager, LocalObjectStore, MergeStrategy, StoreConfig};
+use kvist_sql::Session;
 use kvist_sql::catalog::encode_row_key;
 use kvist_sql::numeric::PgNumeric;
 use kvist_sql::sql_three_way_merge;
@@ -663,11 +665,8 @@ fn timestamps_of_later_versions_have_no_time_zone_either() {
     );
 }
 
-/// The fast way to insert `now()` into a table without keys gave a `timestamp` the tag of a
-/// `tsvector`.
-#[test]
-fn timestamps_with_the_tag_of_another_type_can_be_read() {
-    let db = KvistDb::open_in_memory().unwrap();
+/// A table with a row in which a `timestamp` has the tag of a `tsvector`.
+fn add_log_with_wrong_tag(db: &KvistDb) {
     db.execute("CREATE TABLE log (uid INT, at TIMESTAMP, tz TIMESTAMPTZ, note TEXT, n INT)")
         .unwrap();
     db.execute("INSERT INTO log VALUES (1, now(), now(), NULL, 5)")
@@ -676,10 +675,19 @@ fn timestamps_with_the_tag_of_another_type_can_be_read() {
     let us = 1_735_787_045_000_000_i64.to_le_bytes();
     let int = |n: i64| [&[2][..], &n.to_le_bytes()].concat();
     let row = [&[5, 0][..], &int(1), &[14], &us, &[7], &us, &[0], &int(5)].concat();
-    let key = view.scan_prefix(b"\x02").unwrap()[0].0.clone();
+    // The newest table has the last rows.
+    let key = view.scan_prefix(b"\x02").unwrap().pop().unwrap().0;
     let mut batch = WriteBatch::new("main");
     batch.put(key, row);
     db.store().commit(batch).unwrap();
+}
+
+/// The fast way to insert `now()` into a table without keys gave a `timestamp` the tag of a
+/// `tsvector`.
+#[test]
+fn timestamps_with_the_tag_of_another_type_can_be_read() {
+    let db = KvistDb::open_in_memory().unwrap();
+    add_log_with_wrong_tag(&db);
     let time = "2025-01-02 03:04:05";
     check(
         &db,
@@ -691,6 +699,102 @@ fn timestamps_with_the_tag_of_another_type_can_be_read() {
             ("SELECT max(at) FROM log", time),
             ("UPDATE log SET n = 6", ""),
             ("SELECT at, n FROM log", &format!("{time}|6")),
+        ],
+    );
+}
+
+/// Aggregates and the inputs of joins are read on several cores, also in a transaction and at an
+/// older commit. With `kvist.track_reads` the general executor reads the same rows one by one.
+#[test]
+fn parallel_scans_read_old_rows_like_other_queries() {
+    fn run(session: &mut Session, sql: &str) -> Result<String, String> {
+        let results = session.execute_sql(sql).map_err(|e| e.to_string())?;
+        Ok(format!("{:?}", results.last().unwrap().rows))
+    }
+    let (_dir, db) = old_database();
+    add_log_with_wrong_tag(&db);
+    db.create_branch("old", "main").unwrap();
+    db.restore_snapshot("s1", "old").unwrap();
+
+    for (branch, tables) in [("main", 12), ("dev", 11), ("old", 11)] {
+        let columns = "SELECT table_name, column_name FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name NOT LIKE 'v\\_%'
+            ORDER BY table_name, ordinal_position";
+        let columns = on(&db, branch, columns);
+        let mut by_table: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (table, column) in columns.split(' ').filter_map(|c| c.split_once('|')) {
+            by_table.entry(table).or_default().push(column);
+        }
+        assert_eq!(by_table.len(), tables, "{branch}: {columns}");
+
+        let mut queries = Vec::new();
+        // These leave rows in the old format next to new ones.
+        let mut writes = String::from(
+            "BEGIN; DELETE FROM merged WHERE id = 3; INSERT INTO merged VALUES (0, 'new', 1)",
+        );
+        for (t, columns) in &by_table {
+            let (first, last) = (columns[0], columns.last().unwrap());
+            writes += &format!(
+                "; UPDATE {t} SET {last} = {last} WHERE {first} = (SELECT min({first}) FROM {t})"
+            );
+            let join = format!("SELECT a.*, b.* FROM {t} a JOIN {t} b ON a.{first} = b.{first}");
+            queries.push(format!("{join} ORDER BY a.{first}"));
+            for c in columns {
+                queries.extend([
+                    format!("SELECT count(*), count({c}) FROM {t}"),
+                    format!("SELECT min({c}), max({c}) FROM {t}"),
+                    format!("SELECT sum({c}) FROM {t}"),
+                    format!("SELECT array_agg({c}) FROM {t} WHERE {c} IS NOT NULL"),
+                    format!("SELECT {c}, count(*) FROM {t} GROUP BY {c}"),
+                    format!("{join} WHERE a.{c} IS NOT NULL ORDER BY a.{first}"),
+                ]);
+            }
+        }
+
+        let head = db.store().branch_head(branch).unwrap().0;
+        for setup in [
+            "SELECT 1",
+            "BEGIN",
+            "BEGIN ISOLATION LEVEL REPEATABLE READ",
+            "BEGIN ISOLATION LEVEL SERIALIZABLE",
+            &format!("SET kvist.as_of_commit = {head}"),
+            &writes,
+        ] {
+            let [fast, general] = ["off", "on"].map(|tracked| {
+                let mut session = db.session_on(branch).unwrap();
+                run(&mut session, &format!("SET kvist.track_reads = {tracked}")).unwrap();
+                run(&mut session, setup).unwrap();
+                let results = queries.iter().map(|sql| run(&mut session, sql));
+                results.collect::<Vec<_>>()
+            });
+            for (sql, (fast, general)) in queries.iter().zip(fast.iter().zip(&general)) {
+                assert_eq!(fast, general, "{branch}: {setup}: {sql}");
+            }
+            // A failed query would end the transactions. Some types have no `sum`, for example.
+            let mut worked = fast.iter().map(Result::is_ok);
+            queries.retain(|_| worked.next().unwrap());
+            assert!(queries.len() > 150, "{branch}: {setup}: {}", queries.len());
+        }
+    }
+
+    let times = "2025-01-02 03:04:05|2025-01-04 03:04:05";
+    check(
+        &db,
+        "main",
+        &[
+            ("BEGIN; SELECT sum(extra), count(extra) FROM merged", "7|1"),
+            (
+                "BEGIN; UPDATE merged SET x = 'bb' WHERE id = 2;
+                 SELECT x, sum(extra) FROM merged GROUP BY x ORDER BY x",
+                "a|7 bb|NULL c|NULL",
+            ),
+            (
+                "BEGIN; SELECT a.id, a.extra FROM merged a JOIN merged b ON a.id = b.id ORDER BY 1",
+                "1|7 2|NULL 3|NULL",
+            ),
+            ("BEGIN; SELECT min(local), max(local) FROM orders", times),
+            ("BEGIN; SELECT sum(total) FROM orders", "39.75"),
+            ("BEGIN; SELECT max(at) FROM log", "2025-01-02 03:04:05"),
         ],
     );
 }

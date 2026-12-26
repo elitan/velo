@@ -54,11 +54,16 @@ fn check(file: &str) {
         match sql.split_whitespace().next().unwrap_or_default() {
             "BEGIN" => in_block = true,
             "COMMIT" | "ROLLBACK" if !sql.contains(" TO ") => in_block = false,
-            // Transactions do not use the same fast paths.
             "SELECT" if !in_block => {
-                run_kvist(&mut s, "BEGIN").unwrap();
-                check(" in a transaction", run_kvist(&mut s, sql));
-                run_kvist(&mut s, "ROLLBACK").unwrap();
+                // Tracked reads turn off the fast scans.
+                for (how, tracked) in [(" in a transaction", "off"), (" without fast scans", "on")]
+                {
+                    run_kvist(&mut s, &format!("SET kvist.track_reads = {tracked}")).unwrap();
+                    run_kvist(&mut s, "BEGIN").unwrap();
+                    check(how, run_kvist(&mut s, sql));
+                    run_kvist(&mut s, "ROLLBACK").unwrap();
+                }
+                run_kvist(&mut s, "SET kvist.track_reads = off").unwrap();
             }
             _ => {}
         }

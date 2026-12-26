@@ -521,6 +521,31 @@ fn branches_never_see_the_pages_of_others() {
     }
 }
 
+/// Starting threads takes longer than reading a few rows, however many pages they fill.
+#[test]
+fn scans_of_few_rows_use_one_thread() {
+    let store = Disks::new().open();
+    let mut wb = WriteBatch::new("main");
+    for i in 0..5_000u32 {
+        let (table, value) = if i < 60 { (b'a', 850) } else { (b'b', 40) };
+        wb.put([&[table][..], &i.to_be_bytes()].concat(), vec![1; value]);
+    }
+    store.commit(wb).unwrap();
+    let snap = store.read_branch("main").unwrap();
+    let workers = |prefix| {
+        let count = |rows: &mut u32, _: &[u8], _: &[u8]| {
+            *rows += 1;
+            Ok::<_, ()>(true)
+        };
+        let rows = snap.parallel_for_each_prefix(prefix, || 0, count).unwrap();
+        (rows.len(), rows.iter().sum())
+    };
+    assert_eq!(workers(b"a"), (1, 60));
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let (threads, rows) = workers(b"b");
+    assert_eq!((threads > 1, rows), (cores > 1, 4_940));
+}
+
 /// Workers used to go on with their next subtree after they were told to stop.
 #[test]
 fn parallel_scans_stop_when_told_to() {
