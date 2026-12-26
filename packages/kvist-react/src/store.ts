@@ -294,6 +294,7 @@ export class KvistLiveClient {
     for (const p of batch.patches) {
       const entry = this.subs.get(p.subKey);
       if (!entry) continue;
+      const commitId = p.commitId ?? batch.commitId;
       // Monotonic guard for live batches on the same branch: never apply an older commit over a newer one!
       if (
         isLiveBatch &&
@@ -301,14 +302,14 @@ export class KvistLiveClient {
         !modeChanged &&
         !batch.rewound &&
         entry.commitId !== null &&
-        batch.commitId < entry.commitId
+        commitId < entry.commitId
       ) {
         continue;
       }
       entry.serverStatus = p.status;
       entry.serverData = p.data;
       entry.serverError = p.error;
-      entry.commitId = batch.commitId;
+      entry.commitId = commitId;
       entry.fullTableScans = p.fullTableScans ?? [];
       entry.cachedSnapshot = undefined;
       touchedKeys.add(p.subKey);
