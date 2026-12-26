@@ -13,7 +13,7 @@ import {
   WrenchIcon,
   type LucideIcon,
 } from "lucide-react";
-import { api, navigate, refresh, usePathname, useRealtime, type RealtimeStatus } from "northstack";
+import { api, navigate, refresh, usePathname, type RealtimeStatus } from "northstack";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -37,6 +37,7 @@ import {
   useBranchListReconnect,
   useProjectBranches,
 } from "./use-active-project";
+import { useLive } from "./use-live";
 import { useRowWindow } from "./use-row-window";
 
 export function Sidebar() {
@@ -278,9 +279,9 @@ const REALTIME: Record<RealtimeStatus, { label: string; dot: string }> = {
   idle: { label: "Updates paused", dot: "bg-idle" },
 };
 
-/** Mounted in the shell, so one SSE stream stays open for the whole app. */
+/** Whether changes made by others show up by themselves. */
 function LiveIndicator() {
-  const status = useRealtime();
+  const status = useLive();
   useBranchListReconnect(status);
   const { label, dot } = REALTIME[status];
   return (

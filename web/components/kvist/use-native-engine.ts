@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { api, call, useRealtime, type RealtimeStatus } from "northstack";
+import { api, call, type RealtimeStatus } from "northstack";
 import { coalesce, type Coalesced } from "@/lib/coalesce";
 import {
   isDiffCurrent,
@@ -9,6 +9,7 @@ import {
   type CommitsEvent,
 } from "@/lib/commit-refetch";
 import { settle, type Settled } from "@/lib/settle";
+import { useLive } from "./use-live";
 
 /** KvistDB records every write as a commit. Row diffs and live queries need that. */
 export function useIsNativeEngine(): boolean {
@@ -38,7 +39,7 @@ function useCoalesced(job: () => unknown): () => void {
 
 /** Calls `request` after commits in scope. */
 function useCommitEvents({ projectId, slugs }: Scope, request: () => void): RealtimeStatus {
-  return useRealtime<CommitsEvent>(EVENT, (commits) => {
+  return useLive<CommitsEvent>(EVENT, (commits) => {
     const isOurs = commits.some(
       (c) => c.projectId === projectId && (slugs === undefined || slugs.includes(c.branch)),
     );
@@ -139,7 +140,7 @@ export function useCommitSync() {
     return refetchAfterCommits(client, commits);
   });
 
-  useRealtime<CommitsEvent>(EVENT, (commits) => {
+  useLive<CommitsEvent>(EVENT, (commits) => {
     for (const commit of commits) {
       waiting.current.set(`${commit.projectId}/${commit.branch}`, commit);
     }
