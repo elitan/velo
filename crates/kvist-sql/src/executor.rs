@@ -15,6 +15,7 @@ use kvist_store::{
 
 use crate::ast::*;
 use crate::catalog::*;
+use crate::catalog_lookup::CatalogLookup;
 use crate::commit::{Effects, LockSet, WriteSet, diff_key, merge_counters};
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
 use crate::error::{SqlError, SqlResult, describe_key};
@@ -43,6 +44,8 @@ use crate::typing::{
 };
 use crate::vectorized::{AggState, GroupKey, HashableValue, JoinKeys, vectorized_hash_join_multi};
 
+#[cfg(test)]
+mod catalog_tests;
 mod columns;
 mod copy;
 mod ddl;
@@ -719,6 +722,17 @@ struct StatementState {
     before: Option<Arc<OverlayMap>>,
     /// What it added to `schema_deps` of the open transaction.
     new_deps: Vec<Vec<u8>>,
+    /// The decoded catalog, and what the statement read it from.
+    catalog: Option<(CatalogSource, Arc<CatalogLookup>)>,
+}
+
+/// Changes whenever the running statement starts to see another catalog.
+#[derive(Clone, Copy, PartialEq)]
+enum CatalogSource {
+    Version(u64),
+    /// Without a version (see `has_catalog_version`): the snapshot, and how many writes this
+    /// statement has staged on top of it.
+    Unversioned(CommitId, usize),
 }
 
 /// Columns by schema, if a query names one, and table.
@@ -2630,6 +2644,43 @@ impl Session {
                 prefix: &self.db_prefix,
             })
         })
+    }
+
+    /// The decoded catalog of this session's database, shared by everything one statement does.
+    fn catalog(&self) -> SqlResult<Arc<CatalogLookup>> {
+        if !self.in_statement {
+            return Ok(Arc::default());
+        }
+        let (commit, version) = match &self.tx {
+            Some(tx) => (tx.snapshot.commit_id(), tx.cat_ver),
+            None => {
+                let (snapshot, version) = self.statement_snapshot()?;
+                (snapshot.commit_id(), version)
+            }
+        };
+        let has_version = self.has_catalog_version();
+        let mut st = self.statement.borrow_mut();
+        let source = if has_version {
+            CatalogSource::Version(version)
+        } else {
+            CatalogSource::Unversioned(commit, st.replaced.len())
+        };
+        if let Some((s, catalog)) = &st.catalog
+            && *s == source
+        {
+            return Ok(Arc::clone(catalog));
+        }
+        let catalog = Arc::<CatalogLookup>::default();
+        st.catalog = Some((source, Arc::clone(&catalog)));
+        Ok(catalog)
+    }
+
+    fn with_catalog<T>(
+        &self,
+        f: impl FnOnce(&CatalogLookup, &dyn KvView) -> SqlResult<T>,
+    ) -> SqlResult<T> {
+        let catalog = self.catalog()?;
+        self.with_view(|v| f(&catalog, v))
     }
 
     /// Read from the whole store, across databases.
@@ -6595,11 +6646,12 @@ impl Session {
                 if v.is_null() {
                     return Ok(Value::Null);
                 }
-                let enums = self.with_view(|vw| list_enums(vw))?;
+                let catalog = self.catalog()?;
+                let enums = self.with_view(|v| catalog.enums(v))?;
                 if name == "__kvist_regtype"
                     && let Value::Int64(oid) = v
                 {
-                    return Ok(Value::Text(format_pg_type(oid as i32, -1, &enums)));
+                    return Ok(Value::Text(format_pg_type(oid as i32, -1, enums)));
                 }
                 let parse_regtype_oid = |raw: &str| -> SqlResult<i64> {
                     let cleaned = raw.trim().trim_matches('"');
@@ -6786,8 +6838,7 @@ impl Session {
                             .and_then(|v| v.as_i64().ok().flatten())
                             .filter(|&n| n > 0)
                             .map(|n| n as usize);
-                        let def =
-                            self.with_view(|v| crate::pg_catalog::lookup_indexdef(v, oid, colno))?;
+                        let def = self.with_catalog(|c, v| c.indexdef(v, oid, colno))?;
                         Ok(def.map(Value::Text).unwrap_or(Value::Null))
                     }
                     "pg_get_serial_sequence" => {
@@ -6806,8 +6857,7 @@ impl Session {
                             .first()
                             .and_then(|v| v.as_i64().ok().flatten())
                             .unwrap_or(0);
-                        let def =
-                            self.with_view(|v| crate::pg_catalog::lookup_constraintdef(v, oid))?;
+                        let def = self.with_catalog(|c, v| c.constraintdef(v, oid))?;
                         Ok(def.map(Value::Text).unwrap_or(Value::Null))
                     }
                     "format_type" => {
@@ -6819,8 +6869,9 @@ impl Session {
                             .get(1)
                             .and_then(|v| v.as_i64().ok().flatten())
                             .unwrap_or(-1) as i32;
-                        let enums = self.with_view(|v| list_enums(v))?;
-                        Ok(Value::Text(format_pg_type(toid, typmod, &enums)))
+                        self.with_catalog(|c, v| {
+                            Ok(Value::Text(format_pg_type(toid, typmod, c.enums(v)?)))
+                        })
                     }
                     "current_database" => Ok(Value::Text(self.database.clone())),
                     "current_schema" => Ok(Value::Text(self.default_create_schema())),

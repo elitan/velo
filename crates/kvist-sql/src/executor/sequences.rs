@@ -178,12 +178,16 @@ impl Session {
     /// For `pg_get_serial_sequence`.
     pub(super) fn serial_sequence(&self, table: &str, column: &str) -> SqlResult<Value> {
         let (schema, name) = parse_object_name(table)?;
-        let table = self.require_table(schema.as_deref(), &name)?;
+        let table = (self.resolve_table_cached(schema.as_deref(), &name)?)
+            .ok_or_else(|| SqlError::undefined_table(&name))?;
         let Some(c) = table.col_index(column) else {
             return Err(SqlError::undefined_column_of(&table.name, column));
         };
-        let owned = self.owned_sequences(table.id, Some(&table.columns[c].name))?;
-        let name = owned.first().map(SequenceSchema::qualified_name);
+        let column = &table.columns[c].name;
+        let name = self.with_catalog(|catalog, v| {
+            let sequence = catalog.owned_sequence(v, table.id, column)?;
+            Ok(sequence.map(SequenceSchema::qualified_name))
+        })?;
         Ok(name.map_or(Value::Null, Value::Text))
     }
 
@@ -193,13 +197,9 @@ impl Session {
             return Ok(oid);
         }
         let (schema, name) = parse_object_name(text)?;
-        let relations = self.relations()?;
-        for s in self.schemas_of(schema.as_deref()) {
-            let found = (relations.iter())
-                .find(|(_, rs, rn)| rs.eq_ignore_ascii_case(&s) && rn.eq_ignore_ascii_case(&name));
-            if let Some((oid, ..)) = found {
-                return Ok(*oid);
-            }
+        let schemas = self.schemas_of(schema.as_deref());
+        if let Some(oid) = self.with_catalog(|c, v| c.relation_oid(v, &schemas, &name))? {
+            return Ok(oid);
         }
         // Queries about the catalog compare `pg_depend.classid` and the like with these.
         let catalog = [
@@ -228,42 +228,17 @@ impl Session {
         if oid == 0 {
             return Ok("-".into());
         }
-        let relations = self.relations()?;
-        let found = relations.into_iter().find(|r| r.0 == oid);
-        Ok(match found {
-            None => oid.to_string(),
-            Some((_, schema, name)) if schema.eq_ignore_ascii_case("public") => {
-                pg_quote_ident(&name)
-            }
-            Some((_, schema, name)) => {
-                format!("{}.{}", pg_quote_ident(&schema), pg_quote_ident(&name))
-            }
+        self.with_catalog(|c, v| {
+            Ok(match c.relation(v, oid)? {
+                None => oid.to_string(),
+                Some((schema, name)) if schema.eq_ignore_ascii_case("public") => {
+                    pg_quote_ident(name)
+                }
+                Some((schema, name)) => {
+                    format!("{}.{}", pg_quote_ident(schema), pg_quote_ident(name))
+                }
+            })
         })
-    }
-
-    /// OID, schema and name of all relations.
-    fn relations(&self) -> SqlResult<Vec<(i64, String, String)>> {
-        use crate::pg_catalog::{pk_index_oid, sec_index_oid, view_oid};
-        let mut all = Vec::new();
-        for t in self.with_view(|v| list_tables(v))? {
-            all.push((table_oid(t.id), t.schema.clone(), t.name.clone()));
-            if !t.primary_key.is_empty() {
-                let name = t.primary_key_constraint_name();
-                all.push((pk_index_oid(t.id), t.schema.clone(), name));
-            }
-            for i in &t.indexes {
-                all.push((sec_index_oid(t.id, i.id), t.schema.clone(), i.name.clone()));
-            }
-        }
-        let views = self.with_view(|v| list_views(v))?;
-        all.extend((views.into_iter().enumerate()).map(|(i, v)| (view_oid(i), v.schema, v.name)));
-        let sequences = self.with_view(|v| list_sequences(v))?;
-        all.extend(
-            sequences
-                .into_iter()
-                .map(|s| (table_oid(s.id), s.schema, s.name)),
-        );
-        Ok(all)
     }
 
     fn check_may_change(&self, function: &str) -> SqlResult<()> {
