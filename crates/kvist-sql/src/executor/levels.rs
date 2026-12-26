@@ -73,16 +73,47 @@ impl Levels {
 
     fn query(&mut self, d: &Describer<'_>, q: &mut Query) {
         let mut d = d.nested();
-        d.add_ctes(&q.with, q.recursive, None);
+        for cte in &mut q.with {
+            if q.recursive {
+                // It may read itself.
+                d.add_ctes(std::slice::from_ref(cte), true, None);
+            }
+            if let CteBody::Query(q) = &mut cte.body {
+                self.query(&d, q);
+            }
+            d.add_ctes(std::slice::from_ref(cte), q.recursive, None);
+        }
         self.body(&d, &mut q.body, &mut q.order_by);
+    }
+
+    /// Visit the queries in `FROM` that are `LATERAL`, or those that are not.
+    fn tables(&mut self, d: &Describer<'_>, sel: &mut SelectStmt, laterals: bool) {
+        let joined = sel.joins.iter_mut().map(|j| &mut j.right);
+        for table in sel.from.iter_mut().chain(joined) {
+            if let TableFactor::Subquery { query, lateral, .. } = table
+                && *lateral == laterals
+            {
+                self.query(d, query);
+            }
+        }
     }
 
     fn body(&mut self, d: &Describer<'_>, body: &mut SetExpr, order_by: &mut [OrderByExpr]) {
         match body {
             SetExpr::Select(sel) => {
-                self.scopes.push(d.from(&sel.from, &sel.joins, None).0);
+                let scope = d.from(&sel.from, &sel.joins, None).0;
+                // Only a `LATERAL` query sees the tables next to it.
+                self.tables(d, sel, false);
+                self.scopes.push(scope);
+                self.tables(d, sel, true);
                 let items = sel.projection.iter_mut().filter_map(|i| match i {
-                    SelectItem::Expr { expr, .. } => Some(expr),
+                    SelectItem::Expr { expr, alias } => {
+                        if alias.is_none() && contains_aggregate(expr) {
+                            // Others may use the name of the column.
+                            *alias = Some(default_expr_name(expr));
+                        }
+                        Some(expr)
+                    }
                     _ => None,
                 });
                 for e in (items.chain(&mut sel.where_clause))
@@ -118,11 +149,14 @@ fn may_have_outer(expr: &Expr) -> bool {
                     _ => None,
                 });
                 let on = sel.joins.iter().filter_map(|j| j.on.as_ref());
-                (items.chain(&sel.where_clause))
-                    .chain(&sel.having)
-                    .chain(&sel.group_by)
-                    .chain(on)
-                    .any(in_subquery)
+                let mut tables = sel.from.iter().chain(sel.joins.iter().map(|j| &j.right));
+                let in_table = |t: &TableFactor| matches!(t, TableFactor::Subquery { query, .. } if in_query(query));
+                tables.any(in_table)
+                    || (items.chain(&sel.where_clause))
+                        .chain(&sel.having)
+                        .chain(&sel.group_by)
+                        .chain(on)
+                        .any(in_subquery)
             }
             SetExpr::Union { left, right, .. }
             | SetExpr::Intersect { left, right, .. }
@@ -132,7 +166,10 @@ fn may_have_outer(expr: &Expr) -> bool {
         }
     }
     fn in_query(q: &Query) -> bool {
-        in_body(&q.body) || q.order_by.iter().any(|ob| in_subquery(&ob.expr))
+        let in_cte = |c: &Cte| matches!(&c.body, CteBody::Query(q) if in_query(q));
+        in_body(&q.body)
+            || q.with.iter().any(in_cte)
+            || q.order_by.iter().any(|ob| in_subquery(&ob.expr))
     }
     fn in_subquery(expr: &Expr) -> bool {
         let mut found = false;

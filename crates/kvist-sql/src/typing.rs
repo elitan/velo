@@ -392,6 +392,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "pg_postmaster_start_time" => T::Timestamptz,
         "current_date" => T::Date,
         "__kvist_regclass"
+        | "__kvist_regclass_oid"
         | "__kvist_regnamespace"
         | "pg_current_xact_id"
         | "nextval"

@@ -267,6 +267,7 @@ impl Session {
     pub fn stage_commit(&mut self) -> SqlResult<(&'static str, Option<WalSyncFuture>)> {
         // Before `SET LOCAL` timeouts are undone: this can wait for row locks.
         let started = self.start_interrupt();
+        self.interrupt.ignore_client();
         let res = match self.tx.take() {
             None => Ok(("COMMIT", None)),
             Some(tx) if tx.aborted => {

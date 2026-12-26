@@ -426,6 +426,7 @@ async fn a_statement_timeout_does_not_outlive_its_statement() {
             "statement_timeout",
             "lock_timeout",
             "idle_in_transaction_session_timeout",
+            "client_connection_check_interval",
         ] {
             let set = format!("SET {name} = {wrong}");
             assert_eq!(code(c.batch_execute(&set)).await, "22023", "{set}");

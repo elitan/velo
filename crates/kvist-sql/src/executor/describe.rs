@@ -35,7 +35,7 @@ pub(super) struct Describer<'a> {
     ctes: HashMap<String, Vec<ColumnInfo>>,
     /// Those that ran already.
     done: Option<&'a CteMap>,
-    /// How many views and queries this is inside of.
+    /// How many views this is inside of. The parser limits how deep queries are nested.
     depth: usize,
     /// Rows of the surrounding queries.
     outer: Arc<Vec<OuterRow>>,
@@ -117,7 +117,8 @@ impl<'a> Describer<'a> {
             session,
             ctes: HashMap::new(),
             done,
-            depth: 0,
+            // Those that are running count as well, for the sake of the stack.
+            depth: session.view_depth.get(),
             outer: done.map(|_| session.outer()).unwrap_or_default(),
             params: &session.param_types,
             problems: Rc::default(),
@@ -130,7 +131,7 @@ impl<'a> Describer<'a> {
             session: self.session,
             ctes: self.ctes.clone(),
             done: self.done,
-            depth: self.depth + 1,
+            depth: self.depth,
             outer: Arc::clone(&self.outer),
             params: self.params,
             problems: Rc::clone(&self.problems),
