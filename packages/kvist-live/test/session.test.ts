@@ -20,30 +20,42 @@ function fakeDb(delayMs = 2) {
     unregisterDelayMs: 0,
     /** How many evaluations find out that a newer commit changed their data. */
     stale: 0,
+    /** The commits that queries ran at. */
+    pins: [] as number[],
     runner: null as unknown as TransactionRunner<null>,
   };
-  const execRaw = async (sql: string, params: unknown[] = []) => {
-    await Bun.sleep(delayMs);
-    if (sql.includes("kvist_current_commit")) return [{ cid: db.commit }];
-    if (sql.includes("kvist_register_read_set")) {
-      db.readSets.add(String(params[0]));
-      const stale = db.stale > 0 && db.stale-- > 0;
-      return [{ summary: JSON.stringify({ commitId: db.commit, stale, headCommit: db.commit + 1 }) }];
-    }
-    if (sql.includes("kvist_unregister_read_set(")) {
-      await Bun.sleep(db.unregisterDelayMs);
-      db.readSets.delete(String(params[0]));
-    }
-    return [];
+  /** One connection, which remembers the commit that its transaction reads. */
+  const connect = () => {
+    let pinned = db.commit;
+    return async (sql: string, params: unknown[] = []) => {
+      await Bun.sleep(delayMs);
+      const pin = /as_of_commit = (\d+)/.exec(sql);
+      if (pin) db.pins.push((pinned = Number(pin[1])));
+      if (sql.includes("kvist_current_commit")) return [{ cid: db.commit }];
+      if (sql.includes("kvist_register_read_set")) {
+        db.readSets.add(String(params[0]));
+        const stale = db.stale > 0 && db.stale-- > 0;
+        const headCommit = Math.max(db.commit, pinned) + 1;
+        return [{ summary: JSON.stringify({ commitId: pinned, stale, headCommit }) }];
+      }
+      if (sql.includes("kvist_unregister_read_set(")) {
+        await Bun.sleep(db.unregisterDelayMs);
+        db.readSets.delete(String(params[0]));
+      }
+      return [];
+    };
   };
   db.runner = {
-    execRaw,
+    execRaw: (sql, params) => connect()(sql, params),
     async runInTransaction(fn) {
       db.running += 1;
       db.peak = Math.max(db.peak, db.running);
       try {
-        if (db.fail) throw new Error("database is gone");
-        return await fn({ trx: null, execRaw });
+        if (db.fail) {
+          await Bun.sleep(1);
+          throw new Error("database is gone");
+        }
+        return await fn({ trx: null, execRaw: connect() });
       } finally {
         db.running -= 1;
       }
@@ -56,10 +68,12 @@ function setup(maxParallelLoads?: number, poolSize: number | undefined = 10) {
   const main = fakeDb();
   const side = fakeDb();
   const runs: Array<{ branch: string; input: unknown }> = [];
+  const errors: Error[] = [];
   const engine = createKvistLive<null, null>({
     runner: { ...main.runner, maxConnections: poolSize },
     maxParallelLoads,
     connectionString: URL,
+    onError: (err) => errors.push(err),
     connect: () => ({ ...side.runner, maxConnections: 5 }),
     branches: {
       list: async () => [{ name: "main", headCommit: 7 }, { name: "side", headCommit: 7 }],
@@ -92,7 +106,7 @@ function setup(maxParallelLoads?: number, poolSize: number | undefined = 10) {
       batches: () => sent.filter((m): m is LiveCommitBatchMessage => m.type === "batch"),
     };
   };
-  return { main, side, runs, engine, open };
+  return { main, side, runs, errors, engine, open };
 }
 
 const keys = (n: number) => Array.from({ length: n }, (_, i) => `k${i}`);
@@ -324,6 +338,249 @@ describe("KvistLiveSession message order", () => {
       await other!("shared");
       expect(side.stale).toBe(0);
       expect(got).toEqual([1, 1]);
+    });
+  }
+
+  it("runs only the queries of the same page again when a commit overtook one of them", async () => {
+    const { main, engine, open } = setup();
+    let runs: string[] = [];
+    engine.defineQuery<string>("tagged", async ({ input, dependsOn }) => {
+      dependsOn(input);
+      runs.push(input);
+      return runs.length;
+    });
+    const pages = [open(), open(), open()];
+    const sub = (i: number, name: string) =>
+      pages[i]!.say({ type: "subscribe", subKey: name, queryName: "tagged", input: `${i}${name}` });
+    for (const i of [0, 1, 2]) await Promise.all([sub(i, "a"), sub(i, "b")]);
+    const before = pages.map((p) => p.batches().length);
+    runs = [];
+    main.stale = 1;
+    await engine.invalidateTag("0a");
+    expect(runs.sort()).toEqual(["0a", "0a", "0b"]);
+    // One frame per run, and the last one has both queries.
+    expect(pages.map((p, i) => p.batches().length - before[i]!)).toEqual([2, 0, 0]);
+    expect(pages[0]!.batches().at(-1)!.patches).toHaveLength(2);
+  });
+
+  it("updates a page that opens a shared query while the query catches up", async () => {
+    const { main, engine, open } = setup();
+    let version = 1;
+    let onRun = async () => {};
+    engine.defineQuery(
+      "shared",
+      async ({ dependsOn }) => {
+        dependsOn("shared");
+        await onRun();
+        return version;
+      },
+      { shared: true },
+    );
+    const [first, second] = [open(), open()];
+    const sub = (page: typeof first) =>
+      page.say({ type: "subscribe", subKey: "s", queryName: "shared", input: null });
+    const shown = (page: typeof first) => page.batches().flatMap((b) => b.patches).at(-1)?.data;
+    await sub(first);
+    main.stale = 1;
+    // The first run is overtaken by a commit. The second page comes during the next run.
+    let nth = 0;
+    let early: unknown;
+    onRun = async () => {
+      nth += 1;
+      if (nth !== 2) return;
+      await sub(second);
+      early = shown(second);
+      version = 2;
+    };
+    await engine.invalidateTag("shared");
+    for (let i = 0; i < 100 && shown(second) !== 2; i++) await Bun.sleep(5);
+    expect([early, shown(first), shown(second)]).toEqual([1, 2, 2]);
+  });
+
+  it("updates another page when a follow-up changes a query that both share", async () => {
+    const { main, engine, open } = setup();
+    let version = 1;
+    engine.defineQuery("own", async ({ dependsOn }) => dependsOn("own"));
+    engine.defineQuery("shared", async () => version, { shared: true });
+    const [first, second] = [open(), open()];
+    const sub = (page: typeof first, queryName: string) =>
+      page.say({ type: "subscribe", subKey: queryName, queryName, input: null });
+    await Promise.all([sub(first, "own"), sub(first, "shared"), sub(second, "shared")]);
+    const shown = (page: typeof first) =>
+      page.batches().flatMap((b) => b.patches).filter((p) => p.queryName === "shared").at(-1)?.data;
+    expect([first, second].map(shown)).toEqual([1, 1]);
+    // No commit names the shared query: it had already registered what it reads by now.
+    version = 2;
+    main.stale = 1;
+    await engine.invalidateTag("own");
+    for (let i = 0; i < 100 && shown(second) !== 2; i++) await Bun.sleep(5);
+    expect([first, second].map(shown)).toEqual([2, 2]);
+  });
+
+  /** Pages with one query per name. Every query has its own name as its tag. */
+  async function openPages(
+    { engine, open }: ReturnType<typeof setup>,
+    results: Record<string, () => unknown>,
+    ...pages: string[][]
+  ) {
+    for (const [name, result] of Object.entries(results)) {
+      const run = async ({ dependsOn }: { dependsOn(tag: string): void }) => {
+        dependsOn(name);
+        return result();
+      };
+      engine.defineQuery(name, run, { shared: name !== "own" });
+    }
+    return Promise.all(
+      pages.map(async (names) => {
+        const page = open();
+        const sub = (queryName: string) =>
+          page.say({ type: "subscribe", subKey: queryName, queryName, input: null });
+        await Promise.all(names.map(sub));
+        const shown = (name: string) =>
+          page.batches().flatMap((b) => b.patches).filter((p) => p.queryName === name).at(-1)?.data;
+        return { ...page, sub, shown };
+      }),
+    );
+  }
+  /** Until no query has run for a while. Fails if that never happens. */
+  async function untilQuiet(engine: ReturnType<typeof setup>["engine"]) {
+    let [runs, since] = [-1, 0];
+    for (let i = 0; i < 100 && since < 10; i++) {
+      since = engine.metrics.executions === runs ? since + 1 : 0;
+      runs = engine.metrics.executions;
+      await Bun.sleep(10);
+    }
+    expect(since).toBe(10);
+  }
+
+  it("stops with results that are different at every run", async () => {
+    const env = setup();
+    const { main, engine } = env;
+    let n = 0;
+    const next = () => ++n;
+    const pages = await openPages(
+      env,
+      { own: () => 0, x: next, y: next },
+      ["own", "x"],
+      ["x", "y"],
+      ["y"],
+    );
+    const before = engine.metrics.executions;
+    main.stale = 1;
+    await engine.invalidateTag("own");
+    await untilQuiet(engine);
+    // The run that was overtaken, and then one round for each page.
+    expect(engine.metrics.executions - before).toBeLessThan(12);
+    expect(pages.map((p) => p.batches().at(-1)!.commitId)).toEqual([8, 8, 8]);
+
+    // Without a commit, a tag still reaches every page.
+    main.commit = 8;
+    for (const tag of ["x", "y", "x"]) await engine.invalidateTag(tag);
+    await untilQuiet(engine);
+    expect([pages[0]!.shown("x"), pages[1]!.shown("x")]).toEqual([n, n]);
+    expect([pages[1]!.shown("y"), pages[2]!.shown("y")]).toEqual([n - 1, n - 1]);
+  });
+
+  it("does not try again and again when the database is gone", async () => {
+    const env = setup();
+    const { main, errors, engine } = env;
+    let version = 1;
+    let onShared = () => {};
+    const results = { own: () => version, shared: () => (onShared(), version) };
+    const pages = await openPages(env, results, ["own", "shared"], ["shared"]);
+    version = 2;
+    main.stale = 1;
+    // The follow-up for the first page still works, and the one for the second page does not.
+    onShared = () => void (main.fail = true);
+    const before = engine.metrics.executions;
+    await engine.invalidateTag("own");
+    await untilQuiet(engine);
+    expect(engine.metrics.executions - before).toBeLessThan(8);
+    expect(errors.length).toBeGreaterThan(0);
+    expect(errors.length).toBeLessThan(5);
+
+    main.fail = false;
+    onShared = () => {};
+    version = 3;
+    const internals = engine as unknown as {
+      branch(name: string): Promise<object>;
+      enqueueResync(state: object): Promise<void>;
+    };
+    await internals.enqueueResync(await internals.branch("main"));
+    expect(pages.map((p) => p.shown("shared"))).toEqual([3, 3]);
+  });
+
+  it("does not try again and again while a first load runs and the database is gone", async () => {
+    const env = setup();
+    const { main, errors, engine } = env;
+    const gate = Promise.withResolvers<void>();
+    let onOwn = () => {};
+    const results = { own: () => onOwn(), shared: () => gate.promise.then(() => "ok") };
+    const pages = await openPages(env, results, ["own"], []);
+    const loads = pages.map((p) => p.sub("shared"));
+    while (main.running === 0) await Bun.sleep(1);
+    await Bun.sleep(20);
+    main.stale = 1;
+    onOwn = () => void (main.fail = true);
+    const before = engine.metrics.executions;
+    await engine.invalidateTag("own");
+    await untilQuiet(engine);
+    expect(engine.metrics.executions - before).toBeLessThan(6);
+    expect(errors.length).toBeLessThan(5);
+
+    main.fail = false;
+    gate.resolve();
+    await Promise.all(loads);
+    await untilQuiet(engine);
+    expect(pages.map((p) => p.shown("shared"))).toEqual(["ok", "ok"]);
+  });
+
+  for (const [when, overtaken, pins] of [
+    ["waits in the queue", 2, [3]],
+    ["is about to start", 1, [3]],
+    // The run itself and its first follow-up still come before the reload.
+    ["comes from a run that starts before the reload", 2, [8, 9, 3]],
+  ] as const) {
+    it(`drops a follow-up at a reset of the branch if it ${when}`, async () => {
+      const { main, engine, open } = setup();
+      const gate = Promise.withResolvers<void>();
+      let hold: Promise<void> | undefined;
+      engine.defineQuery("tagged", async ({ dependsOn }) => {
+        dependsOn("tag");
+        await hold;
+      });
+      const page = open();
+      await page.say({ type: "subscribe", subKey: "a", queryName: "tagged", input: null });
+      const internals = engine as unknown as {
+        branch(name: string): Promise<{ queue: Promise<void> }>;
+        enqueue(state: object, job: () => Promise<unknown>): Promise<void>;
+        enqueueResync(state: object): Promise<void>;
+        handleReactiveNotification(state: object, event: object): Promise<void>;
+      };
+      const state = await internals.branch("main");
+      const commit = () =>
+        internals.handleReactiveNotification(state, { commit: 8, invalidated: [...main.readSets] });
+      main.stale = overtaken;
+      if (when === "waits in the queue") {
+        void internals.enqueue(state, () => gate.promise);
+        await commit();
+      } else if (when === "is about to start") {
+        hold = gate.promise;
+        void internals.enqueue(state, commit);
+        while (main.pins.at(-1) !== 8) await Bun.sleep(1);
+      } else {
+        void internals.enqueue(state, () => gate.promise);
+        void internals.enqueue(state, commit);
+      }
+      main.commit = 3;
+      main.pins = [];
+      const reload = internals.enqueueResync(state);
+      gate.resolve();
+      await reload;
+      await state.queue;
+      expect(main.stale).toBe(0);
+      expect(main.pins).toEqual([...pins]);
+      expect(page.batches().at(-1)).toMatchObject({ commitId: 3, rewound: true });
     });
   }
 

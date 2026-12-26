@@ -1,6 +1,7 @@
 //! KvistDB native PostgreSQL Wire Protocol v3 server (Simple + Extended Query, Text & Binary codecs).
 
 pub mod auth;
+mod client_stream;
 pub mod codec;
 mod fingerprint;
 mod runtime;

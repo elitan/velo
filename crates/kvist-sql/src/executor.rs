@@ -1186,6 +1186,7 @@ fn fixed_setting(name: &str) -> Option<&'static str> {
         "client_min_messages" => "notice",
         "lc_collate" | "lc_ctype" | "lc_messages" | "lc_monetary" | "lc_numeric" | "lc_time" => "C",
         "statement_timeout" | "lock_timeout" | "idle_in_transaction_session_timeout" => "0",
+        "client_connection_check_interval" => "1s",
         "application_name" => "",
         trgm::SIMILARITY_THRESHOLD => "0.3",
         trgm::WORD_THRESHOLD => "0.6",
@@ -1883,12 +1884,16 @@ impl Session {
 
     /// From now on, the running statement can be cancelled or time out.
     fn start_interrupt(&self) -> SqlResult<()> {
-        let ms = |name| {
-            (self.settings.get(name)).map_or(Ok(0), |v| {
+        let ms = |name, default| {
+            (self.settings.get(name)).map_or(Ok(default), |v| {
                 parse_duration_ms(name, v.trim().trim_matches('\''))
             })
         };
-        (self.interrupt).start(ms("statement_timeout")?, ms("lock_timeout")?);
+        self.interrupt.start(
+            ms("statement_timeout", 0)?,
+            ms("lock_timeout", 0)?,
+            ms("client_connection_check_interval", 1_000)?,
+        );
         Ok(())
     }
 
@@ -3006,7 +3011,10 @@ impl Session {
                     }
                 }
             }
-            "statement_timeout" | "lock_timeout" | "idle_in_transaction_session_timeout" => {
+            "statement_timeout"
+            | "lock_timeout"
+            | "idle_in_transaction_session_timeout"
+            | "client_connection_check_interval" => {
                 parse_duration_ms(&lower, clean)?;
             }
             "default_text_search_config" => tsearch::Config::check_default(clean)?,
@@ -7750,7 +7758,8 @@ impl Session {
                             match key.as_str() {
                                 "statement_timeout"
                                 | "lock_timeout"
-                                | "idle_in_transaction_session_timeout" => {
+                                | "idle_in_transaction_session_timeout"
+                                | "client_connection_check_interval" => {
                                     parse_duration_ms(&key, raw.trim())?;
                                 }
                                 "default_text_search_config" => {

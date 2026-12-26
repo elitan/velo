@@ -244,6 +244,22 @@ async fn a_client_that_disappears_ends_its_session() {
     proxy.wait_until_free().await;
 }
 
+/// A backend finds out that a client is gone by sending something.
+#[tokio::test]
+async fn a_client_that_hangs_up_is_noticed_once_the_backend_sends() {
+    let mut proxy = Proxy::start(no_scaling()).await;
+    let (client, mut backend) = proxy.connect().await;
+    drop(client);
+    within(backend.read_to_end(&mut Vec::new())).await.unwrap();
+    within(async {
+        while backend.write_all(b"probe").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    proxy.wait_until_free().await;
+}
+
 #[tokio::test]
 async fn hostile_clients_give_their_slot_back() {
     let config = ProxyConfig {

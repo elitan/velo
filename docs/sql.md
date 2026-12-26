@@ -26,6 +26,10 @@ SET kvist.as_of_commit = 'latest';
 
 `SELECT ... FOR UPDATE` locks rows until the transaction ends, with `NOWAIT` and `SKIP LOCKED` for job queues. It waits as long as needed unless you set `lock_timeout`. `statement_timeout` and Ctrl-C in `psql` stop a running query.
 
+A client that disconnects also stops its statement: a running statement looks for its client every `client_connection_check_interval`. The default is 1 second. In PostgreSQL it is 0, which never looks and lets the statement finish. So if a client sends a write and leaves before the answer, the write is rolled back if it is still running at a look. A `COMMIT` that has started is not stopped.
+
+If you embed Kvist in a program with a current-thread Tokio runtime, a disconnect is only seen after the statement.
+
 ## Sequences, enums and generated columns
 
 These work as in PostgreSQL, also in migrations:

@@ -111,6 +111,34 @@ function isWanted(shared: { bindings: Map<string, SubscriberBinding> }): boolean
   return false;
 }
 
+/** Queries that a commit up to `headCommit` changed while they ran at an older one. */
+interface StaleRuns<TSub> {
+  headCommit: number;
+  subs: TSub[];
+  /** All queries that ran without a failure, also those that are not stale. */
+  ran: TSub[];
+  /** `BranchState.resyncs` when they started. */
+  resyncs: number;
+}
+
+/**
+ * Does a page show an older result than the newest one, or none yet? Some results differ at every
+ * run, so another result of the same commit does not count: pages could update each other forever.
+ */
+function isOutdated(shared: {
+  bindings: Map<string, SubscriberBinding>;
+  lastState?: EvaluatedState;
+}): boolean {
+  for (const { sent } of shared.bindings.values()) {
+    if (!sent) return true;
+    const { lastState } = shared;
+    if (lastState && sent.commitId < lastState.commitId && sent.state.hash !== lastState.hash) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** One open branch: how to query it and the socket that reports its commits. */
 interface BranchState<TTx> {
   readonly name: string;
@@ -123,6 +151,8 @@ interface BranchState<TTx> {
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   /** Newest commit seen on the branch. */
   highWater: number;
+  /** Goes up when all queries are to run again, for example because the branch was reset. */
+  resyncs: number;
   /** Commits are handled one at a time, in order. */
   queue: Promise<void>;
   closed: boolean;
@@ -319,6 +349,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       connecting: null,
       reconnectTimer: null,
       highWater: 0,
+      resyncs: 0,
       queue: Promise.resolve(),
       closed: false,
       revive: this.liveSubs(name).length > 0,
@@ -351,7 +382,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     }
     if (!state.revive) return;
     state.revive = false;
-    await this.enqueue(state, () => this.resync(state, true));
+    await this.enqueueResync(state, true);
   }
 
   /** Returns true if the branch had a new connection string. */
@@ -417,7 +448,8 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       if (!msg.payload || msg.channel !== "kvist_reactive") return;
       try {
         const event = JSON.parse(msg.payload) as KvistReactiveNotification;
-        void this.enqueue(state, () => this.handleReactiveNotification(state, event));
+        if (event.resync) void this.enqueueResync(state);
+        else void this.enqueue(state, () => this.handleReactiveNotification(state, event));
       } catch (err) {
         this.onError(toError(err));
       }
@@ -467,7 +499,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
         // Catch up on commits missed while disconnected.
         const replaced = state.revive;
         state.revive = false;
-        await this.enqueue(state, () => this.resync(state, replaced));
+        await this.enqueueResync(state, replaced);
       } catch (err) {
         this.onError(toError(err));
         this.scheduleReconnect(state);
@@ -577,8 +609,8 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
         const evalCommit = pinnedCommit ?? snapshotCommit;
         // Disable per-subscription stale retry when evaluating at an explicit `snapshotCommit`
         // (e.g. `rebindAllSubscriptions`) so every query in the batch reflects the exact same commit.
-        // If a concurrent commit invalidated the ReadSet before registration, schedule a branch-wide
-        // follow-up batch at `staleHead` so the subscription never stays permanently stale.
+        // If a concurrent commit invalidated the ReadSet before registration, schedule a follow-up
+        // batch for the page so the subscription never stays permanently stale.
         const allowStaleRetry = snapshotCommit === null;
         const pages = new Set<unknown>([params.subscriber.id]);
         shared.inFlightPages = pages;
@@ -600,22 +632,10 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
               .then((brState) =>
                 this.enqueue(brState, async () => {
                   if (this.closed) return;
-                  const allLiveOnBranch = [...this.sharedSubs.values()].filter(
-                    (s) =>
-                      s.branch === brState.name &&
-                      s.pinnedCommit === null &&
-                      s.bindings.size > 0,
-                  );
-                  if (allLiveOnBranch.length === 0) return;
                   const head = await this.currentCommit(brState.name);
-                  if (head > 0 && !this.closed) {
-                    await this.reevaluateAndFanOut(
-                      brState,
-                      head,
-                      Date.now(),
-                      allLiveOnBranch,
-                      false,
-                    );
+                  if (head > 0) {
+                    const { resyncs } = brState;
+                    await this.catchUp(brState, { headCommit: head, subs: [shared], resyncs });
                   }
                 }),
               )
@@ -701,7 +721,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     for (const [branch, branchSubs] of byBranch) {
       const state = await this.branch(branch);
       const head = await this.currentCommit(branch);
-      await this.reevaluateAndFanOut(state, head, Date.now(), branchSubs);
+      await this.runAndCatchUp(state, head, Date.now(), branchSubs);
     }
   }
 
@@ -762,6 +782,11 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     return state.queue;
   }
 
+  private enqueueResync(state: BranchState<TTx>, replaced = false): Promise<void> {
+    state.resyncs += 1;
+    return this.enqueue(state, () => this.resync(state, replaced));
+  }
+
   private liveSubs(branch: string): SharedSubscription<TTx, TAuth>[] {
     return [...this.sharedSubs.values()].filter(
       (s) => s.branch === branch && s.pinnedCommit === null,
@@ -772,11 +797,6 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     state: BranchState<TTx>,
     ev: KvistReactiveNotification,
   ): Promise<void> {
-    if (ev.resync) {
-      await this.resync(state);
-      return;
-    }
-
     const commitId = Math.max(ev.commitId ?? ev.commit, state.highWater);
     state.highWater = commitId;
 
@@ -792,7 +812,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       }
     }
     if (affected.length === 0) return;
-    await this.reevaluateAndFanOut(state, commitId, ev.timestampMs ?? Date.now(), affected);
+    await this.runAndCatchUp(state, commitId, ev.timestampMs ?? Date.now(), affected);
   }
 
   /**
@@ -800,6 +820,8 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
    * new one with the same name.
    */
   private async resync(state: BranchState<TTx>, replaced = false): Promise<void> {
+    // Again, for what started since `enqueueResync`.
+    state.resyncs += 1;
     const head = await this.currentCommit(state.name);
     const subs = this.liveSubs(state.name);
     // Resetting a branch can move it back to an older commit.
@@ -808,7 +830,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     state.highWater = head;
     if (subs.length === 0) return;
     this.metrics.resyncs += 1;
-    await this.reevaluateAndFanOut(state, head, Date.now(), subs, replaced || head < seen);
+    await this.runAndCatchUp(state, head, Date.now(), subs, replaced || head < seen);
   }
 
   private async reevaluateAndFanOut(
@@ -817,17 +839,21 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     timestampMs: number,
     affected: SharedSubscription<TTx, TAuth>[],
     rewound = false,
-  ): Promise<void> {
+    /** Send results only to these subscribers. */
+    only?: Set<string>,
+  ): Promise<StaleRuns<SharedSubscription<TTx, TAuth>>> {
     // Evaluate all affected deduplicated queries pinned to the EXACT same `commitId`!
     // Never retry an individual query at a newer head inside this batch (which would mix
-    // commits inside one atomic frame); instead track any newer stale head and queue a follow-up.
+    // commits inside one atomic frame); instead return any newer stale head for a follow-up.
     const perSubscriber = new Map<
       string,
       { subscriber: LiveSubscriber; patches: LiveQueryPatch[] }
     >();
-    const staleFollowUp: { headCommit: number; subs: SharedSubscription<TTx, TAuth>[] } = {
+    const stale: StaleRuns<SharedSubscription<TTx, TAuth>> = {
       headCommit: commitId,
       subs: [],
+      ran: [],
+      resyncs: state.resyncs,
     };
 
     await Promise.allSettled(
@@ -840,14 +866,16 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
             0,
             false,
           );
+          stale.ran.push(shared);
           if (staleHead !== null && staleHead > commitId) {
-            if (staleHead > staleFollowUp.headCommit) staleFollowUp.headCommit = staleHead;
-            staleFollowUp.subs.push(shared);
+            if (staleHead > stale.headCommit) stale.headCommit = staleHead;
+            stale.subs.push(shared);
           }
           // Ensure every subscriber whose ReadSet was invalidated receives at least a commit
           // watermark frame (`patches: []`) so optimistic overlays for no-op mutations clear.
           let changed = false;
           for (const binding of shared.bindings.values()) {
+            if (only && !only.has(binding.subscriber.id)) continue;
             let entry = perSubscriber.get(binding.subscriber.id);
             if (!entry) {
               entry = { subscriber: binding.subscriber, patches: [] };
@@ -886,22 +914,66 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       });
     }
 
-    if (staleFollowUp.subs.length > 0 && staleFollowUp.headCommit > commitId && !this.closed) {
-      // Re-evaluate ALL live subscriptions on this branch at `staleFollowUp.headCommit` so we
-      // never advance a client's global commit watermark before sibling queries catch up!
-      const allLiveOnBranch = [...this.sharedSubs.values()].filter(
-        (s) => s.branch === state.name && s.pinnedCommit === null && s.bindings.size > 0,
-      );
-      if (allLiveOnBranch.length > 0) {
-        await this.reevaluateAndFanOut(
-          state,
-          staleFollowUp.headCommit,
-          Date.now(),
-          allLiveOnBranch,
-          false,
-        );
-      }
+    return stale;
+  }
+
+  private async runAndCatchUp(
+    ...args: [BranchState<TTx>, number, number, SharedSubscription<TTx, TAuth>[], boolean?]
+  ): Promise<void> {
+    const stale = await this.reevaluateAndFanOut(...args);
+    // At once and at the newest commit, so that the commits up to there need no run of their own.
+    if (stale.subs.length > 0) await this.catchUp(args[0], stale);
+  }
+
+  /**
+   * Re-run queries that commits changed while they ran, together with all other live queries of the
+   * same pages: a page must not get the watermark of a commit before all its queries are that far.
+   * Other pages hear about their queries from the commits that change them, or in another round.
+   */
+  private async catchUp(
+    state: BranchState<TTx>,
+    { headCommit, subs, resyncs }: Omit<StaleRuns<SharedSubscription<TTx, TAuth>>, "ran">,
+  ): Promise<void> {
+    // A resync runs all queries, and the branch may not have `headCommit` any more.
+    if (state.resyncs !== resyncs) return;
+    const pages = new Set<string>();
+    for (const sub of subs) {
+      for (const { subscriber } of sub.bindings.values()) pages.add(subscriber.id);
     }
+    if (pages.size === 0 || this.closed) return;
+    const ofPages = this.liveSubs(state.name).filter((sub) => {
+      for (const { subscriber } of sub.bindings.values()) if (pages.has(subscriber.id)) return true;
+      return false;
+    });
+    const stale = await this.reevaluateAndFanOut(
+      state,
+      headCommit,
+      Date.now(),
+      ofPages,
+      false,
+      pages,
+    );
+    // Another page can have an old result of a query that it shares: it opened the query during the
+    // run, or the commit that changed the result was matched with what the query reads by now.
+    // Not after a failure, which would only happen again: a reconnect runs all queries.
+    const missed = stale.ran.filter(isOutdated);
+    if (stale.subs.length + missed.length === 0) return;
+    // With writes that never stop, there is always a next time. Let other pages have their turn.
+    void this.enqueue(state, async () => {
+      // The commits handled in the meantime may have done it already.
+      const behind = stale.subs.filter((sub) => {
+        for (const { sent } of sub.bindings.values()) {
+          if (!sent || sent.commitId < stale.headCommit) return true;
+        }
+        return false;
+      });
+      const newest = Math.max(stale.headCommit, state.highWater);
+      await this.catchUp(state, {
+        headCommit: newest,
+        subs: [...behind, ...missed.filter(isOutdated)],
+        resyncs: stale.resyncs,
+      });
+    });
   }
 
   private makePatch(
