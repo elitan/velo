@@ -2309,7 +2309,7 @@ pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> Strin
 }
 
 /// Column metadata returned in query results & PG RowDescription.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColumnInfo {
     pub name: String,
     pub data_type: DataType,

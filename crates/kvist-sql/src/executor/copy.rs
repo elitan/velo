@@ -4,8 +4,8 @@ use super::columns::RowRules;
 use super::*;
 use crate::copy::{CopyReader, Field, Record};
 
-/// Rows of one part of the output.
-const ROWS_PER_PART: usize = 1000;
+/// Rows to read at once where that cannot stop after so many bytes.
+const ROWS_AT_ONCE: usize = 64;
 
 /// A running `COPY ... FROM STDIN`.
 pub struct CopyIn {
@@ -107,16 +107,16 @@ pub struct CopyOut {
 }
 
 enum CopyRows {
-    Query(std::vec::IntoIter<Vec<Value>>),
+    /// Some rows, and what comes after them.
+    Query(Vec<Vec<Value>>, Option<Box<RowStream>>),
     Table {
-        id: u32,
         decoder: RowDecoder,
         /// Positions of the columns.
         columns: Vec<usize>,
-        /// Unless a transaction has one.
+        /// Unless the rows of the transaction itself are among them.
         snapshot: Option<Arc<ReadSnapshot>>,
-        /// Key of the next row.
-        next: Option<Vec<u8>>,
+        /// Keys that are left.
+        range: Option<EncodedRange>,
     },
 }
 
@@ -326,8 +326,14 @@ impl Session {
             CopySource::Query(q) => {
                 s.set_ctid_use(query_uses_ctid(q));
                 s.check_statement(&Statement::Query((**q).clone()))?;
-                let result = s.exec_query(q, &[])?;
-                Ok((result.columns, CopyRows::Query(result.rows.into_iter())))
+                let (first, rest) = match s.can_stream_query(q) {
+                    true => s.read_first_part(q, &[], |s| s.exec_query(q, &[]))?,
+                    false => (s.exec_query(q, &[])?, None),
+                };
+                Ok((
+                    first.columns,
+                    CopyRows::Query(first.rows, rest.map(Box::new)),
+                ))
             }
             CopySource::Table {
                 schema,
@@ -370,59 +376,77 @@ impl Session {
             let sql = format!("SELECT {names} FROM {schema}.{}", quote(table));
             if let Statement::Query(q) = crate::parse_one(&sql)? {
                 let rows = self.exec_query(&q, &[])?.rows;
-                return Ok((infos, CopyRows::Query(rows.into_iter())));
+                return Ok((infos, CopyRows::Query(rows, None)));
             }
         }
+        let start = [&self.db_prefix[..], &row_prefix(found.id)].concat();
+        let end = next_prefix(&start);
         let rows = CopyRows::Table {
-            id: found.id,
             decoder: RowDecoder::new(&found),
             columns: positions,
-            snapshot: self.current_view_snapshot()?,
-            next: Some(row_prefix(found.id)),
+            snapshot: self.plain_snapshot(Some(&start), end.as_deref())?,
+            range: Some((Some(start), end)),
         };
         Ok((infos, rows))
     }
 
     /// The next rows of the output, or `None` after the last ones.
     pub fn copy_out_rows(&self, copy: &mut CopyOut) -> SqlResult<Option<Vec<Vec<Value>>>> {
-        let (id, decoder, columns, snapshot, next) = match &mut copy.rows {
-            CopyRows::Query(rows) => {
-                let part: Vec<_> = rows.take(ROWS_PER_PART).collect();
-                return Ok((!part.is_empty()).then_some(part));
+        let (decoder, columns, snapshot, range) = match &mut copy.rows {
+            CopyRows::Query(first, rest) => {
+                let mut rows = std::mem::take(first);
+                while let (true, Some(stream)) = (rows.is_empty(), rest.as_mut()) {
+                    rows = self.next_rows(stream)?;
+                    if stream.is_done() {
+                        *rest = None;
+                    }
+                }
+                return Ok((!rows.is_empty()).then_some(rows));
             }
             CopyRows::Table {
-                id,
                 decoder,
                 columns,
                 snapshot,
-                next,
-            } => (*id, decoder, columns, snapshot, next),
+                range,
+            } => (decoder, columns, snapshot, range),
         };
-        let Some(start) = next.take() else {
+        let Some((mut start, end)) = range.take() else {
             return Ok(None);
         };
-        let end = next_prefix(&row_prefix(id));
-        let read = |root: &dyn KvView| {
-            let view = DbScopedView {
-                inner: root,
-                prefix: &self.db_prefix,
-            };
-            view.kv_range_limit(Some(&start), end.as_deref(), Some(ROWS_PER_PART))
+        let max_bytes = PART_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        let (mut rows, mut bytes, mut last) = (Vec::new(), 0, None);
+        let mut read = |key: &[u8], raw: &[u8]| -> SqlResult<bool> {
+            let row = decoder.decode(raw)?;
+            rows.push(columns.iter().map(|&c| row[c].clone()).collect());
+            bytes += raw.len();
+            if bytes >= max_bytes {
+                last = Some([key, &[0]].concat());
+            }
+            Ok(last.is_none())
         };
-        let entries = match (snapshot, &self.tx) {
-            (Some(snapshot), _) => read(&**snapshot)?,
-            (None, Some(tx)) => read(&tx.view())?,
+        match (snapshot, &self.tx) {
+            (Some(snapshot), _) => (snapshot)
+                .for_each_in_range((start.as_deref(), end.as_deref()), false, None, read)
+                .map_err(stream::scan_error)?,
+            (None, Some(tx)) => loop {
+                let view = tx.view();
+                let entries =
+                    view.kv_range_limit(start.as_deref(), end.as_deref(), Some(ROWS_AT_ONCE))?;
+                let mut goes_on = entries.len() == ROWS_AT_ONCE;
+                for (key, raw) in &entries {
+                    if !read(key, raw)? {
+                        goes_on = false;
+                        break;
+                    }
+                }
+                match entries.last() {
+                    Some((key, _)) if goes_on => start = Some([&key[..], &[0]].concat()),
+                    _ => break,
+                }
+            },
             (None, None) => return Err(SqlError::internal("COPY lost its transaction")),
-        };
-        if let (ROWS_PER_PART, Some((last, _))) = (entries.len(), entries.last()) {
-            *next = Some([last.as_slice(), &[0]].concat());
         }
-        let rows = (entries.iter())
-            .map(|(_, raw)| {
-                let row = decoder.decode(raw)?;
-                Ok(columns.iter().map(|&c| row[c].clone()).collect())
-            })
-            .collect::<SqlResult<Vec<_>>>()?;
+        *range = last.map(|next| (Some(next), end));
         Ok((!rows.is_empty()).then_some(rows))
     }
 }

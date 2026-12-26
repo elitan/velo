@@ -429,7 +429,7 @@ impl LazyFilter<'_> {
 pub(crate) struct RowColumnsView<'a> {
     inner: &'a dyn KvView,
     rows: Vec<u8>,
-    columns: Columns<'a>,
+    pub(crate) columns: Columns<'a>,
 }
 
 impl<'a> RowColumnsView<'a> {
