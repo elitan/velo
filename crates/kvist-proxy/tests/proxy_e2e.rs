@@ -1255,7 +1255,9 @@ async fn odd_startups_do_not_tell_which_branches_exist() {
                 });
             }
             let ends: Vec<_> = seen.iter().map(|(_, end)| end.as_ref().err()).collect();
-            let same_end = ends[0].map(|e| e.kind()) == ends[1].map(|e| e.kind());
+            // How exactly it fails depends on whether the goodbye of the client or the end of the
+            // connection comes first.
+            let same_end = ends[0].is_none() == ends[1].is_none();
             if !same_end || seen.iter().any(|(answers, _)| *answers != expected) {
                 let show = |b: &[u8]| b.escape_ascii().to_string();
                 wrong.push(format!(
