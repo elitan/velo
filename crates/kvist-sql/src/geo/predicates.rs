@@ -1,0 +1,513 @@
+//! Predicates on planar geometries. They need only the side of a line that a point is on, which is
+//! exact, and never compute an intersection point. So they agree with each other, where PostGIS
+//! sometimes does not if a point is within a rounding error of an edge.
+
+use std::cmp::Ordering;
+
+use super::{BBox, Coord, Edge, Geometry, Polygon};
+use crate::error::{SqlError, SqlResult};
+
+/// The best one last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Location {
+    Outside,
+    Boundary,
+    Inside,
+}
+
+/// Every point, line and polygon in a geometry that is not empty.
+#[derive(Default)]
+pub(super) struct Parts<'a> {
+    points: Vec<Coord>,
+    lines: Vec<&'a [Coord]>,
+    polygons: Vec<&'a Polygon>,
+}
+
+impl<'a> Parts<'a> {
+    pub(super) fn of(geom: &'a Geometry) -> Self {
+        let mut parts = Self::default();
+        parts.add(geom);
+        parts
+    }
+
+    fn add(&mut self, geom: &'a Geometry) {
+        match geom {
+            Geometry::Point(p) => self.points.extend(p),
+            Geometry::LineString(l) => self.add_line(l),
+            Geometry::Polygon(p) => self.add_polygon(p),
+            Geometry::MultiPoint(ps) => self.points.extend(ps.iter().flatten()),
+            Geometry::MultiLineString(ls) => ls.iter().for_each(|l| self.add_line(l)),
+            Geometry::MultiPolygon(ps) => ps.iter().for_each(|p| self.add_polygon(p)),
+            Geometry::GeometryCollection(gs) => gs.iter().for_each(|g| self.add(g)),
+        }
+    }
+
+    /// A line without length is a point.
+    fn add_line(&mut self, line: &'a [Coord]) {
+        match line {
+            [] => {}
+            [first, rest @ ..] if rest.iter().all(|c| c == first) => self.points.push(*first),
+            _ => self.lines.push(line),
+        }
+    }
+
+    fn add_polygon(&mut self, p: &'a Polygon) {
+        if !p.exterior.is_empty() {
+            self.polygons.push(p);
+        }
+    }
+
+    pub(super) fn points(&self) -> &[Coord] {
+        &self.points
+    }
+
+    /// Of lines and rings.
+    pub(super) fn edges(&self) -> impl Iterator<Item = Edge> {
+        let rings = self.polygons.iter().flat_map(|p| polygon_edges(p));
+        self.line_edges().chain(rings)
+    }
+
+    fn line_edges(&self) -> impl Iterator<Item = Edge> {
+        self.lines.iter().flat_map(|l| path_edges(l))
+    }
+
+    fn locate(&self, at: Coord) -> Location {
+        let polygons = self.polygons.iter().map(|p| locate(polygon_edges(p), at));
+        let mut best = polygons.max().unwrap_or(Location::Outside);
+        if self.points.contains(&at) {
+            best = Location::Inside;
+        }
+        if best < Location::Inside {
+            best = best.max(self.locate_on_lines(at));
+        }
+        best
+    }
+
+    /// The boundary of lines is every end that an odd number of them share.
+    fn locate_on_lines(&self, at: Coord) -> Location {
+        let ends = (self.lines.iter())
+            .flat_map(|l| [l.first(), l.last()])
+            .filter(|end| *end == Some(&at));
+        if ends.count() % 2 == 1 {
+            return Location::Boundary;
+        }
+        if self.line_edges().any(|e| is_on(e, at)) {
+            Location::Inside
+        } else {
+            Location::Outside
+        }
+    }
+
+    fn is_in_polygon(&self, at: Coord) -> bool {
+        let mut polygons = self.polygons.iter();
+        polygons.any(|p| locate(polygon_edges(p), at) != Location::Outside)
+    }
+
+    /// Whether a line or polygon starts in a polygon of `other`.
+    fn starts_in(&self, other: &Self) -> bool {
+        let lines = self.lines.iter().map(|l| l[0]);
+        let mut starts = lines.chain(self.polygons.iter().map(|p| p.exterior[0]));
+        !other.polygons.is_empty() && starts.any(|start| other.is_in_polygon(start))
+    }
+}
+
+fn path_edges(path: &[Coord]) -> impl Iterator<Item = Edge> {
+    path.windows(2).map(|w| (w[0], w[1]))
+}
+
+fn polygon_edges(p: &Polygon) -> impl Iterator<Item = Edge> {
+    p.rings().flat_map(|r| path_edges(r))
+}
+
+pub(super) fn covers(a: &Geometry, b: &Geometry) -> SqlResult<bool> {
+    Ok(relate(a, b)?.is_some())
+}
+
+pub(super) fn contains(a: &Geometry, b: &Geometry) -> SqlResult<bool> {
+    Ok(relate(a, b)? == Some(true))
+}
+
+/// `None` if `a` does not cover `b`, and otherwise whether their interiors have a point in common.
+fn relate(a: &Geometry, b: &Geometry) -> SqlResult<Option<bool>> {
+    if a.is_empty() || b.is_empty() {
+        return Ok(None);
+    }
+    let is_collection = matches!(a, Geometry::GeometryCollection(_));
+    let (a_parts, b_parts) = (Parts::of(a), Parts::of(b));
+    let mut interiors = false;
+    if !b_parts.lines.is_empty() || !b_parts.polygons.is_empty() {
+        // The parts of a collection can overlap, so together they can cover what none does alone.
+        if is_collection && a_parts.lines.len() + a_parts.polygons.len() > 1 {
+            return Err(SqlError::feature_not_supported(
+                "a GeometryCollection of several lines or polygons can only be tested for points",
+            ));
+        }
+        let (Some(a_box), Some(b_box)) = (BBox::of(a), BBox::of(b)) else {
+            return Ok(None);
+        };
+        if !a_box.contains(&b_box) {
+            return Ok(None);
+        }
+        let area = EdgeIndex::near(&a_parts.polygons, &b_box);
+        let lines = EdgeIndex::new(a_parts.line_edges());
+        for edge in b_parts.line_edges() {
+            let covered = if a_parts.polygons.is_empty() {
+                lines.covers_along(edge).then_some(true)
+            } else {
+                area.covers_edge(edge)
+            };
+            match covered {
+                Some(inside) => interiors |= inside,
+                None => return Ok(None),
+            }
+        }
+        if !b_parts.polygons.is_empty() {
+            if !area.covers_area(&EdgeIndex::near(&b_parts.polygons, &b_box)) {
+                return Ok(None);
+            }
+            interiors = true;
+        }
+    }
+    for p in &b_parts.points {
+        match a_parts.locate(*p) {
+            Location::Outside => return Ok(None),
+            Location::Boundary => {}
+            Location::Inside => interiors = true,
+        }
+    }
+    Ok(Some(interiors))
+}
+
+pub(super) fn intersects(a: &Geometry, b: &Geometry) -> bool {
+    let (Some(a_box), Some(b_box)) = (BBox::of(a), BBox::of(b)) else {
+        return false;
+    };
+    if !a_box.intersects(&b_box) {
+        return false;
+    }
+    let (a, b) = (Parts::of(a), Parts::of(b));
+    let touches = |points: &[Coord], other: &Parts| {
+        (points.iter()).any(|p| other.locate(*p) != Location::Outside)
+    };
+    if touches(&a.points, &b) || touches(&b.points, &a) {
+        return true;
+    }
+    let near_a = EdgeIndex::new(b.edges().filter(|e| BBox::of_edge(*e).intersects(&a_box)));
+    let mut near_b = (a.edges()).filter(|e| BBox::of_edge(*e).intersects(&b_box));
+    near_b.any(|e| near_a.close_to(e).any(|f| edges_intersect(e, f)))
+        || a.starts_in(&b)
+        || b.starts_in(&a)
+}
+
+/// Edges of lines or polygons, in horizontal strips to find those at some height.
+struct EdgeIndex {
+    /// With the number of the polygon.
+    edges: Vec<(usize, Edge)>,
+    /// The positions in `edges`, in order. An edge is in every strip that it touches.
+    strips: Vec<Vec<usize>>,
+    bottom: f64,
+    strip_height: f64,
+}
+
+/// More would need too much memory for polygons with many high edges.
+const MAX_STRIPS: usize = 256;
+
+impl EdgeIndex {
+    fn new(edges: impl Iterator<Item = Edge>) -> Self {
+        Self::build(edges.map(|e| (0, e)).collect())
+    }
+
+    /// The edges of polygons that matter for locations in `bbox`. These are found by going right, so
+    /// everything on the right stays.
+    fn near(polygons: &[&Polygon], bbox: &BBox) -> Self {
+        let edges = polygons
+            .iter()
+            .enumerate()
+            .flat_map(|(i, p)| polygon_edges(p).map(move |e| (i, e)));
+        let near = |(_, e): &(usize, Edge)| {
+            let e = BBox::of_edge(*e);
+            e.min.y <= bbox.max.y && e.max.y >= bbox.min.y && e.max.x >= bbox.min.x
+        };
+        Self::build(edges.filter(near).collect())
+    }
+
+    fn build(edges: Vec<(usize, Edge)>) -> Self {
+        let boxes = || edges.iter().map(|(_, e)| BBox::of_edge(*e));
+        let bottom = boxes().map(|b| b.min.y).fold(f64::INFINITY, f64::min);
+        let top = boxes().map(|b| b.max.y).fold(f64::NEG_INFINITY, f64::max);
+        let count = edges.len().isqrt().clamp(1, MAX_STRIPS);
+        let mut index = Self {
+            strips: vec![vec![]; count],
+            bottom,
+            strip_height: (top - bottom) / count as f64,
+            edges: vec![],
+        };
+        for (i, (_, edge)) in edges.iter().enumerate() {
+            let strips = index.strips_of(*edge);
+            index.strips[strips].iter_mut().for_each(|s| s.push(i));
+        }
+        index.edges = edges;
+        index
+    }
+
+    /// Never decreases when `y` increases. Conversion of a float to an integer saturates, and makes 0
+    /// of NaN, which there is if all are at the same height.
+    fn strip(&self, y: f64) -> usize {
+        (((y - self.bottom) / self.strip_height) as usize).min(self.strips.len() - 1)
+    }
+
+    fn strips_of(&self, edge: Edge) -> std::ops::RangeInclusive<usize> {
+        let bbox = BBox::of_edge(edge);
+        self.strip(bbox.min.y)..=self.strip(bbox.max.y)
+    }
+
+    /// Contains every edge that touches this one, some more than once.
+    fn close_to(&self, edge: Edge) -> impl Iterator<Item = Edge> {
+        let bbox = BBox::of_edge(edge);
+        (self.strips[self.strips_of(edge)].iter().flatten())
+            .map(|&i| self.edges[i].1)
+            .filter(move |e| BBox::of_edge(*e).intersects(&bbox))
+    }
+
+    /// Whether a polygon is directly to the left of the start of the edge from `p` to `q`.
+    ///
+    /// That is the place infinitely close to `p`: first a step from `p` in the direction of `q`, and
+    /// then a much smaller one to the left. It is never on an edge. As usual, it is inside if there is
+    /// an odd number of edges to the right of it.
+    fn is_left_of(&self, p: Coord, q: Coord) -> bool {
+        // Whether what is as high as `p` is above that place.
+        let level_is_above = q.y < p.y || (q.y == p.y && q.x < p.x);
+        let is_above = |c: Coord| c.y > p.y || (c.y == p.y && level_is_above);
+        let mut inside = false;
+        let mut current = 0;
+        for &i in &self.strips[self.strip(p.y)] {
+            let (polygon, (a, b)) = self.edges[i];
+            if polygon != current {
+                if inside {
+                    return true;
+                }
+                current = polygon;
+            }
+            if is_above(a) == is_above(b) || (a.x < p.x && b.x < p.x) {
+                continue;
+            }
+            let up = b.y > a.y;
+            let side = match orient(a, b, p) {
+                0 => match orient(a, b, q) {
+                    // The edge goes along `p` and `q`, so if it has the same direction, the place is on
+                    // its left too.
+                    0 if up == (q.y > p.y) => 1,
+                    0 => -1,
+                    side => side,
+                },
+                side => side,
+            };
+            if (side > 0) == up {
+                inside = !inside;
+            }
+        }
+        inside
+    }
+
+    /// `None` if the polygons do not cover it, and otherwise whether some of it is not on a boundary.
+    fn covers_edge(&self, edge: Edge) -> Option<bool> {
+        let mut inside = false;
+        for (p, q) in self.split(edge)? {
+            match (self.is_left_of(p, q), self.is_left_of(q, p)) {
+                (false, false) => return None,
+                (left, right) => inside |= left && right,
+            }
+        }
+        Some(inside)
+    }
+
+    /// If some of `b` were outside, then next to that would be an edge of one of them that has `b`
+    /// on a side where these polygons are not.
+    fn covers_area(&self, b: &Self) -> bool {
+        let covers_left = |p, q| !b.is_left_of(p, q) || self.is_left_of(p, q);
+        let covers_sides = |(p, q): Edge| covers_left(p, q) && covers_left(q, p);
+        let along_b = |(_, e): &(usize, Edge)| {
+            self.covers_edge(*e).is_some()
+                && (self.split(*e)).is_some_and(|pieces| pieces.into_iter().all(covers_sides))
+        };
+        let along_self = |(_, e): &(usize, Edge)| {
+            (b.split(*e)).is_some_and(|pieces| pieces.into_iter().all(covers_sides))
+        };
+        b.edges.iter().all(along_b) && self.edges.iter().all(along_self)
+    }
+
+    /// Cuts an edge where these edges touch it or end on it, so that the rest of each piece is either
+    /// along one of them or away from all. `None` if one goes across, which leaves a valid polygon.
+    fn split(&self, edge: Edge) -> Option<Vec<Edge>> {
+        let (s, e) = edge;
+        if s == e {
+            return Some(vec![]);
+        }
+        let bbox = BBox::of_edge(edge);
+        let mut cuts = vec![s, e];
+        for (c, d) in self.close_to(edge) {
+            let (side_c, side_d) = (orient(s, e, c), orient(s, e, d));
+            for (end, side) in [(c, side_c), (d, side_d)] {
+                if side == 0 && bbox.contains_coord(end) {
+                    cuts.push(end);
+                }
+            }
+            if side_c * side_d < 0 && orient(c, d, s) * orient(c, d, e) < 0 {
+                return None;
+            }
+        }
+        cuts.sort_unstable_by(|a, b| compare(*a, *b));
+        cuts.dedup();
+        if compare(s, e).is_gt() {
+            cuts.reverse();
+        }
+        Some(path_edges(&cuts).collect())
+    }
+
+    /// Whether these edges lie along all of it together.
+    fn covers_along(&self, edge: Edge) -> bool {
+        let sorted = |(a, b): Edge| {
+            if compare(a, b).is_gt() {
+                (b, a)
+            } else {
+                (a, b)
+            }
+        };
+        let (s, e) = sorted(edge);
+        if s == e {
+            return true; // The edges next to it have this point too.
+        }
+        let mut along: Vec<_> = (self.close_to(edge))
+            .map(sorted)
+            .filter(|(c, d)| orient(s, e, *c) == 0 && orient(s, e, *d) == 0)
+            .collect();
+        along.sort_unstable_by(|a, b| compare(a.0, b.0));
+        let mut covered_to = s;
+        for (c, d) in along {
+            if compare(c, covered_to).is_gt() {
+                return false;
+            }
+            if compare(d, covered_to).is_gt() {
+                covered_to = d;
+            }
+        }
+        compare(covered_to, e).is_ge()
+    }
+}
+
+/// Orders points on the same straight line.
+fn compare(a: Coord, b: Coord) -> Ordering {
+    // Not `total_cmp`, which has -0 before 0.
+    let by = |a: f64, b: f64| a.partial_cmp(&b).unwrap_or(Ordering::Equal);
+    by(a.x, b.x).then(by(a.y, b.y))
+}
+
+fn is_on(edge: Edge, at: Coord) -> bool {
+    BBox::of_edge(edge).contains_coord(at) && orient(edge.0, edge.1, at) == 0
+}
+
+fn edges_intersect(e: Edge, f: Edge) -> bool {
+    let ((a, b), (c, d)) = (e, f);
+    BBox::of_edge(e).intersects(&BBox::of_edge(f))
+        && orient(a, b, c) * orient(a, b, d) <= 0
+        && orient(c, d, a) * orient(c, d, b) <= 0
+}
+
+/// Counts the edges of a polygon to the right of `at`. Holes need nothing special.
+fn locate(edges: impl Iterator<Item = Edge>, at: Coord) -> Location {
+    let mut inside = false;
+    for (a, b) in edges {
+        if (a.y > at.y && b.y > at.y) || (a.y < at.y && b.y < at.y) || (a.x < at.x && b.x < at.x) {
+            continue;
+        }
+        if is_on((a, b), at) {
+            return Location::Boundary;
+        }
+        if (a.y > at.y) != (b.y > at.y) && (orient(a, b, at) > 0) == (b.y > a.y) {
+            inside = !inside;
+        }
+    }
+    if inside {
+        Location::Inside
+    } else {
+        Location::Outside
+    }
+}
+
+/// The exact sign of the area of a triangle: 1 if `c` is to the left of the line from `a` to `b`,
+/// -1 if it is to the right and 0 if it is on the line.
+fn orient(a: Coord, b: Coord, c: Coord) -> i8 {
+    let left = (a.x - c.x) * (b.y - c.y);
+    let right = (a.y - c.y) * (b.x - c.x);
+    let det = left - right;
+    // The error bound of Shewchuk's "Adaptive Precision Floating-Point Arithmetic", plus something
+    // for products that are too small for all their digits.
+    let error = 3.330_669_073_875_471_6e-16 * (left.abs() + right.abs()) + 1e-300;
+    if det.abs() > error && error.is_finite() {
+        return sign(det);
+    }
+    exact_orient(a, b, c)
+}
+
+fn sign(d: f64) -> i8 {
+    i8::from(d > 0.0) - i8::from(d < 0.0)
+}
+
+/// Adds up all products without rounding, as a list of floats that do not overlap.
+#[cold]
+fn exact_orient(a: Coord, b: Coord, c: Coord) -> i8 {
+    if a == b || b == c || a == c {
+        return 0;
+    }
+    // Keeps products in the range of a float. A power of two changes no digits.
+    let largest = [a.x, a.y, b.x, b.y, c.x, c.y]
+        .into_iter()
+        .fold(0.0, |m: f64, v| m.max(v.abs()));
+    let scale = if largest > 1e140 {
+        2f64.powi(-600)
+    } else if largest < 1e-140 {
+        2f64.powi(600)
+    } else {
+        1.0
+    };
+    let [a, b, c] = [a, b, c].map(|p| Coord::new(p.x * scale, p.y * scale));
+    let products = [
+        (a.x, b.y),
+        (-a.x, c.y),
+        (-c.x, b.y),
+        (-a.y, b.x),
+        (a.y, c.x),
+        (c.y, b.x),
+    ];
+    let mut sum = [0.0; 12];
+    let mut len = 0;
+    for (x, y) in products {
+        let product = x * y;
+        for mut carry in [x.mul_add(y, -product), product] {
+            let mut kept = 0;
+            for i in 0..len {
+                let (total, rest) = two_sum(carry, sum[i]);
+                carry = total;
+                if rest != 0.0 {
+                    sum[kept] = rest;
+                    kept += 1;
+                }
+            }
+            if carry != 0.0 {
+                sum[kept] = carry;
+                kept += 1;
+            }
+            len = kept;
+        }
+    }
+    // The last one is larger than all others together.
+    if len == 0 { 0 } else { sign(sum[len - 1]) }
+}
+
+/// The rounded sum, and what rounding took from it.
+pub(super) fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let sum = a + b;
+    let b_part = sum - a;
+    let rest = (a - (sum - b_part)) + (b - b_part);
+    (sum, rest)
+}

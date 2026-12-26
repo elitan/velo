@@ -17,6 +17,7 @@ pub mod eval;
 pub mod executor;
 mod foreign_keys;
 pub mod format;
+pub mod geo;
 mod interrupt;
 pub mod interval;
 mod key_lookup;
