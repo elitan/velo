@@ -10,7 +10,7 @@ pub use protocol::{
     CancelRequest, HandshakeStep, ParsedStartup, RouteResolution, encode_pg_error,
     read_handshake_step, read_startup_message,
 };
-pub use router::{BranchRoute, BranchRouteTable, ProxyStats};
+pub use router::{BranchRoute, BranchRouteTable, ConnGuard, ConnStart, ProxyStats};
 pub use server::{
     BranchLifecycleController, ProxyConfig, ProxyServer, ProxyTlsConfig, WakeOutcome,
 };

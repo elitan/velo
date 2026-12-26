@@ -12,7 +12,8 @@ use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream};
+use socket2::{SockRef, TcpKeepalive};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
@@ -22,8 +23,15 @@ use crate::protocol::{
     CancelRequest, HandshakeStep, KeySniffingStream, RouteResolution, encode_pg_error,
     read_handshake_step, reject_unknown_branch_scram, startup_with_client_addr,
 };
-use crate::router::BranchRouteTable;
+use crate::router::{BranchRouteTable, ConnStart};
 use crate::sni::route_key_from_sni;
+
+/// How long a client may take to notice that its session has ended. After that the proxy hangs up.
+const LINGER: Duration = Duration::from_secs(3);
+
+/// How many clients above `max_connections` are told why they are turned away, at the same time.
+/// All others are just disconnected.
+const MAX_REJECTIONS: usize = 64;
 
 /// Optional TLS termination settings for PostgreSQL `SSLRequest` connections.
 #[derive(Debug, Clone)]
@@ -288,6 +296,7 @@ impl ProxyServer {
             in_flight: AtomicUsize::new(0),
             drain_notify: Notify::new(),
         });
+        let rejections = Arc::new(Semaphore::new(MAX_REJECTIONS));
 
         let reaper_routes = Arc::clone(&self.routes);
         let reaper_ctrl = Arc::clone(&self.controller);
@@ -329,7 +338,11 @@ impl ProxyServer {
                         Ok((mut stream, peer)) => {
                             let Ok(permit) = Arc::clone(&runtime.global_semaphore).try_acquire_owned() else {
                                 tracing::warn!(%peer, "proxy rejected connection: global max_connections reached");
+                                let Ok(rejection) = Arc::clone(&rejections).try_acquire_owned() else {
+                                    continue;
+                                };
                                 tokio::spawn(async move {
+                                    let _rejection = rejection;
                                     let _ = reject_before_startup(
                                         &mut stream,
                                         "53300",
@@ -376,17 +389,6 @@ impl Drop for InFlightGuard {
     }
 }
 
-struct ActiveConnGuard {
-    routes: Arc<BranchRouteTable>,
-    branch_id: String,
-}
-
-impl Drop for ActiveConnGuard {
-    fn drop(&mut self) {
-        self.routes.mark_conn_end(&self.branch_id);
-    }
-}
-
 struct CancelKeyGuard {
     runtime: Arc<SharedProxyRuntime>,
     key: std::sync::Mutex<Option<(i32, i32)>>,
@@ -421,8 +423,20 @@ async fn reject_before_startup(
     Ok(())
 }
 
+/// Notice clients whose machine or network disappeared without a word, within two minutes.
+fn detect_dead_peer(client: &TcpStream) -> std::io::Result<()> {
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(6);
+    SockRef::from(client).set_tcp_keepalive(&keepalive)
+}
+
 async fn handle_client(mut client: TcpStream, runtime: Arc<SharedProxyRuntime>) -> Result<()> {
     let _ = client.set_nodelay(true);
+    if let Err(err) = detect_dead_peer(&client) {
+        tracing::debug!(error = %err, "failed to enable TCP keepalive");
+    }
     let peer = client.peer_addr().ok();
 
     // Step 1: negotiate optional TLS via PostgreSQL `SSLRequest`
@@ -569,7 +583,8 @@ where
 
     let branch_id = route.branch_id.clone();
 
-    if !(runtime.routes).try_conn_start(&branch_id, runtime.max_connections_per_branch) {
+    let started = (runtime.routes).try_conn_start(&branch_id, runtime.max_connections_per_branch);
+    let ConnStart::Counted(_guard) = started else {
         tracing::warn!(
             branch = %route.branch_slug,
             limit = runtime.max_connections_per_branch,
@@ -586,11 +601,6 @@ where
         let err_pkt = encode_pg_error("53300", &msg);
         let _ = client.write_all(&err_pkt).await;
         return Ok(());
-    }
-
-    let _guard = ActiveConnGuard {
-        routes: Arc::clone(&runtime.routes),
-        branch_id: branch_id.clone(),
     };
 
     let mut backend = match open_backend(&branch_id, &runtime).await {
@@ -634,8 +644,54 @@ where
         }
     });
 
-    let _ = tokio::io::copy_bidirectional(&mut wrapped_client, &mut backend).await;
+    relay(&mut wrapped_client, backend).await;
     Ok(())
+}
+
+/// Copy in both directions until the session is over.
+///
+/// It is over when the backend closes it, whatever the client does then: one that never hangs up
+/// must not keep its connection slot. It is not over when only the client stops sending.
+async fn relay<C: AsyncRead + AsyncWrite + Unpin>(client: &mut C, backend: DuplexStream) {
+    let (mut from_client, mut to_client) = tokio::io::split(client);
+    let (mut from_backend, mut to_backend) = tokio::io::split(backend);
+
+    {
+        let mut requests = std::pin::pin!(async {
+            let mut buf = vec![0; 8 * 1024];
+            loop {
+                let len = match from_client.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(len) => len,
+                    Err(_) => return false,
+                };
+                if to_backend.write_all(&buf[..len]).await.is_err() {
+                    // The backend is gone, but its last answers may still be on their way.
+                    return true;
+                }
+            }
+            let _ = to_backend.shutdown().await;
+            true
+        });
+        let mut answers = std::pin::pin!(async {
+            let copied = tokio::io::copy(&mut from_backend, &mut to_client).await;
+            copied.is_ok()
+        });
+        let client_is_there = tokio::select! {
+            sent = &mut answers => sent,
+            listens = &mut requests => listens && answers.await,
+        };
+        if !client_is_there {
+            return;
+        }
+    }
+
+    // Closing a socket with unread data would throw away what the client did not read yet.
+    let _ = tokio::time::timeout(LINGER, async {
+        to_client.shutdown().await?;
+        tokio::io::copy(&mut from_client, &mut tokio::io::sink()).await
+    })
+    .await;
 }
 
 /// Connect to a branch, waking it first if necessary.
@@ -832,28 +888,11 @@ async fn run_idle_reaper(
                                 BranchLifecycleState::Running | BranchLifecycleState::Frozen
                             )
                         {
-                            let bid = route.branch_id.clone();
-                            let ctrl = Arc::clone(&controller);
-                            let r = Arc::clone(&routes);
+                            let (routes, ctrl) = (Arc::clone(&routes), Arc::clone(&controller));
                             tokio::spawn(async move {
-                                if let Some(lock) = r.wake_lock(&bid) {
-                                    let _g = lock.lock().await;
-                                    if r.active_connections(&bid) == 0
-                                        && let Some(curr) = r.get_by_id(&bid)
-                                        && (Utc::now() - curr.last_active_at)
-                                            .to_std()
-                                            .map(|d| d >= stop_after)
-                                            .unwrap_or(false)
-                                        && matches!(
-                                            curr.state,
-                                            BranchLifecycleState::Running | BranchLifecycleState::Frozen
-                                        )
-                                        && ctrl.stop_branch(&bid).await.is_ok()
-                                    {
-                                        r.update_state(&bid, BranchLifecycleState::Stopped);
-                                        tracing::info!(branch_id = %bid, "tier-2 auto-stopped idle branch");
-                                    }
-                                }
+                                let bid = &route.branch_id;
+                                let stopped = BranchLifecycleState::Stopped;
+                                park_if_idle(&routes, bid, stop_after, stopped, ctrl.stop_branch(bid)).await;
                             });
                             continue;
                         }
@@ -861,29 +900,57 @@ async fn run_idle_reaper(
                     // Tier-1: Freeze (0% CPU, < 2ms wake)
                     if let Some(freeze_after) = config.freeze_after
                         && idle >= freeze_after && route.state == BranchLifecycleState::Running {
-                            let bid = route.branch_id.clone();
-                            let ctrl = Arc::clone(&controller);
-                            let r = Arc::clone(&routes);
+                            let (routes, ctrl) = (Arc::clone(&routes), Arc::clone(&controller));
                             tokio::spawn(async move {
-                                if let Some(lock) = r.wake_lock(&bid) {
-                                    let _g = lock.lock().await;
-                                    if r.active_connections(&bid) == 0
-                                        && let Some(curr) = r.get_by_id(&bid)
-                                        && (Utc::now() - curr.last_active_at)
-                                            .to_std()
-                                            .map(|d| d >= freeze_after)
-                                            .unwrap_or(false)
-                                        && curr.state == BranchLifecycleState::Running
-                                        && ctrl.freeze_branch(&bid).await.is_ok()
-                                    {
-                                        r.update_state(&bid, BranchLifecycleState::Frozen);
-                                        tracing::info!(branch_id = %bid, "tier-1 auto-froze idle branch");
-                                    }
-                                }
+                                let bid = &route.branch_id;
+                                let frozen = BranchLifecycleState::Frozen;
+                                park_if_idle(&routes, bid, freeze_after, frozen, ctrl.freeze_branch(bid)).await;
                             });
                         }
                 }
             }
         }
+    }
+}
+
+/// Freeze or stop a branch with `work`, unless somebody uses it.
+async fn park_if_idle(
+    routes: &BranchRouteTable,
+    branch_id: &str,
+    idle_for: Duration,
+    parked: BranchLifecycleState,
+    work: impl Future<Output = Result<()>>,
+) {
+    let Some(lock) = routes.wake_lock(branch_id) else {
+        return;
+    };
+    let _guard = lock.lock().await;
+    let Some(before) = routes.park_if_idle(branch_id, idle_for, parked) else {
+        return;
+    };
+    match work.await {
+        Ok(()) => tracing::info!(branch_id, state = ?parked, "parked idle branch"),
+        Err(err) => {
+            tracing::warn!(branch_id, state = ?parked, error = %err, "failed to park idle branch");
+            routes.unpark(branch_id, parked, before);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_dead_peer_is_noticed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).await;
+        let (accepted, _) = listener.accept().await.unwrap();
+        detect_dead_peer(&accepted).unwrap();
+        let socket = SockRef::from(&accepted);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(socket.tcp_keepalive_time().unwrap().as_secs(), 60);
+        assert_eq!(socket.tcp_keepalive_interval().unwrap().as_secs(), 10);
+        assert_eq!(socket.tcp_keepalive_retries().unwrap(), 6);
     }
 }
