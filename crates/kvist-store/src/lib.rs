@@ -12,6 +12,9 @@
 
 pub mod btree;
 pub mod cache;
+mod checkpoint;
+#[cfg(test)]
+mod crash_tests;
 pub mod dag;
 pub mod dst;
 pub mod error;

@@ -98,6 +98,11 @@ pub struct DagState {
     pub undone: BTreeMap<CommitId, CommitId>,
 }
 
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
 impl DagState {
     pub fn initial(now_ms: u64) -> Self {
         let root_commit = CommitNode {
@@ -382,39 +387,62 @@ impl DagState {
     /// Compact binary encoding for the DAG state (stored in Meta pages on checkpoint).
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(512);
-        let put_str = |o: &mut Vec<u8>, s: &str| {
-            o.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            o.extend_from_slice(s.as_bytes());
-        };
-        put_str(&mut out, &self.default_branch);
-        out.extend_from_slice(&self.next_commit_id.to_le_bytes());
+        self.encode_head(&mut out);
+        self.encode_commits(0, usize::MAX, &mut out);
+        self.encode_refs(&mut out);
+        self.encode_tail(&self.free_pages, &mut out);
+        out
+    }
 
+    // The parts of `encode`, in order. The commits may come in several pieces and in any order:
+    // `decode` sorts them by id.
+
+    /// Everything up to and including the number of commits.
+    pub(crate) fn encode_head(&self, out: &mut Vec<u8>) {
+        put_str(out, &self.default_branch);
+        out.extend_from_slice(&self.next_commit_id.to_le_bytes());
         out.extend_from_slice(&(self.commits.len() as u32).to_le_bytes());
-        for c in self.commits.values() {
+    }
+
+    /// Up to `limit` commits with ids from `from` on. Returns how many, and the last id.
+    pub(crate) fn encode_commits(
+        &self,
+        from: u64,
+        limit: usize,
+        out: &mut Vec<u8>,
+    ) -> (usize, Option<u64>) {
+        let (mut count, mut last) = (0, None);
+        for c in self.commits.range(from..).map(|(_, c)| c).take(limit) {
             out.extend_from_slice(&c.id.0.to_le_bytes());
             out.extend_from_slice(&c.parent.map_or(0u64, |p| p.0).to_le_bytes());
             out.extend_from_slice(&c.second_parent.map_or(0u64, |p| p.0).to_le_bytes());
             out.extend_from_slice(&c.root_page.to_le_bytes());
             out.extend_from_slice(&c.timestamp_ms.to_le_bytes());
-            put_str(&mut out, &c.message);
+            put_str(out, &c.message);
+            (count, last) = (count + 1, Some(c.id.0));
         }
+        (count, last)
+    }
 
+    pub(crate) fn encode_refs(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&(self.branches.len() as u32).to_le_bytes());
         for b in self.branches.values() {
-            put_str(&mut out, &b.name);
+            put_str(out, &b.name);
             out.extend_from_slice(&b.head.0.to_le_bytes());
             out.extend_from_slice(&b.created_at_ms.to_le_bytes());
         }
 
         out.extend_from_slice(&(self.snapshots.len() as u32).to_le_bytes());
         for s in self.snapshots.values() {
-            put_str(&mut out, &s.name);
+            put_str(out, &s.name);
             out.extend_from_slice(&s.commit.0.to_le_bytes());
             out.extend_from_slice(&s.created_at_ms.to_le_bytes());
         }
+    }
 
-        out.extend_from_slice(&(self.free_pages.len() as u32).to_le_bytes());
-        for &pid in &self.free_pages {
+    pub(crate) fn encode_tail(&self, free_pages: &[PageId], out: &mut Vec<u8>) {
+        out.extend_from_slice(&(free_pages.len() as u32).to_le_bytes());
+        for &pid in free_pages {
             out.extend_from_slice(&pid.to_le_bytes());
         }
 
@@ -436,7 +464,6 @@ impl DagState {
                 out.extend_from_slice(&head.0.to_le_bytes());
             }
         }
-        out
     }
 
     pub fn decode(src: &[u8]) -> Result<Self> {

@@ -337,22 +337,6 @@ impl<'a> PageAlloc<'a> {
         }
         next_pid
     }
-
-    pub fn write_meta_blob(&mut self, bytes: &[u8]) -> PageId {
-        if bytes.is_empty() {
-            return 0;
-        }
-        let chunks: Vec<&[u8]> = bytes.chunks(Page::OVERFLOW_CAPACITY).collect();
-        let mut next_pid = 0u64;
-        for chunk in chunks.into_iter().rev() {
-            let pid = self.alloc_page();
-            let mut page = Page::new(PageKind::Meta, self.tx_id);
-            page.set_payload(chunk, next_pid);
-            self.cache.put_dirty(pid, page);
-            next_pid = pid;
-        }
-        next_pid
-    }
 }
 
 fn corrupt(page_id: PageId, reason: impl Into<String>) -> StoreError {

@@ -202,8 +202,9 @@ fn a_power_cut_while_the_wal_is_reused_leaves_no_gap_and_no_old_records() {
                 }
                 durable = i + 1;
             }
-            disks.crash(&mut rng);
+            // First, or a checkpoint in the background goes on once the power is back.
             drop(store);
+            disks.crash(&mut rng);
 
             let store = disks.open(1_500);
             let ctx = format!("cut_after={cut_after} run={run}");
