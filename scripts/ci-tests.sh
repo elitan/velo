@@ -22,8 +22,8 @@ esac
 
 log="${CARGO_TARGET_DIR:-target}/cargo-test.log"
 mkdir -p "$(dirname "$log")"
-CARGO_TERM_COLOR=never cargo nextest run --config-file scripts/nextest.toml "${args[@]}" \
-  --lib --bins --tests --no-fail-fast --status-level slow --final-status-level fail 2>&1 | tee "$log"
+CARGO_TERM_COLOR=never cargo nextest run "${args[@]}" --lib --bins --tests --no-fail-fast \
+  --status-level slow --final-status-level fail 2>&1 | tee "$log"
 rc=${PIPESTATUS[0]}
 if [[ $rc != 0 && "${GITHUB_ACTIONS:-}" == true ]]; then
   # The names of the failed tests are after the summary.
