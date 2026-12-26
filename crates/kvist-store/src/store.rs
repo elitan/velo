@@ -13,8 +13,8 @@ use parking_lot::{Mutex, ReentrantMutex, RwLock, RwLockReadGuard};
 use crate::btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, MergeConflict, PageAlloc, btree_bulk_put_sorted,
     btree_collect_range_subtrees, btree_delete, btree_diff, btree_estimate_range,
-    btree_flatten_if_high, btree_for_each_range, btree_get, btree_get_with, btree_put,
-    btree_range_limit, btree_rough_range_size, btree_three_way_merge, btree_verify,
+    btree_flatten_if_high, btree_for_each_range, btree_get, btree_get_with, btree_is_short_scan,
+    btree_put, btree_range_limit, btree_rough_range_size, btree_three_way_merge, btree_verify,
     collect_reachable_pages, read_meta_blob,
 };
 use crate::cache::{FxHashMap, PageCache};
@@ -1466,7 +1466,11 @@ impl ReadSnapshot {
             max_workers * 2,
         )
         .map_err(Ok)?;
-        if subtrees.len() < 4 || max_workers <= 1 {
+        let one_thread = subtrees.len() < 4
+            || max_workers <= 1
+            || btree_is_short_scan(&*self.shared.data_io, &self.shared.cache, &subtrees)
+                .map_err(Ok)?;
+        if one_thread {
             let mut acc = init();
             let _ = btree_for_each_range(
                 &*self.shared.data_io,
