@@ -143,6 +143,9 @@ pub async fn revoke(ctx: Ctx<AppState>, input: RevokeApiKeyInput) -> RpcResult<R
     Ok(RevokeApiKeyOutput { revoked })
 }
 
+/// An authenticated request rewrites `last_used_at` only when it is at least this old.
+const LAST_USED_RESOLUTION: chrono::Duration = chrono::Duration::seconds(60);
+
 /// Look up the key behind a bearer token. Unknown, revoked and expired keys are `UNAUTHORIZED`.
 pub async fn authenticate_api_key(db: &SqlitePool, raw_token: &str) -> RpcResult<ApiKey> {
     let token = raw_token.trim();
@@ -164,13 +167,20 @@ pub async fn authenticate_api_key(db: &SqlitePool, raw_token: &str) -> RpcResult
     if key.expires_at.is_some_and(|at| at <= now) {
         return Err(RpcError::unauthorized("This API key has expired"));
     }
-    let _ = sqlx::query!(
-        r#"UPDATE api_keys SET last_used_at = $1 WHERE id = $2"#,
-        now,
-        key.id
-    )
-    .execute(db)
-    .await;
+    // Skipped while recent, so that reads do not queue for SQLite's single write lock. A time in
+    // the future (the clock moved back) counts as old.
+    if key
+        .last_used_at
+        .is_none_or(|at| (now - at).abs() >= LAST_USED_RESOLUTION)
+    {
+        let _ = sqlx::query!(
+            r#"UPDATE api_keys SET last_used_at = $1 WHERE id = $2"#,
+            now,
+            key.id
+        )
+        .execute(db)
+        .await;
+    }
     Ok(key)
 }
 

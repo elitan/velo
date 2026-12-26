@@ -318,6 +318,7 @@ async fn sessions_can_be_terminated_in_every_state() {
     let s = srv.wait_for("blocked", |s| s.waiting_for_lock).await;
     assert!(srv.telemetry.terminate(s.pid));
     assert_eq!(code(&run.await.unwrap()), "57P01");
+    srv.wait_until_gone("blocked").await;
 
     // The others are still there.
     admin.batch_execute("ROLLBACK").await.unwrap();

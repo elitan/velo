@@ -1,0 +1,122 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT * FROM branch_events WHERE branch_id = $2 AND ($1 IS NULL OR project_id = $1)\n             AND ($3 IS NULL OR event_type IN (SELECT value FROM json_each($3)))\n             AND NOT EXISTS (SELECT 1 FROM json_each($4) AS word\n                             WHERE instr(lower(concat_ws(' ', branch_slug, replace(event_type, '_', ' '),\n                                                         replace(strategy, '_', ' '), detail,\n                                                         json_extract($5, '$.' || event_type),\n                                                         json_extract($5, '$.' || strategy))), word.value) = 0)\n           ORDER BY created_at DESC, id DESC LIMIT $6 OFFSET $7",
+  "describe": {
+    "columns": [
+      {
+        "name": "id",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "branch_events",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "project_id",
+        "ordinal": 1,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "branch_events",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "name": "branch_id",
+        "ordinal": 2,
+        "type_info": "Null",
+        "origin": {
+          "Table": {
+            "table": "branch_events",
+            "name": "branch_id"
+          }
+        }
+      },
+      {
+        "name": "branch_slug",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "branch_events",
+            "name": "branch_slug"
+          }
+        }
+      },
+      {
+        "name": "event_type",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "branch_events",
+            "name": "event_type"
+          }
+        }
+      },
+      {
+        "name": "strategy",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "branch_events",
+            "name": "strategy"
+          }
+        }
+      },
+      {
+        "name": "duration_ms",
+        "ordinal": 6,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "branch_events",
+            "name": "duration_ms"
+          }
+        }
+      },
+      {
+        "name": "detail",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "branch_events",
+            "name": "detail"
+          }
+        }
+      },
+      {
+        "name": "created_at",
+        "ordinal": 8,
+        "type_info": "Datetime",
+        "origin": {
+          "Table": {
+            "table": "branch_events",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "aaeba37e6de5510fcd926ff8b058e01782f7e7aa505cc0982df479c09000e708"
+}
