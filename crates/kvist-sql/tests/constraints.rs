@@ -759,6 +759,14 @@ fn reset_all_and_discard_all_keep_a_pinned_commit() {
         &mut s,
         &format!("BEGIN; SET LOCAL kvist.as_of_commit = {commit}"),
     );
+    run(&mut s, "RESET ALL");
+    assert!(s.is_as_of_pinned());
+    assert_eq!(code(&mut s, "DELETE FROM p WHERE id = 1"), "25006");
+    // `DISCARD ALL` is not for transactions.
+    run(
+        &mut s,
+        &format!("ROLLBACK; SET kvist.as_of_commit = {commit}"),
+    );
     run(&mut s, "RESET ALL; DISCARD ALL");
     assert!(s.is_as_of_pinned());
     assert_eq!(code(&mut s, "DELETE FROM p WHERE id = 1"), "25006");

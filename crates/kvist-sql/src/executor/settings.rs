@@ -30,14 +30,15 @@ impl Session {
         let mut names: Vec<String> = self.settings.keys().cloned().collect();
         names.sort();
         for name in names {
-            // `latest` has more than one name, and a transaction may be unable to change it.
-            let is_latest = name == "kvist.as_of_commit"
-                && self.as_of_commit.is_none()
-                && !self.is_as_of_pinned();
+            // Whoever pinned a session to a commit does not expect it to write or to read
+            // anything newer after this.
+            if name == "kvist.as_of_commit" {
+                continue;
+            }
             let is_local =
                 (self.tx.as_ref()).is_some_and(|tx| tx.local_settings.iter().any(|s| s.0 == name));
             let is_initial = self.settings.get(&name) == self.initial_setting(&name).as_ref();
-            if !is_latest && (is_local || !is_initial) {
+            if is_local || !is_initial {
                 self.exec_set(&name, "default", false)?;
             }
         }
