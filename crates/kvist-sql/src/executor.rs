@@ -34,10 +34,7 @@ use crate::planner::{
     plan_table_scan,
 };
 use crate::tsearch;
-use crate::types::{
-    DataType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_row,
-    encode_sort_key, parse_as_of_timestamp_ms,
-};
+use crate::types::{DataType, Value, encode_row, encode_sort_key, parse_as_of_timestamp_ms};
 use crate::typing::{check_assignable, common_type, series_type, static_type, unify_or_fail};
 use crate::vectorized::{AggState, GroupKey, HashableValue, JoinKeys, vectorized_hash_join_multi};
 
@@ -2976,7 +2973,7 @@ impl Session {
                             let existing_bytes = ov
                                 .kv_get(&existing_rk)?
                                 .ok_or_else(|| SqlError::internal("conflicting row vanished"))?;
-                            let old_row = decode_row(&existing_bytes)?;
+                            let old_row = schema.decode_row(&existing_bytes)?;
 
                             let env_vals = [old_row.as_slice(), &row].concat();
                             let upd_env = RowEnv {
@@ -3257,7 +3254,7 @@ impl Session {
             return Ok(Some(affected_rows("UPDATE", 0)));
         };
 
-        let mut new_row = decode_row(&old_raw)?;
+        let mut new_row = schema.decode_row(&old_raw)?;
         // Fast inline evaluation for `col = col +/- $p` (zero RowEnv String allocations!)
         let mut handled_all = true;
         for &(cidx, expr) in &assign_cols {
@@ -3303,7 +3300,7 @@ impl Session {
             }
         }
         if !handled_all {
-            let old_row = decode_row(&old_raw)?;
+            let old_row = schema.decode_row(&old_raw)?;
             let (types, none) = (column_types(schema), CteMap::new());
             let col_names = column_bindings(schema, qual);
             let env = RowEnv {
@@ -3813,9 +3810,10 @@ impl Session {
                 data_type: schema.columns[*ci].data_type.clone(),
             })
             .collect();
+        let decoder = RowDecoder::new(&schema);
         let decode_proj = |raw: &[u8]| -> SqlResult<Vec<Value>> {
             if proj_indices.len() == 1 {
-                Ok(vec![decode_row_single(raw, proj_indices[0].0)?])
+                Ok(vec![decoder.decode_single(raw, proj_indices[0].0)?])
             } else {
                 let mut mask = vec![false; schema.columns.len()];
                 for (ci, _) in &proj_indices {
@@ -3825,7 +3823,7 @@ impl Session {
                 }
                 let mut buf = vec![Value::Null; schema.columns.len()];
                 let max_col = mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
-                decode_row_into_mask(raw, &mask, max_col, &mut buf)?;
+                decoder.decode_into_mask(raw, &mask, max_col, &mut buf)?;
                 let mut out_row = Vec::with_capacity(proj_indices.len());
                 for (ci, _) in &proj_indices {
                     // Not `mem::take`: a column may be selected twice.
@@ -4584,7 +4582,7 @@ impl Session {
 
     /// Zero-copy streaming single-table vectorized aggregation (TPC-H Q1/Q6 & BI fast path!):
     /// Streams 4KB B+Tree leaf pages directly via `for_each_prefix_on`, decodes ONLY referenced
-    /// columns (`decode_row_into_mask`), filters via `CompiledExpr`, and updates accumulators in-place!
+    /// columns (`RowDecoder::decode_into_mask`), filters via `CompiledExpr`, and updates accumulators in-place!
     #[allow(clippy::type_complexity)]
     fn try_streaming_single_table_agg(
         &self,
@@ -4728,6 +4726,7 @@ impl Session {
         let num_cols = schema.columns.len();
         let max_col = mask.iter().rposition(|&b| b).map_or(0, |i| i + 1);
         let pref = self.scope_physical_key(&row_prefix(schema.id));
+        let decoder = RowDecoder::new(&schema);
 
         if group_c.is_empty() {
             // Parallel Multi-Core Global Aggregation (TPC-H Q6!): lock-free B+Tree subtrees -> register accumulators!
@@ -4743,7 +4742,7 @@ impl Session {
                 || (vec![Value::Null; num_cols], init_states.clone()),
                 |(scratch, states), _k, raw| {
                     interrupt.tick()?;
-                    decode_row_into_mask(raw, mask_ref, max_col, scratch)?;
+                    decoder.decode_into_mask(raw, mask_ref, max_col, scratch)?;
                     if let Some(wc) = where_ref
                         && !wc.eval_bool(scratch)?
                     {
@@ -4837,7 +4836,7 @@ impl Session {
             },
             |acc, _k, raw| {
                 interrupt.tick()?;
-                decode_row_into_mask(raw, mask_ref, max_col, &mut acc.scratch)?;
+                decoder.decode_into_mask(raw, mask_ref, max_col, &mut acc.scratch)?;
                 if let Some(wc) = where_ref
                     && !wc.eval_bool(&acc.scratch)?
                 {
@@ -5063,6 +5062,7 @@ impl Session {
         }
 
         let interrupt = &*self.interrupt;
+        let decoder = RowDecoder::new(&schema);
         let pref = self.scope_physical_key(&row_prefix(schema.id));
         let mut out_rows: Vec<Vec<Value>> = Vec::new();
         if local_preds.is_empty() {
@@ -5071,7 +5071,7 @@ impl Session {
                 Vec::new,
                 |buf, _k, raw| {
                     interrupt.tick()?;
-                    buf.push(decode_row(raw)?);
+                    buf.push(decoder.decode(raw)?);
                     Ok::<bool, SqlError>(true)
                 },
             );
@@ -5099,9 +5099,9 @@ impl Session {
                 || (vec![Value::Null; num_cols], Vec::new()),
                 |(scratch, buf), _k, raw| {
                     interrupt.tick()?;
-                    decode_row_into_mask(raw, pred_mask_ref, max_col, scratch)?;
+                    decoder.decode_into_mask(raw, pred_mask_ref, max_col, scratch)?;
                     if matches_all(preds_ref, scratch)? {
-                        buf.push(decode_row(raw)?);
+                        buf.push(decoder.decode(raw)?);
                     }
                     Ok::<bool, SqlError>(true)
                 },
@@ -7567,6 +7567,7 @@ fn scan_table_candidates(
 ) -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
     let plan = plan_table_scan(schema, alias, where_clause, order_by, limit_hint);
     let env = RowEnv::empty(params, branch);
+    let rows = RowDecoder::new(schema);
 
     match plan {
         ScanPlan::PkLookup { pk_expr, .. } => {
@@ -7580,7 +7581,7 @@ fn scan_table_candidates(
             }
             let rk = encode_row_key(schema.id, &[val]);
             if let Some(rv) = view.kv_get(&rk)? {
-                Ok(vec![(rk, decode_row(&rv)?)])
+                Ok(vec![(rk, rows.decode(&rv)?)])
             } else {
                 Ok(Vec::new())
             }
@@ -7607,7 +7608,7 @@ fn scan_table_candidates(
             for (ik, _) in hits {
                 let rk = index_entry_row_key(&ik, idx.columns.len())?.to_vec();
                 if let Some(rv) = view.kv_get(&rk)? {
-                    out.push((rk, decode_row(&rv)?));
+                    out.push((rk, rows.decode(&rv)?));
                 }
             }
             Ok(out)
@@ -7653,12 +7654,12 @@ fn scan_table_candidates(
             let mut out = Vec::with_capacity(hits.len());
             for (k, v) in hits {
                 if index.is_none() {
-                    out.push((k, decode_row(&v)?));
+                    out.push((k, rows.decode(&v)?));
                     continue;
                 }
                 let rk = index_entry_row_key(&k, 1)?.to_vec();
                 if let Some(rv) = view.kv_get(&rk)? {
-                    out.push((rk, decode_row(&rv)?));
+                    out.push((rk, rows.decode(&rv)?));
                 }
             }
             Ok(out)
@@ -7676,7 +7677,7 @@ fn scan_table_candidates(
                 let mut out = Vec::with_capacity(row_keys.len());
                 for rk in row_keys {
                     if let Some(rv) = view.kv_get(&rk)? {
-                        out.push((rk, decode_row(&rv)?));
+                        out.push((rk, rows.decode(&rv)?));
                     }
                 }
                 Ok(out)
@@ -7685,7 +7686,7 @@ fn scan_table_candidates(
                 let raw = view.kv_scan_prefix(&row_prefix(schema.id))?;
                 let mut out = Vec::with_capacity(raw.len());
                 for (rk, rv) in raw {
-                    out.push((rk, decode_row(&rv)?));
+                    out.push((rk, rows.decode(&rv)?));
                 }
                 Ok(out)
             }
@@ -7705,7 +7706,7 @@ fn scan_table_candidates(
                     let mut out = Vec::with_capacity(row_keys.len());
                     for rk in row_keys {
                         if let Some(rv) = view.kv_get(&rk)? {
-                            out.push((rk, decode_row(&rv)?));
+                            out.push((rk, rows.decode(&rv)?));
                         }
                     }
                     Ok(out)
@@ -7764,7 +7765,7 @@ fn scan_table_candidates(
                 let raw = view.kv_scan_prefix(&row_prefix(schema.id))?;
                 let mut out = Vec::with_capacity(raw.len());
                 for (rk, rv) in raw {
-                    out.push((rk, decode_row(&rv)?));
+                    out.push((rk, rows.decode(&rv)?));
                 }
                 return Ok(out);
             }
@@ -7777,14 +7778,14 @@ fn scan_table_candidates(
                 let raw = view.kv_scan_prefix(&row_prefix(schema.id))?;
                 let mut out = Vec::with_capacity(raw.len());
                 for (rk, rv) in raw {
-                    out.push((rk, decode_row(&rv)?));
+                    out.push((rk, rows.decode(&rv)?));
                 }
                 return Ok(out);
             }
             let mut out = Vec::with_capacity(hits.len());
             for (rk, _) in hits {
                 if let Some(rv) = view.kv_get(&rk)? {
-                    out.push((rk, decode_row(&rv)?));
+                    out.push((rk, rows.decode(&rv)?));
                 }
             }
             Ok(out)
@@ -7796,7 +7797,7 @@ fn scan_table_candidates(
                 view.kv_range_limit(Some(&pref), next_prefix(&pref).as_deref(), limit_pushdown)?;
             let mut out = Vec::with_capacity(raw.len());
             for (rk, rv) in raw {
-                out.push((rk, decode_row(&rv)?));
+                out.push((rk, rows.decode(&rv)?));
             }
             Ok(out)
         }
@@ -7804,9 +7805,10 @@ fn scan_table_candidates(
 }
 
 fn all_rows(view: &dyn KvView, schema: &TableSchema) -> SqlResult<KeyedRows> {
+    let rows = RowDecoder::new(schema);
     view.kv_scan_prefix(&row_prefix(schema.id))?
         .into_iter()
-        .map(|(rk, rv)| Ok((rk, decode_row(&rv)?)))
+        .map(|(rk, rv)| Ok((rk, rows.decode(&rv)?)))
         .collect()
 }
 
@@ -7862,7 +7864,7 @@ impl NearestRows<'_> {
                 }
                 if !checked.contains_key(&key) {
                     let raw = self.view.kv_get(&key)?;
-                    let row = raw.map(|raw| decode_row(&raw)).transpose()?;
+                    let row = raw.map(|raw| self.schema.decode_row(&raw)).transpose()?;
                     let passes = match &row {
                         // Let the full scan raise errors, as it may not get to this row.
                         Some(row) => match self.passes(&names, row) {

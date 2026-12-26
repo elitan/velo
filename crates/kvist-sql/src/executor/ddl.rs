@@ -632,7 +632,7 @@ impl Session {
     fn table_rows(&self, schema: &TableSchema) -> SqlResult<Rows> {
         self.with_view(|v| {
             (v.kv_scan_prefix(&row_prefix(schema.id))?.into_iter())
-                .map(|(rk, raw)| Ok((rk, decode_row(&raw)?)))
+                .map(|(rk, raw)| Ok((rk, schema.decode_row(&raw)?)))
                 .collect()
         })
     }
@@ -935,6 +935,7 @@ impl Session {
         let c = schema.columns.len();
         let mut col = col.clone();
         self.resolve_column_type(&mut col)?;
+        let mut rows = self.table_rows(schema)?;
         schema.columns.push(col);
         self.check_new_column(schema, c)?;
         self.order_enums_in(schema)?;
@@ -944,7 +945,6 @@ impl Session {
             true => Some(self.create_column_sequence(wb, schema, c, &mut Vec::new())?),
             false => self.default_sequence(schema, c)?,
         };
-        let mut rows = self.table_rows(schema)?;
         let col = &schema.columns[c];
         for (_, row) in &mut rows {
             // Per row: the default may be random.
@@ -1492,7 +1492,7 @@ impl Session {
                 if child.id != schema.id && child.foreign_keys.iter().any(|f| f.references(schema))
                 {
                     let rows = (ov.kv_scan_prefix(&row_prefix(child.id))?.iter())
-                        .map(|(_, raw)| decode_row(raw))
+                        .map(|(_, raw)| child.decode_row(raw))
                         .collect::<Result<Vec<_>, _>>()?;
                     check_references(&ov, effects, &child, &rows)?;
                     effects.scanned.push(child.id);
@@ -1816,11 +1816,9 @@ impl Session {
         let mut effects = Effects::default();
         for mut table in self.with_view(|v| list_tables(v))? {
             let columns = self.columns_of_type(&table, ty)?;
-            let mut json = serde_json::to_value(&table).map_err(json_error)?;
-            let casts = rename_casts(&mut json, &old, &new);
-            if casts {
-                table = serde_json::from_value(json).map_err(json_error)?;
-            }
+            let changed = with_renamed_casts(&table, &old, &new)?;
+            let casts = changed.is_some();
+            table = changed.unwrap_or(table);
             for c in &columns {
                 table.columns[*c].type_display = Some(new.clone());
             }
@@ -1830,10 +1828,9 @@ impl Session {
             }
         }
         for view in self.with_view(|v| list_views(v))? {
-            let mut json = serde_json::to_value(&view).map_err(json_error)?;
-            if rename_casts(&mut json, &old, &new) {
+            if let Some(view) = with_renamed_casts(&view, &old, &new)? {
                 let key = view_catalog_key_in_schema(&view.schema, &view.name);
-                wb.put(key, serde_json::to_vec(&json).map_err(json_error)?);
+                wb.put(key, to_json(&view)?);
             }
         }
         self.commit_or_stage(wb, effects)?;
@@ -1927,10 +1924,6 @@ fn next_id(view: &dyn KvView, counter: &[u8]) -> SqlResult<u32> {
     Ok(view.kv_get(counter)?.map_or(1, |b| decode_u64(&b) as u32))
 }
 
-pub(super) fn to_json(value: &impl serde::Serialize) -> SqlResult<Vec<u8>> {
-    serde_json::to_vec(value).map_err(json_error)
-}
-
 fn json_error(e: serde_json::Error) -> SqlError {
     SqlError::internal(e.to_string())
 }
@@ -1959,6 +1952,20 @@ fn check_new_label(label: &str) -> SqlResult<()> {
         message: format!("invalid enum label \"{label}\""),
     }
     .with_detail("Labels must be 63 bytes or less."))
+}
+
+/// The table or view with another name for an enum in its casts, or `None` if there are none.
+fn with_renamed_casts<T>(entry: &T, old: &str, new: &str) -> SqlResult<Option<T>>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + Send + Sync,
+{
+    with_stack(JSON_STACK, || {
+        let mut json = serde_json::to_value(entry).map_err(json_error)?;
+        let changed = rename_casts(&mut json, old, new);
+        changed
+            .then(|| serde_json::from_value(json).map_err(json_error))
+            .transpose()
+    })?
 }
 
 /// Use the new name of an enum in casts to it. Returns whether there were any.
@@ -2092,7 +2099,14 @@ fn uses_column(expr: &Expr, column: &str) -> bool {
 }
 
 /// Change identifiers in the check constraints, index definitions and generated columns of a table.
-fn for_each_table_expr(schema: &mut TableSchema, mut f: impl FnMut(&mut [Json])) -> SqlResult<()> {
+fn for_each_table_expr(
+    schema: &mut TableSchema,
+    f: impl FnMut(&mut [Json]) + Send,
+) -> SqlResult<()> {
+    with_stack(JSON_STACK, || change_table_exprs(schema, f))?
+}
+
+fn change_table_exprs(schema: &mut TableSchema, mut f: impl FnMut(&mut [Json])) -> SqlResult<()> {
     let in_indexes = (schema.indexes.iter_mut())
         .flat_map(|i| i.expressions.iter_mut().chain(&mut i.where_clause));
     let generated = (schema.columns.iter_mut()).filter_map(|c| c.generated_expr.as_mut());

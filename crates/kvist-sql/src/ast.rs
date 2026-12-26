@@ -626,10 +626,33 @@ pub enum CteBody {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "StoredCte")]
 pub struct Cte {
     pub name: String,
     pub columns: Vec<String>,
     pub body: CteBody,
+}
+
+/// A CTE in a view. Before it could write, it had a `query` in place of the `body`.
+#[derive(Deserialize)]
+struct StoredCte {
+    name: String,
+    columns: Vec<String>,
+    body: Option<CteBody>,
+    query: Option<Box<Query>>,
+}
+
+impl TryFrom<StoredCte> for Cte {
+    type Error = &'static str;
+
+    fn try_from(cte: StoredCte) -> Result<Self, Self::Error> {
+        let old = || cte.query.map(CteBody::Query);
+        Ok(Self {
+            body: cte.body.or_else(old).ok_or("a CTE without a body")?,
+            name: cte.name,
+            columns: cte.columns,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
