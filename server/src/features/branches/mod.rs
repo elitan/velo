@@ -17,6 +17,7 @@ use crate::AppState;
 pub fn rpc() -> Rpc<AppState> {
     Rpc::new()
         .query("branches.list", procedures::list)
+        .query("branches.overview", procedures::overview)
         .query("branches.get", procedures::get)
         .query("branches.events", procedures::events)
         .query("branches.commitDag", procedures::commit_dag)

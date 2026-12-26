@@ -13,6 +13,7 @@ import type { BranchLogsInput } from "./types/BranchLogsInput";
 import type { BranchLogsOutput } from "./types/BranchLogsOutput";
 import type { BranchObservability } from "./types/BranchObservability";
 import type { BranchObservabilityInput } from "./types/BranchObservabilityInput";
+import type { BranchOverview } from "./types/BranchOverview";
 import type { BranchView } from "./types/BranchView";
 import type { CancelQueryInput } from "./types/CancelQueryInput";
 import type { CancelQueryOutput } from "./types/CancelQueryOutput";
@@ -140,6 +141,7 @@ export type Procedures = {
   "branches.get": { kind: "query"; input: BranchIdInput; output: BranchView };
   "branches.list": { kind: "query"; input: ListBranchesInput; output: ListBranchesOutput };
   "branches.merge": { kind: "mutation"; input: MergeBranchInput; output: MergeBranchOutput };
+  "branches.overview": { kind: "query"; input: null; output: BranchOverview };
   "branches.reset": { kind: "mutation"; input: BranchIdInput; output: ResetBranchOutput };
   "branches.rotatePassword": { kind: "mutation"; input: BranchIdInput; output: RotateBranchPasswordOutput };
   "branches.setDurable": { kind: "mutation"; input: SetBranchDurableInput; output: BranchView };

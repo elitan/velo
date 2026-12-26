@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { useQueryClient, useSuspenseQuery, type QueryClient } from "@tanstack/react-query";
-import { api, RpcClientError, type BranchView } from "northstack";
+import { api, RpcClientError, type BranchListItem } from "northstack";
 import { statusLabel } from "./status";
 
 type Procedure<I, O> = { name: string; call: (input: I) => Promise<O> };
@@ -9,7 +9,7 @@ export function liveKey(procedure: { name: string }, input: unknown) {
   return [...procedure.name.split("."), input];
 }
 
-export function isAwake(view: BranchView): boolean {
+export function isAwake(view: BranchListItem): boolean {
   return view.branch.status === "running";
 }
 
@@ -36,7 +36,7 @@ async function assertAwake(client: QueryClient, id: string) {
 export function useLiveQuery<I, O>(
   procedure: Procedure<I, O>,
   input: I,
-  branches: BranchView[],
+  branches: BranchListItem[],
   {
     pollMs,
     manual = false,

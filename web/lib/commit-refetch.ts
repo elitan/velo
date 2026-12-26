@@ -5,8 +5,8 @@ import type {
   DataDiffOutput,
   DiffCommitsOutput,
   ExplorerMetadataInput,
-  ListBranchesOutput,
 } from "northstack";
+import { getBranchList } from "./branch-list";
 
 /** The branches that advanced since the last event. The server sends a few of these a second at most. */
 export type CommitsEvent = Array<{ projectId: string; branch: string; commitId: number }>;
@@ -57,7 +57,7 @@ export async function refetchAfterCommits(client: QueryClient, commits: CommitsE
   const changed = new Set(commits.map((commit) => keyOf(commit.projectId, commit.branch)));
   const projects = new Set(commits.map((commit) => commit.projectId));
   // Commits carry a slug, queries a branch id. Slugs never change.
-  const list = client.getQueryData<ListBranchesOutput>(["branches", "list", {}]);
+  const list = getBranchList(client);
   const keys = new Map(
     list?.branches.map(({ branch }) => [branch.id, keyOf(branch.projectId, branch.slug)]),
   );

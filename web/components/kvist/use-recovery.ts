@@ -1,7 +1,9 @@
-import { api, navigate, refresh, type Backup, type RecoveryOutput } from "northstack";
+import { useQueryClient } from "@tanstack/react-query";
+import { api, navigate, type Backup, type RecoveryOutput } from "northstack";
 import { toast } from "sonner";
 import { describePhases, formatDateTime, formatMs } from "@/lib/format";
-import { useAllBranches } from "./use-active-project";
+import { refreshUntil } from "@/lib/steady-query";
+import { isBranchListed, useAllBranches } from "./use-active-project";
 import { currentTimeZone } from "./use-time-zone";
 
 /** What to recover: a moment in the PITR window, or one stored backup. */
@@ -63,6 +65,7 @@ function toastRestored(source: RecoverySource, output: RecoveryOutput) {
 
 /** One call for both kinds of source, so the dialogs don't care which they have. */
 export function useRecovery(source: RecoverySource, onDone: () => void) {
+  const client = useQueryClient();
   async function onSuccess(output: RecoveryOutput, input: { mode: string }) {
     if (input.mode === "restore_in_place") {
       onDone();
@@ -70,7 +73,7 @@ export function useRecovery(source: RecoverySource, onDone: () => void) {
       return;
     }
     // Load the new branch before opening its page.
-    await refresh();
+    await refreshUntil(client, () => isBranchListed(client, output.branch.branch.id));
     onDone();
     navigate(`/branches/${output.branch.branch.id}`);
     toastRecovered(output);

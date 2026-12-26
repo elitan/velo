@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { PlayIcon } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { api, type BranchView } from "northstack";
+import { api, type BranchListItem } from "northstack";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { formatMs } from "@/lib/format";
@@ -11,7 +11,7 @@ import { toastError } from "./use-branch-actions";
 import { isAwake, liveKey } from "./use-live-query";
 
 /** Wakes every branch in the list that is asleep. */
-export function useWake(views: BranchView[]) {
+export function useWake(views: BranchListItem[]) {
   const wake = api.branches.wake.useMutation({
     onSuccess: ({ branch, wakeMs }) => {
       toast.success(`Woke ${branch.branch.slug} in ${formatMs(wakeMs)}`);
@@ -32,12 +32,12 @@ export function useWake(views: BranchView[]) {
   return { run, isPending: wake.isPending };
 }
 
-function canWake({ branch: { status } }: BranchView): boolean {
+function canWake({ branch: { status } }: BranchListItem): boolean {
   return status === "frozen" || status === "stopped";
 }
 
 /** `feature-x is frozen`, or `main and feature-x are asleep`. */
-function describeAsleep(asleep: BranchView[]): string {
+function describeAsleep(asleep: BranchListItem[]): string {
   const [first] = asleep;
   if (asleep.length === 1 && first) {
     return `${first.branch.slug} is ${statusLabel(first.branch.status).toLowerCase()}`;
@@ -51,7 +51,7 @@ export function WakeGate({
   reason,
   action,
 }: {
-  views: BranchView[];
+  views: BranchListItem[];
   /** Why this needs a running server. */
   reason: string;
   action: string;
@@ -94,7 +94,7 @@ export function LiveGate({
   children,
   ...prompt
 }: {
-  views: BranchView[];
+  views: BranchListItem[];
   query: [procedure: { name: string }, input: unknown];
   reason: string;
   action: string;
@@ -115,7 +115,7 @@ export function LiveGate({
   );
 }
 
-function AsleepNotice({ views, loadedAt }: { views: BranchView[]; loadedAt: number }) {
+function AsleepNotice({ views, loadedAt }: { views: BranchListItem[]; loadedAt: number }) {
   const wake = useWake(views);
   const asleep = views.filter((view) => !isAwake(view));
   return (

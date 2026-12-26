@@ -42,6 +42,7 @@ export const api = {
     get: query("branches.get"),
     list: query("branches.list"),
     merge: mutation("branches.merge"),
+    overview: query("branches.overview"),
     reset: mutation("branches.reset"),
     rotatePassword: mutation("branches.rotatePassword"),
     setDurable: mutation("branches.setDurable"),

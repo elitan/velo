@@ -1,6 +1,13 @@
 import { Fragment, useState } from "react";
 import { ArrowRightIcon, RefreshCwIcon } from "lucide-react";
-import { api, navigate, type BranchView, type DiffLine, type SchemaDiffResult } from "northstack";
+import {
+  api,
+  navigate,
+  type BranchListItem,
+  type BranchView,
+  type DiffLine,
+  type SchemaDiffResult,
+} from "northstack";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -109,7 +116,7 @@ export function SchemaDiffTab({
   );
 }
 
-type ComparisonProps = { base: BranchView; target: BranchView; database: string };
+type ComparisonProps = { base: BranchListItem; target: BranchView; database: string };
 
 function Comparison(props: ComparisonProps) {
   const { base, target, database } = props;

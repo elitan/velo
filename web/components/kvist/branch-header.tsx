@@ -108,7 +108,7 @@ function HeaderActions({ view }: { view: BranchView }) {
         <GitBranchPlusIcon />
         Branch from here
       </Button>
-      <BranchMenu view={view} inHeader />
+      <BranchMenu view={view} hasPassword={view.connection.password !== null} inHeader />
     </div>
   );
 }

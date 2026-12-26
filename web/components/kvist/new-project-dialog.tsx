@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
-import { api, navigate, refresh } from "northstack";
+import { useQueryClient } from "@tanstack/react-query";
+import { api, navigate, type ListProjectsOutput } from "northstack";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -14,8 +15,9 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { formatMs } from "@/lib/format";
+import { refreshUntil } from "@/lib/steady-query";
 import { FormError } from "./confirm-dialog";
-import { projectHref } from "./use-active-project";
+import { isBranchListed, projectHref } from "./use-active-project";
 
 export function NewProjectDialog({
   open,
@@ -24,11 +26,16 @@ export function NewProjectDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
+  const client = useQueryClient();
   const [name, setName] = useState("");
   const [seedDemoData, setSeedDemoData] = useState(true);
   const create = api.projects.create.useMutation({
-    onSuccess: async ({ project, createMs }) => {
-      await refresh();
+    onSuccess: async ({ project, rootBranch, createMs }) => {
+      await refreshUntil(client, () => {
+        const list = client.getQueryData<ListProjectsOutput>(["projects", "list", null]);
+        const isListed = list?.projects.some((p) => p.project.id === project.id) ?? false;
+        return isListed && isBranchListed(client, rootBranch.id);
+      });
       onOpenChange(false);
       navigate(projectHref("/", project.id));
       toast.success(`Created ${project.name} in ${formatMs(createMs)}`, {
