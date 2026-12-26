@@ -156,6 +156,8 @@ fn use_store(image: &Image, probe: &[u8]) -> Result<[Vec<Kv>; 2]> {
             && c.next_batch(100).is_ok_and(|b| !b.is_empty())
         {}
         let _ = snap.for_each_prefix::<()>(b"", |_, _| Ok(true));
+        let _ = snap.estimate_range(None, None);
+        let _ = snap.estimate_range(Some(probe), None);
         let _ = snap.parallel_for_each_prefix(
             b"",
             || 0,
@@ -394,6 +396,10 @@ fn cycles_are_errors() {
             assert!(streamed, "{name}: cursor");
             let res = snap.for_each_prefix::<()>(b"", |_, _| Ok(true));
             assert!(res.is_err(), "{name}: prefix");
+            assert!(
+                is_corrupt(snap.estimate_range(None, None)),
+                "{name}: estimate"
+            );
         });
     }
 
@@ -536,6 +542,8 @@ fn trees_that_are_much_too_high_still_work() {
     let snap = store.read_branch("main").unwrap();
     let streamed = snap.cursor(None, None).unwrap().next_batch(usize::MAX);
     assert!(streamed.unwrap() == expected);
+    let estimate = snap.estimate_range(None, None).unwrap();
+    assert_eq!(estimate, expected.len() as u64);
     for i in [0, 1, ROWS / 2, ROWS - 1] {
         assert_eq!(store.get("main", &key(i)).unwrap().unwrap()[0], i as u8);
     }

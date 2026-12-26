@@ -6,6 +6,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use kvist_store::btree::sample_positions;
 use kvist_store::{
     AdvisoryKey, CommitId, DiffEntry, KvOp, KvistStore, ReadSet, ReadSnapshot, RowLockGuard,
     StoreError, WalSyncFuture, WriteBatch, next_prefix,
@@ -250,6 +251,17 @@ impl TxState {
             && strip_db_namespace(key).first() != Some(&0x01)
     }
 
+    fn record_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) {
+        if self.track_reads
+            || (self.isolation == IsolationLevel::Serializable
+                && start.is_none_or(|k| self.tracks_reads_of(k)))
+        {
+            self.read_ranges
+                .borrow_mut()
+                .push((start.map(Vec::from), end.map(Vec::from)));
+        }
+    }
+
     /// A row or index entry read by this transaction was changed by someone else.
     fn read_conflict(&self, store: &KvistStore, head: &ReadSnapshot) -> SqlResult<bool> {
         if self.isolation != IsolationLevel::Serializable
@@ -314,6 +326,46 @@ fn scan_with_overlay(
         .collect())
 }
 
+/// Pending puts, and pending deletes, that `estimate_with_overlay` looks up at most.
+const ESTIMATE_PENDING_WRITES: usize = 512;
+
+/// `kv_estimate_range` of `base` with the pending writes in `overlay` applied on top.
+fn estimate_with_overlay(
+    base: &dyn KvView,
+    overlay: &OverlayMap,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+) -> SqlResult<u64> {
+    let mut count = base.kv_estimate_range(start, end)? as f64;
+    let (mut puts, mut deletes) = (Vec::new(), Vec::new());
+    for (k, v) in overlay_range(overlay, start, end) {
+        if v.is_some() { &mut puts } else { &mut deletes }.push(k.as_slice());
+    }
+    // Only puts of new keys and deletes of existing keys change the count.
+    count += puts.len() as f64 - estimate_existing(base, &puts)?;
+    count -= estimate_existing(base, &deletes)?;
+    // A negative number becomes 0.
+    Ok(count.round() as u64)
+}
+
+/// How many of `keys` exist in `base`, exact up to `ESTIMATE_PENDING_WRITES` keys.
+fn estimate_existing(base: &dyn KvView, keys: &[&[u8]]) -> SqlResult<f64> {
+    if keys.is_empty() {
+        return Ok(0.0);
+    }
+    let looked_up = keys.len().min(ESTIMATE_PENDING_WRITES);
+    let mut found = 0usize;
+    let mut key_end = Vec::new();
+    for i in sample_positions(keys.len(), looked_up) {
+        key_end.clear();
+        key_end.extend_from_slice(keys[i]);
+        key_end.push(0);
+        // Counts the key without reading its value.
+        found += usize::from(base.kv_estimate_range(Some(keys[i]), Some(&key_end))? > 0);
+    }
+    Ok(found as f64 * (keys.len() as f64 / looked_up as f64))
+}
+
 impl TxState {
     fn view(&self) -> TxView<'_> {
         TxView {
@@ -369,16 +421,13 @@ impl KvView for TxView<'_> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        if self.tx.track_reads
-            || (self.tx.isolation == IsolationLevel::Serializable
-                && start.is_none_or(|k| self.tx.tracks_reads_of(k)))
-        {
-            self.tx
-                .read_ranges
-                .borrow_mut()
-                .push((start.map(Vec::from), end.map(Vec::from)));
-        }
+        self.tx.record_range(start, end);
         scan_with_overlay(&*self.tx.snapshot, self.overlay, start, end, limit)
+    }
+
+    fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+        self.tx.record_range(start, end);
+        estimate_with_overlay(&*self.tx.snapshot, self.overlay, start, end)
     }
 }
 
@@ -425,6 +474,13 @@ impl KvView for TrackingSnapshotView<'_> {
             rs.record_range(start.map(Vec::from), end.map(Vec::from));
         }
         self.snap.kv_range_limit(start, end, limit)
+    }
+
+    fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+        if let Some(rs) = self.read_set.borrow_mut().as_mut() {
+            rs.record_range(start.map(Vec::from), end.map(Vec::from));
+        }
+        self.snap.kv_estimate_range(start, end)
     }
 }
 
@@ -488,6 +544,10 @@ impl KvView for OverlayView<'_> {
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         scan_with_overlay(self.base, &self.pending, start, end, limit)
     }
+
+    fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+        estimate_with_overlay(self.base, &self.pending, start, end)
+    }
 }
 
 /// What a statement reads: the open transaction or one snapshot, narrowed to one database.
@@ -537,6 +597,10 @@ impl KvView for BaseView<'_> {
         limit: Option<usize>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         self.scoped().kv_range_limit(start, end, limit)
+    }
+
+    fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+        self.scoped().kv_estimate_range(start, end)
     }
 }
 

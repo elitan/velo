@@ -836,6 +836,10 @@ pub trait KvView {
         }
         Ok(res)
     }
+    /// Number of entries in `[start, end)`: exact for small ranges, a cheap estimate for large ones.
+    fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+        Ok(self.kv_range(start, end)?.len() as u64)
+    }
 }
 
 impl KvView for ReadSnapshot {
@@ -862,6 +866,10 @@ impl KvView for ReadSnapshot {
         limit: Option<usize>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         Ok(self.range_limit(start, end, limit)?)
+    }
+
+    fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+        Ok(self.estimate_range(start, end)?)
     }
 }
 
@@ -960,6 +968,18 @@ impl<V: KvView + ?Sized> KvView for DbScopedView<'_, V> {
             let entries = self.inner.kv_range_limit(Some(&s), e.as_deref(), limit)?;
             Ok(self.unscope_entries(entries))
         }
+    }
+
+    fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+        if self.prefix.is_empty() {
+            return self.inner.kv_estimate_range(start, end);
+        }
+        let s = self.scope_key(start.unwrap_or_default());
+        let e = match end {
+            Some(k) => Some(self.scope_key(k)),
+            None => next_prefix(self.prefix),
+        };
+        self.inner.kv_estimate_range(Some(&s), e.as_deref())
     }
 }
 
