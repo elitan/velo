@@ -348,7 +348,7 @@ fn pinned_commits_inside_savepoints() {
     let latest = "SET LOCAL kvist.as_of_commit = latest";
     let versions = |s: &Session| {
         let ver = s.tx.as_ref().unwrap().cat_ver;
-        assert!([NO_CATALOG_VERSION, st.catalog_version()].contains(&ver));
+        assert!([NO_CATALOG_VERSION, s.catalog_version()].contains(&ver));
         (ver != NO_CATALOG_VERSION, s.is_as_of_pinned())
     };
     for level in ["READ COMMITTED", "REPEATABLE READ"] {
@@ -704,13 +704,19 @@ fn assert_same(new: &mut Session, old: &mut Session, what: &str) {
     assert_eq!(locked(new), locked(old), "row locks: {what}");
     let unsaved = |s: &Session| s.used_sequences.borrow().unsaved.clone();
     assert_eq!(unsaved(new), unsaved(old), "used sequences: {what}");
+    // Two stores never share a version, so only compare what kind it is.
+    let schemas = |s: &Session| {
+        let ver = s.tx.as_ref()?.cat_ver;
+        Some((ver == NO_CATALOG_VERSION, ver == s.catalog_version()))
+    };
+    assert_eq!(schemas(new), schemas(old), "catalog version: {what}");
     let (Some(new), Some(old)) = (&mut new.tx, &mut old.tx) else {
         let all = |s: &Session| s.store.read_branch("main").unwrap().kv_range(None, None);
         assert!(all(new).unwrap() == all(old).unwrap(), "data: {what}");
         return;
     };
     assert!(new.overlay == old.overlay, "pending writes: {what}");
-    let modes = |tx: &TxState| (tx.track_reads, tx.read_only, tx.as_of_commit, tx.cat_ver);
+    let modes = |tx: &TxState| (tx.track_reads, tx.read_only, tx.as_of_commit);
     assert_eq!(modes(new), modes(old), "modes: {what}");
     let commits = (new.snapshot.commit_id(), old.snapshot.commit_id());
     assert_eq!(commits.0, commits.1, "snapshot: {what}");

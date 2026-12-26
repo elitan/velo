@@ -56,9 +56,7 @@ impl Session {
     pub fn visible_catalog_version(&self) -> u64 {
         match &self.tx {
             Some(tx) => tx.cat_ver,
-            None => {
-                (self.statement.borrow().cat_ver).unwrap_or_else(|| self.store.catalog_version())
-            }
+            None => (self.statement.borrow().cat_ver).unwrap_or_else(|| self.catalog_version()),
         }
     }
 
@@ -76,7 +74,7 @@ impl Session {
         let result = self.run_statement(|s| {
             if s.tx.is_none() && !s.is_as_of_pinned() {
                 // The attempt fails if it gets to see other tables than the check.
-                s.statement.get_mut().cat_ver = Some(s.store.catalog_version());
+                s.statement.get_mut().cat_ver = Some(s.catalog_version());
             }
             check(s)?;
             s.execute_inner(stmt, params)
@@ -87,7 +85,7 @@ impl Session {
     /// Let an open `READ COMMITTED` transaction see schema changes that its next statement will
     /// see, so that the columns described before that statement match its result.
     pub fn refresh_catalog(&mut self) {
-        if (self.tx.as_ref()).is_some_and(|tx| tx.cat_ver != self.store.catalog_version()) {
+        if (self.tx.as_ref()).is_some_and(|tx| tx.cat_ver != self.catalog_version()) {
             // If this fails, so will the statement, and it reports the error.
             let _ = self.refresh_read_committed();
         }
@@ -127,7 +125,7 @@ impl Session {
             },
         };
         // Checked last: a reader never sees a new schema's rows with the old version.
-        let row = (self.store.catalog_version() == catalog_ver).then_some(row);
+        let row = (self.catalog_version() == catalog_ver).then_some(row);
         self.on_own_branch(row)
     }
 

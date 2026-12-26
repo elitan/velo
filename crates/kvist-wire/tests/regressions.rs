@@ -1223,3 +1223,59 @@ async fn prepared_inserts_store_the_same_bytes_as_other_inserts() {
     let msgs = c.until(b'Z').await;
     assert_eq!(msgs.iter().filter(|m| m.0 == b'D').count(), 2);
 }
+
+/// Compiled plans, cached column descriptions and cached schemas all depend on the version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_statements_follow_resets_restores_and_merges() {
+    let srv = start().await;
+    let st = &srv.store;
+    let mut c = Raw::connect(srv.port).await;
+    let setup = "CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'old')";
+    assert_eq!(c.query(setup).await.0, None);
+    c.send(b'P', b"s\0SELECT v FROM t WHERE id = 1\0\0\0").await;
+    c.send(b'P', b"a\0SELECT * FROM t WHERE id = 1\0\0\0").await;
+    c.send(b'S', b"").await;
+    assert_eq!(c.ready().await.0, None);
+
+    st.create_snapshot("before", "main").unwrap();
+    st.create_branch("b", "main").unwrap();
+    let ddl = "DROP TABLE t; CREATE TABLE t (id INT PRIMARY KEY, x INT, v TEXT);
+               INSERT INTO t VALUES (1, 7, 'new')";
+    let steps: [(&str, &str, &dyn Fn()); 6] = [
+        ("DDL on another branch", "old", &|| {
+            Session::new(st.clone(), "b").execute_sql(ddl).unwrap();
+        }),
+        ("reset", "new", &|| {
+            st.reset_branch_to_branch("main", "b").unwrap()
+        }),
+        ("restore", "old", &|| {
+            st.restore_snapshot("before", "main").unwrap();
+        }),
+        ("merge", "new", &|| {
+            let how = kvist_store::MergeStrategy::AbortOnConflict;
+            st.merge_branch("b", "main", how).unwrap();
+        }),
+        ("restore again", "old", &|| {
+            st.restore_snapshot("before", "main").unwrap();
+        }),
+        ("restored backup", "new", &|| {
+            let how = "restored";
+            st.publish_branch_root("main", None, "b", false, true, how)
+                .unwrap();
+        }),
+    ];
+    for (what, v, step) in steps {
+        step();
+        for name in ["s", "a"] {
+            c.send(b'B', format!("\0{name}\0\0\0\0\0\0\0").as_bytes())
+                .await;
+            c.send(b'D', b"P\0").await;
+            c.send(b'E', b"\0\0\0\0\0").await;
+            c.send(b'S', b"").await;
+            let msgs = c.until(b'Z').await;
+            let body = |kind: u8| &msgs.iter().find(|m| m.0 == kind).expect(what).1;
+            assert!(body(b'D').ends_with(v.as_bytes()), "{what}");
+            assert_eq!(body(b'T')[..2], body(b'D')[..2], "{what}");
+        }
+    }
+}

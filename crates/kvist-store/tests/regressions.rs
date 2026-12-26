@@ -1042,3 +1042,98 @@ fn a_diff_of_a_key_range_reads_only_that_range() {
     let (_, stats) = store.diff_snapshots(&a, &b, narrow).unwrap();
     assert!(stats.pages_visited <= 20, "{stats:?}");
 }
+
+/// Every change of what a branch looks like must be noticed there, and nowhere else.
+#[test]
+fn catalog_versions_change_only_on_the_branch_that_changed() {
+    let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+    let st = open(&data, &wal);
+    let versions = |st: &KvistStore| -> Vec<u64> {
+        ["main", "a", "b"]
+            .map(|b| st.branch_info(b).map_or(0, |i| i.catalog.get()))
+            .to_vec()
+    };
+    let ddl = |branch: &str, n: u8| {
+        st.put(branch, vec![0x01, b't', n], vec![n]).unwrap();
+    };
+    st.create_branch("a", "main").unwrap();
+    st.create_branch("b", "main").unwrap();
+    st.create_snapshot("s", "main").unwrap();
+    let old_a = st.branch_info("a").unwrap().catalog;
+    let publish = |create: bool, keep_parent: bool| {
+        let (b, msg) = ("b", "restored");
+        st.publish_branch_root("a", None, b, create, keep_parent, msg)
+            .unwrap();
+    };
+    let steps: [(&str, usize, &dyn Fn()); 13] = [
+        ("ddl", 1, &|| ddl("a", 1)),
+        ("ddl in another database", 1, &|| {
+            st.put("a", b"\x10db\0\x01t".to_vec(), "x").unwrap();
+        }),
+        ("dropped table", 1, &|| {
+            st.delete("a", vec![0x01, b't', 1]).unwrap();
+        }),
+        ("reset", 1, &|| {
+            st.reset_branch_to_branch("a", "main").unwrap()
+        }),
+        ("restore", 1, &|| {
+            st.restore_snapshot("s", "a").unwrap();
+        }),
+        ("restore at a time", 1, &|| {
+            st.restore_branch_at_time("a", None, "main", u64::MAX)
+                .unwrap();
+        }),
+        ("ddl on b", 2, &|| ddl("b", 2)),
+        ("merge", 0, &|| {
+            let how = MergeStrategy::AbortOnConflict;
+            st.merge_branch("b", "main", how).unwrap();
+        }),
+        ("merge batch", 0, &|| {
+            let mut wb = WriteBatch::new("main").with_second_parent(st.branch_head("b").unwrap());
+            wb.put(vec![0x01, b't', 3], "x");
+            st.commit(wb).unwrap();
+        }),
+        ("published over", 1, &|| publish(false, true)),
+        ("published as a new root", 1, &|| publish(false, false)),
+        ("delete and publish", 1, &|| {
+            st.delete_branch("a").unwrap();
+            publish(true, false);
+        }),
+        ("delete and recreate", 1, &|| {
+            st.delete_branch("a").unwrap();
+            st.create_branch("a", "main").unwrap();
+        }),
+    ];
+    let mut seen = versions(&st);
+    // Caches are looked up by version alone, so it must be unique in the whole store.
+    assert_eq!(
+        seen.iter().collect::<std::collections::HashSet<_>>().len(),
+        3
+    );
+    for (what, changed, step) in steps {
+        let before = versions(&st);
+        step();
+        let after = versions(&st);
+        for i in 0..3 {
+            assert_eq!(before[i] != after[i], i == changed, "{what}: branch {i}");
+        }
+        assert!(!seen.contains(&after[changed]), "{what}: version reused");
+        let (snap, ver) = st.read_branch_versioned("a").unwrap();
+        assert_eq!(
+            (snap.commit_id(), ver),
+            (st.branch_head("a").unwrap(), after[1])
+        );
+        seen.extend(after);
+    }
+    assert_ne!(old_a.get(), versions(&st)[1]);
+
+    // Rows and sequences are no schema change.
+    let before = versions(&st);
+    st.put("a", vec![0x02, 1], "row").unwrap();
+    st.put("a", b"\x01cat/seq/s".to_vec(), "1").unwrap();
+    assert_eq!(versions(&st), before);
+
+    drop(st);
+    let after = versions(&open(&data, &wal));
+    assert!(after.iter().all(|v| *v != 0 && !seen.contains(v)));
+}

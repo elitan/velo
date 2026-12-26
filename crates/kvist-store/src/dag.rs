@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +20,36 @@ pub struct CommitNode {
     pub message: String,
 }
 
+/// Version of the schemas on one branch, shared by everyone who holds a clone. Only kept in memory.
+///
+/// No two branches and no two states of a branch ever have the same version, not even after the
+/// branch was deleted and another one took its name. So equal versions mean equal schemas.
+#[derive(Debug, Clone)]
+pub struct CatalogVersion(Arc<AtomicU64>);
+
+impl CatalogVersion {
+    fn next() -> u64 {
+        // 0 is left to those who have no version.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump(&self) {
+        self.0.store(Self::next(), Ordering::Release);
+    }
+}
+
+impl Default for CatalogVersion {
+    fn default() -> Self {
+        Self(Arc::new(AtomicU64::new(Self::next())))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BranchInfo {
     pub name: String,
@@ -25,6 +57,9 @@ pub struct BranchInfo {
     pub created_at_ms: u64,
     /// Never reused, so it tells a branch apart from a later one with the same name.
     pub id: u64,
+    /// Changes with every DDL write, reset, restore and merge into this branch.
+    #[serde(skip)]
+    pub catalog: CatalogVersion,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +118,7 @@ impl DagState {
                 head: CommitId(1),
                 created_at_ms: now_ms,
                 id: 1,
+                catalog: CatalogVersion::default(),
             },
         );
         Self {
@@ -151,7 +187,9 @@ impl DagState {
         let root = self.commit(commit)?.root_page;
         let id = self.add_commit(Some(commit), None, root, timestamp_ms, message);
         self.undone.insert(id, head);
-        self.branches.get_mut(branch).unwrap().head = id;
+        let b = self.branches.get_mut(branch).unwrap();
+        b.head = id;
+        b.catalog.bump();
         Ok(id)
     }
 
@@ -468,6 +506,7 @@ impl DagState {
                     head,
                     created_at_ms,
                     id: 0,
+                    catalog: CatalogVersion::default(),
                 },
             );
         }
@@ -823,6 +862,7 @@ mod tests {
                 head: CommitId(1),
                 created_at_ms: 5,
                 id: 7,
+                catalog: CatalogVersion::default(),
             },
         );
         dag.next_branch_id = 8;

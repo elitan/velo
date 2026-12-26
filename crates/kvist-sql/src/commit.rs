@@ -255,8 +255,13 @@ impl WriteSet {
             .collect()
     }
 
-    /// Would the statement have produced the same writes on `head`?
-    pub fn still_valid(&self, store: &KvistStore, head: &ReadSnapshot) -> SqlResult<bool> {
+    /// Would the statement have produced the same writes on `head`, with catalog version `cat_ver`?
+    pub fn still_valid(
+        &self,
+        store: &KvistStore,
+        head: &ReadSnapshot,
+        cat_ver: u64,
+    ) -> SqlResult<bool> {
         let base = &*self.snapshot;
         if base.commit_id() == head.commit_id() {
             return Ok(true);
@@ -277,10 +282,7 @@ impl WriteSet {
                 return Ok(false);
             }
         }
-        if !self.rekeyed.is_empty()
-            && self.cat_ver != store.catalog_version()
-            && self.has_new_foreign_key(head)?
-        {
+        if !self.rekeyed.is_empty() && self.cat_ver != cat_ver && self.has_new_foreign_key(head)? {
             return Ok(false);
         }
         if self.scanned.is_empty() && self.children.is_empty() {

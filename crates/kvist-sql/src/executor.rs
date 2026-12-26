@@ -9,8 +9,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use kvist_store::btree::sample_positions;
 use kvist_store::{
-    AdvisoryKey, CommitId, DiffEntry, KeyRange, KvOp, KvistStore, ReadSet, ReadSnapshot,
-    RowLockGuard, StoreError, WalSyncFuture, WriteBatch, next_prefix,
+    AdvisoryKey, CatalogVersion, CommitId, DiffEntry, KeyRange, KvOp, KvistStore, ReadSet,
+    ReadSnapshot, RowLockGuard, StoreError, WalSyncFuture, WriteBatch, next_prefix,
 };
 
 use crate::ast::*;
@@ -758,6 +758,8 @@ pub struct Session {
     branch: String,
     /// The exact branch this session belongs to, not a later one with the same name.
     branch_id: Option<u64>,
+    /// Schema version of that branch. `None` like `branch_id`.
+    catalog: Option<CatalogVersion>,
     /// `store.branch_deletes()` when `branch_id` was last known to be current.
     checked_deletes: Cell<u64>,
     database: String,
@@ -778,7 +780,7 @@ pub struct Session {
     /// Deferred `set_config(name, val, is_local)` updates collected while evaluating expressions.
     /// `None` means reset to default (NULL passed to `set_config`); `Some(v)` stores `v` literally.
     pending_settings: RefCell<Vec<(String, Option<String>, bool)>>,
-    /// 1-nanosecond per-session schema cache invalidated automatically on DDL (`catalog_version`).
+    /// 1-nanosecond per-session schema cache invalidated automatically on DDL (`catalog`).
     schema_cache: RefCell<(u64, HashMap<String, Arc<TableSchema>>)>,
     /// Columns of the virtual tables that queries named so far. They never change, but
     /// `resolve_virtual_table` also makes all rows.
@@ -952,11 +954,14 @@ impl Session {
         let database = database.into();
         // Read the counter first: a branch deleted in between is then noticed later.
         let checked_deletes = Cell::new(store.branch_deletes());
+        // Both at once, or they could belong to two branches with the same name.
+        let info = store.branch_info(&branch);
         Self {
-            branch_id: store.branch_id(&branch),
+            branch_id: info.as_ref().map(|b| b.id),
+            catalog: info.map(|b| b.catalog),
+            schema_cache: RefCell::default(),
             checked_deletes,
             db_prefix: db_namespace_prefix(&database),
-            schema_cache: RefCell::new((store.catalog_version(), HashMap::new())),
             virtual_columns: RefCell::default(),
             references_cache: RefCell::new(None),
             store,
@@ -999,6 +1004,15 @@ impl Session {
 
     pub fn branch_id(&self) -> Option<u64> {
         self.branch_id
+    }
+
+    /// Current version of the schemas on the session's branch. Other branches never change it.
+    fn catalog_version(&self) -> u64 {
+        match &self.catalog {
+            Some(v) => v.get(),
+            // The branch did not exist when the session was made.
+            None => (self.store.branch_info(&self.branch)).map_or(0, |b| b.catalog.get()),
+        }
     }
 
     /// False once the session's branch was deleted, even if a new one has the same name.
@@ -1278,7 +1292,7 @@ impl Session {
                     .as_ref()
                     .map(|(_, v)| *v)
                     .or(st.cat_ver)
-                    .unwrap_or_else(|| self.store.catalog_version())
+                    .unwrap_or_else(|| self.catalog_version())
             }
         };
         {
@@ -1408,6 +1422,10 @@ impl Session {
             self.keep_pending_locks(res.is_ok());
             if res.is_ok() || !self.retry.get() || attempt >= MAX_ATTEMPTS {
                 break res;
+            }
+            if let Err(gone) = self.on_own_branch(()) {
+                // Trying again cannot help, neither here nor in the client.
+                break Err(gone);
             }
             std::thread::yield_now();
         };
@@ -1562,7 +1580,7 @@ impl Session {
                 // Our row locks do not stop the branch from being reset or merged into, which
                 // changes the version too. Our writes may not fit the new rows.
                 for ws in &tx.staged {
-                    if !ws.still_valid(&self.store, &snap)? {
+                    if !ws.still_valid(&self.store, &snap, ver)? {
                         return Err(SqlError::serialization_failure());
                     }
                 }
@@ -1943,11 +1961,12 @@ impl Session {
         let (commit, staged) = self.store.stage_commit(
             wb,
             |head, ops| {
-                if cat_ver.is_some_and(|v| v != self.store.catalog_version()) {
+                let now = self.catalog_version();
+                if cat_ver.is_some_and(|v| v != now) {
                     return Err(SqlError::serialization_failure());
                 }
                 for ws in &tx.staged {
-                    if ws.is_blocked(&locker) || !ws.still_valid(&self.store, head)? {
+                    if ws.is_blocked(&locker) || !ws.still_valid(&self.store, head, now)? {
                         return Err(SqlError::serialization_failure());
                     }
                 }
@@ -2551,9 +2570,9 @@ impl Session {
         let res = store.commit_validated(
             batch.for_branch_id(self.branch_id),
             |head, ops| {
-                if store.catalog_version() != cat_ver
+                if self.catalog_version() != cat_ver
                     || ws.is_blocked(&locker)
-                    || !ws.still_valid(store, head)?
+                    || !ws.still_valid(store, head, cat_ver)?
                 {
                     retry.set(true);
                     return Err(SqlError::serialization_failure());
@@ -2595,8 +2614,8 @@ impl Session {
                 interrupt: &self.interrupt,
             };
             ws.lock(&locker, &mut tx.held_locks)?;
-            let head = self.store.read_branch(&self.branch)?;
-            if !ws.still_valid(&self.store, &head)? {
+            let (head, cat_ver) = self.store.read_branch_versioned(&self.branch)?;
+            if !ws.still_valid(&self.store, &head, cat_ver)? {
                 // A tracking transaction keeps its snapshot, so trying again cannot help.
                 self.retry.set(!tx.track_reads);
                 return Err(SqlError::serialization_failure());
@@ -3965,7 +3984,7 @@ impl Session {
             let hit = self.store.get_with(&self.branch, &rk, decode_proj)?;
             // This path skips the statement snapshot, so make sure `schema` was still current.
             let used = self.statement.borrow().cat_ver;
-            if used.is_some_and(|v| v != self.store.catalog_version()) {
+            if used.is_some_and(|v| v != self.catalog_version()) {
                 return Ok(None);
             }
             match hit {

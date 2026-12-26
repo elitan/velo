@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use kvist_sql::{Session, sql_three_way_merge};
-use kvist_store::{KvistStore, MergeStrategy};
+use kvist_store::{Clock, KvistStore, MergeStrategy, SystemClock};
 
 #[test]
 fn where_reports_errors_instead_of_dropping_rows() {
@@ -689,6 +689,53 @@ fn deletes_follow_the_foreign_keys_of_their_branch() {
     st.create_branch("b", "main").unwrap();
     assert_ne!(code(&mut b, "DELETE FROM p WHERE id = 7"), "ok");
     assert!(cascades(&mut Session::new(st.clone(), "b"), 7));
+}
+
+#[test]
+fn deletes_follow_the_foreign_keys_after_a_reset_or_restore() {
+    let st = store();
+    let mut s = unreferenced(&st);
+    let now = || {
+        let ms = SystemClock.now_ms();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        ms
+    };
+    st.create_branch("without", "main").unwrap();
+    st.create_snapshot("without", "main").unwrap();
+    let without = now();
+    run(&mut s, ADD);
+    st.create_branch("with", "main").unwrap();
+    st.create_snapshot("with", "main").unwrap();
+    let with = now();
+
+    let how: [(&str, &dyn Fn(bool)); 3] = [
+        ("reset", &|fk| {
+            let from = if fk { "with" } else { "without" };
+            st.reset_branch_to_branch("main", from).unwrap();
+        }),
+        ("restore", &|fk| {
+            let from = if fk { "with" } else { "without" };
+            st.restore_snapshot(from, "main").unwrap();
+        }),
+        ("restore at a time", &|fk| {
+            let at = if fk { with } else { without };
+            st.restore_branch_at_time("main", None, "with", at).unwrap();
+        }),
+    ];
+    for (what, go_to) in how {
+        for in_transaction in [false, true] {
+            for fk in [false, true, false] {
+                if in_transaction {
+                    run(&mut s, "BEGIN; SELECT 1");
+                }
+                go_to(fk);
+                assert_eq!(cascades(&mut s, 1), fk, "{what}, {in_transaction}");
+                if in_transaction {
+                    run(&mut s, "ROLLBACK");
+                }
+            }
+        }
+    }
 }
 
 /// Every way to end `SET LOCAL kvist.as_of_commit` inside a transaction.
