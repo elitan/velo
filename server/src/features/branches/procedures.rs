@@ -1012,11 +1012,7 @@ pub async fn get_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<Br
     .fetch_one(&state.db)
     .await?;
 
-    let stats = state
-        .routes
-        .all_stats()
-        .into_iter()
-        .find(|s| s.branch_id == branch.id.to_string());
+    let stats = state.routes.stats(&branch.id.to_string());
     let password = state
         .kvistdb
         .branch_password(

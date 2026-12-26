@@ -41,6 +41,19 @@ impl BranchRuntimeSlot {
         let mut route = self.route.write().unwrap_or_else(|e| e.into_inner());
         route.last_active_at = Utc::now();
     }
+
+    fn stats(&self) -> ProxyStats {
+        let route = self.route_snapshot();
+        ProxyStats {
+            branch_id: route.branch_id,
+            active_connections: self.active_connections.load(Ordering::Relaxed),
+            total_connections: self.total_connections.load(Ordering::Relaxed),
+            wake_count: self.wake_count.load(Ordering::Relaxed),
+            last_wake_ms: route.last_wake_ms,
+            last_active_at: route.last_active_at,
+            state: route.state,
+        }
+    }
 }
 
 /// A connection to a branch. It counts until this is dropped, also if the route is replaced.
@@ -313,23 +326,14 @@ impl BranchRouteTable {
         }
     }
 
+    /// Stats for one branch: an O(1) lookup, unlike [`Self::all_stats`].
+    pub fn stats(&self, branch_id: &str) -> Option<ProxyStats> {
+        self.slots.get(branch_id).map(|s| s.stats())
+    }
+
+    /// Stats for every branch. Copies every route, so use [`Self::stats`] to look up one branch.
     pub fn all_stats(&self) -> Vec<ProxyStats> {
-        self.slots
-            .iter()
-            .map(|entry| {
-                let s = entry.value();
-                let route = s.route_snapshot();
-                ProxyStats {
-                    branch_id: route.branch_id,
-                    active_connections: s.active_connections.load(Ordering::Relaxed),
-                    total_connections: s.total_connections.load(Ordering::Relaxed),
-                    wake_count: s.wake_count.load(Ordering::Relaxed),
-                    last_wake_ms: route.last_wake_ms,
-                    last_active_at: route.last_active_at,
-                    state: route.state,
-                }
-            })
-            .collect()
+        self.slots.iter().map(|s| s.stats()).collect()
     }
 
     pub fn idle_candidates(&self) -> Vec<(BranchRoute, u32)> {
@@ -464,5 +468,33 @@ mod tests {
         table.unpark("1", Stopped, Frozen);
         assert_eq!(state(), Running);
         assert_eq!(table.park_if_idle("2", zero, Stopped), None);
+    }
+
+    #[test]
+    fn stats_matches_the_all_stats_entry() {
+        let table = BranchRouteTable::new();
+        for id in ["a", "b", "c"] {
+            table.upsert(route(id, &[id]));
+        }
+        let _open = table.try_conn_start("b", 2);
+        drop(table.try_conn_start("b", 2));
+        table.mark_running("b", Some(1.5));
+        table.update_state("c", BranchLifecycleState::Stopped);
+
+        let all = table.all_stats();
+        assert_eq!(all.len(), 3);
+        for entry in all {
+            let one = table.stats(&entry.branch_id).unwrap();
+            assert_eq!(format!("{one:?}"), format!("{entry:?}"));
+        }
+        let b = table.stats("b").unwrap();
+        assert_eq!(
+            (b.active_connections, b.total_connections, b.wake_count),
+            (1, 2, 1)
+        );
+
+        assert!(table.stats("missing").is_none());
+        table.remove("b");
+        assert!(table.stats("b").is_none());
     }
 }

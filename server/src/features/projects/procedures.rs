@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -21,37 +22,52 @@ use crate::ops::{
 };
 use crate::security::{audit, require_auth};
 
+#[derive(Default)]
+struct BranchCounts {
+    project_id: Uuid,
+    total: i64,
+    running: i64,
+    frozen: i64,
+    stopped: i64,
+}
+
 pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListProjectsOutput> {
     require_auth(&ctx).await?;
     let projects = sqlx::query_as!(Project, r#"SELECT * FROM projects ORDER BY created_at ASC"#)
         .fetch_all(&ctx.state.db)
         .await?;
 
+    // Count in SQL: loading every branch row just to count it grows with the account.
+    let count_rows = sqlx::query_as!(
+        BranchCounts,
+        r#"SELECT project_id,
+                  COUNT(*) AS "total!: i64",
+                  SUM(status = 'running') AS "running!: i64",
+                  SUM(status = 'frozen') AS "frozen!: i64",
+                  SUM(status = 'stopped') AS "stopped!: i64"
+           FROM branches GROUP BY project_id"#
+    )
+    .fetch_all(&ctx.state.db)
+    .await?;
+    let mut counts: HashMap<Uuid, BranchCounts> =
+        count_rows.into_iter().map(|c| (c.project_id, c)).collect();
+
+    let mut roots: HashMap<Uuid, Branch> = HashMap::with_capacity(projects.len());
+    let root_rows = sqlx::query_as!(
+        Branch,
+        r#"SELECT * FROM branches WHERE is_root = true ORDER BY created_at ASC"#
+    )
+    .fetch_all(&ctx.state.db)
+    .await?;
+    for root in root_rows {
+        roots.entry(root.project_id).or_insert(root);
+    }
+
     let mut summaries = Vec::with_capacity(projects.len());
     for (idx, project) in projects.into_iter().enumerate() {
         let is_default = idx == 0;
-        let branches = sqlx::query_as!(
-            Branch,
-            r#"SELECT * FROM branches WHERE project_id = $1 ORDER BY is_root DESC, created_at ASC"#,
-            project.id
-        )
-        .fetch_all(&ctx.state.db)
-        .await?;
-
-        let branch_count = branches.len() as i64;
-        let running_count = branches
-            .iter()
-            .filter(|b| b.status == BranchStatus::Running)
-            .count() as i64;
-        let frozen_count = branches
-            .iter()
-            .filter(|b| b.status == BranchStatus::Frozen)
-            .count() as i64;
-        let stopped_count = branches
-            .iter()
-            .filter(|b| b.status == BranchStatus::Stopped)
-            .count() as i64;
-        let root_branch = branches.into_iter().find(|b| b.is_root);
+        let branch_counts = counts.remove(&project.id).unwrap_or_default();
+        let root_branch = roots.remove(&project.id);
         let root_connection = match root_branch.as_ref() {
             Some(b) => {
                 let password = listed_password(&ctx.state, b).map_err(map_kvist_err)?;
@@ -70,10 +86,10 @@ pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListProjectsOutpu
 
         summaries.push(ProjectSummary {
             project,
-            branch_count,
-            running_count,
-            frozen_count,
-            stopped_count,
+            branch_count: branch_counts.total,
+            running_count: branch_counts.running,
+            frozen_count: branch_counts.frozen,
+            stopped_count: branch_counts.stopped,
             root_branch,
             root_connection,
         });
