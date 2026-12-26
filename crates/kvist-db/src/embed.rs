@@ -134,6 +134,8 @@ impl KvistDb {
     }
 
     /// Serve this database over standard PostgreSQL Wire Protocol v3 on `addr`.
+    ///
+    /// Use [`crate::server_runtime`] if more than 500 clients may wait for locks at the same time.
     pub async fn serve_pgwire(
         &self,
         addr: SocketAddr,
