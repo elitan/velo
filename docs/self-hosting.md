@@ -124,7 +124,7 @@ curl -X POST http://localhost:3000/api/v1/branches \
 ## Production & Security
 
 - **Authenticated Dashboard & Fail-Closed REST API:** Dashboard RPCs and SSE require login by default (`KVIST_AUTH_DISABLED=1` opts out for local dev). First start presents an Argon2id admin setup screen (or headless bootstrap via `KVIST_ADMIN_EMAIL` + `KVIST_ADMIN_PASSWORD`). `/api/v1/*` fails closed until you create an API key in **API & Settings** (or opt into `KVIST_ALLOW_OPEN_API=1`).
-- **Per-Branch Database Passwords & Proxy TLS:** Every branch (including `main`) gets its own distinct SCRAM-SHA-256 password derived from a `0600` project secret, permanent branch ID, and rotation version. One branch's credentials cannot open another branch or a recreated branch, and rotating a password disconnects open sessions immediately. The embedded proxy also supports `rustls` TLS through `KVIST_PROXY_TLS_CERT`, `KVIST_PROXY_TLS_KEY` and `KVIST_PROXY_REQUIRE_TLS`.
+- **Per-Branch Database Passwords & Proxy TLS:** Every branch (including `main`) gets its own distinct SCRAM-SHA-256 password derived from a `0600` project secret, permanent branch ID, and rotation version. One branch's credentials cannot open another branch or a recreated branch, and rotating a password disconnects open sessions immediately. The embedded proxy also supports `rustls` TLS through `KVIST_PROXY_TLS_CERT`, `KVIST_PROXY_TLS_KEY` and `KVIST_PROXY_REQUIRE_TLS`, with zero-downtime live certificate reload on `SIGHUP` and periodic file checks (`KVIST_PROXY_TLS_RELOAD_SECS`, keeping the previous valid certificate if a reload fails mid-write).
   - *Upgrading from earlier versions:* Existing branches automatically receive a `v1` password on upgrade, so passwordless connection strings will be rejected until updated from the dashboard Connect card or `/api/v1/branches/{slug}/connection` (set `KVIST_DB_AUTH_DISABLED=1` only as a temporary local-dev opt-out).
 - **Crash-Safe Durability & Protected-Branch Guardrails:** KvistDB commits through a checksummed WAL with Early-Lock-Release group commit and dual-superblock atomic checkpoints (audited across 1M DST ops). Protected branches block deletes, resets, in-place restores, and unconfirmed mutating SQL in the SQL editor, recording an immutable trail in `audit_logs`.
 - **SHA-256 Verified CoW Backups & S3/R2 Page Tiering:** Immutable 4 KB page vaults record SHA-256 checksums, reject tampered backups on restore, and support off-site S3 / Cloudflare R2 replication via AWS SigV4 (`KVIST_S3_ACCESS_KEY_ID` / `KVIST_S3_SECRET_ACCESS_KEY`).
@@ -139,8 +139,10 @@ All environment variables are optional (see [`.env.example`](../.env.example)):
 | `HOST` / `PORT` | `0.0.0.0` / `3000` | Dashboard and REST API bind address & port |
 | `DATABASE_URL` | `sqlite:data/app.db` | Control-plane SQLite database |
 | `KVIST_DATA_DIR` | `data/kvist` | Storage directory for KvistDB stores and CoW backup vaults |
-| `KVIST_PROXY_HOST` / `KVIST_PROXY_PORT` | `127.0.0.1` / `54320` | Single-port PostgreSQL wire proxy address & port |
+| `KVIST_PROXY_HOST` / `KVIST_PROXY_PORT` | `127.0.0.1` / `54320` | Single-port PostgreSQL wire proxy bind IP & port (e.g. `0.0.0.0` in Docker/K8s) |
+| `KVIST_PROXY_PUBLIC_HOST` / `KVIST_PROXY_PUBLIC_PORT` | bind host/port (`localhost` if wildcard) | Public hostname/IP & port advertised in generated connection URIs |
 | `KVIST_PROXY_TLS_CERT` / `KVIST_PROXY_TLS_KEY` | unset | PEM certificate & key to enable TLS (`SSLRequest`) on the proxy |
+| `KVIST_PROXY_TLS_RELOAD_SECS` | `30` | Interval in seconds to check TLS cert/key files for live reload (`0` disables polling; `SIGHUP` still reloads) |
 | `KVIST_PROXY_REQUIRE_TLS` | `false` | Reject non-TLS proxy connections |
 | `KVIST_PROXY_SNI_DOMAIN` | unset | Optional base domain for SNI branch routing |
 | `KVIST_AUTH_DISABLED` | `false` | Set `1` to disable dashboard login for local development |

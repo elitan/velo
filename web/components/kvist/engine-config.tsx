@@ -46,8 +46,21 @@ function EngineConfig() {
       value: o.postgresPasswordRequired ? "Per-branch SCRAM-SHA-256" : "Disabled (dev)",
       env: "KVIST_DB_AUTH_DISABLED",
     },
-    { label: "Proxy host", value: o.proxyHost, env: "KVIST_PROXY_HOST" },
-    { label: "Proxy port", value: o.proxyPort, env: "KVIST_PROXY_PORT" },
+    {
+      label: "Proxy bind",
+      value: `${o.proxyBindHost.includes(":") && !o.proxyBindHost.startsWith("[") ? `[${o.proxyBindHost}]` : o.proxyBindHost}:${o.proxyBindPort}`,
+      env: "KVIST_PROXY_HOST / KVIST_PROXY_PORT",
+    },
+    {
+      label: "Proxy public host",
+      value: o.proxyHost,
+      env: "KVIST_PROXY_PUBLIC_HOST",
+    },
+    {
+      label: "Proxy public port",
+      value: o.proxyPort,
+      env: "KVIST_PROXY_PUBLIC_PORT",
+    },
     {
       label: "Proxy TLS",
       value: o.proxyTlsEnabled ? "Enabled" : "Off",

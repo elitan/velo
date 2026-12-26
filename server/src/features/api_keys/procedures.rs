@@ -15,7 +15,10 @@ pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListApiKeysOutput
     let keys = sqlx::query_as!(ApiKey, r#"SELECT * FROM api_keys ORDER BY created_at DESC"#)
         .fetch_all(&ctx.state.db)
         .await?;
-    Ok(ListApiKeysOutput { keys })
+    Ok(ListApiKeysOutput {
+        keys,
+        allow_open_api: ctx.state.config.allow_open_api,
+    })
 }
 
 pub async fn create(ctx: Ctx<AppState>, input: CreateApiKeyInput) -> RpcResult<CreateApiKeyOutput> {

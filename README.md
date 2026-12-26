@@ -151,7 +151,7 @@ curl -X POST http://localhost:3000/api/v1/branches \
   -d '{"name": "agent-42", "ttlHours": 24}'
 ```
 
-The response includes the connection string to give your agent. The full server doesn't have branch passwords yet, so only use it with agents you trust.
+The response includes the connection string and per-branch password to give your agent, so each agent can only access its own branch.
 
 ### Works with your tools
 

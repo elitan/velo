@@ -352,6 +352,21 @@ pub async fn delete(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<Dele
     .fetch_all(&ctx.state.db)
     .await?;
 
+    let backup_policy = sqlx::query_as!(
+        crate::db::BackupPolicy,
+        r#"SELECT * FROM backup_policies WHERE project_id = $1"#,
+        project.id
+    )
+    .fetch_optional(&ctx.state.db)
+    .await?;
+
+    let backups = sqlx::query!(
+        r#"SELECT archive_path, s3_key FROM backups WHERE project_id = $1"#,
+        project.id
+    )
+    .fetch_all(&ctx.state.db)
+    .await?;
+
     let was_default = is_default_project(&ctx.state.db, project.id).await;
 
     // Delete the SQLite row first so concurrent list requests cannot reopen the deleted store.
@@ -393,6 +408,40 @@ pub async fn delete(ctx: Ctx<AppState>, input: ProjectIdInput) -> RpcResult<Dele
         .kvistdb
         .delete_project(&project.id.to_string())
         .await;
+
+    let s3_storage = backup_policy
+        .as_ref()
+        .filter(|p| p.s3_bucket.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        .and_then(|p| {
+            crate::features::backups::s3::resolve_s3_storage_with_config(
+                p,
+                &ctx.state.config,
+                false,
+            )
+            .ok()
+            .flatten()
+        });
+    for b in &backups {
+        if let (Some(s3), Some(key)) = (&s3_storage, b.s3_key.as_deref())
+            && let Err(err) = crate::features::backups::s3::delete_backup_from_s3(s3, key).await
+        {
+            tracing::warn!(
+                project = %project.slug,
+                key = %key,
+                error = %err,
+                "failed deleting S3 backup object during project deletion"
+            );
+        }
+        let _ = tokio::fs::remove_file(&b.archive_path).await;
+        let _ = tokio::fs::remove_dir_all(&b.archive_path).await;
+    }
+    let project_backups_dir = ctx
+        .state
+        .kvistdb
+        .data_dir()
+        .join("backups")
+        .join(project.id.to_string());
+    let _ = tokio::fs::remove_dir_all(&project_backups_dir).await;
 
     // If the default project was removed, promote the next oldest project's short route aliases
     // and default branch immediately so advertised short URIs keep working without a restart.

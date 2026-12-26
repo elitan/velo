@@ -2166,6 +2166,7 @@ dependencies = [
  "axum",
  "chrono",
  "dashmap",
+ "flate2",
  "hex",
  "hmac 0.12.1",
  "kvist-core",
