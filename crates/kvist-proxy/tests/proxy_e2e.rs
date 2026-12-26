@@ -529,11 +529,11 @@ fn generate_self_signed_cert(cert_path: &std::path::Path, key_path: &std::path::
     assert!(status.success(), "openssl cert generation failed");
 }
 
-async fn fetch_proxy_peer_cert_der(
+async fn tls_connect(
     proxy_port: u16,
     trust_cert_path: &std::path::Path,
     sni: &str,
-) -> std::result::Result<Vec<u8>, String> {
+) -> std::result::Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let mut tcp = TcpStream::connect(("127.0.0.1", proxy_port))
         .await
         .map_err(|e| e.to_string())?;
@@ -568,10 +568,18 @@ async fn fetch_proxy_peer_cert_der(
     let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
     let server_name =
         rustls_pki_types::ServerName::try_from(sni.to_string()).map_err(|e| e.to_string())?;
-    let tls_stream = connector
+    connector
         .connect(server_name, tcp)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+async fn fetch_proxy_peer_cert_der(
+    proxy_port: u16,
+    trust_cert_path: &std::path::Path,
+    sni: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    let tls_stream = tls_connect(proxy_port, trust_cert_path, sni).await?;
     let peer = tls_stream
         .get_ref()
         .1
@@ -683,6 +691,89 @@ async fn proxy_live_tls_cert_reload_and_mid_write_fallback() {
 
     shutdown.cancel();
     kvistdb.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn broken_tls_files_and_rotation_do_not_disturb_clients() {
+    const NAME: &str = "db.reload.local";
+    let tmp = tempfile::tempdir().unwrap();
+    let path = |name: &str| tmp.path().join(name);
+    generate_self_signed_cert(&path("a.crt"), &path("a.key"), NAME);
+    generate_self_signed_cert(&path("b.crt"), &path("b.key"), NAME);
+    let (cert, key) = (path("live.crt"), path("live.key"));
+    std::fs::copy(path("a.crt"), &cert).unwrap();
+    std::fs::copy(path("a.key"), &key).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let shutdown = CancellationToken::new();
+    let server = ProxyServer::new(
+        ProxyConfig {
+            freeze_after: None,
+            stop_after: None,
+            tls: Some(ProxyTlsConfig {
+                cert_path: cert.clone(),
+                key_path: key.clone(),
+                require_tls: true,
+                sni_base_domain: None,
+            }),
+            tls_reload_interval: Duration::from_millis(10),
+            ..ProxyConfig::default()
+        },
+        Arc::new(BranchRouteTable::new()),
+        Arc::new(TestController {
+            kvistdb: Arc::new(KvistDbManager::new(tmp.path()).unwrap()),
+            project_id: "proj-tls".into(),
+            slugs: DashMap::new(),
+            versions: DashMap::new(),
+        }),
+    );
+    let stopped = shutdown.clone();
+    tokio::spawn(async move { server.serve_listener(listener, stopped).await });
+
+    let mut old_client = tls_connect(port, &path("a.crt"), NAME).await.unwrap();
+
+    for file in [&cert, &key] {
+        let good = std::fs::read(file).unwrap();
+        let cut_off = &good[..good.len() / 2];
+        for bad in [
+            None,
+            Some(&b""[..]),
+            Some(b"not a certificate"),
+            Some(cut_off),
+        ] {
+            match bad {
+                None => std::fs::remove_file(file).unwrap(),
+                Some(bad) => std::fs::write(file, bad).unwrap(),
+            }
+            // Time for a few reloads.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let served = tls_connect(port, &path("a.crt"), NAME).await;
+            assert!(served.is_ok(), "{} as {bad:?}", file.display());
+        }
+        std::fs::write(file, good).unwrap();
+    }
+
+    std::fs::copy(path("b.crt"), &cert).unwrap();
+    std::fs::copy(path("b.key"), &key).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while tls_connect(port, &path("b.crt"), NAME).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the new certificate is served, also after all those failures");
+
+    // A client from before the rotation can go on. It is asked for a password, like for any branch.
+    let startup = kvist_proxy::protocol::encode_v3_startup(&[
+        ("user".into(), "nobody".into()),
+        ("database".into(), "no-such-branch".into()),
+    ]);
+    old_client.write_all(&startup).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(10), old_client.read_u8()).await;
+    assert_eq!(reply.unwrap().unwrap(), b'R');
+
+    shutdown.cancel();
 }
 
 #[cfg(unix)]
