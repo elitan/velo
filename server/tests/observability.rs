@@ -501,7 +501,8 @@ async fn branch_events_can_be_filtered_and_paged() {
     let srv = start(false).await;
     let alpha = srv.project("Alpha").await;
     let beta = srv.project("Beta").await;
-    for name in ["one", "two", "three"] {
+    let one = srv.branch(alpha.project_id, "one").await;
+    for name in ["two", "three"] {
         srv.branch(alpha.project_id, name).await;
     }
     let events = async |mut input: Value| -> ListEventsOutput {
@@ -529,6 +530,20 @@ async fn branch_events_can_be_filtered_and_paged() {
     assert_eq!(found.total, 1);
     let none = events(json!({ "projectId": beta.project_id, "search": "two" })).await;
     assert_eq!(none.total, 0);
+
+    // One branch, with and without its project; never through another project.
+    for project in [json!(alpha.project_id), json!(null)] {
+        let input =
+            json!({ "projectId": project, "branchId": one.branch_id, "types": ["created"] });
+        let found = events(input).await;
+        assert_eq!((found.events.len(), found.total), (1, 1));
+        assert_eq!(found.events[0].branch_id, Some(one.branch_id));
+    }
+    let input = json!({ "projectId": beta.project_id, "branchId": one.branch_id });
+    assert_eq!(events(input).await.total, 0);
+    // Every project: both roots and the three branches.
+    let all = events(json!({ "projectId": null, "types": ["created"] })).await;
+    assert_eq!((all.events.len(), all.total), (5, 5));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

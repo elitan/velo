@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"n!: i64\" FROM branch_events WHERE project_id = $1 AND $2 IS NULL\n             AND ($3 IS NULL OR event_type IN (SELECT value FROM json_each($3)))\n             AND NOT EXISTS (SELECT 1 FROM json_each($4) AS word\n                             WHERE instr(lower(concat_ws(' ', branch_slug, replace(event_type, '_', ' '),\n                                                         replace(strategy, '_', ' '), detail,\n                                                         json_extract($5, '$.' || event_type),\n                                                         json_extract($5, '$.' || strategy))), word.value) = 0)",
+  "describe": {
+    "columns": [
+      {
+        "name": "n!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9980ee9cde3e9f94441da971ba5238e1118a629c9e8de5168dc6c3330d744398"
+}
