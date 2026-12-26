@@ -1057,14 +1057,14 @@ pub async fn commit_dag(ctx: Ctx<AppState>, input: CommitDagInput) -> RpcResult<
     let (commits, branches) = ctx
         .state
         .kvistdb
-        .commit_dag(&input.project_id.to_string())
+        .commit_dag(&input.project_id.to_string(), 80)
         .map_err(map_kvist_err)?;
 
     let mut heads_by_commit: HashMap<u64, Vec<String>> = HashMap::new();
     for b in branches {
         heads_by_commit.entry(b.head.0).or_default().push(b.name);
     }
-    let mut views: Vec<DagCommitView> = commits
+    let views: Vec<DagCommitView> = commits
         .into_iter()
         .map(|c| {
             let mut heads = heads_by_commit.remove(&c.id.0).unwrap_or_default();
@@ -1079,8 +1079,6 @@ pub async fn commit_dag(ctx: Ctx<AppState>, input: CommitDagInput) -> RpcResult<
             }
         })
         .collect();
-    views.sort_by_key(|v| std::cmp::Reverse(v.id));
-    views.truncate(80);
 
     Ok(CommitDagOutput {
         available: true,

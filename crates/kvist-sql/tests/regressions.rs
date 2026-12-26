@@ -2,8 +2,12 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
 use common::*;
-use kvist_sql::SqlError;
+use kvist_sql::{Session, SqlError, sql_three_way_merge};
+use kvist_store::MergeStrategy;
 
 // ---- Wrong results ----
 
@@ -1734,4 +1738,51 @@ fn tables_named_like_catalog_tables_resolve_as_before() {
     assert_eq!(code(&mut s, "SELECT id FROM pg_class"), "42703");
     assert_eq!(code(&mut s, "SELECT * FROM pg_catalog.t"), "42P01");
     assert_eq!(code(&mut s, "SELECT * FROM pg_missing"), "42P01");
+}
+
+/// A merge starts over when the target moves. It must still get done, and lose nothing.
+#[test]
+fn merges_finish_while_the_target_is_written_to() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT);
+         INSERT INTO t SELECT g, 0 FROM generate_series(1, 200) g",
+    );
+    let stop = AtomicBool::new(false);
+    let writes = std::thread::scope(|sc| {
+        let writer = sc.spawn(|| {
+            let mut s = sess(&st);
+            let mut n = 0;
+            while !stop.load(Ordering::Relaxed) {
+                run(&mut s, "UPDATE t SET v = v + 1 WHERE id = 1");
+                n += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            n
+        });
+        let merged: Vec<_> = (0..10)
+            .map(|i| {
+                st.create_branch("agent", "main").unwrap();
+                let mut agent = Session::new(st.clone(), "agent");
+                run(
+                    &mut agent,
+                    &format!("UPDATE t SET v = 7 WHERE id = {}", 100 + i),
+                );
+                let how = MergeStrategy::AbortOnConflict;
+                let res = sql_three_way_merge(&st, "agent", "main", how);
+                st.delete_branch("agent").unwrap();
+                res.map(|r| r.conflicts.len()).map_err(|e| e.to_string())
+            })
+            .collect();
+        stop.store(true, Ordering::Relaxed);
+        let writes = writer.join().unwrap();
+        assert_eq!(merged, vec![Ok(0); 10]);
+        writes
+    });
+    // Nothing from either side got lost.
+    let counts =
+        "SELECT max(v) FILTER (WHERE id = 1), count(*) FILTER (WHERE v = 7 AND id > 1) FROM t";
+    assert_eq!(q(&mut s, counts), format!("{writes}|10"));
 }

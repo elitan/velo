@@ -873,15 +873,21 @@ impl KvistDbManager {
         steps
     }
 
-    /// Return the full 64-bit Commit DAG and branch heads for a project's KvistDB store.
+    /// The newest `limit` commits (newest first) and all branch heads of a project's KvistDB store.
     pub fn commit_dag(
         &self,
         project_id: &str,
+        limit: usize,
     ) -> Result<(Vec<kvist_store::CommitNode>, Vec<kvist_store::BranchInfo>)> {
         let store = self.get_or_open_store(project_id)?;
-        let commits = store.all_commits();
+        let commits = store.latest_commits(limit);
         let branches = store.list_branches();
         Ok((commits, branches))
+    }
+
+    /// Time of the oldest commit a project still keeps, in milliseconds since the Unix epoch.
+    pub fn oldest_commit_ms(&self, project_id: &str) -> Result<Option<u64>> {
+        Ok(self.get_or_open_store(project_id)?.oldest_commit_ms())
     }
 
     /// Compute O(delta) structured SQL schema + row diffs between two branches.

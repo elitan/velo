@@ -2899,8 +2899,18 @@ impl KvistStore {
         Ok(false)
     }
 
-    pub fn all_commits(&self) -> Vec<CommitNode> {
-        self.shared.dag.read().commits.values().cloned().collect()
+    /// The newest `limit` commits of all branches, newest first.
+    pub fn latest_commits(&self, limit: usize) -> Vec<CommitNode> {
+        let dag = self.shared.dag.read();
+        dag.commits.values().rev().take(limit).cloned().collect()
+    }
+
+    /// Time of the oldest commit that is still kept. Ignores commits without a time.
+    pub fn oldest_commit_ms(&self) -> Option<u64> {
+        let dag = self.shared.dag.read();
+        // Not simply the first commit: the clock may have been set back.
+        let times = dag.commits.values().map(|c| c.timestamp_ms);
+        times.filter(|ms| *ms > 0).min()
     }
 
     pub fn branch_head(&self, branch: &str) -> Result<CommitId> {
