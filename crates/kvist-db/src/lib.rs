@@ -24,13 +24,9 @@ pub use client::{
     reset_role_password, sha256_path, verify_backup_sha256,
 };
 pub use embed::KvistDb;
-pub use kvist_sql::{
-    DataType, QueryResult, Session, SqlDiffRow, SqlError, SqlMergeConflict, SqlMergeReport,
-    SqlResult, Value,
-};
+pub use kvist_sql::{DataType, QueryResult, Session, SqlDiffRow, SqlError, SqlResult, Value};
 pub use kvist_store::{
-    BranchInfo, CommitId, DiffEntry, MergeStrategy, PAGE_SIZE, SnapshotInfo, StoreConfig,
-    StoreError,
+    BranchInfo, CommitId, DiffEntry, PAGE_SIZE, SnapshotInfo, StoreConfig, StoreError,
 };
 pub use kvist_wire::telemetry::{CancelOutcome, MAX_LOG_ENTRIES, MAX_STATEMENTS};
 pub use kvist_wire::{redact_sql, server_runtime};
