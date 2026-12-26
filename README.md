@@ -143,6 +143,26 @@ This creates a branch, runs the tests with `DATABASE_URL` set to it, and deletes
 kvistdb branch exec test_1 --ephemeral --ttl 1h -- npm test
 ```
 
+### One branch per git worktree
+
+This creates a branch for the git branch you are on, or finds it again, and puts its connection string in `.env`:
+
+```sh
+kvistdb branch sync --env-file .env
+```
+
+[More about `branch sync`](docs/branching.md#a-branch-for-every-git-branch).
+
+### Bring your data
+
+Import a dump from PostgreSQL or Neon:
+
+```sh
+pg_dump "$OLD_DATABASE_URL" | kvistdb import - --branch main
+```
+
+Functions and triggers don't work yet. [What the import skips and what it refuses](docs/branching.md#import-a-dump-from-postgresql-or-neon).
+
 ### Or let agents create their own
 
 Load your development data into `main`, then add this to your project's `AGENTS.md` or `CLAUDE.md`:
@@ -180,7 +200,7 @@ curl -X POST http://localhost:3000/api/v1/branches \
 
 The response includes the connection string and per-branch password to give your agent, so each agent can only access its own branch. An agent that creates its own branches can get an [API key](docs/self-hosting.md#api-keys) that only works for those.
 
-The `kvistdb branch` and `kvistdb mcp` commands work with the full server too: set `KVIST_URL` and `KVIST_API_KEY`.
+The `kvistdb branch`, `kvistdb import` and `kvistdb mcp` commands work with the full server too: set `KVIST_URL` and `KVIST_API_KEY`.
 
 ### Works with your tools
 

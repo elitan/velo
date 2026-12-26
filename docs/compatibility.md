@@ -46,7 +46,7 @@ CI runs these against a real `kvistdb`:
 
 **Statements**
 
-- `CREATE EXTENSION` is an error, also for `vector`, which is built in. Remove it from your migrations.
+- `CREATE EXTENSION` is an error, also for `vector`, which is built in. Remove it from your migrations. [`kvistdb import`](branching.md#import-a-dump-from-postgresql-or-neon) skips it.
 - `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE DOMAIN`, `CREATE TABLE ... AS`, `SELECT ... INTO`, temporary tables, materialized views, partitions, `MERGE`, `DO`, and roles or policies in SQL are missing.
 - `GRANT` and `REVOKE` are accepted but do nothing. Every connection to a branch can do everything on it.
 - `PREPARE`, `EXECUTE` and `DECLARE CURSOR` are missing in SQL. Prepared statements and cursors of drivers work, as they use the protocol.

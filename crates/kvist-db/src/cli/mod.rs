@@ -2,10 +2,16 @@
 //! `kvistdb` or a remote Kvist server.
 
 mod args;
+mod connect;
+mod env_file;
 mod exec;
+mod git;
+mod import;
 mod local;
 pub mod mcp;
 mod remote;
+mod sql_split;
+mod sync;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -16,8 +22,11 @@ use serde_json::json;
 
 pub use args::{Action, Command, ServeOptions, USAGE, parse_args, parse_ttl};
 pub use exec::ExecOptions;
+pub use git::git_branch_slug;
+pub use import::{ImportOptions, ImportTarget};
 pub use local::Local;
 pub use remote::Remote;
+pub use sync::SyncOptions;
 
 use crate::{SchemaDiffResult, SqlDiffRow, WireQueryResult};
 
@@ -234,6 +243,20 @@ pub fn run_branch(
             let text = format!("Deleted {name}");
             (json!({ "name": name, "deleted": true }), text)
         }
+        Action::Sync(options) if options.status => {
+            let status = sync::status(backend, options)?;
+            let text = sync::describe_status(&status);
+            (json!(status), text)
+        }
+        Action::Sync(options) => {
+            let synced = sync::sync(backend, options)?;
+            if !json {
+                // Standard output is for the connection string, as with `create`.
+                eprintln!("{}", sync::describe_sync(&synced, &options.parent));
+            }
+            let url = synced.branch.url.clone().unwrap_or_default();
+            (json!(synced), url)
+        }
         Action::Exec(options) => {
             let report = exec::exec(backend, options, json)?;
             if json {
@@ -249,6 +272,16 @@ pub fn run_branch(
     }
     .map_err(|e| e.to_string())?;
     Ok(0)
+}
+
+/// Run an SQL script on a branch and print what it did.
+pub fn run_import(
+    target: &ImportTarget,
+    json: bool,
+    options: &ImportOptions,
+    out: &mut dyn Write,
+) -> Result<u8, String> {
+    import::import(target, options, json, out).map(|()| 0)
 }
 
 fn describe(b: &Branch) -> String {

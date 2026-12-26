@@ -907,7 +907,7 @@ pub async fn delete_database(
         .map_err(|e| KvistError::Postgres(format!("drop database failed: {}", format_pg_error(&e))))
 }
 
-fn format_pg_error(err: &tokio_postgres::Error) -> String {
+pub(crate) fn format_pg_error(err: &tokio_postgres::Error) -> String {
     if let Some(db) = err.as_db_error() {
         let mut msg = db.message().to_string();
         if let Some(detail) = db.detail() {

@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use super::Target;
+use super::env_file::is_variable_name;
 use super::exec::ExecOptions;
+use super::import::{ImportOptions, ImportTarget};
+use super::sync::SyncOptions;
 
 pub const USAGE: &str = "\
 Kvist: a Postgres-compatible database that branches instantly
@@ -26,10 +29,17 @@ Manage branches of the running server:
   kvistdb branch reset <NAME> [--from <BRANCH>]
                                     Replace a branch with a fresh copy
   kvistdb branch delete <NAME>      Delete a branch
+  kvistdb branch sync [--name <NAME>] [--parent <BRANCH>] [--ttl <DURATION>] [--reset]
+                      [--status] [--env-file <PATH>] [--env-var <VARIABLE>]
+                                    Create or reuse the branch for the current git branch
+                                    and print its connection string
 
 Run a command with DATABASE_URL and KVIST_BRANCH set. The branch is created if needed:
   kvistdb branch exec <NAME> [--from <BRANCH>] [--ephemeral] [--ttl <DURATION>]
                              -- <COMMAND> [ARGS...]
+
+Run an SQL file, such as a dump from pg_dump, on a branch:
+  kvistdb import <FILE|-> [--branch <BRANCH>] [--pg-dump | --strict]
 
 Give an AI agent tools for branches and SQL (MCP server on stdin and stdout):
   kvistdb mcp
@@ -49,11 +59,23 @@ Options:
   --at <TIME>        Copy the branch as it was, e.g. -5m, -2h or a timestamp
   --ttl <DURATION>   Delete the branch after this time, e.g. 30m, 2h or 1d
   --ephemeral        Delete the branch when the command ends
+  --name <NAME>      Branch to sync. Default: the current git branch
+  --parent <BRANCH>  Branch to copy or --reset to. Default: main
+  --reset            Replace the branch with a fresh copy if it exists
+  --status           Show if the branch exists, and change nothing
+  --env-file <PATH>  Set the connection string and KVIST_BRANCH in this file
+  --env-var <VARIABLE>
+                     Variable for the connection string. Default: DATABASE_URL
+  --branch <BRANCH>  Branch to import into, or set KVIST_BRANCH. Default: the one of
+                     the current git branch, or main outside of a git repository
+  --pg-dump          Skip what a dump has and Kvist does not need. This is the default
+  --strict           Skip nothing, and fail on everything Kvist does not support
   --json             Print JSON, for scripts
   -h, --help         Show this help
 
-Use a Kvist server instead of a local data directory (branch and mcp):
-  --url <URL>        Address of its dashboard, or set KVIST_URL
+Use a Kvist server instead of a local data directory (branch, import and mcp):
+  --url <URL>        Address of its dashboard, or set KVIST_URL. For `import`, also a
+                     connection string: postgresql://...
   --api-key <KEY>    Or set KVIST_API_KEY, which keeps the key out of process lists
   --project <SLUG>   Or set KVIST_PROJECT. Default: the project of the key
 There, `reset` and `diff` use the parent of the branch instead of main";
@@ -77,6 +99,11 @@ pub enum Command {
         target: Target,
         json: bool,
         action: Action,
+    },
+    Import {
+        target: ImportTarget,
+        json: bool,
+        options: ImportOptions,
     },
     Mcp(Target),
 }
@@ -107,6 +134,7 @@ pub enum Action {
     Delete {
         name: String,
     },
+    Sync(SyncOptions),
     Exec(ExecOptions),
 }
 
@@ -173,6 +201,11 @@ pub fn parse_args(
     let mut url = None;
     let mut api_key = None;
     let mut project = None;
+    let mut sync_name = None;
+    let mut parent = None;
+    let mut env_file = None;
+    let mut env_var = None;
+    let mut branch = None;
     let mut child: Option<Vec<OsString>> = None;
 
     let mut args = args.into_iter();
@@ -202,7 +235,16 @@ pub fn parse_args(
                 let v = value_str()?;
                 listen = Some(v.parse().map_err(|_| format!("invalid address: {v}"))?);
             }
-            "--no-password" | "--ephemeral" | "--json" => {}
+            "--no-password" | "--ephemeral" | "--json" | "--reset" | "--status" | "--pg-dump"
+            | "--strict" => {}
+            "--env-file" => env_file = Some(PathBuf::from(value_os()?)),
+            "--env-var" => {
+                let v = value_str()?;
+                if !is_variable_name(&v) || v == "KVIST_BRANCH" {
+                    return Err("--env-var needs the name of a variable, e.g. DATABASE_URL".into());
+                }
+                env_var = Some(v);
+            }
             "--tls-cert" => cert = Some(PathBuf::from(value_os()?)),
             "--tls-key" => key = Some(PathBuf::from(value_os()?)),
             "--retention-hours" => retention = Some(parse_retention(&value_str()?)?),
@@ -210,7 +252,7 @@ pub fn parse_args(
             "--at" => at = Some(value_str()?),
             "--ttl" => ttl = Some(parse_ttl(&value_str()?)?),
             "--base" => base = Some(value_str()?),
-            "--url" | "--api-key" | "--project" => {
+            "--url" | "--api-key" | "--project" | "--name" | "--parent" | "--branch" => {
                 let value = value_str()?;
                 // Most likely a variable that is not set.
                 if value.is_empty() {
@@ -219,10 +261,13 @@ pub fn parse_args(
                 match arg {
                     "--url" => url = Some(value),
                     "--api-key" => api_key = Some(value),
+                    "--name" => sync_name = Some(value),
+                    "--parent" => parent = Some(value),
+                    "--branch" => branch = Some(value),
                     _ => project = Some(value),
                 }
             }
-            a if a.starts_with('-') => {
+            a if a.starts_with('-') && a != "-" => {
                 // Without the value, which can be a key.
                 return Err(match a.split_once('=') {
                     Some((option, _)) => {
@@ -246,21 +291,31 @@ pub fn parse_args(
             "--retention-hours",
         ],
         ["mcp"] => &["--url", "--api-key", "--project"],
+        ["import", _] => &["--branch", "--pg-dump", "--strict"],
         ["branch", action, ..] => match action {
             "create" => &["--from", "--at", "--ttl"],
             "reset" => &["--from"],
             "diff" => &["--base"],
             "exec" => &["--from", "--ttl", "--ephemeral"],
+            "sync" => &[
+                "--name",
+                "--parent",
+                "--ttl",
+                "--reset",
+                "--status",
+                "--env-file",
+                "--env-var",
+            ],
             _ => &[],
         },
         _ => &[],
     };
     let for_branches = ["--json", "--url", "--api-key", "--project"];
-    let is_branch = matches!(words[..], ["branch", ..]);
+    let is_branch = matches!(words[..], ["branch", ..] | ["import", _]);
 
     let name = |n: &str| n.to_string();
     let action = match words[..] {
-        [] | ["mcp"] => None,
+        [] | ["mcp"] | ["import", _] => None,
         ["branch", "create", n] => Some(Action::Create {
             name: name(n),
             from,
@@ -279,6 +334,23 @@ pub fn parse_args(
             from,
         }),
         ["branch", "delete", n] => Some(Action::Delete { name: name(n) }),
+        ["branch", "sync"] => {
+            if has("--status") && (has("--reset") || has("--ttl")) {
+                return Err("--status changes nothing, so leave out --reset and --ttl".into());
+            }
+            if env_var.is_some() && env_file.is_none() {
+                return Err("--env-var needs --env-file".into());
+            }
+            Some(Action::Sync(SyncOptions {
+                name: sync_name,
+                parent: parent.unwrap_or_else(|| "main".into()),
+                ttl,
+                reset: has("--reset"),
+                status: has("--status"),
+                env_file,
+                env_var: env_var.unwrap_or_else(|| "DATABASE_URL".into()),
+            }))
+        }
         ["branch", "exec", n] => {
             let mut command = child.take().unwrap_or_default().into_iter();
             Some(Action::Exec(ExecOptions {
@@ -314,6 +386,8 @@ pub fn parse_args(
         let command = match words[..] {
             [] => "when starting the server".to_string(),
             [first] => format!("with {first}"),
+            // Not the name of the file.
+            ["import", ..] => "with import".to_string(),
             [first, second, ..] => format!("with {first} {second}"),
         };
         return Err(format!("{flag} does not work {command}"));
@@ -346,6 +420,39 @@ pub fn parse_args(
             None => Ok(None),
         }
     };
+    let import = match words[..] {
+        ["import", file] => Some(ImportOptions {
+            file: (file != "-").then(|| PathBuf::from(file)),
+            strict: has("--strict"),
+        }),
+        _ => None,
+    };
+    if let Some(options) = &import {
+        if options.strict && has("--pg-dump") {
+            return Err("use either --pg-dump or --strict".into());
+        }
+        let is_database = |url: &String| {
+            let scheme = url.split_once("://").map(|(scheme, _)| scheme);
+            matches!(scheme, Some("postgres" | "postgresql"))
+        };
+        if let Some(url) = url.take_if(|url| is_database(url)) {
+            if branch.is_some() || api_key.is_some() || project.is_some() {
+                return Err(
+                    "a connection string has a branch already; leave out --branch, --api-key \
+                     and --project"
+                        .into(),
+                );
+            }
+            return Ok(Command::Import {
+                target: ImportTarget::Url(url),
+                json: has("--json"),
+                options: options.clone(),
+            });
+        }
+        if branch.is_none() {
+            branch = env_text("KVIST_BRANCH")?;
+        }
+    }
     // An option wins over the environment.
     if url.is_none() && data_dir.is_none() {
         url = env_text("KVIST_URL")?;
@@ -369,6 +476,16 @@ pub fn parse_args(
             data_dir: data_dir.unwrap_or_else(|| default_data_dir(env("HOME"))),
         },
     };
+    if let Some(options) = import {
+        return Ok(Command::Import {
+            target: ImportTarget::Branch {
+                server: target,
+                branch,
+            },
+            json: has("--json"),
+            options,
+        });
+    }
     Ok(match action {
         Some(action) => Command::Branch {
             target,
@@ -450,6 +567,81 @@ mod tests {
             "branch list --api-key k",
             "mcp --json",
             "mcp x",
+        ] {
+            assert!(parse(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn parses_sync() {
+        let sync = |s: &str| match parse(s) {
+            Ok(Command::Branch {
+                action: Action::Sync(options),
+                ..
+            }) => options,
+            other => panic!("{s}: {other:?}"),
+        };
+        let plain = sync("branch sync");
+        assert_eq!((plain.name, plain.parent), (None, "main".into()));
+        assert_eq!(plain.env_var, "DATABASE_URL");
+        assert!(!plain.reset && !plain.status);
+        let all = sync(
+            "branch sync --name a/b --parent dev --ttl 2h --reset --env-file .env --env-var DB_1",
+        );
+        assert_eq!(all.name.as_deref(), Some("a/b"));
+        assert_eq!((all.parent.as_str(), all.env_var.as_str()), ("dev", "DB_1"));
+        assert_eq!(all.ttl, Some(Duration::from_secs(7200)));
+        assert!(all.reset && all.env_file.is_some());
+        for bad in [
+            "branch sync a",
+            "branch sync --from a",
+            "branch sync --status --reset",
+            "branch sync --status --ttl 1h",
+            "branch sync --env-var A",
+            "branch sync --env-file .env --env-var 1A",
+            "branch sync --env-file .env --env-var A=B",
+            "branch sync --env-file .env --env-var KVIST_BRANCH",
+            "branch sync --strict",
+            "branch create a --reset",
+        ] {
+            assert!(parse(bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn parses_import() {
+        let vars = [("KVIST_BRANCH", "env"), ("KVIST_URL", "http://env")];
+        let import = |s: &str| match parse_with(s, &vars) {
+            Ok(Command::Import {
+                target, options, ..
+            }) => (target, options),
+            other => panic!("{s}: {other:?}"),
+        };
+        let (target, options) = import("import dump.sql");
+        assert!(matches!(
+            target,
+            ImportTarget::Branch { server: Target::Remote { .. }, branch: Some(b) } if b == "env"
+        ));
+        assert_eq!(options.file, Some("dump.sql".into()));
+        assert!(!options.strict);
+        let (target, options) = import("import - --strict --branch dev --data-dir d");
+        assert!(matches!(
+            target,
+            ImportTarget::Branch { server: Target::Local { .. }, branch: Some(b) } if b == "dev"
+        ));
+        assert!(options.file.is_none() && options.strict);
+        let (target, _) = import("import - --pg-dump --url postgresql://u:hunter2@h/d");
+        assert!(matches!(&target, ImportTarget::Url(url) if url.ends_with("/d")));
+        assert!(!format!("{target:?}").contains("hunter2"));
+        for bad in [
+            "import",
+            "import a b",
+            "import a --pg-dump --strict",
+            "import a --url postgres://h/d --branch b",
+            "import a --url postgres://h/d --api-key k",
+            "import a --url postgres://h/d --data-dir d",
+            "import a --ttl 1h",
+            "branch list --url http://h --branch b",
         ] {
             assert!(parse(bad).is_err(), "{bad} should be rejected");
         }
