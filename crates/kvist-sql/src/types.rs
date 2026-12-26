@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::columns::LazyFilter;
+use crate::encoding::{encode_hex, parse_bytea};
 use crate::error::{SqlError, SqlResult};
 use crate::format;
+use crate::geo::functions::to_spatial;
+use crate::geo::{GeometryTypeConstraint, SpatialKind, SpatialValue};
 use crate::interval::PgInterval;
 use crate::numeric::PgNumeric;
 use crate::tsearch::{TsQuery, TsVector};
@@ -34,10 +37,41 @@ pub enum DataType {
     Vector(usize),
     TsVector,
     TsQuery,
+    /// `geometry` or `geography`, with its modifiers.
+    Spatial(GeometryTypeConstraint),
     Array(Box<DataType>),
 }
 
+/// PostGIS types have no fixed OIDs. These are below those of enums.
+const GEOMETRY_OID: i32 = 499_000;
+const GEOMETRY_ARRAY_OID: i32 = 499_001;
+const GEOGRAPHY_OID: i32 = 499_002;
+const GEOGRAPHY_ARRAY_OID: i32 = 499_003;
+
 impl DataType {
+    /// `geometry` without modifiers.
+    pub const GEOMETRY: Self = Self::Spatial(GeometryTypeConstraint::any(SpatialKind::Geometry));
+    /// `geography` without modifiers.
+    pub const GEOGRAPHY: Self = Self::Spatial(GeometryTypeConstraint::any(SpatialKind::Geography));
+
+    /// The PostGIS type that this one, or its items, are of.
+    pub fn spatial(&self) -> Option<&GeometryTypeConstraint> {
+        match self {
+            Self::Spatial(t) => Some(t),
+            Self::Array(inner) => inner.spatial(),
+            _ => None,
+        }
+    }
+
+    /// For comparisons, where the modifiers of a PostGIS type do not matter.
+    pub(crate) fn without_spatial_modifiers(&self) -> Self {
+        match self {
+            Self::Spatial(t) => Self::Spatial(GeometryTypeConstraint::any(t.kind)),
+            Self::Array(inner) => Self::Array(Box::new(inner.without_spatial_modifiers())),
+            t => t.clone(),
+        }
+    }
+
     /// Standard PostgreSQL type OID from `pg_type.dat`.
     pub fn pg_oid(&self) -> i32 {
         match self {
@@ -58,6 +92,10 @@ impl DataType {
             Self::Jsonb => 3802,
             Self::TsVector => 3614,
             Self::TsQuery => 3615,
+            Self::Spatial(t) => match t.kind {
+                SpatialKind::Geometry => GEOMETRY_OID,
+                SpatialKind::Geography => GEOGRAPHY_OID,
+            },
             Self::Vector(_) => 25, // Transmitted as PG text `[0.1,0.2,...]` for zero-driver-setup compatibility
             Self::Array(inner) => match inner.as_ref() {
                 Self::Bool => 1000,
@@ -77,6 +115,10 @@ impl DataType {
                 Self::Jsonb => 3807,
                 Self::TsVector => 3643,
                 Self::TsQuery => 3645,
+                Self::Spatial(t) => match t.kind {
+                    SpatialKind::Geometry => GEOMETRY_ARRAY_OID,
+                    SpatialKind::Geography => GEOGRAPHY_ARRAY_OID,
+                },
                 _ => 1009,
             },
         }
@@ -114,6 +156,7 @@ impl DataType {
             Self::TsQuery => "tsquery".into(),
             Self::Vector(0) => "vector".into(),
             Self::Vector(d) => format!("vector({d})"),
+            Self::Spatial(t) => t.kind.name().into(),
             Self::Array(inner) => format!("_{}", inner.pg_name()),
         }
     }
@@ -139,6 +182,8 @@ impl DataType {
             Self::TsQuery => "tsquery".into(),
             Self::Vector(0) => "vector".into(),
             Self::Vector(d) => format!("vector({d})"),
+            // Like that of NUMERIC, this is without modifiers.
+            Self::Spatial(t) => t.kind.name().into(),
             Self::Array(inner) => format!("{}[]", inner.pg_display_name()),
         }
     }
@@ -179,6 +224,10 @@ impl DataType {
             1028 => Self::Array(Box::new(Self::Int4)),
             3643 => Self::Array(Box::new(Self::TsVector)),
             3645 => Self::Array(Box::new(Self::TsQuery)),
+            GEOMETRY_OID => Self::GEOMETRY,
+            GEOGRAPHY_OID => Self::GEOGRAPHY,
+            GEOMETRY_ARRAY_OID => Self::Array(Box::new(Self::GEOMETRY)),
+            GEOGRAPHY_ARRAY_OID => Self::Array(Box::new(Self::GEOGRAPHY)),
             _ => Self::Text,
         }
     }
@@ -207,6 +256,7 @@ pub enum Value {
     Vector(Vec<f32>),
     TsVector(TsVector),
     TsQuery(Box<TsQuery>),
+    Spatial(SpatialValue),
     Array(Vec<Value>),
     /// A column that the statement does not use, so it was not read. Using it anyway is a bug, and
     /// never gives a wrong result: see [`Value::loaded`].
@@ -250,6 +300,7 @@ impl Value {
             Self::Vector(v) => DataType::Vector(v.len()),
             Self::TsVector(_) => DataType::TsVector,
             Self::TsQuery(_) => DataType::TsQuery,
+            Self::Spatial(s) => DataType::Spatial(GeometryTypeConstraint::any(s.kind())),
             Self::Array(items) => {
                 let inner = items
                     .iter()
@@ -481,13 +532,8 @@ impl Value {
             })),
             DataType::Bytea => match self {
                 Self::Bytea(b) => Ok(Self::Bytea(b.clone())),
-                Self::Text(s) => {
-                    if let Some(hex) = s.strip_prefix("\\x") {
-                        decode_hex(hex).map(Self::Bytea)
-                    } else {
-                        Ok(Self::Bytea(s.as_bytes().to_vec()))
-                    }
-                }
+                Self::Text(s) => parse_bytea(s).map(Self::Bytea),
+                Self::Spatial(s) => Ok(Self::Bytea(s.to_ewkb())),
                 _ => Err(SqlError::invalid_value("cannot cast to bytea")),
             },
             DataType::Uuid => match self {
@@ -562,6 +608,7 @@ impl Value {
                 Self::Text(s) => TsQuery::parse(s).map(|q| Self::TsQuery(Box::new(q))),
                 _ => Err(self.cannot_cast(target)),
             },
+            DataType::Spatial(t) => to_spatial(self, t).map(Self::Spatial),
             DataType::Array(inner) => match self {
                 Self::Array(items) => {
                     let mut out = Vec::with_capacity(items.len());
@@ -582,7 +629,7 @@ impl Value {
         }
     }
 
-    fn cannot_cast(&self, target: &DataType) -> SqlError {
+    pub(crate) fn cannot_cast(&self, target: &DataType) -> SqlError {
         SqlError::Pg {
             code: "42846",
             message: format!(
@@ -604,14 +651,7 @@ impl Value {
             Self::Float64(f) => format::float8_text(*f),
             Self::Numeric(n) => n.to_pg_text(),
             Self::Text(s) => s.clone(),
-            Self::Bytea(b) => {
-                let mut out = String::with_capacity(2 + b.len() * 2);
-                out.push_str("\\x");
-                for byte in b {
-                    out.push_str(&format!("{byte:02x}"));
-                }
-                out
-            }
+            Self::Bytea(b) => format!("\\x{}", encode_hex(b)),
             Self::Uuid(u) => u.to_string(),
             Self::Date(days) => format::date_text(*days),
             Self::Interval(iv) => iv.to_pg_text(),
@@ -624,6 +664,7 @@ impl Value {
             }
             Self::TsVector(v) => v.to_string(),
             Self::TsQuery(q) => q.to_string(),
+            Self::Spatial(s) => s.to_hex(),
             Self::Array(items) => array_text(items, &Self::to_pg_text),
         }
     }
@@ -664,7 +705,8 @@ impl Value {
         }
     }
 
-    /// Can an equal value have another index key? The keys of JSON tell `1` from `1.0`.
+    /// Can an equal value have another index key? The keys of JSON and of arrays are texts, which
+    /// tell `1` from `1.0`.
     pub(crate) fn has_other_keys(&self) -> bool {
         fn has_whole_number(j: &serde_json::Value) -> bool {
             match j {
@@ -678,7 +720,12 @@ impl Value {
             Self::Jsonb(j) => has_whole_number(j),
             // Older versions kept -0.
             Self::Vector(v) => v.contains(&0.0),
-            Self::Array(items) => items.iter().any(Self::has_other_keys),
+            Self::Array(items) => items.iter().any(|item| match item {
+                // `1` and `1.0`, `1 day` and `24:00:00`, `0` and `-0`.
+                Self::Numeric(_) | Self::Interval(_) => true,
+                Self::Float64(f) => *f == 0.0,
+                _ => item.has_other_keys(),
+            }),
             _ => false,
         }
     }
@@ -722,6 +769,7 @@ impl Value {
             (Self::Date(a), Self::Date(b)) => Some(a.cmp(b)),
             (Self::TsVector(a), Self::TsVector(b)) => Some(a.cmp(b)),
             (Self::TsQuery(a), Self::TsQuery(b)) => Some(a.cmp(b)),
+            (Self::Spatial(a), Self::Spatial(b)) => Some(a.cmp_bytes(b)),
             (Self::Jsonb(a), Self::Jsonb(b)) => Some(format::cmp_jsonb(a, b)),
             (Self::Vector(a), Self::Vector(b)) => Some(cmp_vectors(a, b)),
             // `NULL` items are equal to each other and larger than any value.
@@ -772,7 +820,8 @@ impl Value {
             | Self::Array(_)
             | Self::Interval(_)
             | Self::TsVector(_)
-            | Self::TsQuery(_) => {
+            | Self::TsQuery(_)
+            | Self::Spatial(_) => {
                 let text = Self::Text(literal.to_string());
                 text.cast_to(&self.data_type()).ok()
             }
@@ -1070,7 +1119,7 @@ fn size_of_value(tag: u8) -> Option<Size> {
         2 | 3 | 7 | 16 => Size::Fixed(8),
         6 | 13 => Size::Fixed(16),
         8 => Size::Fixed(4),
-        4 | 5 | 9 | 12 | 14 | 15 => Size::Counted(1),
+        4 | 5 | 9 | 12 | 14 | 15 | 17 | 18 => Size::Counted(1),
         10 => Size::Counted(4),
         11 => Size::Items,
         _ => return None,
@@ -1321,14 +1370,14 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
             *pos += 4;
             Ok(())
         } // Date
-        4 | 5 | 9 | 12 | 14 | 15 => {
+        4 | 5 | 9 | 12 | 14 | 15 | 17 | 18 => {
             if *pos + 4 > src.len() {
                 return Err(SqlError::internal("truncated varlen"));
             }
             let len = u32::from_le_bytes(src[*pos..*pos + 4].try_into().unwrap()) as usize;
             *pos += 4 + len;
             Ok(())
-        } // Text | Bytea | Jsonb | Numeric | TsVector | TsQuery
+        } // Text | Bytea | Jsonb | Numeric | TsVector | TsQuery | Spatial
         10 => {
             if *pos + 4 > src.len() {
                 return Err(SqlError::internal("truncated vector"));
@@ -1449,6 +1498,15 @@ pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
             out.extend_from_slice(&(s.len() as u32).to_le_bytes());
             out.extend_from_slice(s.as_bytes());
         }
+        Value::Spatial(s) => {
+            out.push(match s.kind() {
+                SpatialKind::Geometry => 17,
+                SpatialKind::Geography => 18,
+            });
+            let b = s.to_ewkb();
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(&b);
+        }
     }
 }
 
@@ -1541,23 +1599,16 @@ fn decode_value(src: &[u8], pos: &mut usize) -> SqlResult<Value> {
         16 => Ok(Value::LocalTimestamp(i64::from_le_bytes(
             take(pos, 8)?.try_into().unwrap(),
         ))),
+        17 | 18 => {
+            let kind = match tag {
+                17 => SpatialKind::Geometry,
+                _ => SpatialKind::Geography,
+            };
+            let len = u32::from_le_bytes(take(pos, 4)?.try_into().unwrap()) as usize;
+            SpatialValue::decode(kind, take(pos, len)?).map(Value::Spatial)
+        }
         other => Err(SqlError::internal(format!("unknown value tag {other}"))),
     }
-}
-
-fn decode_hex(hex: &str) -> SqlResult<Vec<u8>> {
-    let bytes = hex.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
-        return Err(SqlError::invalid_value("invalid hex bytea length"));
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.as_chunks::<2>().0 {
-        let s = std::str::from_utf8(pair).map_err(|_| SqlError::invalid_value("invalid hex"))?;
-        let b =
-            u8::from_str_radix(s, 16).map_err(|_| SqlError::invalid_value("invalid hex bytea"))?;
-        out.push(b);
-    }
-    Ok(out)
 }
 
 /// Integer input: decimal, or hexadecimal, octal and binary with a prefix. Digits may be grouped

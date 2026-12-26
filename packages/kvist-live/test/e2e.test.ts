@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Kysely, PostgresDialect, sql } from "kysely";
@@ -817,6 +818,195 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
       await engine.close();
       await branches.delete("offline");
     }, 15_000);
+
+    it("shows every page the newest data after random writes and lost connections", async () => {
+      await pool.query(`
+        CREATE TABLE rw_a (id INT PRIMARY KEY, k INT, n INT NOT NULL);
+        CREATE INDEX rw_a_k ON rw_a (k);
+        CREATE TABLE rw_b (id INT PRIMARY KEY, a_id INT);
+        CREATE INDEX rw_b_a ON rw_b (a_id);
+        INSERT INTO rw_a SELECT g, g % 5, 1 FROM generate_series(0, 19) g;
+      `);
+      const sideUrl = await branches.create("random", { from: "main" });
+      const sidePool = surviveLostConnections(new Pool({ connectionString: sideUrl, max: 5 }));
+
+      // The engine listens for commits through here, so that the test can cut the line.
+      const lines = new Set<net.Socket>();
+      const target = new URL(connectionString);
+      const proxy = net.createServer((from) => {
+        const to = net.connect(Number(target.port), target.hostname);
+        for (const [a, b] of [[from, to], [to, from]] as const) {
+          lines.add(a);
+          a.on("error", () => {});
+          a.on("close", () => (b.destroy(), lines.delete(a)));
+          a.pipe(b);
+        }
+      });
+      await new Promise<void>((done) => proxy.listen(0, "127.0.0.1", done));
+      const viaProxy = (url: string) => {
+        const u = new URL(url);
+        u.port = String((proxy.address() as net.AddressInfo).port);
+        return u.toString();
+      };
+      const engine = createKvistLive<any, null>({
+        runner: pgPoolAdapter(pool),
+        connectionString: viaProxy(connectionString),
+        branches: { ...branches, url: async (name) => viaProxy(await branches.url(name)) },
+        connect: () => pgPoolAdapter(sidePool),
+        onError: () => {},
+      });
+
+      const isShared = (name: string) => name === "nulls" || name === "sum";
+      const queries: Record<string, (i: number) => string> = {
+        own: (i) => `SELECT id, n FROM rw_a WHERE k = ${i % 5} ORDER BY id`,
+        nulls: () => "SELECT id FROM rw_a WHERE k IS NULL ORDER BY id",
+        joined: (i) =>
+          `SELECT a.id, b.id AS b FROM rw_a a LEFT JOIN rw_b b ON b.a_id = a.id WHERE a.k = ${i % 5} ORDER BY 1, 2`,
+        lonely: () =>
+          "SELECT id FROM rw_b WHERE NOT EXISTS (SELECT 1 FROM rw_a a WHERE a.id = a_id) ORDER BY id",
+        // Always the same number, unless they come from different commits.
+        sum: () => "SELECT sum(n)::int AS n FROM rw_a",
+        parts: () => "SELECT k, sum(n)::int AS n FROM rw_a GROUP BY k ORDER BY k",
+      };
+      for (const [name, text] of Object.entries(queries)) {
+        engine.defineQuery<number, unknown[]>(
+          name,
+          async ({ trx, input }) => (await trx.query(text(input))).rows,
+          { shared: isShared(name) },
+        );
+      }
+      // Shared by all pages, with another result at every run.
+      let ticks = 0;
+      engine.defineQuery<null, { tick: number; count: number }>(
+        "ticks",
+        async ({ trx }) => {
+          const { rows } = await trx.query("SELECT count(*)::int AS count FROM rw_a");
+          return { tick: ++ticks, count: rows[0].count };
+        },
+        { shared: true },
+      );
+      await engine.start();
+
+      const sessions = new Map<object, KvistLiveSession<any, null>>();
+      const server = Bun.serve({
+        port: 0,
+        fetch: (req, srv) =>
+          srv.upgrade(req, { data: { branch: new URL(req.url).pathname.slice(1) } as any })
+            ? undefined
+            : new Response("no", { status: 400 }),
+        websocket: {
+          open: (ws) =>
+            void sessions.set(
+              ws,
+              new KvistLiveSession(engine, ws, { auth: null, branch: (ws.data as any).branch }),
+            ),
+          message: (ws, msg) => void sessions.get(ws)?.handleRawMessage(msg as string),
+          close: (ws) => {
+            void sessions.get(ws)?.close();
+            sessions.delete(ws);
+          },
+        },
+      });
+
+      let torn = 0;
+      const pages = Array.from({ length: 12 }, (_, i) => {
+        const branch = i % 3 ? "main" : "random";
+        const client = new KvistLiveClient({ url: `ws://127.0.0.1:${server.port}/${branch}` });
+        const shown = (name: string) => client.getQuerySnapshot<any[]>(name, isShared(name) ? 0 : i).data;
+        const check = () =>
+          queueMicrotask(() => {
+            const total = shown("parts")?.reduce((sum, row) => sum + row.n, 0);
+            if (settled && total !== undefined && total !== shown("sum")?.[0].n) torn += 1;
+          });
+        for (const name of Object.keys(queries)) {
+          client.subscribeQuery(name, isShared(name) ? 0 : i, check);
+        }
+        client.subscribeQuery("ticks", null, () => {});
+        return { i, client, shown, pool: branch === "main" ? pool : sidePool };
+      });
+      /** Pages load their queries one by one, also after a reconnect. */
+      let settled = false;
+      const wrong = async () => {
+        const out: string[] = [];
+        for (const page of pages) {
+          for (const [name, text] of Object.entries(queries)) {
+            const { rows } = await page.pool.query(text(page.i));
+            if (!Bun.deepEquals(page.shown(name), rows)) out.push(`page ${page.i}: ${name}`);
+          }
+          const { rows } = await page.pool.query("SELECT count(*)::int AS count FROM rw_a");
+          const ticks = page.client.getQuerySnapshot<{ count: number }>("ticks", null).data;
+          if (ticks?.count !== rows[0].count) out.push(`page ${page.i}: ticks`);
+        }
+        return out;
+      };
+      const allRight = async () => {
+        let left = await wrong();
+        for (let t = 0; t < 200 && left.length > 0; t++) {
+          await Bun.sleep(50);
+          left = await wrong();
+        }
+        expect(left).toEqual([]);
+      };
+      await allRight();
+
+      let seed = 42;
+      const random = (n: number) => {
+        seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0;
+        return (seed >>> 16) % n;
+      };
+      const write = () => {
+        const id = random(24);
+        const k = random(6) || "NULL";
+        return [
+          `UPDATE rw_a SET k = ${k} WHERE id = ${id}`,
+          `UPDATE rw_a SET n = n + 1 WHERE k = ${id % 5}`,
+          `UPDATE rw_a SET n = n + 1 WHERE id = ${id}`,
+          `INSERT INTO rw_a VALUES (${id}, ${k}, 1) ON CONFLICT (id) DO UPDATE SET n = 0`,
+          `DELETE FROM rw_a WHERE id = ${id}`,
+          `INSERT INTO rw_b VALUES (${id}, ${random(24)}) ON CONFLICT DO NOTHING`,
+          `UPDATE rw_b SET a_id = ${k} WHERE id = ${id}`,
+          `DELETE FROM rw_b WHERE id = ${id}`,
+          `BEGIN; DELETE FROM rw_a; ROLLBACK`,
+          `ALTER TABLE rw_b ADD COLUMN IF NOT EXISTS x INT`,
+        ][random(10)]!;
+      };
+      for (const cut of ["", "engine", "page", "engine", "page", ""]) {
+        settled = cut !== "page";
+        await Promise.all(
+          [pool, sidePool, pool].map(async (on) => {
+            const conn = await on.connect();
+            for (let i = 0; i < 80; i++) {
+              // Conflicts between the writers are fine.
+              await conn.query(write()).catch(() => conn.query("ROLLBACK"));
+              if (i % 10 === 0) await Bun.sleep(random(20));
+              if (random(12) !== 0) continue;
+              if (cut === "engine") for (const line of lines) line.destroy();
+              if (cut === "page") {
+                for (const ws of sessions.keys()) if (!random(3)) (ws as any).terminate();
+              }
+            }
+            conn.release();
+          }),
+        );
+        await allRight();
+      }
+      expect(torn).toBe(0);
+      expect(engine.metrics.resyncs).toBeGreaterThanOrEqual(4);
+      // Without more commits, the queries stop running.
+      let [runs, quiet] = [-1, 0];
+      for (let t = 0; t < 100 && quiet < 5; t++) {
+        quiet = engine.metrics.executions === runs ? quiet + 1 : 0;
+        runs = engine.metrics.executions;
+        await Bun.sleep(50);
+      }
+      expect(quiet).toBe(5);
+
+      for (const page of pages) page.client.close();
+      server.stop(true);
+      await engine.close();
+      proxy.close();
+      await branches.delete("random");
+    }, 60_000);
 
     it("rejects an unknown commit without breaking the session", async () => {
       const { engine } = await openEngine("session");

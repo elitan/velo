@@ -6,6 +6,7 @@ use std::rc::Rc;
 use super::columns::{is_always_generated, update_of_generated};
 use super::select::Bindings;
 use super::*;
+use crate::builtins::is_builtin;
 use crate::parser::reject_calls;
 use crate::typing::{
     TypeEnv, expect_type, infer_params, needs_check, needs_resolve, resolve, resolve_assigned,
@@ -16,7 +17,7 @@ use crate::typing::{
 type Columns = Vec<(String, Option<DataType>)>;
 
 /// Names and types of the columns of a `FROM` item.
-type Relation = (Vec<(Option<String>, String)>, Vec<DataType>);
+pub(super) type Relation = (Vec<(Option<String>, String)>, Vec<DataType>);
 
 /// Where a table keeps an expression.
 #[derive(Clone, Copy)]
@@ -35,7 +36,7 @@ pub(super) struct Describer<'a> {
     ctes: HashMap<String, Vec<ColumnInfo>>,
     /// Those that ran already.
     done: Option<&'a CteMap>,
-    /// How many views and queries this is inside of.
+    /// How many views this is inside of. The parser limits how deep queries are nested.
     depth: usize,
     /// Rows of the surrounding queries.
     outer: Arc<Vec<OuterRow>>,
@@ -92,7 +93,8 @@ impl<'a> Describer<'a> {
             session,
             ctes: HashMap::new(),
             done,
-            depth: 0,
+            // Those that are running count as well, for the sake of the stack.
+            depth: session.view_depth.get(),
             outer: done.map(|_| session.outer()).unwrap_or_default(),
             params: &session.param_types,
             problems: Rc::default(),
@@ -105,7 +107,7 @@ impl<'a> Describer<'a> {
             session: self.session,
             ctes: self.ctes.clone(),
             done: self.done,
-            depth: self.depth + 1,
+            depth: self.depth,
             outer: Arc::clone(&self.outer),
             params: self.params,
             problems: Rc::clone(&self.problems),
@@ -222,6 +224,7 @@ impl<'a> Describer<'a> {
             parent,
             params: self.params,
             subquery,
+            functions: self.session,
         }
     }
 
@@ -333,6 +336,27 @@ impl<'a> Describer<'a> {
                 let args = [Some(start), Some(stop), step.as_ref()];
                 let types = args.map(|e| e.and_then(|e| static_type(e, &env)));
                 (vec![series_name(alias, column)], vec![series_type(&types)])
+            }
+            TableFactor::Unnest {
+                exprs,
+                is_call: true,
+                with_ordinality,
+                alias,
+                col_aliases,
+                ..
+            } => {
+                let Some(Expr::Function { name, args, .. }) = exprs.first() else {
+                    return Relation::default();
+                };
+                let types = args.iter().map(|e| static_type(e, &env)).collect();
+                let names = (alias, &col_aliases[..]);
+                (self.session)
+                    .function_columns(name, args, types, names, *with_ordinality)
+                    .unwrap_or_else(|e| {
+                        self.report(e);
+                        self.unsure();
+                        Relation::default()
+                    })
             }
             TableFactor::Unnest {
                 exprs,
@@ -551,6 +575,13 @@ impl Describer<'_> {
             }
         }
         infer_params(expr, env);
+        if let Expr::Function { name, args, .. } = expr
+            && self.check_types
+            && !is_builtin(name)
+        {
+            let types = args.iter().map(|e| static_type(e, env)).collect();
+            (self.session.check_function(name, args, types)).unwrap_or_else(|e| self.report(e));
+        }
     }
 
     /// Visit an expression that has to be of type `t`.
@@ -916,6 +947,7 @@ fn fits(v: &Value, t: &DataType) -> bool {
             (items.iter()).all(|v| fits(v, inner) || (matches!(v, Value::Array(_)) && fits(v, t)))
         }
         (Value::Vector(_), DataType::Vector(_)) => true,
+        (Value::Spatial(s), DataType::Spatial(t)) => s.kind() == t.kind,
         (Value::Array(_) | Value::Int64(_) | Value::Float64(_), _) => false,
         (v, t) => v.data_type() == *t,
     }
@@ -1029,13 +1061,14 @@ impl Session {
         first.map_or(Ok(()), Err)
     }
 
-    /// Check an expression that becomes part of a table, before rows need it.
+    /// Check an expression that becomes part of a table, before rows need it. Returns the type of
+    /// an index expression.
     pub(super) fn check_table_expr(
         &self,
         expr: &Expr,
         place: TableExpr<'_>,
         schema: &TableSchema,
-    ) -> SqlResult<()> {
+    ) -> SqlResult<Option<DataType>> {
         let what = match place {
             TableExpr::Check => "check constraints",
             TableExpr::Default(_) => "DEFAULT expressions",
@@ -1050,7 +1083,18 @@ impl Session {
                 "cannot use subquery in {what}"
             )));
         }
+        // An index on a function that is not there is accepted, but no query uses it.
+        let has_user_call = functions::has_user_call(expr);
+        let is_unknown = has_user_call
+            && matches!(place, TableExpr::Index)
+            && self.check_functions(expr).is_err();
+        if has_user_call && !is_unknown && !matches!(place, TableExpr::Default(_)) {
+            return Err(SqlError::feature_not_supported(format!(
+                "cannot use functions made with CREATE FUNCTION in {what}"
+            )));
+        }
         if contains_subquery(expr)
+            && !is_unknown
             && matches!(
                 place,
                 TableExpr::Check | TableExpr::Index | TableExpr::IndexPredicate
@@ -1061,6 +1105,9 @@ impl Session {
             )));
         }
         reject_calls(expr, what)?;
+        if matches!(place, TableExpr::Default(_)) {
+            self.check_functions(expr)?;
+        }
         let types: Vec<DataType> = schema.columns.iter().map(|c| c.data_type.clone()).collect();
         let relation = match place {
             TableExpr::Default(_) => Relation::default(),
@@ -1079,10 +1126,11 @@ impl Session {
             });
         }
         let mut expr = expr.clone();
+        let mut ty = None;
         match place {
             TableExpr::Check => resolve_condition(&mut expr, &env, "CHECK"),
             TableExpr::IndexPredicate => resolve_condition(&mut expr, &env, "WHERE"),
-            TableExpr::Index => resolve(&mut expr, &env).map(drop),
+            TableExpr::Index => resolve(&mut expr, &env).map(|t| ty = t),
             TableExpr::Default(col) | TableExpr::Generated(col) => {
                 resolve_assigned(&mut expr, &env, &col.data_type, &col.name).map_err(|e| {
                     if e.sqlstate() != "42804" {
@@ -1097,7 +1145,21 @@ impl Session {
                     .with_hint("You will need to rewrite or cast the expression.")
                 })
             }
+        }?;
+        // Only now `%` between texts differs from the one between numbers.
+        let message = match place {
+            TableExpr::Generated(_) => "generation expression is not immutable",
+            TableExpr::Index => "functions in index expression must be marked IMMUTABLE",
+            TableExpr::IndexPredicate => "functions in index predicate must be marked IMMUTABLE",
+            TableExpr::Check | TableExpr::Default(_) => return Ok(ty),
+        };
+        if crate::trgm::uses_limits(&expr) {
+            return Err(SqlError::Pg {
+                code: "42P17",
+                message: message.into(),
+            });
         }
+        Ok(ty)
     }
 
     /// Call `f` with the types of the columns `names`.
@@ -1118,6 +1180,7 @@ impl Session {
             parent: None,
             params: &self.param_types,
             subquery: &subquery,
+            functions: self,
         })
     }
 

@@ -47,6 +47,12 @@ pub trait PlPgSqlHost {
     /// then `RELEASE SAVEPOINT`. This follows an error, so it must work in a failed transaction.
     fn rollback_subtransaction(&mut self) -> SqlResult<()>;
 
+    /// Whether the whole statement has to end because of an error, so that no handler may see it.
+    fn must_end(&self, error: &SqlError) -> bool {
+        let _ = error;
+        false
+    }
+
     /// Pass on a message of `RAISE NOTICE` and the like. The host decides which levels it sends.
     fn notice(&mut self, notice: Notice);
 

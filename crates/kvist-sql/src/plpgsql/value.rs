@@ -99,7 +99,7 @@ impl Record {
     }
 
     /// As a JSON object, which is how SQL sees rows here.
-    pub(super) fn to_json(&self) -> SqlResult<Value> {
+    pub(crate) fn to_json(&self) -> SqlResult<Value> {
         let Some(values) = &self.values else {
             return Ok(Value::Null);
         };

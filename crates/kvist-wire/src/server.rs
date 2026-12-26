@@ -14,10 +14,11 @@ use kvist_sql::ast::{
     SetExpr, Statement, TableFactor, UpdateStmt,
 };
 use kvist_sql::catalog::{
-    PREFIX_CAT_ENUM, PREFIX_CAT_SEQUENCE, PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW,
-    TableNameLookup, encode_row_key_i64_stack,
+    PREFIX_CAT_ENUM, PREFIX_CAT_FUNCTION, PREFIX_CAT_SEQUENCE, PREFIX_CAT_TABLE, PREFIX_CAT_VIEW,
+    PREFIX_ROW, TableNameLookup, encode_row_key_i64_stack,
 };
 use kvist_sql::copy::write_record;
+use kvist_sql::extensions::PREFIX_CAT_EXTENSION;
 use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single, encode_value};
 use kvist_sql::{
     ChannelAction, ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate, QueryResult,
@@ -34,6 +35,7 @@ use crate::auth::{
     AuthMode, ScramServerState, random_password, write_auth_sasl, write_auth_sasl_continue,
     write_auth_sasl_final,
 };
+use crate::client_stream::ClientStream;
 use crate::codec::*;
 use crate::fingerprint::COPY_FAILED;
 use crate::telemetry::{Affected, BranchTelemetry, Running, TrackedQuery, Tracker};
@@ -312,7 +314,9 @@ fn extract_changed_tables_and_ddl(
             }
         } else if inner.starts_with(PREFIX_CAT_VIEW)
             || inner.starts_with(PREFIX_CAT_ENUM)
+            || inner.starts_with(PREFIX_CAT_FUNCTION)
             || inner.starts_with(PREFIX_CAT_SEQUENCE)
+            || inner.starts_with(PREFIX_CAT_EXTENSION)
         {
             ddl = true;
         }
@@ -1589,7 +1593,7 @@ fn run_sync<R>(f: impl FnOnce() -> R) -> R {
 /// directly into `read_buf` without incrementing/decrementing `BytesMut` atomic refcounts!
 #[inline]
 async fn next_pg_frame(
-    stream: &mut WireStream,
+    stream: &mut (impl AsyncRead + Unpin),
     read_buf: &mut BytesMut,
     read_pos: &mut usize,
     max_len: usize,
@@ -1905,7 +1909,7 @@ const MAX_BUFFERED_ANSWERS: usize = 1024 * 1024;
 
 /// The bytes to and from a client.
 struct Link {
-    stream: WireStream,
+    stream: ClientStream<WireStream>,
     read_buf: BytesMut,
     /// Everything in `read_buf` before this was handled.
     read_pos: usize,
@@ -2364,6 +2368,8 @@ async fn handle_connection(
             interrupt.cancel();
         }))
     };
+    let stream = ClientStream::new(stream);
+    session.interrupt().watch_client(stream.watch());
     let mut conn = Connection {
         link: Link {
             stream,
@@ -2526,7 +2532,15 @@ impl Connection {
             self.session.fail_transaction();
         }
         self.session.take_channel_actions();
+        self.write_notices();
         write_sql_error(&mut self.link.out, e);
+    }
+
+    /// What functions had to say while the last statement ran.
+    fn write_notices(&mut self) {
+        for notice in self.session.take_notices() {
+            write_notice(&mut self.link.out, &notice);
+        }
     }
 
     /// Portals do not outlive their transaction.
@@ -2669,6 +2683,7 @@ impl Connection {
 
     fn end_statement(&mut self, stmt: &Statement) -> Result<(), Stop> {
         self.check_revoked()?;
+        self.write_notices();
         self.listener.apply(&mut self.session);
         match stmt {
             Statement::Commit | Statement::Rollback { to_savepoint: None } => self.drop_portals(),
@@ -3042,6 +3057,10 @@ impl Connection {
             let (session, check) = (&mut self.session, |s: &Session| ps.check_columns(s, told));
             run_sync(|| session.execute_checked(&ps.stmt, &params, types, check))?
         };
+        for notice in self.session.take_notices() {
+            write_notice(&mut self.link.out, &notice);
+        }
+        self.listener.apply(&mut self.session);
         let tag = qr.command_tag;
         let done = Affected::from_tag(&tag);
         if qr.columns.is_empty() && qr.rows.is_empty() && !tag.starts_with("SELECT") {
@@ -3203,10 +3222,11 @@ struct Startup {
 }
 
 /// Settings a client can choose when it connects.
-const STARTUP_SETTINGS: [&str; 4] = [
+const STARTUP_SETTINGS: [&str; 5] = [
     "statement_timeout",
     "lock_timeout",
     "idle_in_transaction_session_timeout",
+    "client_connection_check_interval",
     "application_name",
 ];
 

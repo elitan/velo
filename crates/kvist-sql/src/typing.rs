@@ -7,9 +7,12 @@
 use std::cell::RefCell;
 
 use crate::ast::{BinaryOp, Expr, Query, UnaryOp};
+use crate::builtins::is_builtin;
 use crate::error::{SqlError, SqlResult};
 use crate::eval::OuterRow;
 use crate::executor::{for_each_child, for_each_child_mut};
+use crate::geo::{self, SpatialKind};
+use crate::parser::argument_value;
 use crate::tsearch::functions::{operator_type, result_type};
 use crate::types::{DataType, Value};
 
@@ -25,6 +28,39 @@ pub(crate) struct TypeEnv<'a> {
     pub params: &'a RefCell<Vec<Option<DataType>>>,
     /// Types of the columns of a query.
     pub subquery: &'a dyn Fn(&Query, &TypeEnv<'_>) -> Vec<Option<DataType>>,
+    pub functions: &'a dyn UserFunctions,
+}
+
+/// The functions that are not built in.
+pub(crate) trait UserFunctions {
+    /// The type of a call whose arguments have these types, or `None` if there is no such function.
+    fn result_type(
+        &self,
+        name: &str,
+        args: &[Expr],
+        types: &[Option<DataType>],
+    ) -> Option<DataType>;
+
+    /// The types that a call wants for its arguments. Empty if there is no such function.
+    fn argument_types(
+        &self,
+        name: &str,
+        args: &[Expr],
+        types: &[Option<DataType>],
+    ) -> Vec<Option<DataType>>;
+}
+
+/// For places that can only use built-in functions.
+pub(crate) struct NoFunctions;
+
+impl UserFunctions for NoFunctions {
+    fn result_type(&self, _: &str, _: &[Expr], _: &[Option<DataType>]) -> Option<DataType> {
+        None
+    }
+
+    fn argument_types(&self, _: &str, _: &[Expr], _: &[Option<DataType>]) -> Vec<Option<DataType>> {
+        Vec::new()
+    }
 }
 
 impl TypeEnv<'_> {
@@ -79,7 +115,9 @@ impl TypeEnv<'_> {
                 let [.., table, name] = &parts[..] else {
                     return Ok(());
                 };
-                if self.any_column(&|q, n| is(q, table) && n.eq_ignore_ascii_case(name)) {
+                if self.any_column(&|q, n| {
+                    is(q, table) && (name == "*" || n.eq_ignore_ascii_case(name))
+                }) {
                     Ok(())
                 } else if self.any_column(&|q, _| is(q, table)) {
                     Err(SqlError::undefined_column_in(table, name))
@@ -117,6 +155,13 @@ pub(crate) fn common_type(a: &T, b: &T) -> Option<T> {
     if let (T::Array(a), T::Array(b)) = (a, b) {
         return Some(T::Array(Box::new(common_type(a, b)?)));
     }
+    if let (T::Spatial(a), T::Spatial(b)) = (a, b) {
+        // A geometry becomes a geography without a cast, but not the other way around.
+        return Some(match (a.kind, b.kind) {
+            (SpatialKind::Geometry, SpatialKind::Geometry) => T::GEOMETRY,
+            _ => T::GEOGRAPHY,
+        });
+    }
     let rank = |t: &T| match t {
         T::Int2 => 1,
         T::Int4 => 2,
@@ -142,6 +187,7 @@ pub(crate) fn common_type(a: &T, b: &T) -> Option<T> {
 /// Is there a comparison of these types?
 pub(crate) fn comparable(a: &T, b: &T) -> bool {
     match (a, b) {
+        (T::Spatial(a), T::Spatial(b)) => a.kind == b.kind,
         (T::Array(a), T::Array(b)) => comparable(a, b),
         (T::Vector(_) | T::Array(_) | T::Text, T::Vector(_))
         | (T::Vector(_), T::Array(_) | T::Text) => true,
@@ -159,6 +205,10 @@ pub(crate) fn is_assignable(from: &T, to: &T) -> bool {
     match (from, to) {
         (_, T::Text) | (T::Text | T::Array(_), T::Vector(_)) => true,
         (T::Vector(_), T::Vector(_) | T::Array(_)) => true,
+        (T::Spatial(from), T::Spatial(to)) => {
+            from.kind == to.kind || to.kind == SpatialKind::Geography
+        }
+        (T::Spatial(_), T::Bytea) | (T::Bytea, T::Spatial(_)) => true,
         (T::Array(from), T::Array(to)) => is_assignable(from, to),
         _ => common_type(from, to).is_some(),
     }
@@ -168,6 +218,8 @@ pub(crate) fn is_assignable(from: &T, to: &T) -> bool {
 fn is_castable(from: &T, to: &T) -> bool {
     match (from, to) {
         (T::Text, _) | (T::Int4, T::Bool) | (T::Bool, T::Int4) => true,
+        (T::Spatial(_), T::Spatial(_)) => true,
+        (T::Spatial(from), T::Jsonb) => from.kind == SpatialKind::Geometry,
         (T::Jsonb, to) => is_number(to) || matches!(to, T::Bool | T::Jsonb | T::Text),
         (T::Array(from), T::Array(to)) => is_castable(from, to),
         _ => is_assignable(from, to),
@@ -177,13 +229,22 @@ fn is_castable(from: &T, to: &T) -> bool {
 /// The common type of all that is known, and whether two of the types do not fit together.
 fn unify<'a>(types: impl Iterator<Item = &'a Option<T>>) -> Result<Option<T>, (T, T)> {
     let mut acc: Option<T> = None;
-    for t in types.flatten() {
+    let mut has_unknown = false;
+    for t in types {
+        let Some(t) = t else {
+            has_unknown = true;
+            continue;
+        };
         acc = Some(match acc {
             None => t.clone(),
             Some(prev) => common_type(&prev, t).ok_or_else(|| (prev, t.clone()))?,
         });
     }
-    Ok(acc)
+    // The modifiers of a column say nothing about a literal next to it.
+    Ok(match has_unknown {
+        true => acc.map(|t| t.without_spatial_modifiers()),
+        false => acc,
+    })
 }
 
 /// Like `unify`, but an error for the user.
@@ -248,6 +309,12 @@ fn extended_array(array: &T, other: Option<&T>) -> T {
     common.unwrap_or_else(|| array.clone())
 }
 
+/// Is an operator between these the one of `pg_trgm`, where numbers or vectors have one as well?
+fn is_text_operator(l: Option<&T>, r: Option<&T>) -> bool {
+    let is_text = |t: Option<&T>| t == Some(&T::Text);
+    (is_text(l) && (r.is_none() || is_text(r))) || (l.is_none() && is_text(r))
+}
+
 fn binary(op: BinaryOp, l: Option<&T>, r: Option<&T>) -> Option<T> {
     use BinaryOp::*;
     let or_text = |t: Option<&T>| t.cloned().unwrap_or(T::Text);
@@ -255,6 +322,7 @@ fn binary(op: BinaryOp, l: Option<&T>, r: Option<&T>) -> Option<T> {
         return Some(t);
     }
     match op {
+        Mod if is_text_operator(l, r) => Some(T::Bool),
         Add | Sub | Mul | Div | Mod | BitAnd | BitOr => arithmetic(op, l, r),
         Concat => Some(match (l, r) {
             (Some(a @ T::Array(_)), t) | (t, Some(a @ T::Array(_))) => extended_array(a, t),
@@ -264,6 +332,7 @@ fn binary(op: BinaryOp, l: Option<&T>, r: Option<&T>) -> Option<T> {
         }),
         JsonGet | JsonPath => Some(T::Jsonb),
         JsonGetText | JsonPathText => Some(T::Text),
+        VecL2 if is_text_operator(l, r) => Some(T::Float4),
         VecL2 | VecCosine | VecIp => Some(T::Float8),
         _ => Some(T::Bool),
     }
@@ -384,6 +453,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "pg_postmaster_start_time" => T::Timestamptz,
         "current_date" => T::Date,
         "__kvist_regclass"
+        | "__kvist_regclass_oid"
         | "__kvist_regnamespace"
         | "pg_current_xact_id"
         | "nextval"
@@ -403,6 +473,16 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         },
         "gen_random_uuid" | "uuid_generate_v4" | "uuidv7" | "gen_uuid_v7" => T::Uuid,
         "generate_series" => series_type(args),
+        crate::parser::NAMED_ARG => args.get(1).cloned().flatten()?,
+        crate::parser::VARIADIC_ARG => first?,
+        "jsonb_set" => T::Jsonb,
+        "timezone" => match args.get(1).cloned().flatten() {
+            Some(T::Timestamptz | T::Date) => T::Timestamp,
+            Some(T::Timestamp) => T::Timestamptz,
+            // A string literal is a point in time, too.
+            None => T::Timestamp,
+            _ => return None,
+        },
         "unnest" => match first? {
             T::Array(inner) => *inner,
             t => t,
@@ -453,8 +533,20 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "current_setting"
         | "set_config"
         | "format_type"
-        | "quote_ident" => T::Text,
-        _ => return result_type(name),
+        | "quote_ident"
+        | "quote_literal"
+        | "quote_nullable"
+        | "format"
+        | "pg_get_functiondef"
+        | "pg_get_function_arguments"
+        | "pg_get_function_identity_arguments"
+        | "pg_get_function_result" => T::Text,
+        _ => {
+            return result_type(name)
+                .or_else(|| crate::extensions::result_type(name))
+                .or_else(|| geo::functions::result_type(name, args))
+                .or_else(|| crate::encoding::result_type(name));
+        }
     })
 }
 
@@ -481,7 +573,11 @@ fn type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<T> {
             [name] => env.column(None, name),
             [] => None,
         },
-        Expr::Binary { op, .. } => binary(*op, kids[0].as_ref(), kids[1].as_ref()),
+        Expr::Binary { left, op, right } => match op {
+            BinaryOp::Mod if is_text_literal(left) && is_text_literal(right) => Some(T::Bool),
+            BinaryOp::VecL2 if are_compared_texts(left, right) => Some(T::Float4),
+            _ => binary(*op, kids[0].as_ref(), kids[1].as_ref()),
+        },
         Expr::Unary {
             op: UnaryOp::Not, ..
         } => Some(T::Bool),
@@ -507,6 +603,9 @@ fn type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<T> {
                 return Some(T::Array(Box::new(kids[0].clone().unwrap_or(T::Text))));
             }
             // The operands after the arguments belong to `FILTER`, `ORDER BY` and `OVER`.
+            if !is_builtin(name) {
+                return (env.functions).result_type(name, args, &kids[..args.len()]);
+            }
             function(&name.to_ascii_lowercase(), &kids[..args.len()])
         }
         Expr::ArrayLiteral(items) if items.is_empty() => None,
@@ -592,6 +691,11 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                 (Mul | Div, Some(T::Interval)) => Some(T::Float8),
                 (Concat, Some(t @ (T::Array(_) | T::Jsonb | T::Bytea))) => Some(t),
                 (Concat | Like | ILike, _) => Some(T::Text),
+                (
+                    Similar | WordSimilar | HasSimilarWord | StrictWordSimilar
+                    | HasStrictSimilarWord,
+                    _,
+                ) => Some(T::Text),
                 (RegexMatch | RegexIMatch | RegexNotMatch | RegexNotIMatch, _) => Some(T::Text),
                 (TsMatch, Some(T::TsVector)) => Some(T::TsQuery),
                 (TsMatch, Some(T::TsQuery)) => Some(T::TsVector),
@@ -639,6 +743,13 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
         }
         Expr::ArrayLiteral(items) => common(&items.iter().collect::<Vec<_>>()),
         Expr::Subscript { index, .. } => expect_type(index, Some(T::Int4), env),
+        Expr::Function { name, args, .. } if !is_builtin(name) => {
+            let types: Vec<_> = args.iter().map(type_of).collect();
+            let wanted = env.functions.argument_types(name, args, &types);
+            for (arg, t) in args.iter().zip(wanted) {
+                expect_type(argument_value(arg), t, env);
+            }
+        }
         Expr::Function { name, args, .. } => {
             let name = name.to_ascii_lowercase();
             match name.as_str() {
@@ -655,7 +766,18 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                     let numbers = args.iter().skip(if name == "split_part" { 2 } else { 1 });
                     numbers.for_each(|e| expect_type(e, Some(T::Int4), env));
                 }
-                _ => {}
+                "gen_random_bytes" => {
+                    args.iter().for_each(|e| expect_type(e, Some(T::Int4), env));
+                }
+                "set_limit" => args
+                    .iter()
+                    .for_each(|e| expect_type(e, Some(T::Float4), env)),
+                "encode" => (args.iter().take(1)).for_each(|e| expect_type(e, Some(T::Bytea), env)),
+                name => {
+                    for (i, e) in args.iter().enumerate() {
+                        expect_type(e, geo::functions::parameter_type(name, i), env);
+                    }
+                }
             }
         }
         _ => {}
@@ -692,6 +814,9 @@ fn takes_left(op: BinaryOp, l: &T) -> bool {
         ArrayOverlap if *l == T::TsQuery => true,
         JsonContains | ContainedBy | ArrayOverlap => matches!(l, T::Jsonb | T::Array(_)),
         TsMatch => matches!(l, T::TsVector | T::TsQuery | T::Text),
+        Similar | WordSimilar | HasSimilarWord | StrictWordSimilar | HasStrictSimilarWord => {
+            *l == T::Text
+        }
         _ => true,
     }
 }
@@ -700,7 +825,20 @@ fn takes_left(op: BinaryOp, l: &T) -> bool {
 fn is_operator(op: BinaryOp, l: &T, r: &T) -> bool {
     use BinaryOp::*;
     match op {
-        And | Or | BitAnd | BitOr | VecL2 | VecCosine | VecIp => true,
+        // PostGIS has a `<->`, but there is none here.
+        VecL2 | VecCosine | VecIp if l.spatial().or(r.spatial()).is_some() => false,
+        // `text` has its own `<->`, but only with another text.
+        VecL2 => match (l, r) {
+            (T::Text, t) | (t, T::Text) => {
+                matches!(t, T::Text | T::Vector(_) | T::Array(_) | T::TsQuery)
+            }
+            _ => true,
+        },
+        And | Or | BitAnd | BitOr | VecCosine | VecIp => true,
+        Similar | WordSimilar | HasSimilarWord | StrictWordSimilar | HasStrictSimilarWord => {
+            (l, r) == (&T::Text, &T::Text)
+        }
+        Mod if (l, r) == (&T::Text, &T::Text) => true,
         Add | Sub | Mul | Div | Mod => {
             matches!((l, r), (T::Vector(_), _) | (_, T::Vector(_)))
                 || arithmetic(op, Some(l), Some(r)).is_some()
@@ -731,6 +869,16 @@ fn is_operator(op: BinaryOp, l: &T, r: &T) -> bool {
 
 fn is_text_literal(expr: &Expr) -> bool {
     matches!(expr, Expr::Literal(Value::Text(_)))
+}
+
+/// Is `<->` between these strings the one for texts, and not for vectors?
+fn are_compared_texts(left: &Expr, right: &Expr) -> bool {
+    match (left, right) {
+        (Expr::Literal(Value::Text(l)), Expr::Literal(Value::Text(r))) => {
+            crate::trgm::text_distance(l, r).is_some()
+        }
+        _ => false,
+    }
 }
 
 fn is_comparison(op: BinaryOp) -> bool {
@@ -767,7 +915,7 @@ fn literal_to(expr: &mut Expr, to: &Option<T>) -> SqlResult<()> {
     if let (Expr::Literal(v @ Value::Text(_)), Some(to)) = (&*expr, to)
         && *to != T::Text
     {
-        *expr = Expr::Literal(v.cast_to(to)?);
+        *expr = Expr::Literal(v.cast_to(&to.without_spatial_modifiers())?);
     }
     Ok(())
 }
@@ -999,6 +1147,12 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
                 *expr = Expr::Literal(Value::Text(t.pg_display_name()));
                 return Ok(Some(T::Text));
             }
+            if lname == "encode" && kids.first() == Some(&Some(T::Text)) {
+                return Err(SqlError::Pg {
+                    code: "42883",
+                    message: "function encode(text, text) does not exist".into(),
+                });
+            }
             if matches!(lname.as_str(), "coalesce" | "greatest" | "least") {
                 let what = lname.to_ascii_uppercase();
                 if let Some(common) = unify_or_fail(&what, kids[..args.len()].iter())? {
@@ -1101,10 +1255,33 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
             literal_to(right, &kids[0])?;
         }
         Expr::Binary { left, op, right }
+            if *op == BinaryOp::Mod
+                && (is_text_operator(kids[0].as_ref(), kids[1].as_ref())
+                    || is_text_literal(left) && is_text_literal(right)) =>
+        {
+            *op = BinaryOp::Similar;
+        }
+        Expr::Binary { left, op, right }
             if is_arithmetic(*op) && kids.iter().flatten().all(is_number) =>
         {
             literal_to(left, &kids[1])?;
             literal_to(right, &kids[0])?;
+        }
+        Expr::Binary { left, op, right }
+            if *op == BinaryOp::VecL2
+                && (is_text_operator(kids[0].as_ref(), kids[1].as_ref())
+                    || are_compared_texts(left, right)) =>
+        {
+            let take = |e: &mut Box<Expr>| std::mem::replace(&mut **e, Expr::Default);
+            let args = vec![take(left), take(right)];
+            *expr = Expr::Function {
+                name: "similarity_dist".into(),
+                args,
+                distinct: false,
+                over: None,
+                filter: None,
+                order_by: Vec::new(),
+            };
         }
         Expr::Binary {
             left,

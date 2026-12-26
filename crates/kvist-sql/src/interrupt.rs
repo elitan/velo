@@ -1,4 +1,5 @@
-//! Statement cancellation: client cancel requests, `statement_timeout`, and `lock_timeout`.
+//! Statement cancellation: client cancel requests, clients that hang up, `statement_timeout`, and
+//! `lock_timeout`.
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,6 +20,9 @@ const LOCK_WAIT_FRESH_MS: u64 = 250;
 /// Same text as PostgreSQL's `pg_terminate_backend`.
 pub const SESSION_TERMINATED: &str = "terminating connection due to administrator command";
 
+/// Looks whether a client is still connected. Says when to look again, or `None` if it is gone.
+type Look = Box<dyn Fn() -> Option<Duration> + Send + Sync>;
+
 /// Stops the running statement of a session from another thread.
 #[derive(Default)]
 pub struct Interrupt {
@@ -35,6 +39,11 @@ pub struct Interrupt {
     deadline: AtomicU64,
     /// Milliseconds, 0 = wait forever.
     lock_timeout: AtomicU64,
+    client: OnceLock<Look>,
+    /// Milliseconds between two looks at the client, 0 = never look.
+    client_interval: AtomicU64,
+    /// Milliseconds since `epoch()`, 0 = never.
+    next_look: AtomicU64,
 }
 
 fn epoch() -> Instant {
@@ -72,15 +81,30 @@ impl Interrupt {
         seen != 0 && now_ms().saturating_sub(seen) <= LOCK_WAIT_FRESH_MS
     }
 
-    pub(crate) fn start(&self, statement_timeout: u64, lock_timeout: u64) {
+    /// Statements stop once `look` says that the client is gone, and so does the session. It is
+    /// called by the thread that runs the statement.
+    pub fn watch_client(&self, look: impl Fn() -> Option<Duration> + Send + Sync + 'static) {
+        let _ = self.client.set(Box::new(look));
+    }
+
+    /// The rest of the statement matters even if nobody hears of it.
+    pub(crate) fn ignore_client(&self) {
+        self.next_look.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn start(&self, statement_timeout: u64, lock_timeout: u64, client_interval: u64) {
         if self.in_steps.load(Ordering::Relaxed) {
             return;
         }
-        let deadline = match statement_timeout {
+        let after = |ms| match ms {
             0 => 0,
             t => now_ms().saturating_add(t).max(1),
         };
-        self.deadline.store(deadline, Ordering::Relaxed);
+        (self.deadline).store(after(statement_timeout), Ordering::Relaxed);
+        if self.client.get().is_some() {
+            (self.client_interval).store(client_interval, Ordering::Relaxed);
+            (self.next_look).store(after(client_interval), Ordering::Relaxed);
+        }
         self.lock_timeout.store(lock_timeout, Ordering::Relaxed);
         *self.running.lock().unwrap() = true;
     }
@@ -94,6 +118,7 @@ impl Interrupt {
         *running = false;
         self.cancelled.store(false, Ordering::Relaxed);
         self.deadline.store(0, Ordering::Relaxed);
+        self.next_look.store(0, Ordering::Relaxed);
     }
 
     /// Fails if the running statement has to stop.
@@ -113,10 +138,40 @@ impl Interrupt {
         if self.cancelled.load(Ordering::Relaxed) {
             return stop("user request");
         }
-        match self.deadline.load(Ordering::Relaxed) {
-            0 => Ok(()),
-            d if now_ms() < d => Ok(()),
-            _ => stop("statement timeout"),
+        let deadline = self.deadline.load(Ordering::Relaxed);
+        let next_look = self.next_look.load(Ordering::Relaxed);
+        if deadline == 0 && next_look == 0 {
+            return Ok(());
+        }
+        let now = now_ms();
+        if deadline != 0 && now >= deadline {
+            return stop("statement timeout");
+        }
+        if next_look != 0 && now >= next_look {
+            return self.look_for_client(now);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn look_for_client(&self, now: u64) -> SqlResult<()> {
+        let interval = self.client_interval.load(Ordering::Relaxed);
+        // Other threads of this statement don't have to look as well.
+        self.next_look.store(now + interval, Ordering::Relaxed);
+        match self.client.get().map(|look| look()) {
+            None => Ok(()),
+            Some(Some(pause)) => {
+                let pause = pause.min(Duration::from_millis(interval)).as_millis() as u64;
+                self.next_look.store(now + pause, Ordering::Relaxed);
+                Ok(())
+            }
+            Some(None) => {
+                self.terminate();
+                Err(SqlError::Pg {
+                    code: "08006",
+                    message: "connection to client lost".into(),
+                })
+            }
         }
     }
 
@@ -199,12 +254,13 @@ pub(crate) struct Locker<'a> {
 }
 
 impl Locker<'_> {
-    pub fn lock(&self, key: &[u8]) -> SqlResult<RowLockGuard> {
+    pub fn lock(&self, key: &[u8]) -> SqlResult<Arc<RowLockGuard>> {
         if let Some(guard) = self.try_lock(key) {
             return Ok(guard);
         }
         self.earlier.borrow_mut().clear();
-        (self.store).lock_row(self.branch_id, key, self.owner, self.while_waiting())
+        let guard = (self.store).lock_row(self.branch_id, key, self.owner, self.while_waiting())?;
+        Ok(Arc::new(guard))
     }
 
     pub fn lock_advisory(&self, key: &AdvisoryKey, for_tx: bool) -> SqlResult<()> {
@@ -223,9 +279,12 @@ impl Locker<'_> {
         }
     }
 
-    pub fn try_lock(&self, key: &[u8]) -> Option<RowLockGuard> {
-        (self.earlier.borrow_mut().remove(key))
-            .or_else(|| self.store.try_lock_row(self.branch_id, key, self.owner))
+    pub fn try_lock(&self, key: &[u8]) -> Option<Arc<RowLockGuard>> {
+        let earlier = self.earlier.borrow_mut().remove(key);
+        earlier.or_else(|| {
+            let guard = self.store.try_lock_row(self.branch_id, key, self.owner)?;
+            Some(Arc::new(guard))
+        })
     }
 }
 

@@ -182,7 +182,8 @@ impl Session {
         }))
     }
 
-    pub fn adopt_lock(&mut self, key: &[u8], guard: RowLockGuard) {
+    pub fn adopt_lock(&mut self, key: &[u8], guard: impl Into<Arc<RowLockGuard>>) {
+        let guard = guard.into();
         match &mut self.tx {
             Some(tx) => tx.held_locks.insert(key.to_vec(), guard),
             None => self.statement_locks.insert(key.to_vec(), guard),
@@ -267,6 +268,7 @@ impl Session {
     pub fn stage_commit(&mut self) -> SqlResult<(&'static str, Option<WalSyncFuture>)> {
         // Before `SET LOCAL` timeouts are undone: this can wait for row locks.
         let started = self.start_interrupt();
+        self.interrupt.ignore_client();
         let res = match self.tx.take() {
             None => Ok(("COMMIT", None)),
             Some(tx) if tx.aborted => {

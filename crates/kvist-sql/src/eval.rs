@@ -35,11 +35,14 @@ fn effective_now_us() -> i64 {
 
 use crate::ast::{BinaryOp, Expr, UnaryOp};
 use crate::error::{SqlError, SqlResult};
+use crate::helpers::{self, quote_literal};
 use crate::interval::PgInterval;
 use crate::multimodal::{
     VectorMetric, inline_bm25_score, jsonb_contains, jsonb_get, vector_distance,
 };
 use crate::numeric::PgNumeric;
+use crate::parser::{NAMED_ARG, VARIADIC_ARG};
+use crate::time_zone::at_time_zone;
 use crate::tsearch;
 use crate::types::{DataType, Value};
 
@@ -98,21 +101,28 @@ impl<'a> RowEnv<'a> {
     }
 
     fn lookup_own(&self, qualifier: Option<&str>, name: &str) -> SqlResult<Value> {
-        if let Some(q) = qualifier {
-            for ((tbl, col), val) in self.col_names.iter().zip(self.values.iter()) {
-                if tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q))
-                    && col.eq_ignore_ascii_case(name)
-                {
-                    return Ok(val.loaded()?.clone());
+        let name = match qualifier {
+            // `t.*` as an argument is the whole row, like `t`.
+            Some(table) if name == "*" => table,
+            Some(q) => {
+                for ((tbl, col), val) in self.col_names.iter().zip(self.values.iter()) {
+                    if tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q))
+                        && col.eq_ignore_ascii_case(name)
+                    {
+                        return Ok(val.loaded()?.clone());
+                    }
                 }
+                return Err(SqlError::undefined_column_in(q, name));
             }
-            return Err(SqlError::undefined_column_in(q, name));
-        }
-        for ((_, col), val) in self.col_names.iter().zip(self.values.iter()) {
-            if col.eq_ignore_ascii_case(name) {
-                return Ok(val.loaded()?.clone());
+            None => {
+                for ((_, col), val) in self.col_names.iter().zip(self.values.iter()) {
+                    if col.eq_ignore_ascii_case(name) {
+                        return Ok(val.loaded()?.clone());
+                    }
+                }
+                name
             }
-        }
+        };
         // Whole-row alias reference (e.g. Kysely `json_agg(agg)` or `to_json(t)`):
         // if `name` matches a table/subquery alias in scope, materialize its row as a JSONB object!
         // Inner scope precedes outer scope in `col_names`, so never overwrite an inner column
@@ -386,6 +396,8 @@ fn check_comparable(op: &str, l: &Value, r: &Value) -> SqlResult<()> {
         Value::Array(_) => 8,
         Value::TsVector(_) => 9,
         Value::TsQuery(_) => 10,
+        Value::Spatial(s) if s.kind() == crate::geo::SpatialKind::Geometry => 11,
+        Value::Spatial(_) => 12,
     };
     match (class(l), class(r)) {
         (0, _) | (_, 0) => Ok(()),
@@ -509,7 +521,20 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
             }
             (l, r) => arithmetic(op, l, r),
         },
-        BinaryOp::Mod => arithmetic(op, lv, rv),
+        BinaryOp::Mod
+        | BinaryOp::Similar
+        | BinaryOp::WordSimilar
+        | BinaryOp::HasSimilarWord
+        | BinaryOp::StrictWordSimilar
+        | BinaryOp::HasStrictSimilarWord => match (&lv, &rv) {
+            (Value::Text(a), Value::Text(b)) => {
+                let hit = crate::trgm::is_similar(op, a, b)?;
+                hit.map(Value::Bool)
+                    .ok_or_else(|| no_operator(op.symbol(), &lv, &rv))
+            }
+            _ if op == BinaryOp::Mod => arithmetic(op, lv, rv),
+            _ => Err(no_operator(op.symbol(), &lv, &rv)),
+        },
         BinaryOp::BitAnd => {
             let a = lv.as_i64()?.unwrap_or(0);
             let b = rv.as_i64()?.unwrap_or(0);
@@ -619,6 +644,11 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
             Ok(Value::Bool(keys.iter().all(|k| jsonb_has_key(&lj, k))))
         }
         BinaryOp::VecL2 | BinaryOp::VecCosine | BinaryOp::VecIp => {
+            if let (BinaryOp::VecL2, Value::Text(a), Value::Text(b)) = (op, &lv, &rv)
+                && let Some(distance) = crate::trgm::text_distance(a, b)
+            {
+                return Ok(distance);
+            }
             let va = match lv.cast_to(&DataType::Vector(0))? {
                 Value::Vector(v) => v,
                 _ => return Err(SqlError::invalid_value("expected vector operand")),
@@ -980,6 +1010,12 @@ fn float_arithmetic(op: BinaryOp, a: f64, b: f64) -> SqlResult<f64> {
 
 fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
     let fname = name.to_ascii_lowercase();
+    if let Some(Expr::Function { name: last, .. }) = args.last()
+        && last.starts_with("__kvist_")
+        && let Some(args) = spread(args, env)?
+    {
+        return eval_scalar_function(name, &args, env);
+    }
     match fname.as_str() {
         "coalesce" => {
             for a in args {
@@ -1354,6 +1390,52 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }
             Ok(Value::Text(pg_quote_ident(&v.to_pg_text())))
         }
+        "quote_literal" | "quote_nullable" => {
+            let v = eval_arg(args, 0, env)?;
+            Ok(match v.is_null() {
+                true if fname == "quote_nullable" => Value::Text("NULL".into()),
+                true => Value::Null,
+                false => Value::Text(quote_literal(&v.to_pg_text())),
+            })
+        }
+        "format" => {
+            let template = eval_arg(args, 0, env)?;
+            if template.is_null() {
+                return Ok(Value::Null);
+            }
+            let args = args[1..].iter().map(|a| eval_expr(a, env));
+            let args = args.collect::<SqlResult<Vec<_>>>()?;
+            helpers::format(&template.to_pg_text(), &args).map(Value::Text)
+        }
+        "jsonb_set" => {
+            let vals = args.iter().map(|a| eval_expr(a, env));
+            let vals = vals.collect::<SqlResult<Vec<_>>>()?;
+            if !matches!(vals.len(), 3 | 4) {
+                return Err(SqlError::Pg {
+                    code: "42883",
+                    message: "function jsonb_set needs 3 or 4 arguments".into(),
+                });
+            }
+            if vals.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            let create = match vals.get(3) {
+                Some(v) => v.cast_to(&DataType::Bool)?.as_bool()? == Some(true),
+                None => true,
+            };
+            let path = vals[1].cast_to(&DataType::Array(Box::new(DataType::Text)))?;
+            match (
+                vals[0].cast_to(&DataType::Jsonb)?,
+                path,
+                vals[2].cast_to(&DataType::Jsonb)?,
+            ) {
+                (Value::Jsonb(target), Value::Array(path), Value::Jsonb(new)) => {
+                    helpers::jsonb_set(target, &path, new, create)
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+        "timezone" => at_time_zone(&eval_arg(args, 0, env)?, eval_arg(args, 1, env)?),
         "obj_description" | "col_description" | "shobj_description" => Ok(Value::Null),
         "format_type" => {
             let type_oid = eval_arg(args, 0, env)?.as_i64()?.unwrap_or(25) as i32;
@@ -1705,18 +1787,16 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             if field.is_null() || v.is_null() {
                 return Ok(Value::Null);
             }
+            let field = field.to_pg_text();
             if let Some(zone) = args.get(2) {
-                let zone = match eval_expr(zone, env)? {
-                    Value::Null => return Ok(Value::Null),
-                    zone => zone.to_pg_text().to_ascii_uppercase(),
-                };
-                if !matches!(zone.as_str(), "UTC" | "GMT" | "Z" | "ETC/UTC" | "ETC/GMT") {
-                    return Err(SqlError::feature_not_supported(
-                        "date_trunc() in a time zone other than UTC",
-                    ));
+                let zone = eval_expr(zone, env)?;
+                if zone.is_null() {
+                    return Ok(Value::Null);
                 }
+                let local = at_time_zone(&zone, v.cast_to(&DataType::Timestamptz)?)?;
+                return at_time_zone(&zone, crate::datetime::date_trunc(&field, &local)?);
             }
-            crate::datetime::date_trunc(&field.to_pg_text(), &v)
+            crate::datetime::date_trunc(&field, &v)
         }
         "array_to_string" => {
             let v = eval_arg(args, 0, env)?;
@@ -1842,6 +1922,20 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                     return result;
                 }
             }
+            type Call = fn(&str, &[Value]) -> SqlResult<Value>;
+            let call: Option<Call> = if crate::extensions::result_type(other).is_some() {
+                Some(crate::extensions::call)
+            } else if crate::geo::functions::is_function(other) {
+                Some(crate::geo::functions::call)
+            } else if crate::encoding::result_type(other).is_some() {
+                Some(crate::encoding::call)
+            } else {
+                None
+            };
+            if let Some(call) = call {
+                let args: SqlResult<Vec<Value>> = args.iter().map(|a| eval_expr(a, env)).collect();
+                return call(other, &args?);
+            }
             if crate::executor::is_agg_name(other) {
                 // Aggregates are computed before anything else is, except for conditions.
                 return Err(SqlError::Pg {
@@ -1849,9 +1943,10 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                     message: "aggregate functions are not allowed in WHERE".into(),
                 });
             }
-            Err(SqlError::feature_not_supported(format!(
-                "unknown function: {other}()"
-            )))
+            Err(SqlError::Pg {
+                code: "42883",
+                message: format!("function {other}() does not exist"),
+            })
         }
     }
 }
@@ -1880,6 +1975,35 @@ fn eval_arg(args: &[Expr], idx: usize, env: &RowEnv<'_>) -> SqlResult<Value> {
         SqlError::syntax(format!("missing argument {} in function call", idx + 1))
     })?;
     eval_expr(e, env)
+}
+
+/// The arguments if the last one is `VARIADIC array`, whose elements are arguments themselves.
+#[inline(never)]
+fn spread(args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Option<Vec<Expr>>> {
+    let is =
+        |arg: &Expr, marker: &str| matches!(arg, Expr::Function { name, .. } if name == marker);
+    if args.iter().any(|a| is(a, NAMED_ARG)) {
+        return Err(SqlError::feature_not_supported(
+            "names of arguments for built-in functions",
+        ));
+    }
+    let Some((Expr::Function { args: array, .. }, first)) =
+        (args.split_last()).filter(|(last, _)| is(last, VARIADIC_ARG))
+    else {
+        return Ok(None);
+    };
+    let mut args = first.to_vec();
+    match eval_arg(array, 0, env)? {
+        Value::Null => {}
+        Value::Array(items) => args.extend(items.into_iter().map(Expr::Literal)),
+        _ => {
+            return Err(SqlError::Pg {
+                code: "42804",
+                message: "VARIADIC argument must be an array".into(),
+            });
+        }
+    }
+    Ok(Some(args))
 }
 
 fn map_text<F: FnOnce(String) -> String>(v: Value, f: F) -> Value {
@@ -1923,6 +2047,7 @@ pub fn value_to_json(v: Value) -> serde_json::Value {
         }
         Value::Text(s) => serde_json::Value::String(s),
         Value::Jsonb(j) => j,
+        Value::Spatial(s) => s.to_json(),
         Value::Array(items) => {
             serde_json::Value::Array(items.into_iter().map(value_to_json).collect())
         }

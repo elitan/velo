@@ -2,6 +2,7 @@
 
 use bytes::{BufMut, BytesMut};
 use kvist_sql::format::{DATE_RANGE, MIN_TIMESTAMP};
+use kvist_sql::plpgsql::{Notice, Severity};
 use kvist_sql::types::{array_dimensions, uneven_array};
 use kvist_sql::{
     ColumnInfo, DataType, ErrorFields, PgInterval, PgNumeric, SqlError, SqlResult, Value,
@@ -182,6 +183,7 @@ pub fn decode_param(raw: Option<&[u8]>, format: i16, oid: i32) -> SqlResult<Valu
             Value::Text(utf8(parts.0)?.to_string()).cast_to(&DataType::Jsonb)
         }
         DataType::Array(inner) => decode_pg_binary_array(bytes, &inner),
+        DataType::Spatial(_) => Value::Bytea(bytes.to_vec()).cast_to(&dt),
         DataType::TsVector | DataType::TsQuery => Err(SqlError::feature_not_supported(format!(
             "binary {} parameters; send them as text",
             dt.pg_name()
@@ -302,6 +304,10 @@ pub fn encode_field_checked(
             Value::TsQuery(q) => Ok(Some(q.encode_wire())),
             _ => Err(mismatch()),
         },
+        DataType::Spatial(_) => match val.cast_to(col_type)? {
+            Value::Spatial(s) => Ok(Some(s.to_ewkb())),
+            _ => Err(mismatch()),
+        },
         _ => Ok(Some(val.to_pg_text().into_bytes())),
     }
 }
@@ -388,6 +394,10 @@ pub fn encode_field(val: &Value, col_type: &DataType, format: i16) -> Option<Vec
         }
         DataType::Array(inner) => match val {
             Value::Array(items) => Some(encode_pg_binary_array(items, inner)),
+            other => Some(other.to_pg_text().into_bytes()),
+        },
+        DataType::Spatial(_) => match val {
+            Value::Spatial(s) => Some(s.to_ewkb()),
             other => Some(other.to_pg_text().into_bytes()),
         },
         _ => Some(val.to_pg_text().into_bytes()),
@@ -867,8 +877,32 @@ pub fn write_sql_error(buf: &mut BytesMut, error: &SqlError) {
     write_severity_error_response(buf, "ERROR", error.sqlstate(), &message, error.fields());
 }
 
+/// A `NoticeResponse`, for `RAISE NOTICE` and the like.
+pub fn write_notice(buf: &mut BytesMut, notice: &Notice) {
+    let severity = match notice.severity {
+        Severity::Debug => "DEBUG",
+        Severity::Log => "LOG",
+        Severity::Info => "INFO",
+        Severity::Notice => "NOTICE",
+        Severity::Warning | Severity::Exception => "WARNING",
+    };
+    let fields = Some(&notice.fields);
+    write_fields(buf, b'N', severity, notice.code, &notice.message, fields);
+}
+
 fn write_severity_error_response(
     buf: &mut BytesMut,
+    severity: &str,
+    sqlstate: &str,
+    message: &str,
+    fields: Option<&ErrorFields>,
+) {
+    write_fields(buf, b'E', severity, sqlstate, message, fields);
+}
+
+fn write_fields(
+    buf: &mut BytesMut,
+    response: u8,
     severity: &str,
     sqlstate: &str,
     message: &str,
@@ -904,7 +938,7 @@ fn write_severity_error_response(
         }
     }
     p.push(0); // terminator
-    write_framed(buf, b'E', &p);
+    write_framed(buf, response, &p);
 }
 
 #[cfg(test)]

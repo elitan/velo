@@ -319,7 +319,7 @@ impl Session {
         };
         let (columns, rows) = self.run_statement(|s| match source {
             CopySource::Query(q) => {
-                s.needs_ctid.set(query_uses_ctid(q));
+                s.set_ctid_use(query_uses_ctid(q));
                 s.check_statement(&Statement::Query((**q).clone()))?;
                 let result = s.exec_query(q, &[])?;
                 Ok((result.columns, CopyRows::Query(result.rows.into_iter())))

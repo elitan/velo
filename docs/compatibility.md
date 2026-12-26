@@ -6,9 +6,9 @@ Kvist speaks the PostgreSQL protocol and aims for the SQL that most applications
 
 | Supported | Not planned |
 |---|---|
-| **Protocol:** simple and extended queries, pipelining, text and binary values, `COPY`, `LISTEN`/`NOTIFY`, query cancellation, SCRAM-SHA-256 and TLS | PL/pgSQL, functions, procedures and triggers |
+| **Protocol:** simple and extended queries, pipelining, text and binary values, `COPY`, `LISTEN`/`NOTIFY`, query cancellation, SCRAM-SHA-256 and TLS | Procedures and functions in C |
 | **Errors:** SQLSTATE codes with the schema, table, column, constraint, detail and hint | C extensions |
-| **Types:** `SMALLINT`/`INT`/`BIGINT`, `REAL`/`DOUBLE PRECISION`, `NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`/`CHAR`, `BYTEA`, `UUID`, `DATE`, `TIMESTAMP`/`TIMESTAMPTZ`, `INTERVAL`, `JSON`/`JSONB`, arrays, enums, `TSVECTOR`/`TSQUERY`, `VECTOR(N)` | Table inheritance, rules, XML, geometric and range types |
+| **Types:** `SMALLINT`/`INT`/`BIGINT`, `REAL`/`DOUBLE PRECISION`, `NUMERIC`, `BOOL`, `TEXT`/`VARCHAR`/`CHAR`, `BYTEA`, `UUID`, `DATE`, `TIMESTAMP`/`TIMESTAMPTZ`, `INTERVAL`, `JSON`/`JSONB`, arrays, enums, `TSVECTOR`/`TSQUERY`, `VECTOR(N)`, `GEOMETRY`/`GEOGRAPHY` | Table inheritance, rules, XML, range types, and the geometric types that PostgreSQL has itself |
 | **Tables:** `SERIAL`, identity and stored generated columns, sequences, views, schemas, primary, unique and foreign keys, `CHECK`, partial and expression indexes, `ALTER TABLE` | Two-phase commit and logical replication slots |
 | **Queries:** joins, `LATERAL`, CTEs (also recursive), subqueries, window functions, `DISTINCT ON`, `ON CONFLICT`, `RETURNING`, `ILIKE`, regular expressions, `EXPLAIN` | Autovacuum settings: Kvist drops old history by itself |
 | **Transactions:** `READ COMMITTED`, `REPEATABLE READ`, `SERIALIZABLE`, savepoints, row locks, advisory locks and deadlock detection | |
@@ -46,18 +46,19 @@ CI runs these against a real `kvistdb`:
 
 **Statements**
 
-- `CREATE EXTENSION` is an error, also for `vector`, which is built in. Remove it from your migrations. [`kvistdb import`](branching.md#import-a-dump-from-postgresql-or-neon) skips it.
-- `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE DOMAIN`, `CREATE TABLE ... AS`, `SELECT ... INTO`, temporary tables, materialized views, partitions, `MERGE`, `DO`, and roles or policies in SQL are missing.
+- `CREATE EXTENSION` only knows what is built in: `vector`, `pg_trgm`, `pgcrypto`, `rum`, `uuid-ossp`, `postgis` and `plpgsql`. Others are an error. [What each of them has](sql.md#extensions). [`kvistdb import`](branching.md#import-a-dump-from-postgresql-or-neon) skips it.
+- `CREATE TRIGGER`, `CREATE PROCEDURE`, `CREATE AGGREGATE`, `CREATE DOMAIN`, `CREATE TABLE ... AS`, `SELECT ... INTO`, temporary tables, materialized views, partitions, `MERGE`, `DO`, and roles or policies in SQL are missing.
 - `GRANT` and `REVOKE` are accepted but do nothing. Every connection to a branch can do everything on it.
 - `PREPARE`, `EXECUTE` and `DECLARE CURSOR` are missing in SQL. Prepared statements and cursors of drivers work, as they use the protocol.
-- `NATURAL JOIN`, `ROLLUP`, `CUBE`, `GROUPING SETS`, `SIMILAR TO`, `AT TIME ZONE` and `TABLESAMPLE` are missing.
+- `NATURAL JOIN`, `ROLLUP`, `CUBE`, `GROUPING SETS`, `SIMILAR TO` and `TABLESAMPLE` are missing.
 
 **Tables and types**
 
 - `DEFERRABLE INITIALLY DEFERRED` constraints are checked at the end of each statement, not at commit.
 - `ON DELETE SET DEFAULT`, `EXCLUDE`, `UNIQUE NULLS NOT DISTINCT` and virtual generated columns are missing.
 - `TIME`, `TIMETZ`, `INET`, `CIDR`, `MONEY` and `BIT` are missing. `JSON` columns are stored like `JSONB`.
-- Indexes can be `btree`, `gin`, `hnsw` or `bm25`, but not `hash`, `gist` or `brin`.
+- Indexes can be `btree`, `gin`, `rum`, `hnsw` or `bm25`, but not `hash` or `brin`. `gist` only works with `gist_trgm_ops`, and on `GEOMETRY` and `GEOGRAPHY`, where queries do not use it yet.
+- PostGIS is limited to two dimensions and [the most common functions](sql.md#geometry-and-geography). Drivers that look up unknown types, such as tokio-postgres, cannot read these columns directly: select `ST_AsText(...)` or cast to `TEXT`.
 
 **`COPY`**
 
@@ -66,6 +67,9 @@ CI runs these against a real `kvistdb`:
 
 **Functions**
 
+- [Functions you make](sql.md#functions) can't be used in `CHECK`, indexes and generated columns, and can nest 64 calls deep.
+- A function you make can't have the name of a built-in one, also not in another schema. It doesn't see the rows that the running `INSERT`, `UPDATE` or `DELETE` has written so far.
+- With `ORDER BY` and `LIMIT`, a function called in a subquery of the select list also runs for the rows that `LIMIT` leaves out.
 - Many less common ones are missing, such as `to_char()`, `regexp_replace()`, `age()` and `pg_sleep()`.
 - Regular expressions have no back references or lookaround.
 - Text search has the `english` and `simple` configurations. `ts_headline()` and binary `TSVECTOR` parameters are missing.

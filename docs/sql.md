@@ -26,6 +26,10 @@ SET kvist.as_of_commit = 'latest';
 
 `SELECT ... FOR UPDATE` locks rows until the transaction ends, with `NOWAIT` and `SKIP LOCKED` for job queues. It waits as long as needed unless you set `lock_timeout`. `statement_timeout` and Ctrl-C in `psql` stop a running query.
 
+A client that disconnects also stops its statement: a running statement looks for its client every `client_connection_check_interval`. The default is 1 second. In PostgreSQL it is 0, which never looks and lets the statement finish. So if a client sends a write and leaves before the answer, the write is rolled back if it is still running at a look. A `COMMIT` that has started is not stopped.
+
+If you embed Kvist in a program with a current-thread Tokio runtime, a disconnect is only seen after the statement.
+
 ## Sequences, enums and generated columns
 
 These work as in PostgreSQL, also in migrations:
@@ -73,9 +77,85 @@ Notifications stay on their own branch.
 
 For live queries in React, see the [TypeScript SDK](../packages/README.md).
 
+## Functions
+
+`CREATE FUNCTION` works with `LANGUAGE sql` and `LANGUAGE plpgsql`. Functions are part of a branch, like tables.
+
+```sql
+CREATE FUNCTION greeting(u users) RETURNS TEXT LANGUAGE sql STABLE
+AS $$ SELECT format('Hello, %s!', u.name) $$;
+
+CREATE FUNCTION greetings(size INT DEFAULT 10) RETURNS TABLE (id INT, message TEXT)
+LANGUAGE plpgsql AS $$
+BEGIN
+  RETURN QUERY SELECT u.id, greeting(u) FROM users u ORDER BY u.name LIMIT size;
+END $$;
+
+SELECT * FROM greetings(5);
+```
+
+Overloads, default and named arguments, `OUT`, `VARIADIC`, `STRICT` and `SETOF` work. `SECURITY DEFINER` changes nothing, as every connection to a branch can do everything on it. A function can return `TRIGGER`, but `CREATE TRIGGER` is missing.
+
+## Extensions
+
+`CREATE EXTENSION` and `DROP EXTENSION` work for the extensions below, and `pg_extension` lists them. All of it is built in, so it also works without `CREATE EXTENSION`. A `VERSION` is stored as you give it, but changes nothing.
+
+| Extension | What works |
+|---|---|
+| `vector` | [Vector search](#full-text-and-vector-search) |
+| `pg_trgm` | All functions and operators, except `<<->` and its variants. Indexes with `gin_trgm_ops` or `gist_trgm_ops` |
+| `pgcrypto` | `digest`, `gen_random_bytes` and `gen_random_uuid` |
+| `rum` | Indexes on `TSVECTOR` columns, for `@@`. They are the same as `gin` indexes |
+| `uuid-ossp` | `uuid_generate_v4` |
+| `postgis` | [`GEOMETRY` and `GEOGRAPHY`](#geometry-and-geography) in two dimensions, with the most common functions |
+
+An index with a trigram class speeds up `LIKE`, `ILIKE`, `%`, `<%` and `<<%`:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX docs_title ON docs USING gin (title gin_trgm_ops);
+
+SELECT id, title FROM docs WHERE title ILIKE '%branch%';
+SELECT id, title FROM docs WHERE title % 'instnt branchng' ORDER BY title <-> 'instnt branchng';
+```
+
+## Geometry and geography
+
+Columns can be `GEOMETRY` or `GEOGRAPHY`, with or without a type and an SRID. Clients get EWKB, as from PostGIS:
+
+```sql
+CREATE TABLE markets (id INT PRIMARY KEY, boundary GEOMETRY(MultiPolygon, 4326));
+CREATE TABLE places (id INT PRIMARY KEY, location GEOGRAPHY(Point, 4326));
+CREATE INDEX markets_boundary ON markets USING gist (boundary);
+INSERT INTO markets VALUES (1, 'MULTIPOLYGON(((18 59, 19 59, 19 60, 18 60, 18 59)))');
+INSERT INTO places VALUES (1, 'POINT(18.0686 59.3293)');
+
+-- Which market is each place in?
+SELECT p.id, m.id
+FROM places p
+JOIN markets m ON ST_Covers(m.boundary, p.location::geometry);
+
+-- Places within 500 meters
+SELECT id
+FROM places
+WHERE ST_DWithin(location, ST_SetSRID(ST_MakePoint(18.07, 59.33), 4326)::geography, 500);
+```
+
+| Kind | Functions |
+|---|---|
+| Predicates | `ST_Covers`, `ST_CoveredBy`, `ST_Contains`, `ST_Within`, `ST_Intersects`, `ST_DWithin` |
+| Distance | `ST_Distance`: in the unit of the coordinates for `GEOMETRY`, in meters for `GEOGRAPHY` |
+| Input | `ST_MakePoint`, `ST_Point`, `ST_GeomFromText`, `ST_GeomFromEWKT`, `ST_GeomFromWKB`, `ST_GeomFromEWKB`, `ST_GeomFromGeoJSON`, `ST_GeogFromText` |
+| Output | `ST_AsText`, `ST_AsEWKT`, `ST_AsBinary`, `ST_AsEWKB`, `ST_AsGeoJSON`, `ST_X`, `ST_Y`, `ST_SRID`, `ST_SetSRID` |
+
+- `gist` indexes on these columns are accepted, but queries do not use them yet: they compare every row.
+- `GEOGRAPHY` is always SRID 4326. `ST_Covers` and `ST_CoveredBy` can only look for points in one; cast both sides to `GEOMETRY` for other shapes.
+- Z and M coordinates and curves are an error.
+- Optional arguments such as `use_spheroid` or the number of digits, the functions `geometry()` and `geography()`, and operators such as `<->` and `&&` are missing.
+
 ## Full-text and vector search
 
-These indexes live on the same copy-on-write pages as your tables, so they branch with your data. The `VECTOR` type is built in: leave out `CREATE EXTENSION vector`, which is an error.
+These indexes live on the same copy-on-write pages as your tables, so they branch with your data. The `VECTOR` type is built in, with or without `CREATE EXTENSION vector`.
 
 ```sql
 CREATE INDEX docs_fts ON docs USING bm25(body);

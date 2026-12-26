@@ -359,7 +359,7 @@ pub(super) fn check_unambiguous(expr: &Expr, bindings: &Bindings) -> SqlResult<(
 
 // ---- GROUP BY ----
 
-fn item_name(item: &SelectItem) -> Option<String> {
+pub(super) fn item_name(item: &SelectItem) -> Option<String> {
     match item {
         SelectItem::Expr { expr, alias } => {
             Some((alias.clone()).unwrap_or_else(|| default_expr_name(expr)))
@@ -419,6 +419,10 @@ fn canonical(expr: &Expr, bindings: &Bindings) -> String {
             *expr = Expr::Identifier(format!("\0{i}"));
         }
         match expr {
+            // Shown or compared, it is the same value.
+            Expr::Function { name, .. } if name.starts_with("__kvist_regclass") => {
+                *name = "__kvist_regclass".into();
+            }
             Expr::Function { name, .. } | Expr::Identifier(name) => name.make_ascii_lowercase(),
             Expr::CompoundIdent(parts) => parts.iter_mut().for_each(|p| p.make_ascii_lowercase()),
             _ => {}

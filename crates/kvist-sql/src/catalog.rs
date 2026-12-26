@@ -4,9 +4,13 @@ use kvist_store::{ReadSnapshot, SequenceState, WriteBatch, next_prefix};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::ast::{ColumnDef, Expr, ForeignKeyAction, IndexMethod, Query, TableConstraint, UnaryOp};
+use crate::ast::{
+    ColumnDef, Expr, ForeignKeyAction, FunctionArg, FunctionOptions, FunctionReturns, FunctionType,
+    IndexMethod, Query, TableConstraint, UnaryOp,
+};
 use crate::error::{SqlError, SqlResult};
 use crate::executor::{enum_call_argument, for_each_child};
+use crate::geo::GeometryTypeConstraint;
 use crate::multimodal::VectorMetric;
 use crate::types::{
     Columns, DataType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_sort_key,
@@ -16,6 +20,7 @@ use crate::types::{
 pub const PREFIX_CAT_TABLE: &[u8] = b"\x01cat/tbl/";
 pub const PREFIX_CAT_VIEW: &[u8] = b"\x01cat/view/";
 pub const PREFIX_CAT_ENUM: &[u8] = b"\x01cat/enum/";
+pub const PREFIX_CAT_FUNCTION: &[u8] = b"\x01cat/func/";
 pub const PREFIX_CAT_SCHEMA: &[u8] = b"\x01cat/schema/";
 pub const PREFIX_CAT_DB: &[u8] = b"\x01cat/db/";
 pub const PREFIX_CAT_META: &[u8] = b"\x01cat/meta/";
@@ -82,9 +87,44 @@ pub struct IndexSchema {
     /// accepted any expression, but left the index empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub text_expression: bool,
+    /// The access method of the `CREATE INDEX`, if `method` stands in for it, like GIN for `rum`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_method: Option<String>,
+    /// Operator class of each column or expression of a GIN index, empty for those without one.
+    /// Nothing if there are none at all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_classes: Vec<String>,
+    /// Positions of the columns or expressions of a GIN index whose trigrams it holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigram_keys: Vec<u8>,
+}
+
+/// Is this an operator class of `pg_trgm`?
+pub(crate) fn is_trigram_class(class: &str) -> bool {
+    matches!(class, "gin_trgm_ops" | "gist_trgm_ops")
 }
 
 impl IndexSchema {
+    /// The access method as PostgreSQL shows it.
+    pub fn method_name(&self) -> &str {
+        match (&self.access_method, self.method) {
+            (Some(name), _) => name,
+            (None, IndexMethod::BTree) => "btree",
+            (None, IndexMethod::Gin) => "gin",
+            (None, IndexMethod::Bm25) => "bm25",
+            (None, IndexMethod::Hnsw) => "hnsw",
+            (None, IndexMethod::Gist) => "gist",
+        }
+    }
+
+    /// Is there a trigram class for the first column or expression? Then the index holds neither
+    /// lexemes nor JSON.
+    pub fn starts_with_trigrams(&self) -> bool {
+        self.operator_classes
+            .first()
+            .is_some_and(|c| is_trigram_class(c))
+    }
+
     pub fn is_expression_index(&self) -> bool {
         !self.expressions.is_empty()
     }
@@ -164,6 +204,66 @@ pub struct EnumSchema {
     pub schema: String,
     pub name: String,
     pub variants: Vec<String>,
+    /// How often a label got another name. Transactions that wrote rows with the old one notice.
+    #[serde(default)]
+    pub renames: u32,
+}
+
+/// A function that was made with `CREATE FUNCTION`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionSchema {
+    pub id: u32,
+    #[serde(default = "default_public_schema")]
+    pub schema: String,
+    pub name: String,
+    #[serde(default)]
+    pub args: Vec<FunctionArg>,
+    pub returns: FunctionReturns,
+    /// `sql` or `plpgsql`
+    pub language: String,
+    pub body: String,
+    #[serde(default)]
+    pub options: FunctionOptions,
+}
+
+impl FunctionSchema {
+    pub fn inputs(&self) -> impl Iterator<Item = &FunctionArg> {
+        self.args.iter().filter(|a| a.is_input())
+    }
+
+    pub fn returns_set(&self) -> bool {
+        matches!(self.returns, FunctionReturns::SetOf(_))
+    }
+
+    pub fn is_trigger(&self) -> bool {
+        self.returns.ty().is("trigger")
+    }
+
+    /// `name(int4, text)`, as in error messages.
+    pub fn signature(&self) -> String {
+        let types: Vec<String> = self.inputs().map(|a| function_type_name(&a.ty)).collect();
+        format!("{}({})", self.name, types.join(", "))
+    }
+
+    /// Functions with the same name differ in the types of their arguments.
+    pub fn key(&self) -> Vec<u8> {
+        let mut key = PREFIX_CAT_FUNCTION.to_vec();
+        let types: Vec<String> = self.inputs().map(|a| function_type_name(&a.ty)).collect();
+        for part in [&self.schema, &self.name, &types.join(",")] {
+            key.extend_from_slice(part.as_bytes());
+            key.push(0);
+        }
+        key
+    }
+}
+
+/// The name of a type in SQL.
+pub fn function_type_name(ty: &FunctionType) -> String {
+    match &ty.name {
+        Some(name) if matches!(ty.data_type, DataType::Array(_)) => format!("{name}[]"),
+        Some(name) => name.clone(),
+        None => ty.data_type.pg_display_name(),
+    }
 }
 
 /// A sequence. Its position is not part of this, as that is not subject to transactions.
@@ -309,6 +409,7 @@ impl TableSchema {
     pub fn is_text_index(&self, idx: &IndexSchema) -> bool {
         let first = idx.columns.first();
         idx.method == IndexMethod::Gin
+            && !idx.starts_with_trigrams()
             && (idx.text_expression
                 || first.is_some_and(|&c| self.columns[c].data_type == DataType::TsVector))
     }
@@ -390,6 +491,9 @@ impl TableSchema {
                 where_clause: None,
                 metric: VectorMetric::default(),
                 text_expression: false,
+                access_method: None,
+                operator_classes: Vec::new(),
+                trigram_keys: Vec::new(),
             });
         }
 
@@ -1494,6 +1598,11 @@ pub fn list_enums<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<EnumSchema>> {
     Ok(out)
 }
 
+pub fn list_functions<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<FunctionSchema>> {
+    let entries = view.kv_scan_prefix(PREFIX_CAT_FUNCTION)?;
+    entries.iter().map(|(_, bytes)| from_json(bytes)).collect()
+}
+
 pub fn load_enum_in_schema<V: KvView + ?Sized>(
     view: &V,
     schema: &str,
@@ -1780,7 +1889,7 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             Value::Numeric(n) => n.to_pg_text(),
             Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
             Value::Interval(iv) => format!("'{}'::interval", iv.to_pg_text()),
-            Value::TsVector(_) | Value::TsQuery(_) => format!(
+            Value::TsVector(_) | Value::TsQuery(_) | Value::Spatial(_) => format!(
                 "'{}'::{}",
                 v.to_pg_text().replace('\'', "''"),
                 v.data_type().pg_name()
@@ -1857,6 +1966,10 @@ pub fn format_expr_sql(expr: &Expr) -> String {
                 (DataType::Numeric, Some(p), Some(s)) => format!("numeric({p},{s})"),
                 (DataType::Numeric, Some(p), None) => format!("numeric({p})"),
                 (DataType::Text, Some(n), _) => format!("character varying({n})"),
+                (DataType::Spatial(t), ..) => t.to_string(),
+                (DataType::Array(item), ..) if let DataType::Spatial(t) = &**item => {
+                    format!("{t}[]")
+                }
                 _ => data_type.pg_display_name(),
             };
             format!("({})::{}", format_expr_sql(expr), dt)
@@ -1954,6 +2067,9 @@ pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> Strin
         114 => "json".into(),
         700 => "real".into(),
         701 => "double precision".into(),
+        2249 => "record".into(),
+        2278 => "void".into(),
+        2279 => "trigger".into(),
         1000 => "boolean[]".into(),
         1001 => "bytea[]".into(),
         1005 => "smallint[]".into(),
@@ -2007,7 +2123,13 @@ pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> Strin
         2951 => "uuid[]".into(),
         3802 => "jsonb".into(),
         3807 => "jsonb[]".into(),
-        _ => DataType::from_pg_oid(type_oid).pg_display_name(),
+        _ => match DataType::from_pg_oid(type_oid) {
+            DataType::Spatial(t) => GeometryTypeConstraint::from_typmod(t.kind, typmod).to_string(),
+            DataType::Array(item) if let DataType::Spatial(t) = *item => {
+                format!("{}[]", GeometryTypeConstraint::from_typmod(t.kind, typmod))
+            }
+            t => t.pg_display_name(),
+        },
     }
 }
 

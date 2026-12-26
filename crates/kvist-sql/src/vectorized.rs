@@ -314,6 +314,7 @@ fn kinds(v: &Value) -> u16 {
         Value::Jsonb(_) => 1 << 11,
         Value::TsVector(_) => 1 << 12,
         Value::TsQuery(_) => 1 << 13,
+        Value::Spatial(_) => 1 << 14,
     }
 }
 
@@ -735,7 +736,11 @@ pub enum AggState {
         map: serde_json::Map<String, serde_json::Value>,
     },
     StringAgg {
-        parts: Vec<String>,
+        /// Each value after its own separator. `None` before the first one.
+        text: Option<String>,
+        /// Length of the separator of the first value, which is not used.
+        skip: usize,
+        /// The separator of all values, for `update`. See `update_pair` for one per value.
         delim: String,
     },
     /// `agg(DISTINCT x)`: hands each distinct value to `inner` once.
@@ -772,22 +777,46 @@ impl AggState {
                 map: serde_json::Map::new(),
             }),
             "string_agg" => Some(Self::StringAgg {
-                parts: Vec::new(),
+                text: None,
+                skip: 0,
                 delim: delim.unwrap_or_else(|| ",".into()),
             }),
             _ => None,
         }
     }
 
-    pub fn update_pair(&mut self, key: &Value, val: &Value) -> SqlResult<()> {
-        if let Self::JsonObjectAgg { map } = self {
-            if key.is_null() {
-                return Err(SqlError::Pg {
-                    code: "22023",
-                    message: "field name must not be null".into(),
-                });
+    /// For aggregates of two arguments: a key and its value, or a value and its separator. With
+    /// `DISTINCT`, such states cannot be merged.
+    pub fn update_pair(&mut self, first: &Value, second: &Value) -> SqlResult<()> {
+        match self {
+            Self::JsonObjectAgg { map } => {
+                if first.is_null() {
+                    return Err(SqlError::Pg {
+                        code: "22023",
+                        message: "field name must not be null".into(),
+                    });
+                }
+                map.insert(
+                    first.to_pg_text(),
+                    crate::eval::value_to_json(second.clone()),
+                );
             }
-            map.insert(key.to_pg_text(), crate::eval::value_to_json(val.clone()));
+            Self::StringAgg { text, skip, .. } => {
+                if !first.is_null() {
+                    let separator = match second {
+                        Value::Null => String::new(),
+                        s => s.to_pg_text(),
+                    };
+                    add_text(text, skip, &separator, &first.to_pg_text());
+                }
+            }
+            Self::Distinct { seen, inner, .. } => {
+                let pair = [first, second].map(HashableValue::from_value);
+                if seen.insert(HashableValue::List(pair.into())) {
+                    inner.update_pair(first, second)?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -840,9 +869,9 @@ impl AggState {
                 }
             }
             Self::JsonObjectAgg { .. } => {}
-            Self::StringAgg { parts, .. } => {
+            Self::StringAgg { text, skip, delim } => {
                 if !val.is_null() {
-                    parts.push(val.to_pg_text());
+                    add_text(text, skip, delim, &val.to_pg_text());
                 }
             }
         }
@@ -889,7 +918,17 @@ impl AggState {
                 values.iter().try_for_each(|v| a.update(v))?;
             }
             (Self::JsonObjectAgg { map: a }, Self::JsonObjectAgg { map: b }) => a.extend(b),
-            (Self::StringAgg { parts: a, .. }, Self::StringAgg { parts: b, .. }) => a.extend(b),
+            (
+                Self::StringAgg { text, skip, .. },
+                Self::StringAgg {
+                    text: Some(more),
+                    skip: more_skip,
+                    ..
+                },
+            ) => match text {
+                Some(text) => text.push_str(&more),
+                None => (*text, *skip) = (Some(more), more_skip),
+            },
             _ => {}
         }
         Ok(())
@@ -919,15 +958,22 @@ impl AggState {
                     Value::jsonb(serde_json::Value::Object(map))?
                 }
             }
-            Self::StringAgg { parts, delim } => {
-                if parts.is_empty() {
-                    Value::Null
-                } else {
-                    Value::Text(parts.join(&delim))
-                }
-            }
+            Self::StringAgg { text, skip, .. } => text.map_or(Value::Null, |mut text| {
+                text.drain(..skip);
+                Value::Text(text)
+            }),
         })
     }
+}
+
+/// Append `value` to the state of a `string_agg`.
+fn add_text(text: &mut Option<String>, skip: &mut usize, separator: &str, value: &str) {
+    let text = text.get_or_insert_with(|| {
+        *skip = separator.len();
+        String::new()
+    });
+    text.push_str(separator);
+    text.push_str(value);
 }
 
 /// ARM64 NEON SIMD vectorized `f64` sum (4-wide dual-accumulator unrolled, portable fallback elsewhere).

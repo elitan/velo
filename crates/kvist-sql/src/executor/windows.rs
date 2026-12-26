@@ -215,7 +215,9 @@ impl Session {
         let Expr::Function { args, filter, .. } = call else {
             return Err(SqlError::internal("not a window function"));
         };
-        let empty = make_agg_state(call, &RowEnv::empty(&[], &self.branch));
+        let const_env = RowEnv::empty(&[], &self.branch);
+        let empty = make_agg_state(call, &const_env);
+        let is_pair = takes_pairs(call, &const_env);
         let add = |state: &mut AggState, row: usize| -> SqlResult<()> {
             self.interrupt.tick()?;
             if let Some(f) = filter
@@ -225,8 +227,8 @@ impl Session {
             }
             match &args[..] {
                 [] | [Expr::Wildcard] => state.update(&Value::Int64(1)),
-                [key, value] if matches!(state, AggState::JsonObjectAgg { .. }) => {
-                    state.update_pair(&eval(key, row)?, &eval(value, row)?)
+                [first, second, ..] if is_pair => {
+                    state.update_pair(&eval(first, row)?, &eval(second, row)?)
                 }
                 [value, ..] => state.update(&eval(value, row)?),
             }

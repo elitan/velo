@@ -11,6 +11,8 @@ pub struct Function {
     /// The name with the types of the arguments, as it is shown in errors.
     pub(super) signature: String,
     pub returns: Returns,
+    /// It is in `LANGUAGE sql`.
+    pub(super) is_sql: bool,
     /// All variables of all blocks. The first are the arguments.
     pub variables: Vec<Variable>,
     /// Variables of the arguments that a caller passes.
@@ -219,6 +221,12 @@ pub enum StmtKind {
     Sql {
         command: Sql,
         into: Option<Destination>,
+    },
+    /// A statement of a function in `LANGUAGE sql`. The result of the last one is that of the
+    /// function.
+    SqlStep {
+        command: Sql,
+        is_last: bool,
     },
     /// `EXECUTE`
     Dynamic {

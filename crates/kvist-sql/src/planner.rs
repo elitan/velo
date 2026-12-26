@@ -7,6 +7,7 @@
 //! - `IndexRangeScan` (O(log N + K) B-Tree range scan on PK or secondary index for `>`, `>=`, `<`, `<=`, `BETWEEN`, `LIKE 'prefix%'`)
 //! - `GinJsonbScan` (CoW GIN inverted path intersection for JSONB `@>`)
 //! - `GinTextScan` (CoW GIN lexeme postings for `tsvector @@ tsquery`)
+//! - `GinTrigramScan` (CoW GIN trigram postings for `LIKE`, `ILIKE` and the operators of `pg_trgm`)
 //! - `HnswVectorScan` (SIMD binary CoW HNSW approximate nearest-neighbor graph scan)
 //! - `Bm25FtsScan` (CoW BM25 inverted-index top-K scan)
 //! - `SeqScan` (CoW B+Tree scan with optional early-stop `LIMIT` pushdown)
@@ -21,6 +22,7 @@ use crate::executor::{explain_hints, plan_ordered_scan};
 use crate::interrupt::Interrupt;
 use crate::key_lookup::{KeyLookup, find_key_lookup};
 use crate::multimodal::VectorMetric;
+use crate::trgm;
 use crate::tsearch;
 use crate::types::{DataType, Value};
 
@@ -64,6 +66,15 @@ pub enum ScanPlan {
         table: String,
         index_name: String,
         index_id: u32,
+        query_expr: Expr,
+    },
+    GinTrigramScan {
+        table: String,
+        index_name: String,
+        index_id: u32,
+        /// Which column or expression of the index.
+        position: u8,
+        op: BinaryOp,
         query_expr: Expr,
     },
     HnswVectorScan {
@@ -119,6 +130,15 @@ impl ScanPlan {
             Self::GinTextScan {
                 table, index_name, ..
             } => format!("GinTextScan on {table} using {index_name} (CoW GIN @@ index)"),
+            Self::GinTrigramScan {
+                table,
+                index_name,
+                op,
+                ..
+            } => format!(
+                "GinTrigramScan on {table} using {index_name} (CoW GIN {} index)",
+                op.symbol()
+            ),
             Self::HnswVectorScan {
                 table,
                 index_name,
@@ -296,6 +316,7 @@ fn plan_by_rules(
     // 5. CoW GIN JSONB `@>` index lookup
     for idx in &schema.indexes {
         if idx.method == IndexMethod::Gin
+            && !idx.starts_with_trigrams()
             && idx.where_clause.is_none()
             && let Some(&first_col) = idx.columns.first()
         {
@@ -371,6 +392,24 @@ fn plan_by_rules(
                     high,
                     limit_pushdown: None,
                 };
+            }
+        }
+    }
+
+    // 7b. CoW GIN trigram lookup
+    if let Some(w) = where_clause {
+        for idx in schema.indexes.iter().filter(|i| i.where_clause.is_none()) {
+            for &position in &idx.trigram_keys {
+                if let Some((op, query)) = find_trigram_query(w, idx, position, schema, alias) {
+                    return ScanPlan::GinTrigramScan {
+                        table: schema.name.clone(),
+                        index_name: idx.name.clone(),
+                        index_id: idx.id,
+                        position,
+                        op,
+                        query_expr: query.clone(),
+                    };
+                }
             }
         }
     }
@@ -550,7 +589,14 @@ fn is_same_for_all_rows(expr: &Expr) -> bool {
             (tsearch::functions::result_type(&name).is_some()
                 || matches!(
                     name.as_str(),
-                    "coalesce" | "concat" | "lower" | "upper" | "trim" | "btrim" | "replace"
+                    "coalesce"
+                        | "concat"
+                        | "lower"
+                        | "upper"
+                        | "trim"
+                        | "btrim"
+                        | "replace"
+                        | "__kvist_like_escape"
                 ))
                 && args.iter().all(is_same_for_all_rows)
         }
@@ -574,29 +620,66 @@ fn find_text_query<'a>(
         BinaryOp::TsMatch => [(left, right), (right, left)]
             .into_iter()
             .find(|(document, query)| {
-                is_indexed_text(document, idx, schema, alias) && is_same_for_all_rows(query)
+                is_index_key(document, idx, 0, schema, alias) && is_same_for_all_rows(query)
             })
             .map(|(_, query)| &**query),
         _ => None,
     }
 }
 
-/// Whether `expr` is the `tsvector` column or expression that `idx` covers.
-fn is_indexed_text(
+/// A condition that must hold for `expr` to be true and that trigrams help to check: the operator,
+/// and what it compares the column or expression at `position` with.
+fn find_trigram_query<'a>(
+    expr: &'a Expr,
+    idx: &IndexSchema,
+    position: u8,
+    schema: &TableSchema,
+    alias: Option<&str>,
+) -> Option<(BinaryOp, &'a Expr)> {
+    use BinaryOp::*;
+    let Expr::Binary { left, op, right } = expr else {
+        return None;
+    };
+    let is_match = |text: &Expr, query: &Expr| {
+        is_index_key(text, idx, position.into(), schema, alias) && is_same_for_all_rows(query)
+    };
+    let query = match op {
+        And => {
+            return find_trigram_query(left, idx, position, schema, alias)
+                .or_else(|| find_trigram_query(right, idx, position, schema, alias));
+        }
+        Like | ILike | HasSimilarWord | HasStrictSimilarWord => {
+            is_match(left, right).then_some(right)
+        }
+        WordSimilar | StrictWordSimilar => is_match(right, left).then_some(left),
+        // `EXPLAIN` does not know the types, but only texts have trigrams.
+        Similar | Mod => (is_match(left, right).then_some(right))
+            .or_else(|| is_match(right, left).then_some(left)),
+        _ => None,
+    }?;
+    // A pattern like `%a%` says nothing about trigrams.
+    let is_useless = matches!((op, &**query), (Like | ILike, Expr::Literal(Value::Text(p)))
+        if trgm::index_search(*op, p).is_none());
+    (!is_useless).then_some((*op, &**query))
+}
+
+/// Whether `expr` is the column or expression at `position` of `idx`.
+fn is_index_key(
     expr: &Expr,
     idx: &IndexSchema,
+    position: usize,
     schema: &TableSchema,
     alias: Option<&str>,
 ) -> bool {
-    match (idx.expressions.as_slice(), idx.columns.as_slice()) {
-        ([indexed, ..], _) => {
+    match (idx.expressions.get(position), idx.columns.get(position)) {
+        (Some(indexed), _) => {
             // Shown as `...` when there is no SQL for a part of it, which then may differ.
             let sql = |e: &Expr| {
                 Some(format_expr_sql(&simplify(e, schema, alias))).filter(|s| !s.contains("..."))
             };
             sql(expr).is_some_and(|s| Some(s) == sql(indexed))
         }
-        ([], [column, ..]) => extract_col_for_scan(expr, schema, alias)
+        (None, Some(column)) => extract_col_for_scan(expr, schema, alias)
             .is_some_and(|name| schema.col_index(name) == Some(*column)),
         _ => false,
     }

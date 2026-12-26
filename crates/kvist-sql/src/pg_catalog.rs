@@ -6,14 +6,16 @@ use std::collections::{HashMap, HashSet};
 
 use kvist_store::{SequenceState, next_prefix};
 
-use crate::ast::{ForeignKeyAction, Identity};
+use crate::ast::{Expr, ForeignKeyAction, Identity, IndexMethod};
 use crate::catalog::{
     ColumnInfo, KvView, SequenceSchema, TableSchema, encode_numeric_typmod, format_expr_sql,
-    list_databases, list_enums, list_schemas, list_sequences, list_tables, list_views, row_prefix,
-    schema_oid,
+    is_trigram_class, list_databases, list_enums, list_schemas, list_sequences, list_tables,
+    list_views, row_prefix, schema_oid,
 };
 use crate::error::SqlResult;
 use crate::executor::for_each_sequence_name;
+use crate::extensions::{self, list_extensions};
+use crate::geo::SpatialKind;
 use crate::types::{DataType, Value};
 
 /// Case-insensitive lookup key of a table.
@@ -37,6 +39,13 @@ fn estimate_rows<V: KvView + ?Sized>(view: &V, table_id: u32) -> f64 {
     view.kv_estimate_range(Some(&start), end.as_deref())
         .unwrap_or(0) as f64
 }
+
+mod functions;
+
+pub(crate) use functions::function_oid;
+
+/// The `oid` of `LANGUAGE plpgsql`.
+const PLPGSQL_OID: i64 = 13_573;
 
 pub struct VirtualTable {
     pub columns: Vec<ColumnInfo>,
@@ -114,15 +123,90 @@ fn fk_action_sql(act: ForeignKeyAction) -> Option<&'static str> {
     }
 }
 
+/// The schema of a built-in type. That of PostGIS types is where most databases have them.
+fn type_schema(t: &DataType) -> &'static str {
+    match t.spatial() {
+        Some(_) => "public",
+        None => "pg_catalog",
+    }
+}
+
+/// Operator classes that an index has without naming them.
+fn is_default_class(class: &str) -> bool {
+    matches!(
+        class,
+        "" | "rum_tsvector_ops" | "tsvector_ops" | "jsonb_ops" | "array_ops"
+    )
+}
+
+const GIN_OID: i64 = 2742;
+const GIST_OID: i64 = 783;
+const RUM_OID: i64 = 14_110;
+
+/// `pg_opclass` entries of the extensions: OID, method, name, input type, is it the default.
+const EXTENSION_CLASSES: [(i64, i64, &str, i64, bool); 5] = [
+    (14_120, GIN_OID, "gin_trgm_ops", 25, false),
+    (14_121, GIST_OID, "gist_trgm_ops", 25, false),
+    (14_122, RUM_OID, "rum_tsvector_ops", 3614, true),
+    (14_123, GIST_OID, "gist_geometry_ops_2d", 499_000, true),
+    (14_124, GIST_OID, "gist_geography_ops", 499_002, true),
+];
+
+/// `pg_am.oid` for an index.
+fn access_method_oid(idx: &crate::catalog::IndexSchema) -> i64 {
+    match idx.method_name() {
+        "gin" => GIN_OID,
+        "gist" => GIST_OID,
+        "rum" => RUM_OID,
+        _ => 403,
+    }
+}
+
+/// The operator class from an extension for the column or expression at `position`.
+fn extension_class_oid(
+    t: &TableSchema,
+    idx: &crate::catalog::IndexSchema,
+    position: usize,
+) -> Option<i64> {
+    if idx.method == IndexMethod::Gist {
+        let ty = match (idx.expressions.get(position), idx.columns.get(position)) {
+            (Some(Expr::Cast { data_type, .. }), _) => Some(data_type),
+            (_, Some(&c)) => Some(&t.columns[c].data_type),
+            _ => None,
+        };
+        let is_geography =
+            (ty.and_then(DataType::spatial)).is_some_and(|t| t.kind == SpatialKind::Geography);
+        return Some(if is_geography { 14_124 } else { 14_123 });
+    }
+    let class = match idx.operator_classes.get(position).map(String::as_str) {
+        None | Some("") if idx.method_name() == "rum" => "rum_tsvector_ops",
+        class => class?,
+    };
+    let found = EXTENSION_CLASSES.iter().find(|c| c.2 == class)?;
+    Some(found.0)
+}
+
+/// The schema of an extension that is installed, or that an index uses anyway.
+fn extension_schema<V: KvView + ?Sized>(
+    view: &V,
+    tables: &[TableSchema],
+    name: &str,
+) -> SqlResult<Option<String>> {
+    if let Some(e) = list_extensions(view)?.into_iter().find(|e| e.name == name) {
+        return Ok(Some(e.schema));
+    }
+    let mut indexes = tables.iter().flat_map(|t| &t.indexes);
+    let is_used = indexes.any(|i| match name {
+        "rum" => i.method_name() == "rum",
+        _ => i.operator_classes.iter().any(|c| is_trigram_class(c)),
+    });
+    Ok(is_used.then(|| "public".into()))
+}
+
 /// Build standard `CREATE [UNIQUE] INDEX ...` definition for `pg_get_indexdef(oid)` / `pg_indexes`.
 pub fn format_index_def(t: &TableSchema, idx: &crate::catalog::IndexSchema) -> String {
     let unique = if idx.unique { "UNIQUE " } else { "" };
-    let method = match idx.method {
-        crate::ast::IndexMethod::BTree => "btree",
-        crate::ast::IndexMethod::Gin => "gin",
-        crate::ast::IndexMethod::Bm25 => "bm25",
-        crate::ast::IndexMethod::Hnsw => "hnsw",
-    };
+    let method = idx.method_name();
     let items: Vec<String> = if !idx.expressions.is_empty() {
         idx.expressions.iter().map(format_expr_sql).collect()
     } else {
@@ -137,6 +221,12 @@ pub fn format_index_def(t: &TableSchema, idx: &crate::catalog::IndexSchema) -> S
             })
             .collect()
     };
+    let items: Vec<String> = (items.into_iter().enumerate())
+        .map(|(i, item)| match idx.operator_classes.get(i) {
+            Some(class) if !is_default_class(class) => format!("{item} {class}"),
+            _ => item,
+        })
+        .collect();
     let mut def = format!(
         "CREATE {unique}INDEX {} ON {}.{} USING {method} ({})",
         idx.name,
@@ -535,7 +625,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                                 } else {
                                     (
                                         "ARRAY".to_string(),
-                                        "pg_catalog".to_string(),
+                                        type_schema(&c.data_type).to_string(),
                                         c.data_type.pg_name(),
                                     )
                                 }
@@ -544,6 +634,12 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                                     "USER-DEFINED".to_string(),
                                     en.schema.clone(),
                                     en.name.clone(),
+                                )
+                            } else if c.data_type.spatial().is_some() {
+                                (
+                                    "USER-DEFINED".to_string(),
+                                    type_schema(&c.data_type).to_string(),
+                                    c.data_type.pg_name(),
                                 )
                             } else {
                                 (
@@ -1049,7 +1145,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("amname", DataType::Text),
                     col("amtype", DataType::Text),
                 ];
-                let rows = vec![
+                let mut rows = vec![
                     vec![
                         Value::Int64(2),
                         Value::Text("heap".into()),
@@ -1076,6 +1172,13 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         Value::Text("i".into()),
                     ],
                 ];
+                if extension_schema(view, &tables, "rum")?.is_some() {
+                    rows.push(vec![
+                        Value::Int64(RUM_OID),
+                        Value::Text("rum".into()),
+                        Value::Text("i".into()),
+                    ]);
+                }
                 return Ok(Some(VirtualTable {
                     columns: cols,
                     rows,
@@ -1206,10 +1309,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     // Secondary / unique / partial / expression indexes
                     for idx in &t.indexes {
                         let ioid = sec_index_oid(t.id, idx.id);
-                        let am_oid = match idx.method {
-                            crate::ast::IndexMethod::Gin => 2742,
-                            _ => 403,
-                        };
+                        let am_oid = access_method_oid(idx);
                         let natts = if !idx.expressions.is_empty() {
                             idx.expressions.len()
                         } else {
@@ -1353,10 +1453,11 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         } else {
                             c.data_type.pg_oid() as i64
                         };
-                        let typmod = if c.data_type == DataType::Numeric {
-                            encode_numeric_typmod(c.numeric_precision, c.numeric_scale)
-                        } else {
-                            -1
+                        let typmod = match &c.data_type {
+                            DataType::Numeric => {
+                                encode_numeric_typmod(c.numeric_precision, c.numeric_scale)
+                            }
+                            t => t.spatial().map_or(-1, |t| t.typmod()),
                         };
                         let ndims = if matches!(c.data_type, DataType::Array(_)) {
                             1
@@ -1547,7 +1648,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             .as_ref()
                             .map(|w| Value::Text(format_expr_sql(w)))
                             .unwrap_or(Value::Null);
-                        let indclass: Vec<Value> = if is_expr {
+                        let mut indclass: Vec<Value> = if is_expr {
                             idx.expressions
                                 .iter()
                                 .map(|e| match e {
@@ -1575,6 +1676,11 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                                 })
                                 .collect()
                         };
+                        for (i, class) in indclass.iter_mut().enumerate() {
+                            if let Some(oid) = extension_class_oid(t, idx, i) {
+                                *class = Value::Int64(oid);
+                            }
+                        }
                         rows.push(vec![
                             Value::Int64(ioid),
                             Value::Int64(toid),
@@ -1625,7 +1731,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("typndims", DataType::Int4),
                 ];
                 // (oid, name, len, cat, elem, array)
-                let types: [(i64, &str, i64, &str, i64, i64); 38] = [
+                let types: [(i64, &str, i64, &str, i64, i64); 45] = [
                     (16, "bool", 1, "B", 0, 1000),
                     (17, "bytea", -1, "U", 0, 1001),
                     (18, "char", 1, "S", 0, 1002),
@@ -1664,16 +1770,24 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     (3643, "_tsvector", -1, "A", 3614, 0),
                     (3645, "_tsquery", -1, "A", 3615, 0),
                     (3802, "jsonb", -1, "U", 0, 3807),
+                    (2249, "record", -1, "P", 0, 2287),
+                    (2278, "void", 4, "P", 0, 0),
+                    (2279, "trigger", 4, "P", 0, 0),
+                    (499_000, "geometry", -1, "U", 0, 499_001),
+                    (499_001, "_geometry", -1, "A", 499_000, 0),
+                    (499_002, "geography", -1, "U", 0, 499_003),
+                    (499_003, "_geography", -1, "A", 499_002, 0),
                 ];
                 let mut rows: Vec<Vec<Value>> = types
                     .into_iter()
                     .map(|(oid, name, len, cat, elem, arr)| {
+                        let schema = type_schema(&DataType::from_pg_oid(oid as i32));
                         vec![
                             Value::Int64(oid),
                             Value::Text(name.into()),
-                            Value::Int64(11),
+                            Value::Int64(schema_oid(view, schema)),
                             Value::Int64(len),
-                            Value::Text("b".into()),
+                            Value::Text(if cat == "P" { "p" } else { "b" }.into()),
                             Value::Text(cat.into()),
                             Value::Text(",".into()),
                             Value::Int64(elem),
@@ -2105,8 +2219,18 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     rows,
                 }));
             }
-            // Empty standard catalog tables frequently LEFT JOINed by psql \d, Prisma, Drizzle, sqlx
             "pg_description" => {
+                let rows = (list_extensions(view)?.iter())
+                    .filter_map(|e| extensions::find(&e.name))
+                    .map(|e| {
+                        vec![
+                            Value::Int64(e.oid),
+                            Value::Int64(3079), // pg_extension
+                            Value::Int64(0),
+                            Value::Text(e.comment.into()),
+                        ]
+                    })
+                    .collect();
                 return Ok(Some(VirtualTable {
                     columns: vec![
                         col("objoid", DataType::Int4),
@@ -2114,9 +2238,10 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         col("objsubid", DataType::Int4),
                         col("description", DataType::Text),
                     ],
-                    rows: Vec::new(),
+                    rows,
                 }));
             }
+            // Empty standard catalog tables frequently LEFT JOINed by psql \d, Prisma, Drizzle, sqlx
             "pg_shdescription" => {
                 return Ok(Some(VirtualTable {
                     columns: vec![
@@ -2260,7 +2385,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     (4036, "jsonb_ops", 3802),
                     (10002, "array_ops", 1009),
                 ];
-                let rows = std_opclasses
+                let mut rows: Vec<Vec<Value>> = std_opclasses
                     .iter()
                     .map(|&(oid, name, intype)| {
                         vec![
@@ -2276,6 +2401,28 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         ]
                     })
                     .collect();
+                for (oid, method, name, intype, is_default) in EXTENSION_CLASSES {
+                    let schema = if DataType::from_pg_oid(intype as i32).spatial().is_some() {
+                        Some("public".into())
+                    } else {
+                        let extension = if method == RUM_OID { "rum" } else { "pg_trgm" };
+                        extension_schema(view, &tables, extension)?
+                    };
+                    let Some(schema) = schema else {
+                        continue;
+                    };
+                    rows.push(vec![
+                        Value::Int64(oid),
+                        Value::Int64(method),
+                        Value::Text(name.into()),
+                        Value::Int64(schema_oid(view, &schema)),
+                        Value::Int64(10),
+                        Value::Int64(oid),
+                        Value::Int64(intype),
+                        Value::Bool(is_default),
+                        Value::Int64(0),
+                    ]);
+                }
                 return Ok(Some(VirtualTable {
                     columns: vec![
                         col("oid", DataType::Int4),
@@ -2315,6 +2462,18 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                 }));
             }
             "pg_available_extensions" => {
+                let installed = list_extensions(view)?;
+                let rows = (extensions::AVAILABLE.iter())
+                    .map(|e| {
+                        let version = installed.iter().find(|i| i.name == e.name);
+                        vec![
+                            Value::Text(e.name.into()),
+                            Value::Text(e.version.into()),
+                            version.map_or(Value::Null, |i| Value::Text(i.version.clone())),
+                            Value::Text(e.comment.into()),
+                        ]
+                    })
+                    .collect();
                 return Ok(Some(VirtualTable {
                     columns: vec![
                         col("name", DataType::Text),
@@ -2322,10 +2481,26 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         col("installed_version", DataType::Text),
                         col("comment", DataType::Text),
                     ],
-                    rows: Vec::new(),
+                    rows,
                 }));
             }
             "pg_extension" => {
+                let mut rows = Vec::new();
+                for installed in list_extensions(view)? {
+                    let Some(known) = extensions::find(&installed.name) else {
+                        continue;
+                    };
+                    rows.push(vec![
+                        Value::Int64(known.oid),
+                        Value::Text(installed.name),
+                        Value::Int64(10),
+                        Value::Int64(schema_oid(view, &installed.schema)),
+                        Value::Bool(known.relocatable),
+                        Value::Text(installed.version),
+                        Value::Null,
+                        Value::Null,
+                    ]);
+                }
                 return Ok(Some(VirtualTable {
                     columns: vec![
                         col("oid", DataType::Int4),
@@ -2334,8 +2509,10 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         col("extnamespace", DataType::Int4),
                         col("extrelocatable", DataType::Bool),
                         col("extversion", DataType::Text),
+                        col("extconfig", DataType::Array(Box::new(DataType::Int4))),
+                        col("extcondition", DataType::Array(Box::new(DataType::Text))),
                     ],
-                    rows: Vec::new(),
+                    rows,
                 }));
             }
             "pg_depend" => {
@@ -2446,6 +2623,13 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     ],
                     rows: vec![
                         vec![
+                            Value::Int64(PLPGSQL_OID),
+                            Value::Text("plpgsql".into()),
+                            Value::Int64(10),
+                            Value::Bool(true),
+                            Value::Bool(true),
+                        ],
+                        vec![
                             Value::Int64(12),
                             Value::Text("internal".into()),
                             Value::Int64(10),
@@ -2463,20 +2647,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                 }));
             }
             "pg_proc" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("oid", DataType::Int4),
-                        col("proname", DataType::Text),
-                        col("pronamespace", DataType::Int4),
-                        col("proowner", DataType::Int4),
-                        col("prolang", DataType::Int4),
-                        col("prokind", DataType::Text),
-                        col("prorettype", DataType::Int4),
-                        col("proargtypes", DataType::Array(Box::new(DataType::Int4))),
-                        col("prosrc", DataType::Text),
-                    ],
-                    rows: Vec::new(),
-                }));
+                return functions::pg_proc(view).map(Some);
             }
             "pg_statistic_ext" => {
                 return Ok(Some(VirtualTable {

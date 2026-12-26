@@ -161,7 +161,7 @@ Import a dump from PostgreSQL or Neon:
 pg_dump "$OLD_DATABASE_URL" | kvistdb import - --branch main
 ```
 
-Functions and triggers don't work yet. [What the import skips and what it refuses](docs/branching.md#import-a-dump-from-postgresql-or-neon).
+Triggers don't work yet. [What the import skips and what it refuses](docs/branching.md#import-a-dump-from-postgresql-or-neon).
 
 ### Or let agents create their own
 
@@ -232,7 +232,7 @@ cargo test --release -p kvist-store
 - **You run agents you don't trust on your own user account.** A connection string only opens its own branch, but an agent that can run `kvistdb` commands can get the one for `main`. Use a container or another user. See [how to keep an agent on its branch](docs/branching.md#keeping-an-agent-on-its-branch).
 - **You need a proven production database.** Kvist is young. Keep the original of any data you can't lose somewhere else.
 - **You need the most transactions per second.** In our `pgbench` runs, PostgreSQL was about 1.5× faster at reads and 2.5× faster at writes.
-- **You rely on Postgres extensions, triggers, functions or PL/pgSQL.** Kvist speaks the Postgres protocol but is not Postgres, and doesn't support them. See [what works and what doesn't](docs/compatibility.md).
+- **You rely on triggers or many Postgres extensions.** Kvist speaks the Postgres protocol but is not Postgres. It has `vector`, `pg_trgm` and parts of `pgcrypto` built in, but doesn't support the rest. See [what works and what doesn't](docs/compatibility.md).
 
 ### Alternatives
 

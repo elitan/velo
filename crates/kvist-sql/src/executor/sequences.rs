@@ -9,7 +9,7 @@ use crate::eval::pg_quote_ident;
 use crate::pg_catalog::table_oid;
 
 /// What a session remembers of the sequences it used.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct UsedSequences {
     /// The last value by sequence, for `currval`.
     values: HashMap<u32, i64>,
@@ -213,6 +213,7 @@ impl Session {
             ("pg_namespace", 2615),
             ("pg_rewrite", 2618),
             ("pg_trigger", 2620),
+            ("pg_extension", 3079),
         ];
         if schema.as_deref().is_none_or(|s| s == "pg_catalog")
             && let Some((_, oid)) = catalog.iter().find(|(n, _)| *n == name)
