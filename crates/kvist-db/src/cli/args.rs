@@ -30,7 +30,7 @@ Manage branches of the running server:
                                     Replace a branch with a fresh copy
   kvistdb branch delete <NAME>      Delete a branch
 
-Run a command with DATABASE_URL set to a branch, which is created if needed:
+Run a command with DATABASE_URL and KVIST_BRANCH set. The branch is created if needed:
   kvistdb branch exec <NAME> [--from <BRANCH>] [--ephemeral] [--ttl <DURATION>]
                              -- <COMMAND> [ARGS...]
 
@@ -48,17 +48,21 @@ Options:
                      How far back --at and time travel reach. Default: 168 (7 days).
                      Older history is dropped hourly; branches are always kept
   --from <BRANCH>    Branch to copy. Default: main
+  --base, --into <BRANCH>
+                     Branch to compare with or merge into. Default: main
   --at <TIME>        Copy the branch as it was, e.g. -5m, -2h or a timestamp
   --ttl <DURATION>   Delete the branch after this time, e.g. 30m, 2h or 1d
   --ephemeral        Delete the branch when the command ends
   --json             Print JSON, for scripts
+  -h, --help         Show this help
 
 Use a Kvist server instead of a local data directory (branch and mcp):
   --url <URL>        Address of its dashboard, or set KVIST_URL
   --api-key <KEY>    Or set KVIST_API_KEY, which keeps the key out of process lists
   --project <SLUG>   Or set KVIST_PROJECT. Default: the project of the key
   --confirm-protected
-                     Let `branch merge` change a protected branch";
+                     Let `branch merge` change a protected branch
+There, `reset`, `diff` and `merge` use the parent of the branch instead of main";
 
 #[derive(Debug)]
 pub struct ServeOptions {

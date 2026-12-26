@@ -32,6 +32,7 @@ futures-util = { version = "0.3", default-features = false }
 ts-rs.workspace = true
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tempfile = "3"
 tokio-postgres.workspace = true
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "chrono", "uuid", "json", "rust_decimal", "migrate", "macros"] }
