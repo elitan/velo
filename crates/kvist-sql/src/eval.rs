@@ -509,7 +509,20 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
             }
             (l, r) => arithmetic(op, l, r),
         },
-        BinaryOp::Mod => arithmetic(op, lv, rv),
+        BinaryOp::Mod
+        | BinaryOp::Similar
+        | BinaryOp::WordSimilar
+        | BinaryOp::HasSimilarWord
+        | BinaryOp::StrictWordSimilar
+        | BinaryOp::HasStrictSimilarWord => match (&lv, &rv) {
+            (Value::Text(a), Value::Text(b)) => {
+                let hit = crate::trgm::is_similar(op, a, b)?;
+                hit.map(Value::Bool)
+                    .ok_or_else(|| no_operator(op.symbol(), &lv, &rv))
+            }
+            _ if op == BinaryOp::Mod => arithmetic(op, lv, rv),
+            _ => Err(no_operator(op.symbol(), &lv, &rv)),
+        },
         BinaryOp::BitAnd => {
             let a = lv.as_i64()?.unwrap_or(0);
             let b = rv.as_i64()?.unwrap_or(0);
@@ -619,6 +632,11 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
             Ok(Value::Bool(keys.iter().all(|k| jsonb_has_key(&lj, k))))
         }
         BinaryOp::VecL2 | BinaryOp::VecCosine | BinaryOp::VecIp => {
+            if let (BinaryOp::VecL2, Value::Text(a), Value::Text(b)) = (op, &lv, &rv)
+                && let Some(distance) = crate::trgm::text_distance(a, b)
+            {
+                return Ok(distance);
+            }
             let va = match lv.cast_to(&DataType::Vector(0))? {
                 Value::Vector(v) => v,
                 _ => return Err(SqlError::invalid_value("expected vector operand")),
@@ -1841,6 +1859,10 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 if let Some(result) = tsearch::functions::call(other, &args?) {
                     return result;
                 }
+            }
+            if crate::extensions::result_type(other).is_some() {
+                let args: SqlResult<Vec<Value>> = args.iter().map(|a| eval_expr(a, env)).collect();
+                return crate::extensions::call(other, &args?);
             }
             if crate::executor::is_agg_name(other) {
                 // Aggregates are computed before anything else is, except for conditions.

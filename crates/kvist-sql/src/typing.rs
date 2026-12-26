@@ -248,6 +248,12 @@ fn extended_array(array: &T, other: Option<&T>) -> T {
     common.unwrap_or_else(|| array.clone())
 }
 
+/// Is an operator between these the one of `pg_trgm`, where numbers or vectors have one as well?
+fn is_text_operator(l: Option<&T>, r: Option<&T>) -> bool {
+    let is_text = |t: Option<&T>| t == Some(&T::Text);
+    (is_text(l) && (r.is_none() || is_text(r))) || (l.is_none() && is_text(r))
+}
+
 fn binary(op: BinaryOp, l: Option<&T>, r: Option<&T>) -> Option<T> {
     use BinaryOp::*;
     let or_text = |t: Option<&T>| t.cloned().unwrap_or(T::Text);
@@ -255,6 +261,7 @@ fn binary(op: BinaryOp, l: Option<&T>, r: Option<&T>) -> Option<T> {
         return Some(t);
     }
     match op {
+        Mod if is_text_operator(l, r) => Some(T::Bool),
         Add | Sub | Mul | Div | Mod | BitAnd | BitOr => arithmetic(op, l, r),
         Concat => Some(match (l, r) {
             (Some(a @ T::Array(_)), t) | (t, Some(a @ T::Array(_))) => extended_array(a, t),
@@ -264,6 +271,7 @@ fn binary(op: BinaryOp, l: Option<&T>, r: Option<&T>) -> Option<T> {
         }),
         JsonGet | JsonPath => Some(T::Jsonb),
         JsonGetText | JsonPathText => Some(T::Text),
+        VecL2 if is_text_operator(l, r) => Some(T::Float4),
         VecL2 | VecCosine | VecIp => Some(T::Float8),
         _ => Some(T::Bool),
     }
@@ -454,7 +462,7 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "set_config"
         | "format_type"
         | "quote_ident" => T::Text,
-        _ => return result_type(name),
+        _ => return result_type(name).or_else(|| crate::extensions::result_type(name)),
     })
 }
 
@@ -481,7 +489,11 @@ fn type_of(expr: &Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> Option<T> {
             [name] => env.column(None, name),
             [] => None,
         },
-        Expr::Binary { op, .. } => binary(*op, kids[0].as_ref(), kids[1].as_ref()),
+        Expr::Binary { left, op, right } => match op {
+            BinaryOp::Mod if is_text_literal(left) && is_text_literal(right) => Some(T::Bool),
+            BinaryOp::VecL2 if are_compared_texts(left, right) => Some(T::Float4),
+            _ => binary(*op, kids[0].as_ref(), kids[1].as_ref()),
+        },
         Expr::Unary {
             op: UnaryOp::Not, ..
         } => Some(T::Bool),
@@ -592,6 +604,11 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                 (Mul | Div, Some(T::Interval)) => Some(T::Float8),
                 (Concat, Some(t @ (T::Array(_) | T::Jsonb | T::Bytea))) => Some(t),
                 (Concat | Like | ILike, _) => Some(T::Text),
+                (
+                    Similar | WordSimilar | HasSimilarWord | StrictWordSimilar
+                    | HasStrictSimilarWord,
+                    _,
+                ) => Some(T::Text),
                 (RegexMatch | RegexIMatch | RegexNotMatch | RegexNotIMatch, _) => Some(T::Text),
                 (TsMatch, Some(T::TsVector)) => Some(T::TsQuery),
                 (TsMatch, Some(T::TsQuery)) => Some(T::TsVector),
@@ -655,6 +672,12 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                     let numbers = args.iter().skip(if name == "split_part" { 2 } else { 1 });
                     numbers.for_each(|e| expect_type(e, Some(T::Int4), env));
                 }
+                "gen_random_bytes" => {
+                    args.iter().for_each(|e| expect_type(e, Some(T::Int4), env));
+                }
+                "set_limit" => args
+                    .iter()
+                    .for_each(|e| expect_type(e, Some(T::Float4), env)),
                 _ => {}
             }
         }
@@ -692,6 +715,9 @@ fn takes_left(op: BinaryOp, l: &T) -> bool {
         ArrayOverlap if *l == T::TsQuery => true,
         JsonContains | ContainedBy | ArrayOverlap => matches!(l, T::Jsonb | T::Array(_)),
         TsMatch => matches!(l, T::TsVector | T::TsQuery | T::Text),
+        Similar | WordSimilar | HasSimilarWord | StrictWordSimilar | HasStrictSimilarWord => {
+            *l == T::Text
+        }
         _ => true,
     }
 }
@@ -700,7 +726,18 @@ fn takes_left(op: BinaryOp, l: &T) -> bool {
 fn is_operator(op: BinaryOp, l: &T, r: &T) -> bool {
     use BinaryOp::*;
     match op {
-        And | Or | BitAnd | BitOr | VecL2 | VecCosine | VecIp => true,
+        // `text` has its own `<->`, but only with another text.
+        VecL2 => match (l, r) {
+            (T::Text, t) | (t, T::Text) => {
+                matches!(t, T::Text | T::Vector(_) | T::Array(_) | T::TsQuery)
+            }
+            _ => true,
+        },
+        And | Or | BitAnd | BitOr | VecCosine | VecIp => true,
+        Similar | WordSimilar | HasSimilarWord | StrictWordSimilar | HasStrictSimilarWord => {
+            (l, r) == (&T::Text, &T::Text)
+        }
+        Mod if (l, r) == (&T::Text, &T::Text) => true,
         Add | Sub | Mul | Div | Mod => {
             matches!((l, r), (T::Vector(_), _) | (_, T::Vector(_)))
                 || arithmetic(op, Some(l), Some(r)).is_some()
@@ -731,6 +768,16 @@ fn is_operator(op: BinaryOp, l: &T, r: &T) -> bool {
 
 fn is_text_literal(expr: &Expr) -> bool {
     matches!(expr, Expr::Literal(Value::Text(_)))
+}
+
+/// Is `<->` between these strings the one for texts, and not for vectors?
+fn are_compared_texts(left: &Expr, right: &Expr) -> bool {
+    match (left, right) {
+        (Expr::Literal(Value::Text(l)), Expr::Literal(Value::Text(r))) => {
+            crate::trgm::text_distance(l, r).is_some()
+        }
+        _ => false,
+    }
 }
 
 fn is_comparison(op: BinaryOp) -> bool {
@@ -1101,10 +1148,33 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
             literal_to(right, &kids[0])?;
         }
         Expr::Binary { left, op, right }
+            if *op == BinaryOp::Mod
+                && (is_text_operator(kids[0].as_ref(), kids[1].as_ref())
+                    || is_text_literal(left) && is_text_literal(right)) =>
+        {
+            *op = BinaryOp::Similar;
+        }
+        Expr::Binary { left, op, right }
             if is_arithmetic(*op) && kids.iter().flatten().all(is_number) =>
         {
             literal_to(left, &kids[1])?;
             literal_to(right, &kids[0])?;
+        }
+        Expr::Binary { left, op, right }
+            if *op == BinaryOp::VecL2
+                && (is_text_operator(kids[0].as_ref(), kids[1].as_ref())
+                    || are_compared_texts(left, right)) =>
+        {
+            let take = |e: &mut Box<Expr>| std::mem::replace(&mut **e, Expr::Default);
+            let args = vec![take(left), take(right)];
+            *expr = Expr::Function {
+                name: "similarity_dist".into(),
+                args,
+                distinct: false,
+                over: None,
+                filter: None,
+                order_by: Vec::new(),
+            };
         }
         Expr::Binary {
             left,

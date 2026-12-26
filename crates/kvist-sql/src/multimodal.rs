@@ -22,6 +22,7 @@ use crate::ast::BinaryOp;
 use crate::catalog::{KvView, PREFIX_FTS, split_db_namespace};
 use crate::error::{SqlError, SqlResult};
 use crate::format::{cmp_jsonb, whole_number};
+use crate::trgm::{self, Trigram};
 use crate::tsearch::{self, TsQuery, TsVector};
 use crate::types::Value;
 
@@ -342,6 +343,87 @@ fn tsquery_candidates<V: KvView + ?Sized>(
                 }
             }
             Ok(Some(found))
+        }
+    }
+}
+
+/// What rows need to have in a trigram index to match a condition.
+pub enum TrigramSearch {
+    All(Vec<Trigram>),
+    /// At least this many of them, and more than none.
+    Some(Vec<Trigram>, usize),
+}
+
+/// Comes before the row key for a trigram of the column or expression at `position`. No word and
+/// no JSON token starts with this byte, so a GIN index can hold all of them.
+fn trigram_prefix(table_id: u32, index_id: u32, position: u8, trigram: Trigram) -> Vec<u8> {
+    let mut k = gin_index_prefix(table_id, index_id);
+    k.extend_from_slice(&[0xff, position]);
+    k.extend_from_slice(&trigram);
+    k
+}
+
+/// The index entries for the trigrams of a text.
+pub fn trigram_keys(
+    table_id: u32,
+    index_id: u32,
+    position: u8,
+    row_key: &[u8],
+    text: &str,
+) -> impl Iterator<Item = Vec<u8>> {
+    trgm::trigrams(text).into_iter().map(move |t| {
+        let mut k = trigram_prefix(table_id, index_id, position, t);
+        k.extend_from_slice(row_key);
+        k
+    })
+}
+
+/// Keys of all rows that may match, in order. They must be checked again.
+pub fn gin_search_trigrams<V: KvView + ?Sized>(
+    view: &V,
+    table_id: u32,
+    index_id: u32,
+    position: u8,
+    search: &TrigramSearch,
+) -> SqlResult<Vec<Vec<u8>>> {
+    /// Reading the rows is then cheaper than looking up more trigrams.
+    const FEW_ROWS: usize = 16;
+
+    let rows_with = |t: Trigram| -> SqlResult<Vec<Vec<u8>>> {
+        let prefix = trigram_prefix(table_id, index_id, position, t);
+        let entries = view.kv_scan_prefix(&prefix)?;
+        Ok((entries.iter())
+            .map(|(k, _)| k[prefix.len()..].to_vec())
+            .collect())
+    };
+    match search {
+        TrigramSearch::All(trigrams) => {
+            let mut found: Option<Vec<Vec<u8>>> = None;
+            for t in trigrams {
+                if found.as_ref().is_some_and(|f| f.len() <= FEW_ROWS) {
+                    break;
+                }
+                let rows = rows_with(*t)?;
+                found = Some(match found {
+                    None => rows,
+                    // Both are sorted.
+                    Some(mut found) => {
+                        found.retain(|k| rows.binary_search(k).is_ok());
+                        found
+                    }
+                });
+            }
+            Ok(found.unwrap_or_default())
+        }
+        TrigramSearch::Some(trigrams, needed) => {
+            let mut counts: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+            for t in trigrams {
+                for row in rows_with(*t)? {
+                    *counts.entry(row).or_default() += 1;
+                }
+            }
+            counts.retain(|_, n| *n >= *needed);
+            Ok(counts.into_keys().collect())
         }
     }
 }

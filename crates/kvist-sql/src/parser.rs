@@ -1,4 +1,5 @@
 use crate::ast::*;
+use crate::catalog::is_trigram_class;
 use crate::error::{SqlError, SqlResult};
 use crate::executor::{
     contains_aggregate, contains_window, for_each_child, for_each_child_mut, for_each_column,
@@ -1199,11 +1200,17 @@ impl Parser {
             self.expect_kw("ON")?;
             let (schema, table) = self.parse_object_name()?;
             let mut method = IndexMethod::BTree;
+            let mut access_method = None;
             if self.eat_kw("USING") {
                 let m = self.parse_ident()?;
                 method = match m.as_str() {
                     "btree" => IndexMethod::BTree,
                     "gin" => IndexMethod::Gin,
+                    // The same inverted index. The keys decide below if it can stand in for these.
+                    "gist" | "rum" => {
+                        access_method = Some(m.clone());
+                        IndexMethod::Gin
+                    }
                     "bm25" | "fts" => IndexMethod::Bm25,
                     "hnsw" | "ivfflat" | "vector" => IndexMethod::Hnsw,
                     other => {
@@ -1218,6 +1225,7 @@ impl Parser {
             let mut expressions = Vec::new();
             let mut has_non_col_expr = false;
             let mut metric = VectorMetric::default();
+            let mut operator_classes = Vec::new();
             loop {
                 let expr = self.parse_expr()?;
                 match &expr {
@@ -1228,14 +1236,44 @@ impl Parser {
                 }
                 expressions.push(expr);
                 // Consume optional ASC/DESC/NULLS FIRST|LAST/COLLATE/opclass
+                let mut class = String::new();
                 while !matches!(self.peek(), Token::Comma | Token::RParen | Token::Eof) {
-                    if let Token::Ident(class) = self.next()
-                        && method == IndexMethod::Hnsw
-                        && class.to_ascii_lowercase().ends_with("_ops")
-                    {
-                        metric = VectorMetric::from_operator_class(&class)?;
+                    match self.next() {
+                        Token::Ident(word) if word.to_ascii_lowercase().ends_with("_ops") => {
+                            class = word.to_ascii_lowercase();
+                        }
+                        Token::QuotedIdent(word) if word.ends_with("_ops") => class = word,
+                        // Options of the class, like `gist_trgm_ops (siglen = 32)`.
+                        Token::LParen => {
+                            while !self.eat(&Token::RParen) && !self.at_eof() {
+                                self.next();
+                            }
+                        }
+                        _ => {}
                     }
                 }
+                if method == IndexMethod::Hnsw && !class.is_empty() {
+                    metric = VectorMetric::from_operator_class(&class)?;
+                }
+                let method_name = match (&access_method, method) {
+                    (Some(name), _) => name,
+                    (None, IndexMethod::Gin) => "gin",
+                    (None, _) => "btree",
+                };
+                if is_trigram_class(&class) && class != format!("{method_name}_trgm_ops") {
+                    return Err(SqlError::Pg {
+                        code: "42704",
+                        message: format!(
+                            "operator class \"{class}\" does not exist for access method \"{method_name}\""
+                        ),
+                    });
+                }
+                if method_name == "gist" && class != "gist_trgm_ops" {
+                    return Err(SqlError::feature_not_supported(
+                        "gist indexes are only supported with gist_trgm_ops",
+                    ));
+                }
+                operator_classes.push(class);
                 if !self.eat(&Token::Comma) {
                     break;
                 }
@@ -1245,6 +1283,9 @@ impl Parser {
                 expressions.clear();
             } else {
                 columns.clear();
+            }
+            if method != IndexMethod::Gin || operator_classes.iter().all(String::is_empty) {
+                operator_classes.clear();
             }
             // Consume optional INCLUDE (...) or WITH (...) parameters
             while self.eat_kw("INCLUDE") || self.eat_kw("WITH") {
@@ -1278,6 +1319,8 @@ impl Parser {
                 if_not_exists,
                 method,
                 metric,
+                access_method,
+                operator_classes,
             }));
         }
         if self.eat_kw("TEMP") || self.eat_kw("TEMPORARY") {
@@ -1296,6 +1339,9 @@ impl Parser {
                 name,
                 if_not_exists,
             });
+        }
+        if self.eat_kw("EXTENSION") {
+            return self.parse_create_extension();
         }
         if self.eat_kw("SEQUENCE") {
             let if_not_exists = self.parse_if_not_exists()?;
@@ -1391,6 +1437,45 @@ impl Parser {
             columns,
             table_constraints,
         }))
+    }
+
+    /// The rest of `CREATE EXTENSION`. A list of names is a shorthand that PostgreSQL lacks.
+    fn parse_create_extension(&mut self) -> SqlResult<Statement> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let mut names = vec![self.parse_ident()?];
+        while self.eat(&Token::Comma) {
+            names.push(self.parse_ident()?);
+        }
+        let _ = self.eat_kw("WITH");
+        let (mut schema, mut version, mut cascade) = (None, None, None);
+        while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
+            if self.eat_kw("SCHEMA") {
+                set_once(&mut schema, self.parse_ident()?)?;
+            } else if self.eat_kw("VERSION") {
+                let value = match self.next() {
+                    Token::StringLit(s) | Token::Ident(s) | Token::QuotedIdent(s) => s,
+                    other => {
+                        return Err(SqlError::syntax(format!(
+                            "expected the version of an extension, found {other:?}"
+                        )));
+                    }
+                };
+                set_once(&mut version, value)?;
+            } else if self.eat_kw("CASCADE") {
+                set_once(&mut cascade, ())?;
+            } else {
+                return Err(SqlError::syntax(format!(
+                    "unexpected {:?} in CREATE EXTENSION",
+                    self.peek()
+                )));
+            }
+        }
+        Ok(Statement::CreateExtensions {
+            names,
+            if_not_exists,
+            schema,
+            version,
+        })
     }
 
     fn parse_table_constraint(&mut self) -> SqlResult<TableConstraint> {
@@ -1891,6 +1976,20 @@ impl Parser {
             let _ = self.eat_kw("RESTRICT");
             return Ok(Statement::DropSchema {
                 name,
+                if_exists,
+                cascade,
+            });
+        }
+        if self.eat_kw("EXTENSION") {
+            let if_exists = self.parse_if_exists()?;
+            let mut names = vec![self.parse_ident()?];
+            while self.eat(&Token::Comma) {
+                names.push(self.parse_ident()?);
+            }
+            let cascade = self.eat_kw("CASCADE");
+            let _ = !cascade && self.eat_kw("RESTRICT");
+            return Ok(Statement::DropExtensions {
+                names,
                 if_exists,
                 cascade,
             });
@@ -3912,6 +4011,11 @@ impl Parser {
             Token::Star => BinaryOp::Mul,
             Token::Slash => BinaryOp::Div,
             Token::AtAt => BinaryOp::TsMatch,
+            Token::Percent => BinaryOp::Mod,
+            Token::Similar => BinaryOp::WordSimilar,
+            Token::SimilarBy => BinaryOp::HasSimilarWord,
+            Token::StrictSimilar => BinaryOp::StrictWordSimilar,
+            Token::StrictSimilarBy => BinaryOp::HasStrictSimilarWord,
             Token::VecL2 => BinaryOp::VecL2,
             Token::VecCosine => BinaryOp::VecCosine,
             Token::VecIp => BinaryOp::VecIp,
@@ -3976,6 +4080,10 @@ impl Parser {
             Token::VecCosine => Some((BinaryOp::VecCosine, 40, 41)),
             Token::VecIp => Some((BinaryOp::VecIp, 40, 41)),
             Token::AtAt => Some((BinaryOp::TsMatch, 40, 41)),
+            Token::Similar => Some((BinaryOp::WordSimilar, 40, 41)),
+            Token::SimilarBy => Some((BinaryOp::HasSimilarWord, 40, 41)),
+            Token::StrictSimilar => Some((BinaryOp::StrictWordSimilar, 40, 41)),
+            Token::StrictSimilarBy => Some((BinaryOp::HasStrictSimilarWord, 40, 41)),
             Token::Plus => Some((BinaryOp::Add, 50, 51)),
             Token::Minus => Some((BinaryOp::Sub, 50, 51)),
             Token::Star => Some((BinaryOp::Mul, 60, 61)),

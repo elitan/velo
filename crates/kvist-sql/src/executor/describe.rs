@@ -1029,13 +1029,14 @@ impl Session {
         first.map_or(Ok(()), Err)
     }
 
-    /// Check an expression that becomes part of a table, before rows need it.
+    /// Check an expression that becomes part of a table, before rows need it. Returns the type of
+    /// an index expression.
     pub(super) fn check_table_expr(
         &self,
         expr: &Expr,
         place: TableExpr<'_>,
         schema: &TableSchema,
-    ) -> SqlResult<()> {
+    ) -> SqlResult<Option<DataType>> {
         let what = match place {
             TableExpr::Check => "check constraints",
             TableExpr::Default(_) => "DEFAULT expressions",
@@ -1079,10 +1080,11 @@ impl Session {
             });
         }
         let mut expr = expr.clone();
+        let mut ty = None;
         match place {
             TableExpr::Check => resolve_condition(&mut expr, &env, "CHECK"),
             TableExpr::IndexPredicate => resolve_condition(&mut expr, &env, "WHERE"),
-            TableExpr::Index => resolve(&mut expr, &env).map(drop),
+            TableExpr::Index => resolve(&mut expr, &env).map(|t| ty = t),
             TableExpr::Default(col) | TableExpr::Generated(col) => {
                 resolve_assigned(&mut expr, &env, &col.data_type, &col.name).map_err(|e| {
                     if e.sqlstate() != "42804" {
@@ -1097,7 +1099,21 @@ impl Session {
                     .with_hint("You will need to rewrite or cast the expression.")
                 })
             }
+        }?;
+        // Only now `%` between texts differs from the one between numbers.
+        let message = match place {
+            TableExpr::Generated(_) => "generation expression is not immutable",
+            TableExpr::Index => "functions in index expression must be marked IMMUTABLE",
+            TableExpr::IndexPredicate => "functions in index predicate must be marked IMMUTABLE",
+            TableExpr::Check | TableExpr::Default(_) => return Ok(ty),
+        };
+        if crate::trgm::uses_limits(&expr) {
+            return Err(SqlError::Pg {
+                code: "42P17",
+                message: message.into(),
+            });
         }
+        Ok(ty)
     }
 
     /// Call `f` with the types of the columns `names`.
