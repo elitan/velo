@@ -18,7 +18,7 @@ use kvist_sql::catalog::{
     TableNameLookup, encode_row_key_i64_stack,
 };
 use kvist_sql::copy::write_record;
-use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single};
+use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single, encode_value};
 use kvist_sql::{
     ChannelAction, ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate, QueryResult,
     SESSION_TERMINATED, Session, SqlError, SqlResult, TableSchema, Value, parse_one,
@@ -873,28 +873,22 @@ impl KeylessInsertPlan {
         row.extend_from_slice(&(self.cols.len() as u16).to_le_bytes());
         let now = session.now_us();
         for col in &self.cols {
-            let (tag, val) = match col {
+            let val = match col {
                 InsertCol::Int {
                     arg,
                     nullable,
                     data_type,
                 } => match arg.get(Some(portal)) {
-                    Some(v) if check_int_range(v, data_type).is_ok() => (2, v),
-                    None if *nullable && arg.is_null(portal) => {
-                        row.push(0);
-                        continue;
-                    }
+                    Some(v) if check_int_range(v, data_type).is_ok() => Value::Int64(v),
+                    None if *nullable && arg.is_null(portal) => Value::Null,
                     // The general executor has the right error for this.
                     _ => return Ok(None),
                 },
-                InsertCol::Now { zoned } => (if *zoned { 7 } else { 14 }, now),
-                InsertCol::Null => {
-                    row.push(0);
-                    continue;
-                }
+                InsertCol::Now { zoned: true } => Value::Timestamp(now),
+                InsertCol::Now { zoned: false } => Value::LocalTimestamp(now),
+                InsertCol::Null => Value::Null,
             };
-            row.push(tag);
-            row.extend_from_slice(&val.to_le_bytes());
+            encode_value(&val, &mut row);
         }
         let table = CompiledFor {
             catalog_key: &self.catalog_key,

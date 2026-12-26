@@ -1131,3 +1131,74 @@ async fn statements_do_not_decode_the_tables_they_do_not_use() {
         }
     }
 }
+
+/// The rows of `t`, as they are stored.
+fn stored_rows(store: &KvistStore) -> Vec<Vec<u8>> {
+    let view = store.read_branch("main").unwrap();
+    let rows = view.scan_prefix(&[kvist_sql::catalog::PREFIX_ROW]).unwrap();
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+/// Prepared inserts into a table without a key write their rows without the executor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_inserts_store_the_same_bytes_as_other_inserts() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    let create = "CREATE TABLE t (local TIMESTAMP, zoned TIMESTAMPTZ, a INT2, b INT4, c INT8,
+                                  no_param INT, no_time TIMESTAMP, omitted TEXT, last INT)";
+    assert_eq!(c.query(create).await.0, None);
+    let insert = |b: &str, no_param: &str| {
+        format!(
+            "INSERT INTO t (local, zoned, a, b, c, no_param, no_time, last)
+             VALUES (now(), now(), 7, {b}, 9000000000, {no_param}, NULL, 9)"
+        )
+    };
+    let prepared = insert("$1", "$2");
+    c.send(b'P', format!("s\0{prepared}\0\0\0").as_bytes())
+        .await;
+    c.send(b'S', b"").await;
+    assert_eq!(c.ready().await.0, None);
+
+    // `now()` is the same in the whole transaction.
+    assert_eq!(c.query("BEGIN").await.0, None);
+    let params = b"\0\x02\0\0\0\x02-8\xff\xff\xff\xff";
+    c.send(b'B', &[b"\0s\0\0\0", &params[..], b"\0\0"].concat())
+        .await;
+    c.send(b'E', b"\0\0\0\0\0").await;
+    c.send(b'S', b"").await;
+    assert_eq!(c.ready().await, (None, b'T'));
+    assert_eq!(c.query(&insert("-8", "NULL")).await.0, None);
+    assert_eq!(c.query("COMMIT").await.0, None);
+
+    let rows = stored_rows(&srv.store);
+    let [fast, other] = &rows[..] else {
+        panic!("{rows:?}");
+    };
+    let us = &other[3..11];
+    let int = |n: i64| [&[2][..], &n.to_le_bytes()].concat();
+    let expected = [
+        &[9, 0][..],
+        &[16],
+        us,
+        &[7],
+        us,
+        &int(7),
+        &int(-8),
+        &int(9_000_000_000),
+        &[0, 0, 0],
+        &int(9),
+    ]
+    .concat();
+    assert_eq!(*other, expected);
+    assert_eq!(*fast, expected);
+
+    c.send(b'Q', b"SELECT * FROM t\0").await;
+    let msgs = c.until(b'Z').await;
+    let rows: Vec<_> = msgs.iter().filter(|m| m.0 == b'D').collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], rows[1]);
+    c.send(b'Q', b"SELECT 1 FROM t WHERE local = zoned::timestamp\0")
+        .await;
+    let msgs = c.until(b'Z').await;
+    assert_eq!(msgs.iter().filter(|m| m.0 == b'D').count(), 2);
+}
