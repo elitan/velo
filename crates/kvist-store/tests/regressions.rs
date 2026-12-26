@@ -1137,3 +1137,88 @@ fn catalog_versions_change_only_on_the_branch_that_changed() {
     let after = versions(&open(&data, &wal));
     assert!(after.iter().all(|v| *v != 0 && !seen.contains(v)));
 }
+
+#[test]
+fn a_shortened_scan_reads_part_of_a_value_and_survives_vacuum() {
+    let store = KvistStore::open_with_io(
+        Arc::new(SimIo::new()),
+        Arc::new(SimIo::new()),
+        Arc::new(SimClock::new(1_000)),
+        StoreConfig {
+            history_retention: Some(Duration::ZERO),
+            ..StoreConfig::default()
+        },
+    )
+    .unwrap();
+    // Around the inline limit and the size of a page.
+    let sizes = [
+        0, 10, 899, 900, 901, 4000, 4063, 4064, 4065, 8128, 8129, 50_000,
+    ];
+    let value = |round: u8, len: usize| -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8 ^ (round * 7)).collect()
+    };
+    let write = |round| {
+        let mut wb = WriteBatch::new("main");
+        for (i, len) in sizes.iter().enumerate() {
+            wb.put(format!("k{i:02}"), value(round, *len));
+        }
+        store.commit(wb).unwrap();
+        store.checkpoint().unwrap();
+    };
+    write(0);
+    let snap = store.read_branch("main").unwrap();
+    for (skip, take) in [
+        (0, 0),
+        (0, 10),
+        (5, 4059),
+        (4064, 1),
+        (4063, 2),
+        (9000, 40_000),
+    ] {
+        let expected: Vec<Vec<u8>> = (sizes.iter())
+            .map(|&len| {
+                let whole = value(0, len);
+                whole
+                    .get(skip..skip + take)
+                    .map_or(whole.clone(), <[u8]>::to_vec)
+            })
+            .collect();
+        let shorten = |v: &mut kvist_store::ValueReader<'_>| {
+            let mut out = Vec::new();
+            let ok = v.skip(skip)? && v.read(take, &mut out)?;
+            Ok(ok.then_some(out))
+        };
+        let rows = snap.range_shortened(None, None, None, &shorten).unwrap();
+        let values: Vec<Vec<u8>> = rows.into_iter().map(|(_, v)| v).collect();
+        assert_eq!(values, expected);
+        for (i, v) in expected.iter().enumerate() {
+            let got = snap.get_shortened(format!("k{i:02}").as_bytes(), &shorten);
+            assert_eq!(got.unwrap().as_ref(), Some(v));
+        }
+        let limited = snap.range_shortened(Some(b"k03"), None, Some(2), &shorten);
+        assert_eq!(limited.unwrap().len(), 2);
+    }
+
+    // Replace and vacuum every value while a scan is part of the way through one.
+    let round = std::cell::Cell::new(0);
+    let rounds = std::sync::Mutex::new(round);
+    let shorten = |v: &mut kvist_store::ValueReader<'_>| {
+        let mut out = Vec::new();
+        if !v.read(100, &mut out)? {
+            return Ok(None);
+        }
+        let round = rounds.lock().unwrap();
+        round.set(round.get() + 1);
+        write(round.get());
+        store.vacuum().unwrap();
+        write(round.get());
+        while let Some([b]) = v.array()? {
+            out.push(b);
+        }
+        Ok(Some(out))
+    };
+    let rows = snap.range_shortened(None, None, None, &shorten).unwrap();
+    for ((_, v), len) in rows.iter().zip(sizes) {
+        assert_eq!(*v, value(0, len));
+    }
+}

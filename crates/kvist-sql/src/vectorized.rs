@@ -299,7 +299,7 @@ const ARRAY: u16 = 1 << 4;
 /// The type as a bit, with those of the items for an array. Types with the same keys share a bit.
 fn kinds(v: &Value) -> u16 {
     match v {
-        Value::Null => 0,
+        Value::Null | Value::NotLoaded => 0,
         Value::Int64(_) => INT,
         Value::Numeric(_) => NUMERIC,
         Value::Float64(_) => FLOAT,
@@ -330,9 +330,17 @@ impl JoinKeys {
     }
 
     /// Keys for column `l` of `left` and column `r` of `right`.
-    pub fn for_columns(left: &[Vec<Value>], l: usize, right: &[Vec<Value>], r: usize) -> Self {
-        let left = left.iter().fold(0, |all, row| all | kinds(&row[l]));
-        let right = right.iter().fold(0, |all, row| all | kinds(&row[r]));
+    /// Fails if one of them was left out when the rows were read.
+    pub fn for_columns(
+        left: &[Vec<Value>],
+        l: usize,
+        right: &[Vec<Value>],
+        r: usize,
+    ) -> SqlResult<Self> {
+        let all_kinds = |rows: &[Vec<Value>], column: usize| -> SqlResult<u16> {
+            (rows.iter()).try_fold(0, |all, row| Ok(all | kinds(row[column].loaded()?)))
+        };
+        let (left, right) = (all_kinds(left, l)?, all_kinds(right, r)?);
         let all = left | right;
         let (left_items, right_items) = (left & !ARRAY, right & !ARRAY);
         let are_numbers = (left_items | right_items) & !(INT | NUMERIC | FLOAT) == 0;
@@ -349,12 +357,12 @@ impl JoinKeys {
         // have both floats and numerics.
         let mixes_floats =
             are_numbers && all & FLOAT != 0 && left_items != FLOAT && right_items != FLOAT;
-        Self {
+        Ok(Self {
             as_float: all & FLOAT != 0,
             same_key: !has_keys,
             exact: has_keys && !mixes_floats,
             ints: all & !INT == 0,
-        }
+        })
     }
 
     /// Is `left = right`, for two values with the same key?

@@ -597,7 +597,7 @@ mod tests {
         for (lt, left) in &columns {
             for (rt, right) in columns.iter().filter(|(rt, _)| comparable(lt, rt)) {
                 pairs += 1;
-                let keys = JoinKeys::for_columns(left, 0, right, 0);
+                let keys = JoinKeys::for_columns(left, 0, right, 0).unwrap();
                 let mut want = Vec::new();
                 for (l, r) in left.iter().flat_map(|l| right.iter().map(move |r| (l, r))) {
                     if l[0].cmp_sql(&r[0]) == Some(std::cmp::Ordering::Equal) {

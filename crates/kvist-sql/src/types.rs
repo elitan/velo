@@ -2,9 +2,11 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use chrono::NaiveDate;
+use kvist_store::ValueReader;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::columns::RowFilter;
 use crate::error::{SqlError, SqlResult};
 use crate::format;
 use crate::interval::PgInterval;
@@ -206,16 +208,28 @@ pub enum Value {
     TsVector(TsVector),
     TsQuery(Box<TsQuery>),
     Array(Vec<Value>),
+    /// A column that the statement does not use, so it was not read. Using it anyway is a bug, and
+    /// never gives a wrong result: see [`Value::loaded`].
+    NotLoaded,
 }
 
 impl Value {
+    /// Fails if this column was left out when its row was read.
+    #[inline]
+    pub fn loaded(&self) -> SqlResult<&Self> {
+        match self {
+            Self::NotLoaded => Err(SqlError::ColumnNotRead),
+            v => Ok(v),
+        }
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }
 
     pub fn data_type(&self) -> DataType {
         match self {
-            Self::Null => DataType::Text,
+            Self::Null | Self::NotLoaded => DataType::Text,
             Self::Bool(_) => DataType::Bool,
             Self::Int64(_) => DataType::Int8,
             Self::Float64(_) => DataType::Float8,
@@ -578,6 +592,8 @@ impl Value {
     pub fn to_pg_text(&self) -> String {
         match self {
             Self::Null => String::new(),
+            // Rows are checked with `loaded` where their values leave the scan.
+            Self::NotLoaded => unreachable!("a column was used but not read"),
             Self::Bool(b) => if *b { "t" } else { "f" }.into(),
             Self::Int64(i) => i.to_string(),
             Self::Float64(f) => format::float8_text(*f),
@@ -924,6 +940,213 @@ pub fn sort_key_value_len(key: &[u8]) -> Option<usize> {
     (len <= key.len()).then_some(len)
 }
 
+/// Stands for a column that was left out of a row while reading it. Never stored.
+const NOT_LOADED: u8 = 0xFF;
+
+/// In front of a row that may have [`NOT_LOADED`] columns. No stored row starts like this, so a
+/// damaged one is still an error.
+const SHORTENED: [u8; 2] = [0xFF; 2];
+
+/// The row without the mark of [`Columns::shorten`], and whether it had one.
+#[inline]
+pub(crate) fn split_shortened(row: &[u8]) -> (&[u8], bool) {
+    match row.strip_prefix(&SHORTENED) {
+        Some(row) => (row, true),
+        None => (row, false),
+    }
+}
+
+/// Move past a column that was left out, if the row was shortened and there is one at `pos`.
+#[inline]
+fn skip_not_loaded(src: &[u8], pos: &mut usize, is_shortened: bool) -> bool {
+    let found = is_shortened && src.get(*pos) == Some(&NOT_LOADED);
+    *pos += usize::from(found);
+    found
+}
+
+/// The columns of a table that a statement uses. Reading a row stops after the last one, so a large
+/// value behind it costs nothing.
+#[derive(Debug)]
+pub struct Columns {
+    pub(crate) wanted: Vec<bool>,
+    /// One past the last wanted column.
+    pub(crate) end: usize,
+    filter: Option<Box<RowFilter>>,
+}
+
+impl Columns {
+    pub fn new(wanted: Vec<bool>) -> Self {
+        let end = wanted.iter().rposition(|&w| w).map_or(0, |i| i + 1);
+        Self {
+            wanted,
+            end,
+            filter: None,
+        }
+    }
+
+    /// Large rows that `filter` rejects may only have the columns that it uses.
+    pub(crate) fn with_filter(mut self, filter: RowFilter) -> Self {
+        let is_more = |(i, &wanted): (usize, &bool)| wanted && !filter.columns().wanted[i];
+        if self.wanted.iter().enumerate().any(is_more) {
+            self.filter = Some(Box::new(filter));
+        }
+        self
+    }
+
+    /// Copy a stored row, with [`Value::NotLoaded`] in the place of the columns that are not wanted.
+    /// `None` if all of the row is needed, or if it is corrupt: decoding all of it reports that.
+    pub fn shorten(&self, row: &mut ValueReader<'_>) -> kvist_store::Result<Option<Vec<u8>>> {
+        if let Some(filter) = self
+            .filter
+            .as_ref()
+            .filter(|f| row.is_large() && f.is_useful())
+        {
+            if let Some(short) = filter.columns().shorten(row)?
+                && filter.rejects(&short)
+            {
+                return Ok(Some(short));
+            }
+            row.rewind();
+        }
+        if !self.wanted.contains(&false) {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(64);
+        out.extend_from_slice(&SHORTENED);
+        if self.end == 0 && row.is_large() {
+            // Not even the first page is needed.
+            out.extend_from_slice(&(self.wanted.len() as u16).to_le_bytes());
+            out.resize(out.len() + self.wanted.len(), NOT_LOADED);
+            return Ok(Some(out));
+        }
+        let Some(count) = row.array::<2>()? else {
+            return Ok(None);
+        };
+        out.extend_from_slice(&count);
+        // Merges of older versions could leave out the last columns.
+        let count = u16::from_le_bytes(count) as usize;
+        if count > self.wanted.len() {
+            return Ok(None);
+        }
+        for run in self.wanted[..count.min(self.end)].chunk_by(|a, b| a == b) {
+            let wanted = run[0];
+            if !copy_values(row, run.len(), wanted.then_some(&mut out))? {
+                return Ok(None);
+            }
+            if !wanted {
+                out.resize(out.len() + run.len(), NOT_LOADED);
+            }
+        }
+        let rest = count.saturating_sub(self.end);
+        out.resize(out.len() + rest, NOT_LOADED);
+        Ok(Some(out))
+    }
+}
+
+/// What comes after the tag of a stored value.
+enum Size {
+    Fixed(usize),
+    /// A count, and this many bytes for each.
+    Counted(usize),
+    /// A count, and as many values.
+    Items,
+}
+
+#[inline]
+fn size_of_value(tag: u8) -> Option<Size> {
+    Some(match tag {
+        0 => Size::Fixed(0),
+        1 => Size::Fixed(1),
+        2 | 3 | 7 | 16 => Size::Fixed(8),
+        6 | 13 => Size::Fixed(16),
+        8 => Size::Fixed(4),
+        4 | 5 | 9 | 12 | 14 | 15 => Size::Counted(1),
+        10 => Size::Counted(4),
+        11 => Size::Items,
+        _ => return None,
+    })
+}
+
+/// Where the value at `pos` ends. `None` if that is not in `page`, or for an array.
+#[inline]
+fn end_of_value(page: &[u8], pos: usize) -> Option<usize> {
+    let start = pos + 1;
+    let end = match size_of_value(*page.get(pos)?)? {
+        Size::Fixed(len) => start + len,
+        Size::Counted(bytes) => {
+            let count = u32::from_le_bytes(*page.get(start..)?.first_chunk()?);
+            start + 4 + count as usize * bytes
+        }
+        Size::Items => return None,
+    };
+    (end <= page.len()).then_some(end)
+}
+
+/// Move past `n` encoded values, and append them to `keep`. `false` if one is corrupt.
+fn copy_values(
+    src: &mut ValueReader<'_>,
+    mut n: usize,
+    mut keep: Option<&mut Vec<u8>>,
+) -> kvist_store::Result<bool> {
+    while n > 0 {
+        // Those that end in this page are copied at once.
+        let page = src.buffered();
+        let mut end = 0;
+        while n > 0
+            && let Some(next) = end_of_value(page, end)
+        {
+            end = next;
+            n -= 1;
+        }
+        if let Some(out) = &mut keep {
+            out.extend_from_slice(&page[..end]);
+        }
+        src.skip(end)?;
+        if n > 0 {
+            if !copy_split_value(src, keep.as_deref_mut())? {
+                return Ok(false);
+            }
+            n -= 1;
+        }
+    }
+    Ok(true)
+}
+
+/// Like [`copy_values`], for one value that may go on in the next pages, or an array.
+fn copy_split_value(
+    src: &mut ValueReader<'_>,
+    mut keep: Option<&mut Vec<u8>>,
+) -> kvist_store::Result<bool> {
+    let Some([tag]) = src.array()? else {
+        return Ok(false);
+    };
+    if let Some(out) = &mut keep {
+        out.push(tag);
+    }
+    let Some(size) = size_of_value(tag) else {
+        return Ok(false);
+    };
+    let len = if let Size::Fixed(len) = size {
+        len
+    } else {
+        let Some(count) = src.array::<4>()? else {
+            return Ok(false);
+        };
+        if let Some(out) = &mut keep {
+            out.extend_from_slice(&count);
+        }
+        let count = u32::from_le_bytes(count) as usize;
+        match size {
+            Size::Counted(bytes) => count * bytes,
+            _ => return copy_values(src, count, keep),
+        }
+    };
+    match keep {
+        Some(out) => src.read(len, out),
+        None => src.skip(len),
+    }
+}
+
 /// Fast binary row encoding stored as the B+Tree leaf value.
 pub fn encode_row(values: &[Value]) -> Vec<u8> {
     let mut out = Vec::with_capacity(values.len() * 12);
@@ -935,6 +1158,7 @@ pub fn encode_row(values: &[Value]) -> Vec<u8> {
 }
 
 pub fn decode_row(src: &[u8]) -> SqlResult<Vec<Value>> {
+    let (src, is_shortened) = split_shortened(src);
     if src.len() < 2 {
         return Err(SqlError::internal("corrupt row payload"));
     }
@@ -942,7 +1166,10 @@ pub fn decode_row(src: &[u8]) -> SqlResult<Vec<Value>> {
     let mut pos = 2usize;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        out.push(decode_value(src, &mut pos)?);
+        out.push(match skip_not_loaded(src, &mut pos, is_shortened) {
+            true => Value::NotLoaded,
+            false => decode_value(src, &mut pos)?,
+        });
     }
     Ok(out)
 }
@@ -956,6 +1183,7 @@ pub fn decode_row_into_mask(
     max_col: usize,
     out: &mut [Value],
 ) -> SqlResult<()> {
+    let (src, is_shortened) = split_shortened(src);
     if src.len() < 2 {
         return Err(SqlError::internal("corrupt row payload"));
     }
@@ -963,7 +1191,11 @@ pub fn decode_row_into_mask(
     let mut pos = 2usize;
     let limit = count.min(out.len()).min(max_col);
     for i in 0..limit {
-        if mask[i] {
+        if skip_not_loaded(src, &mut pos, is_shortened) {
+            if mask[i] {
+                out[i] = Value::NotLoaded;
+            }
+        } else if mask[i] {
             out[i] = decode_value(src, &mut pos)?;
         } else {
             skip_value(src, &mut pos)?;
@@ -1116,6 +1348,8 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
 pub fn encode_value(v: &Value, out: &mut Vec<u8>) {
     match v {
         Value::Null => out.push(0),
+        // Rows that are written are always read in full.
+        Value::NotLoaded => unreachable!("a column was used but not read"),
         Value::Bool(b) => {
             out.push(1);
             out.push(if *b { 1 } else { 0 });

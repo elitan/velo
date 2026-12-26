@@ -11,11 +11,11 @@ use std::time::Duration;
 use parking_lot::{Mutex, ReentrantMutex, RwLock, RwLockReadGuard};
 
 use crate::btree::{
-    BTreeCursor, DiffEntry, DiffRange, DiffStats, MergeConflict, PageAlloc, btree_bulk_put_sorted,
-    btree_collect_range_subtrees, btree_delete, btree_diff, btree_estimate_range,
-    btree_flatten_if_high, btree_for_each_range, btree_get, btree_get_with, btree_is_short_scan,
-    btree_put, btree_range_limit, btree_rough_range_size, btree_three_way_merge, btree_verify,
-    collect_reachable_pages, read_meta_blob,
+    BTreeCursor, DiffEntry, DiffRange, DiffStats, MergeConflict, PageAlloc, Shorten,
+    btree_bulk_put_sorted, btree_collect_range_subtrees, btree_delete, btree_diff,
+    btree_estimate_range, btree_flatten_if_high, btree_for_each_range, btree_get, btree_get_with,
+    btree_is_short_scan, btree_put, btree_range_limit, btree_rough_range_size,
+    btree_three_way_merge, btree_verify, collect_reachable_pages, read_meta_blob,
 };
 use crate::cache::{FxHashMap, PageCache};
 use crate::dag::{
@@ -1345,6 +1345,18 @@ impl ReadSnapshot {
             &self.shared.cache,
             self.root_page,
             key,
+            None,
+        )
+    }
+
+    /// Like [`Self::get`], for a reader that does not need the whole value.
+    pub fn get_shortened(&self, key: &[u8], shorten: &Shorten<'_>) -> Result<Option<Vec<u8>>> {
+        btree_get(
+            &*self.shared.data_io,
+            &self.shared.cache,
+            self.root_page,
+            key,
+            Some(shorten),
         )
     }
 
@@ -1360,6 +1372,7 @@ impl ReadSnapshot {
             self.root_page,
             start,
             end,
+            None,
             None,
             &mut out,
         )?;
@@ -1380,6 +1393,29 @@ impl ReadSnapshot {
             start,
             end,
             limit,
+            None,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    /// Like [`Self::range_limit`], for a reader that does not need the whole values.
+    pub fn range_shortened(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: Option<usize>,
+        shorten: &Shorten<'_>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        btree_range_limit(
+            &*self.shared.data_io,
+            &self.shared.cache,
+            self.root_page,
+            start,
+            end,
+            limit,
+            Some(shorten),
             &mut out,
         )?;
         Ok(out)
@@ -1425,6 +1461,7 @@ impl ReadSnapshot {
                 Some(prefix)
             },
             end.as_deref(),
+            None,
             &mut f,
         )?;
         Ok(())
@@ -1435,6 +1472,24 @@ impl ReadSnapshot {
     pub fn parallel_for_each_prefix<Acc, E, Init, Fold>(
         &self,
         prefix: &[u8],
+        init: Init,
+        fold: Fold,
+    ) -> std::result::Result<Vec<Acc>, std::result::Result<StoreError, E>>
+    where
+        Acc: Send,
+        E: Send,
+        Init: Fn() -> Acc + Sync,
+        Fold: Fn(&mut Acc, &[u8], &[u8]) -> std::result::Result<bool, E> + Sync,
+    {
+        self.parallel_for_each_prefix_shortened(prefix, None, init, fold)
+    }
+
+    /// Like [`Self::parallel_for_each_prefix`], for a `fold` that does not need the whole values.
+    /// Those stored in a leaf page are passed on as they are.
+    pub fn parallel_for_each_prefix_shortened<Acc, E, Init, Fold>(
+        &self,
+        prefix: &[u8],
+        shorten: Option<&Shorten<'_>>,
         init: Init,
         fold: Fold,
     ) -> std::result::Result<Vec<Acc>, std::result::Result<StoreError, E>>
@@ -1478,6 +1533,7 @@ impl ReadSnapshot {
                 root_page,
                 start,
                 end.as_deref(),
+                shorten,
                 &mut |k, v| fold(&mut acc, k, v),
             )?;
             return Ok(vec![acc]);
@@ -1503,6 +1559,7 @@ impl ReadSnapshot {
                             sub_root,
                             start,
                             end_ref,
+                            shorten,
                             &mut |k, v| fold_ref(&mut acc, k, v),
                         )?;
                         if !go_on {
@@ -2088,7 +2145,13 @@ impl KvistStore {
     pub fn get(&self, branch: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let _reading = self.shared.point_reads.enter();
         let root_page = self.head_root(branch)?;
-        btree_get(&*self.shared.data_io, &self.shared.cache, root_page, key)
+        btree_get(
+            &*self.shared.data_io,
+            &self.shared.cache,
+            root_page,
+            key,
+            None,
+        )
     }
 
     /// Zero-copy lock-free point lookup passing `&[u8]` straight from the 4KB leaf page!
@@ -2122,6 +2185,7 @@ impl KvistStore {
                 Some(prefix)
             },
             end.as_deref(),
+            None,
             &mut f,
         )?;
         Ok(())
