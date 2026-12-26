@@ -1465,3 +1465,431 @@ fn damaged_catalogs_and_rows_are_errors() {
     }
     assert!(failed > 0);
 }
+
+/// Changes the types of the columns `n` and `w` in all tables, but no keys.
+fn set_key_types(db: &KvistDb, n: &str, w: &str) {
+    let view = db.store().read_branch("main").unwrap();
+    let mut batch = WriteBatch::new("main");
+    for (key, raw) in view.scan_prefix(TABLES).unwrap() {
+        let mut table: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        for column in table["columns"].as_array_mut().unwrap() {
+            match column["name"].as_str().unwrap() {
+                "n" => column["data_type"] = n.into(),
+                "w" => column["data_type"] = w.into(),
+                _ => {}
+            }
+        }
+        batch.put(key, serde_json::to_vec(&table).unwrap());
+    }
+    db.store().commit(batch).unwrap();
+}
+
+/// Tables with keys as the first release wrote them, and as a later one did after that.
+fn tables_with_both_kinds_of_keys() -> (TempDir, KvistDb) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = KvistDb::open(dir.path()).unwrap();
+    let run = |sql: &str| assert_eq!(on(&db, "main", sql), "", "{sql}");
+    run("CREATE TABLE plain (id INT PRIMARY KEY, g INT, n FLOAT8, w TEXT);
+         CREATE INDEX plain_n ON plain (n); CREATE INDEX plain_w ON plain (w);
+         CREATE INDEX plain_gn ON plain (g, n); CREATE INDEX plain_wg ON plain (w, g);
+         CREATE TABLE one (n FLOAT8 PRIMARY KEY, v INT);
+         CREATE TABLE two (g INT, w TEXT, v INT, PRIMARY KEY (g, w));
+         CREATE TABLE uni (id INT PRIMARY KEY, g INT, n FLOAT8 UNIQUE, w TEXT, UNIQUE (g, w));
+         CREATE UNIQUE INDEX uni_twice ON uni ((n * 2));
+         CREATE TABLE refs (id INT PRIMARY KEY, n FLOAT8 REFERENCES one);
+         CREATE TABLE gone (id INT PRIMARY KEY, n FLOAT8 REFERENCES one ON DELETE CASCADE ON UPDATE CASCADE);
+         CREATE INDEX gone_n ON gone (n);
+         CREATE TABLE empty (id INT PRIMARY KEY, g INT, w TEXT,
+             FOREIGN KEY (g, w) REFERENCES two ON DELETE SET NULL);
+         CREATE INDEX empty_gw ON empty (g, w)");
+    // Half of the values are there twice in `plain`, and never where they have to be unique.
+    let fill = |from: u32, w: &str| {
+        let to = from + 29;
+        let rows = format!("FROM generate_series({from}, {to}) i");
+        run(&format!(
+            "INSERT INTO plain SELECT i, i % 2, (i % 30 + {from} / 2) * 0.5,
+                 ((i % 30 + {from} / 2) || ' hours')::{w} {rows};
+             INSERT INTO one SELECT i * 0.5, i {rows};
+             INSERT INTO two SELECT i % 2, (i || ' hours')::{w}, i {rows};
+             INSERT INTO uni SELECT i, i % 2, i * 0.5, (i || ' hours')::{w} {rows};
+             INSERT INTO refs SELECT i, i * 0.5 {rows} WHERE i % 5 = 0;
+             INSERT INTO gone SELECT i, i * 0.5 {rows} WHERE i % 5 = 1;
+             INSERT INTO empty SELECT i, i % 2, (i || ' hours')::{w} {rows} WHERE i % 5 = 2"
+        ));
+    };
+    fill(1, "text");
+    set_key_types(&db, "Numeric", "Interval");
+    fill(31, "interval");
+    (dir, db)
+}
+
+/// What differs between looking rows up by key and reading whole tables.
+fn wrong_lookups(db: &KvistDb, state: &str) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let mut compare = |case: String, found: String, want: String| {
+        assert!(!want.starts_with("ERROR"), "{case}: {want}");
+        if found != want {
+            wrong.push(format!("{state}: {case}: {found:?}, not {want:?}"));
+        }
+    };
+    for (table, id, conditions) in [
+        (
+            "plain",
+            "id",
+            &[
+                "n = 10",
+                "n = '10'",
+                "n IN (9, 10, 12)",
+                "n = ANY('{9,12}')",
+                "(n = 9 OR n = 12)",
+                "w = '20 hours'",
+                "w IN ('18 hours', '24 hours')",
+                "g = 0 AND n = 10",
+                "g IN (0, 1) AND n IN (9, 10)",
+                "w = '20 hours' AND g = 0",
+                "n > 13",
+                "n < 2",
+                "n >= 9 AND n <= 10",
+                "n BETWEEN 9 AND 10",
+            ][..],
+        ),
+        (
+            "one",
+            "v",
+            &[
+                "n = 5",
+                "n = 20",
+                "n = '20'",
+                "n IN (5, 20)",
+                "n = ANY('{5,20}')",
+                "n > 14 AND n < 17",
+                "n < 1.5",
+                "n > 29",
+            ],
+        ),
+        (
+            "two",
+            "v",
+            &[
+                "g = 0 AND w = '10 hours'",
+                "g = 0 AND w = '40 hours'",
+                "g IN (0, 1) AND w IN ('10 hours', '41 hours')",
+                "g = 1",
+            ],
+        ),
+        (
+            "uni",
+            "id",
+            &["n = 5", "n = 20", "g = 0 AND w = '40 hours'"],
+        ),
+    ] {
+        for c in conditions {
+            let slow = format!("CASE WHEN {c} THEN true ELSE false END");
+            let all = on(
+                db,
+                "main",
+                &format!("SELECT {id} FROM {table} WHERE {slow} ORDER BY 1"),
+            );
+            assert!(!all.is_empty(), "{state}: {c}");
+            for begin in ["", "BEGIN; ", "BEGIN ISOLATION LEVEL SERIALIZABLE; "] {
+                let q = format!("{begin}SELECT {id} FROM {table} WHERE {c} ORDER BY 1");
+                compare(q.clone(), on(db, "main", &q), all.clone());
+                let q = format!("{begin}SELECT {id} FROM {table} WHERE {c} ORDER BY 1 LIMIT 50");
+                compare(q.clone(), on(db, "main", &q), all.clone());
+                let q = format!(
+                    "{begin}SELECT x.{id} FROM {table} x JOIN plain y ON y.id = 1
+                     WHERE {} ORDER BY 1",
+                    c.replace("n ", "x.n ")
+                        .replace("g ", "x.g ")
+                        .replace("w ", "x.w ")
+                );
+                compare(q.clone(), on(db, "main", &q), all.clone());
+            }
+            for write in [
+                format!("UPDATE {table} SET {id} = {id} + 1000 WHERE {c}"),
+                format!("DELETE FROM {table} WHERE {c}"),
+                format!("SELECT {id} FROM {table} WHERE {c} FOR UPDATE"),
+            ] {
+                if write.starts_with("DELETE") && table != "plain" && table != "uni" {
+                    continue; // Others reference it.
+                }
+                let left = format!("SELECT count(*) FROM {table} WHERE {slow}");
+                let write = match write.starts_with("SELECT") {
+                    true => format!("BEGIN; SELECT count(*) FROM ({write}) x"),
+                    // How many there are after it.
+                    false if write.starts_with("DELETE") => format!("BEGIN; {write}; {left}"),
+                    false => format!(
+                        "BEGIN; {write}; SELECT count(*) FROM {table} WHERE {id} < 1000 AND {slow}"
+                    ),
+                };
+                let n = all.split(' ').count().to_string();
+                let want = if write.contains("FOR UPDATE") {
+                    n
+                } else {
+                    "0".into()
+                };
+                compare(write.clone(), on(db, "main", &write), want);
+            }
+        }
+    }
+    // A row that is there already, with an old key and with a new one.
+    for (i, half) in [(10, "5"), (40, "20")] {
+        let g = i % 2;
+        for sql in [
+            format!("INSERT INTO one VALUES ({half}, 0)"),
+            format!("INSERT INTO one SELECT {half} + i * 1000, 0 FROM generate_series(0, 40) i"),
+            format!("INSERT INTO two VALUES ({g}, '{i} hours', 0)"),
+            format!(
+                "INSERT INTO two SELECT {g} + i * 10, '{i} hours', 0 FROM generate_series(0, 40) i"
+            ),
+            format!("INSERT INTO uni VALUES (999, 7, {half}, 'x')").replace("'x'", "'99 hours'"),
+            format!("INSERT INTO uni VALUES (999, {g}, 777, '{i} hours')"),
+            format!("UPDATE one SET n = {half} WHERE v = 1"),
+            format!("UPDATE two SET w = '{i} hours', g = {g} WHERE v = 1"),
+            format!("UPDATE uni SET n = {half} WHERE id = 1"),
+            format!("UPDATE uni SET g = {g}, w = '{i} hours' WHERE id = 1"),
+            // The value stays as it is, but not what is next to it.
+            format!(
+                "UPDATE uni SET w = '{i} hours', g = 5 WHERE id = 1; UPDATE uni SET g = 5 WHERE id = {i}"
+            ),
+        ] {
+            let found = on(db, "main", &format!("BEGIN; {sql}"));
+            let is_found = found.contains("duplicate key");
+            compare(
+                sql,
+                if is_found { "duplicate".into() } else { found },
+                "duplicate".into(),
+            );
+        }
+        for (sql, want) in [
+            (
+                format!("INSERT INTO one VALUES ({half}, 0) ON CONFLICT DO NOTHING RETURNING v"),
+                "".to_string(),
+            ),
+            (
+                format!(
+                    "INSERT INTO one VALUES ({half}, 0) ON CONFLICT (n) DO UPDATE SET v = one.v + 1000 RETURNING v"
+                ),
+                format!("{}", i + 1000),
+            ),
+            (
+                format!(
+                    "INSERT INTO uni VALUES (999, 7, {half}, '99 hours') ON CONFLICT (n) DO UPDATE SET g = 9 RETURNING id"
+                ),
+                format!("{i}"),
+            ),
+            (
+                format!(
+                    "INSERT INTO two VALUES ({g}, '{i} hours', 0) ON CONFLICT (g, w) DO UPDATE SET v = -1 RETURNING v"
+                ),
+                "-1".into(),
+            ),
+            // References to it.
+            (
+                format!("INSERT INTO refs VALUES (999, {half}) RETURNING id"),
+                "999".into(),
+            ),
+            (
+                format!("INSERT INTO empty VALUES (999, {g}, '{i} hours') RETURNING id"),
+                "999".into(),
+            ),
+            // Rows that are not changed in their key keep it.
+            (
+                format!("UPDATE one SET v = 0 WHERE v = {i} RETURNING v"),
+                "0".into(),
+            ),
+            (
+                format!("UPDATE uni SET id = 999 WHERE id = {i} RETURNING id"),
+                "999".into(),
+            ),
+        ] {
+            compare(sql.clone(), on(db, "main", &format!("BEGIN; {sql}")), want);
+        }
+        // Now with what references it: 10 and 40 have a row in `refs`.
+        for delete in [
+            format!("DELETE FROM one WHERE v = {i}"),
+            format!("UPDATE one SET n = 7777 WHERE v = {i}"),
+            // Now the child always has a new key.
+            format!(
+                "DELETE FROM refs; INSERT INTO refs VALUES (999, {half}); DELETE FROM one WHERE v = {i}"
+            ),
+        ] {
+            let found = on(db, "main", &format!("BEGIN; {delete}"));
+            let is_found = found.contains("violates foreign key constraint \"refs_n_fkey\"");
+            compare(
+                delete,
+                if is_found { "referenced".into() } else { found },
+                "referenced".into(),
+            );
+        }
+        // 11 and 41 have one in `gone`, and 12 and 42 in `empty`.
+        let (c, e) = (i + 1, i + 2);
+        for (sql, want) in [
+            (
+                format!("DELETE FROM one WHERE v = {c}; SELECT count(*) FROM gone WHERE id = {c}"),
+                "0",
+            ),
+            (
+                format!(
+                    "DELETE FROM gone; INSERT INTO gone VALUES (999, {c} * 0.5);
+                     DELETE FROM one WHERE v = {c}; SELECT count(*) FROM gone"
+                ),
+                "0",
+            ),
+            (
+                format!("UPDATE one SET n = 7777 WHERE v = {c}; SELECT n FROM gone WHERE id = {c}"),
+                "7777",
+            ),
+            (
+                format!(
+                    "DELETE FROM two WHERE v = {e}; SELECT count(*) FROM empty WHERE id = {e} AND w IS NULL"
+                ),
+                "1",
+            ),
+        ] {
+            compare(
+                sql.clone(),
+                on(db, "main", &format!("BEGIN; {sql}")),
+                want.into(),
+            );
+        }
+    }
+    // The values that are there twice have one key of each kind. An interval can be equal to several
+    // texts, so a text column does not count them as the same.
+    let columns = if state == "NUMERIC" {
+        &["n", "w"][..]
+    } else {
+        &["n"]
+    };
+    for column in columns {
+        let sql = format!("CREATE UNIQUE INDEX twice ON plain ({column})");
+        let found = on(db, "main", &format!("BEGIN; {sql}"));
+        let is_found = found.contains("could not create unique index");
+        compare(
+            sql,
+            if is_found { "duplicate".into() } else { found },
+            "duplicate".into(),
+        );
+    }
+    let sql = "ALTER TABLE refs DROP CONSTRAINT refs_n_fkey;
+         ALTER TABLE refs ADD FOREIGN KEY (n) REFERENCES one";
+    let found = on(db, "main", &format!("BEGIN; {sql}"));
+    compare(sql.into(), found, "".into());
+    wrong
+}
+
+/// Every lookup finds the rows with both kinds of keys, whichever type the column has now.
+#[test]
+fn lookups_find_the_keys_of_all_versions() {
+    let (_dir, db) = tables_with_both_kinds_of_keys();
+    let mut wrong = wrong_lookups(&db, "NUMERIC");
+    set_key_types(&db, "Float8", "Text");
+    wrong.extend(wrong_lookups(&db, "FLOAT8"));
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Older versions had another key for `-0`, and for a NaN with a sign. They left the entry of `-0`
+/// in an index when the row got another value.
+#[test]
+fn lookups_find_old_keys_of_zero_and_nan() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = KvistDb::open(dir.path()).unwrap();
+    let run = |sql: &str| assert_eq!(on(&db, "main", sql), "", "{sql}");
+    run("CREATE TABLE one (f FLOAT8 PRIMARY KEY, id INT);
+         CREATE TABLE uni (id INT PRIMARY KEY, g INT, f FLOAT8, UNIQUE (g, f));
+         CREATE INDEX uni_f ON uni (f);
+         CREATE TABLE refs (id INT PRIMARY KEY, f FLOAT8 REFERENCES one);
+         INSERT INTO one VALUES (0, 1), ('NaN', 2), (1, 3);
+         INSERT INTO uni VALUES (1, 1, 0), (2, 1, 'NaN'), (3, 1, 1), (4, 2, 0);
+         INSERT INTO refs VALUES (1, 0), (2, 'NaN')");
+    let float = |bits: u64| [&[0x03][..], &bits.to_be_bytes()].concat();
+    let mut batch = WriteBatch::new("main");
+    let mut moved = 0;
+    let all = db.store().read_branch("main").unwrap();
+    for (key, value) in all.range(None, None).unwrap() {
+        for (new, old) in [
+            (float(1 << 63), float(0x7FFF_FFFF_FFFF_FFFF)),
+            (float(0xFFF8_0000_0000_0000), float(0x0007_FFFF_FFFF_FFFF)),
+        ] {
+            if let Some(at) = key.windows(9).position(|w| w == new) {
+                batch.delete(key.clone());
+                batch.put([&key[..at], &old, &key[at + 9..]].concat(), value.clone());
+                moved += 1;
+            }
+        }
+    }
+    // Two rows of `one`, and three of `uni` in both indexes.
+    assert_eq!(moved, 8);
+    db.store().commit(batch).unwrap();
+    // The row gets a new key, and the old one stays in both indexes.
+    let entries = |db: &KvistDb| {
+        let view = db.store().read_branch("main").unwrap();
+        let all = view.range(None, None).unwrap();
+        (all.into_iter())
+            .filter(|(k, _)| k.windows(9).any(|w| w == float(0x7FFF_FFFF_FFFF_FFFF)))
+            .collect::<Vec<_>>()
+    };
+    let before = entries(&db);
+    run("UPDATE uni SET f = 5 WHERE id = 4");
+    let mut batch = WriteBatch::new("main");
+    for (key, value) in before {
+        batch.put(key, value);
+    }
+    db.store().commit(batch).unwrap();
+    assert_eq!(entries(&db).len(), 5);
+
+    const DUPLICATE: &str = "duplicate key value violates unique constraint";
+    const REFERENCED: &str = "violates foreign key constraint";
+    for (sql, want) in [
+        ("SELECT id FROM one WHERE f = 0", "1"),
+        ("SELECT id FROM one WHERE f = 'NaN'", "2"),
+        (
+            "SELECT id FROM one WHERE f IN (0, 1, 'NaN') ORDER BY 1",
+            "1 2 3",
+        ),
+        ("SELECT id FROM one WHERE f >= 0 AND f < 1", "1"),
+        ("SELECT id FROM one WHERE f > 0 ORDER BY 1", "2 3"),
+        ("SELECT id FROM uni WHERE f = 0", "1"),
+        ("SELECT id FROM uni WHERE f = 5", "4"),
+        ("SELECT id FROM uni WHERE f = 'NaN'", "2"),
+        ("SELECT id FROM uni WHERE f <= 5 ORDER BY 1", "1 3 4"),
+        (
+            "SELECT count(*) FROM (SELECT id FROM uni WHERE f <= 5 LIMIT 3) x",
+            "3",
+        ),
+        ("SELECT id FROM uni WHERE g = 1 AND f = 0", "1"),
+        (
+            "SELECT id FROM uni WHERE g IN (1, 2) AND f IN (0, 5) ORDER BY 1",
+            "1 4",
+        ),
+        ("UPDATE one SET id = 9 WHERE f = 0 RETURNING id", "9"),
+        ("UPDATE uni SET g = 9 WHERE f = 'NaN' RETURNING id", "2"),
+        ("INSERT INTO one VALUES (0, 9)", DUPLICATE),
+        ("INSERT INTO one VALUES ('NaN', 9)", DUPLICATE),
+        ("INSERT INTO uni VALUES (9, 1, 0)", DUPLICATE),
+        ("INSERT INTO uni VALUES (9, 1, 'NaN')", DUPLICATE),
+        // Only a stale entry has this value.
+        ("INSERT INTO uni VALUES (9, 2, 0) RETURNING id", "9"),
+        ("INSERT INTO refs VALUES (9, 0) RETURNING id", "9"),
+        ("INSERT INTO refs VALUES (9, 'NaN') RETURNING id", "9"),
+        ("DELETE FROM one WHERE id = 1", REFERENCED),
+        ("DELETE FROM one WHERE id = 2", REFERENCED),
+    ] {
+        for begin in ["", "BEGIN; "] {
+            if begin.is_empty() && !sql.starts_with("SELECT") {
+                continue;
+            }
+            let found = on(&db, "main", &format!("{begin}{sql}"));
+            let is_right = match want.starts_with(|c: char| c.is_ascii_digit()) {
+                true => found == want,
+                false => found.contains(want),
+            };
+            assert!(is_right, "{begin}{sql}: {found:?}, not {want:?}");
+        }
+    }
+}
