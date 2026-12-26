@@ -110,6 +110,7 @@ enum CopyRows {
     Query(std::vec::IntoIter<Vec<Value>>),
     Table {
         id: u32,
+        decoder: RowDecoder,
         /// Positions of the columns.
         columns: Vec<usize>,
         /// Unless a transaction has one.
@@ -368,6 +369,7 @@ impl Session {
         }
         let rows = CopyRows::Table {
             id: found.id,
+            decoder: RowDecoder::new(&found),
             columns: positions,
             snapshot: self.current_view_snapshot()?,
             next: Some(row_prefix(found.id)),
@@ -377,17 +379,18 @@ impl Session {
 
     /// The next rows of the output, or `None` after the last ones.
     pub fn copy_out_rows(&self, copy: &mut CopyOut) -> SqlResult<Option<Vec<Vec<Value>>>> {
-        let (id, columns, snapshot, next) = match &mut copy.rows {
+        let (id, decoder, columns, snapshot, next) = match &mut copy.rows {
             CopyRows::Query(rows) => {
                 let part: Vec<_> = rows.take(ROWS_PER_PART).collect();
                 return Ok((!part.is_empty()).then_some(part));
             }
             CopyRows::Table {
                 id,
+                decoder,
                 columns,
                 snapshot,
                 next,
-            } => (*id, columns, snapshot, next),
+            } => (*id, decoder, columns, snapshot, next),
         };
         let Some(start) = next.take() else {
             return Ok(None);
@@ -410,7 +413,7 @@ impl Session {
         }
         let rows = (entries.iter())
             .map(|(_, raw)| {
-                let row = decode_row(raw)?;
+                let row = decoder.decode(raw)?;
                 Ok(columns.iter().map(|&c| row[c].clone()).collect())
             })
             .collect::<SqlResult<Vec<_>>>()?;

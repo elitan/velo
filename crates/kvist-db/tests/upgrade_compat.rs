@@ -1,0 +1,868 @@
+//! Databases and backups written by older versions, and catalog entries that are damaged or come
+//! from a newer one.
+//!
+//! `fixtures/first_release.bin` is what the first version (commit f838cdc97) made of
+//! `fixtures/first_release.sql`. The last six lines are only in its log.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use kvist_db::{KvistDb, KvistDbManager, LocalObjectStore, MergeStrategy, StoreConfig};
+use kvist_sql::catalog::encode_row_key;
+use kvist_sql::numeric::PgNumeric;
+use kvist_sql::sql_three_way_merge;
+use kvist_sql::types::{Value, encode_row};
+use kvist_store::{KvistStore, PAGE_SIZE, SimClock, SimIo, WriteBatch};
+use rand::prelude::*;
+use rand::rngs::StdRng;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+const TABLES: &[u8] = b"\x01cat/tbl/";
+const VIEWS: &[u8] = b"\x01cat/view/";
+
+/// The data file and the log. Each is packed as literal bytes and runs of zeros in turn, and
+/// everything is behind its length.
+fn first_release() -> [Vec<u8>; 2] {
+    fn len(src: &mut &[u8]) -> usize {
+        u32::from_le_bytes(*src.split_off(..4).unwrap().first_chunk().unwrap()) as usize
+    }
+    let mut src = &include_bytes!("fixtures/first_release.bin")[..];
+    [(); 2].map(|()| {
+        let size = len(&mut src);
+        let mut packed = src.split_off(..size).unwrap();
+        let mut out = Vec::new();
+        while !packed.is_empty() {
+            let literal = len(&mut packed);
+            out.extend_from_slice(packed.split_off(..literal).unwrap());
+            let zeros = len(&mut packed);
+            out.resize(out.len() + zeros, 0);
+        }
+        out
+    })
+}
+
+fn old_database() -> (TempDir, KvistDb) {
+    let dir = tempfile::tempdir().unwrap();
+    let [data, wal] = first_release();
+    std::fs::write(dir.path().join("kvist.data"), data).unwrap();
+    std::fs::write(dir.path().join("kvist.wal"), wal).unwrap();
+    let db = KvistDb::open(dir.path()).unwrap();
+    (dir, db)
+}
+
+/// The rows of the last statement, as `a|b` with a space in between, or the error.
+fn on(db: &KvistDb, branch: &str, sql: &str) -> String {
+    match db.execute_on(branch, sql) {
+        Ok(results) => {
+            let row = |r: &Vec<Value>| r.iter().map(Value::to_string).collect::<Vec<_>>().join("|");
+            let rows = &results.last().unwrap().rows;
+            rows.iter().map(row).collect::<Vec<_>>().join(" ")
+        }
+        Err(e) => format!("ERROR {e}"),
+    }
+}
+
+#[track_caller]
+fn check(db: &KvistDb, branch: &str, expected: &[(&str, &str)]) {
+    for (sql, rows) in expected {
+        assert_eq!(on(db, branch, sql), *rows, "{branch}: {sql}");
+    }
+}
+
+/// Reads through every kind of key and index.
+const UNCHANGED: &[(&str, &str)] = &[
+    ("SELECT email, bio FROM users WHERE id = 2", "b@x|none"),
+    ("SELECT id FROM users WHERE email = 'c@x'", "3"),
+    ("SELECT a, b FROM keyless WHERE a = 2", "2|two 2|two"),
+    (
+        "SELECT u, j, r, d, b, arr, tarr, bo FROM types WHERE j @> '{\"a\": 1}'",
+        "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|{\"a\": 1, \"b\": [1, 2.5]}|1.5|2.5|\\x0102|{1,2,3}|{x,\"y z\"}|t",
+    ),
+    (
+        "SELECT id FROM docs ORDER BY emb <-> '[0,0,1]' LIMIT 1",
+        "3",
+    ),
+    (
+        "SELECT id FROM docs WHERE body @@ 'quick' ORDER BY id",
+        "1 3",
+    ),
+    ("SELECT c FROM multi WHERE a = 1 AND b = 'y'", "2"),
+    ("SELECT a FROM multi WHERE b = 'x' AND c = 1", "1"),
+    (
+        "SELECT id, due FROM orders WHERE placed < '2025-01-03'",
+        "1|2025-02-03",
+    ),
+];
+
+/// Constraints that the first version stored still hold.
+fn check_constraints(db: &KvistDb, branch: &str) {
+    for (sql, error) in [
+        (
+            "INSERT INTO users (email) VALUES ('a@x')",
+            "users_email_key",
+        ),
+        (
+            "INSERT INTO users (email, age) VALUES ('z', -1)",
+            "check constraint",
+        ),
+        (
+            "INSERT INTO orders (user_id, total) VALUES (99, 1)",
+            "foreign key",
+        ),
+        ("INSERT INTO multi VALUES (1, 'x', 9)", "multi_pkey"),
+        ("INSERT INTO multi VALUES (2, 'x', 1)", "multi_b_c_key"),
+    ] {
+        let found = on(db, branch, sql);
+        assert!(
+            found.starts_with("ERROR") && found.contains(error),
+            "{sql}: {found}"
+        );
+    }
+}
+
+#[test]
+fn a_database_of_the_first_release_upgrades() {
+    let (dir, db) = old_database();
+    db.create_branch("old", "main").unwrap();
+    db.restore_snapshot("s1", "old").unwrap();
+    for branch in ["main", "dev", "old"] {
+        check(&db, branch, UNCHANGED);
+        check_constraints(&db, branch);
+    }
+    let users = "SELECT id, email FROM users WHERE id > 3";
+    check(
+        &db,
+        "main",
+        &[(users, "4|main@x"), ("SELECT count(*) FROM keyless", "2")],
+    );
+    check(
+        &db,
+        "dev",
+        &[
+            (users, "4|dev@x"),
+            ("SELECT DISTINCT extra FROM users", "5"),
+        ],
+    );
+    check(
+        &db,
+        "old",
+        &[(users, ""), ("SELECT count(*) FROM keyless", "3")],
+    );
+
+    // Migrate two branches in different ways, and merge them.
+    db.create_branch("feature", "main").unwrap();
+    check(
+        &db,
+        "feature",
+        &[
+            ("ALTER TABLE users ADD COLUMN tag TEXT DEFAULT 't'", ""),
+            ("ALTER TABLE users ALTER COLUMN age TYPE BIGINT", ""),
+            ("ALTER TABLE docs RENAME COLUMN body TO text", ""),
+            ("CREATE INDEX users_age ON users (age)", ""),
+            (
+                "INSERT INTO docs (text, emb) VALUES ('a new fox', '[0,0,2]')",
+                "",
+            ),
+            (
+                "INSERT INTO users (email, age) VALUES ('f@x', 7) RETURNING age",
+                "7",
+            ),
+            ("DROP INDEX docs_fts", ""),
+        ],
+    );
+    check(
+        &db,
+        "main",
+        &[
+            ("INSERT INTO users (id, email) VALUES (100, 'later@x')", ""),
+            ("UPDATE multi SET c = 5 WHERE b = 'y'", ""),
+            ("DELETE FROM users WHERE id = 1", ""),
+            ("SELECT count(*) FROM orders", "1"),
+        ],
+    );
+    let report = db
+        .merge_branch("feature", "main", MergeStrategy::AbortOnConflict)
+        .unwrap();
+    assert_eq!(report.conflicts.len(), 0);
+
+    let migrated: &[(&str, &str)] = &[
+        (
+            "SELECT id, email, age, tag FROM users ORDER BY id",
+            "2|b@x|20|t 3|c@x|30|t 4|main@x|55|t 7|f@x|7|t 100|later@x|NULL|t",
+        ),
+        ("SELECT email FROM users WHERE age = 7", "f@x"),
+        ("SELECT id FROM users WHERE email = 'later@x'", "100"),
+        (
+            "SELECT id FROM docs ORDER BY emb <-> '[0,0,3]' LIMIT 1",
+            "4",
+        ),
+        ("SELECT a FROM multi WHERE b = 'y' AND c = 5", "1"),
+        ("SELECT count(*) FROM orders", "1"),
+    ];
+    check(&db, "main", migrated);
+    db.vacuum().unwrap();
+    db.gc_pages(true).unwrap();
+    drop(db);
+    let db = KvistDb::open(dir.path()).unwrap();
+    check(&db, "main", migrated);
+    check(&db, "dev", UNCHANGED);
+    check(&db, "old", UNCHANGED);
+    db.store().audit().unwrap();
+}
+
+/// A CTE had its query in another field, and could not write.
+#[test]
+fn views_of_the_first_release_still_work() {
+    let (_dir, db) = old_database();
+    // These read every view.
+    let views = "SELECT count(*) FROM information_schema.tables WHERE table_type = 'VIEW'";
+    let counts = "SELECT user_id, n FROM v_cte ORDER BY user_id";
+    check(
+        &db,
+        "main",
+        &[
+            ("SELECT id, email FROM v_simple WHERE id < 4", "2|b@x 3|c@x"),
+            (counts, "1|2"),
+            (views, "3"),
+            (
+                "SELECT count(*) FROM pg_class WHERE relname LIKE 'v\\_%'",
+                "3",
+            ),
+            (
+                "CREATE OR REPLACE VIEW v_cte AS WITH a AS (SELECT * FROM orders)
+                 SELECT user_id, count(*) AS n FROM a GROUP BY user_id",
+                "",
+            ),
+            (counts, "1|2 2|1"),
+            ("DROP VIEW v_cte", ""),
+            (views, "2"),
+        ],
+    );
+    check(&db, "dev", &[(counts, "1|2")]);
+}
+
+/// The first version stored `NUMERIC` as a float and `INTERVAL` as text, also in keys. So that is
+/// what such a column has, until it gets another type.
+#[test]
+fn numeric_and_interval_columns_of_the_first_release_find_their_rows() {
+    let (_dir, db) = old_database();
+    db.create_branch("old", "main").unwrap();
+    let find: &[(&str, &str)] = &[
+        ("SELECT id FROM orders WHERE total = 10.50", "1"),
+        (
+            "SELECT id FROM orders WHERE total > 9.5 ORDER BY total",
+            "1 2",
+        ),
+        ("SELECT label FROM prices WHERE amount = 1.5", "low"),
+        ("SELECT label FROM prices WHERE amount = 100", "high"),
+        (
+            "SELECT label FROM prices WHERE amount < 2 ORDER BY amount",
+            "neg low",
+        ),
+        ("SELECT id FROM orders WHERE wait = '1 day'", "1"),
+        (
+            "SELECT id FROM orders WHERE wait::interval > '1 day' ORDER BY id",
+            "3",
+        ),
+        (
+            "SELECT placed + wait::interval FROM orders WHERE id = 1",
+            "2025-01-03 03:04:05+00",
+        ),
+        ("SELECT sum(total) FROM orders", "39.75"),
+    ];
+    check(&db, "main", find);
+    let duplicate = on(&db, "main", "INSERT INTO prices VALUES (1.5, 'again')");
+    assert!(duplicate.contains("prices_pkey"), "{duplicate}");
+    check(
+        &db,
+        "main",
+        &[
+            ("INSERT INTO prices VALUES (7.25, 'new')", ""),
+            (
+                "UPDATE prices SET label = 'LOW' WHERE amount = 1.5 RETURNING label",
+                "LOW",
+            ),
+            (
+                "DELETE FROM prices WHERE amount = 100 RETURNING label",
+                "high",
+            ),
+            (
+                "SELECT label FROM prices ORDER BY amount",
+                "neg LOW mid new",
+            ),
+            // Now as they were meant to be.
+            (
+                "ALTER TABLE orders ALTER COLUMN total TYPE NUMERIC(10,2)",
+                "",
+            ),
+            (
+                "ALTER TABLE orders ALTER COLUMN wait TYPE INTERVAL USING wait::interval",
+                "",
+            ),
+            ("ALTER TABLE prices ALTER COLUMN amount TYPE NUMERIC", ""),
+            (
+                "SELECT id, total, wait FROM orders WHERE total = 10.5",
+                "1|10.50|1 day",
+            ),
+            ("SELECT max(wait) FROM orders", "3 mons"),
+            ("SELECT label FROM prices WHERE amount = 7.250", "new"),
+            (
+                "SELECT label FROM prices ORDER BY amount",
+                "neg LOW mid new",
+            ),
+        ],
+    );
+    let duplicate = on(&db, "main", "INSERT INTO prices VALUES (1.50, 'again')");
+    assert!(duplicate.contains("prices_pkey"), "{duplicate}");
+    check(&db, "old", find);
+}
+
+/// `DROP COLUMN` left the keys behind the column where they were, even if there is no such column.
+#[test]
+fn tables_that_lost_a_column_in_the_first_release_still_work() {
+    let (_dir, db) = old_database();
+    check(
+        &db,
+        "main",
+        &[
+            // The only column that the key can be on.
+            ("SELECT * FROM cut ORDER BY a", "1|c1 2|c2"),
+            ("SELECT a FROM cut WHERE c = 'c2'", "2"),
+            ("INSERT INTO cut VALUES (3, 'c3')", ""),
+            ("SELECT a FROM cut WHERE c = 'c3'", "3"),
+            // The index was on the column that is gone.
+            ("SELECT * FROM cut_last ORDER BY a", "1|x|c1 2|y|c2"),
+            ("INSERT INTO cut_last VALUES (3, 'z', 'c3')", ""),
+            ("SELECT a FROM cut_last WHERE c = 'c1'", "1"),
+            // The key is on `u` now, but its entries are those of `c`.
+            ("SELECT a FROM moved WHERE u = 3", "2"),
+            ("SELECT a FROM moved WHERE c = 'c1'", "1"),
+            ("INSERT INTO moved VALUES (3, 'c3', 2)", ""),
+            ("SELECT count(*) FROM information_schema.tables", "14"),
+            ("ALTER TABLE cut DROP COLUMN a", ""),
+            ("DROP TABLE cut_last", ""),
+        ],
+    );
+    for (sql, error) in [
+        ("INSERT INTO cut VALUES ('c1')", "cut_c_key"),
+        ("INSERT INTO moved VALUES (4, 'c4', 99)", "foreign key"),
+        ("DELETE FROM users WHERE id = 3", "foreign key"),
+    ] {
+        let found = on(&db, "main", sql);
+        assert!(found.contains(error), "{sql}: {found}");
+    }
+}
+
+/// An index that is gone may have left entries behind. A new one with its id does not have them.
+#[test]
+fn a_new_index_does_not_have_the_entries_of_an_old_one() {
+    let db = KvistDb::open_in_memory().unwrap();
+    let create = "CREATE TABLE t (a INT PRIMARY KEY, b TEXT, c TEXT UNIQUE, d TEXT UNIQUE)";
+    db.execute(create).unwrap();
+    db.execute("INSERT INTO t VALUES (1, 'b1', 'c1', 'd1')")
+        .unwrap();
+    // Drop `c` and `d` like the first version.
+    let view = db.store().read_branch("main").unwrap();
+    let (key, raw) = view.scan_prefix(TABLES).unwrap().remove(0);
+    let mut table: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    table.as_object_mut().unwrap().remove("schema").unwrap();
+    table["columns"].as_array_mut().unwrap().truncate(2);
+    let rows = view.scan_prefix(b"\x02").unwrap();
+    let mut batch = WriteBatch::new("main");
+    batch.put(key, serde_json::to_vec(&table).unwrap());
+    let row = [Value::Int64(1), Value::Text("b1".into())];
+    batch.put(rows[0].0.clone(), encode_row(&row));
+    db.store().commit(batch).unwrap();
+    check(
+        &db,
+        "main",
+        &[
+            ("CREATE UNIQUE INDEX one ON t (b)", ""),
+            ("CREATE UNIQUE INDEX two ON t (b)", ""),
+            ("INSERT INTO t VALUES (2, 'c1'), (3, 'd1')", ""),
+            ("SELECT a FROM t WHERE b = 'd1'", "3"),
+        ],
+    );
+}
+
+/// A merge only copied keys if no row had changed on both sides. So rows of one side could miss the
+/// new columns of the other.
+#[test]
+fn rows_without_the_last_columns_have_nulls_there() {
+    let (_dir, db) = old_database();
+    let rows = "SELECT * FROM merged ORDER BY id";
+    check(
+        &db,
+        "main",
+        &[
+            (rows, "1|a|7 2|b|NULL 3|c|NULL"),
+            // These only read some of the columns.
+            ("SELECT sum(extra), count(extra) FROM merged", "7|1"),
+            ("SELECT extra FROM merged WHERE id = 2", "NULL"),
+            ("SELECT id FROM merged WHERE extra = 7", "1"),
+            (
+                "SELECT x, sum(extra) FROM merged GROUP BY x ORDER BY x",
+                "a|7 b|NULL c|NULL",
+            ),
+            ("UPDATE merged SET x = 'B' WHERE id = 2", ""),
+            (rows, "1|a|7 2|B|NULL 3|c|NULL"),
+        ],
+    );
+    check(
+        &db,
+        "dev",
+        &[("ALTER TABLE merged ADD COLUMN y INT DEFAULT 1", "")],
+    );
+    db.merge_branch("dev", "main", MergeStrategy::SourceWins)
+        .unwrap();
+    check(&db, "main", &[(rows, "1|a|7|1 2|B|NULL|1 3|c|NULL|1")]);
+
+    // More values than columns are of another table.
+    let view = db.store().read_branch("main").unwrap();
+    let raw = view.scan_prefix(TABLES).unwrap();
+    let raw = &(raw.iter().find(|(k, _)| k.ends_with(b"/merged")).unwrap()).1;
+    let id = serde_json::from_slice::<serde_json::Value>(raw).unwrap()["id"].clone();
+    let prefix = [&b"\x02"[..], &(id.as_u64().unwrap() as u32).to_be_bytes()].concat();
+    let mut batch = WriteBatch::new("main");
+    let long = vec![Value::Int64(1); 9];
+    let key = view.scan_prefix(&prefix).unwrap()[0].0.clone();
+    batch.put(key, encode_row(&long));
+    db.store().commit(batch).unwrap();
+    for sql in [rows, "SELECT sum(extra) FROM merged"] {
+        let found = on(&db, "main", sql);
+        assert!(found.contains("columns of its table"), "{sql}: {found}");
+    }
+}
+
+/// A later version stored real numbers in tables of the first one. A new type for the column makes
+/// all keys the same.
+#[test]
+fn numeric_keys_of_two_versions_can_be_made_the_same() {
+    let (_dir, db) = old_database();
+    let view = db.store().read_branch("main").unwrap();
+    let tables = view.scan_prefix(TABLES).unwrap();
+    let raw = &(tables
+        .iter()
+        .find(|(k, _)| k.ends_with(b"/prices"))
+        .unwrap())
+    .1;
+    let id = serde_json::from_slice::<serde_json::Value>(raw).unwrap()["id"].clone();
+    let new = Value::Numeric(PgNumeric::parse("7.25").unwrap());
+    let key = encode_row_key(id.as_u64().unwrap() as u32, std::slice::from_ref(&new));
+    let mut batch = WriteBatch::new("main");
+    batch.put(key, encode_row(&[new, Value::Text("new".into())]));
+    db.store().commit(batch).unwrap();
+    check(
+        &db,
+        "main",
+        &[
+            (
+                "SELECT label FROM prices ORDER BY amount",
+                "neg low mid new high",
+            ),
+            ("ALTER TABLE prices ALTER COLUMN amount TYPE NUMERIC", ""),
+            ("SELECT label FROM prices WHERE amount = 7.25", "new"),
+            ("SELECT label FROM prices WHERE amount = 1.5", "low"),
+            (
+                "SELECT label FROM prices WHERE amount > 2 ORDER BY amount",
+                "mid new high",
+            ),
+            ("SELECT count(*) FROM prices", "5"),
+        ],
+    );
+}
+
+/// `timestamp` columns used to have the same values as `timestamptz`.
+#[test]
+fn old_timestamps_have_no_time_zone() {
+    let (_dir, db) = old_database();
+    let time = "2025-01-02 03:04:05";
+    check(
+        &db,
+        "main",
+        &[
+            ("SELECT local FROM orders WHERE id = 1", time),
+            (
+                "SELECT local, placed FROM orders WHERE id = 1",
+                &format!("{time}|{time}+00"),
+            ),
+            (
+                "SELECT id FROM orders WHERE local = '2025-01-02 03:04:05'",
+                "1",
+            ),
+            ("SELECT local::text FROM orders WHERE total = 10.5", time),
+            ("SELECT min(local) FROM orders", time),
+            (
+                "SELECT array_agg(local) FROM orders WHERE id = 1",
+                &format!("{{\"{time}\"}}"),
+            ),
+            (
+                "SELECT to_json(local) FROM orders WHERE id = 1",
+                "\"2025-01-02T03:04:05\"",
+            ),
+            (
+                "SELECT local FROM orders GROUP BY local ORDER BY local LIMIT 1",
+                time,
+            ),
+            (
+                "UPDATE orders SET due = NULL WHERE id = 1 RETURNING local",
+                time,
+            ),
+        ],
+    );
+}
+
+/// Later versions did the same, also in arrays.
+#[test]
+fn timestamps_of_later_versions_have_no_time_zone_either() {
+    let db = KvistDb::open_in_memory().unwrap();
+    db.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, at TIMESTAMP, ats TIMESTAMP[], tz TIMESTAMPTZ)",
+    )
+    .unwrap();
+    db.execute("INSERT INTO t VALUES (1, now(), NULL, now())")
+        .unwrap();
+    let old = Value::Timestamp(1_735_787_045_000_000);
+    let row = [
+        Value::Int64(1),
+        old.clone(),
+        Value::Array(vec![old.clone(), Value::Null]),
+        old,
+    ];
+    let rows = db.store().read_branch("main").unwrap().scan_prefix(b"\x02");
+    let mut batch = WriteBatch::new("main");
+    batch.put(rows.unwrap()[0].0.clone(), encode_row(&row));
+    db.store().commit(batch).unwrap();
+    let time = "2025-01-02 03:04:05";
+    let all = format!("{time}|{{\"{time}\",NULL}}|{time}+00");
+    check(
+        &db,
+        "main",
+        &[("SELECT at, ats, tz FROM t WHERE id = 1", &all)],
+    );
+
+    // A column of the same row may change on each side.
+    db.create_branch("dev", "main").unwrap();
+    check(&db, "dev", &[("UPDATE t SET tz = NULL", "")]);
+    check(&db, "main", &[("UPDATE t SET ats = NULL", "")]);
+    db.merge_branch("dev", "main", MergeStrategy::AbortOnConflict)
+        .unwrap();
+    check(
+        &db,
+        "main",
+        &[("SELECT at, ats, tz FROM t", &format!("{time}|NULL|NULL"))],
+    );
+}
+
+/// The fast way to insert `now()` into a table without keys gave a `timestamp` the tag of a
+/// `tsvector`.
+#[test]
+fn timestamps_with_the_tag_of_another_type_can_be_read() {
+    let db = KvistDb::open_in_memory().unwrap();
+    db.execute("CREATE TABLE log (uid INT, at TIMESTAMP, tz TIMESTAMPTZ, note TEXT, n INT)")
+        .unwrap();
+    db.execute("INSERT INTO log VALUES (1, now(), now(), NULL, 5)")
+        .unwrap();
+    let view = db.store().read_branch("main").unwrap();
+    let us = 1_735_787_045_000_000_i64.to_le_bytes();
+    let int = |n: i64| [&[2][..], &n.to_le_bytes()].concat();
+    let row = [&[5, 0][..], &int(1), &[14], &us, &[7], &us, &[0], &int(5)].concat();
+    let key = view.scan_prefix(b"\x02").unwrap()[0].0.clone();
+    let mut batch = WriteBatch::new("main");
+    batch.put(key, row);
+    db.store().commit(batch).unwrap();
+    let time = "2025-01-02 03:04:05";
+    check(
+        &db,
+        "main",
+        &[
+            ("SELECT * FROM log", &format!("1|{time}|{time}+00|NULL|5")),
+            ("SELECT sum(n) FROM log", "5"),
+            ("SELECT n FROM log WHERE uid = 1", "5"),
+            ("SELECT max(at) FROM log", time),
+            ("UPDATE log SET n = 6", ""),
+            ("SELECT at, n FROM log", &format!("{time}|6")),
+        ],
+    );
+}
+
+/// Put a data file into a backup vault, like every version did.
+fn archive(vault: &Path, id: &str, data: &[u8]) {
+    std::fs::create_dir_all(vault.join(id).join("pages")).unwrap();
+    let mut pages = Vec::new();
+    for (i, page) in data.chunks(PAGE_SIZE).enumerate() {
+        let hash: String = Sha256::digest(page)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let key = format!("{id}/pages/{}.pg", &hash[..32]);
+        std::fs::write(vault.join(&key), page).unwrap();
+        pages.push(serde_json::json!({ "page_id": i, "sha256_hex": hash, "object_key": key }));
+    }
+    let manifest = serde_json::json!({
+        "db_id": id, "generation": 2, "total_pages": pages.len(), "pages": pages,
+    });
+    let raw = serde_json::to_vec(&manifest).unwrap();
+    std::fs::write(vault.join(id).join("manifest.json"), raw).unwrap();
+}
+
+/// This copies old tables and rows into a database of this version.
+#[tokio::test]
+async fn a_backup_of_the_first_release_restores_into_a_new_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let [data, _] = first_release();
+    archive(&vault, "first", &data);
+    let manager = KvistDbManager::new(dir.path().join("root")).unwrap();
+    manager.create_root_branch("p", "main").await.unwrap();
+    let store = manager.get_or_open_store("p").unwrap();
+    let restore = |vault: &Path, id: &str| {
+        manager.restore_backup_in_place_from_archive("p", id, vault, "main", "main", None)
+    };
+    let find = || {
+        let mut session = kvist_sql::Session::new(store.clone(), "main");
+        let sql = "SELECT id, local FROM orders WHERE total = 10.50";
+        let rows = session.execute_sql(sql).unwrap().remove(0).rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][1].to_string(), "2025-01-02 03:04:05");
+    };
+    restore(&vault, "first").unwrap();
+    find();
+    store.vacuum().unwrap();
+    find();
+
+    // Damaged backups are an error, and change nothing.
+    let head = store.branch_head("main").unwrap();
+    let mut rng = StdRng::seed_from_u64(7);
+    for round in 0..40 {
+        let vault = dir.path().join(format!("vault{round}"));
+        archive(&vault, "bad", &data);
+        // Half of the time the list of pages, and otherwise one of them.
+        let mut file = vault.join("bad/manifest.json");
+        if round % 2 == 0 {
+            let pages = std::fs::read_dir(vault.join("bad/pages")).unwrap();
+            let mut pages: Vec<_> = pages.map(|p| p.unwrap().path()).collect();
+            pages.sort();
+            file = pages.choose(&mut rng).unwrap().clone();
+        }
+        let mut raw = std::fs::read(&file).unwrap();
+        let at = rng.random_range(0..raw.len());
+        match round / 2 % 4 {
+            // Some of the bits only change the generation, or a space.
+            0 => raw[at] = 0xFF,
+            1 => raw.truncate(at),
+            2 => raw.splice(at..at, vec![b'['; 100_000]).for_each(drop),
+            _ => raw.clear(),
+        }
+        std::fs::write(&file, raw).unwrap();
+        restore(&vault, "bad").unwrap_err();
+        assert_eq!(store.branch_head("main").unwrap(), head, "round {round}");
+        std::fs::remove_dir_all(&vault).unwrap();
+    }
+    find();
+}
+
+/// A list of pages that is not of this file.
+#[tokio::test]
+async fn a_forged_list_of_pages_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let [data, _] = first_release();
+    let vault = dir.path().join("vault");
+    archive(&vault, "b", &data);
+    let path = vault.join("b/manifest.json");
+    let good: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let bucket = LocalObjectStore::new(&vault).unwrap();
+    let recover = |manifest: &serde_json::Value| {
+        std::fs::write(&path, serde_json::to_vec(manifest).unwrap()).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        kvist_db::cold_recover_from_object_store("b", &bucket, target.path()).map(drop)
+    };
+    recover(&good).unwrap();
+    let max = serde_json::json!(u64::MAX);
+    type Change<'a> = &'a dyn Fn(&mut serde_json::Value);
+    let forge: [(&str, Change); 7] = [
+        ("huge", &|m| m["total_pages"] = max.clone()),
+        ("one more", &|m| {
+            m["total_pages"] = (data.len() / PAGE_SIZE + 1).into()
+        }),
+        ("huge page id", &|m| m["pages"][3]["page_id"] = max.clone()),
+        ("twice", &|m| m["pages"][3]["page_id"] = 4.into()),
+        ("other hash", &|m| {
+            m["pages"][3]["sha256_hex"] = m["pages"][5]["sha256_hex"].clone()
+        }),
+        ("other object", &|m| {
+            m["pages"][3]["object_key"] = m["pages"][5]["object_key"].clone()
+        }),
+        ("outside", &|m| {
+            m["pages"][3]["object_key"] = "../../etc/passwd".into()
+        }),
+    ];
+    for (name, change) in forge {
+        let mut manifest = good.clone();
+        change(&mut manifest);
+        assert!(recover(&manifest).is_err(), "{name}");
+    }
+}
+
+/// Each of them used to be saved, but not read again. After that, no statement worked anymore.
+#[test]
+fn long_conditions_in_the_catalog_can_be_read_again() {
+    // The parser allows a taller tree in a release build. That has to work with the stack of a
+    // Tokio worker, but other builds use far more of it.
+    let (terms, stack) = match cfg!(debug_assertions) {
+        true => (230, 64 << 20),
+        false => (950, 2 << 20),
+    };
+    let thread = std::thread::Builder::new().stack_size(stack);
+    let run = thread.spawn(move || use_long_conditions(terms)).unwrap();
+    run.join().unwrap();
+}
+
+fn use_long_conditions(terms: usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = KvistDb::open(dir.path()).unwrap();
+    let any = |column: &str| {
+        let terms: Vec<_> = (0..terms).map(|i| format!("{column} = {i}")).collect();
+        terms.join(" OR ")
+    };
+    let sum = vec!["n"; terms].join(" + ");
+    db.execute(&format!(
+        "CREATE TABLE t (n INT CHECK ({}), m INT GENERATED ALWAYS AS ({sum}) STORED);
+         CREATE INDEX part ON t (n) WHERE {};
+         CREATE VIEW v AS SELECT n FROM t WHERE {}",
+        any("n"),
+        any("n"),
+        any("n")
+    ))
+    .unwrap();
+    drop(db);
+    let db = KvistDb::open(dir.path()).unwrap();
+    let total = terms.to_string();
+    check(
+        &db,
+        "main",
+        &[
+            ("INSERT INTO t VALUES (1)", ""),
+            ("SELECT m FROM t", &total),
+            ("SELECT n FROM v", "1"),
+            ("ALTER TABLE t RENAME COLUMN n TO k", ""),
+            ("ALTER TABLE t ADD COLUMN y INT, DROP COLUMN y", ""),
+            ("CREATE TYPE old AS ENUM ('a')", ""),
+            ("ALTER TYPE old RENAME TO new", ""),
+            (
+                "SELECT count(*) FROM pg_class WHERE relname IN ('t', 'v')",
+                "2",
+            ),
+            (
+                "SELECT count(*) FROM pg_constraint WHERE pg_get_constraintdef(oid) <> ''",
+                "1",
+            ),
+        ],
+    );
+    let refused = on(&db, "main", "INSERT INTO t VALUES (100000)");
+    assert!(refused.contains("check constraint"), "{refused}");
+    db.create_branch("dev", "main").unwrap();
+    check(&db, "dev", &[("ALTER TABLE t ADD COLUMN x INT", "")]);
+    db.merge_branch("dev", "main", MergeStrategy::AbortOnConflict)
+        .unwrap();
+    check(
+        &db,
+        "main",
+        &[
+            ("SELECT k, x FROM t", "1|NULL"),
+            ("DROP TABLE t CASCADE", ""),
+        ],
+    );
+}
+
+/// Change entries of the catalog and rows in any way. Statements may fail, but neither panic nor
+/// hang, and other branches stay as they are.
+#[test]
+fn damaged_catalogs_and_rows_are_errors() {
+    let [data, wal] = first_release();
+    let io = |bytes: &[u8]| {
+        let io = Arc::new(SimIo::new());
+        kvist_store::StorageIo::write_at(&*io, 0, bytes).unwrap();
+        io
+    };
+    let clock = Arc::new(SimClock::new(10_000_000_000_000));
+    let store =
+        KvistStore::open_with_io(io(&data), io(&wal), clock, StoreConfig::default()).unwrap();
+    let content = || store.read_branch("main").unwrap().range(None, None);
+    let all = content().unwrap();
+    let is_catalog = |k: &[u8]| k.starts_with(TABLES) || k.starts_with(VIEWS);
+    let (catalog, other): (Vec<_>, Vec<_>) = all.iter().cloned().partition(|(k, _)| is_catalog(k));
+    let run = |branch: &str, sql: &str| {
+        let mut session = kvist_sql::Session::new(store.clone(), branch);
+        session.execute_sql(sql).is_ok()
+    };
+    let statements = [
+        "SELECT * FROM orders WHERE total > 1 ORDER BY id",
+        "SELECT sum(id), max(local) FROM orders GROUP BY user_id",
+        "SELECT * FROM types WHERE id = 1",
+        "SELECT * FROM v_cte",
+        "SELECT count(*) FROM information_schema.columns",
+        "SELECT id FROM docs ORDER BY emb <-> '[0,0,1]' LIMIT 2",
+        "SELECT id FROM docs WHERE body @@ 'quick'",
+        "SELECT c FROM multi WHERE b = 'x'",
+        "INSERT INTO users (email) VALUES ('new@x')",
+        "UPDATE orders SET total = 3, user_id = 2",
+        "DELETE FROM users WHERE id = 1",
+        "ALTER TABLE users ADD COLUMN z INT DEFAULT 3",
+        "DROP TABLE prices",
+    ];
+    let changes = [
+        "UPDATE users SET bio = 'new'",
+        "UPDATE orders SET due = NULL WHERE id < 3",
+        "UPDATE types SET bo = false",
+        "ALTER TABLE multi ADD COLUMN d INT DEFAULT 1",
+        "ALTER TABLE cut ADD COLUMN d INT DEFAULT 1",
+    ];
+    let mut failed = 0;
+    let seeds = std::env::var("KVIST_FUZZ_SEEDS").map_or(60, |n| n.parse().unwrap());
+    for seed in 0..seeds {
+        let mut rng = StdRng::seed_from_u64(seed);
+        store.create_branch("damaged", "main").unwrap();
+        let mut batch = WriteBatch::new("damaged");
+        let from = if rng.random_bool(0.6) {
+            &catalog
+        } else {
+            &other
+        };
+        let (key, value) = from.choose(&mut rng).unwrap();
+        let mut value = value.clone();
+        let at = rng.random_range(0..=value.len());
+        match rng.random_range(0..6) {
+            0 if at < value.len() => value[at] ^= 1 << rng.random_range(0..8),
+            1 => value.truncate(at),
+            2 => value.splice(at..at, vec![b'['; 200_000]).for_each(drop),
+            // Another number, such as the one of a column.
+            3 => {
+                let digits = |b: &u8| b.is_ascii_digit();
+                if let Some(d) = (at..value.len()).find(|&i| digits(&value[i])) {
+                    value.splice(d..=d, *b"99").for_each(drop);
+                }
+            }
+            4 => value.clone_from(&from.choose(&mut rng).unwrap().1),
+            _ => value.splice(at..at, *b"\0\xFF\xFF\xFF\xFF").for_each(drop),
+        }
+        batch.put(key.clone(), value);
+        store.commit(batch).unwrap();
+        for sql in statements {
+            failed += usize::from(!run("damaged", sql));
+        }
+        // Merge it with a branch that changed rows and tables too.
+        store.create_branch("changed", "main").unwrap();
+        for sql in changes {
+            assert!(run("changed", sql), "{sql}");
+        }
+        let merged = sql_three_way_merge(&store, "damaged", "changed", MergeStrategy::TargetWins);
+        failed += usize::from(merged.is_err());
+        store.delete_branch("changed").unwrap();
+        store.delete_branch("damaged").unwrap();
+        assert!(content().unwrap() == all, "seed {seed}");
+        assert!(run("main", statements[0]), "seed {seed}");
+    }
+    assert!(failed > 0);
+}

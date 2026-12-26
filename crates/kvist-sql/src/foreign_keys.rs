@@ -15,7 +15,7 @@ use crate::executor::{
     OverlayView, compute_generated, copy_ops, delete_all_indexes, replace_row, validate_row,
 };
 use crate::interrupt::Interrupt;
-use crate::types::{Value, decode_row};
+use crate::types::Value;
 
 /// Child tables larger than this many looked-up keys are scanned once instead.
 const MAX_LOOKUPS: usize = 64;
@@ -130,7 +130,7 @@ fn key_exists(
         return has_prefix(view, &prefix);
     }
     for (_, raw) in view.kv_scan_prefix(&row_prefix(table.id))? {
-        let row = decode_row(&raw)?;
+        let row = table.decode_row(&raw)?;
         if cols.iter().zip(vals).all(|(&c, v)| row[c] == *v) {
             return Ok(true);
         }
@@ -237,7 +237,7 @@ fn referencing_rows<V>(
             for (enc, prefix) in prefixes {
                 for (k, v) in view.kv_scan_prefix(&prefix)? {
                     if k.first() == Some(&PREFIX_ROW) {
-                        out.push((k, decode_row(&v)?, enc.clone()));
+                        out.push((k, child.decode_row(&v)?, enc.clone()));
                         continue;
                     }
                     // `prefix` came from the primary key or one of the B-Tree indexes.
@@ -247,7 +247,7 @@ fn referencing_rows<V>(
                     };
                     let rk = index_entry_row_key(&k, idx.key_len())?.to_vec();
                     if let Some(raw) = view.kv_get(&rk)? {
-                        out.push((rk, decode_row(&raw)?, enc.clone()));
+                        out.push((rk, child.decode_row(&raw)?, enc.clone()));
                     }
                 }
             }
@@ -255,7 +255,7 @@ fn referencing_rows<V>(
         }
     }
     for (rk, raw) in view.kv_scan_prefix(&row_prefix(child.id))? {
-        let row = decode_row(&raw)?;
+        let row = child.decode_row(&raw)?;
         if let Some(vals) = key_of(&row, cols) {
             let enc = encode_row_key(0, &vals);
             if keys.contains_key(&enc) {
@@ -456,7 +456,11 @@ pub(crate) fn apply_parent_changes(
     for (child, keys) in updated.into_values() {
         let mut rows = Vec::new();
         for rk in keys {
-            rows.extend(ov.kv_get(&rk)?.map(|raw| decode_row(&raw)).transpose()?);
+            rows.extend(
+                ov.kv_get(&rk)?
+                    .map(|raw| child.decode_row(&raw))
+                    .transpose()?,
+            );
         }
         check_references(ov, effects, &child, &rows)?;
     }

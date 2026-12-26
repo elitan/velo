@@ -57,7 +57,11 @@ pub struct SqlMergeReport {
 }
 
 fn format_row_json(schema: Option<&TableSchema>, raw: &[u8]) -> String {
-    match decode_row(raw) {
+    let vals = match schema {
+        Some(s) => s.decode_row(raw).or_else(|_| decode_row(raw)),
+        None => decode_row(raw),
+    };
+    match vals {
         Ok(vals) => {
             if let Some(s) = schema {
                 let mut map = serde_json::Map::new();
@@ -79,7 +83,7 @@ fn format_row_json(schema: Option<&TableSchema>, raw: &[u8]) -> String {
 }
 
 fn format_schema_summary(raw: &[u8]) -> String {
-    match serde_json::from_slice::<TableSchema>(raw) {
+    match read_table(raw) {
         Ok(s) => {
             let cols: Vec<String> = s
                 .columns
@@ -212,7 +216,7 @@ fn table_label(t: &TableSchema) -> String {
 
 /// Structural equality (schemas are stored as JSON).
 fn same<T: Serialize>(a: &T, b: &T) -> bool {
-    matches!((serde_json::to_value(a), serde_json::to_value(b)), (Ok(a), Ok(b)) if a == b)
+    matches!((serde_json::to_vec(a), serde_json::to_vec(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Do rows of both versions of a table have the same keys?
@@ -366,6 +370,7 @@ fn merge_table_schemas(
 
 /// Converts stored rows of one schema version to the column layout of another.
 struct RowConverter {
+    decoder: RowDecoder,
     /// For every output column: its position in the input, or a default value.
     cols: Vec<Result<usize, Value>>,
     /// Output columns whose type differs from the input.
@@ -405,11 +410,15 @@ impl RowConverter {
                 changed.then(|| (i, col.clone()))
             })
             .collect();
-        Ok(Self { cols, casts })
+        Ok(Self {
+            decoder: RowDecoder::new(from),
+            cols,
+            casts,
+        })
     }
 
     fn convert(&self, raw: &[u8]) -> SqlResult<Vec<Value>> {
-        let row = decode_row(raw)?;
+        let row = self.decoder.decode(raw)?;
         let mut out: Vec<Value> = (self.cols.iter())
             .map(|c| match c {
                 Ok(i) => row.get(*i).cloned().unwrap_or(Value::Null),
@@ -891,8 +900,16 @@ fn plan_database(
                 .as_deref()
                 .map(|b| from_base.convert(b))
                 .transpose()?;
-            let tgt = c.target.as_deref().map(decode_row).transpose()?;
-            let src = c.source.as_deref().map(decode_row).transpose()?;
+            let tgt = c
+                .target
+                .as_deref()
+                .map(|r| schema.decode_row(r))
+                .transpose()?;
+            let src = c
+                .source
+                .as_deref()
+                .map(|r| schema.decode_row(r))
+                .transpose()?;
             let merged = plan.merge_row(schema, &c.key, [&base, &tgt, &src], strategy)?;
             // Step 1 already applied the source's index changes for this row. Drop every entry
             // the three versions could have, then index the final row.
@@ -1014,7 +1031,14 @@ fn plan_database(
         if let Some(idx) = schema.indexes.iter().find(|i| i.id == iid) {
             for (rk, rv) in ov.kv_scan_prefix(&row_prefix(tid))? {
                 let mut step = WriteBatch::new("");
-                insert_single_index_entry(&ov, &mut step, &schema, idx, &rk, &decode_row(&rv)?)?;
+                insert_single_index_entry(
+                    &ov,
+                    &mut step,
+                    &schema,
+                    idx,
+                    &rk,
+                    &schema.decode_row(&rv)?,
+                )?;
                 apply(&mut ov, &mut batch, step);
             }
         }
@@ -1110,13 +1134,13 @@ fn broken_constraints(
         let load = |keys: &BTreeSet<Vec<u8>>, all: bool| -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
             if all {
                 return (view.kv_scan_prefix(&row_prefix(t.id))?.into_iter())
-                    .map(|(k, v)| Ok((k, decode_row(&v)?)))
+                    .map(|(k, v)| Ok((k, t.decode_row(&v)?)))
                     .collect();
             }
             let mut rows = Vec::new();
             for k in keys.iter().filter(|k| row_key_table_id(k) == Some(t.id)) {
                 if let Some(v) = view.kv_get(k)? {
-                    rows.push((k.clone(), decode_row(&v)?));
+                    rows.push((k.clone(), t.decode_row(&v)?));
                 }
             }
             Ok(rows)
@@ -1151,7 +1175,7 @@ fn broken_constraints(
                 for (k, _) in &hits {
                     let k = index_entry_row_key(k, idx.key_len())?;
                     if k != rk.as_slice() {
-                        other = view.kv_get(k)?.map(|v| decode_row(&v)).transpose()?;
+                        other = view.kv_get(k)?.map(|v| t.decode_row(&v)).transpose()?;
                     }
                 }
                 out.push(SqlMergeConflict {

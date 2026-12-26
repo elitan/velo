@@ -1,13 +1,17 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use kvist_store::{ReadSnapshot, SequenceState, WriteBatch, next_prefix};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::ast::{ColumnDef, Expr, ForeignKeyAction, IndexMethod, Query, TableConstraint, UnaryOp};
 use crate::error::{SqlError, SqlResult};
 use crate::executor::{enum_call_argument, for_each_child};
 use crate::multimodal::VectorMetric;
-use crate::types::{DataType, Value, encode_sort_key, sort_key_value_len};
+use crate::types::{
+    DataType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_sort_key,
+    sort_key_value_len,
+};
 
 pub const PREFIX_CAT_TABLE: &[u8] = b"\x01cat/tbl/";
 pub const PREFIX_CAT_VIEW: &[u8] = b"\x01cat/view/";
@@ -105,7 +109,8 @@ impl IndexSchema {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableSchema {
     pub id: u32,
-    #[serde(default = "default_public_schema")]
+    /// Empty while reading an entry from before there were schemas: see [`read_table`].
+    #[serde(default)]
     pub schema: String,
     pub name: String,
     pub columns: Vec<ColumnDef>,
@@ -269,8 +274,7 @@ pub fn load_sequence<V: KvView + ?Sized>(
     name: &str,
 ) -> SqlResult<Option<SequenceSchema>> {
     if let Some(raw) = view.kv_get(&sequence_catalog_key(schema, name))? {
-        let found = serde_json::from_slice(&raw).map_err(|e| SqlError::internal(e.to_string()))?;
-        return Ok(Some(found));
+        return Ok(Some(from_json(&raw)?));
     }
     if !name.to_ascii_lowercase().ends_with("_seq") {
         return Ok(None);
@@ -287,9 +291,8 @@ pub fn load_sequence<V: KvView + ?Sized>(
 /// All sequences by schema and name.
 pub fn list_sequences<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<SequenceSchema>> {
     let mut all = (view.kv_scan_prefix(PREFIX_CAT_SEQUENCE)?.iter())
-        .map(|(_, raw)| serde_json::from_slice(raw))
-        .collect::<Result<Vec<SequenceSchema>, _>>()
-        .map_err(|e| SqlError::internal(e.to_string()))?;
+        .map(|(_, raw)| from_json(raw))
+        .collect::<SqlResult<Vec<SequenceSchema>>>()?;
     all.extend(list_tables(view)?.iter().flat_map(implicit_sequences));
     all.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
     Ok(all)
@@ -408,6 +411,11 @@ impl TableSchema {
 
     pub fn catalog_key(&self) -> Vec<u8> {
         table_catalog_key_in_schema(&self.schema, &self.name)
+    }
+
+    /// The values of a row of this table.
+    pub fn decode_row(&self, raw: &[u8]) -> SqlResult<Vec<Value>> {
+        RowDecoder::new(self).decode(raw)
     }
 
     pub fn is_named(&self, schema: &str, name: &str) -> bool {
@@ -988,6 +996,318 @@ pub fn scope_write_batch(batch: WriteBatch, db_prefix: &[u8]) -> WriteBatch {
     batch.with_key_prefix(db_prefix)
 }
 
+/// How deeply objects and arrays may be nested in the JSON of an entry. The parser allows a tree
+/// of 1000 levels, which mostly take two objects each. Only function calls and queries take arrays
+/// too, and need the most stack to evaluate.
+const MAX_JSON_OBJECTS: usize = 2_300;
+const MAX_JSON_ARRAYS: usize = 400;
+/// The stack to read or change one of them, and the arrays around it.
+const STACK_PER_OBJECT: usize = if cfg!(debug_assertions) {
+    64 << 10
+} else {
+    16 << 10
+};
+/// Enough to change an entry as JSON.
+pub(crate) const JSON_STACK: usize = MAX_JSON_OBJECTS * STACK_PER_OBJECT;
+
+/// Read an entry of the catalog.
+pub(crate) fn from_json<T: DeserializeOwned + Send>(raw: &[u8]) -> SqlResult<T> {
+    let first = serde_json::from_slice(raw);
+    // The parser of `serde_json` goes down 128 levels, but a long `a OR b OR ...` has more.
+    let may_read_deeper = match &first {
+        Err(e) if e.is_syntax() => {
+            let (objects, arrays) = json_depth(raw);
+            objects + arrays >= 128 && check_depth(raw).is_ok()
+        }
+        _ => false,
+    };
+    if !may_read_deeper {
+        return first.map_err(|e| SqlError::internal(e.to_string()));
+    }
+    with_stack(JSON_STACK, || {
+        let mut json = serde_json::Deserializer::from_slice(raw);
+        json.disable_recursion_limit();
+        let value = T::deserialize(&mut json).and_then(|value| json.end().map(|()| value));
+        value.map_err(|e| SqlError::internal(e.to_string()))
+    })?
+}
+
+/// Run `f` with a stack of its own, for recursion that needs more than a thread may have left.
+pub(crate) fn with_stack<T: Send>(bytes: usize, f: impl FnOnce() -> T + Send) -> SqlResult<T> {
+    std::thread::scope(|s| {
+        let thread = std::thread::Builder::new().stack_size(bytes);
+        let thread = thread
+            .spawn_scoped(s, f)
+            .map_err(|e| SqlError::internal(format!("cannot start a thread: {e}")))?;
+        Ok(thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
+}
+
+/// Write an entry of the catalog, unless [`from_json`] could not read it again.
+pub(crate) fn to_json(entry: &impl Serialize) -> SqlResult<Vec<u8>> {
+    let raw = serde_json::to_vec(entry).map_err(|e| SqlError::internal(e.to_string()))?;
+    check_depth(&raw)?;
+    Ok(raw)
+}
+
+fn check_depth(raw: &[u8]) -> SqlResult<()> {
+    let (objects, arrays) = json_depth(raw);
+    if objects > MAX_JSON_OBJECTS || arrays > MAX_JSON_ARRAYS {
+        return Err(SqlError::too_complex());
+    }
+    Ok(())
+}
+
+/// The most objects in each other, and the most arrays.
+fn json_depth(raw: &[u8]) -> (usize, usize) {
+    let (mut objects, mut arrays) = (0usize, 0usize);
+    let (mut most_objects, mut most_arrays) = (0, 0);
+    let (mut in_string, mut escaped) = (false, false);
+    for &b in raw {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = in_string,
+            b'"' => in_string = !in_string,
+            _ if in_string => {}
+            b'{' => {
+                objects += 1;
+                most_objects = most_objects.max(objects);
+            }
+            b'[' => {
+                arrays += 1;
+                most_arrays = most_arrays.max(arrays);
+            }
+            b'}' => objects = objects.saturating_sub(1),
+            b']' => arrays = arrays.saturating_sub(1),
+            _ => {}
+        }
+    }
+    (most_objects, most_arrays)
+}
+
+/// Read a table of the catalog.
+pub(crate) fn read_table(raw: &[u8]) -> SqlResult<TableSchema> {
+    let mut table: TableSchema = from_json(raw)?;
+    if table.schema.is_empty() {
+        table.schema = default_public_schema();
+        for col in &mut table.columns {
+            use_first_storage_type(&mut col.data_type);
+        }
+        move_keys_of_dropped_columns(&mut table);
+    }
+    let keys = (table.unique_constraints.iter())
+        .chain(table.indexes.iter().map(|i| &i.columns))
+        .chain(table.foreign_keys.iter().map(|fk| &fk.columns))
+        .chain([&table.primary_key]);
+    if keys.flatten().any(|&c| c >= table.columns.len()) {
+        return Err(SqlError::internal(format!(
+            "corrupt catalog entry: table \"{}\" has a key on a column that does not exist",
+            table.name
+        )));
+    }
+    Ok(table)
+}
+
+/// In the versions without schemas, `DROP COLUMN` only corrected the primary key. Other keys may be
+/// on the wrong column, or on none. Drop those of which the column or the entries are not certain.
+fn move_keys_of_dropped_columns(table: &mut TableSchema) {
+    let columns = &table.columns;
+    let exist = |key: &[usize]| key.iter().all(|&c| c < columns.len());
+    // Where the unique constraints are now.
+    let mut moved: Vec<(Vec<usize>, Option<Vec<usize>>)> = Vec::new();
+    table.indexes.retain_mut(|idx| {
+        let named = (idx.name.strip_prefix(table.name.as_str()))
+            .and_then(|n| n.strip_prefix('_')?.strip_suffix("_key"))
+            .and_then(|n| columns_of_key(columns, n, &idx.columns));
+        let new = match named {
+            Some(named) if named == idx.columns => return true,
+            None if exist(&idx.columns) => return true,
+            // Those versions could not write to such a table, so the entries are right.
+            Some(named) if !exist(&idx.columns) => Some(named),
+            _ => None,
+        };
+        let old = std::mem::replace(&mut idx.columns, new.clone().unwrap_or_default());
+        moved.push((old, new.clone()));
+        new.is_some()
+    });
+    table.unique_constraints.retain_mut(|key| {
+        match moved.iter().find(|(old, _)| old == key) {
+            Some((_, new)) => key.clone_from(new.as_ref().unwrap_or(&Vec::new())),
+            None if !exist(key) => key.clear(),
+            None => {}
+        }
+        !key.is_empty()
+    });
+    table.foreign_keys.retain_mut(|fk| {
+        let is_on = |c: &ColumnDef| {
+            (c.references.as_ref()).is_some_and(|r| r.table.eq_ignore_ascii_case(&fk.ref_table))
+        };
+        // A constraint of a table may have more columns, and does not tell which.
+        if !exist(&fk.columns) {
+            let found = columns.iter().position(is_on);
+            fk.columns = found
+                .filter(|_| fk.columns.len() == 1)
+                .into_iter()
+                .collect();
+        }
+        !fk.columns.is_empty()
+    });
+}
+
+/// The columns that a unique constraint got its name from, such as `a_b`. `key` is where they were.
+fn columns_of_key(columns: &[ColumnDef], mut name: &str, key: &[usize]) -> Option<Vec<usize>> {
+    let names: Option<Vec<_>> = (key.iter())
+        .map(|&c| Some(columns.get(c)?.name.as_str()))
+        .collect();
+    if names.is_some_and(|names| names.join("_") == name) {
+        return Some(key.to_vec());
+    }
+    let (_, first) = key.split_last()?;
+    let mut found = Vec::with_capacity(key.len());
+    for _ in first {
+        let rest = |c: &ColumnDef| name.strip_prefix(c.name.as_str())?.strip_prefix('_');
+        let (c, _) = (columns.iter().enumerate())
+            .filter(|(_, c)| rest(c).is_some())
+            .max_by_key(|(_, c)| c.name.len())?;
+        name = rest(&columns[c])?;
+        found.push(c);
+    }
+    found.push(columns.iter().position(|c| c.name == name)?);
+    Some(found)
+}
+
+/// The versions without schemas took `NUMERIC` and `INTERVAL`, but stored floats and text, also in
+/// the keys of rows and indexes. Lookups only find them as what they are. If a later version wrote
+/// to such a table, it also has keys of the real types. `ALTER COLUMN TYPE` converts all of them.
+fn use_first_storage_type(data_type: &mut DataType) {
+    match data_type {
+        DataType::Numeric => *data_type = DataType::Float8,
+        DataType::Interval => *data_type = DataType::Text,
+        DataType::Array(element) => use_first_storage_type(element),
+        _ => {}
+    }
+}
+
+/// Reads rows of a table that any version wrote.
+pub(crate) struct RowDecoder {
+    columns: usize,
+    /// Older versions stored `timestamp` as `timestamptz`.
+    timestamps: Vec<usize>,
+}
+
+impl RowDecoder {
+    pub fn new(table: &TableSchema) -> Self {
+        fn is_timestamp(data_type: &DataType) -> bool {
+            match data_type {
+                DataType::Array(element) => is_timestamp(element),
+                other => *other == DataType::Timestamp,
+            }
+        }
+        let types = table.columns.iter().map(|c| &c.data_type);
+        Self {
+            columns: table.columns.len(),
+            timestamps: (types.enumerate())
+                .filter(|(_, t)| is_timestamp(t))
+                .map(|(i, _)| i)
+                .collect(),
+        }
+    }
+
+    pub fn decode(&self, raw: &[u8]) -> SqlResult<Vec<Value>> {
+        self.check_width(raw)?;
+        let mut row = decode_row(raw).or_else(|e| self.decode_fast_insert(raw).ok_or(e))?;
+        row.resize(self.columns, Value::Null);
+        self.fix(&mut row);
+        Ok(row)
+    }
+
+    /// Returns how many of the columns the row has. Merges of older versions could leave out the
+    /// last ones, which are NULL then.
+    #[inline]
+    fn check_width(&self, raw: &[u8]) -> SqlResult<usize> {
+        let count = raw.first_chunk().map(|n| u16::from_le_bytes(*n) as usize);
+        (count.filter(|&n| n <= self.columns))
+            .ok_or_else(|| SqlError::internal("a row does not have the columns of its table"))
+    }
+
+    /// A row in which `now()` has the tag of a `tsvector` in a `timestamp` column. Only one way to
+    /// insert did that, and just for rows of integers and times.
+    #[cold]
+    fn decode_fast_insert(&self, raw: &[u8]) -> Option<Vec<Value>> {
+        let (_, mut raw) = raw.split_at_checked(2)?;
+        let mut row = Vec::with_capacity(self.columns);
+        while let Some(&tag) = raw.split_off_first() {
+            if tag == 0 {
+                row.push(Value::Null);
+                continue;
+            }
+            let n = i64::from_le_bytes(*raw.split_off(..8)?.first_chunk()?);
+            row.push(match tag {
+                2 => Value::Int64(n),
+                7 => Value::Timestamp(n),
+                14 if self.timestamps.contains(&row.len()) => Value::LocalTimestamp(n),
+                _ => return None,
+            });
+        }
+        (row.len() <= self.columns).then_some(row)
+    }
+
+    /// See [`decode_row_into_mask`].
+    #[inline]
+    pub fn decode_into_mask(
+        &self,
+        raw: &[u8],
+        mask: &[bool],
+        max_col: usize,
+        out: &mut [Value],
+    ) -> SqlResult<()> {
+        let width = self.check_width(raw)?;
+        if let Err(e) = decode_row_into_mask(raw, mask, max_col, out) {
+            let row = self.decode_fast_insert(raw).ok_or(e)?;
+            for ((to, value), _) in out.iter_mut().zip(row).zip(mask).filter(|(_, m)| **m) {
+                *to = value;
+            }
+        }
+        // `out` may still hold another row.
+        for c in width..max_col {
+            if mask[c] {
+                out[c] = Value::Null;
+            }
+        }
+        self.fix(out);
+        Ok(())
+    }
+
+    /// See [`decode_row_single`].
+    pub fn decode_single(&self, raw: &[u8], column: usize) -> SqlResult<Value> {
+        self.check_width(raw)?;
+        let mut value = decode_row_single(raw, column).or_else(|e| {
+            let row = self.decode_fast_insert(raw);
+            row.and_then(|r| r.into_iter().nth(column)).ok_or(e)
+        })?;
+        if self.timestamps.contains(&column) {
+            drop_time_zone(&mut value);
+        }
+        Ok(value)
+    }
+
+    fn fix(&self, row: &mut [Value]) {
+        for &c in &self.timestamps {
+            drop_time_zone(&mut row[c]);
+        }
+    }
+}
+
+fn drop_time_zone(value: &mut Value) {
+    match value {
+        Value::Timestamp(us) => *value = Value::LocalTimestamp(*us),
+        Value::Array(items) => items.iter_mut().for_each(drop_time_zone),
+        _ => {}
+    }
+}
+
 pub fn load_view<V: KvView + ?Sized>(view: &V, name: &str) -> SqlResult<Option<ViewSchema>> {
     load_view_in_schema(view, "public", name)
 }
@@ -1001,8 +1321,7 @@ pub fn load_view_in_schema<V: KvView + ?Sized>(
     let Some(bytes) = view.kv_get(&key)? else {
         return Ok(None);
     };
-    let vs: ViewSchema =
-        serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+    let vs: ViewSchema = from_json(&bytes)?;
     Ok(Some(vs))
 }
 
@@ -1010,8 +1329,7 @@ pub fn list_views<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<ViewSchema>> {
     let entries = view.kv_scan_prefix(PREFIX_CAT_VIEW)?;
     let mut out = Vec::with_capacity(entries.len());
     for (_, bytes) in entries {
-        let vs: ViewSchema =
-            serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+        let vs: ViewSchema = from_json(&bytes)?;
         out.push(vs);
     }
     Ok(out)
@@ -1021,8 +1339,7 @@ pub fn list_enums<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<EnumSchema>> {
     let entries = view.kv_scan_prefix(PREFIX_CAT_ENUM)?;
     let mut out = Vec::with_capacity(entries.len());
     for (_, bytes) in entries {
-        let es: EnumSchema =
-            serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+        let es: EnumSchema = from_json(&bytes)?;
         out.push(es);
     }
     Ok(out)
@@ -1037,8 +1354,7 @@ pub fn load_enum_in_schema<V: KvView + ?Sized>(
     let Some(bytes) = view.kv_get(&key)? else {
         return Ok(None);
     };
-    let es: EnumSchema =
-        serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+    let es: EnumSchema = from_json(&bytes)?;
     Ok(Some(es))
 }
 
@@ -1046,8 +1362,7 @@ pub fn list_schemas<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<SchemaMeta>> 
     let entries = view.kv_scan_prefix(PREFIX_CAT_SCHEMA)?;
     let mut out = Vec::with_capacity(entries.len());
     for (_, bytes) in entries {
-        let sm: SchemaMeta =
-            serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+        let sm: SchemaMeta = from_json(&bytes)?;
         out.push(sm);
     }
     out.sort_by_key(|s| s.id);
@@ -1065,8 +1380,7 @@ pub fn load_schema<V: KvView + ?Sized>(view: &V, name: &str) -> SqlResult<Option
     let Some(bytes) = view.kv_get(&key)? else {
         return Ok(None);
     };
-    let sm: SchemaMeta =
-        serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+    let sm: SchemaMeta = from_json(&bytes)?;
     Ok(Some(sm))
 }
 
@@ -1087,8 +1401,7 @@ pub fn list_databases<V: KvView + ?Sized>(root_view: &V) -> SqlResult<Vec<Databa
     let entries = root_view.kv_scan_prefix(PREFIX_CAT_DB)?;
     let mut out = Vec::with_capacity(entries.len());
     for (_, bytes) in entries {
-        let dm: DatabaseMeta =
-            serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+        let dm: DatabaseMeta = from_json(&bytes)?;
         out.push(dm);
     }
     out.sort_by_key(|d| d.id);
@@ -1113,8 +1426,7 @@ pub fn load_database<V: KvView + ?Sized>(
     let Some(bytes) = root_view.kv_get(&key)? else {
         return Ok(None);
     };
-    let dm: DatabaseMeta =
-        serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+    let dm: DatabaseMeta = from_json(&bytes)?;
     Ok(Some(dm))
 }
 
@@ -1131,9 +1443,7 @@ pub fn load_table_in_schema<V: KvView + ?Sized>(
     let Some(bytes) = view.kv_get(&key)? else {
         return Ok(None);
     };
-    let schema_obj: TableSchema =
-        serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
-    Ok(Some(schema_obj))
+    Ok(Some(read_table(&bytes)?))
 }
 
 /// Strip an optional `[PREFIX_DB_NS, db_name..., 0x00]` namespace prefix from a physical key.
@@ -1172,9 +1482,7 @@ pub fn list_tables<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<TableSchema>> 
     let entries = view.kv_scan_prefix(PREFIX_CAT_TABLE)?;
     let mut out = Vec::with_capacity(entries.len());
     for (_, bytes) in entries {
-        let schema: TableSchema =
-            serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
-        out.push(schema);
+        out.push(read_table(&bytes)?);
     }
     out.sort_by_key(|t| t.id);
     Ok(out)
@@ -1209,8 +1517,7 @@ impl References {
         }
         let mut refs = Self::default();
         for (_, bytes) in view.kv_scan_prefix(PREFIX_CAT_TABLE)? {
-            let t: Table =
-                serde_json::from_slice(&bytes).map_err(|e| SqlError::internal(e.to_string()))?;
+            let t: Table = from_json(&bytes)?;
             for fk in &t.foreign_keys {
                 let parent = Self::key(&fk.ref_schema, &fk.ref_table);
                 let children = refs.children.entry(parent).or_default();
@@ -1296,11 +1603,7 @@ impl TableNameLookup {
 }
 
 pub fn save_table_to_batch(batch: &mut WriteBatch, schema: &TableSchema) -> SqlResult<()> {
-    let bytes = serde_json::to_vec(schema).map_err(|e| SqlError::internal(e.to_string()))?;
-    batch.put(
-        table_catalog_key_in_schema(&schema.schema, &schema.name),
-        bytes,
-    );
+    batch.put(schema.catalog_key(), to_json(schema)?);
     Ok(())
 }
 
@@ -1572,6 +1875,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::ast::Statement;
+    use crate::eval::{RowEnv, eval_expr};
+    use crate::parser::parse_sql;
 
     /// Counts lookups and scans.
     #[derive(Default)]
@@ -1662,6 +1968,81 @@ mod tests {
             assert_eq!(names(&new, &mut lookup, &[3]).0, [""; 0]);
             assert_eq!(names(&new, &mut lookup, &[1, 2, 3, 4]).0, ["a", "b", "c"]);
             assert_eq!(new.names(&mut lookup, &shop, &[1]).0, [""; 0]);
+        }
+    }
+
+    /// `expr` with itself in place of its `42`, as deep as an entry may be, or `more` than that.
+    fn nested(expr: &str, more: usize) -> Vec<u8> {
+        let query = parse_sql(&format!("SELECT {expr}")).unwrap().remove(0);
+        let Statement::Query(query) = query else {
+            panic!("{expr}")
+        };
+        let json = serde_json::to_string(&query).unwrap();
+        // The projection holds the expression, and that holds the innermost literal.
+        let start = json.find("\"expr\":").unwrap() + "\"expr\":".len();
+        let end = json.rfind(",\"alias\"").unwrap();
+        let hole = r#"{"Literal":{"Int64":42}}"#;
+        let (before, after) = json[start..end].split_once(hole).unwrap();
+        let (objects, arrays) = json_depth(before.as_bytes());
+        let by_arrays = (MAX_JSON_ARRAYS - 5).checked_div(arrays);
+        let times = ((MAX_JSON_OBJECTS - 5) / objects).min(by_arrays.unwrap_or(usize::MAX)) + more;
+        [&before.repeat(times), hole, &after.repeat(times)]
+            .concat()
+            .into_bytes()
+    }
+
+    #[test]
+    fn columns_of_a_unique_constraint_are_found_by_its_name() {
+        let sql = "CREATE TABLE t (a INT, a_b INT, b INT, b_c INT)";
+        let Statement::CreateTable(create) = parse_sql(sql).unwrap().remove(0) else {
+            panic!()
+        };
+        let find = |name: &str, key: &[usize]| columns_of_key(&create.columns, name, key);
+        assert_eq!(find("b", &[9]), Some(vec![2]));
+        assert_eq!(find("a_b", &[9]), Some(vec![1]));
+        assert_eq!(find("b_a", &[3, 9]), Some(vec![2, 0]));
+        assert_eq!(find("b_c_a", &[9, 1]), Some(vec![3, 0]));
+        // More than one key has this name. It is the one that it was, if that is possible.
+        assert_eq!(find("a_b_c", &[0, 3]), Some(vec![0, 3]));
+        assert_eq!(find("d", &[9]), None);
+        assert_eq!(find("a_d", &[0, 9]), None);
+        assert_eq!(find("", &[]), Some(vec![]));
+    }
+
+    #[test]
+    fn the_deepest_entries_can_be_read() {
+        for expr in [
+            "42 + 1",
+            "42 = 1 OR true",
+            "42::text::int",
+            "42 IS NULL",
+            "abs(42)",
+            "CASE WHEN true THEN 42 ELSE 0 END",
+            "(SELECT 42)",
+            "1 IN (SELECT 1 FROM (SELECT 42 AS x) t)",
+            "(WITH a AS (SELECT 42) SELECT 1)",
+            "ARRAY[42]",
+        ] {
+            let raw = nested(expr, 0);
+            // Other threads have to evaluate it. Only release builds need this little stack.
+            let stack = if cfg!(debug_assertions) { 128 } else { 2 } << 20;
+            let res = with_stack(stack, || {
+                let read = from_json::<Expr>(&raw)?;
+                let _ = eval_expr(&read, &RowEnv::empty(&[], ""));
+                assert_eq!(to_json(&read)?, raw);
+                Ok::<_, SqlError>(())
+            });
+            assert!(matches!(res, Ok(Ok(()))), "{expr}: {res:?}");
+
+            let raw = nested(expr, 10);
+            assert!(from_json::<Expr>(&raw).is_err(), "{expr}");
+            let saved = with_stack(JSON_STACK, || {
+                let mut json = serde_json::Deserializer::from_slice(&raw);
+                json.disable_recursion_limit();
+                to_json(&Expr::deserialize(&mut json).unwrap()).map(drop)
+            });
+            let refused = SqlError::too_complex().to_string();
+            assert_eq!(saved.unwrap().unwrap_err().to_string(), refused, "{expr}");
         }
     }
 }

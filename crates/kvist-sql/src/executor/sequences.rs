@@ -3,7 +3,7 @@
 
 use kvist_store::SequenceState;
 
-use super::ddl::{ObjectName, to_json};
+use super::ddl::ObjectName;
 use super::*;
 use crate::eval::pg_quote_ident;
 use crate::pg_catalog::table_oid;

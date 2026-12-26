@@ -197,7 +197,10 @@ fn decode_row_json(
     schema: Option<&TableSchema>,
     raw: &[u8],
 ) -> kvist_sql::SqlResult<serde_json::Value> {
-    let vals = decode_row(raw)?;
+    let vals = match schema {
+        Some(s) => s.decode_row(raw)?,
+        None => decode_row(raw)?,
+    };
     if let Some(s) = schema {
         let mut map = serde_json::Map::new();
         for (i, v) in vals.iter().enumerate() {

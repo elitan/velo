@@ -525,6 +525,13 @@ impl DagState {
                 undone.insert(restore, CommitId(read_u64(&mut pos)?));
             }
         }
+        // The next checkpoint would lose what a newer version added.
+        if pos < src.len() {
+            return Err(StoreError::Serialization(format!(
+                "{} unknown bytes after the DAG, maybe of a newer version",
+                src.len() - pos
+            )));
+        }
 
         Ok(Self {
             default_branch,
