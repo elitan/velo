@@ -571,8 +571,10 @@ pub fn cold_recover_from_object_store(
             existing_wal,
             Arc::new(SystemClock),
             StoreConfig::default(),
-        ) {
-            let _ = existing_store.checkpoint();
+        ) && let Err(e) = existing_store.checkpoint()
+        {
+            let _ = fs::remove_file(&staged_path);
+            return Err(e.into());
         }
     }
 
@@ -1089,6 +1091,7 @@ pub fn push_tiered_branch_delta(
 ) -> TierResult<(TierSyncReport, RemoteBranchRef)> {
     let checkpoint = store.read_checkpoint()?;
     let before_epoch = tiered_io.write_epoch();
+    let still_same_gen = store.stats().checkpoint_generation == checkpoint.generation();
     let head: CommitId = checkpoint.branch_head(branch)?;
     let (report, manifest_key) = push_checkpoint_to_object_store(&checkpoint, db_id, object_store)?;
     let bref = RemoteBranchRef {
@@ -1102,10 +1105,11 @@ pub fn push_tiered_branch_delta(
     let ref_bytes =
         serde_json::to_vec_pretty(&bref).map_err(|e| TierError::Manifest(e.to_string()))?;
     object_store.put_object(&format!("{db_id}/refs/branches/{branch}.json"), &ref_bytes)?;
-    if let Some(sha) = manifest_key
-        .rsplit('/')
-        .next()
-        .and_then(|s| s.strip_suffix(".json"))
+    if still_same_gen
+        && let Some(sha) = manifest_key
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.strip_suffix(".json"))
     {
         tiered_io.mark_pushed(report.generation, sha, before_epoch)?;
     }

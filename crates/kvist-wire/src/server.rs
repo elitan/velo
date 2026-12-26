@@ -1629,7 +1629,7 @@ async fn run_simple(
 fn sync_listener_tx_stmt(listener: &mut Listener, session: &Session, stmt: &Statement, tag: &str) {
     match stmt {
         Statement::Commit => {
-            if tag == "COMMIT" {
+            if tag == "COMMIT" && session.is_branch_current() {
                 listener.commit(session.branch());
             } else {
                 listener.rollback();
@@ -2199,9 +2199,29 @@ async fn handle_connection(
                             }
                         }
                         Err(broadcast::error::RecvError::Closed) => {
-                            // If a branch was deleted and recreated, re-attach to the live hub channel.
+                            // If a branch was deleted and recreated, re-attach and emit a resync
+                            // so listeners know to refresh any commits missed during the gap.
                             if session.is_branch_current() && !listener.channels.is_empty() {
-                                listener.rx = Some(listener.hub.subscribe(session.branch()));
+                                let branch = session.branch();
+                                listener.rx = Some(listener.hub.subscribe(branch));
+                                let payload = serde_json::json!({
+                                    "commitId": session.store().branch_head(branch).map(|c| c.0).unwrap_or(0),
+                                    "branch": branch,
+                                    "resync": true,
+                                    "invalidated": [],
+                                    "tables": [],
+                                    "ddl": false,
+                                })
+                                .to_string();
+                                for ch in [branch_channel(branch), REACTIVE_CHANNEL.to_string()] {
+                                    if listener.channels.contains(&ch) {
+                                        write_notification_response(&mut out, 0, &ch, &payload);
+                                    }
+                                }
+                                if !out.is_empty() {
+                                    stream.write_all(&out).await?;
+                                    out.clear();
+                                }
                             } else {
                                 listener.rx = None;
                             }

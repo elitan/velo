@@ -555,22 +555,29 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
             pinnedCommit === null &&
             !this.closed
           ) {
-            const targetHead = r.staleHead;
             void this.branch(shared.branch)
-              .then((brState) => {
-                const allLiveOnBranch = [...this.sharedSubs.values()].filter(
-                  (s) => s.branch === brState.name && s.pinnedCommit === null && s.bindings.size > 0,
-                );
-                if (allLiveOnBranch.length > 0 && !this.closed) {
-                  return this.reevaluateAndFanOut(
-                    brState,
-                    targetHead,
-                    Date.now(),
-                    allLiveOnBranch,
-                    false,
+              .then((brState) =>
+                this.enqueue(brState, async () => {
+                  if (this.closed) return;
+                  const allLiveOnBranch = [...this.sharedSubs.values()].filter(
+                    (s) =>
+                      s.branch === brState.name &&
+                      s.pinnedCommit === null &&
+                      s.bindings.size > 0,
                   );
-                }
-              })
+                  if (allLiveOnBranch.length === 0) return;
+                  const head = await this.currentCommit(brState.name);
+                  if (head > 0 && !this.closed) {
+                    await this.reevaluateAndFanOut(
+                      brState,
+                      head,
+                      Date.now(),
+                      allLiveOnBranch,
+                      false,
+                    );
+                  }
+                }),
+              )
               .catch(() => {});
           }
           return r.state;

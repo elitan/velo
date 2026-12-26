@@ -218,19 +218,40 @@ async fn handle_replica_conn(
         .map_err(|_| std::io::Error::other("replication producer aborted"))??;
 
     // Response format: [4B magic "KREP"] [8B gen] [8B total_pages] [4B delta_count] { [8B pid] [4096B page] }*
+    // Enforce per-write timeouts so a stalled replica drops `page_rx`, unblocks the producer,
+    // and releases `CheckpointReader`'s GC read lock promptly.
     let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, &mut stream);
-    writer.write_all(REPL_MAGIC).await?;
-    writer.write_u64(generation).await?;
-    writer.write_u64(total_pages).await?;
-    writer.write_u32(delta_count).await?;
+    tokio::time::timeout(REQUEST_TIMEOUT, async {
+        writer.write_all(REPL_MAGIC).await?;
+        writer.write_u64(generation).await?;
+        writer.write_u64(total_pages).await?;
+        writer.write_u32(delta_count).await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await??;
     while let Some(item) = page_rx.recv().await {
         let (pid, page) = item?;
-        writer.write_u64(pid).await?;
-        writer.write_all(&page).await?;
+        tokio::time::timeout(REQUEST_TIMEOUT, async {
+            writer.write_u64(pid).await?;
+            writer.write_all(&page).await?;
+            Ok::<(), std::io::Error>(())
+        })
+        .await??;
     }
-    writer.flush().await?;
+    tokio::time::timeout(REQUEST_TIMEOUT, writer.flush()).await??;
     let _ = producer.await;
     Ok(())
+}
+
+fn file_sig(path: &Path) -> Option<(u64, u128)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
 }
 
 /// Read-Replica client: pulls ONLY changed 4KB CoW pages from a `ReplicationPrimary` over TCP
@@ -239,6 +260,10 @@ pub struct ReplicationReplica {
     primary_addr: SocketAddr,
     local_dir: PathBuf,
     known_hashes: HashMap<PageId, [u8; 32]>,
+    /// File fingerprint `(len, modified_nanos)` of `kvist.data` when `known_hashes` was captured.
+    /// If another writer or replica replaces `kvist.data` between syncs, we clear `known_hashes`
+    /// under `DirLock` before advertising hashes to the primary.
+    known_file_sig: Option<(u64, u128)>,
     store: Option<KvistStore>,
     secret: String,
 }
@@ -249,6 +274,7 @@ impl ReplicationReplica {
             primary_addr,
             local_dir: local_dir.into(),
             known_hashes: HashMap::new(),
+            known_file_sig: None,
             store: None,
             secret: String::new(),
         }
@@ -271,6 +297,13 @@ impl ReplicationReplica {
         // writer or replica can replace `kvist.data` between advertising hashes and copying it.
         let _dir_lock = kvist_store::DirLock::acquire(&self.local_dir)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+        let data_path_check = self.local_dir.join("kvist.data");
+        let cur_sig = file_sig(&data_path_check);
+        if self.known_file_sig != cur_sig {
+            self.known_hashes.clear();
+            self.known_file_sig = None;
+        }
 
         let mut stream = TcpStream::connect(self.primary_addr).await?;
         let mut server_nonce = [0u8; 32];
@@ -421,6 +454,7 @@ impl ReplicationReplica {
         let reopened = KvistStore::open_read_only(&self.local_dir, StoreConfig::default())
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         self.known_hashes = known;
+        self.known_file_sig = file_sig(&data_path);
         self.store = Some(reopened);
 
         Ok(ReplicaSyncReport {

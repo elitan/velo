@@ -1381,6 +1381,9 @@ fn restore_branch_from_vault_archive(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
+    // Advance the destination implicit-rowid watermark BEFORE staging any rows so even an
+    // auto-checkpoint during staging persists the new floor!
+    store.advance_implicit_rowid_floor(recovered_rowid_floor);
     store
         .create_branch_at_commit(&stage_branch, kvist_store::CommitId(0), now_ms)
         .map_err(|e| KvistError::Storage(e.to_string()))?;
@@ -1428,7 +1431,6 @@ fn restore_branch_from_vault_archive(
         drop(snap);
         drop(recovered);
 
-        store.advance_implicit_rowid_floor(recovered_rowid_floor);
         store
             .publish_branch_root(
                 target_branch_slug,
@@ -1439,6 +1441,7 @@ fn restore_branch_from_vault_archive(
                 format!("restore backup {backup_id} from archive"),
             )
             .map_err(|e| KvistError::Storage(e.to_string()))?;
+        let _ = store.checkpoint();
         Ok(())
     })();
 
