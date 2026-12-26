@@ -16,6 +16,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { Client } from "pg";
 import type { TransactionRunner } from "./adapters";
+import { sharePatch, type SharedResult } from "./frames";
 import type { KvistBranches } from "./branches";
 import { LoadGate, loadLimit } from "./loads";
 import type {
@@ -74,7 +75,7 @@ interface SubscriberBinding {
   subKey: string;
 }
 
-interface EvaluatedState {
+interface EvaluatedState extends SharedResult {
   status: "ok" | "error";
   data?: unknown;
   error?: { message: string; code?: string };
@@ -632,14 +633,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
       throw err;
     }
 
-    const patch: LiveQueryPatch = {
-      subKey: params.subKey,
-      queryName: def.name,
-      status: state.status,
-      data: state.data,
-      error: state.error,
-      fullTableScans: state.fullTableScans.length > 0 ? state.fullTableScans : undefined,
-    };
+    const patch = this.makePatch(shared, params.subKey, state);
 
     return { commitId: state.commitId, patch, unsubscribe: cleanupBinding };
   }
@@ -851,15 +845,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
             if (!rewound && prevHash !== undefined && nextState.hash === prevHash) {
               continue;
             }
-            entry.patches.push({
-              subKey: binding.subKey,
-              queryName: shared.def.name,
-              status: nextState.status,
-              data: nextState.data,
-              error: nextState.error,
-              fullTableScans:
-                nextState.fullTableScans.length > 0 ? nextState.fullTableScans : undefined,
-            });
+            entry.patches.push(this.makePatch(shared, binding.subKey, nextState));
           }
           if (!rewound && prevHash !== undefined && nextState.hash === prevHash) {
             this.metrics.suppressedNoOps += 1;
@@ -904,6 +890,24 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
         );
       }
     }
+  }
+
+  private makePatch(
+    shared: SharedSubscription<TTx, TAuth>,
+    subKey: string,
+    state: EvaluatedState,
+  ): LiveQueryPatch {
+    const patch: LiveQueryPatch = {
+      subKey,
+      queryName: shared.def.name,
+      status: state.status,
+      data: state.data,
+      error: state.error,
+      fullTableScans: state.fullTableScans.length > 0 ? state.fullTableScans : undefined,
+    };
+    // With one client there is nothing to share, so do not keep the text in memory.
+    if (shared.bindings.size > 1) sharePatch(patch, state);
+    return patch;
   }
 
   private async evaluateShared(

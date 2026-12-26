@@ -1,3 +1,4 @@
+import { encodeMessage } from "./frames";
 import type { LiveCommitBatchMessage, LiveQueryPatch, ServerToClientMessage } from "./types";
 
 export interface SocketLike {
@@ -101,7 +102,7 @@ export class Outbox {
 /** Nothing if a result cannot be JSON, such as a BigInt. It must not end up in a merged batch. */
 function encode(msg: ServerToClientMessage): string | undefined {
   try {
-    return JSON.stringify(msg);
+    return encodeMessage(msg);
   } catch {
     return undefined;
   }
