@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use kvist_store::{KvistStore, RowLockGuard};
+use kvist_store::{AdvisoryKey, KvistStore, RowLockGuard, StoreError};
 
 use crate::error::{SqlError, SqlResult};
 
@@ -135,11 +135,6 @@ impl Interrupt {
 
 impl Interrupt {
     /// To be called now and then while waiting for a lock: fails once the statement has to stop.
-    pub(crate) fn while_waiting(&self) -> impl Fn() -> SqlResult<()> + '_ {
-        let since = Instant::now();
-        move || self.check_waiting(since)
-    }
-
     pub(crate) fn check_waiting(&self, since: Instant) -> SqlResult<()> {
         self.check()?;
         self.lock_wait_seen
@@ -155,6 +150,14 @@ impl Interrupt {
             code: "55P03",
             message: "canceling statement due to lock timeout".into(),
         })
+    }
+}
+
+/// Fails if the branch was deleted. Whoever waits for a lock on it would wait for nothing.
+pub(crate) fn check_branch(store: &KvistStore, branch: &str, id: u64) -> SqlResult<()> {
+    match store.branch_id(branch) {
+        Some(current) if current == id => Ok(()),
+        _ => Err(StoreError::BranchNotFound(branch.to_string()).into()),
     }
 }
 
@@ -182,23 +185,34 @@ impl Drop for ClientWait {
     }
 }
 
-/// Takes row locks for one session.
+/// Takes locks for one session.
 pub(crate) struct Locker<'a> {
     pub store: &'a KvistStore,
     pub branch: &'a str,
+    pub branch_id: u64,
     pub owner: u64,
     pub interrupt: &'a Interrupt,
 }
 
 impl Locker<'_> {
     pub fn lock(&self, key: &[u8]) -> SqlResult<RowLockGuard> {
-        let keep_waiting = self.interrupt.while_waiting();
-        self.store
-            .lock_row(self.branch, key, self.owner, keep_waiting)
+        (self.store).lock_row(self.branch_id, key, self.owner, self.while_waiting())
+    }
+
+    pub fn lock_advisory(&self, key: &AdvisoryKey, for_tx: bool) -> SqlResult<()> {
+        (self.store).advisory_lock(key, self.owner, for_tx, self.while_waiting())
+    }
+
+    fn while_waiting(&self) -> impl Fn() -> SqlResult<()> + '_ {
+        let since = Instant::now();
+        move || {
+            check_branch(self.store, self.branch, self.branch_id)?;
+            self.interrupt.check_waiting(since)
+        }
     }
 
     pub fn try_lock(&self, key: &[u8]) -> Option<RowLockGuard> {
-        self.store.try_lock_row(self.branch, key, self.owner)
+        self.store.try_lock_row(self.branch_id, key, self.owner)
     }
 }
 

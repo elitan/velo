@@ -731,7 +731,7 @@ impl<'a> WalReader<'a> {
 
     /// The log to continue with once all records were read. Unless the file is `read_only`, cuts
     /// off everything after the last one: a lost record must not come back after new ones.
-    pub fn into_wal(self, read_only: bool) -> Result<Wal> {
+    pub fn into_wal(mut self, read_only: bool) -> Result<Wal> {
         let last_lsn = self.last_lsn.unwrap_or(0).max(self.checkpoint_lsn);
         // Start over if the checkpoint includes everything.
         let end = if last_lsn > self.checkpoint_lsn {
@@ -739,8 +739,21 @@ impl<'a> WalReader<'a> {
         } else {
             0
         };
-        if !read_only && end < self.file_len {
-            self.io.truncate(end)?;
+        if !read_only && self.file_len > 0 {
+            // The last process may have died before it synced these records, or after a sync
+            // failed: a later sync does not write such data again. Once clients see the records,
+            // they must stay.
+            self.buf.resize(READ_CHUNK, 0);
+            for at in (0..end).step_by(READ_CHUNK) {
+                let chunk = &mut self.buf[..READ_CHUNK.min((end - at) as usize)];
+                if self.io.read_at(at, chunk)? < chunk.len() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                }
+                self.io.write_at(at, chunk)?;
+            }
+            if end < self.file_len {
+                self.io.truncate(end)?;
+            }
             self.io.sync()?;
         }
         Ok(Wal::new(last_lsn + 1, end))

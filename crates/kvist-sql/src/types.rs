@@ -1,11 +1,12 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{SqlError, SqlResult};
+use crate::format;
 use crate::interval::PgInterval;
 use crate::numeric::PgNumeric;
 use crate::tsearch::{TsQuery, TsVector};
@@ -170,9 +171,10 @@ impl DataType {
             1187 => Self::Array(Box::new(Self::Interval)),
             1231 => Self::Array(Box::new(Self::Numeric)),
             2951 => Self::Array(Box::new(Self::Uuid)),
+            199 | 3807 => Self::Array(Box::new(Self::Jsonb)),
+            1028 => Self::Array(Box::new(Self::Int4)),
             3643 => Self::Array(Box::new(Self::TsVector)),
             3645 => Self::Array(Box::new(Self::TsQuery)),
-            3807 => Self::Array(Box::new(Self::Jsonb)),
             _ => Self::Text,
         }
     }
@@ -189,8 +191,11 @@ pub enum Value {
     Text(String),
     Bytea(Vec<u8>),
     Uuid(Uuid),
-    /// Microseconds since UNIX epoch (UTC).
+    /// `TIMESTAMPTZ`: microseconds since the UNIX epoch (UTC). Rows written by older versions
+    /// also use it for `TIMESTAMP` columns.
     Timestamp(i64),
+    /// `TIMESTAMP` without a time zone: the wall clock as microseconds since 1970-01-01.
+    LocalTimestamp(i64),
     /// Days since 1970-01-01.
     Date(i32),
     Interval(PgInterval),
@@ -217,6 +222,7 @@ impl Value {
             Self::Bytea(_) => DataType::Bytea,
             Self::Uuid(_) => DataType::Uuid,
             Self::Timestamp(_) => DataType::Timestamptz,
+            Self::LocalTimestamp(_) => DataType::Timestamp,
             Self::Date(_) => DataType::Date,
             Self::Interval(_) => DataType::Interval,
             Self::Jsonb(_) => DataType::Jsonb,
@@ -238,10 +244,11 @@ impl Value {
         match self {
             Self::Null => Ok(None),
             Self::Bool(b) => Ok(Some(*b)),
-            Self::Int64(i) => Ok(Some(*i != 0)),
-            Self::Text(s) => match s.to_ascii_lowercase().as_str() {
-                "t" | "true" | "1" | "yes" | "on" => Ok(Some(true)),
-                "f" | "false" | "0" | "no" | "off" => Ok(Some(false)),
+            Self::Text(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "t" | "tr" | "tru" | "true" | "1" | "y" | "ye" | "yes" | "on" => Ok(Some(true)),
+                "f" | "fa" | "fal" | "fals" | "false" | "0" | "n" | "no" | "of" | "off" => {
+                    Ok(Some(false))
+                }
                 _ => Err(SqlError::invalid_value(format!(
                     "invalid input syntax for type boolean: \"{s}\""
                 ))),
@@ -259,11 +266,7 @@ impl Value {
             Self::Float64(f) => Ok(Some(*f as i64)),
             Self::Numeric(n) => n.to_i64().map(Some),
             Self::Bool(b) => Ok(Some(if *b { 1 } else { 0 })),
-            Self::Text(s) => s
-                .trim()
-                .parse::<i64>()
-                .map(Some)
-                .map_err(|_| SqlError::invalid_value(format!("invalid integer: \"{s}\""))),
+            Self::Text(s) => parse_int(s).map(Some),
             other => Err(SqlError::invalid_value(format!(
                 "cannot convert {other} to integer"
             ))),
@@ -276,11 +279,7 @@ impl Value {
             Self::Float64(f) => Ok(Some(*f)),
             Self::Numeric(n) => Ok(Some(n.to_f64())),
             Self::Int64(i) => Ok(Some(*i as f64)),
-            Self::Text(s) => s
-                .trim()
-                .parse::<f64>()
-                .map(Some)
-                .map_err(|_| SqlError::invalid_value(format!("invalid float: \"{s}\""))),
+            Self::Text(s) => parse_float(s).map(Some),
             other => Err(SqlError::invalid_value(format!(
                 "cannot convert {other} to float"
             ))),
@@ -311,6 +310,15 @@ impl Value {
         }
     }
 
+    /// Microseconds since 1970-01-01 of a date or timestamp.
+    pub fn as_timestamp_us(&self) -> Option<i64> {
+        match self {
+            Self::Timestamp(us) | Self::LocalTimestamp(us) => Some(*us),
+            Self::Date(d) => Some(i64::from(*d).saturating_mul(86_400_000_000)),
+            _ => None,
+        }
+    }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::Text(s) => Some(s.as_str()),
@@ -336,11 +344,12 @@ impl Value {
     pub fn into_type(self, target: &DataType) -> SqlResult<Value> {
         match (&self, target) {
             (Self::Int64(_), DataType::Int8)
-            | (Self::Float64(_), DataType::Float4 | DataType::Float8)
+            | (Self::Float64(_), DataType::Float8)
             | (Self::Numeric(_), DataType::Numeric)
             | (Self::Bool(_), DataType::Bool)
             | (Self::Text(_), DataType::Text)
-            | (Self::Timestamp(_), DataType::Timestamp | DataType::Timestamptz) => Ok(self),
+            | (Self::Timestamp(_), DataType::Timestamptz)
+            | (Self::LocalTimestamp(_), DataType::Timestamp) => Ok(self),
             _ => self.cast_to(target),
         }
     }
@@ -350,8 +359,40 @@ impl Value {
         if self.is_null() {
             return Ok(Value::Null);
         }
+        if let Self::Jsonb(j) = self {
+            let expected = match target {
+                DataType::Bool => "boolean",
+                DataType::Int2
+                | DataType::Int4
+                | DataType::Int8
+                | DataType::Float4
+                | DataType::Float8
+                | DataType::Numeric => "numeric",
+                _ => "",
+            };
+            let value = match (j, expected) {
+                (_, "") => None,
+                (serde_json::Value::Null, _) => return Ok(Value::Null),
+                (serde_json::Value::Bool(b), "boolean") => Some(Value::Bool(*b)),
+                (serde_json::Value::Number(n), "numeric") => {
+                    Some(Value::Numeric(PgNumeric::parse(&n.to_string())?))
+                }
+                _ => {
+                    return Err(SqlError::Pg {
+                        code: "22023",
+                        message: format!("cannot cast jsonb value to type {expected}"),
+                    });
+                }
+            };
+            if let Some(v) = value {
+                return v.cast_to(target);
+            }
+        }
         match target {
-            DataType::Bool => Ok(Value::Bool(self.as_bool()?.unwrap())),
+            DataType::Bool => match self {
+                Self::Int64(i) => Ok(Value::Bool(*i != 0)),
+                _ => Ok(Value::Bool(self.as_bool()?.unwrap())),
+            },
             DataType::Int2 => {
                 let v = self.cast_i64()?;
                 if !(i16::MIN as i64..=i16::MAX as i64).contains(&v) {
@@ -367,10 +408,23 @@ impl Value {
                 Ok(Value::Int64(v))
             }
             DataType::Int8 => Ok(Value::Int64(self.cast_i64()?)),
-            DataType::Float4 | DataType::Float8 => Ok(Value::Float64(self.as_f64()?.unwrap())),
+            DataType::Float4 => to_float4(self.as_f64()?.unwrap()).map(Value::Float64),
+            DataType::Float8 => {
+                let f = self.as_f64()?.unwrap_or_default();
+                match self {
+                    Self::Numeric(n) if f.is_infinite() && n.is_finite() => {
+                        Err(SqlError::out_of_range("double precision"))
+                    }
+                    _ => Ok(Value::Float64(f)),
+                }
+            }
             DataType::Numeric => Ok(Value::Numeric(self.as_numeric()?.unwrap())),
             DataType::Interval => Ok(Value::Interval(self.as_interval()?.unwrap())),
-            DataType::Text => Ok(Value::Text(self.to_pg_text())),
+            DataType::Text => Ok(Value::Text(match self {
+                // A cast spells booleans out; plain output does not.
+                Self::Bool(b) => b.to_string(),
+                _ => self.to_pg_text(),
+            })),
             DataType::Bytea => match self {
                 Self::Bytea(b) => Ok(Self::Bytea(b.clone())),
                 Self::Text(s) => {
@@ -391,34 +445,35 @@ impl Value {
             },
             DataType::Date => match self {
                 Self::Date(d) => Ok(Self::Date(*d)),
-                Self::Timestamp(us) => Ok(Self::Date(us.div_euclid(86_400_000_000) as i32)),
+                Self::Timestamp(us) | Self::LocalTimestamp(us) => {
+                    Ok(Self::Date(us.div_euclid(86_400_000_000) as i32))
+                }
                 Self::Text(s) => parse_date(s).map(Self::Date),
                 _ => Err(SqlError::invalid_value("cannot cast to date")),
             },
-            DataType::Timestamp | DataType::Timestamptz => match self {
-                Self::Timestamp(us) => Ok(Self::Timestamp(*us)),
-                Self::Date(d) => Ok(Self::Timestamp(*d as i64 * 86_400_000_000)),
-                Self::Int64(i) => Ok(Self::Timestamp(*i)),
-                Self::Text(s) => parse_timestamp(s).map(Self::Timestamp),
-                _ => Err(SqlError::invalid_value("cannot cast to timestamp")),
-            },
+            DataType::Timestamp | DataType::Timestamptz => {
+                let zoned = *target == DataType::Timestamptz;
+                let us = match self {
+                    Self::Timestamp(us) | Self::LocalTimestamp(us) | Self::Int64(us) => *us,
+                    Self::Date(d) => (i64::from(*d).checked_mul(86_400_000_000))
+                        .ok_or_else(|| SqlError::datetime_range("timestamp out of range"))?,
+                    Self::Text(s) if zoned => parse_timestamp(s)?,
+                    // The offset of a `TIMESTAMP` literal is ignored.
+                    Self::Text(s) => parse_datetime(s, "timestamp")?.0,
+                    _ => return Err(SqlError::invalid_value("cannot cast to timestamp")),
+                };
+                Ok(if zoned {
+                    Self::Timestamp(us)
+                } else {
+                    Self::LocalTimestamp(us)
+                })
+            }
             DataType::Jsonb => match self {
                 Self::Jsonb(j) => Ok(Self::Jsonb(j.clone())),
                 Self::Text(s) => serde_json::from_str(s)
                     .map(Self::Jsonb)
                     .map_err(|e| SqlError::invalid_value(format!("invalid jsonb: {e}"))),
-                Self::Bool(b) => Ok(Self::Jsonb(serde_json::Value::Bool(*b))),
-                Self::Int64(i) => Ok(Self::Jsonb(serde_json::json!(*i))),
-                Self::Float64(f) => Ok(Self::Jsonb(serde_json::json!(*f))),
-                Self::Numeric(n) => {
-                    let s = n.to_pg_text();
-                    let j = match serde_json::from_str(&s) {
-                        Ok(v) => v,
-                        Err(_) => serde_json::Value::String(s),
-                    };
-                    Ok(Self::Jsonb(j))
-                }
-                _ => Ok(Self::Jsonb(serde_json::Value::String(self.to_pg_text()))),
+                _ => Ok(Self::Jsonb(crate::eval::value_to_json(self.clone()))),
             },
             DataType::Vector(dim) => {
                 let vec = match self {
@@ -489,7 +544,7 @@ impl Value {
             Self::Null => String::new(),
             Self::Bool(b) => if *b { "t" } else { "f" }.into(),
             Self::Int64(i) => i.to_string(),
-            Self::Float64(f) => format!("{f}"),
+            Self::Float64(f) => format::float8_text(*f),
             Self::Numeric(n) => n.to_pg_text(),
             Self::Text(s) => s.clone(),
             Self::Bytea(b) => {
@@ -501,38 +556,78 @@ impl Value {
                 out
             }
             Self::Uuid(u) => u.to_string(),
-            Self::Date(days) => {
-                let base = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-                base.checked_add_signed(chrono::Duration::days(*days as i64))
-                    .map(|d| d.format("%Y-%m-%d").to_string())
-                    .unwrap_or_else(|| format!("date({days})"))
-            }
+            Self::Date(days) => format::date_text(*days),
             Self::Interval(iv) => iv.to_pg_text(),
-            Self::Timestamp(us) => {
-                let secs = us.div_euclid(1_000_000);
-                let nanos = (us.rem_euclid(1_000_000) * 1_000) as u32;
-                DateTime::<Utc>::from_timestamp(secs, nanos)
-                    .map(|dt| dt.format("%Y-%m-%d %H:%M:%S%.6f+00").to_string())
-                    .unwrap_or_else(|| us.to_string())
-            }
-            Self::Jsonb(j) => j.to_string(),
+            Self::Timestamp(us) => format::timestamp_text(*us, "+00"),
+            Self::LocalTimestamp(us) => format::timestamp_text(*us, ""),
+            Self::Jsonb(j) => format::jsonb_text(j),
             Self::Vector(v) => {
                 let parts: Vec<String> = v.iter().map(|x| format!("{x}")).collect();
                 format!("[{}]", parts.join(","))
             }
             Self::TsVector(v) => v.to_string(),
             Self::TsQuery(q) => q.to_string(),
-            Self::Array(items) => {
-                let parts: Vec<String> = items
-                    .iter()
-                    .map(|it| match it {
-                        Self::Null => "NULL".into(),
-                        Self::Array(_) => it.to_pg_text(),
-                        other => quote_array_item(other.to_pg_text()),
-                    })
-                    .collect();
-                format!("{{{}}}", parts.join(","))
+            Self::Array(items) => array_text(items, &Self::to_pg_text),
+        }
+    }
+
+    /// Text sent to a client for a column of type `ty`. The value alone does not say whether it
+    /// is a `REAL`, and old rows do not say whether a timestamp has a time zone.
+    pub fn to_column_text(&self, ty: &DataType) -> String {
+        match (self, ty) {
+            (Self::Float64(f), DataType::Float4) => format::float4_text(*f as f32),
+            (Self::Timestamp(us) | Self::LocalTimestamp(us), DataType::Timestamp) => {
+                format::timestamp_text(*us, "")
             }
+            (Self::Timestamp(us) | Self::LocalTimestamp(us), DataType::Timestamptz) => {
+                format::timestamp_text(*us, "+00")
+            }
+            (Self::Array(items), DataType::Array(inner)) => {
+                array_text(items, &|v| v.to_column_text(inner))
+            }
+            _ => self.to_pg_text(),
+        }
+    }
+
+    /// An array of `items`, which may be arrays themselves, but then all of the same size.
+    pub(crate) fn array(items: Vec<Self>) -> SqlResult<Self> {
+        match array_dimensions(&items) {
+            Some(dims) if dims.is_empty() => Ok(Self::Array(Vec::new())),
+            Some(_) => Ok(Self::Array(items)),
+            None => Err(uneven_array()),
+        }
+    }
+
+    /// Can an equal value have another index key? The keys of JSON tell `1` from `1.0`.
+    pub(crate) fn has_other_keys(&self) -> bool {
+        fn has_whole_number(j: &serde_json::Value) -> bool {
+            match j {
+                serde_json::Value::Number(n) => n.as_f64().is_none_or(|f| f.fract() == 0.0),
+                serde_json::Value::Array(items) => items.iter().any(has_whole_number),
+                serde_json::Value::Object(map) => map.values().any(has_whole_number),
+                _ => false,
+            }
+        }
+        match self {
+            Self::Jsonb(j) => has_whole_number(j),
+            Self::Array(items) => items.iter().any(Self::has_other_keys),
+            _ => false,
+        }
+    }
+
+    /// Text inside index keys. It must never change: existing indexes contain it.
+    fn index_key_text(&self) -> String {
+        match self {
+            Self::Float64(f) => format!("{f}"),
+            Self::Timestamp(us) | Self::LocalTimestamp(us) => {
+                chrono::DateTime::from_timestamp_micros(*us)
+                    .map(|dt| dt.format("%Y-%m-%d %H:%M:%S%.6f+00").to_string())
+                    .unwrap_or_else(|| us.to_string())
+            }
+            Self::Interval(iv) => iv.index_key_text(),
+            Self::Jsonb(j) => j.to_string(),
+            Self::Array(items) => array_text(items, &Self::index_key_text),
+            _ => self.to_pg_text(),
         }
     }
 
@@ -556,21 +651,17 @@ impl Value {
             (Self::Text(a), Self::Text(b)) => Some(a.cmp(b)),
             (Self::Bytea(a), Self::Bytea(b)) => Some(a.cmp(b)),
             (Self::Uuid(a), Self::Uuid(b)) => Some(a.cmp(b)),
-            (Self::Timestamp(a), Self::Timestamp(b)) => Some(a.cmp(b)),
             (Self::Date(a), Self::Date(b)) => Some(a.cmp(b)),
-            (Self::Date(d), Self::Timestamp(us)) => {
-                let d_us = (*d as i64).saturating_mul(crate::interval::MICROS_PER_DAY);
-                Some(d_us.cmp(us))
-            }
-            (Self::Timestamp(us), Self::Date(d)) => {
-                let d_us = (*d as i64).saturating_mul(crate::interval::MICROS_PER_DAY);
-                Some(us.cmp(&d_us))
-            }
             (Self::TsVector(a), Self::TsVector(b)) => Some(a.cmp(b)),
             (Self::TsQuery(a), Self::TsQuery(b)) => Some(a.cmp(b)),
-            (Self::Jsonb(a), Self::Jsonb(b)) => Some(a.to_string().cmp(&b.to_string())),
+            (Self::Jsonb(a), Self::Jsonb(b)) => Some(format::cmp_jsonb(a, b)),
+            // `NULL` items are equal to each other and larger than any value.
+            (Self::Array(a), Self::Array(b)) => Some(a.cmp(b)),
             (Self::Text(a), b) => b.cmp_literal(a).map(Ordering::reverse),
             (a, Self::Text(b)) => a.cmp_literal(b),
+            (a, b) if a.as_timestamp_us().is_some() && b.as_timestamp_us().is_some() => {
+                Some(a.as_timestamp_us().cmp(&b.as_timestamp_us()))
+            }
             _ => Some(self.to_pg_text().cmp(&other.to_pg_text())),
         }
     }
@@ -592,6 +683,9 @@ impl Value {
             | Self::Uuid(_)
             | Self::Date(_)
             | Self::Timestamp(_)
+            | Self::LocalTimestamp(_)
+            | Self::Jsonb(_)
+            | Self::Array(_)
             | Self::Interval(_)
             | Self::TsVector(_)
             | Self::TsQuery(_) => text().cast_to(&self.data_type()),
@@ -659,7 +753,12 @@ pub fn encode_sort_key(values: &[Value], out: &mut Vec<u8>) {
             }
             Value::Float64(f) => {
                 out.push(0x03);
-                let bits = f.to_bits();
+                // -0 equals 0, and all NaNs are equal.
+                let bits = match *f {
+                    0.0 => 0,
+                    f if f.is_nan() => f64::NAN.abs().to_bits(),
+                    f => f.to_bits(),
+                };
                 let enc = if bits & (1u64 << 63) != 0 {
                     !bits
                 } else {
@@ -684,7 +783,7 @@ pub fn encode_sort_key(values: &[Value], out: &mut Vec<u8>) {
                 let u = (*d as u32) ^ (1u32 << 31);
                 out.extend_from_slice(&u.to_be_bytes());
             }
-            Value::Timestamp(us) => {
+            Value::Timestamp(us) | Value::LocalTimestamp(us) => {
                 out.push(0x08);
                 let u = (*us as u64) ^ (1u64 << 63);
                 out.extend_from_slice(&u.to_be_bytes());
@@ -699,7 +798,7 @@ pub fn encode_sort_key(values: &[Value], out: &mut Vec<u8>) {
             }
             other => {
                 out.push(0x09);
-                encode_escaped_bytes(other.to_pg_text().as_bytes(), out);
+                encode_escaped_bytes(other.index_key_text().as_bytes(), out);
             }
         }
     }
@@ -889,7 +988,7 @@ fn skip_value(src: &[u8], pos: &mut usize) -> SqlResult<()> {
             *pos += 1;
             Ok(())
         } // Bool
-        2 | 3 | 7 => {
+        2 | 3 | 7 | 16 => {
             *pos += 8;
             Ok(())
         } // Int64 | Float64 | Timestamp
@@ -970,6 +1069,10 @@ fn encode_value(v: &Value, out: &mut Vec<u8>) {
         }
         Value::Timestamp(us) => {
             out.push(7);
+            out.extend_from_slice(&us.to_le_bytes());
+        }
+        Value::LocalTimestamp(us) => {
+            out.push(16);
             out.extend_from_slice(&us.to_le_bytes());
         }
         Value::Date(d) => {
@@ -1112,6 +1215,9 @@ fn decode_value(src: &[u8], pos: &mut usize) -> SqlResult<Value> {
                 .map_err(|e| SqlError::internal(e.to_string()))?;
             Ok(Value::TsQuery(Box::new(TsQuery::parse(s)?)))
         }
+        16 => Ok(Value::LocalTimestamp(i64::from_le_bytes(
+            take(pos, 8)?.try_into().unwrap(),
+        ))),
         other => Err(SqlError::internal(format!("unknown value tag {other}"))),
     }
 }
@@ -1131,35 +1237,177 @@ fn decode_hex(hex: &str) -> SqlResult<Vec<u8>> {
     Ok(out)
 }
 
-pub fn parse_date(s: &str) -> SqlResult<i32> {
-    let d = NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
-        .map_err(|_| SqlError::invalid_value(format!("invalid date: \"{s}\"")))?;
-    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-    Ok((d - epoch).num_days() as i32)
+/// Integer input: decimal, or hexadecimal, octal and binary with a prefix. Digits may be grouped
+/// with underscores.
+fn parse_int(s: &str) -> SqlResult<i64> {
+    let bad = || SqlError::invalid_value(format!("invalid input syntax for type integer: \"{s}\""));
+    let t = s.trim();
+    let (neg, t) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let (radix, digits) = match t.get(..2) {
+        Some("0x" | "0X") => (16, &t[2..]),
+        Some("0o" | "0O") => (8, &t[2..]),
+        Some("0b" | "0B") => (2, &t[2..]),
+        _ => (10, t),
+    };
+    let digits = strip_digit_groups(digits, radix != 10).ok_or_else(bad)?;
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return Err(bad());
+    }
+    let sign = if neg { "-" } else { "" };
+    i64::from_str_radix(&format!("{sign}{digits}"), radix).map_err(|_| SqlError::Pg {
+        code: "22003",
+        message: format!("value \"{s}\" is out of range for type bigint"),
+    })
 }
 
-pub fn parse_timestamp(s: &str) -> SqlResult<i64> {
+/// Remove the underscores of `1_000`. Each one needs a digit on both sides.
+pub(crate) fn strip_digit_groups(digits: &str, leading: bool) -> Option<String> {
+    let ok =
+        !digits.ends_with('_') && !digits.contains("__") && (leading || !digits.starts_with('_'));
+    ok.then(|| digits.replace('_', ""))
+}
+
+fn parse_float(s: &str) -> SqlResult<f64> {
     let t = s.trim();
-    if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
-        return Ok(dt.timestamp_micros());
+    let f: f64 = t.parse().map_err(|_| {
+        SqlError::invalid_value(format!(
+            "invalid input syntax for type double precision: \"{s}\""
+        ))
+    })?;
+    let has_digit = |r: std::ops::RangeInclusive<u8>| {
+        t.bytes()
+            .take_while(|b| !matches!(b, b'e' | b'E'))
+            .any(|b| r.contains(&b))
+    };
+    if (f.is_infinite() && has_digit(b'0'..=b'9')) || (f == 0.0 && has_digit(b'1'..=b'9')) {
+        return Err(SqlError::Pg {
+            code: "22003",
+            message: format!("\"{s}\" is out of range for type double precision"),
+        });
     }
-    let local = t.strip_suffix(['Z', 'z']).or_else(|| t.strip_suffix("UTC"));
-    let local = local.unwrap_or(t).trim_end().replacen('T', " ", 1);
-    // The seconds are optional.
-    for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M"] {
-        if let Ok(dt) = DateTime::parse_from_str(&local, &format!("{fmt}%#z")) {
-            return Ok(dt.timestamp_micros());
+    Ok(f)
+}
+
+/// Round to `REAL`. The result is the `f64` with the same shortest decimal digits.
+fn to_float4(f: f64) -> SqlResult<f64> {
+    let r = f as f32;
+    if (r.is_infinite() && f.is_finite()) || (r == 0.0 && f != 0.0) {
+        return Err(SqlError::out_of_range("real"));
+    }
+    Ok(r.to_string().parse().unwrap_or(f64::from(r)))
+}
+
+pub fn parse_date(s: &str) -> SqlResult<i32> {
+    let (us, _) = parse_datetime(s, "date")?;
+    Ok(us.div_euclid(86_400_000_000) as i32)
+}
+
+/// Parse a `TIMESTAMPTZ`. Without an offset it is in UTC.
+pub fn parse_timestamp(s: &str) -> SqlResult<i64> {
+    let (local, offset) = parse_datetime(s, "timestamp")?;
+    (local.checked_sub(offset)).ok_or_else(|| SqlError::datetime_range("timestamp out of range"))
+}
+
+/// Parse `YYYY-MM-DD[{T| }HH:MM[:SS[.fff]]][zone]` into the wall clock and its offset from UTC, both
+/// in microseconds.
+fn parse_datetime(s: &str, ty: &str) -> SqlResult<(i64, i64)> {
+    let bad = || SqlError::Pg {
+        code: "22007",
+        message: format!("invalid input syntax for type {ty}: \"{s}\""),
+    };
+    let range = || SqlError::datetime_range(format!("date/time field value out of range: \"{s}\""));
+    // Number of leading digits, and the text after them.
+    fn digits(t: &str) -> Option<(i64, &str)> {
+        let n = t.bytes().take_while(u8::is_ascii_digit).count();
+        Some((t.get(..n)?.parse().ok()?, &t[n..]))
+    }
+    let (t, bc) = match s.trim() {
+        t if t.len() > 3 && t.as_bytes()[t.len() - 3..].eq_ignore_ascii_case(b" bc") => {
+            (&t[..t.len() - 3], true)
         }
-        if let Ok(ndt) = NaiveDateTime::parse_from_str(&local, fmt) {
-            return Ok(ndt.and_utc().timestamp_micros());
+        t => (t, false),
+    };
+    let ymd = |t| {
+        let (y, t) = digits(t)?;
+        let (m, t) = digits(t.strip_prefix('-')?)?;
+        let (d, t) = digits(t.strip_prefix('-')?)?;
+        Some((y, m, d, t))
+    };
+    let (year, month, day, mut rest) = ymd(t).ok_or_else(bad)?;
+    let year = if bc { 1 - year } else { year };
+    if year == 0 && !bc {
+        return Err(range());
+    }
+    let mut time_us = 0;
+    let clock = rest.strip_prefix(['T', 't']).unwrap_or(rest).trim_start();
+    if clock.starts_with(|c: char| c.is_ascii_digit()) && clock.len() < rest.len() {
+        let hm = |t| {
+            let (h, t) = digits(t)?;
+            let (m, t) = digits(t.strip_prefix(':')?)?;
+            Some((h, m, t))
+        };
+        let (h, m, t) = hm(clock).ok_or_else(bad)?;
+        let (mut sec, mut frac) = (0, 0);
+        rest = t;
+        if let Some(t) = rest.strip_prefix(':') {
+            (sec, rest) = digits(t).ok_or_else(bad)?;
+            if let Some(t) = rest.strip_prefix('.') {
+                let n = t.bytes().take_while(u8::is_ascii_digit).count();
+                let f: f64 = format!("0.{}", &t[..n]).parse().unwrap_or(0.0);
+                frac = (f * 1e6).round_ties_even() as i64;
+                rest = &t[n..];
+            }
         }
+        // 24:00:00 is the end of the day, and :60 the start of the next minute.
+        if h > 24 || m > 59 || sec > 60 || (h == 24 && (m, sec, frac) != (0, 0, 0)) {
+            return Err(range());
+        }
+        time_us = ((h * 60 + m) * 60 + sec) * 1_000_000 + frac;
     }
-    if let Ok(d) = NaiveDate::parse_from_str(&local, "%Y-%m-%d") {
-        return Ok(d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_micros());
-    }
-    Err(SqlError::invalid_value(format!(
-        "invalid input syntax for type timestamp: \"{s}\""
-    )))
+    let zone = rest.trim();
+    let offset_us = if zone.is_empty() || matches!(zone, "Z" | "z" | "UTC" | "utc" | "GMT") {
+        0
+    } else {
+        let (sign, t) = match zone.split_at_checked(1) {
+            Some(("+", t)) => (1, t),
+            Some(("-", t)) => (-1, t),
+            _ => return Err(bad()),
+        };
+        // `+02`, `+0230`, `+02:30` or `+02:30:15`.
+        let parts: Vec<&str> = match t.len() {
+            4 if !t.contains(':') && t.is_ascii() => vec![&t[..2], &t[2..]],
+            _ => t.split(':').collect(),
+        };
+        let mut secs = 0;
+        for (i, unit) in [3600, 60, 1].into_iter().enumerate() {
+            let Some(p) = parts.get(i) else { break };
+            let (n, "") = digits(p).ok_or_else(bad)? else {
+                return Err(bad());
+            };
+            if n > 59 {
+                return Err(range());
+            }
+            secs += n * unit;
+        }
+        if parts.len() > 3 || secs >= 16 * 3600 {
+            return Err(range());
+        }
+        sign * secs * 1_000_000
+    };
+    let date = (i32::try_from(year).ok())
+        .and_then(|y| {
+            NaiveDate::from_ymd_opt(y, u32::try_from(month).ok()?, u32::try_from(day).ok()?)
+        })
+        .ok_or_else(range)?;
+    let days = (date - NaiveDate::default()).num_days();
+    (days.checked_mul(86_400_000_000))
+        .and_then(|us| us.checked_add(time_us))
+        .filter(|us| *us >= format::MIN_TIMESTAMP)
+        .map(|us| (us, offset_us))
+        .ok_or_else(|| SqlError::datetime_range(format!("{ty} out of range: \"{s}\"")))
 }
 
 pub fn parse_vector_text(s: &str) -> SqlResult<Vec<f32>> {
@@ -1178,6 +1426,18 @@ pub fn parse_vector_text(s: &str) -> SqlResult<Vec<f32>> {
     Ok(out)
 }
 
+fn array_text(items: &[Value], item_text: &dyn Fn(&Value) -> String) -> String {
+    let parts: Vec<String> = items
+        .iter()
+        .map(|it| match it {
+            Value::Null => "NULL".into(),
+            Value::Array(_) => item_text(it),
+            other => quote_array_item(item_text(other)),
+        })
+        .collect();
+    format!("{{{}}}", parts.join(","))
+}
+
 /// Distances to `NaN` or infinite components have no order, so vectors may not contain them.
 fn check_vector_finite(components: &[f32]) -> SqlResult<()> {
     let name = match components.iter().find(|x| !x.is_finite()) {
@@ -1188,6 +1448,40 @@ fn check_vector_finite(components: &[f32]) -> SqlResult<()> {
     Err(SqlError::Pg {
         code: "22023",
         message: format!("{name} not allowed in vector"),
+    })
+}
+
+pub fn uneven_array() -> SqlError {
+    SqlError::Pg {
+        code: "2202E",
+        message: "multidimensional arrays must have sub-arrays with matching dimensions".into(),
+    }
+}
+
+/// The length of an array in each of its dimensions: nothing if it has no items, and `None` if
+/// the arrays inside of it differ.
+pub fn array_dimensions(items: &[Value]) -> Option<Vec<usize>> {
+    if !items.iter().any(|v| matches!(v, Value::Array(_))) {
+        return Some(if items.is_empty() {
+            Vec::new()
+        } else {
+            vec![items.len()]
+        });
+    }
+    let mut inner = items.iter().map(|v| match v {
+        Value::Array(items) => array_dimensions(items),
+        Value::Null => Some(Vec::new()),
+        _ => None,
+    });
+    let first = inner.next()??;
+    if !inner.all(|dims| dims.as_ref() == Some(&first)) {
+        return None;
+    }
+    let is_empty = first.is_empty();
+    Some(if is_empty {
+        first
+    } else {
+        [vec![items.len()], first].concat()
     })
 }
 
@@ -1258,10 +1552,12 @@ fn parse_pg_array_text(s: &str, inner: &DataType) -> SqlResult<Value> {
             match chars.next().ok_or_else(bad)? {
                 ',' => break,
                 '}' => {
-                    let done = Value::Array(open.pop().ok_or_else(bad)?);
+                    let items = open.pop().ok_or_else(bad)?;
                     match open.last_mut() {
-                        Some(outer) => outer.push(done),
-                        None if chars.next().is_none() => return Ok(done),
+                        Some(outer) => outer.push(Value::Array(items)),
+                        None if chars.next().is_none() => {
+                            return Value::array(items).map_err(|_| bad());
+                        }
                         None => return Err(bad()),
                     }
                 }
@@ -1302,4 +1598,33 @@ pub fn parse_as_of_timestamp_ms(expr: &str, now_ms: u64) -> SqlResult<u64> {
     }
     let us = parse_timestamp(s)?;
     Ok((us / 1_000).max(0) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Files of older versions have these bytes.
+    #[test]
+    fn stored_values_and_keys_keep_their_format() {
+        let json = Value::Jsonb(serde_json::json!({"a": 1.0, "b": [1, "x"]}));
+        let mut key = Vec::new();
+        encode_sort_key(&[json], &mut key);
+        assert_eq!(key, b"\x09{\"a\":1.0,\"b\":[1,\"x\"]}\0\0");
+
+        let vector = Value::Text("a:1 b:2".into()).cast_to(&DataType::TsVector);
+        let row = [
+            vector.unwrap(),
+            Value::LocalTimestamp(-5),
+            Value::Timestamp(7),
+            Value::Text("end".into()),
+        ];
+        let raw = encode_row(&row);
+        assert_eq!(decode_row(&raw).unwrap(), row);
+        for (i, value) in row.iter().enumerate() {
+            assert_eq!(decode_row_single(&raw, i).unwrap(), *value);
+        }
+        let last = Value::Date(i32::MAX).as_timestamp_us();
+        assert_eq!(last, Some(i64::MAX));
+    }
 }

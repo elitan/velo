@@ -6,9 +6,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use parking_lot::{Condvar, Mutex, ReentrantMutex, RwLock, RwLockReadGuard};
+use parking_lot::{Mutex, ReentrantMutex, RwLock, RwLockReadGuard};
 
 use crate::btree::{
     BTreeCursor, DiffEntry, DiffStats, MergeConflict, PageAlloc, btree_bulk_put_sorted,
@@ -21,7 +21,7 @@ use crate::dag::{BranchInfo, CommitId, CommitNode, DagState, MergeStrategy, Snap
 use crate::error::{Result, StoreError};
 use crate::flush::Flusher;
 use crate::io::{Clock, DirLock, OsFileIo, StorageIo, SystemClock, sync_dir};
-use crate::locks::{LOCK_POLL, LockKey, RowLockFuture, RowLockGuard, RowLockTable};
+use crate::locks::{AdvisoryKey, LockKey, LockTable, RowLockFuture, RowLockGuard};
 use crate::page::{PAGE_SIZE, Page, PageId};
 use crate::reactive::{CommitEvent, ReactiveRegistry};
 use crate::superblock::{FIRST_DATA_PAGE, Superblock};
@@ -163,193 +163,6 @@ struct WriteState {
     free_pages: Vec<PageId>,
 }
 
-type AdvisoryLockMap = HashMap<(String, String, bool, i64), (u64, u32, u32)>;
-
-/// Re-entrant PostgreSQL advisory lock table keyed by `(branch, database, is_two_key, key: i64)`
-/// with per-session owner tracking and separate session/transaction reference counts.
-struct AdvisoryLockTable {
-    state: Mutex<AdvisoryLockMap>,
-    cvar: Condvar,
-    /// Locks were taken for a transaction since the store was opened. Lets a commit that has
-    /// nothing to release skip `state`.
-    used_by_tx: AtomicBool,
-}
-
-impl AdvisoryLockTable {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(HashMap::new()),
-            cvar: Condvar::new(),
-            used_by_tx: AtomicBool::new(false),
-        }
-    }
-
-    /// Waits as long as `keep_waiting` allows, but gives up as a deadlock after 30 seconds.
-    fn lock<E: From<StoreError>>(
-        &self,
-        owner: u64,
-        (branch, database, is_two_key, key): (&str, &str, bool, i64),
-        is_xact: bool,
-        mut keep_waiting: impl FnMut() -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
-        let lk = (
-            branch.to_string(),
-            database.to_ascii_lowercase(),
-            is_two_key,
-            key,
-        );
-        self.used_by_tx.fetch_or(is_xact, Ordering::Relaxed);
-        let mut map = self.state.lock();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            match map.get_mut(&lk) {
-                None => {
-                    let counts = if is_xact { (0, 1) } else { (1, 0) };
-                    map.insert(lk, (owner, counts.0, counts.1));
-                    return Ok(());
-                }
-                Some((cur_owner, sess_cnt, xact_cnt)) if *cur_owner == owner => {
-                    if is_xact {
-                        *xact_cnt = xact_cnt.saturating_add(1);
-                    } else {
-                        *sess_cnt = sess_cnt.saturating_add(1);
-                    }
-                    return Ok(());
-                }
-                Some(_) => {
-                    if Instant::now() >= deadline {
-                        return Err(StoreError::Deadlock.into());
-                    }
-                    keep_waiting()?;
-                    self.cvar.wait_for(&mut map, LOCK_POLL);
-                }
-            }
-        }
-    }
-
-    fn try_lock(
-        &self,
-        owner: u64,
-        branch: &str,
-        database: &str,
-        is_two_key: bool,
-        key: i64,
-        is_xact: bool,
-    ) -> bool {
-        let lk = (
-            branch.to_string(),
-            database.to_ascii_lowercase(),
-            is_two_key,
-            key,
-        );
-        self.used_by_tx.fetch_or(is_xact, Ordering::Relaxed);
-        let mut map = self.state.lock();
-        match map.get_mut(&lk) {
-            None => {
-                let counts = if is_xact { (0, 1) } else { (1, 0) };
-                map.insert(lk, (owner, counts.0, counts.1));
-                true
-            }
-            Some((cur_owner, sess_cnt, xact_cnt)) if *cur_owner == owner => {
-                if is_xact {
-                    *xact_cnt = xact_cnt.saturating_add(1);
-                } else {
-                    *sess_cnt = sess_cnt.saturating_add(1);
-                }
-                true
-            }
-            Some(_) => false,
-        }
-    }
-
-    fn unlock_session(
-        &self,
-        owner: u64,
-        branch: &str,
-        database: &str,
-        is_two_key: bool,
-        key: i64,
-    ) -> bool {
-        let lk = (
-            branch.to_string(),
-            database.to_ascii_lowercase(),
-            is_two_key,
-            key,
-        );
-        let mut map = self.state.lock();
-        if let Some((cur_owner, sess_cnt, xact_cnt)) = map.get_mut(&lk)
-            && *cur_owner == owner
-            && *sess_cnt > 0
-        {
-            *sess_cnt -= 1;
-            if *sess_cnt == 0 && *xact_cnt == 0 {
-                map.remove(&lk);
-                self.cvar.notify_all();
-            }
-            return true;
-        }
-        false
-    }
-
-    fn prune_branch(&self, branch: &str) {
-        let mut map = self.state.lock();
-        let before = map.len();
-        map.retain(|(b, _, _, _), _| b != branch);
-        if map.len() != before {
-            self.cvar.notify_all();
-        }
-    }
-
-    fn unlock_session_all(&self, owner: u64) {
-        let mut map = self.state.lock();
-        let mut freed = false;
-        map.retain(|_, (cur_owner, sess_cnt, xact_cnt)| {
-            if *cur_owner == owner {
-                *sess_cnt = 0;
-                if *xact_cnt == 0 {
-                    freed = true;
-                    return false;
-                }
-            }
-            true
-        });
-        if freed {
-            self.cvar.notify_all();
-        }
-    }
-
-    fn unlock_xact_all(&self, owner: u64) {
-        // The owner itself set this if it has any.
-        if !self.used_by_tx.load(Ordering::Relaxed) {
-            return;
-        }
-        let mut map = self.state.lock();
-        let mut freed = false;
-        map.retain(|_, (cur_owner, sess_cnt, xact_cnt)| {
-            if *cur_owner == owner {
-                *xact_cnt = 0;
-                if *sess_cnt == 0 {
-                    freed = true;
-                    return false;
-                }
-            }
-            true
-        });
-        if freed {
-            self.cvar.notify_all();
-        }
-    }
-
-    fn unlock_everything(&self, owner: u64) {
-        let mut map = self.state.lock();
-        let before = map.len();
-        map.retain(|_, (cur_owner, _, _)| *cur_owner != owner);
-        if map.len() != before {
-            self.cvar.notify_all();
-        }
-    }
-}
-
 /// Callback invoked in nanoseconds whenever a new `CommitId` lands on a branch.
 pub type CommitListener = Arc<dyn Fn(&str, CommitId) + Send + Sync>;
 
@@ -432,11 +245,7 @@ struct StoreShared {
     /// Lock-free cached B+Tree root PageId for `"main"` (1ns Acquire read, zero RwLock contention!).
     main_root_page: AtomicU64,
     /// 64-shard per-row lock table for `READ COMMITTED` EvalPlanQual concurrency.
-    row_locks: Arc<RowLockTable>,
-    /// PostgreSQL-compatible advisory lock table (`pg_advisory_lock`, `pg_try_advisory_lock`, ...).
-    advisory_locks: AdvisoryLockTable,
-    /// Monotonic session ID generator for advisory lock ownership.
-    session_id_seq: AtomicU64,
+    locks: Arc<LockTable>,
     /// Lock-free monotonic counter for keyless table implicit rowids (zero `seq_key` contention!).
     implicit_rowid_seq: AtomicU64,
     /// Reactive commit listeners (powers live CDC, SSE invalidation, and PG `LISTEN`/`NOTIFY`).
@@ -725,10 +534,9 @@ impl StoreShared {
                     return Err(StoreError::BranchNotFound(name.clone()));
                 }
                 self.sequences.lock().remove(name);
-                // Prune advisory locks & reactive subscriptions while `write_state` + `dag` write
+                // Prune reactive subscriptions while `write_state` + `dag` write
                 // lock are held so a concurrently recreated branch with the same slug cannot lose
                 // its newly registered state.
-                self.advisory_locks.prune_branch(name);
                 self.reactive.remove_branch(name);
                 self.branch_deletes.fetch_add(1, Ordering::Release);
                 Ok(None)
@@ -1516,6 +1324,12 @@ impl KvistStore {
         let cache = Arc::new(PageCache::new(config.cache_pages));
         let (mut superblock, mut dag, current_meta_page) =
             if let Some(sb) = Superblock::load_latest(&*data_io)? {
+                // Like the records in `WalReader::into_wal`: the last process may have written this
+                // without being able to sync it.
+                if !read_only {
+                    sb.write_to(&*data_io)?;
+                    data_io.sync()?;
+                }
                 let dag = if sb.dag_meta_page != 0 && sb.dag_meta_len > 0 {
                     let bytes = read_meta_blob(
                         &*data_io,
@@ -1581,9 +1395,7 @@ impl KvistStore {
             write_state: Mutex::new(ws),
             catalog_version: AtomicU64::new(1),
             main_root_page: AtomicU64::new(init_main_root),
-            row_locks: Arc::new(RowLockTable::new()),
-            advisory_locks: AdvisoryLockTable::new(),
-            session_id_seq: AtomicU64::new(1),
+            locks: Arc::new(LockTable::new()),
             implicit_rowid_seq: AtomicU64::new(0),
             commit_listeners: RwLock::new(Vec::new()),
             sequences: Mutex::default(),
@@ -1989,7 +1801,7 @@ impl KvistStore {
         *next = (*next).max(min_next);
     }
 
-    /// Identifies a session to `lock_row`.
+    /// Identifies a session to `lock_row` and `advisory_lock`.
     pub fn new_lock_owner() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         NEXT.fetch_add(1, Ordering::Relaxed)
@@ -2000,100 +1812,66 @@ impl KvistStore {
     /// Released automatically when the returned `RowLockGuard` is dropped (on `COMMIT`/`ROLLBACK`).
     pub fn lock_row<E: From<StoreError>>(
         &self,
-        branch: &str,
+        branch_id: u64,
         key: &[u8],
         owner: u64,
         keep_waiting: impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<RowLockGuard, E> {
-        let key = LockKey::new(branch, key);
-        self.shared.row_locks.lock(key, owner, keep_waiting)
+        let key = LockKey::new(branch_id, key);
+        self.shared.locks.lock(key, owner, keep_waiting)
     }
 
     /// Like `lock_row`, but without blocking the thread.
-    pub fn lock_row_async(&self, branch: &str, key: &[u8], owner: u64) -> RowLockFuture {
-        let table = Arc::clone(&self.shared.row_locks);
-        RowLockFuture::new(table, LockKey::new(branch, key), owner)
+    pub fn lock_row_async(&self, branch_id: u64, key: &[u8], owner: u64) -> RowLockFuture {
+        let table = Arc::clone(&self.shared.locks);
+        RowLockFuture::new(table, LockKey::new(branch_id, key), owner)
     }
 
     /// Like `lock_row`, but returns `None` instead of waiting.
-    pub fn try_lock_row(&self, branch: &str, key: &[u8], owner: u64) -> Option<RowLockGuard> {
-        let key = LockKey::new(branch, key);
-        self.shared.row_locks.try_lock(&key, owner)
+    pub fn try_lock_row(&self, branch_id: u64, key: &[u8], owner: u64) -> Option<RowLockGuard> {
+        let key = LockKey::new(branch_id, key);
+        self.shared.locks.try_lock(&key, owner)
     }
 
-    /// Keys of all rows of `branch` that someone other than `owner` has locked.
-    pub fn rows_locked_by_others(&self, branch: &str, owner: u64) -> Vec<Vec<u8>> {
-        self.shared.row_locks.locked_by_others(branch, owner)
+    /// Keys of all rows of a branch that someone other than `owner` has locked.
+    pub fn rows_locked_by_others(&self, branch_id: u64, owner: u64) -> Vec<Vec<u8>> {
+        self.shared.locks.locked_by_others(branch_id, owner)
     }
 
-    /// Allocate a unique monotonic owner ID for session/transaction advisory locks.
-    pub fn next_session_id(&self) -> u64 {
-        self.shared.session_id_seq.fetch_add(1, Ordering::Relaxed)
-    }
-
-    /// Take an advisory lock, `(branch, database, is_two_key, key)`, for the session or (`is_xact`)
-    /// for the transaction. Waits as long as `keep_waiting` allows.
+    /// Take an advisory lock for the session, or for the transaction (`for_tx`). Waits as long as
+    /// `keep_waiting` allows.
     pub fn advisory_lock<E: From<StoreError>>(
         &self,
+        key: &AdvisoryKey,
         owner: u64,
-        lock: (&str, &str, bool, i64),
-        is_xact: bool,
+        for_tx: bool,
         keep_waiting: impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        self.shared
-            .advisory_locks
-            .lock(owner, lock, is_xact, keep_waiting)
+        (self.shared.locks).lock_advisory(key, owner, for_tx, keep_waiting)
     }
 
-    pub fn try_advisory_lock(
-        &self,
-        owner: u64,
-        branch: &str,
-        database: &str,
-        is_two_key: bool,
-        key: i64,
-    ) -> bool {
-        self.shared
-            .advisory_locks
-            .try_lock(owner, branch, database, is_two_key, key, false)
+    pub fn try_advisory_lock(&self, key: &AdvisoryKey, owner: u64, for_tx: bool) -> bool {
+        self.shared.locks.try_lock_advisory(key, owner, for_tx)
     }
 
-    pub fn try_advisory_lock_xact(
-        &self,
-        owner: u64,
-        branch: &str,
-        database: &str,
-        is_two_key: bool,
-        key: i64,
-    ) -> bool {
-        self.shared
-            .advisory_locks
-            .try_lock(owner, branch, database, is_two_key, key, true)
-    }
-
-    pub fn advisory_unlock(
-        &self,
-        owner: u64,
-        branch: &str,
-        database: &str,
-        is_two_key: bool,
-        key: i64,
-    ) -> bool {
-        self.shared
-            .advisory_locks
-            .unlock_session(owner, branch, database, is_two_key, key)
+    /// Release a session lock once. Returns whether `owner` had it.
+    pub fn advisory_unlock(&self, key: &AdvisoryKey, owner: u64) -> bool {
+        self.shared.locks.unlock_advisory(key, owner)
     }
 
     pub fn advisory_unlock_all(&self, owner: u64) {
-        self.shared.advisory_locks.unlock_session_all(owner);
+        self.shared.locks.unlock_advisory_session(owner);
     }
 
-    pub fn advisory_unlock_xact_all(&self, owner: u64) {
-        self.shared.advisory_locks.unlock_xact_all(owner);
+    /// The advisory locks that `owner` took for its transaction, and how often.
+    pub fn advisory_locks_of_xact(&self, owner: u64) -> Vec<(AdvisoryKey, u32)> {
+        self.shared.locks.advisory_of_tx(owner)
     }
 
-    pub fn advisory_release_session(&self, owner: u64) {
-        self.shared.advisory_locks.unlock_everything(owner);
+    /// Release what `owner` took for its transaction, except what `advisory_locks_of_xact`
+    /// returned earlier.
+    pub fn advisory_unlock_xact(&self, owner: u64, keep: &[(AdvisoryKey, u32)]) {
+        self.shared.locks.unlock_advisory_tx(owner, keep);
     }
 
     pub fn commit(&self, batch: WriteBatch) -> Result<CommitId> {

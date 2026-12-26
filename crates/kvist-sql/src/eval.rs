@@ -1,16 +1,16 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 
-use chrono::{DateTime, Datelike, Timelike, Utc};
+use chrono::Utc;
 use uuid::Uuid;
 
 thread_local! {
-    /// When a session is pinned to `kvist.as_of_commit`, `NOW()` / `CURRENT_TIMESTAMP` /
-    /// `CURRENT_DATE` evaluate deterministically against that commit's DAG timestamp!
+    /// `NOW()` / `CURRENT_TIMESTAMP` / `CURRENT_DATE` of the running statement: when its transaction
+    /// began, or the time of the commit that `kvist.as_of_commit` is set to.
     static PINNED_NOW_US: Cell<Option<i64>> = const { Cell::new(None) };
 }
 
-/// Scoped RAII guard that pins SQL `NOW()` / `CURRENT_DATE` for deterministic time-travel queries.
+/// Scoped RAII guard that pins SQL `NOW()` / `CURRENT_DATE`.
 pub struct PinnedNowGuard {
     prev: Option<i64>,
 }
@@ -35,18 +35,32 @@ fn effective_now_us() -> i64 {
 
 use crate::ast::{BinaryOp, Expr, UnaryOp};
 use crate::error::{SqlError, SqlResult};
+use crate::interval::PgInterval;
 use crate::multimodal::{
     VectorMetric, inline_bm25_score, jsonb_contains, jsonb_get, vector_distance,
 };
 use crate::tsearch;
 use crate::types::{DataType, Value};
 
+/// Column names and values of a row from a surrounding query.
+#[derive(Debug, Clone)]
+pub struct OuterRow {
+    pub names: Vec<(Option<String>, String)>,
+    pub values: Vec<Value>,
+    /// Their types, see `RowEnv::types`.
+    pub types: Vec<DataType>,
+}
+
 /// Row binding environment for expression evaluation (supports qualified `alias.col` and unqualified `col`).
 pub struct RowEnv<'a> {
     pub col_names: &'a [(Option<String>, String)],
     pub values: &'a [Value],
+    /// The types of the columns, or nothing if these are not known.
+    pub types: &'a [DataType],
     pub params: &'a [Value],
     pub active_branch: &'a str,
+    /// Rows of the surrounding queries, innermost last. Names not found in this row are looked up here.
+    pub outer: &'a [OuterRow],
 }
 
 impl<'a> RowEnv<'a> {
@@ -54,12 +68,33 @@ impl<'a> RowEnv<'a> {
         Self {
             col_names: &[],
             values: &[],
+            types: &[],
             params,
             active_branch,
+            outer: &[],
         }
     }
 
     pub fn lookup(&self, qualifier: Option<&str>, name: &str) -> SqlResult<Value> {
+        let own = self.lookup_own(qualifier, name);
+        if own.is_ok() || self.outer.is_empty() {
+            return own;
+        }
+        let in_row = |row: &OuterRow| {
+            let env = RowEnv {
+                col_names: &row.names,
+                values: &row.values,
+                types: &row.types,
+                params: self.params,
+                active_branch: self.active_branch,
+                outer: &[],
+            };
+            env.lookup_own(qualifier, name).ok()
+        };
+        self.outer.iter().rev().find_map(in_row).map_or(own, Ok)
+    }
+
+    fn lookup_own(&self, qualifier: Option<&str>, name: &str) -> SqlResult<Value> {
         if let Some(q) = qualifier {
             for ((tbl, col), val) in self.col_names.iter().zip(self.values.iter()) {
                 if tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(q))
@@ -114,24 +149,7 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
                 Err(SqlError::syntax("empty identifier"))
             }
         }
-        Expr::Unary { op, expr } => {
-            let v = eval_expr(expr, env)?;
-            match op {
-                UnaryOp::Not => match v.as_bool()? {
-                    None => Ok(Value::Null),
-                    Some(b) => Ok(Value::Bool(!b)),
-                },
-                UnaryOp::Neg => match v {
-                    Value::Null => Ok(Value::Null),
-                    Value::Int64(i) => i.checked_neg().map(Value::Int64).ok_or_else(int_range),
-                    Value::Float64(f) => Ok(Value::Float64(-f)),
-                    Value::Numeric(n) => Ok(Value::Numeric(n.neg())),
-                    Value::Interval(iv) => Ok(Value::Interval(iv.neg())),
-                    _ => Err(SqlError::invalid_value("cannot negate non-numeric value")),
-                },
-                UnaryOp::Plus => Ok(v),
-            }
-        }
+        Expr::Unary { op, expr } => eval_unary(*op, eval_expr(expr, env)?),
         Expr::Binary { left, op, right } => {
             // Short-circuit SQL three-valued logic for AND / OR
             if *op == BinaryOp::And {
@@ -177,25 +195,7 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
             let v = eval_expr(expr, env)?;
             let lo = eval_expr(low, env)?;
             let hi = eval_expr(high, env)?;
-            let ge = if v.is_null() || lo.is_null() {
-                None
-            } else {
-                v.cmp_sql(&lo).map(|o| o != Ordering::Less)
-            };
-            let le = if v.is_null() || hi.is_null() {
-                None
-            } else {
-                v.cmp_sql(&hi).map(|o| o != Ordering::Greater)
-            };
-            let inside = match (ge, le) {
-                (Some(true), Some(true)) => Some(true),
-                (Some(false), _) | (_, Some(false)) => Some(false),
-                _ => None,
-            };
-            Ok(match inside {
-                Some(b) => Value::Bool(if *negated { !b } else { b }),
-                None => Value::Null,
-            })
+            eval_between(v, lo, hi, *negated)
         }
         Expr::InList {
             expr,
@@ -211,7 +211,7 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
                 let iv = eval_expr(item, env)?;
                 if iv.is_null() {
                     saw_null = true;
-                } else if v.cmp_sql(&iv) == Some(Ordering::Equal) {
+                } else if eval_binary(BinaryOp::Eq, v.clone(), iv)?.as_bool()? == Some(true) {
                     return Ok(Value::Bool(!negated));
                 }
             }
@@ -228,15 +228,7 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
             numeric_scale,
         } => {
             let v = eval_expr(expr, env)?;
-            let casted = v.cast_to(data_type)?;
-            if let Value::Numeric(ref n) = casted
-                && (numeric_precision.is_some() || numeric_scale.is_some())
-            {
-                return Ok(Value::Numeric(
-                    n.apply_precision_scale(*numeric_precision, *numeric_scale)?,
-                ));
-            }
-            Ok(casted)
+            eval_cast(v, data_type, *numeric_precision, *numeric_scale)
         }
         Expr::Subscript { expr, index } => {
             let base = eval_expr(expr, env)?;
@@ -303,7 +295,7 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
             for it in items {
                 vals.push(eval_expr(it, env)?);
             }
-            Ok(Value::Array(vals))
+            Value::array(vals)
         }
         Expr::Function { name, args, .. } => eval_scalar_function(name, args, env),
         Expr::Wildcard => Err(SqlError::syntax("unexpected '*' in scalar expression")),
@@ -314,139 +306,205 @@ pub fn eval_expr(expr: &Expr, env: &RowEnv<'_>) -> SqlResult<Value> {
     }
 }
 
+/// `v [NOT] BETWEEN low AND high`, which is `v >= low AND v <= high`: false if one side is false,
+/// even if the other is `NULL`.
+pub fn eval_between(v: Value, low: Value, high: Value, negated: bool) -> SqlResult<Value> {
+    let ge = eval_binary(BinaryOp::Gte, v.clone(), low)?.as_bool()?;
+    let le = eval_binary(BinaryOp::Lte, v, high)?.as_bool()?;
+    let inside = match (ge, le) {
+        (Some(true), Some(true)) => true,
+        (Some(false), _) | (_, Some(false)) => false,
+        _ => return Ok(Value::Null),
+    };
+    Ok(Value::Bool(inside != negated))
+}
+
+pub fn eval_cast(
+    v: Value,
+    ty: &DataType,
+    precision: Option<u16>,
+    scale: Option<u16>,
+) -> SqlResult<Value> {
+    match v.into_type(ty)? {
+        Value::Numeric(n) if precision.is_some() || scale.is_some() => n
+            .apply_precision_scale(precision, scale)
+            .map(Value::Numeric),
+        // `varchar(n)`
+        Value::Text(s) if *ty == DataType::Text && precision.is_some() => {
+            let len = precision.map_or(usize::MAX, usize::from);
+            Ok(Value::Text(match s.char_indices().nth(len) {
+                Some((end, _)) => s[..end].to_string(),
+                None => s,
+            }))
+        }
+        v => Ok(v),
+    }
+}
+
+pub fn eval_unary(op: UnaryOp, v: Value) -> SqlResult<Value> {
+    match (op, v) {
+        (_, Value::Null) => Ok(Value::Null),
+        (UnaryOp::Not, v) => Ok(v.as_bool()?.map_or(Value::Null, |b| Value::Bool(!b))),
+        (UnaryOp::Plus, v) => Ok(v),
+        (UnaryOp::Neg, Value::Int64(i)) => i.checked_neg().map(Value::Int64).ok_or_else(int_range),
+        (UnaryOp::Neg, Value::Float64(f)) => Ok(Value::Float64(-f)),
+        (UnaryOp::Neg, Value::Numeric(n)) => Ok(Value::Numeric(n.neg())),
+        (UnaryOp::Neg, Value::Interval(iv)) => iv.neg().map(Value::Interval),
+        (UnaryOp::Neg, v) => Err(SqlError::undefined_operator(format!(
+            "- {}",
+            v.data_type().pg_display_name()
+        ))),
+    }
+}
+
+fn no_operator(op: &str, l: &Value, r: &Value) -> SqlError {
+    let (l, r) = (l.data_type(), r.data_type());
+    SqlError::undefined_operator(format!(
+        "{} {op} {}",
+        l.pg_display_name(),
+        r.pg_display_name()
+    ))
+}
+
+/// Fails for types that PostgreSQL does not compare, such as `BOOL` and `INT`. Text is fine: it
+/// may be an untyped literal or parameter.
+fn check_comparable(op: &str, l: &Value, r: &Value) -> SqlResult<()> {
+    let class = |v: &Value| match v {
+        Value::Null | Value::Text(_) | Value::Vector(_) => 0,
+        Value::Int64(_) | Value::Float64(_) | Value::Numeric(_) => 1,
+        Value::Timestamp(_) | Value::LocalTimestamp(_) | Value::Date(_) => 2,
+        Value::Bool(_) => 3,
+        Value::Bytea(_) => 4,
+        Value::Uuid(_) => 5,
+        Value::Interval(_) => 6,
+        Value::Jsonb(_) => 7,
+        Value::Array(_) => 8,
+        Value::TsVector(_) => 9,
+        Value::TsQuery(_) => 10,
+    };
+    match (class(l), class(r)) {
+        (0, _) | (_, 0) => Ok(()),
+        (a, b) if a == b => Ok(()),
+        _ => Err(no_operator(op, l, r)),
+    }
+}
+
 pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
     if lv.is_null() || rv.is_null() {
-        return Ok(Value::Null);
+        return match (op, lv, rv) {
+            // Appending a `NULL` array changes nothing.
+            (BinaryOp::Concat, a @ Value::Array(_), _)
+            | (BinaryOp::Concat, _, a @ Value::Array(_)) => Ok(a),
+            _ => Ok(Value::Null),
+        };
     }
     if let Some(result) = tsearch::functions::combine_operator(op, &lv, &rv) {
         return result;
     }
+    let compare = |symbol: &str, holds: fn(Ordering) -> bool| {
+        check_comparable(symbol, &lv, &rv)?;
+        let order = lv.cmp_sql(&rv);
+        Ok(order.map_or(Value::Null, |o| Value::Bool(holds(o))))
+    };
     match op {
         BinaryOp::TsMatch => tsearch::functions::match_operator(&lv, &rv).map(Value::Bool),
-        BinaryOp::Eq => Ok(Value::Bool(lv.cmp_sql(&rv) == Some(Ordering::Equal))),
-        BinaryOp::Neq => Ok(Value::Bool(lv.cmp_sql(&rv) != Some(Ordering::Equal))),
-        BinaryOp::Lt => Ok(Value::Bool(lv.cmp_sql(&rv) == Some(Ordering::Less))),
-        BinaryOp::Lte => Ok(Value::Bool(matches!(
-            lv.cmp_sql(&rv),
-            Some(Ordering::Less | Ordering::Equal)
-        ))),
-        BinaryOp::Gt => Ok(Value::Bool(lv.cmp_sql(&rv) == Some(Ordering::Greater))),
-        BinaryOp::Gte => Ok(Value::Bool(matches!(
-            lv.cmp_sql(&rv),
-            Some(Ordering::Greater | Ordering::Equal)
-        ))),
+        BinaryOp::Eq => compare("=", Ordering::is_eq),
+        BinaryOp::Neq => compare("<>", Ordering::is_ne),
+        BinaryOp::Lt => compare("<", Ordering::is_lt),
+        BinaryOp::Lte => compare("<=", Ordering::is_le),
+        BinaryOp::Gt => compare(">", Ordering::is_gt),
+        BinaryOp::Gte => compare(">=", Ordering::is_ge),
         BinaryOp::Add => match (lv, rv) {
             (Value::Timestamp(us), Value::Interval(iv))
             | (Value::Interval(iv), Value::Timestamp(us)) => {
                 Ok(Value::Timestamp(iv.add_to_timestamp_us(us)?))
             }
+            (Value::LocalTimestamp(us), Value::Interval(iv))
+            | (Value::Interval(iv), Value::LocalTimestamp(us)) => {
+                Ok(Value::LocalTimestamp(iv.add_to_timestamp_us(us)?))
+            }
             (Value::Date(d), Value::Interval(iv)) | (Value::Interval(iv), Value::Date(d)) => {
                 let ts = (d as i64) * crate::interval::MICROS_PER_DAY;
-                Ok(Value::Timestamp(iv.add_to_timestamp_us(ts)?))
+                Ok(Value::LocalTimestamp(iv.add_to_timestamp_us(ts)?))
             }
             (Value::Date(d), Value::Int64(delta)) | (Value::Int64(delta), Value::Date(d)) => {
                 shift_date(d, Some(delta))
             }
-            (Value::Interval(a), Value::Interval(b)) => Ok(Value::Interval(a.add(b))),
+            (Value::Interval(a), Value::Interval(b)) => a.add(b).map(Value::Interval),
+            // An untyped literal next to an interval is an interval too.
+            (Value::Interval(a), Value::Text(b)) | (Value::Text(b), Value::Interval(a)) => {
+                a.add(PgInterval::parse(&b)?).map(Value::Interval)
+            }
             (Value::Timestamp(us), Value::Int64(delta))
             | (Value::Int64(delta), Value::Timestamp(us)) => Ok(Value::Timestamp(
                 us.checked_add(delta).ok_or_else(ts_range)?,
             )),
-            (l, r) => numeric_bin(
-                l,
-                r,
-                |a, b| a.checked_add(b).ok_or_else(int_range),
-                |a, b| Ok(a + b),
-                |a, b| Ok(a.add(&b)),
-            ),
+            (l, r) => arithmetic(op, l, r),
         },
         BinaryOp::Sub => match (lv, rv) {
             (Value::Timestamp(us), Value::Interval(iv)) => {
                 Ok(Value::Timestamp(iv.sub_from_timestamp_us(us)?))
             }
+            (Value::LocalTimestamp(us), Value::Interval(iv)) => {
+                Ok(Value::LocalTimestamp(iv.sub_from_timestamp_us(us)?))
+            }
             (Value::Date(d), Value::Interval(iv)) => {
                 let ts = (d as i64) * crate::interval::MICROS_PER_DAY;
-                Ok(Value::Timestamp(iv.sub_from_timestamp_us(ts)?))
+                Ok(Value::LocalTimestamp(iv.sub_from_timestamp_us(ts)?))
             }
             (Value::Date(d), Value::Int64(delta)) => shift_date(d, delta.checked_neg()),
             (Value::Date(a), Value::Date(b)) => Ok(Value::Int64(a as i64 - b as i64)),
-            (Value::Interval(a), Value::Interval(b)) => Ok(Value::Interval(a.sub(b))),
+            (Value::Interval(a), Value::Interval(b)) => a.sub(b).map(Value::Interval),
+            (Value::Interval(a), Value::Text(b)) => {
+                a.sub(PgInterval::parse(&b)?).map(Value::Interval)
+            }
             (Value::Timestamp(us), Value::Int64(delta)) => Ok(Value::Timestamp(
                 us.checked_sub(delta).ok_or_else(ts_range)?,
             )),
-            (Value::Timestamp(a), Value::Timestamp(b)) => {
-                let diff_us = a.checked_sub(b).ok_or_else(ts_range)?;
-                let days = (diff_us / crate::interval::MICROS_PER_DAY) as i32;
-                let rem = diff_us % crate::interval::MICROS_PER_DAY;
-                Ok(Value::Interval(crate::interval::PgInterval::new(
-                    0, days, rem,
-                )))
+            (Value::Jsonb(j), key @ (Value::Text(_) | Value::Int64(_) | Value::Array(_))) => {
+                jsonb_delete(j, &key).map(Value::Jsonb)
             }
-            (l, r) => numeric_bin(
-                l,
-                r,
-                |a, b| a.checked_sub(b).ok_or_else(int_range),
-                |a, b| Ok(a - b),
-                |a, b| Ok(a.sub(&b)),
-            ),
+            (l, r) => {
+                // The untyped literal in `ts - '2024-01-01'` is a timestamp.
+                let r = match (&l, &r) {
+                    (
+                        Value::Timestamp(_) | Value::LocalTimestamp(_) | Value::Date(_),
+                        Value::Text(_),
+                    ) => r.cast_to(&l.data_type())?,
+                    _ => r,
+                };
+                match (l.as_timestamp_us(), r.as_timestamp_us(), &l, &r) {
+                    (Some(_), Some(_), Value::Date(a), Value::Date(b)) => {
+                        Ok(Value::Int64(i64::from(*a) - i64::from(*b)))
+                    }
+                    (Some(a), Some(b), ..) => {
+                        let us = a.checked_sub(b).ok_or_else(ts_range)?;
+                        let days = us / crate::interval::MICROS_PER_DAY;
+                        Ok(Value::Interval(PgInterval::new(
+                            0,
+                            days as i32,
+                            us % crate::interval::MICROS_PER_DAY,
+                        )))
+                    }
+                    _ => arithmetic(op, l, r),
+                }
+            }
         },
         BinaryOp::Mul => match (lv, rv) {
             (Value::Interval(iv), scalar) | (scalar, Value::Interval(iv)) => {
                 let f = scalar.as_f64()?.unwrap_or(0.0);
                 Ok(Value::Interval(iv.scale(f)?))
             }
-            (l, r) => numeric_bin(
-                l,
-                r,
-                |a, b| a.checked_mul(b).ok_or_else(int_range),
-                |a, b| Ok(a * b),
-                |a, b| Ok(a.mul(&b)),
-            ),
+            (l, r) => arithmetic(op, l, r),
         },
         BinaryOp::Div => match (lv, rv) {
             (Value::Interval(iv), scalar) => {
                 let f = scalar.as_f64()?.unwrap_or(0.0);
                 Ok(Value::Interval(iv.div_scalar(f)?))
             }
-            (l, r) => numeric_bin(
-                l,
-                r,
-                |a, b| {
-                    if b == 0 {
-                        Err(SqlError::division_by_zero())
-                    } else {
-                        a.checked_div(b).ok_or_else(int_range)
-                    }
-                },
-                |a, b| {
-                    if b == 0.0 {
-                        Err(SqlError::division_by_zero())
-                    } else {
-                        Ok(a / b)
-                    }
-                },
-                |a, b| a.div(&b),
-            ),
+            (l, r) => arithmetic(op, l, r),
         },
-        BinaryOp::Mod => numeric_bin(
-            lv,
-            rv,
-            |a, b| {
-                if b == 0 {
-                    Err(SqlError::division_by_zero())
-                } else {
-                    Ok(a.wrapping_rem(b))
-                }
-            },
-            |a, b| {
-                if b == 0.0 {
-                    Err(SqlError::division_by_zero())
-                } else {
-                    Ok(a % b)
-                }
-            },
-            |a, b| a.rem(&b),
-        ),
+        BinaryOp::Mod => arithmetic(op, lv, rv),
         BinaryOp::BitAnd => {
             let a = lv.as_i64()?.unwrap_or(0);
             let b = rv.as_i64()?.unwrap_or(0);
@@ -457,102 +515,42 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
             let b = rv.as_i64()?.unwrap_or(0);
             Ok(Value::Int64(a | b))
         }
-        BinaryOp::Concat => match (lv, rv) {
-            (Value::Array(mut a), Value::Array(b)) => {
-                a.extend(b);
-                Ok(Value::Array(a))
-            }
-            (Value::Array(mut a), elem) => {
-                a.push(elem);
-                Ok(Value::Array(a))
-            }
-            (elem, Value::Array(b)) => {
-                let mut out = Vec::with_capacity(b.len() + 1);
-                out.push(elem);
-                out.extend(b);
-                Ok(Value::Array(out))
-            }
-            (
-                Value::Jsonb(serde_json::Value::Object(mut a)),
-                Value::Jsonb(serde_json::Value::Object(b)),
-            ) => {
-                for (k, v) in b {
-                    a.insert(k, v);
+        BinaryOp::Concat => concat(lv, rv),
+        BinaryOp::Like | BinaryOp::ILike => {
+            let ignore_case = op == BinaryOp::ILike;
+            sql_like(&lv.to_pg_text(), &rv.to_pg_text(), ignore_case).map(Value::Bool)
+        }
+        BinaryOp::RegexMatch
+        | BinaryOp::RegexIMatch
+        | BinaryOp::RegexNotMatch
+        | BinaryOp::RegexNotIMatch => {
+            let ignore_case = matches!(op, BinaryOp::RegexIMatch | BinaryOp::RegexNotIMatch);
+            let negated = matches!(op, BinaryOp::RegexNotMatch | BinaryOp::RegexNotIMatch);
+            let hit = crate::regex::is_match(&lv.to_pg_text(), &rv.to_pg_text(), ignore_case)?;
+            Ok(Value::Bool(hit != negated))
+        }
+        BinaryOp::JsonGet | BinaryOp::JsonGetText | BinaryOp::JsonPath | BinaryOp::JsonPathText => {
+            let Value::Jsonb(j) = lv.cast_to(&DataType::Jsonb)? else {
+                return Ok(Value::Null);
+            };
+            let found = if matches!(op, BinaryOp::JsonGet | BinaryOp::JsonGetText) {
+                match rv {
+                    // To PostgreSQL, a scalar is an array of one here.
+                    Value::Int64(0 | -1) if !j.is_array() && !j.is_object() => Some(j),
+                    rv => jsonb_get(&j, &rv),
                 }
-                Ok(Value::Jsonb(serde_json::Value::Object(a)))
-            }
-            (l, r) => Ok(Value::Text(format!("{}{}", l.to_pg_text(), r.to_pg_text()))),
-        },
-        BinaryOp::Like => Ok(Value::Bool(sql_like(
-            &lv.to_pg_text(),
-            &rv.to_pg_text(),
-            false,
-        ))),
-        BinaryOp::ILike => Ok(Value::Bool(sql_like(
-            &lv.to_pg_text(),
-            &rv.to_pg_text(),
-            true,
-        ))),
-        BinaryOp::RegexMatch => Ok(Value::Bool(crate::regex_engine::pg_regex_match(
-            &lv.to_pg_text(),
-            &rv.to_pg_text(),
-            false,
-        )?)),
-        BinaryOp::RegexIMatch => Ok(Value::Bool(crate::regex_engine::pg_regex_match(
-            &lv.to_pg_text(),
-            &rv.to_pg_text(),
-            true,
-        )?)),
-        BinaryOp::RegexNotMatch => Ok(Value::Bool(!crate::regex_engine::pg_regex_match(
-            &lv.to_pg_text(),
-            &rv.to_pg_text(),
-            false,
-        )?)),
-        BinaryOp::RegexNotIMatch => Ok(Value::Bool(!crate::regex_engine::pg_regex_match(
-            &lv.to_pg_text(),
-            &rv.to_pg_text(),
-            true,
-        )?)),
-        BinaryOp::JsonGet => {
-            let j = match lv.cast_to(&DataType::Jsonb)? {
-                Value::Jsonb(v) => v,
-                _ => return Ok(Value::Null),
+            } else {
+                jsonb_path(j, &text_items(rv)?)
             };
-            Ok(jsonb_get(&j, &rv).map(Value::Jsonb).unwrap_or(Value::Null))
-        }
-        BinaryOp::JsonGetText => {
-            let j = match lv.cast_to(&DataType::Jsonb)? {
-                Value::Jsonb(v) => v,
-                _ => return Ok(Value::Null),
-            };
-            Ok(match jsonb_get(&j, &rv) {
-                None | Some(serde_json::Value::Null) => Value::Null,
-                Some(serde_json::Value::String(s)) => Value::Text(s),
-                Some(other) => Value::Text(other.to_string()),
-            })
-        }
-        BinaryOp::JsonPath => {
-            let j = match lv.cast_to(&DataType::Jsonb)? {
-                Value::Jsonb(v) => v,
-                _ => return Ok(Value::Null),
-            };
-            Ok(jsonb_path(&j, &rv).map(Value::Jsonb).unwrap_or(Value::Null))
-        }
-        BinaryOp::JsonPathText => {
-            let j = match lv.cast_to(&DataType::Jsonb)? {
-                Value::Jsonb(v) => v,
-                _ => return Ok(Value::Null),
-            };
-            Ok(match jsonb_path(&j, &rv) {
-                None | Some(serde_json::Value::Null) => Value::Null,
-                Some(serde_json::Value::String(s)) => Value::Text(s),
-                Some(other) => Value::Text(other.to_string()),
+            let as_text = matches!(op, BinaryOp::JsonGetText | BinaryOp::JsonPathText);
+            Ok(match found {
+                None => Value::Null,
+                Some(j) if as_text => jsonb_as_text(j),
+                Some(j) => Value::Jsonb(j),
             })
         }
         BinaryOp::JsonContains => match &array_operands(lv, rv)? {
-            (Value::Array(la), Value::Array(ra)) => {
-                Ok(Value::Bool(ra.iter().all(|x| la.iter().any(|y| y == x))))
-            }
+            (Value::Array(la), Value::Array(ra)) => Ok(Value::Bool(array_contains(la, ra))),
             (lv, rv) => {
                 let lj = match lv.cast_to(&DataType::Jsonb)? {
                     Value::Jsonb(v) => v,
@@ -566,9 +564,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
             }
         },
         BinaryOp::ContainedBy => match &array_operands(lv, rv)? {
-            (Value::Array(la), Value::Array(ra)) => {
-                Ok(Value::Bool(la.iter().all(|x| ra.iter().any(|y| y == x))))
-            }
+            (Value::Array(la), Value::Array(ra)) => Ok(Value::Bool(array_contains(ra, la))),
             (lv, rv) => {
                 let lj = match lv.cast_to(&DataType::Jsonb)? {
                     Value::Jsonb(v) => v,
@@ -583,7 +579,9 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
         },
         BinaryOp::ArrayOverlap => match &array_operands(lv, rv)? {
             (Value::Array(la), Value::Array(ra)) => {
-                Ok(Value::Bool(la.iter().any(|x| ra.iter().any(|y| y == x))))
+                let (la, ra) = (flat_items(la), flat_items(ra));
+                let shared = |x: &&Value| !x.is_null() && ra.contains(x);
+                Ok(Value::Bool(la.iter().any(shared)))
             }
             _ => Ok(Value::Bool(false)),
         },
@@ -600,13 +598,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                 Value::Jsonb(v) => v,
                 _ => return Ok(Value::Bool(false)),
             };
-            let keys = match rv {
-                Value::Array(items) => items
-                    .into_iter()
-                    .map(|v| v.to_pg_text())
-                    .collect::<Vec<_>>(),
-                other => vec![other.to_pg_text()],
-            };
+            let keys = text_items(rv)?;
             Ok(Value::Bool(keys.iter().any(|k| jsonb_has_key(&lj, k))))
         }
         BinaryOp::JsonKeyAll => {
@@ -614,13 +606,7 @@ pub fn eval_binary(op: BinaryOp, lv: Value, rv: Value) -> SqlResult<Value> {
                 Value::Jsonb(v) => v,
                 _ => return Ok(Value::Bool(false)),
             };
-            let keys = match rv {
-                Value::Array(items) => items
-                    .into_iter()
-                    .map(|v| v.to_pg_text())
-                    .collect::<Vec<_>>(),
-                other => vec![other.to_pg_text()],
-            };
+            let keys = text_items(rv)?;
             Ok(Value::Bool(keys.iter().all(|k| jsonb_has_key(&lj, k))))
         }
         BinaryOp::VecL2 | BinaryOp::VecCosine | BinaryOp::VecIp => {
@@ -643,41 +629,191 @@ fn jsonb_has_key(j: &serde_json::Value, key: &str) -> bool {
     match j {
         serde_json::Value::Object(m) => m.contains_key(key),
         serde_json::Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some(key)),
+        serde_json::Value::String(s) => s == key,
         _ => false,
     }
 }
 
-fn jsonb_path(j: &serde_json::Value, path_val: &Value) -> Option<serde_json::Value> {
-    let keys: Vec<Value> = match path_val {
-        Value::Array(items) => items.clone(),
-        Value::Text(s) => {
-            let trimmed = s.trim().trim_start_matches('{').trim_end_matches('}');
-            if trimmed.is_empty() {
-                Vec::new()
-            } else {
-                trimmed
-                    .split(',')
-                    .map(|p| Value::Text(p.trim().trim_matches('"').to_string()))
-                    .collect()
+/// Items of a `TEXT[]` operand, which may also be an untyped literal such as `'{a,b}'`. `NULL`
+/// items are skipped.
+fn text_items(v: Value) -> SqlResult<Vec<String>> {
+    let v = match v {
+        Value::Text(s) if s.trim_start().starts_with('{') => {
+            Value::Text(s).cast_to(&DataType::Array(Box::new(DataType::Text)))?
+        }
+        v => v,
+    };
+    Ok(match v {
+        Value::Array(items) => (items.iter().filter(|v| !v.is_null()))
+            .map(Value::to_pg_text)
+            .collect(),
+        other => vec![other.to_pg_text()],
+    })
+}
+
+/// The value at `path`. Steps into an array are indexes, negative ones from the end.
+fn jsonb_path(j: serde_json::Value, path: &[String]) -> Option<serde_json::Value> {
+    path.iter().try_fold(j, |cur, step| {
+        let key = match (&cur, step.trim().parse()) {
+            (serde_json::Value::Array(_), Ok(i)) => Value::Int64(i),
+            _ => Value::Text(step.clone()),
+        };
+        jsonb_get(&cur, &key)
+    })
+}
+
+/// Result of `->>`: strings without quotes, and `NULL` for a JSON null.
+fn jsonb_as_text(j: serde_json::Value) -> Value {
+    match j {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::String(s) => Value::Text(s),
+        other => Value::Text(crate::format::jsonb_text(&other)),
+    }
+}
+
+/// `jsonb - key`, `jsonb - index` and `jsonb - keys`.
+fn jsonb_delete(j: serde_json::Value, key: &Value) -> SqlResult<serde_json::Value> {
+    use serde_json::Value as Json;
+    match (j, key) {
+        (Json::Object(_) | Json::Array(_), Value::Null) => Ok(Json::Null),
+        (Json::Object(_), Value::Int64(_)) => Err(SqlError::Pg {
+            code: "22023",
+            message: "cannot delete from object using integer index".into(),
+        }),
+        (Json::Array(mut items), Value::Int64(i)) => {
+            let at = if *i < 0 { items.len() as i64 + i } else { *i };
+            if let Ok(at) = usize::try_from(at)
+                && at < items.len()
+            {
+                items.remove(at);
+            }
+            Ok(Json::Array(items))
+        }
+        (Json::Object(mut map), key) => {
+            for k in text_items(key.clone())? {
+                map.remove(&k);
+            }
+            Ok(Json::Object(map))
+        }
+        (Json::Array(mut items), key) => {
+            let keys = text_items(key.clone())?;
+            items.retain(|v| !v.as_str().is_some_and(|s| keys.iter().any(|k| k == s)));
+            Ok(Json::Array(items))
+        }
+        _ => Err(SqlError::Pg {
+            code: "22023",
+            message: "cannot delete from scalar".into(),
+        }),
+    }
+}
+
+/// Items of an array of any depth.
+fn flat_items(items: &[Value]) -> Vec<&Value> {
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        match it {
+            Value::Array(inner) => out.extend(flat_items(inner)),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Is every item of `needles` in `items`? `NULL` is never found.
+fn array_contains(items: &[Value], needles: &[Value]) -> bool {
+    let items = flat_items(items);
+    (flat_items(needles).iter()).all(|n| !n.is_null() && items.contains(n))
+}
+
+/// `||` for arrays, JSONB, `BYTEA` and text.
+fn concat(l: Value, r: Value) -> SqlResult<Value> {
+    let literal_array = |v: &Value, like: &Value| match v {
+        Value::Text(s) if s.trim_start().starts_with('{') => v.cast_to(&like.data_type()).ok(),
+        _ => None,
+    };
+    let is_nested = |items: &[Value]| matches!(items.first(), Some(Value::Array(_)));
+    match (l, r) {
+        (Value::Array(mut a), r) => {
+            let r = literal_array(&r, &Value::Array(a.clone())).unwrap_or(r);
+            match r {
+                // A row is added to a two-dimensional array.
+                Value::Array(b) if !b.is_empty() && is_nested(&a) && !is_nested(&b) => {
+                    a.push(Value::Array(b));
+                }
+                Value::Array(b) if !a.is_empty() && is_nested(&b) && !is_nested(&a) => {
+                    a = std::iter::once(Value::Array(a)).chain(b).collect();
+                }
+                Value::Array(b) => a.extend(b),
+                item => a.push(item),
+            }
+            Value::array(a)
+        }
+        (l, Value::Array(b)) => {
+            let mut out = match literal_array(&l, &Value::Array(b.clone())) {
+                Some(Value::Array(a)) => a,
+                _ => vec![l],
+            };
+            out.extend(b);
+            Value::array(out)
+        }
+        (Value::Jsonb(a), Value::Jsonb(b)) => Ok(Value::Jsonb(jsonb_concat(a, b))),
+        (l @ Value::Jsonb(_), r @ Value::Text(_)) | (l @ Value::Text(_), r @ Value::Jsonb(_)) => {
+            match (l.cast_to(&DataType::Jsonb), r.cast_to(&DataType::Jsonb)) {
+                (Ok(Value::Jsonb(a)), Ok(Value::Jsonb(b))) => Ok(Value::Jsonb(jsonb_concat(a, b))),
+                _ => Ok(Value::Text(l.to_pg_text() + &r.to_pg_text())),
             }
         }
-        other => vec![other.clone()],
-    };
-    let mut cur = j.clone();
-    for k in keys {
-        cur = jsonb_get(&cur, &k)?;
+        (Value::Bytea(mut a), Value::Bytea(b)) => {
+            a.extend(b);
+            Ok(Value::Bytea(a))
+        }
+        (l, r) => {
+            let text = |v: Value| match v {
+                Value::Bool(b) => b.to_string(),
+                v => v.to_pg_text(),
+            };
+            if !matches!((&l, &r), (Value::Text(_), _) | (_, Value::Text(_))) {
+                return Err(no_operator("||", &l, &r));
+            }
+            Ok(Value::Text(text(l) + &text(r)))
+        }
     }
-    Some(cur)
+}
+
+/// Two objects are merged; anything else is joined as arrays.
+fn jsonb_concat(a: serde_json::Value, b: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value as Json;
+    match (a, b) {
+        (Json::Object(mut a), Json::Object(b)) => {
+            a.extend(b);
+            Json::Object(a)
+        }
+        (a, b) => {
+            let items = |j| match j {
+                Json::Array(items) => items,
+                other => vec![other],
+            };
+            let mut out = items(a);
+            out.extend(items(b));
+            Json::Array(out)
+        }
+    }
 }
 
 pub fn eval_any_all(op: BinaryOp, all: bool, lv: Value, rv: Value) -> SqlResult<Value> {
-    if rv.is_null() {
-        return Ok(Value::Null);
-    }
     let items = match rv {
+        Value::Null => return Ok(Value::Null),
         Value::Array(a) => a,
+        // An untyped literal such as `'{1,2}'`.
+        Value::Text(s) if s.trim_start().starts_with('{') => {
+            match Value::Text(s).cast_to(&DataType::Array(Box::new(lv.data_type())))? {
+                Value::Array(a) => a,
+                other => vec![other],
+            }
+        }
         other => vec![other],
     };
+    let items = flat_items(&items);
     if items.is_empty() {
         return Ok(Value::Bool(all));
     }
@@ -686,7 +822,7 @@ pub fn eval_any_all(op: BinaryOp, all: bool, lv: Value, rv: Value) -> SqlResult<
     }
     let mut saw_null = false;
     for item in items {
-        let res = eval_binary(op, lv.clone(), item)?;
+        let res = eval_binary(op, lv.clone(), item.clone())?;
         match res.as_bool()? {
             Some(true) if !all => return Ok(Value::Bool(true)),
             Some(false) if all => return Ok(Value::Bool(false)),
@@ -706,20 +842,14 @@ fn int_range() -> SqlError {
 }
 
 fn ts_range() -> SqlError {
-    SqlError::out_of_range("timestamp")
+    SqlError::datetime_range("timestamp out of range")
 }
 
 fn shift_date(d: i32, days: Option<i64>) -> SqlResult<Value> {
-    let total = days
-        .and_then(|n| (d as i64).checked_add(n))
-        .and_then(|sum| i32::try_from(sum).ok())
-        .filter(|&sum| {
-            let base = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-            base.checked_add_signed(chrono::Duration::days(sum as i64))
-                .is_some()
-        })
-        .ok_or_else(|| SqlError::out_of_range("date"))?;
-    Ok(Value::Date(total))
+    days.and_then(|n| i64::from(d).checked_add(n))
+        .filter(|n| crate::format::DATE_RANGE.contains(n))
+        .map(|n| Value::Date(n as i32))
+        .ok_or_else(|| SqlError::datetime_range("date out of range"))
 }
 
 /// An untyped literal next to an array is an array of the same type.
@@ -734,37 +864,87 @@ fn array_operands(l: Value, r: Value) -> SqlResult<(Value, Value)> {
     })
 }
 
-fn numeric_bin<FI, FF, FN>(lv: Value, rv: Value, fi: FI, ff: FF, fn_num: FN) -> SqlResult<Value>
-where
-    FI: FnOnce(i64, i64) -> SqlResult<i64>,
-    FF: FnOnce(f64, f64) -> SqlResult<f64>,
-    FN: FnOnce(
-        crate::numeric::PgNumeric,
-        crate::numeric::PgNumeric,
-    ) -> SqlResult<crate::numeric::PgNumeric>,
-{
-    match (lv, rv) {
-        (Value::Int64(a), Value::Int64(b)) => Ok(Value::Int64(fi(a, b)?)),
-        (Value::Numeric(a), Value::Numeric(b)) => Ok(Value::Numeric(fn_num(a, b)?)),
-        (Value::Numeric(a), Value::Int64(b)) => Ok(Value::Numeric(fn_num(
-            a,
-            crate::numeric::PgNumeric::from_i64(b),
-        )?)),
-        (Value::Int64(a), Value::Numeric(b)) => Ok(Value::Numeric(fn_num(
-            crate::numeric::PgNumeric::from_i64(a),
-            b,
-        )?)),
-        (Value::Float64(a), Value::Float64(b)) => Ok(Value::Float64(ff(a, b)?)),
-        (Value::Int64(a), Value::Float64(b)) => Ok(Value::Float64(ff(a as f64, b)?)),
-        (Value::Float64(a), Value::Int64(b)) => Ok(Value::Float64(ff(a, b as f64)?)),
-        (Value::Numeric(a), Value::Float64(b)) => Ok(Value::Float64(ff(a.to_f64(), b)?)),
-        (Value::Float64(a), Value::Numeric(b)) => Ok(Value::Float64(ff(a, b.to_f64())?)),
-        (a, b) => {
-            let af = a.as_f64()?.unwrap_or(0.0);
-            let bf = b.as_f64()?.unwrap_or(0.0);
-            Ok(Value::Float64(ff(af, bf)?))
+/// `+`, `-`, `*`, `/` and `%` on numbers.
+pub(crate) fn arithmetic(op: BinaryOp, l: Value, r: Value) -> SqlResult<Value> {
+    // An untyped literal takes the type of the other operand.
+    let (l, r) = match (&l, &r) {
+        (Value::Text(_), Value::Int64(_) | Value::Float64(_) | Value::Numeric(_)) => {
+            (l.cast_to(&r.data_type())?, r)
         }
+        (Value::Int64(_) | Value::Float64(_) | Value::Numeric(_), Value::Text(_)) => {
+            let r = r.cast_to(&l.data_type())?;
+            (l, r)
+        }
+        _ => (l, r),
+    };
+    match (&l, &r) {
+        (Value::Int64(a), Value::Int64(b)) => int_arithmetic(op, *a, *b).map(Value::Int64),
+        (Value::Float64(_), Value::Int64(_) | Value::Float64(_) | Value::Numeric(_))
+        | (Value::Int64(_) | Value::Numeric(_), Value::Float64(_)) => {
+            let (a, b) = (l.as_f64()?.unwrap_or(0.0), r.as_f64()?.unwrap_or(0.0));
+            float_arithmetic(op, a, b).map(Value::Float64)
+        }
+        (Value::Numeric(_), Value::Int64(_) | Value::Numeric(_))
+        | (Value::Int64(_), Value::Numeric(_)) => {
+            let (Some(a), Some(b)) = (l.as_numeric()?, r.as_numeric()?) else {
+                return Ok(Value::Null);
+            };
+            Ok(Value::Numeric(match op {
+                BinaryOp::Add => a.add(&b),
+                BinaryOp::Sub => a.sub(&b),
+                BinaryOp::Mul => a.mul(&b),
+                BinaryOp::Div => a.div(&b)?,
+                _ => a.rem(&b)?,
+            }))
+        }
+        _ => Err(no_operator(arithmetic_symbol(op), &l, &r)),
     }
+}
+
+fn arithmetic_symbol(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        _ => "%",
+    }
+}
+
+fn int_arithmetic(op: BinaryOp, a: i64, b: i64) -> SqlResult<i64> {
+    let out = match op {
+        BinaryOp::Add => a.checked_add(b),
+        BinaryOp::Sub => a.checked_sub(b),
+        BinaryOp::Mul => a.checked_mul(b),
+        _ if b == 0 => return Err(SqlError::division_by_zero()),
+        BinaryOp::Div => a.checked_div(b),
+        _ => Some(a.wrapping_rem(b)),
+    };
+    out.ok_or_else(int_range)
+}
+
+fn float_arithmetic(op: BinaryOp, a: f64, b: f64) -> SqlResult<f64> {
+    let out = match op {
+        BinaryOp::Add => a + b,
+        BinaryOp::Sub => a - b,
+        BinaryOp::Mul => a * b,
+        _ if b == 0.0 && !a.is_nan() => return Err(SqlError::division_by_zero()),
+        BinaryOp::Div => a / b,
+        _ => a % b,
+    };
+    if out.is_infinite() && a.is_finite() && b.is_finite() {
+        return Err(SqlError::float_range("overflow"));
+    }
+    // Zero from non-zero operands. Dividing by infinity is exact.
+    let underflow = match op {
+        BinaryOp::Mul => a != 0.0 && b != 0.0,
+        BinaryOp::Div => a != 0.0 && b.is_finite(),
+        _ => false,
+    };
+    if out == 0.0 && underflow {
+        return Err(SqlError::float_range("underflow"));
+    }
+    Ok(out)
 }
 
 fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResult<Value> {
@@ -840,7 +1020,8 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             };
             Ok(Value::Text(val.into()))
         }
-        "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => {
+        "clock_timestamp" => Ok(Value::Timestamp(Utc::now().timestamp_micros())),
+        "now" | "statement_timestamp" | "transaction_timestamp" => {
             Ok(Value::Timestamp(effective_now_us()))
         }
         "current_date" => {
@@ -852,7 +1033,10 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         "uuidv7" | "gen_uuid_v7" => Ok(Value::Uuid(Uuid::now_v7())),
         "pg_typeof" => {
             let v = eval_arg(args, 0, env)?;
-            Ok(Value::Text(v.data_type().pg_name()))
+            Ok(Value::Text(match v {
+                Value::Null => "unknown".into(),
+                v => v.data_type().pg_display_name(),
+            }))
         }
         "pg_backend_pid" => Ok(Value::Int64(std::process::id() as i64)),
         "pg_table_is_visible" => Ok(Value::Bool(true)),
@@ -871,56 +1055,25 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             Value::Bytea(b) => Ok(Value::Int64(b.len() as i64)),
             other => Ok(Value::Int64(other.to_pg_text().len() as i64)),
         },
-        "trim" | "btrim" => {
+        "trim" | "btrim" | "ltrim" | "rtrim" => {
             let s = eval_arg(args, 0, env)?;
-            if args.len() >= 2 {
-                let chars = eval_arg(args, 1, env)?;
-                if s.is_null() || chars.is_null() {
-                    return Ok(Value::Null);
-                }
-                let set: Vec<char> = chars.to_pg_text().chars().collect();
-                Ok(Value::Text(
-                    s.to_pg_text()
-                        .trim_matches(|c| set.contains(&c))
-                        .to_string(),
-                ))
-            } else {
-                Ok(map_text(s, |st| st.trim().to_string()))
+            let set = match args.get(1) {
+                Some(a) => eval_expr(a, env)?,
+                None => Value::Text(" ".into()),
+            };
+            if s.is_null() || set.is_null() {
+                return Ok(Value::Null);
             }
-        }
-        "ltrim" => {
-            let s = eval_arg(args, 0, env)?;
-            if args.len() >= 2 {
-                let chars = eval_arg(args, 1, env)?;
-                if s.is_null() || chars.is_null() {
-                    return Ok(Value::Null);
-                }
-                let set: Vec<char> = chars.to_pg_text().chars().collect();
-                Ok(Value::Text(
-                    s.to_pg_text()
-                        .trim_start_matches(|c| set.contains(&c))
-                        .to_string(),
-                ))
-            } else {
-                Ok(map_text(s, |st| st.trim_start().to_string()))
+            let set: Vec<char> = set.to_pg_text().chars().collect();
+            let s = s.to_pg_text();
+            let mut out = s.as_str();
+            if fname != "rtrim" {
+                out = out.trim_start_matches(&set[..]);
             }
-        }
-        "rtrim" => {
-            let s = eval_arg(args, 0, env)?;
-            if args.len() >= 2 {
-                let chars = eval_arg(args, 1, env)?;
-                if s.is_null() || chars.is_null() {
-                    return Ok(Value::Null);
-                }
-                let set: Vec<char> = chars.to_pg_text().chars().collect();
-                Ok(Value::Text(
-                    s.to_pg_text()
-                        .trim_end_matches(|c| set.contains(&c))
-                        .to_string(),
-                ))
-            } else {
-                Ok(map_text(s, |st| st.trim_end().to_string()))
+            if fname != "ltrim" {
+                out = out.trim_end_matches(&set[..]);
             }
+            Ok(Value::Text(out.to_string()))
         }
         "concat" => {
             let mut out = String::new();
@@ -954,72 +1107,71 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             if s.is_null() || from.is_null() || to.is_null() {
                 return Ok(Value::Null);
             }
-            Ok(Value::Text(
-                s.to_pg_text().replace(&from.to_pg_text(), &to.to_pg_text()),
-            ))
+            let (s, from) = (s.to_pg_text(), from.to_pg_text());
+            Ok(Value::Text(if from.is_empty() {
+                s
+            } else {
+                s.replace(&from, &to.to_pg_text())
+            }))
         }
         "substring" | "substr" => {
             let s = eval_arg(args, 0, env)?;
-            if s.is_null() {
-                return Ok(Value::Null);
-            }
-            let start = eval_arg(args, 1, env)?.as_i64()?.unwrap_or(1).max(1) as usize - 1;
-            let chars: Vec<char> = s.to_pg_text().chars().collect();
-            if start >= chars.len() {
-                return Ok(Value::Text(String::new()));
-            }
-            let slice = if args.len() >= 3 {
-                let len = eval_arg(args, 2, env)?.as_i64()?.unwrap_or(0).max(0) as usize;
-                &chars[start..(start + len).min(chars.len())]
-            } else {
-                &chars[start..]
+            let from = eval_arg(args, 1, env)?;
+            let len = match args.get(2) {
+                Some(a) => Some(eval_expr(a, env)?),
+                None => None,
             };
-            Ok(Value::Text(slice.iter().collect()))
-        }
-        "left" => {
-            let s = eval_arg(args, 0, env)?;
-            let n_val = eval_arg(args, 1, env)?;
-            if s.is_null() || n_val.is_null() {
+            if s.is_null() || from.is_null() || len.as_ref().is_some_and(Value::is_null) {
                 return Ok(Value::Null);
             }
-            let n = n_val.as_i64()?.unwrap_or(0);
-            Ok(map_text(s, |st| {
-                if n >= 0 {
-                    st.chars().take(n as usize).collect()
-                } else {
-                    let chars: Vec<char> = st.chars().collect();
-                    let drop_n = usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX);
-                    let keep = chars.len().saturating_sub(drop_n);
-                    chars[..keep].iter().collect()
-                }
-            }))
-        }
-        "right" => {
-            let s = eval_arg(args, 0, env)?;
-            let n_val = eval_arg(args, 1, env)?;
-            if s.is_null() || n_val.is_null() {
-                return Ok(Value::Null);
+            if let (Value::Text(pattern), None) = (&from, &len) {
+                let found = crate::regex::first_match(&s.to_pg_text(), pattern)?;
+                return Ok(found.map_or(Value::Null, Value::Text));
             }
-            let n = n_val.as_i64()?.unwrap_or(0);
-            Ok(map_text(s, |st| {
-                let chars: Vec<char> = st.chars().collect();
-                if n >= 0 {
-                    let take_n = usize::try_from(n as u64).unwrap_or(usize::MAX);
-                    chars[chars.len().saturating_sub(take_n)..].iter().collect()
-                } else {
-                    let skip_n = usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX);
-                    chars[skip_n.min(chars.len())..].iter().collect()
+            // Positions before the first character count towards the length.
+            let start = from.as_i64()?.unwrap_or(1);
+            let end = match len.map(|l| l.as_i64()).transpose()?.flatten() {
+                Some(n) if n < 0 => {
+                    return Err(SqlError::Pg {
+                        code: "22011",
+                        message: "negative substring length not allowed".into(),
+                    });
                 }
+                Some(n) => start.saturating_add(n),
+                None => i64::MAX,
+            };
+            let skip = usize::try_from(start.max(1) - 1).unwrap_or(usize::MAX);
+            let take = usize::try_from(end.saturating_sub(start.max(1))).unwrap_or(0);
+            Ok(match s {
+                Value::Bytea(b) => Value::Bytea(b.into_iter().skip(skip).take(take).collect()),
+                s => Value::Text(s.to_pg_text().chars().skip(skip).take(take).collect()),
+            })
+        }
+        "left" | "right" => {
+            let s = eval_arg(args, 0, env)?;
+            let Some(n) = eval_arg(args, 1, env)?.as_i64()? else {
+                return Ok(Value::Null);
+            };
+            Ok(map_text(s, |s| {
+                let len = s.chars().count();
+                let n_abs = usize::try_from(n.unsigned_abs()).unwrap_or(usize::MAX);
+                // A negative `n` keeps all but the last (or first) characters.
+                let keep = if n < 0 {
+                    len.saturating_sub(n_abs)
+                } else {
+                    n_abs.min(len)
+                };
+                let skip = if fname == "left" { 0 } else { len - keep };
+                s.chars().skip(skip).take(keep).collect()
             }))
         }
         "split_part" => {
             let s = eval_arg(args, 0, env)?;
             let delim = eval_arg(args, 1, env)?;
-            let field_val = eval_arg(args, 2, env)?;
-            if s.is_null() || delim.is_null() || field_val.is_null() {
+            let field = eval_arg(args, 2, env)?.as_i64()?;
+            let (false, false, Some(field)) = (s.is_null(), delim.is_null(), field) else {
                 return Ok(Value::Null);
-            }
-            let field = field_val.as_i64()?.unwrap_or(0);
+            };
             if field == 0 {
                 return Err(SqlError::Pg {
                     code: "22023",
@@ -1029,26 +1181,17 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             let text = s.to_pg_text();
             let sep = delim.to_pg_text();
             let parts: Vec<&str> = if sep.is_empty() {
-                if text.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![text.as_str()]
-                }
+                vec![&text]
             } else {
                 text.split(&sep).collect()
             };
-            let picked = if field > 0 {
-                usize::try_from((field - 1) as u64)
-                    .ok()
-                    .and_then(|idx| parts.get(idx).copied())
+            let at = usize::try_from(field.unsigned_abs() - 1).unwrap_or(usize::MAX);
+            let part = if field > 0 {
+                parts.get(at)
             } else {
-                let from_end = usize::try_from(field.unsigned_abs()).unwrap_or(usize::MAX);
-                parts
-                    .len()
-                    .checked_sub(from_end)
-                    .and_then(|idx| parts.get(idx).copied())
+                parts.iter().rev().nth(at)
             };
-            Ok(Value::Text(picked.unwrap_or("").to_string()))
+            Ok(Value::Text(part.map_or(String::new(), |p| p.to_string())))
         }
         "abs" => match eval_arg(args, 0, env)? {
             Value::Null => Ok(Value::Null),
@@ -1072,6 +1215,10 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 Value::Int64(i) if args.len() >= 2 => Ok(Value::Numeric(
                     crate::numeric::PgNumeric::from_i64(i).round(digits),
                 )),
+                // Without digits, ties go to the even neighbour.
+                other if args.len() < 2 => {
+                    Ok(Value::Float64(other.as_f64()?.unwrap().round_ties_even()))
+                }
                 other => {
                     let f = other.as_f64()?.unwrap();
                     let factor = 10f64.powi(digits);
@@ -1091,6 +1238,9 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             };
             match v {
                 Value::Numeric(n) => Ok(Value::Numeric(n.trunc(digits))),
+                Value::Int64(i) if args.len() >= 2 => Ok(Value::Numeric(
+                    crate::numeric::PgNumeric::from_i64(i).trunc(digits),
+                )),
                 other => {
                     let f = other.as_f64()?.unwrap();
                     let factor = 10f64.powi(digits);
@@ -1110,7 +1260,16 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         },
         "sqrt" => match eval_arg(args, 0, env)? {
             Value::Null => Ok(Value::Null),
-            v => Ok(Value::Float64(v.as_f64()?.unwrap().sqrt())),
+            v => {
+                let f = v.as_f64()?.unwrap();
+                if f < 0.0 {
+                    return Err(SqlError::Pg {
+                        code: "2201F",
+                        message: "cannot take square root of a negative number".into(),
+                    });
+                }
+                Ok(Value::Float64(f.sqrt()))
+            }
         },
         "power" | "pow" => {
             let a = eval_arg(args, 0, env)?;
@@ -1118,9 +1277,28 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             if a.is_null() || b.is_null() {
                 return Ok(Value::Null);
             }
-            Ok(Value::Float64(
-                a.as_f64()?.unwrap().powf(b.as_f64()?.unwrap()),
-            ))
+            let (a, b) = (a.as_f64()?.unwrap(), b.as_f64()?.unwrap());
+            let undefined = match (a, b) {
+                (0.0, b) if b < 0.0 => Some("zero raised to a negative power is undefined"),
+                (a, b) if a < 0.0 && a.is_finite() && b.is_finite() && b.fract() != 0.0 => {
+                    Some("a negative number raised to a non-integer power yields a complex result")
+                }
+                _ => None,
+            };
+            if let Some(message) = undefined {
+                return Err(SqlError::Pg {
+                    code: "2201F",
+                    message: message.into(),
+                });
+            }
+            let out = a.powf(b);
+            if out.is_infinite() && a.is_finite() && b.is_finite() {
+                return Err(SqlError::float_range("overflow"));
+            }
+            if out == 0.0 && a != 0.0 && a.is_finite() && b.is_finite() {
+                return Err(SqlError::float_range("underflow"));
+            }
+            Ok(Value::Float64(out))
         }
         "greatest" => {
             let mut best: Option<Value> = None;
@@ -1185,32 +1363,42 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
         }
         "pg_get_triggerdef" | "pg_get_statisticsobjdef_columns" => Ok(Value::Null),
         "pg_relation_is_publishable" => Ok(Value::Bool(false)),
-        "array_upper" => {
-            let zero_based = is_pg_zero_based_vector_expr(args.first());
-            match eval_arg(args, 0, env)? {
-                Value::Array(items) => Ok(if items.is_empty() {
-                    Value::Null
-                } else {
-                    Value::Int64(if zero_based {
-                        (items.len() - 1) as i64
-                    } else {
-                        items.len() as i64
-                    })
-                }),
-                _ => Ok(Value::Null),
-            }
+        "array_upper" | "array_lower" | "array_length" => {
+            let v = eval_arg(args, 0, env)?;
+            let dim = match args.get(1) {
+                Some(a) => eval_expr(a, env)?.as_i64()?,
+                None => Some(1),
+            };
+            let (items, Some(dim)) = (
+                match v {
+                    Value::Array(items) => items,
+                    Value::Null => return Ok(Value::Null),
+                    _ => {
+                        return Err(SqlError::invalid_value(format!(
+                            "expected array in {fname}"
+                        )));
+                    }
+                },
+                dim,
+            ) else {
+                return Ok(Value::Null);
+            };
+            let len = match array_dimension(&items, dim) {
+                Some(n) if n > 0 => n as i64,
+                _ => return Ok(Value::Null),
+            };
+            let zero_based = i64::from(is_pg_zero_based_vector_expr(args.first()));
+            Ok(Value::Int64(match fname.as_str() {
+                "array_length" => len,
+                "array_upper" => len - zero_based,
+                _ => 1 - zero_based,
+            }))
         }
-        "array_lower" => {
-            let zero_based = is_pg_zero_based_vector_expr(args.first());
-            match eval_arg(args, 0, env)? {
-                Value::Array(items) => Ok(if items.is_empty() {
-                    Value::Null
-                } else {
-                    Value::Int64(if zero_based { 0 } else { 1 })
-                }),
-                _ => Ok(Value::Null),
-            }
-        }
+        "cardinality" => match eval_arg(args, 0, env)? {
+            Value::Array(items) => Ok(Value::Int64(flat_items(&items).len() as i64)),
+            Value::Null => Ok(Value::Null),
+            _ => Err(SqlError::invalid_value("expected array in cardinality")),
+        },
         "generate_subscripts" => {
             let arr = eval_arg(args, 0, env)?;
             let zero_based = is_pg_zero_based_vector_expr(args.first());
@@ -1256,6 +1444,50 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             };
             Ok(Value::Bool(eq))
         }
+        "strpos" | "position" => match (eval_arg(args, 0, env)?, eval_arg(args, 1, env)?) {
+            (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+            (text, part) => {
+                let text = text.to_pg_text();
+                let at = text.find(&part.to_pg_text());
+                Ok(Value::Int64(
+                    at.map_or(0, |at| text[..at].chars().count() as i64 + 1),
+                ))
+            }
+        },
+        "__kvist_row" => Err(SqlError::feature_not_supported(
+            "ROW(...) can only be used in comparisons",
+        )),
+        "__kvist_like_escape" => {
+            let (pattern, escape) = (eval_arg(args, 0, env)?, eval_arg(args, 1, env)?);
+            if pattern.is_null() || escape.is_null() {
+                return Ok(Value::Null);
+            }
+            like_escape(&pattern.to_pg_text(), &escape.to_pg_text()).map(Value::Text)
+        }
+        "__kvist_slice" => {
+            let array = eval_arg(args, 0, env)?;
+            let (from, to) = (
+                eval_arg(args, 1, env)?.as_i64()?,
+                eval_arg(args, 2, env)?.as_i64()?,
+            );
+            match (array, from, to) {
+                (Value::Array(items), Some(from), Some(to)) => {
+                    if items.iter().any(|v| matches!(v, Value::Array(_))) {
+                        return Err(SqlError::feature_not_supported(
+                            "slices of arrays with several dimensions",
+                        ));
+                    }
+                    let first = usize::try_from(from.max(1) - 1).unwrap_or(usize::MAX);
+                    let last = usize::try_from(to.max(0))
+                        .unwrap_or(usize::MAX)
+                        .min(items.len());
+                    Ok(Value::Array(
+                        items.get(first..last).unwrap_or_default().to_vec(),
+                    ))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
         "array_position" => {
             let arr = eval_arg(args, 0, env)?;
             let needle = eval_arg(args, 1, env)?;
@@ -1291,37 +1523,35 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             Ok(Value::Array(arr))
         }
         "array_cat" => {
-            let mut a = match eval_arg(args, 0, env)? {
-                Value::Array(v) => v,
-                Value::Null => Vec::new(),
-                other => vec![other],
-            };
-            match eval_arg(args, 1, env)? {
-                Value::Array(b) => a.extend(b),
-                Value::Null => {}
-                other => a.push(other),
+            let (a, b) = (eval_arg(args, 0, env)?, eval_arg(args, 1, env)?);
+            if a.is_null() || b.is_null() {
+                return Ok(if a.is_null() { b } else { a });
             }
-            Ok(Value::Array(a))
+            eval_binary(BinaryOp::Concat, a, b)
         }
         "string_to_array" => {
             let s = eval_arg(args, 0, env)?;
             let delim = eval_arg(args, 1, env)?;
+            let null_text = match args.get(2) {
+                Some(a) => eval_expr(a, env)?,
+                None => Value::Null,
+            };
             if s.is_null() {
                 return Ok(Value::Null);
             }
             let text = s.to_pg_text();
-            if delim.is_null() {
-                return Ok(Value::Array(
-                    text.chars().map(|c| Value::Text(c.to_string())).collect(),
-                ));
-            }
-            let d = delim.to_pg_text();
-            if text.is_empty() {
-                return Ok(Value::Array(Vec::new()));
-            }
-            Ok(Value::Array(
-                text.split(&d).map(|p| Value::Text(p.to_string())).collect(),
-            ))
+            let delim = (!delim.is_null()).then(|| delim.to_pg_text());
+            let parts: Vec<String> = match delim {
+                _ if text.is_empty() => Vec::new(),
+                None => text.chars().map(String::from).collect(),
+                Some(d) if d.is_empty() => vec![text],
+                Some(d) => text.split(&d).map(String::from).collect(),
+            };
+            let item = |p| match &null_text {
+                Value::Text(n) if *n == p => Value::Null,
+                _ => Value::Text(p),
+            };
+            Ok(Value::Array(parts.into_iter().map(item).collect()))
         }
         "jsonb_build_array" | "json_build_array" => {
             let mut arr = Vec::with_capacity(args.len());
@@ -1387,9 +1617,10 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             };
             match j {
                 serde_json::Value::Array(a) => Ok(Value::Int64(a.len() as i64)),
-                _ => Err(SqlError::invalid_value(
-                    "cannot get array length of a non-array",
-                )),
+                _ => Err(SqlError::Pg {
+                    code: "22023",
+                    message: "cannot get array length of a non-array".into(),
+                }),
             }
         }
         "jsonb_strip_nulls" | "json_strip_nulls" => {
@@ -1402,104 +1633,58 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             };
             Ok(Value::Jsonb(strip_json_nulls(j)))
         }
-        "jsonb_extract_path" | "json_extract_path" => {
+        "jsonb_extract_path"
+        | "json_extract_path"
+        | "jsonb_extract_path_text"
+        | "json_extract_path_text" => {
             let base = eval_arg(args, 0, env)?;
-            if base.is_null() {
-                return Ok(Value::Null);
+            let mut path = Vec::with_capacity(args.len());
+            for a in args.iter().skip(1) {
+                let step = eval_expr(a, env)?;
+                if step.is_null() {
+                    return Ok(Value::Null);
+                }
+                path.push(step.to_pg_text());
             }
-            let Value::Jsonb(mut cur) = base.cast_to(&DataType::Jsonb)? else {
+            let Value::Jsonb(j) = base.cast_to(&DataType::Jsonb)? else {
                 return Ok(Value::Null);
             };
-            for a in args.iter().skip(1) {
-                let k = eval_expr(a, env)?;
-                match jsonb_get(&cur, &k) {
-                    Some(next) => cur = next,
-                    None => return Ok(Value::Null),
-                }
-            }
-            Ok(Value::Jsonb(cur))
+            Ok(match jsonb_path(j, &path) {
+                None => Value::Null,
+                Some(j) if fname.ends_with("_text") => jsonb_as_text(j),
+                Some(j) => Value::Jsonb(j),
+            })
         }
         "date_trunc" => {
-            let field = eval_arg(args, 0, env)?.to_pg_text().to_ascii_lowercase();
-            let ts_val = eval_arg(args, 1, env)?;
-            if ts_val.is_null() {
+            let field = eval_arg(args, 0, env)?;
+            let v = eval_arg(args, 1, env)?;
+            if field.is_null() || v.is_null() {
                 return Ok(Value::Null);
             }
-            let Value::Timestamp(us) = ts_val.cast_to(&DataType::Timestamptz)? else {
-                return Ok(Value::Null);
-            };
-            let dt = DateTime::<Utc>::from_timestamp_micros(us).unwrap_or_default();
-            let naive = dt.naive_utc();
-            let truncated = match field.as_str() {
-                "year" => chrono::NaiveDate::from_ymd_opt(naive.year(), 1, 1)
-                    .unwrap()
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap(),
-                "quarter" => {
-                    let q_month = ((naive.month() - 1) / 3) * 3 + 1;
-                    chrono::NaiveDate::from_ymd_opt(naive.year(), q_month, 1)
-                        .unwrap()
-                        .and_hms_opt(0, 0, 0)
-                        .unwrap()
-                }
-                "month" => chrono::NaiveDate::from_ymd_opt(naive.year(), naive.month(), 1)
-                    .unwrap()
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap(),
-                "week" => {
-                    let back = naive.weekday().num_days_from_monday() as i64;
-                    let monday = naive.date() - chrono::Duration::days(back);
-                    monday.and_hms_opt(0, 0, 0).unwrap()
-                }
-                "day" => naive.date().and_hms_opt(0, 0, 0).unwrap(),
-                "hour" => naive.date().and_hms_opt(naive.hour(), 0, 0).unwrap(),
-                "minute" => naive
-                    .date()
-                    .and_hms_opt(naive.hour(), naive.minute(), 0)
-                    .unwrap(),
-                "second" => naive
-                    .date()
-                    .and_hms_opt(naive.hour(), naive.minute(), naive.second())
-                    .unwrap(),
-                "milliseconds" | "millisecond" => {
-                    let ms = (naive.and_utc().timestamp_subsec_micros() / 1_000) * 1_000;
-                    naive
-                        .date()
-                        .and_hms_micro_opt(naive.hour(), naive.minute(), naive.second(), ms)
-                        .unwrap()
-                }
-                "microseconds" | "microsecond" => naive,
-                other => {
-                    return Err(SqlError::Pg {
-                        code: "22023",
-                        message: format!("timestamp units \"{other}\" not recognized"),
-                    });
-                }
-            };
-            Ok(Value::Timestamp(truncated.and_utc().timestamp_micros()))
+            crate::datetime::date_trunc(&field.to_pg_text(), &v)
         }
         "array_to_string" => {
             let v = eval_arg(args, 0, env)?;
-            let delim = eval_arg(args, 1, env)?.to_pg_text();
+            let delim = eval_arg(args, 1, env)?;
+            let null_text = match args.get(2) {
+                Some(a) => eval_expr(a, env)?,
+                None => Value::Null,
+            };
+            if delim.is_null() {
+                return Ok(Value::Null);
+            }
             match v {
                 Value::Array(items) => {
-                    let parts: Vec<String> = items
+                    let parts: Vec<String> = flat_items(&items)
                         .into_iter()
+                        .map(|x| if x.is_null() { &null_text } else { x })
                         .filter(|x| !x.is_null())
-                        .map(|x| x.to_pg_text())
+                        .map(Value::to_pg_text)
                         .collect();
-                    Ok(Value::Text(parts.join(&delim)))
+                    Ok(Value::Text(parts.join(&delim.to_pg_text())))
                 }
                 Value::Null => Ok(Value::Null),
                 other => Ok(Value::Text(other.to_pg_text())),
-            }
-        }
-        "array_length" | "cardinality" => {
-            let v = eval_arg(args, 0, env)?;
-            match v {
-                Value::Array(items) => Ok(Value::Int64(items.len() as i64)),
-                Value::Null => Ok(Value::Null),
-                _ => Err(SqlError::invalid_value("expected array in array_length")),
             }
         }
         "jsonb_build_object" | "json_build_object" => {
@@ -1510,29 +1695,17 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             }
             let mut map = serde_json::Map::new();
             for pair in args.as_chunks::<2>().0 {
-                let k = eval_expr(&pair[0], env)?.to_pg_text();
+                let k = eval_expr(&pair[0], env)?;
+                if k.is_null() {
+                    return Err(SqlError::Pg {
+                        code: "22023",
+                        message: "argument 1: key must not be null".into(),
+                    });
+                }
                 let v = value_to_json(eval_expr(&pair[1], env)?);
-                map.insert(k, v);
+                map.insert(k.to_pg_text(), v);
             }
             Ok(Value::Jsonb(serde_json::Value::Object(map)))
-        }
-        "jsonb_extract_path_text" => {
-            let base = eval_arg(args, 0, env)?;
-            let Value::Jsonb(mut cur) = base.cast_to(&DataType::Jsonb)? else {
-                return Ok(Value::Null);
-            };
-            for a in args.iter().skip(1) {
-                let k = eval_expr(a, env)?;
-                match jsonb_get(&cur, &k) {
-                    Some(next) => cur = next,
-                    None => return Ok(Value::Null),
-                }
-            }
-            Ok(match cur {
-                serde_json::Value::Null => Value::Null,
-                serde_json::Value::String(s) => Value::Text(s),
-                other => Value::Text(other.to_string()),
-            })
         }
         "rrf_score" => {
             // Reciprocal Rank Fusion: `rrf_score(rank_a, rank_b [, k=60])`
@@ -1584,48 +1757,17 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             Ok(Value::Float64(f))
         }
         "date_part" | "extract" => {
-            let field = eval_arg(args, 0, env)?.to_pg_text().to_ascii_lowercase();
-            let ts_val = eval_arg(args, 1, env)?;
-            if ts_val.is_null() {
+            let field = eval_arg(args, 0, env)?;
+            let v = eval_arg(args, 1, env)?;
+            if field.is_null() {
                 return Ok(Value::Null);
             }
-            if let Value::Interval(iv) = ts_val {
-                return Ok(Value::Float64(iv.extract_field(&field)?));
-            }
-            let Value::Timestamp(us) = ts_val.cast_to(&DataType::Timestamptz)? else {
-                return Ok(Value::Null);
-            };
-            let dt = DateTime::<Utc>::from_timestamp_micros(us).unwrap_or_default();
-            let out = match field.as_str() {
-                "year" => dt.year() as f64,
-                "isoyear" => dt.iso_week().year() as f64,
-                "quarter" => (((dt.month() - 1) / 3) + 1) as f64,
-                "month" => dt.month() as f64,
-                "week" => dt.iso_week().week() as f64,
-                "day" => dt.day() as f64,
-                "doy" => dt.ordinal() as f64,
-                "hour" => dt.hour() as f64,
-                "minute" => dt.minute() as f64,
-                "second" => {
-                    dt.second() as f64 + (dt.timestamp_subsec_micros() as f64 / 1_000_000.0)
-                }
-                "milliseconds" | "millisecond" => {
-                    (dt.second() as f64) * 1_000.0 + (dt.timestamp_subsec_micros() as f64 / 1_000.0)
-                }
-                "microseconds" | "microsecond" => {
-                    (dt.second() as f64) * 1_000_000.0 + (dt.timestamp_subsec_micros() as f64)
-                }
-                "isodow" => dt.weekday().number_from_monday() as f64,
-                "dow" => dt.weekday().num_days_from_sunday() as f64,
-                "epoch" => us as f64 / 1_000_000.0,
-                other => {
-                    return Err(SqlError::Pg {
-                        code: "22023",
-                        message: format!("timestamp units \"{other}\" not recognized"),
-                    });
-                }
-            };
-            Ok(Value::Float64(out))
+            let out = crate::datetime::extract(&field.to_pg_text(), &v)?;
+            Ok(match out {
+                None => Value::Null,
+                Some(n) if fname == "date_part" => Value::Float64(n.to_f64()),
+                Some(n) => Value::Numeric(n),
+            })
         }
         other => {
             if tsearch::functions::result_type(other).is_some() {
@@ -1673,12 +1815,30 @@ fn map_text<F: FnOnce(String) -> String>(v: Value, f: F) -> Value {
     }
 }
 
+/// Length of dimension `dim` (from 1) of an array.
+fn array_dimension(items: &[Value], dim: i64) -> Option<usize> {
+    match (dim, items.first()) {
+        (1, _) => Some(items.len()),
+        (2.., Some(Value::Array(inner))) => array_dimension(inner, dim - 1),
+        _ => None,
+    }
+}
+
 pub fn value_to_json(v: Value) -> serde_json::Value {
     match v {
         Value::Null => serde_json::Value::Null,
         Value::Bool(b) => serde_json::Value::Bool(b),
         Value::Int64(i) => serde_json::json!(i),
-        Value::Float64(f) => serde_json::json!(f),
+        // Whole numbers have no decimals, and JSON cannot represent NaN or infinity.
+        Value::Float64(f) if f.fract() == 0.0 && f.abs() < 1e15 => serde_json::json!(f as i64),
+        Value::Float64(f) if f.is_finite() => serde_json::json!(f),
+        Value::Timestamp(_) | Value::LocalTimestamp(_) => {
+            let text = match v {
+                Value::Timestamp(_) => v.to_pg_text() + ":00",
+                _ => v.to_pg_text(),
+            };
+            serde_json::Value::String(text.replacen(' ', "T", 1))
+        }
         Value::Numeric(n) => {
             let s = n.to_pg_text();
             match serde_json::from_str(&s) {
@@ -1696,17 +1856,15 @@ pub fn value_to_json(v: Value) -> serde_json::Value {
 }
 
 /// SQL `LIKE` / `ILIKE` pattern matching (`%` = 0+ chars, `_` = 1 char).
-pub fn sql_like(text: &str, pattern: &str, case_insensitive: bool) -> bool {
-    let t: Vec<char> = if case_insensitive {
-        text.to_lowercase().chars().collect()
-    } else {
-        text.chars().collect()
+pub fn sql_like(text: &str, pattern: &str, case_insensitive: bool) -> SqlResult<bool> {
+    let chars = |s: &str| -> Vec<char> {
+        if case_insensitive {
+            s.to_lowercase().chars().collect()
+        } else {
+            s.chars().collect()
+        }
     };
-    let p: Vec<char> = if case_insensitive {
-        pattern.to_lowercase().chars().collect()
-    } else {
-        pattern.chars().collect()
-    };
+    let (t, p) = (chars(text), chars(pattern));
     let (mut ti, mut pi) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
@@ -1715,6 +1873,12 @@ pub fn sql_like(text: &str, pattern: &str, case_insensitive: bool) -> bool {
         // `\` takes the next character literally.
         let escaped = p.get(pi) == Some(&'\\');
         let wanted = p.get(pi + usize::from(escaped));
+        if escaped && wanted.is_none() {
+            return Err(SqlError::Pg {
+                code: "22025",
+                message: "LIKE pattern must not end with escape character".into(),
+            });
+        }
         if !escaped && wanted == Some(&'%') {
             star_pi = Some(pi);
             star_ti = ti;
@@ -1727,13 +1891,42 @@ pub fn sql_like(text: &str, pattern: &str, case_insensitive: bool) -> bool {
             star_ti += 1;
             ti = star_ti;
         } else {
-            return false;
+            return Ok(false);
         }
     }
     while pi < p.len() && p[pi] == '%' {
         pi += 1;
     }
-    pi == p.len()
+    Ok(pi == p.len())
+}
+
+/// Turn a `LIKE` pattern with its own escape character into one that uses `\`.
+fn like_escape(pattern: &str, escape: &str) -> SqlResult<String> {
+    let mut chars = escape.chars();
+    let escape = chars.next();
+    if chars.next().is_some() {
+        return Err(SqlError::Pg {
+            code: "22019",
+            message: "invalid escape string".into(),
+        });
+    }
+    let mut out = String::with_capacity(pattern.len());
+    let mut escaped = false;
+    for c in pattern.chars() {
+        if !escaped && Some(c) == escape {
+            escaped = true;
+            continue;
+        }
+        if escaped || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+        escaped = false;
+    }
+    if escaped {
+        out.push('\\');
+    }
+    Ok(out)
 }
 
 /// Quote a PostgreSQL identifier when it contains uppercase/special characters or is a reserved keyword.

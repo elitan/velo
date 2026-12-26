@@ -4,8 +4,9 @@
 //! by compiling AST expressions ONCE into tight integer-indexed bytecode over `&[Value]`.
 
 use crate::ast::{BinaryOp, Expr, UnaryOp};
-use crate::error::{SqlError, SqlResult};
-use crate::types::Value;
+use crate::error::SqlResult;
+use crate::eval::eval_binary;
+use crate::types::{DataType, Value, check_int_range};
 
 #[derive(Debug, Clone)]
 pub enum CompiledExpr {
@@ -25,6 +26,8 @@ pub enum CompiledExpr {
     Or(Box<CompiledExpr>, Box<CompiledExpr>),
     Not(Box<CompiledExpr>),
     Neg(Box<CompiledExpr>),
+    /// A cast without precision. On an integer it only checks the range.
+    Cast(Box<CompiledExpr>, DataType),
     IsNull {
         expr: Box<CompiledExpr>,
         negated: bool,
@@ -57,9 +60,7 @@ pub fn compile_expr(
 ) -> Option<CompiledExpr> {
     match expr {
         Expr::Literal(v) => Some(CompiledExpr::Lit(v.clone())),
-        Expr::Param(n) if *n >= 1 => Some(CompiledExpr::Lit(
-            params.get(*n - 1).cloned().unwrap_or(Value::Null),
-        )),
+        Expr::Param(n) => Some(CompiledExpr::Lit(params.get(n.checked_sub(1)?)?.clone())),
         Expr::Identifier(name) => {
             let idx = col_bindings
                 .iter()
@@ -101,6 +102,15 @@ pub fn compile_expr(
                 UnaryOp::Plus => Some(*inner),
             }
         }
+        Expr::Cast {
+            expr,
+            data_type,
+            numeric_precision: None,
+            numeric_scale: None,
+        } => Some(CompiledExpr::Cast(
+            Box::new(compile_expr(expr, col_bindings, params)?),
+            data_type.clone(),
+        )),
         Expr::IsNull { expr, negated } => Some(CompiledExpr::IsNull {
             expr: Box::new(compile_expr(expr, col_bindings, params)?),
             negated: *negated,
@@ -187,9 +197,10 @@ impl CompiledExpr {
                 a.mark_cols(mask);
                 b.mark_cols(mask);
             }
-            CompiledExpr::Not(a) | CompiledExpr::Neg(a) | CompiledExpr::IsNull { expr: a, .. } => {
-                a.mark_cols(mask)
-            }
+            CompiledExpr::Not(a)
+            | CompiledExpr::Neg(a)
+            | CompiledExpr::Cast(a, _)
+            | CompiledExpr::IsNull { expr: a, .. } => a.mark_cols(mask),
             CompiledExpr::Between {
                 expr, low, high, ..
             } => {
@@ -290,6 +301,9 @@ impl CompiledExpr {
                 a.eval_i64(row)?.checked_div(d)
             }
             CompiledExpr::Neg(a) => a.eval_i64(row)?.checked_neg(),
+            CompiledExpr::Cast(a, ty @ (DataType::Int2 | DataType::Int4 | DataType::Int8)) => {
+                a.eval_i64(row).filter(|n| check_int_range(*n, ty).is_ok())
+            }
             CompiledExpr::Case {
                 operand: None,
                 when_then,
@@ -327,27 +341,29 @@ impl CompiledExpr {
         match self {
             CompiledExpr::Col(i) => Ok(row.get(*i).cloned().unwrap_or(Value::Null)),
             CompiledExpr::Lit(v) => Ok(v.clone()),
-            CompiledExpr::Add(a, b) => arith_val(a.eval_val(row)?, b.eval_val(row)?, BinaryOp::Add),
-            CompiledExpr::Sub(a, b) => arith_val(a.eval_val(row)?, b.eval_val(row)?, BinaryOp::Sub),
-            CompiledExpr::Mul(a, b) => arith_val(a.eval_val(row)?, b.eval_val(row)?, BinaryOp::Mul),
-            CompiledExpr::Div(a, b) => arith_val(a.eval_val(row)?, b.eval_val(row)?, BinaryOp::Div),
-            CompiledExpr::Eq(a, b) => {
-                crate::eval::eval_binary(BinaryOp::Eq, a.eval_val(row)?, b.eval_val(row)?)
+            CompiledExpr::Add(a, b) => {
+                eval_binary(BinaryOp::Add, a.eval_val(row)?, b.eval_val(row)?)
             }
+            CompiledExpr::Sub(a, b) => {
+                eval_binary(BinaryOp::Sub, a.eval_val(row)?, b.eval_val(row)?)
+            }
+            CompiledExpr::Mul(a, b) => {
+                eval_binary(BinaryOp::Mul, a.eval_val(row)?, b.eval_val(row)?)
+            }
+            CompiledExpr::Div(a, b) => {
+                eval_binary(BinaryOp::Div, a.eval_val(row)?, b.eval_val(row)?)
+            }
+            CompiledExpr::Eq(a, b) => eval_binary(BinaryOp::Eq, a.eval_val(row)?, b.eval_val(row)?),
             CompiledExpr::NotEq(a, b) => {
-                crate::eval::eval_binary(BinaryOp::Neq, a.eval_val(row)?, b.eval_val(row)?)
+                eval_binary(BinaryOp::Neq, a.eval_val(row)?, b.eval_val(row)?)
             }
-            CompiledExpr::Lt(a, b) => {
-                crate::eval::eval_binary(BinaryOp::Lt, a.eval_val(row)?, b.eval_val(row)?)
-            }
+            CompiledExpr::Lt(a, b) => eval_binary(BinaryOp::Lt, a.eval_val(row)?, b.eval_val(row)?),
             CompiledExpr::LtEq(a, b) => {
-                crate::eval::eval_binary(BinaryOp::Lte, a.eval_val(row)?, b.eval_val(row)?)
+                eval_binary(BinaryOp::Lte, a.eval_val(row)?, b.eval_val(row)?)
             }
-            CompiledExpr::Gt(a, b) => {
-                crate::eval::eval_binary(BinaryOp::Gt, a.eval_val(row)?, b.eval_val(row)?)
-            }
+            CompiledExpr::Gt(a, b) => eval_binary(BinaryOp::Gt, a.eval_val(row)?, b.eval_val(row)?),
             CompiledExpr::GtEq(a, b) => {
-                crate::eval::eval_binary(BinaryOp::Gte, a.eval_val(row)?, b.eval_val(row)?)
+                eval_binary(BinaryOp::Gte, a.eval_val(row)?, b.eval_val(row)?)
             }
             CompiledExpr::And(a, b) => {
                 let la = a.eval_val(row)?.as_bool()?;
@@ -378,16 +394,7 @@ impl CompiledExpr {
                 .as_bool()?
                 .map(|b| Value::Bool(!b))
                 .unwrap_or(Value::Null)),
-            CompiledExpr::Neg(a) => match a.eval_val(row)? {
-                Value::Int64(n) => n
-                    .checked_neg()
-                    .map(Value::Int64)
-                    .ok_or_else(|| SqlError::out_of_range("bigint")),
-                Value::Float64(f) => Ok(Value::Float64(-f)),
-                Value::Numeric(n) => Ok(Value::Numeric(n.neg())),
-                Value::Interval(iv) => Ok(Value::Interval(iv.neg())),
-                _ => Ok(Value::Null),
-            },
+            CompiledExpr::Neg(a) => crate::eval::eval_unary(UnaryOp::Neg, a.eval_val(row)?),
             CompiledExpr::IsNull { expr, negated } => {
                 let is_n = expr.eval_val(row)?.is_null();
                 Ok(Value::Bool(if *negated { !is_n } else { is_n }))
@@ -398,24 +405,10 @@ impl CompiledExpr {
                 high,
                 negated,
             } => {
-                let v = expr.eval_val(row)?;
-                let lo = low.eval_val(row)?;
-                let hi = high.eval_val(row)?;
-                if v.is_null() || lo.is_null() || hi.is_null() {
-                    return Ok(Value::Null);
-                }
-                let ge = crate::eval::eval_binary(BinaryOp::Gte, v.clone(), lo)?.as_bool()?;
-                let le = crate::eval::eval_binary(BinaryOp::Lte, v, hi)?.as_bool()?;
-                let inside = match (ge, le) {
-                    (Some(true), Some(true)) => Some(true),
-                    (Some(false), _) | (_, Some(false)) => Some(false),
-                    _ => None,
-                };
-                Ok(match inside {
-                    Some(b) => Value::Bool(if *negated { !b } else { b }),
-                    None => Value::Null,
-                })
+                let (low, high) = (low.eval_val(row)?, high.eval_val(row)?);
+                crate::eval::eval_between(expr.eval_val(row)?, low, high, *negated)
             }
+            CompiledExpr::Cast(a, ty) => a.eval_val(row)?.into_type(ty),
             CompiledExpr::InList {
                 expr,
                 list,
@@ -431,9 +424,7 @@ impl CompiledExpr {
                     let iv = item.eval_val(row)?;
                     if iv.is_null() {
                         has_null = true;
-                    } else if crate::eval::eval_binary(BinaryOp::Eq, v.clone(), iv)?.as_bool()?
-                        == Some(true)
-                    {
+                    } else if eval_binary(BinaryOp::Eq, v.clone(), iv)?.as_bool()? == Some(true) {
                         found = true;
                         break;
                     }
@@ -457,8 +448,7 @@ impl CompiledExpr {
                         let wv = w.eval_val(row)?;
                         if !ov.is_null()
                             && !wv.is_null()
-                            && crate::eval::eval_binary(BinaryOp::Eq, ov.clone(), wv)?.as_bool()?
-                                == Some(true)
+                            && eval_binary(BinaryOp::Eq, ov.clone(), wv)?.as_bool()? == Some(true)
                         {
                             return t.eval_val(row);
                         }
@@ -487,34 +477,6 @@ fn any_of(list: &[CompiledExpr], eq: impl Fn(&CompiledExpr) -> Option<bool>) -> 
         }
     }
     Some(false)
-}
-
-fn arith_val(a: Value, b: Value, op: BinaryOp) -> SqlResult<Value> {
-    if a.is_null() || b.is_null() {
-        return Ok(Value::Null);
-    }
-    match (a, b) {
-        (Value::Int64(x), Value::Int64(y)) => {
-            let res = match op {
-                BinaryOp::Add => x.checked_add(y),
-                BinaryOp::Sub => x.checked_sub(y),
-                BinaryOp::Mul => x.checked_mul(y),
-                BinaryOp::Div if y == 0 => return Err(SqlError::division_by_zero()),
-                BinaryOp::Div => x.checked_div(y),
-                _ => return Ok(Value::Null),
-            };
-            res.map(Value::Int64)
-                .ok_or_else(|| SqlError::out_of_range("bigint"))
-        }
-        (Value::Numeric(x), Value::Numeric(y)) => match op {
-            BinaryOp::Add => Ok(Value::Numeric(x.add(&y))),
-            BinaryOp::Sub => Ok(Value::Numeric(x.sub(&y))),
-            BinaryOp::Mul => Ok(Value::Numeric(x.mul(&y))),
-            BinaryOp::Div => Ok(Value::Numeric(x.div(&y)?)),
-            _ => Ok(Value::Null),
-        },
-        (x, y) => crate::eval::eval_binary(op, x, y),
-    }
 }
 
 /// Split a WHERE predicate into top-level `AND`-conjuncts for per-table predicate pushdown!

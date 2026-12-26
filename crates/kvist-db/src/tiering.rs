@@ -471,7 +471,7 @@ pub fn cold_recover_from_object_store(
 
         // Validate that the staged data file has a valid superblock and decodable DAG before
         // touching the existing database in `target_dir`.
-        let staged_io = Arc::new(OsFileIo::open_read_only(&staged_path)?);
+        let staged_io = Arc::new(OsFileIo::open(&staged_path)?);
         let validated = KvistStore::open_with_io(
             staged_io,
             Arc::new(SimIo::new()),

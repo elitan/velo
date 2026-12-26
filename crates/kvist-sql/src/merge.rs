@@ -21,7 +21,7 @@ use crate::executor::{
     OverlayView, coerce_column_value, copy_ops, delete_all_indexes, delete_index_entries,
     insert_all_indexes, insert_single_index_entry, unique_prefix, validate_row,
 };
-use crate::foreign_keys::missing_references;
+use crate::foreign_keys::{Missing, missing_references};
 use crate::multimodal::{PREFIX_GIN, update_fts_stats};
 use crate::types::{DataType, Value, decode_row, encode_row};
 
@@ -1096,7 +1096,9 @@ fn broken_constraints(
             let keys = changed.source.union(&changed.target).cloned().collect();
             let all = all || new_references.contains(&t.id);
             let rows: Vec<Vec<Value>> = load(&keys, all)?.into_iter().map(|(_, r)| r).collect();
-            for (i, parent) in missing_references(view, &mut Effects::default(), &t, &rows)? {
+            for Missing { row: i, parent, .. } in
+                missing_references(view, &mut Effects::default(), &t, &rows)?
+            {
                 out.push(SqlMergeConflict {
                     kind: "foreign_key".into(),
                     table_name: table_label(&t),

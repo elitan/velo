@@ -173,7 +173,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        let v: i64 = client.query_one("SELECT 42", &[]).await.unwrap().get(0);
+        let v: i32 = client.query_one("SELECT 42", &[]).await.unwrap().get(0);
         assert_eq!(v, 42);
 
         // 2. Wrong password is rejected with SQLSTATE 28P01!
@@ -623,7 +623,7 @@ mod tests {
         .await
         .unwrap();
         let conn_task = tokio::spawn(conn);
-        let v: i64 = client.query_one("SELECT 1", &[]).await.unwrap().get(0);
+        let v: i32 = client.query_one("SELECT 1", &[]).await.unwrap().get(0);
         assert_eq!(v, 1);
 
         // 2. Trying to redirect to `main` via user suffix or options is rejected with 28P01
@@ -668,7 +668,7 @@ mod tests {
         .await
         .expect("new password must succeed after rotation");
         tokio::spawn(conn2);
-        let v2: i64 = client2.query_one("SELECT 2", &[]).await.unwrap().get(0);
+        let v2: i32 = client2.query_one("SELECT 2", &[]).await.unwrap().get(0);
         assert_eq!(v2, 2);
 
         // 4. Deleting and recreating the branch invalidates the pinned listener

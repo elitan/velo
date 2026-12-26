@@ -23,4 +23,5 @@ serde_json.workspace = true
 
 [dev-dependencies]
 tokio-postgres.workspace = true
+tempfile = "3"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
