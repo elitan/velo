@@ -7,7 +7,7 @@ mod procedures;
 pub mod s3;
 pub mod types;
 
-pub use leftovers::delete_s3_objects;
+pub use leftovers::{delete_s3_objects_now, queue_s3_deletes};
 pub use procedures::{check_pitr_window, ensure_backup_policy};
 
 use northstack::{Cron, Jobs, Rpc};

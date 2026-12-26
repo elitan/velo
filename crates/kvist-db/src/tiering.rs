@@ -413,7 +413,7 @@ impl LocalObjectStore {
     /// Files get their names once all of them are on the disk, so after a crash a file with the
     /// name of an object is complete.
     fn put_files(&self, objects: &[(&str, &[u8])]) -> TierResult<()> {
-        let mut staged: Vec<(PathBuf, PathBuf, File)> = Vec::with_capacity(objects.len());
+        let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(objects.len());
         let res = (|| {
             for (key, bytes) in objects {
                 let path = self.path_for(key)?;
@@ -421,14 +421,13 @@ impl LocalObjectStore {
                     fs::create_dir_all(parent)?;
                 }
                 let tmp = unique_tmp_path(&path, "put");
-                let file = create_private_file(&tmp)?;
-                staged.push((tmp, path, file));
-                let (_, _, file) = staged.last_mut().expect("just added");
+                let mut file = create_private_file(&tmp)?;
+                staged.push((tmp, path));
                 file.write_all(bytes)?;
             }
-            sync_files(staged.iter().map(|(_, _, file)| file))?;
+            sync_files(staged.iter().map(|(tmp, _)| tmp))?;
             let mut dirs = BTreeMap::new();
-            for (tmp, path, _) in &staged {
+            for (tmp, path) in &staged {
                 fs::rename(tmp, path)?;
                 dirs.insert(path.parent(), path);
             }
@@ -438,7 +437,7 @@ impl LocalObjectStore {
             Ok(())
         })();
         if res.is_err() {
-            for (tmp, _, _) in &staged {
+            for (tmp, _) in &staged {
                 let _ = fs::remove_file(tmp);
             }
         }
@@ -446,10 +445,11 @@ impl LocalObjectStore {
     }
 }
 
-/// Wait until the files are on the disk.
-fn sync_files<'a>(files: impl Iterator<Item = &'a File>) -> std::io::Result<()> {
+/// Wait until the files are on the disk. Opens one at a time, as a process may not have many open.
+fn sync_files<'a>(files: impl Iterator<Item = &'a PathBuf>) -> std::io::Result<()> {
     let mut files = files.peekable();
-    while let Some(file) = files.next() {
+    while let Some(path) = files.next() {
+        let file = OpenOptions::new().write(true).open(path)?;
         // On macOS, `sync_all` also empties the cache of the disk, which takes long. Once is enough,
         // after `fsync` has sent all files there.
         #[cfg(target_os = "macos")]

@@ -9,7 +9,7 @@ use serde_json::json;
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use super::leftovers::delete_s3_objects;
+use super::leftovers::{delete_failed_upload, delete_s3_objects_now, queue_s3_deletes};
 use super::s3::{
     S3ChecksumMismatchError, backup_s3_key, hydrate_backup_from_s3, resolve_s3_storage_with_config,
     sha256_backup_in_s3, test_s3_connectivity, upload_backup_to_s3,
@@ -407,8 +407,7 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
                 }),
             )
             .await;
-            // It may have arrived nevertheless, for example if only the answer got lost.
-            delete_s3_objects(state, &policy, vec![key]).await;
+            delete_failed_upload(state, &policy, key).await;
             cleanup_local_backup_artifacts(state, input.project_id, backup_id, &archive_path).await;
             let failed_at = Utc::now();
             let failed_status = BackupStatus::Failed;
@@ -457,15 +456,23 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
 
     let completed_at = Utc::now();
     let verified_at = Some(completed_at);
-    let expires_at = if pinned || policy.backup_retention_days <= 0 {
-        None
-    } else {
-        Some(completed_at + ChronoDuration::days(policy.backup_retention_days))
-    };
     let status = BackupStatus::Ready;
     let error_message: Option<String> = None;
+    let uploaded = s3_key.clone();
 
-    let backup = match sqlx::query_as!(
+    let inserted = async {
+        let mut tx = northstack::db::begin(&state.db).await?;
+        // The settings may have changed since the backup started.
+        let latest = sqlx::query_as!(
+            BackupPolicy,
+            r#"SELECT * FROM backup_policies WHERE project_id = $1"#,
+            input.project_id
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let days = latest.map_or(policy.backup_retention_days, |p| p.backup_retention_days);
+        let expires_at = (!pinned && days > 0).then(|| completed_at + ChronoDuration::days(days));
+        let backup = sqlx::query_as!(
         Backup,
         r#"INSERT INTO backups
            (id, project_id, branch_id, branch_slug, name, kind, status, storage_backend,
@@ -494,12 +501,18 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
         s3_key,
         verified_at
     )
-    .fetch_one(&state.db)
-    .await
-    {
+    .fetch_one(&mut *tx)
+    .await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(backup)
+    }
+    .await;
+    let backup = match inserted {
         Ok(b) => b,
         Err(err) => {
-            delete_s3_objects(state, &policy, s3_key.into_iter().collect()).await;
+            if let Some(key) = uploaded {
+                delete_failed_upload(state, &policy, key).await;
+            }
             cleanup_local_backup_artifacts(state, input.project_id, backup_id, &archive_path).await;
             return Err(err.into());
         }
@@ -599,6 +612,7 @@ async fn delete_inner(
         "backup is pinned — unpin it before deleting"
     );
 
+    let policy = ensure_backup_policy(&ctx.state.db, backup.project_id).await?;
     let mut tx = northstack::db::begin(&ctx.state.db).await?;
     let deleted = sqlx::query!(
         r#"DELETE FROM backups WHERE id = $1 AND pinned = false"#,
@@ -608,19 +622,15 @@ async fn delete_inner(
     .await?
     .rows_affected()
         > 0;
-    tx.commit().await?;
-
     if !deleted {
         return Err(RpcError::conflict(
             "backup is pinned or was already deleted",
         ));
     }
-
-    if let Some(key) = backup.s3_key
-        && let Ok(policy) = ensure_backup_policy(&ctx.state.db, backup.project_id).await
-    {
-        delete_s3_objects(&ctx.state, &policy, vec![key]).await;
-    }
+    let s3_keys = Vec::from_iter(backup.s3_key);
+    queue_s3_deletes(&mut tx, &policy, s3_keys.clone()).await?;
+    tx.commit().await?;
+    delete_s3_objects_now(&ctx.state, &policy, s3_keys).await;
 
     let canonical_vault = ctx
         .state
@@ -894,16 +904,14 @@ async fn download_archive(
         .execute(&state.db)
         .await;
     }
-    // Nothing else would remove these files if the project was deleted meanwhile.
-    let project = sqlx::query_scalar!(
-        r#"SELECT id FROM projects WHERE id = $1"#,
-        backup.project_id
-    )
-    .fetch_optional(&state.db)
-    .await?;
-    if project.is_none() {
+    // Nothing else would remove these files if the backup or its project was deleted meanwhile.
+    let exists = sqlx::query_as!(Backup, r#"SELECT * FROM backups WHERE id = $1"#, backup.id)
+        .fetch_optional(&state.db)
+        .await?
+        .is_some();
+    if !exists {
         let _ = tokio::fs::remove_dir_all(&canonical_vault).await;
-        return Err(RpcError::not_found("project not found"));
+        return Err(RpcError::not_found("backup not found"));
     }
     tracing::info!(
         backup = %backup.name,

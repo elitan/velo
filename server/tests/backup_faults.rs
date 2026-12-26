@@ -14,6 +14,7 @@ use axum::routing::get;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 mod common;
 use common::{Server, Target, within};
@@ -39,6 +40,8 @@ struct Bucket {
     on_put: Option<Fault>,
     on_get: Option<Fault>,
     on_delete: Option<Fault>,
+    /// The next upload or download says so on the first one, and then waits for the second one.
+    pause: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 #[derive(Clone, Default)]
@@ -47,6 +50,7 @@ struct S3(Arc<Mutex<Bucket>>);
 impl S3 {
     async fn start() -> (String, Self) {
         async fn read(State(s3): State<S3>, Path((_, key)): Path<(String, String)>) -> Response {
+            s3.pause().await;
             s3.with(|b| b.get(&key))
         }
         async fn write(
@@ -54,6 +58,7 @@ impl S3 {
             Path((_, key)): Path<(String, String)>,
             body: Bytes,
         ) -> Response {
+            s3.pause().await;
             s3.with(|b| {
                 let fault = b.on_put;
                 if matches!(fault, None | Some(Fault::DoneButFails)) {
@@ -85,6 +90,25 @@ impl S3 {
 
     fn with<T>(&self, f: impl FnOnce(&mut Bucket) -> T) -> T {
         f(&mut self.0.lock().unwrap())
+    }
+
+    async fn pause(&self) {
+        if let Some((arrived, go_on)) = self.with(|b| b.pause.take()) {
+            arrived.notify_one();
+            go_on.notified().await;
+        }
+    }
+
+    /// Run `f` while `request` waits for S3.
+    async fn meanwhile<T>(&self, request: impl Future<Output = T>, f: impl Future) -> T {
+        let (arrived, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        self.with(|b| b.pause = Some((arrived.clone(), go_on.clone())));
+        let then = async {
+            within(20, "request to S3", arrived.notified()).await;
+            f.await;
+            go_on.notify_one();
+        };
+        tokio::join!(request, then).0
     }
 
     fn keys(&self) -> usize {
@@ -299,6 +323,56 @@ async fn an_object_that_s3_does_not_delete_is_deleted_later() {
         })
         .await;
     }
+}
+
+/// Either both the row and the object go, or none of them.
+#[tokio::test]
+async fn a_backup_stays_if_its_object_cannot_be_queued_for_deletion() {
+    let (srv, main, s3) = setup().await;
+    let id = backup(&srv, &main).await;
+    let run = async |sql: &'static str| sqlx::query(sql).execute(&*srv.db).await.unwrap();
+    run("CREATE TRIGGER no_deletes BEFORE INSERT ON northstack_jobs
+         WHEN NEW.kind = 'backups.delete_s3_object' BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+    .await;
+    srv.error("backups.delete", json!({ "id": id })).await;
+    srv.error("projects.delete", json!({ "id": main.project_id }))
+        .await;
+    expire_backups(&srv).await;
+    maintain(&srv).await;
+    let project = json!({ "projectId": main.project_id });
+    let left = srv.call("backups.list", project.clone()).await;
+    assert_eq!(left["backups"][0]["id"], json!(id));
+    assert_eq!(s3.keys(), 1);
+
+    run("DROP TRIGGER no_deletes").await;
+    run_jobs(&srv).await;
+    maintain(&srv).await;
+    let left = srv.call("backups.list", project).await;
+    assert_eq!(left["backups"], json!([]));
+    assert_eq!(s3.keys(), 0);
+}
+
+#[tokio::test]
+async fn changes_during_an_upload_or_download_count() {
+    let (srv, main, s3) = setup().await;
+    let id = s3
+        .meanwhile(
+            backup(&srv, &main),
+            set_policy(&srv, &main, json!({ "backupRetentionDays": 0 })),
+        )
+        .await;
+    let project = json!({ "projectId": main.project_id });
+    let made = srv.call("backups.list", project).await;
+    assert_eq!(made["backups"][0]["expiresAt"], Value::Null);
+
+    lose_local_copy(&srv, &main, &id);
+    let input = json!({ "backupId": id, "mode": "new_branch", "newBranchName": "late" });
+    s3.meanwhile(
+        srv.error("backups.recoverFromBackup", input),
+        srv.call("backups.delete", json!({ "id": id })),
+    )
+    .await;
+    assert!(!vault(&srv, &main, &id).exists());
 }
 
 const SCHEMA: &str = "

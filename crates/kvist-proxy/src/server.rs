@@ -29,6 +29,12 @@ use crate::sni::route_key_from_sni;
 /// How long a client may take to notice that its session has ended. After that the proxy hangs up.
 const LINGER: Duration = Duration::from_secs(3);
 
+/// If a client takes no data for this long, look whether its session has ended.
+const STALLED: Duration = Duration::from_secs(5);
+
+/// How long a client may take to read the last answers of a session that has ended.
+const LAST_ANSWERS: Duration = Duration::from_secs(30);
+
 /// How many clients above `max_connections` are told why they are turned away, at the same time.
 /// All others are just disconnected.
 const MAX_REJECTIONS: usize = 64;
@@ -423,7 +429,8 @@ async fn reject_before_startup(
     Ok(())
 }
 
-/// Notice clients whose machine or network disappeared without a word, within two minutes.
+/// Notice clients whose machine or network disappeared without a word: within two minutes if they
+/// were idle. If data was on its way, the system decides for how long to send it again.
 fn detect_dead_peer(client: &TcpStream) -> std::io::Result<()> {
     let keepalive = TcpKeepalive::new()
         .with_time(Duration::from_secs(60))
@@ -648,38 +655,81 @@ where
     Ok(())
 }
 
+/// Why nothing more comes from the client.
+enum NoMoreRequests {
+    /// It may still want the answers.
+    ClientDone,
+    ClientLost,
+    /// Its last answers may still be on their way.
+    BackendGone,
+}
+
 /// Copy in both directions until the session is over.
 ///
-/// It is over when the backend closes it, whatever the client does then: one that never hangs up
-/// must not keep its connection slot. It is not over when only the client stops sending.
+/// It is over when the backend closes it, whatever the client does then: one that never hangs up,
+/// or never reads, must not keep its connection slot. It is not over when only the client stops
+/// sending.
 async fn relay<C: AsyncRead + AsyncWrite + Unpin>(client: &mut C, backend: DuplexStream) {
     let (mut from_client, mut to_client) = tokio::io::split(client);
     let (mut from_backend, mut to_backend) = tokio::io::split(backend);
+    // The client did not take an answer for a while.
+    let stalled = Notify::new();
 
     {
         let mut requests = std::pin::pin!(async {
             let mut buf = vec![0; 8 * 1024];
             loop {
-                let len = match from_client.read(&mut buf).await {
+                let read = tokio::select! {
+                    read = from_client.read(&mut buf) => read,
+                    // Writing nothing only fails if the other side is gone.
+                    () = stalled.notified() => match to_backend.write(&[]).await {
+                        Ok(_) => continue,
+                        Err(_) => return NoMoreRequests::BackendGone,
+                    },
+                };
+                let len = match read {
                     Ok(0) => break,
                     Ok(len) => len,
-                    Err(_) => return false,
+                    Err(_) => return NoMoreRequests::ClientLost,
                 };
                 if to_backend.write_all(&buf[..len]).await.is_err() {
-                    // The backend is gone, but its last answers may still be on their way.
-                    return true;
+                    return NoMoreRequests::BackendGone;
                 }
             }
             let _ = to_backend.shutdown().await;
-            true
+            NoMoreRequests::ClientDone
         });
         let mut answers = std::pin::pin!(async {
-            let copied = tokio::io::copy(&mut from_backend, &mut to_client).await;
-            copied.is_ok()
+            let mut buf = vec![0; 8 * 1024];
+            loop {
+                let len = match from_backend.read(&mut buf).await {
+                    Ok(0) | Err(_) => return true,
+                    Ok(len) => len,
+                };
+                let mut sending = std::pin::pin!(async {
+                    to_client.write_all(&buf[..len]).await?;
+                    to_client.flush().await
+                });
+                let sent = loop {
+                    match tokio::time::timeout(STALLED, &mut sending).await {
+                        Ok(sent) => break sent,
+                        Err(_) => stalled.notify_one(),
+                    }
+                };
+                if sent.is_err() {
+                    return false;
+                }
+            }
         });
         let client_is_there = tokio::select! {
             sent = &mut answers => sent,
-            listens = &mut requests => listens && answers.await,
+            why = &mut requests => match why {
+                NoMoreRequests::ClientDone => answers.await,
+                NoMoreRequests::ClientLost => false,
+                NoMoreRequests::BackendGone => {
+                    tokio::time::timeout(LAST_ANSWERS, answers).await.unwrap_or(false)
+                }
+            },
         };
         if !client_is_there {
             return;
@@ -940,6 +990,41 @@ async fn park_if_idle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_never_reads_does_not_keep_a_session_that_ended() {
+        let (client, mut proxy_side) = tokio::io::duplex(1_024);
+        let (proxy_backend, mut backend) = tokio::io::duplex(64 * 1024);
+        let relayed = tokio::spawn(async move { relay(&mut proxy_side, proxy_backend).await });
+        // More than fits into the first buffer, so some of it stays in the second.
+        backend.write_all(&[7; 50_000]).await.unwrap();
+        drop(backend);
+        let ended = tokio::time::timeout(Duration::from_secs(60), relayed).await;
+        assert!(ended.is_ok(), "the session holds its slot");
+        drop(client);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_may_take_a_long_break_during_an_answer() {
+        let (client, mut proxy_side) = tokio::io::duplex(1_024);
+        let (proxy_backend, mut backend) = tokio::io::duplex(64 * 1024);
+        let relayed = tokio::spawn(async move { relay(&mut proxy_side, proxy_backend).await });
+        let (mut from_proxy, mut to_proxy) = tokio::io::split(client);
+        to_proxy.write_all(b"query").await.unwrap();
+        let session = tokio::spawn(async move {
+            backend.write_all(&vec![7; 500_000]).await.unwrap();
+            let mut asked = [0; 5];
+            backend.read_exact(&mut asked).await.unwrap();
+            asked
+        });
+        tokio::time::sleep(Duration::from_secs(3_600)).await;
+        let mut answer = Vec::new();
+        from_proxy.read_to_end(&mut answer).await.unwrap();
+        assert!(answer == vec![7; 500_000], "{} bytes", answer.len());
+        assert_eq!(&session.await.unwrap(), b"query");
+        drop((from_proxy, to_proxy));
+        relayed.await.unwrap();
+    }
 
     #[tokio::test]
     async fn a_dead_peer_is_noticed() {

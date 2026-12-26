@@ -4,18 +4,18 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
-use northstack::Storage;
+use chrono::{Duration as ChronoDuration, Utc};
+use northstack::jobs::EnqueueOptions;
 use serde::{Deserialize, Serialize};
 
 use super::s3::{delete_backup_from_s3, resolve_s3_storage_with_config};
 use crate::AppState;
 use crate::db::BackupPolicy;
 
-/// Deletes an object that S3 did not delete at first. The row of its backup is gone, so nothing
-/// else knows about it.
+/// Deletes the S3 object of a backup that is gone, so nothing else knows about it.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeleteS3Object {
-    /// Where the object is, also if the project or its settings are gone by now.
+    /// The settings of the project, which may be gone by now.
     policy: BackupPolicy,
     key: String,
 }
@@ -27,42 +27,62 @@ impl northstack::Job for DeleteS3Object {
 }
 
 pub async fn delete_s3_object(state: AppState, job: DeleteS3Object) -> anyhow::Result<()> {
-    delete_backup_from_s3(&storage(&state, &job.policy)?, &job.key).await
-}
-
-fn storage(state: &AppState, policy: &BackupPolicy) -> anyhow::Result<Storage> {
-    resolve_s3_storage_with_config(policy, &state.config, false)
+    let storage = resolve_s3_storage_with_config(&job.policy, &state.config, false)
         .map_err(anyhow::Error::msg)?
-        .context("no S3 storage")
+        .context("no S3 storage")?;
+    delete_backup_from_s3(&storage, &job.key).await
 }
 
-/// Delete the S3 objects of backups that are gone. What S3 does not delete now is tried again later.
-pub async fn delete_s3_objects(state: &AppState, policy: &BackupPolicy, keys: Vec<String>) {
-    let mut s3 = storage(state, policy);
+/// Delete S3 objects as soon as `tx` is committed, and try again for as long as S3 fails.
+///
+/// `tx` is what deletes the rows with these keys. So there is no moment at which a crash makes us
+/// forget an object, or delete one that still belongs to a backup.
+pub async fn queue_s3_deletes(
+    tx: &mut sqlx::SqliteConnection,
+    policy: &BackupPolicy,
+    keys: Vec<String>,
+) -> sqlx::Result<()> {
     for key in keys {
-        // If one fails, the others would most likely only take long to fail as well.
-        if let Ok(storage) = &s3 {
-            match delete_backup_from_s3(storage, &key).await {
-                Ok(()) => continue,
-                Err(err) => s3 = Err(err),
-            }
-        }
-        let error = s3.as_ref().err().map(|e| format!("{e:#}"));
-        if policy.s3_bucket.is_none() {
-            tracing::warn!(key, error, "cannot delete a backup in S3 without a bucket");
-            continue;
-        }
-        tracing::warn!(
-            key,
-            error,
-            "failed deleting a backup in S3, trying again later"
-        );
-        let policy = policy.clone();
-        let job = DeleteS3Object { policy, key };
-        if let Err(err) = northstack::jobs::enqueue(&state.db, &job).await {
-            tracing::error!(key = job.key, error = %err, "a deleted backup stays in S3");
+        if let Some(job) = job(policy, key) {
+            northstack::jobs::enqueue(&mut *tx, &job).await?;
         }
     }
+    Ok(())
+}
+
+/// Do now what [`queue_s3_deletes`] has queued, so that the user does not have to wait for it. If it
+/// fails, or the process ends, the job is still there.
+pub async fn delete_s3_objects_now(state: &AppState, policy: &BackupPolicy, keys: Vec<String>) {
+    for key in keys {
+        let Some(job) = job(policy, key) else { return };
+        let key = job.key.clone();
+        if let Err(err) = delete_s3_object(state.clone(), job).await {
+            tracing::warn!(key, error = %format!("{err:#}"), "S3 did not delete a backup, trying again later");
+            // The others would most likely only take long to fail as well.
+            return;
+        }
+    }
+}
+
+/// For an upload that failed: it may still arrive, even after we stopped waiting for it.
+pub async fn delete_failed_upload(state: &AppState, policy: &BackupPolicy, key: String) {
+    let Some(job) = job(policy, key) else { return };
+    let opts = EnqueueOptions {
+        run_at: Some(Utc::now() + ChronoDuration::minutes(10)),
+        ..EnqueueOptions::default()
+    };
+    if let Err(err) = northstack::jobs::enqueue_with(&state.db, &job, opts).await {
+        tracing::error!(key = job.key, error = %err, "a failed backup may stay in S3");
+    }
+}
+
+fn job(policy: &BackupPolicy, key: String) -> Option<DeleteS3Object> {
+    if policy.s3_bucket.is_none() {
+        tracing::warn!(key, "cannot delete a backup in S3 without a bucket");
+        return None;
+    }
+    let policy = policy.clone();
+    Some(DeleteS3Object { policy, key })
 }
 
 /// Nothing that is still in use is this old.

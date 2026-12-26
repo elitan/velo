@@ -2,7 +2,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::leftovers::{delete_s3_objects, remove_old_temporary_files};
+use super::leftovers::{queue_s3_deletes, remove_old_temporary_files};
 use super::procedures::{create_backup_inner, ensure_backup_policy};
 use super::types::CreateBackupInput;
 use crate::AppState;
@@ -216,7 +216,6 @@ async fn maintain_project(
     .fetch_all(&state.db)
     .await?;
 
-    let mut s3_keys = Vec::new();
     for b in expired {
         // Atomically claim the still-expired unpinned row in SQLite FIRST so a concurrent
         // `pin` or retention extension can never be followed by deletion of its archive/S3/snapshot.
@@ -231,11 +230,11 @@ async fn maintain_project(
         .await?
         .rows_affected()
             > 0;
-        tx.commit().await?;
         if !claimed {
             continue;
         }
-        s3_keys.extend(b.s3_key);
+        queue_s3_deletes(&mut tx, policy, Vec::from_iter(b.s3_key)).await?;
+        tx.commit().await?;
         let canonical_vault = state
             .kvistdb
             .backup_vault_dir(&project.id.to_string(), &b.id.to_string());
@@ -246,7 +245,6 @@ async fn maintain_project(
             .kvistdb
             .delete_snapshot(&project.id.to_string(), &format!("_bk_{}", b.id));
     }
-    delete_s3_objects(state, policy, s3_keys).await;
 
     // 4. Prune old automatic `pitr-anchor-*` snapshots outside the PITR window
     let pitr_floor = now - ChronoDuration::hours(policy.pitr_retention_hours);
