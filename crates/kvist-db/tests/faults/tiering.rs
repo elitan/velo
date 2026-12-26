@@ -335,6 +335,83 @@ fn a_pulled_branch_with_local_commits_can_be_opened_again() {
     assert_eq!(count(&lazy), 402);
 }
 
+/// If only the last request of a push failed, the cache did not belong to the new manifest, and had
+/// changes. So it could not be opened again.
+#[test]
+fn a_cache_can_be_opened_after_a_push_that_failed_at_any_point() {
+    let dir = TempDir::new().unwrap();
+    let (_store, bucket) = pushed(&dir);
+    let mut cache = dir.path().join("lazy");
+    let mut expected = 400;
+    for fail_at in 0.. {
+        let (lazy, io) = open_lazy_from_object_store("db", dynamic(&bucket), &cache).unwrap();
+        assert_eq!(count(&lazy), expected, "before {fail_at}");
+        expected += 1;
+        sql(
+            &lazy,
+            &format!("INSERT INTO t VALUES ({}, 'x')", 1_000 + fail_at),
+        );
+        let puts = AtomicUsize::new(0);
+        let (from, to) = (cache.clone(), dir.path().join(format!("crash{fail_at}")));
+        let crashed = to.clone();
+        bucket.on_request(move |op, _| match op {
+            Op::Put if puts.fetch_add(1, Ordering::SeqCst) == fail_at => {
+                copy_dir(&from, &to);
+                Fault::Status(403)
+            }
+            _ => Fault::None,
+        });
+        let res = push_tiered_branch_delta(&lazy, &io, "db", "main", &*bucket);
+        bucket.heal();
+        drop((lazy, io));
+        if res.is_ok() {
+            assert!(fail_at > 5);
+            break;
+        }
+        // Go on with what a crash would have left.
+        if fail_at % 2 == 0 {
+            cache = crashed;
+        }
+    }
+    let (lazy, _io) = open_lazy_from_object_store("db", dynamic(&bucket), &cache).unwrap();
+    assert_eq!(count(&lazy), expected);
+}
+
+/// The answer got lost, but the manifest had arrived.
+#[test]
+fn a_push_without_an_answer_may_have_worked() {
+    let dir = TempDir::new().unwrap();
+    let (_store, bucket) = pushed(&dir);
+    let cache = dir.path().join("lazy");
+    let (lazy, io) = open_lazy_from_object_store("db", dynamic(&bucket), &cache).unwrap();
+    for (id, arrives) in [(401, true), (402, false)] {
+        sql(&lazy, &format!("INSERT INTO t VALUES ({id}, 'x')"));
+        let to = Arc::downgrade(&bucket);
+        bucket.on_request(move |op, key| {
+            if op == Op::Put && key.ends_with("/manifest.json") {
+                let bucket = to.upgrade().unwrap();
+                let mut objects = bucket.objects.lock().unwrap();
+                let newest = objects.iter().filter(|(k, _)| k.contains("/manifests/"));
+                let newest = newest.max_by_key(|(_, bytes)| {
+                    let manifest: TierManifest = serde_json::from_slice(bytes).unwrap();
+                    manifest.generation
+                });
+                let bytes = newest.unwrap().1.clone();
+                if arrives {
+                    objects.insert(key.to_string(), bytes);
+                }
+                return Fault::Status(400);
+            }
+            Fault::None
+        });
+        assert!(push_tiered_branch_delta(&lazy, &io, "db", "main", &*bucket).is_err());
+        bucket.heal();
+    }
+    drop((lazy, io));
+    let (lazy, _io) = open_lazy_from_object_store("db", dynamic(&bucket), &cache).unwrap();
+    assert_eq!(count(&lazy), 402);
+}
+
 /// The metadata of the cache stayed behind. It said that most pages had to be fetched, which then
 /// replaced those that had changed since the recovery.
 #[test]

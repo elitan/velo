@@ -509,11 +509,13 @@ fn push_lock(db_id: &str) -> Arc<Mutex<()>> {
     lock
 }
 
-/// Requires the [`push_lock`], taken before the checkpoint.
+/// Requires the [`push_lock`], taken before the checkpoint. `cache` is where the pages come from,
+/// if the store was opened lazily.
 fn push_checkpoint_to_object_store(
     checkpoint: &CheckpointReader<'_>,
     db_id: &str,
     object_store: &dyn ObjectStore,
+    cache: Option<&TieredStorageIo>,
 ) -> TierResult<(TierSyncReport, String)> {
     let (generation, total_pages) = (checkpoint.generation(), checkpoint.total_pages());
 
@@ -552,6 +554,9 @@ fn push_checkpoint_to_object_store(
     // same generation number can never overwrite each other's branch-ref manifest.
     let manifest_sha = sha256_hex(&manifest_bytes);
     let gen_manifest_key = format!("{db_id}/manifests/{manifest_sha}.json");
+    if let Some(cache) = cache {
+        cache.begin_push(generation, &manifest_sha)?;
+    }
     if !exists(object_store, &gen_manifest_key)? {
         put(object_store, &gen_manifest_key, &manifest_bytes)?;
     }
@@ -582,7 +587,7 @@ pub fn push_to_object_store(
     let lock = push_lock(db_id);
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let checkpoint = store.read_checkpoint()?;
-    let (report, _) = push_checkpoint_to_object_store(&checkpoint, db_id, object_store)?;
+    let (report, _) = push_checkpoint_to_object_store(&checkpoint, db_id, object_store, None)?;
     Ok(report)
 }
 
@@ -747,9 +752,14 @@ struct TieredLocalMeta {
     materialized: Vec<PageId>,
     #[serde(default)]
     local_dirty: bool,
+    /// Generation and SHA-256 of the manifests of pushes that did not finish. They may have been
+    /// published nevertheless, and the cache then belongs to them.
+    #[serde(default)]
+    unfinished_pushes: Vec<(u64, String)>,
 }
 
 const PAGE_LOCK_STRIPES: usize = 64;
+const MAX_UNFINISHED_PUSHES: usize = 16;
 
 /// Bottomless lazy on-demand 4KB page-faulting `StorageIo`!
 ///
@@ -762,6 +772,7 @@ pub struct TieredStorageIo {
     db_id: String,
     generation: AtomicU64,
     manifest_sha256: RwLock<String>,
+    unfinished_pushes: Mutex<Vec<(u64, String)>>,
     remote: Arc<dyn ObjectStore>,
     manifest_map: HashMap<PageId, TieredPageEntry>,
     materialized: RwLock<HashSet<PageId>>,
@@ -829,12 +840,17 @@ impl TieredStorageIo {
             .map(|m| m.len() > 0)
             .unwrap_or(false);
 
+        let belongs = |meta: &TieredLocalMeta, generation: u64, sha: &str| {
+            meta.db_id == manifest.db_id
+                && generation == manifest.generation
+                && !sha.is_empty()
+                && sha.eq_ignore_ascii_case(&manifest_sha256)
+        };
         let matching_meta = match existing_meta {
             Some(meta)
-                if meta.db_id == manifest.db_id
-                    && meta.generation == manifest.generation
-                    && !meta.manifest_sha256.is_empty()
-                    && meta.manifest_sha256.eq_ignore_ascii_case(&manifest_sha256) =>
+                if belongs(&meta, meta.generation, &meta.manifest_sha256)
+                    || (meta.unfinished_pushes.iter())
+                        .any(|(generation, sha)| belongs(&meta, *generation, sha)) =>
             {
                 Some(meta)
             }
@@ -858,12 +874,13 @@ impl TieredStorageIo {
             }
         };
 
-        let (initial_mat, logical_bytes, initial_dirty) = if let Some(meta) = matching_meta
+        let (initial_mat, logical_bytes, initial_dirty, unfinished_pushes) = if let Some(meta) =
+            matching_meta
             && local_cache_file.exists()
         {
             let mat: HashSet<PageId> = meta.materialized.into_iter().collect();
             let len = meta.logical_len.max(manifest_bytes);
-            (mat, len, meta.local_dirty)
+            (mat, len, meta.local_dirty, meta.unfinished_pushes)
         } else {
             // Write `.meta` FIRST (empty materialized set, clean) so a crash before/during
             // `kvist.data` creation can never leave a non-empty data file without `.meta`!
@@ -874,6 +891,7 @@ impl TieredStorageIo {
                 logical_len: manifest_bytes,
                 materialized: Vec::new(),
                 local_dirty: false,
+                unfinished_pushes: Vec::new(),
             };
             let meta_bytes =
                 serde_json::to_vec(&init_meta).map_err(|e| TierError::Manifest(e.to_string()))?;
@@ -905,7 +923,7 @@ impl TieredStorageIo {
             f.sync_all()?;
             drop(f);
             sync_parent_dir(local_cache_file)?;
-            (HashSet::new(), manifest_bytes, false)
+            (HashSet::new(), manifest_bytes, false, Vec::new())
         };
 
         let local = OsFileIo::open(local_cache_file)?;
@@ -921,6 +939,7 @@ impl TieredStorageIo {
             db_id: manifest.db_id,
             generation: AtomicU64::new(manifest.generation),
             manifest_sha256: RwLock::new(manifest_sha256),
+            unfinished_pushes: Mutex::new(unfinished_pushes),
             remote,
             manifest_map,
             materialized: RwLock::new(initial_mat),
@@ -945,6 +964,18 @@ impl TieredStorageIo {
         self.write_epoch.load(Ordering::Acquire)
     }
 
+    /// Call this before the manifest of a push is published. The push has read the whole checkpoint,
+    /// so all of its pages are in the cache.
+    fn begin_push(&self, generation: u64, manifest_sha256: &str) -> kvist_store::Result<()> {
+        {
+            let mut pushes = self.unfinished_pushes.lock().unwrap();
+            let forget = (pushes.len() + 1).saturating_sub(MAX_UNFINISHED_PUSHES);
+            pushes.drain(..forget);
+            pushes.push((generation, manifest_sha256.to_string()));
+        }
+        self.sync()
+    }
+
     /// Record that a checkpoint was pushed to remote object storage, advancing the local cache's
     /// tracked generation/manifest digest and clearing `local_dirty` if no newer local writes landed.
     pub fn mark_pushed(
@@ -961,6 +992,7 @@ impl TieredStorageIo {
             .map_err(|e| TierError::Io(std::io::Error::other(e.to_string())))?;
         self.generation.store(new_generation, Ordering::Release);
         *self.manifest_sha256.write().unwrap() = new_manifest_sha256.to_string();
+        self.unfinished_pushes.lock().unwrap().clear();
         if self.write_epoch.load(Ordering::Acquire) == before_epoch {
             self.local_dirty.store(false, Ordering::Release);
         }
@@ -982,6 +1014,7 @@ impl TieredStorageIo {
             logical_len,
             materialized,
             local_dirty,
+            unfinished_pushes: self.unfinished_pushes.lock().unwrap().clone(),
         };
         let bytes = serde_json::to_vec(&meta)
             .map_err(|e| kvist_store::StoreError::Serialization(e.to_string()))?;
@@ -1173,9 +1206,11 @@ fn push_checkpoint_of_branch(
     db_id: &str,
     branch: &str,
     object_store: &dyn ObjectStore,
+    cache: Option<&TieredStorageIo>,
 ) -> TierResult<(TierSyncReport, RemoteBranchRef)> {
     let head: CommitId = checkpoint.branch_head(branch)?;
-    let (report, manifest_key) = push_checkpoint_to_object_store(checkpoint, db_id, object_store)?;
+    let (report, manifest_key) =
+        push_checkpoint_to_object_store(checkpoint, db_id, object_store, cache)?;
     let bref = RemoteBranchRef {
         db_id: db_id.to_string(),
         branch: branch.to_string(),
@@ -1204,7 +1239,7 @@ pub fn push_branch_delta(
 ) -> TierResult<(TierSyncReport, RemoteBranchRef)> {
     let lock = push_lock(db_id);
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    push_checkpoint_of_branch(&store.read_checkpoint()?, db_id, branch, object_store)
+    push_checkpoint_of_branch(&store.read_checkpoint()?, db_id, branch, object_store, None)
 }
 
 /// Push a branch delta from a lazily tiered store and mark its local cache clean so subsequent
@@ -1224,7 +1259,8 @@ pub fn push_tiered_branch_delta(
         // There was another checkpoint already, so the cache stays dirty.
         before_epoch = u64::MAX;
     }
-    let (report, bref) = push_checkpoint_of_branch(&checkpoint, db_id, branch, object_store)?;
+    let (report, bref) =
+        push_checkpoint_of_branch(&checkpoint, db_id, branch, object_store, Some(tiered_io))?;
     // Reading the checkpoint has fetched all of its pages. So the cache now belongs to the new
     // manifest, even if there are later writes.
     let manifest_key = bref.manifest_key.as_deref().unwrap_or_default();
