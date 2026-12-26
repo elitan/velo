@@ -17,6 +17,7 @@ use crate::ast::{
 use crate::catalog::{IndexSchema, KvView, TableSchema, format_expr_sql};
 use crate::error::SqlResult;
 use crate::eval::RowEnv;
+use crate::executor::{explain_hints, plan_ordered_scan};
 use crate::interrupt::Interrupt;
 use crate::key_lookup::{KeyLookup, find_key_lookup};
 use crate::multimodal::VectorMetric;
@@ -156,6 +157,7 @@ pub struct Planning<'a> {
 }
 
 /// Choose the optimal scan operator for a single table given `WHERE`, `ORDER BY`, and `LIMIT`.
+/// `plan_ordered_scan` may know a better one that stops at the limit.
 ///
 /// `alias` is the scan's table alias if one was specified (otherwise `None`, matching `schema.name`).
 /// Only columns belonging to this scan are accepted, so outer-table predicates in correlated
@@ -373,50 +375,7 @@ fn plan_by_rules(
         }
     }
 
-    // 8. ORDER BY indexed_col ASC LIMIT k pushdown (zero-sort O(k) scan!)
-    if where_clause.is_none()
-        && let (Some(first_ord), Some(lim)) = (order_by.first(), limit_hint)
-        && order_by.len() == 1
-        && first_ord.asc
-        && first_ord.nulls_first != Some(true)
-        && let Some(col_name) = extract_col_for_scan(&first_ord.expr, schema, alias)
-    {
-        if schema.primary_key.len() == 1
-            && is_sorted(schema.primary_key[0])
-            && schema.columns[schema.primary_key[0]]
-                .name
-                .eq_ignore_ascii_case(col_name)
-        {
-            return ScanPlan::IndexRangeScan {
-                table: schema.name.clone(),
-                index: None,
-                low: BoundExpr::Unbounded,
-                high: BoundExpr::Unbounded,
-                limit_pushdown: Some(lim),
-            };
-        }
-        for idx in &schema.indexes {
-            if idx.method == IndexMethod::BTree
-                && idx.where_clause.is_none()
-                && idx.expressions.is_empty()
-                && idx.columns.len() == 1
-                && is_sorted(idx.columns[0])
-                && schema.columns[idx.columns[0]]
-                    .name
-                    .eq_ignore_ascii_case(col_name)
-            {
-                return ScanPlan::IndexRangeScan {
-                    table: schema.name.clone(),
-                    index: Some((idx.name.clone(), idx.id, idx.columns[0])),
-                    low: BoundExpr::Unbounded,
-                    high: BoundExpr::Unbounded,
-                    limit_pushdown: Some(lim),
-                };
-            }
-        }
-    }
-
-    // 9. SeqScan with LIMIT pushdown when there is no WHERE or ORDER BY!
+    // 8. SeqScan with LIMIT pushdown when there is no WHERE or ORDER BY!
     let limit_pushdown = if where_clause.is_none() && order_by.is_empty() {
         limit_hint
     } else {
@@ -428,7 +387,7 @@ fn plan_by_rules(
     }
 }
 
-fn build_range_bounds(
+pub(crate) fn build_range_bounds(
     col: &str,
     range_preds: &[(&str, BinaryOp, &Expr)],
 ) -> Option<(BoundExpr, BoundExpr)> {
@@ -451,7 +410,7 @@ fn build_range_bounds(
     if found { Some((low, high)) } else { None }
 }
 
-fn collect_predicates<'a>(
+pub(crate) fn collect_predicates<'a>(
     expr: &'a Expr,
     schema: &TableSchema,
     alias: Option<&str>,
@@ -724,12 +683,17 @@ pub fn format_explain_query(
     if !query.order_by.is_empty() {
         lines.push(format!("Sort (keys={})", query.order_by.len()));
     }
+    let number = |e: &Expr| match e {
+        Expr::Literal(crate::types::Value::Int64(n)) => usize::try_from(*n).ok(),
+        _ => None,
+    };
+    let wanted = (query.limit.as_ref().and_then(number).filter(|n| *n > 0))
+        .and_then(|n| Some(n.saturating_add(query.offset.as_ref().map_or(Some(0), number)?)));
     match &query.body {
         SetExpr::Select(sel) => {
             format_explain_select(
                 sel,
-                &query.order_by,
-                &query.limit,
+                explain_hints(&query.body, &query.order_by, wanted),
                 lookup_table,
                 planning,
                 &mut lines,
@@ -759,8 +723,7 @@ pub fn format_explain_query(
 
 fn format_explain_select(
     sel: &SelectStmt,
-    order_by: &[OrderByExpr],
-    limit: &Option<Expr>,
+    (order_by, lim_hint): (Vec<OrderByExpr>, Option<usize>),
     lookup_table: &dyn Fn(&str) -> Option<TableSchema>,
     planning: &Planning<'_>,
     lines: &mut Vec<String>,
@@ -792,25 +755,16 @@ fn format_explain_select(
     if sel.where_clause.is_some() {
         lines.push(format!("{pad}Filter"));
     }
-    let lim_hint = match limit {
-        Some(Expr::Literal(crate::types::Value::Int64(n))) if *n > 0 => Some(*n as usize),
-        _ => None,
-    };
     for tf in &sel.from {
         match tf {
             TableFactor::Table {
                 name, alias, as_of, ..
             } => {
                 let mut desc = if let Some(schema) = lookup_table(name) {
-                    plan_table_scan(
-                        planning,
-                        &schema,
-                        alias.as_deref(),
-                        sel.where_clause.as_ref(),
-                        order_by,
-                        lim_hint,
-                    )?
-                    .describe()
+                    let (alias, wc) = (alias.as_deref(), sel.where_clause.as_ref());
+                    let base = plan_table_scan(planning, &schema, alias, wc, &order_by, lim_hint)?;
+                    plan_ordered_scan(&schema, alias, wc, &order_by, lim_hint, &base)
+                        .map_or_else(|| base.describe(), |scan| scan.describe())
                 } else {
                     format!("VirtualScan on {name}")
                 };

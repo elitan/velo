@@ -761,3 +761,39 @@ fn output_column(expr: &Expr, projection: &[SelectItem], clause: &str) -> SqlRes
     };
     Ok(items().find(|(_, e)| same(e)).map(|(i, _)| i))
 }
+
+/// How many rows of its only table are enough for `sel`, if its output may end after `limit` rows.
+pub(super) fn scan_limit(sel: &SelectStmt, limit: Option<usize>) -> Option<usize> {
+    // These need every matching row, or give none for some rows.
+    let needs_all =
+        |e: &Expr| contains_aggregate(e) || contains_window(e) || contains(e, is_srf_call);
+    limit.filter(|_| {
+        sel.joins.is_empty()
+            && sel.group_by.is_empty()
+            && sel.having.is_none()
+            && !sel.distinct
+            && !(sel.projection.iter())
+                .any(|i| matches!(i, SelectItem::Expr { expr, .. } if needs_all(expr)))
+    })
+}
+
+/// For `EXPLAIN`: the order and the limit that the scan of a `SELECT` gets to know.
+pub(crate) fn explain_hints(
+    body: &SetExpr,
+    order_by: &[OrderByExpr],
+    limit: Option<usize>,
+) -> (Vec<OrderByExpr>, Option<usize>) {
+    let Ok(plan) = OutputPlan::new(body, order_by) else {
+        return (Vec::new(), None);
+    };
+    let rewritten = plan.rewrite(body);
+    match (
+        rewritten.as_ref().unwrap_or(body),
+        plan.scan_order(body, order_by),
+    ) {
+        (SetExpr::Select(sel), Some(order)) if plan.distinct_on.is_empty() => {
+            (order, scan_limit(sel, limit))
+        }
+        _ => (Vec::new(), None),
+    }
+}

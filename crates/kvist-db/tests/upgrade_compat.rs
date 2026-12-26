@@ -575,6 +575,168 @@ fn numeric_keys_of_two_versions_can_be_made_the_same() {
     );
 }
 
+/// A page must have the first rows of the whole result, whatever keys the indexes have.
+fn check_pages(db: &KvistDb, state: &str) {
+    for (table, order_by, filters) in [
+        (
+            "prices",
+            "amount",
+            &["true", "amount > 2", "label > 'm'"][..],
+        ),
+        ("prices", "amount DESC", &["true", "amount < 50"]),
+        ("orders", "total", &["true", "total > 9.5", "user_id = 2"]),
+        ("orders", "total DESC", &["true", "id > 2", "user_id = 2"]),
+        // Hours have the same order as text and as intervals.
+        ("orders", "wait", &["id > 3", "id > 3 AND total < 40"]),
+        ("orders", "wait DESC", &["id > 3", "wait = '2 hours'"]),
+        ("orders", "user_id, total", &["true", "user_id < 3"]),
+        ("orders", "user_id DESC, total DESC", &["true"]),
+        ("orders", "user_id, wait DESC", &["id > 3"]),
+        (
+            "orders",
+            "id",
+            &["user_id = 2 AND total = 4.5", "user_id = 2 AND total > 20"],
+        ),
+    ] {
+        for filter in filters {
+            // Rows that tie may come in any order, so only look at what decides it. One value can
+            // be there as two types.
+            let columns = (order_by.replace(" DESC", ""))
+                .replace("total", "total::numeric(10,2) AS a")
+                .replace("amount", "amount::numeric(10,3) AS b")
+                .replace("wait", "wait::text::interval AS c");
+            let sql = format!("SELECT {columns} FROM {table} WHERE {filter} ORDER BY {order_by}");
+            let all = db.execute(&sql).unwrap().remove(0).rows;
+            for limit in [1, 2, 5, 13, 200] {
+                let page = db
+                    .execute(&format!("{sql} LIMIT {limit}"))
+                    .unwrap()
+                    .remove(0);
+                let first = &all[..limit.min(all.len())];
+                assert_eq!(page.rows, first, "{state}: {sql} LIMIT {limit}");
+            }
+        }
+    }
+}
+
+/// Later versions wrote real numbers and intervals into the indexes that the first one made with
+/// floats and text. Such an index is not in the order of its values.
+#[test]
+fn pages_of_tables_with_old_keys_have_the_right_rows() {
+    let (_dir, db) = old_database();
+    let fill = |from: u32, wait: &str| {
+        for sql in [
+            format!(
+                "INSERT INTO orders (user_id, total, wait)
+                 SELECT 2 + i % 2, i % 50 * 0.75, ((i % 7) || ' hours')::{wait}
+                 FROM generate_series({from}, {from} + 59) i"
+            ),
+            format!(
+                "INSERT INTO prices SELECT i % 60 * 1.25 + {from} * 0.001, 'p' || i
+                 FROM generate_series({from}, {from} + 59) i"
+            ),
+        ] {
+            assert_eq!(on(&db, "main", &sql), "");
+        }
+    };
+    // Changes the types in the catalog, but no keys.
+    let set_types = |numeric: &str, interval: &str| {
+        let view = db.store().read_branch("main").unwrap();
+        let mut batch = WriteBatch::new("main");
+        for (key, raw) in view.scan_prefix(TABLES).unwrap() {
+            let mut table: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            if !["orders", "prices"].contains(&table["name"].as_str().unwrap()) {
+                continue;
+            }
+            table["schema"] = "public".into();
+            for column in table["columns"].as_array_mut().unwrap() {
+                let new = match column["name"].as_str().unwrap() {
+                    "total" | "amount" => numeric,
+                    "wait" => interval,
+                    _ => continue,
+                };
+                column["data_type"] = new.into();
+            }
+            batch.put(key, serde_json::to_vec(&table).unwrap());
+        }
+        db.store().commit(batch).unwrap();
+    };
+    check_pages(&db, "as it was");
+    fill(1, "text");
+    check_pages(&db, "with more old keys");
+    for sql in [
+        "CREATE INDEX orders_wait ON orders (wait)",
+        "CREATE INDEX orders_user_total ON orders (user_id, total)",
+        "CREATE INDEX orders_user_wait ON orders (user_id, wait)",
+    ] {
+        assert_eq!(on(&db, "main", sql), "");
+    }
+    check_pages(&db, "with more indexes");
+    set_types("Numeric", "Interval");
+    check_pages(&db, "with old keys of another type");
+    fill(61, "interval");
+    check_pages(&db, "with old and new keys");
+    set_types("Float8", "Text");
+    check_pages(&db, "with old and new keys, as the old type");
+    for sql in [
+        "ALTER TABLE orders ALTER COLUMN total TYPE NUMERIC(10,2)",
+        "ALTER TABLE orders ALTER COLUMN wait TYPE INTERVAL USING wait::interval",
+        "ALTER TABLE prices ALTER COLUMN amount TYPE NUMERIC",
+    ] {
+        assert_eq!(on(&db, "main", sql), "");
+    }
+    check_pages(&db, "with new keys");
+}
+
+/// The first release did not round what it stored in `REAL` columns.
+#[test]
+fn bounds_find_real_values_with_too_many_digits() {
+    let (_dir, db) = old_database();
+    for sql in [
+        "CREATE TABLE plain (id INT PRIMARY KEY, a INT, f FLOAT8)",
+        "INSERT INTO plain VALUES (1, 1, 0.123456789), (2, 1, 0.12345679), (3, 1, 0.1), (4, 1, 7),
+         (5, 1, -0.123456789), (6, 1, 0.123456781), (7, 1, 0)",
+        "CREATE TABLE indexed (id INT PRIMARY KEY, a INT, f FLOAT8)",
+        "INSERT INTO indexed SELECT * FROM plain",
+        "CREATE INDEX indexed_f ON indexed (f)",
+        "CREATE INDEX indexed_af ON indexed (a, f)",
+    ] {
+        assert_eq!(on(&db, "main", sql), "");
+    }
+    let view = db.store().read_branch("main").unwrap();
+    let mut batch = WriteBatch::new("main");
+    for (key, raw) in view.scan_prefix(TABLES).unwrap() {
+        let mut table: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        if ["plain", "indexed"].contains(&table["name"].as_str().unwrap()) {
+            table["columns"][2]["data_type"] = "Float4".into();
+            batch.put(key, serde_json::to_vec(&table).unwrap());
+        }
+    }
+    db.store().commit(batch).unwrap();
+    for bound in ["0.123456789", "0.12345679", "0.123456781", "-0.123456789"] {
+        for op in ["=", "<", "<=", ">=", ">"] {
+            for value in [bound.to_string(), format!("{bound}::float8")] {
+                for end in [
+                    "ORDER BY f LIMIT 5",
+                    "ORDER BY f DESC LIMIT 5",
+                    "ORDER BY f",
+                ] {
+                    for guard in ["", "a = 1 AND"] {
+                        let [found, expected] = ["indexed", "plain"].map(|t| {
+                            let sql =
+                                format!("SELECT id FROM {t} WHERE {guard} f {op} {value} {end}");
+                            on(&db, "main", &sql)
+                        });
+                        assert_eq!(found, expected, "{guard} f {op} {value} {end}");
+                    }
+                }
+            }
+        }
+    }
+    let sql = "SELECT id FROM indexed WHERE a = 1 AND f >= 0.123456789::float8 ORDER BY f LIMIT 5";
+    assert_eq!(on(&db, "main", sql), "1 2 4");
+}
+
 /// `timestamp` columns used to have the same values as `timestamptz`.
 #[test]
 fn old_timestamps_have_no_time_zone() {

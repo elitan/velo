@@ -479,6 +479,19 @@ impl KvView for RowColumnsView<'_> {
         }
     }
 
+    fn kv_range_rev_limit(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        if start.is_some_and(|s| s.starts_with(&self.rows)) {
+            (self.inner).kv_range_rev_columns(start, end, limit, &self.columns)
+        } else {
+            self.inner.kv_range_rev_limit(start, end, limit)
+        }
+    }
+
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         self.inner.kv_estimate_range(start, end)
     }
@@ -575,6 +588,24 @@ mod tests {
             (
                 "title",
                 "SELECT title FROM docs WHERE id IN (1, 3) ORDER BY id",
+            ),
+            // These stop at the limit, and check the filter on the way.
+            ("title", "SELECT title FROM docs ORDER BY id DESC LIMIT 2"),
+            (
+                "title",
+                "SELECT id FROM docs WHERE title > 'p' ORDER BY id DESC LIMIT 1",
+            ),
+            (
+                "title",
+                "SELECT id FROM docs WHERE title LIKE 't%' ORDER BY id LIMIT 1",
+            ),
+            (
+                "title",
+                "SELECT id FROM docs WHERE title LIKE 't%' ORDER BY owner DESC LIMIT 1",
+            ),
+            (
+                "title",
+                "SELECT id FROM docs WHERE owner > 0 AND title = 'three' LIMIT 1",
             ),
         ];
         let mut s = session();
