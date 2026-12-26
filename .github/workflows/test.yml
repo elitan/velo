@@ -15,23 +15,138 @@ concurrency:
 permissions:
   contents: read
 
-jobs:
-  verify:
-    runs-on: ubuntu-24.04
+env:
+  # Faster to compile and link, and a smaller cache. Panics still have their file and line.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
+# Together, these jobs do what `just ci` does. `verify` passes only if all of them do.
+jobs:
+  # Generated files, format, clippy, typecheck, doc tests, offline query cache, frontend build.
+  checks:
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-
-      - name: Install PostgreSQL & system tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y postgresql postgresql-client
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      # Every job compiles other dependencies, so each has its own cache (the key has the job's name).
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      # Only `sdk` saves these, because only it installs all of them.
+      - name: Cache Bun packages
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-1.5.0-${{ hashFiles('web/bun.lock', 'packages/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bun-1.5.0-
+
+      - name: Setup just & sqlx-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just,sqlx-cli
+
+      - name: Install web dependencies
+        run: cd web && bun install --frozen-lockfile
+
+      - name: Test installer and Homebrew formula scripts
+        run: sh scripts/test-install.sh
+
+      - name: Test that failures are reported
+        run: just test-check
+
+      - name: Run northstack CI verification, without the tests of the other jobs
+        env:
+          DATABASE_URL: sqlite:data/ci.db
+        run: just ci-checks
+
+      - name: Keep the full output of failed doc tests
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-test-log-doc
+          path: target/cargo-test.log
+          if-no-files-found: ignore
+
+  rust-tests:
+    name: rust-tests (${{ matrix.part }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [ storage, rest ]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.part }}
+
+      - name: Setup just & cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just,nextest
+
+      # The server's tests need the dashboard: unknown API paths must not answer with its HTML.
+      - name: Setup Bun
+        if: matrix.part == 'rest'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      - name: Cache Bun packages
+        if: matrix.part == 'rest'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-1.5.0-${{ hashFiles('web/bun.lock', 'packages/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bun-1.5.0-
+
+      - name: Build the frontend
+        if: matrix.part == 'rest'
+        run: cd web && bun install --frozen-lockfile && bunx vite build --logLevel error
+
+      - name: Run Rust tests
+        env:
+          # `checks` proves that .sqlx/ is up to date.
+          SQLX_OFFLINE: "true"
+        run: |
+          cp .env.example .env
+          just ci-tests ${{ matrix.part }}
+
+      - name: Keep the full output of failed Rust tests
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-test-log-${{ matrix.part }}
+          path: target/cargo-test.log
+          if-no-files-found: ignore
+
+  # Web unit tests, SDK typechecks and tests, and ORM tests against a real kvistdb.
+  sdk:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
@@ -49,10 +164,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-bun-1.5.0-
 
-      - name: Setup just & sqlx-cli
+      - name: Setup just
         uses: taiki-e/install-action@v2
         with:
-          tool: just,sqlx-cli
+          tool: just
 
       - name: Install web dependencies
         run: cd web && bun install --frozen-lockfile
@@ -60,21 +175,18 @@ jobs:
       - name: Install SDK dependencies
         run: cd packages && bun install --frozen-lockfile
 
-      - name: Test installer and Homebrew formula scripts
-        run: sh scripts/test-install.sh
+      - name: Run web, SDK & ORM compatibility tests
+        run: just test-sdk
 
-      - name: Test that failures are reported
-        run: just test-check
-
-      - name: Run northstack CI verification (Rust, web, SDK & ORM compatibility)
+  verify:
+    # Also when a job failed: a skipped job counts as passed.
+    if: always()
+    needs: [ checks, rust-tests, sdk ]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check that every job passed
         env:
-          DATABASE_URL: sqlite:data/ci.db
-        run: just ci
-
-      - name: Keep the full output of failed Rust tests
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: cargo-test-log
-          path: target/cargo-test.log
-          if-no-files-found: ignore
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "checks, rust-tests, sdk: $RESULTS"
+          [[ "$RESULTS" == "success success success" ]]

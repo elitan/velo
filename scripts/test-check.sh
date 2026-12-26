@@ -92,4 +92,15 @@ report="$(awk -f "$root/scripts/failed-tests.awk" "$tmp/doctest.log")"
 has "2 failed:"
 has "    src/lib.rs - bar (line 9)"
 
+# `just ci-checks` leaves out all tests but doc tests. `--lib` is how northstack says there are none.
+export KVIST_SKIP_TESTS=1
+rm "$tmp/tests/b_fails.rs"
+printf '/// ```\n/// panic!("in the docs");\n/// ```\npub fn documented() {}\n' >>"$tmp/src/lib.rs"
+run --workspace --lib --bins --tests
+[[ $rc == 0 && ! -s "$tmp/shown" ]] || fail "KVIST_SKIP_TESTS does not skip the tests"
+run --workspace
+[[ $rc == 101 ]] || fail "KVIST_SKIP_TESTS skips doc tests"
+has "in the docs"
+has "1 failed:"
+
 echo "check.sh report: ok"

@@ -62,4 +62,6 @@ just test-rust  # Run all Rust unit, integration, Hermitage, DST & PG differenti
 
 The control plane and dashboard are built with [northstack](https://github.com/elitan/northstack). See [northstack.md](northstack.md) for conventions.
 
+On GitHub, `.github/workflows/test.yml` runs the parts of `just ci` as parallel jobs: `checks`, `rust-tests` in two parts, and `sdk`. The job `verify` passes when all of them pass.
+
 `crates/kvist-db/tests/doc_quickstart.rs` and `server/tests/doc_rest.rs` run the `kvistdb branch` commands, SQL and REST requests in these docs, and compare the listed options, variables and endpoints with the code. If you change one of them, the test tells you which page to update.
