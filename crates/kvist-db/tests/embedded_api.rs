@@ -389,7 +389,10 @@ fn threads_share_one_database() {
     });
     let mut session = db.session();
     let total = (THREADS * EACH).to_string();
-    assert_eq!(ask(&mut session, "SELECT count(*) FROM t"), [total.clone()]);
+    assert_eq!(
+        ask(&mut session, "SELECT count(*) FROM t"),
+        [total.as_str()]
+    );
     assert_eq!(ask(&mut session, "SELECT c FROM n"), [total]);
     assert_eq!(db.list_branches().len(), 1);
 }

@@ -487,6 +487,7 @@ async fn read_result(
     let mut truncated = false;
     let mut command = String::from("OK");
     let mut affected = 0;
+    let mut returns_rows = false;
 
     let mut messages = pin!(client.simple_query_raw(sql).await?);
     while let Some(msg) = messages.next().await {
@@ -510,14 +511,16 @@ async fn read_result(
             SimpleQueryMessage::CommandComplete(count) => {
                 affected = count as usize;
                 command = match count {
-                    _ if ends_with_read => format!("SELECT {count}"),
+                    _ if returns_rows && ends_with_read => format!("SELECT {count}"),
                     1 => "1 row affected".into(),
                     _ => format!("{count} rows affected"),
                 };
+                returns_rows = false;
             }
             // Each statement that returns rows starts with this. Only the last one's are kept.
             SimpleQueryMessage::RowDescription(desc) => {
                 columns = desc.iter().map(|c| c.name().to_string()).collect();
+                returns_rows = true;
                 rows.clear();
                 total_bytes = 0;
                 truncated = false;

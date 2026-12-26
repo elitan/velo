@@ -482,7 +482,7 @@ fn bad_requests_get_an_answer() {
     for (request, problem) in [
         (b"nonsense\n".to_vec(), "invalid request"),
         (b"\"\xff\"\n".to_vec(), "not UTF-8"),
-        (vec![b'x'; 17 << 10], "longer than"),
+        (vec![b'x'; 1 << 20], "longer than"),
     ] {
         let mut stream = UnixStream::connect(&socket).unwrap();
         stream
