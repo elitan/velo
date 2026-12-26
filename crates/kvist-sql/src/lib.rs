@@ -45,8 +45,8 @@ pub use catalog::{ColumnInfo, TableSchema, list_tables, load_table};
 pub use diff::{SqlDiffRow, compute_sql_diff, compute_sql_schema_diff};
 pub use error::{ErrorFields, SqlError, SqlResult};
 pub use executor::{
-    ChannelAction, CompiledFor, CopyIn, CopyOut, PkUpdate, QueryResult, RowLockWait, Session,
-    commit_touches_catalog,
+    ChannelAction, CompiledFor, CopyIn, CopyOut, PART_BYTES, PkUpdate, QueryResult, RowLockWait,
+    RowStream, Session, commit_touches_catalog,
 };
 pub use interrupt::{ClientWait, Interrupt, SESSION_TERMINATED};
 pub use interval::PgInterval;

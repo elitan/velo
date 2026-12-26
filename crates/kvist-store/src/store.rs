@@ -13,10 +13,10 @@ use parking_lot::{Mutex, ReentrantMutex, RwLock, RwLockReadGuard};
 use crate::btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, MergeConflict, PageAlloc, Shorten,
     btree_bulk_put_sorted, btree_collect_range_subtrees, btree_delete, btree_diff,
-    btree_estimate_range, btree_flatten_if_high, btree_for_each_range, btree_get, btree_get_with,
-    btree_is_short_scan, btree_put, btree_range_limit, btree_range_rev_limit,
-    btree_rough_range_size, btree_three_way_merge, btree_verify, collect_reachable_pages,
-    read_meta_blob,
+    btree_estimate_range, btree_flatten_if_high, btree_for_each_range, btree_for_each_range_rev,
+    btree_get, btree_get_with, btree_is_short_scan, btree_put, btree_range_limit,
+    btree_range_rev_limit, btree_rough_range_size, btree_three_way_merge, btree_verify,
+    collect_reachable_pages, read_meta_blob,
 };
 use crate::cache::{FxHashMap, PageCache};
 use crate::dag::{
@@ -1505,6 +1505,24 @@ impl ReadSnapshot {
             start,
             end,
         )
+    }
+
+    /// Calls `f` for the entries of `[start, end)`, from the last one if `backwards`, until it
+    /// returns `false`. `shorten` applies to values outside of the leaf only.
+    pub fn for_each_in_range<E>(
+        &self,
+        (start, end): (Option<&[u8]>, Option<&[u8]>),
+        backwards: bool,
+        shorten: Option<&Shorten<'_>>,
+        mut f: impl FnMut(&[u8], &[u8]) -> std::result::Result<bool, E>,
+    ) -> std::result::Result<(), std::result::Result<StoreError, E>> {
+        let (io, cache) = (&*self.shared.data_io, &self.shared.cache);
+        let root = self.root_page;
+        match backwards {
+            true => btree_for_each_range_rev(io, cache, root, start, end, shorten, &mut f),
+            false => btree_for_each_range(io, cache, root, start, end, shorten, &mut f),
+        }
+        .map(drop)
     }
 
     /// Zero-copy streaming prefix scan directly from 4KB leaf pages (zero `Vec` clones!).

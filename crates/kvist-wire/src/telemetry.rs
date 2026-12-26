@@ -157,14 +157,16 @@ struct StatementStats {
 }
 
 impl StatementStats {
-    fn record(&self, took: Duration, rows: u64, failed: bool) {
+    fn record(&self, took: Duration, rows: u64, failed: bool, is_new_call: bool) {
         let ns = took.as_nanos() as u64;
-        self.calls.fetch_add(1, Relaxed);
         self.rows.fetch_add(rows, Relaxed);
         self.total_ns.fetch_add(ns, Relaxed);
-        self.max_ns.fetch_max(ns, Relaxed);
         self.last_seen_ms.store(unix_ms() as u64, Relaxed);
-        self.durations.record(ns);
+        if is_new_call {
+            self.calls.fetch_add(1, Relaxed);
+            self.max_ns.fetch_max(ns, Relaxed);
+            self.durations.record(ns);
+        }
         if failed {
             self.errors.fetch_add(1, Relaxed);
         }
@@ -588,6 +590,8 @@ pub(crate) struct Running {
 struct Tracked {
     telemetry: Arc<BranchTelemetry>,
     session: Arc<SessionEntry>,
+    /// Rows of the running statement that the client has got, in case the statement fails.
+    sent: AtomicU64,
 }
 
 /// Reports what one connection does. Does nothing on servers without telemetry.
@@ -630,6 +634,7 @@ impl Tracker {
         Self(Some(Tracked {
             telemetry,
             session: entry,
+            sent: AtomicU64::new(0),
         }))
     }
 
@@ -675,6 +680,32 @@ impl Tracker {
         {
             t.end(running, query, session, stmt, result);
         }
+    }
+
+    /// The client has got this many rows of the running statement so far.
+    pub fn has_sent(&self, rows: u64) {
+        if let Some(t) = &self.0 {
+            t.sent.store(rows, Relaxed);
+        }
+    }
+
+    /// More rows of a large result, which is still the same call.
+    pub fn fetched(
+        &self,
+        query: Option<&TrackedQuery>,
+        took: Duration,
+        result: Result<u64, &SqlError>,
+    ) {
+        let (Some(t), Some(query)) = (&self.0, query) else {
+            return;
+        };
+        let sent = t.sent.swap(0, Relaxed);
+        let rows = result.unwrap_or(sent);
+        t.session.counters.returned.fetch_add(rows, Relaxed);
+        if result.is_err() {
+            t.session.counters.errors.fetch_add(1, Relaxed);
+        }
+        t.add(query, took, rows, result.err(), false);
     }
 
     /// A query that can't even be parsed.
@@ -762,7 +793,8 @@ impl Tracked {
     ) {
         let took = running.started.elapsed();
         let counters = &self.session.counters;
-        let done = result.as_ref().copied().unwrap_or_default();
+        let sent = self.sent.swap(0, Relaxed);
+        let done = (result.as_ref().copied()).unwrap_or_else(|_| Affected::returned(sent));
         let rows = match done.kind {
             AffectedKind::Returned => Some(&counters.returned),
             AffectedKind::Inserted => Some(&counters.inserted),
@@ -812,13 +844,26 @@ impl Tracked {
     }
 
     fn record(&self, query: &TrackedQuery, took: Duration, rows: u64, err: Option<&SqlError>) {
+        self.add(query, took, rows, err, true);
+    }
+
+    fn add(
+        &self,
+        query: &TrackedQuery,
+        took: Duration,
+        rows: u64,
+        err: Option<&SqlError>,
+        is_new_call: bool,
+    ) {
         {
             let mut stats = query.stats.lock().unwrap();
             match &*stats {
-                Some(s) if !s.gone.load(Relaxed) => s.record(took, rows, err.is_some()),
+                Some(s) if !s.gone.load(Relaxed) => {
+                    s.record(took, rows, err.is_some(), is_new_call);
+                }
                 _ => {
                     let found = self.telemetry.statement(query);
-                    found.record(took, rows, err.is_some());
+                    found.record(took, rows, err.is_some(), is_new_call);
                     *stats = Some(found);
                 }
             }

@@ -21,8 +21,8 @@ use kvist_sql::copy::write_record;
 use kvist_sql::extensions::PREFIX_CAT_EXTENSION;
 use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single, encode_value};
 use kvist_sql::{
-    ChannelAction, ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate, QueryResult,
-    SESSION_TERMINATED, Session, SqlError, SqlResult, TableSchema, Value, parse_one,
+    ChannelAction, ClientWait, ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate, QueryResult,
+    RowStream, SESSION_TERMINATED, Session, SqlError, SqlResult, TableSchema, Value, parse_one,
 };
 use kvist_store::{CommitEvent, KvistStore, LOCK_POLL};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -1270,6 +1270,10 @@ enum Run {
     Rows {
         cols: Vec<ColumnInfo>,
         rows: std::vec::IntoIter<Vec<Value>>,
+        /// Reads those after `rows`.
+        rest: Option<Box<RowStream>>,
+        /// It was more than one part. Its statistics grow with each fetch.
+        is_large: bool,
         tag: String,
     },
     /// With what to answer if it is run again, unless that is an error.
@@ -1293,14 +1297,49 @@ impl Portal {
         }
     }
 
-    /// Send the next `max` rows, or all if it is 0.
-    async fn write_rows(&mut self, link: &mut Link, max: usize) -> Result<(), Stop> {
-        let Run::Rows { cols, rows, tag } = &mut self.run else {
-            return Ok(());
+    /// Send the next `max` rows, or all if it is 0. Returns how many there were. A result with a
+    /// `rest` can be stopped as long as the statement is `running`.
+    async fn write_rows(
+        &mut self,
+        link: &mut Link,
+        session: &mut Session,
+        running: Option<&ClientWait>,
+        max: usize,
+    ) -> Result<u64, Stop> {
+        let Run::Rows {
+            cols,
+            rows,
+            rest,
+            tag,
+            ..
+        } = &mut self.run
+        else {
+            return Ok(0);
         };
-        let left = rows.len();
-        let sent = if max == 0 { left } else { left.min(max) };
-        (link.write_rows(rows.take(sent), cols, &self.result_formats)).await?;
+        let mut sent = 0;
+        loop {
+            let left = rows.len();
+            let n = if max == 0 { left } else { left.min(max - sent) };
+            (link.write_rows(rows.by_ref().take(n), cols, &self.result_formats)).await?;
+            sent += n;
+            if max > 0 && sent == max {
+                break;
+            }
+            let Some(stream) = rest else { break };
+            let part = link.next_part(session, running, stream, sent).await;
+            let is_done = stream.is_done();
+            match part {
+                Ok(part) => *rows = part.into_iter(),
+                Err(stop) => {
+                    // Keep nothing for a transaction that has failed.
+                    self.run = Run::Done(None);
+                    return Err(stop);
+                }
+            }
+            if is_done {
+                *rest = None;
+            }
+        }
         if max > 0 && sent == max {
             write_portal_suspended(&mut link.out);
         } else {
@@ -1310,7 +1349,7 @@ impl Portal {
                 None => link.write_tag(tag),
             }
         }
-        Ok(())
+        Ok(sent as u64)
     }
 
     /// `Some(None)` is NULL, `None` is a missing parameter or not an integer.
@@ -2003,6 +2042,36 @@ impl Link {
         Ok(())
     }
 
+    /// Read more rows of a large result once the client has taken those before, `sent` so far.
+    /// Until then this waits without a thread, a lock, or more than one part in memory. As in
+    /// PostgreSQL, only the end of the session interrupts a write that the client does not read.
+    async fn next_part(
+        &mut self,
+        session: &mut Session,
+        running: Option<&ClientWait>,
+        stream: &mut RowStream,
+        sent: usize,
+    ) -> Result<Vec<Vec<Value>>, Stop> {
+        self.flush().await?;
+        self.tracker.has_sent(sent as u64);
+        // All messages are complete here, so this may also ask whether the client is still there.
+        running.map_or(Ok(()), ClientWait::check)?;
+        self.check_revoked(session)?;
+        Ok(run_sync(|| session.next_rows(stream))?)
+    }
+
+    fn check_revoked(&self, session: &Session) -> Result<(), Stop> {
+        if !session.is_branch_current() {
+            return Err(revoked(BRANCH_DELETED));
+        }
+        if session.is_terminated() {
+            return Err(revoked(SESSION_TERMINATED));
+        }
+        self.revocation
+            .reason()
+            .map_or(Ok(()), |reason| Err(revoked(reason)))
+    }
+
     fn write_tag(&mut self, tag: &str) {
         if tag.is_empty() {
             write_empty_query(&mut self.out);
@@ -2509,16 +2578,7 @@ impl Connection {
     }
 
     fn check_revoked(&self) -> Result<(), Stop> {
-        if !self.session.is_branch_current() {
-            return Err(revoked(BRANCH_DELETED));
-        }
-        if self.session.is_terminated() {
-            return Err(revoked(SESSION_TERMINATED));
-        }
-        self.link
-            .revocation
-            .reason()
-            .map_or(Ok(()), |reason| Err(revoked(reason)))
+        self.link.check_revoked(&self.session)
     }
 
     /// Report an error and end the implicit transaction, if any.
@@ -2749,15 +2809,35 @@ impl Connection {
         {
             return Ok(format!("UPDATE {n}").into());
         }
-        let qr = run_statement(&mut self.session, stmt, &[], &[]).await?;
+        let (qr, rest) = match stmt {
+            stmt if self.session.can_stream(stmt) => {
+                let session = &mut self.session;
+                run_sync(|| session.execute_in_parts(stmt, &[], Vec::new(), |_| Ok(())))?
+            }
+            _ => (
+                run_statement(&mut self.session, stmt, &[], &[]).await?,
+                None,
+            ),
+        };
         self.check_revoked()?;
         if !qr.columns.is_empty() || !qr.rows.is_empty() || qr.command_tag.starts_with("SELECT") {
             check_columns(&qr.columns)?;
             write_row_description(&mut self.link.out, &qr.columns, &[0]);
         }
+        let mut sent = qr.rows.len();
         let rows = qr.rows.into_iter();
         self.link.write_rows(rows, &qr.columns, &[0]).await?;
-        Ok(qr.command_tag.into())
+        let Some((mut stream, running)) = rest else {
+            return Ok(qr.command_tag.into());
+        };
+        while !stream.is_done() {
+            let part = (self.link)
+                .next_part(&mut self.session, Some(&running), &mut stream, sent)
+                .await?;
+            sent += part.len();
+            (self.link.write_rows(part.into_iter(), &qr.columns, &[0])).await?;
+        }
+        Ok(format!("SELECT {sent}").into())
     }
 
     fn forget_statement(&mut self, name: &str) {
@@ -2965,9 +3045,31 @@ impl Connection {
         let ps = Arc::clone(&portal.ps);
         match &portal.run {
             Run::New => {}
-            Run::Rows { .. } => {
+            Run::Rows { is_large, rest, .. } => {
                 self.session.check_not_aborted()?;
-                return portal.write_rows(&mut self.link, max_rows).await;
+                let running = match rest {
+                    Some(_) => Some(self.session.wait_for_client()?),
+                    None => None,
+                };
+                let (is_large, started) = (*is_large, Instant::now());
+                let res = portal
+                    .write_rows(
+                        &mut self.link,
+                        &mut self.session,
+                        running.as_ref(),
+                        max_rows,
+                    )
+                    .await;
+                let done = match &res {
+                    Ok(sent) => Some(Ok(*sent)),
+                    Err(Stop::Sql(e)) => Some(Err(e)),
+                    Err(_) => None,
+                };
+                if let Some(done) = done.filter(|_| is_large) {
+                    let took = started.elapsed();
+                    (self.link.tracker).fetched(ps.tracked.as_ref(), took, done);
+                }
+                return res.map(drop);
             }
             Run::Done(_) | Run::Dropped => {
                 self.session.check_not_aborted()?;
@@ -3043,12 +3145,22 @@ impl Connection {
         }
         let told = portal.told.as_deref().unwrap_or(&ps.cols);
         let formats = &portal.result_formats;
+        let mut rest = None;
         let qr = if !shares_transaction
             && formats.iter().any(|&f| f != 0)
             && returns_written_rows(&ps.stmt)
         {
             let params = portal.params();
             run_sync(|| run_encodable_write(&mut self.session, ps, &params, formats, told))?
+        } else if self.session.can_stream(&ps.stmt) {
+            let (params, types) = (portal.params(), ps.param_types.clone());
+            let (session, check) = (&mut self.session, |s: &Session| match told {
+                [] => Ok(()),
+                told => ps.check_columns(s, told),
+            });
+            let qr;
+            (qr, rest) = run_sync(|| session.execute_in_parts(&ps.stmt, &params, types, check))?;
+            qr
         } else if told.is_empty() {
             let params = portal.params();
             run_statement(&mut self.session, &ps.stmt, &params, &ps.param_types).await?
@@ -3074,14 +3186,29 @@ impl Connection {
             check_format(format)?;
         }
         let cols = encoded_columns(&self.session, ps, told, qr.columns, formats);
+        let (stream, running) = rest.unzip();
+        let is_large = stream.is_some();
         portal.run = Run::Rows {
             cols,
             rows: qr.rows.into_iter(),
+            rest: stream.map(Box::new),
+            is_large,
             tag,
         };
-        portal.write_rows(&mut self.link, max_rows).await?;
+        let sent = portal
+            .write_rows(
+                &mut self.link,
+                &mut self.session,
+                running.as_ref(),
+                max_rows,
+            )
+            .await?;
         self.check_revoked()?;
-        Ok(done)
+        // Nobody knows how many more there are.
+        Ok(match is_large {
+            true => Affected::returned(sent),
+            false => done,
+        })
     }
 
     /// `COPY`. Returns the tag.

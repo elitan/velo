@@ -873,6 +873,25 @@ pub fn btree_for_each_range<E>(
     })
 }
 
+/// [`btree_for_each_range`] from the other end, in descending key order.
+pub fn btree_for_each_range_rev<E>(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    shorten: Option<&Shorten<'_>>,
+    f: &mut impl FnMut(&[u8], &[u8]) -> std::result::Result<bool, E>,
+) -> std::result::Result<bool, std::result::Result<StoreError, E>> {
+    btree_visit_range_rev(io, cache, root, start, end, &mut |k, value| match value {
+        LeafValueRef::Inline(b) => f(k, b).map_err(Err),
+        LeafValueRef::Overflow { .. } => {
+            let buf = read_value(io, cache, &value, shorten).map_err(Ok)?;
+            f(k, &buf).map_err(Err)
+        }
+    })
+}
+
 /// Like [`btree_for_each_range`], without reading values that are not in the leaf.
 fn btree_visit_range<E>(
     io: &dyn StorageIo,
@@ -1024,25 +1043,54 @@ pub fn btree_range_rev_limit(
     shorten: Option<&Shorten<'_>>,
     out: &mut Vec<(Vec<u8>, Vec<u8>)>,
 ) -> Result<()> {
-    if root == 0 || out.len() >= limit {
+    if out.len() >= limit {
         return Ok(());
     }
-    // As in `btree_for_each_range`, but with the number of children that are left, and the first
+    let mut push = |k: &[u8], value: LeafValueRef<'_>| {
+        out.push((
+            k.to_vec(),
+            read_value(io, cache, &value, shorten).map_err(Ok)?,
+        ));
+        Ok(out.len() < limit)
+    };
+    match btree_visit_range_rev::<Infallible>(io, cache, root, start, end, &mut push) {
+        Ok(_) => Ok(()),
+        Err(Ok(e)) => Err(e),
+        Err(Err(never)) => match never {},
+    }
+}
+
+/// [`btree_visit_range`] from the other end.
+fn btree_visit_range_rev<E>(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    f: &mut impl FnMut(
+        &[u8],
+        LeafValueRef<'_>,
+    ) -> std::result::Result<bool, std::result::Result<StoreError, E>>,
+) -> std::result::Result<bool, std::result::Result<StoreError, E>> {
+    if root == 0 {
+        return Ok(true);
+    }
+    // As in `btree_visit_range`, but with the number of children that are left, and the first
     // key of the leaf before.
     let mut stack: Vec<(Arc<Page>, usize)> = Vec::with_capacity(8);
     let mut above: Option<Vec<u8>> = None;
     let mut pid = root;
     loop {
-        check_depth(pid, stack.len())?;
-        let page = cache.get(io, pid)?;
+        check_depth(pid, stack.len()).map_err(Ok)?;
+        let page = cache.get(io, pid).map_err(Ok)?;
         match page.kind() {
             PageKind::Leaf => {
                 let n = page.entry_count();
                 if n == 0 {
-                    return Err(corrupt(pid, "empty leaf"));
+                    return Err(Ok(corrupt(pid, "empty leaf")));
                 }
                 if (above.as_deref()).is_some_and(|k| page.leaf_key(n - 1) >= k) {
-                    return Err(corrupt(pid, "keys out of order"));
+                    return Err(Ok(corrupt(pid, "keys out of order")));
                 }
                 above = Some(page.leaf_key(0).to_vec());
                 let n = match end {
@@ -1053,12 +1101,8 @@ pub fn btree_range_rev_limit(
                 };
                 for i in (0..n).rev() {
                     let (k, vref) = page.leaf_entry(i);
-                    if start.is_some_and(|s| k < s) {
-                        return Ok(());
-                    }
-                    out.push((k.to_vec(), read_value(io, cache, &vref, shorten)?));
-                    if out.len() >= limit {
-                        return Ok(());
+                    if start.is_some_and(|s| k < s) || !f(k, vref)? {
+                        return Ok(false);
                     }
                 }
             }
@@ -1066,11 +1110,13 @@ pub fn btree_range_rev_limit(
                 let last = end.map_or(page.entry_count(), |e| page.internal_find_child(e).0);
                 stack.push((page, last + 1));
             }
-            other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
+            other => {
+                return Err(Ok(corrupt(pid, format!("unexpected page kind {other:?}"))));
+            }
         }
         pid = loop {
             let Some((page, left)) = stack.last_mut() else {
-                return Ok(());
+                return Ok(true);
             };
             if *left == 0 {
                 stack.pop();
@@ -1079,7 +1125,7 @@ pub fn btree_range_rev_limit(
             *left -= 1;
             let i = *left;
             if i < page.entry_count() && start.is_some_and(|s| page.internal_key(i) <= s) {
-                return Ok(());
+                return Ok(false);
             }
             break page.internal_child_at(i);
         };

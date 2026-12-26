@@ -77,7 +77,10 @@ impl Session {
         })
     }
 
-    fn check_tables(&mut self, check: impl Fn(&Session) -> SqlResult<()>) -> SqlResult<()> {
+    pub(super) fn check_tables(
+        &mut self,
+        check: impl Fn(&Session) -> SqlResult<()>,
+    ) -> SqlResult<()> {
         if self.tx.is_none() && !self.is_as_of_pinned() {
             // The attempt fails if it gets to see other tables than the check.
             self.statement.get_mut().cat_ver = Some(self.catalog_version());

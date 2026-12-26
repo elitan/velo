@@ -75,6 +75,7 @@ mod savepoint_tests;
 mod select;
 mod sequences;
 mod settings;
+mod stream;
 mod subquery;
 mod trigger_ddl;
 mod triggers;
@@ -106,6 +107,7 @@ pub(crate) use select::{
 };
 pub(crate) use sequences::for_each_sequence_name;
 use sequences::{UsedSequences, is_sequence_function, save_sequence, sequence_columns};
+pub use stream::{PART_BYTES, RowStream};
 use subquery::{IndexUse, OuterReads, Subquery};
 use triggers::{Event, assigned_columns, is_view};
 use writes::{DoUpdate, Upsert, Writes};
@@ -1123,6 +1125,8 @@ pub struct Session {
     ctid_use: RefCell<CtidUse>,
     /// The last table scan has applied the whole WHERE clause.
     where_done: Cell<bool>,
+    /// Whether the running statement may read its table in parts.
+    parts: RefCell<stream::Parts>,
     /// The running statement reads all columns, because it used one that was left out.
     pub(crate) read_all_columns: Cell<bool>,
     /// The running statement took or released a lock that it does not give back if it runs again.
@@ -1329,6 +1333,7 @@ impl Session {
             needs_ctid: Cell::new(false),
             ctid_use: RefCell::default(),
             where_done: Cell::new(false),
+            parts: RefCell::default(),
             read_all_columns: Cell::new(false),
             changed_session_locks: Cell::new(false),
             #[cfg(test)]
@@ -5048,6 +5053,10 @@ impl Session {
         let scan_order = (plan.scan_order(&query.body, &query.order_by))
             .filter(|_| enum_keys.iter().all(Option::is_none));
         let limit_hint = limit_hint.filter(|_| scan_order.is_some());
+        if scan_order.is_none() {
+            // The scan would not know that its order matters.
+            self.parts.take();
+        }
         let scan_order = scan_order.unwrap_or_default();
         let (mut cols, mut rows) =
             self.exec_set_expr(body, params, ctes, &scan_order, limit_hint)?;
@@ -6632,6 +6641,7 @@ impl Session {
                 let alias = alias.as_deref();
                 self.scan_table(
                     &scoped_view,
+                    time_snap.as_ref(),
                     &tbl,
                     &qual,
                     alias,
@@ -6663,6 +6673,7 @@ impl Session {
     fn scan_table(
         &self,
         view: &dyn KvView,
+        snapshot: Option<&Arc<ReadSnapshot>>,
         tbl: &TableSchema,
         qual: &str,
         alias: Option<&str>,
@@ -6739,17 +6750,37 @@ impl Session {
         let ordered = (!by_position)
             .then(|| plan_ordered_scan(tbl, alias, wc, order_by, limit, &base))
             .flatten();
+        let first_part = match by_position || self.needs_ctid.get() {
+            true => None,
+            false => self.scan_first_part(
+                &base,
+                &stream::FirstPart {
+                    table: tbl,
+                    alias,
+                    names: &names,
+                    types: &types,
+                    where_clause: wc,
+                    order_by,
+                    limit,
+                    params,
+                    columns: columns_view.as_ref().map(|v| &v.columns),
+                    snapshot,
+                },
+            )?,
+        };
         let tracks_reads = self.is_tracking_reads()
             || (self.tx.as_ref()).is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
         let walked = match &ordered {
+            _ if first_part.is_some() => None,
             Some(scan) if !tracks_reads || scan.other.is_none() => {
                 self.try_plan(|| ordered::run(self, scan, row_view, tbl, alias, wc, params))?
             }
             _ => None,
         };
         self.where_done.set(walked.is_some());
-        let mut scanned = match walked {
-            Some(walked) => {
+        let mut scanned = match (first_part, walked) {
+            (Some(rows), _) => rows,
+            (None, Some(walked)) => {
                 was_full_scan = walked.full_scan;
                 // This has applied WHERE with the outer values in it. If a row passed, they were
                 // needed. If none did, that may have other reasons.
@@ -6761,7 +6792,7 @@ impl Session {
                 self.count_read(view, tbl.id, Some(walked.seen))?;
                 walked.rows
             }
-            None => {
+            (None, None) => {
                 let rows = run_table_scan(
                     base,
                     row_view,
