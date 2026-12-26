@@ -183,8 +183,13 @@ impl Session {
         enums.retain(|e| e.schema.eq_ignore_ascii_case(&name));
         let mut sequences = self.with_view(|v| list_sequences(v))?;
         sequences.retain(|s| s.schema.eq_ignore_ascii_case(&name));
-        let is_empty =
-            tables.is_empty() && views.is_empty() && enums.is_empty() && sequences.is_empty();
+        let mut functions = self.with_view(|v| list_functions(v))?;
+        functions.retain(|f| f.schema.eq_ignore_ascii_case(&name));
+        let is_empty = tables.is_empty()
+            && views.is_empty()
+            && enums.is_empty()
+            && sequences.is_empty()
+            && functions.is_empty();
         if !cascade && !is_empty {
             return Err(SqlError::Pg {
                 code: "2BP01",
@@ -195,6 +200,9 @@ impl Session {
         }
         let message = format!("DROP SCHEMA {name}");
         self.run_atomic_stmt(&message, |sess| {
+            for f in &functions {
+                sess.drop_function(f, true)?;
+            }
             if !tables.is_empty() {
                 let names: Vec<ObjectName> = (tables.into_iter())
                     .map(|t| (Some(t.schema), t.name))
@@ -343,7 +351,11 @@ impl Session {
         Ok(())
     }
 
-    fn lookup_enum(&self, schema: Option<&str>, name: &str) -> SqlResult<Option<EnumSchema>> {
+    pub(super) fn lookup_enum(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+    ) -> SqlResult<Option<EnumSchema>> {
         self.with_view(|v| {
             for s in self.schemas_of(schema) {
                 if let Some(found) = load_enum_in_schema(v, &s, name)? {

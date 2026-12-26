@@ -182,7 +182,8 @@ impl Session {
         }))
     }
 
-    pub fn adopt_lock(&mut self, key: &[u8], guard: RowLockGuard) {
+    pub fn adopt_lock(&mut self, key: &[u8], guard: impl Into<Arc<RowLockGuard>>) {
+        let guard = guard.into();
         match &mut self.tx {
             Some(tx) => tx.held_locks.insert(key.to_vec(), guard),
             None => self.statement_locks.insert(key.to_vec(), guard),

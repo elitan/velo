@@ -15,6 +15,7 @@ use kvist_store::{
 };
 
 use crate::ast::*;
+use crate::builtins::is_builtin;
 use crate::catalog::*;
 use crate::catalog_lookup::CatalogLookup;
 use crate::columns::{LazyFilter, RowColumnsView, UsedNames};
@@ -33,12 +34,13 @@ use crate::multimodal::{
     hnsw_index_prefix, hnsw_insert, hnsw_search_width,
 };
 use crate::numeric::PgNumeric;
-use crate::parser::parse_sql;
+use crate::parser::{VARIADIC_ARG, argument_value, base_name, call, parse_sql};
 use crate::pg_catalog::resolve_virtual_table;
 use crate::planner::{
     BoundExpr, Planning, ScanPlan, extract_col_for_scan, format_explain_query, gives_text_vector,
     plan_table_scan,
 };
+use crate::plpgsql::Budget;
 use crate::tsearch;
 use crate::types::{
     Columns, DataType, Value, encode_row, encode_sort_key, parse_as_of_timestamp_ms, row_not_loaded,
@@ -58,6 +60,7 @@ mod describe;
 mod enums;
 mod fast;
 mod first_table;
+mod functions;
 mod joins;
 mod levels;
 #[cfg(test)]
@@ -77,6 +80,7 @@ use describe::{series_name, settle_types, unnest_names, values_types};
 pub(crate) use enums::enum_call_argument;
 use enums::{EnumType, label_position};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
+use functions::{FunctionsCache, Notices};
 use joins::{
     EarlyWhere, JoinKey, Joined, RowIndex, connected, equal_columns, is_constant_cast, keep_rows,
     may_go_first,
@@ -1110,6 +1114,17 @@ pub struct Session {
     /// Position of the row that `insert_rows` is at, for errors of `COPY`.
     inserting: Cell<Option<usize>>,
     interrupt: Arc<Interrupt>,
+    functions_cache: RefCell<FunctionsCache>,
+    /// What is left for the functions of the running statement.
+    function_budget: RefCell<Option<Budget>>,
+    /// The running statement calls a function that may write, so it needs a transaction.
+    function_may_write: Cell<bool>,
+    /// Where the stack was when the running statement began.
+    stack_start: Cell<usize>,
+    /// Another session in the same transaction, for functions that write. See `functions.rs`.
+    fork: RefCell<Option<Box<Session>>>,
+    is_fork: bool,
+    notices: Notices,
 }
 
 /// The rows of an `IN` subquery with one column.
@@ -1216,6 +1231,9 @@ fn pinned_error() -> SqlError {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.is_fork {
+            return;
+        }
         // Nobody is told that this worked, so nobody has to know if it did not.
         let _ = self.save_unsaved_sequences(false);
         self.store.advisory_unlock_xact(self.lock_owner, &[]);
@@ -1295,6 +1313,13 @@ impl Session {
             used_sequences: RefCell::default(),
             inserting: Cell::default(),
             interrupt: Arc::default(),
+            functions_cache: RefCell::default(),
+            function_budget: RefCell::default(),
+            function_may_write: Cell::new(false),
+            stack_start: Cell::new(0),
+            fork: RefCell::default(),
+            is_fork: false,
+            notices: Notices::default(),
         }
     }
 
@@ -1734,11 +1759,17 @@ impl Session {
         let staged = self.tx.as_ref().map_or(0, |tx| tx.staged.len());
         let mut attempt = 0;
         self.read_all_columns.set(false);
+        self.function_may_write.set(false);
+        self.stack_start.set(functions::stack_position());
+        let notices = self.notice_count();
         let res = loop {
             attempt += 1;
             if attempt > 1 {
                 self.undo_statement(staged);
+                self.forget_notices(notices);
             }
+            self.function_budget.take();
+            self.fork.take();
             self.subquery_cache.get_mut().clear();
             self.in_subquery_cache.get_mut().clear();
             self.retry.set(false);
@@ -1751,6 +1782,7 @@ impl Session {
             let res = (self.interrupt.check())
                 .and_then(|()| self.refresh_read_committed())
                 .and_then(|()| f(self));
+            let res = self.end_functions(res);
             self.in_statement = false;
             self.keep_pending_locks(res.is_ok());
             if let Err(SqlError::ColumnNotRead { table_id, column }) = res
@@ -1771,6 +1803,7 @@ impl Session {
         self.interrupt.finish();
         self.subquery_cache.get_mut().clear();
         self.in_subquery_cache.get_mut().clear();
+        self.function_budget.take();
         let done = std::mem::take(self.statement.get_mut());
         if let Some(sp) = self.tx.as_mut().and_then(|tx| tx.savepoints.last_mut()) {
             // Also after an error: an aborted transaction keeps what the statement wrote so far.
@@ -1875,6 +1908,7 @@ impl Session {
         self.statement_locks.contains_key(key)
             || self.pending_locks.borrow().guards.contains_key(key)
             || (self.tx.as_ref()).is_some_and(|tx| tx.held_locks.contains_key(key))
+            || self.fork_holds_lock(key)
     }
 
     /// Hand locks taken by `FOR UPDATE` to the transaction, or to the statement if there is none.
@@ -2035,20 +2069,27 @@ impl Session {
     /// has read when it commits, which `SERIALIZABLE` asks for. A `COPY` can fail after its query
     /// has run, which must undo what that wrote.
     pub fn needs_transaction(&self, stmt: &Statement) -> bool {
-        let query_writes = |q: &Query| q.with.iter().any(|c| !matches!(c.body, CteBody::Query(_)));
-        let writes = match stmt {
+        if self.default_isolation_level() != IsolationLevel::Serializable {
+            // The rest takes time.
+            return match stmt {
+                Statement::CopyToStdout {
+                    source: CopySource::Query(q),
+                    ..
+                } => query_may_write(q),
+                Statement::Explain { analyze, inner } => *analyze && self.needs_transaction(inner),
+                _ => false,
+            };
+        }
+        match stmt {
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => true,
-            Statement::Query(q) => query_writes(q),
+            Statement::Query(q) => query_may_write(q),
             Statement::CopyToStdout {
                 source: CopySource::Query(q),
                 ..
-            } => return query_writes(q),
-            Statement::Explain { analyze, inner } => {
-                return *analyze && self.needs_transaction(inner);
-            }
+            } => query_may_write(q),
+            Statement::Explain { analyze, inner } => *analyze && self.needs_transaction(inner),
             _ => false,
-        };
-        writes && self.default_isolation_level() == IsolationLevel::Serializable
+        }
     }
 
     pub fn in_implicit_transaction(&self) -> bool {
@@ -2398,14 +2439,27 @@ impl Session {
         if self.is_read_only_tx() {
             return Err(read_only_error());
         }
+        self.run_in_own_tx(message, f)
+    }
+
+    /// Run a statement as a transaction. It must check itself whether it may write.
+    fn run_in_own_tx<T>(
+        &mut self,
+        message: &str,
+        f: impl FnOnce(&mut Self) -> SqlResult<T>,
+    ) -> SqlResult<T> {
         let snapshot = self.statement_snapshot()?;
         self.tx = Some(TxState::new(
             IsolationLevel::ReadCommitted,
-            false,
+            self.is_read_only_tx(),
             snapshot,
             false,
         ));
+        // Taken by an attempt to run it without a transaction.
+        let locks = std::mem::take(&mut self.statement_locks);
+        self.earlier_locks.get_mut().extend(locks);
         let res = f(self);
+        let res = self.end_functions(res);
         self.keep_pending_locks(res.is_ok());
         let Some(mut tx) = self.tx.take() else {
             return Err(SqlError::internal("statement lost its transaction"));
@@ -2422,8 +2476,16 @@ impl Session {
         });
         if res.is_err() && self.retry.get() && self.in_statement {
             // Without its place in the queue, the next attempt would lose to everyone waiting.
-            self.earlier_locks.get_mut().extend(tx.held_locks);
+            self.earlier_locks
+                .get_mut()
+                .extend(std::mem::take(&mut tx.held_locks));
         }
+        let (settings, actions) = match res {
+            Ok(_) => (tx.local_settings, tx.channel_actions),
+            Err(_) => (tx.rollback_settings, Vec::new()),
+        };
+        self.restore_setting_entries(settings);
+        self.channel_actions.extend(actions);
         let (out, staged) = res?;
         if let Some(staged) = staged {
             staged.wait()?;
@@ -2462,6 +2524,11 @@ impl Session {
         self.needs_ctid.set(statement_uses_ctid(stmt));
 
         self.check_statement(stmt)?;
+        if self.function_may_write.get() && self.tx.is_none() {
+            return self.run_in_own_tx("statement with functions", |s| {
+                s.execute_inner(stmt, params)
+            });
+        }
 
         let res = match stmt {
             Statement::Set {
@@ -2627,6 +2694,12 @@ impl Session {
                 name,
                 variants,
             } => self.exec_create_enum(schema.as_deref(), name, variants),
+            Statement::CreateFunction(create) => self.exec_create_function(create),
+            Statement::DropFunctions {
+                functions,
+                if_exists,
+                cascade,
+            } => self.exec_drop_functions(functions, *if_exists, *cascade),
             Statement::DropType {
                 schema,
                 name,
@@ -2946,6 +3019,7 @@ impl Session {
             return Ok(());
         }
         self.interrupt.check()?;
+        self.end_functions_before(&batch)?;
         self.keep_pending_locks(true);
         if self.is_as_of_pinned() {
             return Err(pinned_error());
@@ -3313,6 +3387,8 @@ impl Session {
         params: &[Value],
         ctes: &CteMap,
     ) -> SqlResult<QueryResult> {
+        // The new rows may not collide with those of a function in `VALUES`.
+        self.end_functions(Ok(()))?;
         let defaults_only = matches!(ins.source, InsertSource::DefaultValues);
         let mut given = target_cols.iter().enumerate();
         // `OVERRIDING USER VALUE` makes the values of identity columns count as left out.
@@ -6300,6 +6376,20 @@ impl Session {
             }
             TableFactor::Unnest {
                 exprs,
+                is_call: true,
+                with_ordinality,
+                alias,
+                col_aliases,
+                ..
+            } => {
+                let Some(Expr::Function { name, args, .. }) = exprs.first() else {
+                    return Err(SqlError::internal("expected a function call"));
+                };
+                let names = (alias, &col_aliases[..]);
+                self.scan_function(name, args, names, *with_ordinality, params, ctes)
+            }
+            TableFactor::Unnest {
+                exprs,
                 with_ordinality,
                 alias,
                 col_aliases,
@@ -7107,6 +7197,9 @@ impl Session {
                 };
                 crate::eval::eval_any_all(*op, *all, lv, rv)
             }
+            Expr::Function { name, args, .. } if !is_builtin(name) => {
+                self.call_function(name, args, env, ctes)
+            }
             Expr::Function { name, args, .. } if name == "__kvist_array_subquery" => {
                 if let Some(Expr::Subquery(sq)) = args.first() {
                     self.exec_array_subquery(sq, env, ctes)
@@ -7319,6 +7412,10 @@ impl Session {
                         | "pg_advisory_unlock_all"
                         | "pg_advisory_xact_lock"
                         | "pg_try_advisory_xact_lock"
+                        | "pg_get_functiondef"
+                        | "pg_get_function_arguments"
+                        | "pg_get_function_identity_arguments"
+                        | "pg_get_function_result"
                 ) =>
             {
                 let lname = name.to_ascii_lowercase();
@@ -7464,6 +7561,10 @@ impl Session {
                         Ok(Value::Text(returned))
                     }
 
+                    "pg_get_functiondef"
+                    | "pg_get_function_arguments"
+                    | "pg_get_function_identity_arguments"
+                    | "pg_get_function_result" => self.function_text(&lname, vals.first()),
                     "pg_advisory_unlock_all" => {
                         self.changed_session_locks.set(true);
                         self.store.advisory_unlock_all(self.lock_owner);
@@ -7544,9 +7645,25 @@ impl Session {
                 Ok(Value::Null)
             }
             Expr::Function { name, args, .. } if args.iter().any(contains_subquery) => {
+                if name.eq_ignore_ascii_case("coalesce") {
+                    // A function that is not needed must not run.
+                    for a in args {
+                        let v = self.eval_expr_full(a, env, ctes)?;
+                        if !v.is_null() {
+                            return Ok(v);
+                        }
+                    }
+                    return Ok(Value::Null);
+                }
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
-                    eval_args.push(Expr::Literal(self.eval_expr_full(a, env, ctes)?));
+                    let v = Expr::Literal(self.eval_expr_full(argument_value(a), env, ctes)?);
+                    eval_args.push(match a {
+                        Expr::Function { name, .. } if name == VARIADIC_ARG => {
+                            call(VARIADIC_ARG, vec![v])
+                        }
+                        _ => v,
+                    });
                 }
                 let rewritten = Expr::Function {
                     name: name.clone(),
@@ -9708,8 +9825,13 @@ fn is_session_function(name: &str) -> bool {
             | "pg_advisory_unlock_all"
             | "pg_advisory_xact_lock"
             | "pg_try_advisory_xact_lock"
+            | "pg_get_functiondef"
+            | "pg_get_function_arguments"
+            | "pg_get_function_identity_arguments"
+            | "pg_get_function_result"
     ) || is_sequence_function(name)
         || is_kvist_session_fn(name)
+        || !is_builtin(name)
 }
 
 /// Unlike `contains_subquery`, this does not count functions that need the session.
@@ -9741,6 +9863,7 @@ fn contains_subquery(expr: &Expr) -> bool {
         Expr::InList { expr, list, .. } => {
             contains_subquery(expr) || list.iter().any(contains_subquery)
         }
+        Expr::ArrayLiteral(items) => items.iter().any(contains_subquery),
         Expr::Case {
             operand,
             when_then,
@@ -9754,6 +9877,12 @@ fn contains_subquery(expr: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether only the catalog can tell that a query does not write, or it surely does.
+fn query_may_write(q: &Query) -> bool {
+    q.with.iter().any(|c| !matches!(c.body, CteBody::Query(_)))
+        || !Statement::Query(q.clone()).is_read_only()
 }
 
 /// Whether evaluating `expr` again for the same row may give another result.
@@ -9782,7 +9911,8 @@ fn contains_volatile(expr: &Expr) -> bool {
                     | "clock_timestamp"
                     | "nextval"
                     | "setval"
-            ) || any(args)
+            ) || !is_builtin(name)
+                || any(args)
         }
         // Rare in conditions, so not worth telling apart.
         _ => true,
@@ -9899,7 +10029,7 @@ fn default_expr_name(expr: &Expr) -> String {
             Expr::Function { name, args, .. } => {
                 let name = name.to_ascii_lowercase();
                 match name.strip_prefix("__kvist_") {
-                    None => strong(&name),
+                    None => strong(base_name(&name)),
                     Some("slice") => find(args.first()?),
                     Some("array_subquery") => strong("array"),
                     Some("row") => strong("row"),
@@ -10006,6 +10136,7 @@ pub fn commit_touches_catalog(store: &KvistStore, node: &kvist_store::CommitNode
         key.starts_with(PREFIX_CAT_TABLE)
             || key.starts_with(PREFIX_CAT_VIEW)
             || key.starts_with(PREFIX_CAT_ENUM)
+            || key.starts_with(PREFIX_CAT_FUNCTION)
             || key.starts_with(PREFIX_CAT_SEQUENCE)
     })
 }

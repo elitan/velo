@@ -1,4 +1,5 @@
 use crate::ast::*;
+use crate::builtins::is_builtin;
 use crate::error::{SqlError, SqlResult};
 use crate::executor::{
     contains_aggregate, contains_window, for_each_child, for_each_child_mut, for_each_column,
@@ -300,7 +301,7 @@ struct Parser {
     order_by: Option<Vec<OrderByExpr>>,
 }
 
-fn call(name: &str, args: Vec<Expr>) -> Expr {
+pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
     Expr::Function {
         name: name.into(),
         args,
@@ -537,6 +538,56 @@ fn use_windows(expr: &mut Expr, windows: &[Window], copied: &mut usize) -> SqlRe
         }
     });
     res
+}
+
+/// Stands for `name => value` in the arguments of a call.
+pub(crate) const NAMED_ARG: &str = "__kvist_named";
+/// Stands for `VARIADIC array` in the arguments of a call.
+pub(crate) const VARIADIC_ARG: &str = "__kvist_variadic";
+
+/// The name of a function in the syntax tree. The schema only matters if it is not built in.
+fn function_name(schema: Option<String>, name: String) -> String {
+    match schema {
+        Some(s) if s != "pg_catalog" && s != "information_schema" && !is_builtin(&name) => {
+            format!("{s}.{name}")
+        }
+        _ => name,
+    }
+}
+
+/// The name of a function in a call, without its schema.
+pub(crate) fn base_name(name: &str) -> &str {
+    name.split_once('.').map_or(name, |(_, name)| name)
+}
+
+/// The value of an argument in a call, without its name.
+pub(crate) fn argument_value(arg: &Expr) -> &Expr {
+    match arg {
+        Expr::Function { name, args, .. } if name == NAMED_ARG && args.len() == 2 => &args[1],
+        Expr::Function { name, args, .. } if name == VARIADIC_ARG && args.len() == 1 => &args[0],
+        arg => arg,
+    }
+}
+
+fn may_use_tables(expr: &Expr) -> bool {
+    let mut found = matches!(
+        expr,
+        Expr::Identifier(_)
+            | Expr::CompoundIdent(_)
+            | Expr::Subquery(_)
+            | Expr::InSubquery { .. }
+            | Expr::Exists { .. }
+    );
+    for_each_child(expr, &mut |e| found = found || may_use_tables(e));
+    found
+}
+
+fn record_type() -> FunctionType {
+    FunctionType {
+        data_type: DataType::Jsonb,
+        name: Some("record".into()),
+        column: None,
+    }
 }
 
 /// How strongly `=` and `<` bind. All operators without a level of their own have 40.
@@ -1343,6 +1394,9 @@ impl Parser {
                 query: Box::new(query),
             });
         }
+        if self.eat_kw("FUNCTION") {
+            return self.parse_create_function(or_replace);
+        }
         self.expect_kw("TABLE")?;
         let if_not_exists = self.parse_if_not_exists()?;
         let (schema, name) = self.parse_object_name()?;
@@ -1391,6 +1445,284 @@ impl Parser {
             columns,
             table_constraints,
         }))
+    }
+
+    /// What follows `CREATE [OR REPLACE] FUNCTION`.
+    fn parse_create_function(&mut self, or_replace: bool) -> SqlResult<Statement> {
+        let invalid = |message: &str| SqlError::Pg {
+            code: "42P13",
+            message: message.into(),
+        };
+        let (schema, name) = self.parse_object_name()?;
+        self.expect(&Token::LParen)?;
+        let mut args = self.parse_function_args()?;
+        let mut returns = None;
+        if self.eat_kw("RETURNS") {
+            returns = Some(if self.eat_kw("TABLE") {
+                self.expect(&Token::LParen)?;
+                loop {
+                    args.push(FunctionArg {
+                        name: Some(self.parse_ident()?),
+                        mode: FunctionArgMode::Table,
+                        ty: self.parse_function_type()?,
+                        default: None,
+                    });
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                FunctionReturns::SetOf(record_type())
+            } else if self.eat_kw("SETOF") {
+                FunctionReturns::SetOf(self.parse_function_type()?)
+            } else {
+                FunctionReturns::One(self.parse_function_type()?)
+            });
+        }
+        let mut options = FunctionOptions::default();
+        let (mut language, mut body) = (None, None);
+        while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
+            if self.eat_kw("LANGUAGE") {
+                let given = self.parse_string_or_ident()?.to_ascii_lowercase();
+                if language.replace(given).is_some() {
+                    return Err(SqlError::syntax("conflicting or redundant options"));
+                }
+            } else if self.eat_kw("AS") {
+                let Token::StringLit(text) = self.next() else {
+                    return Err(SqlError::syntax(
+                        "expected the body of the function after AS",
+                    ));
+                };
+                if matches!(self.peek(), Token::Comma) {
+                    return Err(SqlError::feature_not_supported("functions in C"));
+                }
+                if body.replace(text).is_some() {
+                    return Err(SqlError::syntax("conflicting or redundant options"));
+                }
+            } else if self.is_kw("RETURN") || self.is_kw("BEGIN") {
+                return Err(SqlError::feature_not_supported(
+                    "a function body without quotes; write it as AS $$ ... $$",
+                ));
+            } else {
+                self.parse_function_option(&mut options)?;
+            }
+        }
+        let body = body.ok_or_else(|| invalid("no function body specified"))?;
+        // The body of `CREATE FUNCTION f() RETURNS int AS '...'` could be in any language.
+        let language = language.ok_or_else(|| invalid("no language specified"))?;
+        Ok(Statement::CreateFunction(Box::new(CreateFunctionStmt {
+            schema,
+            name,
+            or_replace,
+            args,
+            returns,
+            language,
+            body,
+            options,
+        })))
+    }
+
+    fn parse_function_option(&mut self, options: &mut FunctionOptions) -> SqlResult<()> {
+        if self.eat_kw("IMMUTABLE") {
+            options.volatility = Volatility::Immutable;
+        } else if self.eat_kw("STABLE") {
+            options.volatility = Volatility::Stable;
+        } else if self.eat_kw("VOLATILE") {
+            options.volatility = Volatility::Volatile;
+        } else if self.eat_kw("STRICT") {
+            options.strict = true;
+        } else if self.eat_kw("RETURNS") {
+            for word in ["NULL", "ON", "NULL", "INPUT"] {
+                self.expect_kw(word)?;
+            }
+            options.strict = true;
+        } else if self.eat_kw("CALLED") {
+            for word in ["ON", "NULL", "INPUT"] {
+                self.expect_kw(word)?;
+            }
+            options.strict = false;
+        } else if self.is_kw("EXTERNAL") || self.is_kw("SECURITY") {
+            let _ = self.eat_kw("EXTERNAL");
+            self.expect_kw("SECURITY")?;
+            options.security_definer = self.eat_kw("DEFINER");
+            if !options.security_definer {
+                self.expect_kw("INVOKER")?;
+            }
+        } else if self.eat_kw("PARALLEL") {
+            options.parallel = match self.parse_ident()?.to_ascii_lowercase().as_str() {
+                "safe" => ParallelSafety::Safe,
+                "restricted" => ParallelSafety::Restricted,
+                "unsafe" => ParallelSafety::Unsafe,
+                _ => {
+                    return Err(SqlError::syntax(
+                        "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE",
+                    ));
+                }
+            };
+        } else if self.eat_kw("LEAKPROOF") {
+            options.leakproof = true;
+        } else if self.eat_kw("NOT") {
+            self.expect_kw("LEAKPROOF")?;
+            options.leakproof = false;
+        } else if self.eat_kw("COST") || self.eat_kw("ROWS") {
+            // Hints for the planner of PostgreSQL.
+            if !matches!(
+                self.next(),
+                Token::IntLit(_) | Token::FloatLit(_) | Token::NumericLit(_)
+            ) {
+                return Err(SqlError::syntax("expected a number after COST or ROWS"));
+            }
+        } else if self.eat_kw("SET") {
+            let mut name = self.parse_ident()?;
+            while self.eat(&Token::Dot) {
+                name = format!("{name}.{}", self.parse_ident()?);
+            }
+            if !self.eat_kw("TO") {
+                self.expect(&Token::Eq)?;
+            }
+            let mut values = Vec::new();
+            loop {
+                values.push(match self.next() {
+                    Token::StringLit(s) if s.is_empty() => "\"\"".into(),
+                    Token::StringLit(s) | Token::Ident(s) | Token::QuotedIdent(s) => s,
+                    Token::IntLit(n) => n.to_string(),
+                    other => {
+                        return Err(SqlError::syntax(format!("unexpected {other:?} after SET")));
+                    }
+                });
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            let name = name.to_ascii_lowercase();
+            options.settings.retain(|(n, _)| *n != name);
+            options.settings.push((name, values.join(", ")));
+        } else {
+            return Err(SqlError::syntax(format!(
+                "unexpected {:?} in CREATE FUNCTION",
+                self.peek()
+            )));
+        }
+        Ok(())
+    }
+
+    fn parse_string_or_ident(&mut self) -> SqlResult<String> {
+        match self.peek() {
+            Token::StringLit(_) => self.parse_string_lit(),
+            _ => self.parse_ident(),
+        }
+    }
+
+    /// The arguments of a function that is created or dropped, and the closing parenthesis.
+    fn parse_function_args(&mut self) -> SqlResult<Vec<FunctionArg>> {
+        let mut args = Vec::new();
+        if self.eat(&Token::RParen) {
+            return Ok(args);
+        }
+        loop {
+            let mut mode = self.parse_arg_mode();
+            // A single word before a comma and the like is a type.
+            let type_goes_on = [
+                "PRECISION",
+                "VARYING",
+                "WITH",
+                "WITHOUT",
+                "DEFAULT",
+                "ARRAY",
+            ];
+            let has_name = matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_))
+                && matches!(self.peek_at(1), Token::Ident(_) | Token::QuotedIdent(_))
+                && !type_goes_on.iter().any(|kw| self.is_kw_at(1, kw));
+            let name = match has_name {
+                true => Some(self.parse_ident()?),
+                false => None,
+            };
+            if has_name && mode.is_none() {
+                mode = self.parse_arg_mode();
+            }
+            let ty = self.parse_function_type()?;
+            let has_default = self.eat_kw("DEFAULT") || self.eat(&Token::Eq);
+            args.push(FunctionArg {
+                name,
+                mode: mode.unwrap_or_default(),
+                ty,
+                default: match has_default {
+                    true => Some(self.parse_expr()?),
+                    false => None,
+                },
+            });
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(args)
+    }
+
+    fn parse_arg_mode(&mut self) -> Option<FunctionArgMode> {
+        Some(if self.eat_kw("IN") {
+            match self.eat_kw("OUT") {
+                true => FunctionArgMode::InOut,
+                false => FunctionArgMode::In,
+            }
+        } else if self.eat_kw("OUT") {
+            FunctionArgMode::Out
+        } else if self.eat_kw("INOUT") {
+            FunctionArgMode::InOut
+        } else if self.eat_kw("VARIADIC") {
+            FunctionArgMode::Variadic
+        } else {
+            return None;
+        })
+    }
+
+    fn parse_function_type(&mut self) -> SqlResult<FunctionType> {
+        let start = self.pos;
+        // `table.column%TYPE` and `table%ROWTYPE`
+        let mut parts = Vec::new();
+        while let Token::Ident(part) | Token::QuotedIdent(part) = self.peek().clone() {
+            self.next();
+            parts.push(part);
+            if !self.eat(&Token::Dot) {
+                break;
+            }
+        }
+        if self.eat(&Token::Percent) {
+            if self.eat_kw("ROWTYPE") {
+                return Ok(FunctionType {
+                    data_type: DataType::Jsonb,
+                    name: Some(parts.join(".")),
+                    column: None,
+                });
+            }
+            self.expect_kw("TYPE")?;
+            let mut data_type = DataType::Text;
+            if self.eat(&Token::LBracket) {
+                self.expect(&Token::RBracket)?;
+                data_type = DataType::Array(Box::new(data_type));
+            }
+            return Ok(FunctionType {
+                data_type,
+                name: None,
+                column: Some(parts),
+            });
+        }
+        self.pos = start;
+        let (mut data_type, is_serial, _, _, name, _) = self.parse_data_type_detailed()?;
+        if self.eat_kw("ARRAY") && !matches!(data_type, DataType::Array(_)) {
+            data_type = DataType::Array(Box::new(data_type));
+        }
+        if is_serial {
+            return Err(SqlError::Pg {
+                code: "42704",
+                message: "type \"serial\" does not exist".into(),
+            });
+        }
+        Ok(FunctionType {
+            data_type,
+            name,
+            column: None,
+        })
     }
 
     fn parse_table_constraint(&mut self) -> SqlResult<TableConstraint> {
@@ -1943,6 +2275,30 @@ impl Parser {
                 schema,
                 name,
                 if_exists,
+            });
+        }
+        if self.eat_kw("FUNCTION") {
+            let if_exists = self.parse_if_exists()?;
+            let mut functions = Vec::new();
+            loop {
+                let (schema, name) = self.parse_object_name()?;
+                let args = match self.eat(&Token::LParen) {
+                    true => Some(self.parse_function_args()?),
+                    false => None,
+                };
+                functions.push(FunctionRef { schema, name, args });
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            let cascade = self.eat_kw("CASCADE");
+            if !cascade {
+                self.eat_kw("RESTRICT");
+            }
+            return Ok(Statement::DropFunctions {
+                functions,
+                if_exists,
+                cascade,
             });
         }
         if self.eat_kw("TYPE") {
@@ -3330,6 +3686,7 @@ impl Parser {
             };
             return Ok(TableFactor::Unnest {
                 exprs,
+                is_call: false,
                 with_ordinality,
                 alias,
                 col_aliases,
@@ -3341,26 +3698,37 @@ impl Parser {
             let mut args = Vec::new();
             if !matches!(self.peek(), Token::RParen) {
                 loop {
-                    args.push(self.parse_expr()?);
+                    args.push(self.parse_argument()?);
                     if !self.eat(&Token::Comma) {
                         break;
                     }
                 }
             }
             self.expect(&Token::RParen)?;
+            let name = function_name(schema, name);
+            // Functions can always use the tables before them.
+            let mut lateral = lateral;
+            if !is_builtin(&name) {
+                lateral = lateral || args.iter().any(may_use_tables);
+            }
             let with_ordinality = if self.eat_kw("WITH") {
                 self.expect_kw("ORDINALITY")?;
                 true
             } else {
                 false
             };
-            let alias = self.parse_optional_alias(AFTER_TABLE)?;
+            let mut alias = self.parse_optional_alias(AFTER_TABLE)?;
             let col_aliases = if alias.is_some() && matches!(self.peek(), Token::LParen) {
                 self.parse_ident_list()?
             } else {
                 Vec::new()
             };
+            let is_call = !is_builtin(&name);
+            if is_call && alias.is_none() {
+                alias = Some(base_name(&name).to_string());
+            }
             return Ok(TableFactor::Unnest {
+                is_call,
                 exprs: vec![Expr::Function {
                     name,
                     args,
@@ -3620,6 +3988,17 @@ impl Parser {
             // PostgreSQL `OPERATOR(schema.op)` infix operator syntax (used by `psql \d`)
             if min_bp <= 30 && self.eat_kw("OPERATOR") {
                 lhs = self.parse_named_operator(lhs)?;
+                continue;
+            }
+
+            if min_bp <= 66
+                && self.is_kw("AT")
+                && self.is_kw_at(1, "TIME")
+                && self.is_kw_at(2, "ZONE")
+            {
+                self.pos += 3;
+                let zone = self.parse_expr_bp(67)?;
+                lhs = call("timezone", vec![zone, lhs]);
                 continue;
             }
 
@@ -4236,7 +4615,7 @@ impl Parser {
         }
         if self.eat(&Token::LParen) {
             let name = parts.pop().unwrap_or_default();
-            return self.parse_function_call(name);
+            return self.parse_function_call(function_name(parts.pop(), name));
         }
         Ok(Expr::CompoundIdent(parts))
     }
@@ -4501,6 +4880,29 @@ impl Parser {
         Ok(FrameBound::Following(offset))
     }
 
+    /// An argument of a call: `x`, `name => x`, `name := x` or `VARIADIC array`.
+    fn parse_argument(&mut self) -> SqlResult<Expr> {
+        let may_be_named = matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_));
+        let is_named = matches!(
+            (self.peek_at(1), self.peek_at(2)),
+            (Token::Eq, Token::Gt) | (Token::Colon, Token::Eq)
+        );
+        if may_be_named && is_named {
+            let name = self.parse_ident()?;
+            self.next();
+            self.next();
+            let name = Expr::Literal(Value::Text(name));
+            return Ok(call(NAMED_ARG, vec![name, self.parse_expr()?]));
+        }
+        let is_variadic = self.is_kw("VARIADIC")
+            && !matches!(self.peek_at(1), Token::Comma | Token::RParen | Token::Dot);
+        if is_variadic {
+            self.next();
+            return Ok(call(VARIADIC_ARG, vec![self.parse_expr()?]));
+        }
+        self.parse_expr()
+    }
+
     fn parse_function_call(&mut self, mut name: String) -> SqlResult<Expr> {
         let mut first = match self.parse_keyword_call(&name)? {
             KeywordCall::Done(e) => return Ok(e),
@@ -4526,7 +4928,7 @@ impl Parser {
                 } else if self.eat(&Token::Star) {
                     args.push(Expr::Wildcard);
                 } else {
-                    args.push(self.parse_expr()?);
+                    args.push(self.parse_argument()?);
                 }
                 if self.eat_kw("ORDER") {
                     self.expect_kw("BY")?;

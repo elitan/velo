@@ -32,7 +32,8 @@ thread_local! {
 /// Held row locks. After a call to [`LockSet::mark`], it also remembers the order of new ones.
 #[derive(Default)]
 pub(crate) struct LockSet {
-    guards: BTreeMap<Vec<u8>, RowLockGuard>,
+    /// Shared if functions run in a fork of the session.
+    guards: BTreeMap<Vec<u8>, Arc<RowLockGuard>>,
     /// Keys locked since the first mark, oldest first. `None` without marks.
     log: Option<Vec<Vec<u8>>>,
 }
@@ -46,7 +47,7 @@ impl LockSet {
         self.guards.contains_key(key)
     }
 
-    pub fn insert(&mut self, key: Vec<u8>, guard: RowLockGuard) {
+    pub fn insert(&mut self, key: Vec<u8>, guard: Arc<RowLockGuard>) {
         if let Some(log) = &mut self.log
             && !self.guards.contains_key(&key)
         {
@@ -61,7 +62,24 @@ impl LockSet {
         }
     }
 
-    pub fn remove(&mut self, key: &[u8]) -> Option<RowLockGuard> {
+    /// Leaves the order of those that are known already.
+    pub fn extend_new(&mut self, other: LockSet) {
+        for (key, guard) in other.guards {
+            if !self.guards.contains_key(&key) {
+                self.insert(key, guard);
+            }
+        }
+    }
+
+    /// The same locks for a fork of the session. They are released when nobody has them any more.
+    pub fn share(&self) -> Self {
+        Self {
+            guards: self.guards.clone(),
+            log: None,
+        }
+    }
+
+    pub fn remove(&mut self, key: &[u8]) -> Option<Arc<RowLockGuard>> {
         self.guards.remove(key)
     }
 
@@ -87,7 +105,7 @@ impl LockSet {
     }
 
     #[cfg(test)]
-    pub fn guards(&mut self) -> &mut BTreeMap<Vec<u8>, RowLockGuard> {
+    pub fn guards(&mut self) -> &mut BTreeMap<Vec<u8>, Arc<RowLockGuard>> {
         &mut self.guards
     }
 

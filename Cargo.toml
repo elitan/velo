@@ -30,6 +30,7 @@ async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "0.10", default-features = false }
 dashmap = "6"
 hmac = "0.13"
 libc = "0.2"

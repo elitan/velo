@@ -1640,3 +1640,35 @@ async fn a_copy_that_fails_undoes_what_its_query_wrote() {
         }
     }
 }
+
+#[tokio::test]
+async fn functions_can_send_notices() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    let create = "CREATE FUNCTION talk(n int) RETURNS int LANGUAGE plpgsql AS $$
+         BEGIN RAISE NOTICE 'hello %', n; RETURN 1 / n; END $$";
+    assert_eq!(c.query(create).await, (None, b'I'));
+    // Also of a statement that fails.
+    for (n, end) in [(1, b'C'), (0, b'E')] {
+        c.send(b'Q', format!("SELECT talk({n})\0").as_bytes()).await;
+        let msgs = c.until(b'Z').await;
+        let kinds: Vec<u8> = msgs.iter().map(|m| m.0).collect();
+        let notice = kinds.iter().position(|k| *k == b'N').unwrap();
+        assert_eq!(kinds[notice + 1], end, "{kinds:?}");
+        let body = String::from_utf8_lossy(&msgs[notice].1).into_owned();
+        assert!(body.contains("SNOTICE\0") && body.contains(&format!("Mhello {n}\0")));
+    }
+    // A function that writes can stand in the way of nothing else that the client sends at once.
+    let sql = "CREATE TABLE t (id int);
+         CREATE FUNCTION add() RETURNS void LANGUAGE sql AS 'INSERT INTO t VALUES (1)';
+         SELECT add(); SELECT add()";
+    assert_eq!(c.query(sql).await, (None, b'I'));
+    let mut s = Session::new(srv.store.clone(), "main");
+    let rows = s
+        .execute_sql("SELECT count(*) FROM t")
+        .unwrap()
+        .pop()
+        .unwrap()
+        .rows;
+    assert_eq!(rows, [[Value::Int64(2)]]);
+}

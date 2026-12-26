@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::builtins::is_builtin;
 use crate::multimodal::VectorMetric;
 use crate::types::{DataType, Value};
 
@@ -136,6 +137,12 @@ pub enum Statement {
         if_exists: bool,
         cascade: bool,
     },
+    CreateFunction(Box<CreateFunctionStmt>),
+    DropFunctions {
+        functions: Vec<FunctionRef>,
+        if_exists: bool,
+        cascade: bool,
+    },
     Insert(InsertStmt),
     Update(UpdateStmt),
     Delete(DeleteStmt),
@@ -172,6 +179,131 @@ pub enum Statement {
         inner: Box<Statement>,
     },
     Empty,
+}
+
+/// `CREATE [OR REPLACE] FUNCTION`
+#[derive(Debug, Clone)]
+pub struct CreateFunctionStmt {
+    pub schema: Option<String>,
+    pub name: String,
+    pub or_replace: bool,
+    pub args: Vec<FunctionArg>,
+    /// `None` if it follows from the `OUT` arguments.
+    pub returns: Option<FunctionReturns>,
+    pub language: String,
+    pub body: String,
+    pub options: FunctionOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionArg {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub mode: FunctionArgMode,
+    pub ty: FunctionType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<Expr>,
+}
+
+impl FunctionArg {
+    /// Whether a caller passes a value for it.
+    pub fn is_input(&self) -> bool {
+        !matches!(self.mode, FunctionArgMode::Out | FunctionArgMode::Table)
+    }
+
+    pub fn is_output(&self) -> bool {
+        !matches!(self.mode, FunctionArgMode::In | FunctionArgMode::Variadic)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FunctionArgMode {
+    #[default]
+    In,
+    Out,
+    InOut,
+    /// The last one, an array of all further values.
+    Variadic,
+    /// A column of `RETURNS TABLE (...)`.
+    Table,
+}
+
+/// The type of an argument or a result. As in PostgreSQL, `varchar(10)` has no length here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionType {
+    pub data_type: DataType,
+    /// The name of a type that is not built in: an enum, a table whose rows are meant, `record`,
+    /// `void` or `trigger`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `[schema.]table.column%TYPE`, until the function is created.
+    #[serde(skip)]
+    pub column: Option<Vec<String>>,
+}
+
+impl FunctionType {
+    pub fn is(&self, name: &str) -> bool {
+        self.name.as_deref() == Some(name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FunctionReturns {
+    One(FunctionType),
+    /// Also `RETURNS TABLE (...)`, whose columns are arguments.
+    SetOf(FunctionType),
+}
+
+impl FunctionReturns {
+    pub fn ty(&self) -> &FunctionType {
+        match self {
+            Self::One(ty) | Self::SetOf(ty) => ty,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionOptions {
+    #[serde(default)]
+    pub volatility: Volatility,
+    /// `STRICT`: the result is NULL if any argument is.
+    #[serde(default)]
+    pub strict: bool,
+    #[serde(default)]
+    pub security_definer: bool,
+    #[serde(default)]
+    pub leakproof: bool,
+    #[serde(default)]
+    pub parallel: ParallelSafety,
+    /// `SET name = value`: settings while the function runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Volatility {
+    #[default]
+    Volatile,
+    Stable,
+    Immutable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ParallelSafety {
+    #[default]
+    Unsafe,
+    Restricted,
+    Safe,
+}
+
+/// A function that `DROP FUNCTION` names.
+#[derive(Debug, Clone)]
+pub struct FunctionRef {
+    pub schema: Option<String>,
+    pub name: String,
+    /// `None` without parentheses. Then there must be only one with this name.
+    pub args: Option<Vec<FunctionArg>>,
 }
 
 /// What `COPY ... TO STDOUT` sends.
@@ -324,6 +456,8 @@ fn has_side_effect(node: &serde_json::Value) -> bool {
                         || name.starts_with("kvist_register_")
                         || name.starts_with("kvist_unregister_")
                         || matches!(name, "nextval" | "setval" | "set_config")
+                        // Only the catalog could tell.
+                        || !is_builtin(name)
                 }),
                 _ => false,
             };
@@ -752,6 +886,9 @@ pub enum TableFactor {
     },
     Unnest {
         exprs: Vec<Expr>,
+        /// The only expression is a call that gives the rows, of a function that is not built in.
+        #[serde(default)]
+        is_call: bool,
         #[serde(default)]
         with_ordinality: bool,
         alias: Option<String>,

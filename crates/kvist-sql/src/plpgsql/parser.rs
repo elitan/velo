@@ -36,23 +36,29 @@ pub fn parse_function(signature: Signature, body: &str) -> SqlResult<Function> {
         })
     };
     let tokens = tokenize(body).map_err(|(offset, e)| failed(offset, e))?;
-    let mut parser = Parser {
-        src: body,
-        tokens,
-        pos: 0,
-        scopes: Scopes::default(),
-        variables: Vec::new(),
-        labels: Vec::new(),
-        sql_count: 0,
-        nesting: 0,
-        returns: signature.returns.clone(),
-        has_outputs: false,
-    };
+    let mut parser = Parser::new(body, tokens, &signature);
     let result = parser.function(signature);
     result.map_err(|e| {
         let at = &parser.tokens[parser.pos.min(parser.tokens.len() - 1)];
         failed(at.span.start, e)
     })
+}
+
+/// The same for a function in `LANGUAGE sql`. Its body is a list of statements.
+pub fn parse_sql_function(signature: Signature, body: &str) -> SqlResult<Function> {
+    let name = signature.name.clone();
+    let failed = |e: SqlError| {
+        e.in_context(|context| {
+            let place = format!("SQL function \"{name}\"");
+            *context = Some(match context.take() {
+                Some(inner) => format!("{inner}\n{place}"),
+                None => place,
+            });
+        })
+    };
+    let tokens = tokenize(body).map_err(|(_, e)| failed(e))?;
+    let mut parser = Parser::new(body, tokens, &signature);
+    parser.sql_function(signature).map_err(failed)
 }
 
 /// Parse the code of a `DO` block.
@@ -95,6 +101,23 @@ struct Parser<'a> {
 struct Label {
     name: Option<String>,
     is_loop: bool,
+}
+
+impl<'a> Parser<'a> {
+    fn new(src: &'a str, tokens: Vec<Token>, signature: &Signature) -> Self {
+        Self {
+            src,
+            tokens,
+            pos: 0,
+            scopes: Scopes::default(),
+            variables: Vec::new(),
+            labels: Vec::new(),
+            sql_count: 0,
+            nesting: 0,
+            returns: signature.returns.clone(),
+            has_outputs: false,
+        }
+    }
 }
 
 impl Parser<'_> {
@@ -426,12 +449,104 @@ impl Parser<'_> {
             signature: format!("{}({})", signature.name, types.join(",")),
             name: signature.name,
             returns: signature.returns,
+            is_sql: false,
             variables: std::mem::take(&mut self.variables),
             inputs,
             outputs,
             found,
             trigger,
             body,
+        })
+    }
+
+    fn sql_function(&mut self, signature: Signature) -> SqlResult<Function> {
+        // As in PostgreSQL, a column comes before an argument with the same name, and only `$1` is
+        // sure to be the argument.
+        self.scopes.on_conflict = OnConflict::UseColumn;
+        self.push_scope(Some(signature.name.clone()));
+        let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+        for arg in &signature.args {
+            let position = format!("${}", inputs.len() + 1);
+            let name = arg.name.as_deref().unwrap_or(&position);
+            let variable = self.add_variable(name, arg.ty.clone());
+            if matches!(arg.mode, ArgumentMode::In | ArgumentMode::InOut) {
+                self.give_name(&position, variable)?;
+                if let Some(name) = &arg.name {
+                    self.give_name(name, variable)?;
+                }
+                inputs.push(variable);
+            }
+            if arg.mode != ArgumentMode::In {
+                outputs.push(variable);
+            }
+        }
+        let found = self.add_variable("found", DataType::Bool.into());
+        let mut commands = Vec::new();
+        while *self.tok() != Tok::Eof {
+            let start = self.pos;
+            let mut depth = 0usize;
+            loop {
+                match self.tok() {
+                    Tok::Eof => break,
+                    Tok::Punct(';') if depth == 0 => break,
+                    Tok::Punct('(') => depth += 1,
+                    Tok::Punct(')') => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                self.advance();
+            }
+            if self.pos > start {
+                commands.push(start..self.pos);
+            }
+            self.eat(';');
+        }
+        // Then only the value of the last one matters, which can be faster.
+        let is_value = matches!(signature.returns, Returns::One(_)) && outputs.len() < 2;
+        let is_void = matches!(signature.returns, Returns::Void) && outputs.is_empty();
+        let mut body = Vec::with_capacity(commands.len());
+        let count = commands.len();
+        for (i, tokens) in commands.into_iter().enumerate() {
+            let is_last = i + 1 == count;
+            let kind = match is_last && is_value {
+                true => SqlKind::Expression,
+                false => SqlKind::Command,
+            };
+            let source = self.source(tokens);
+            let command = self.sql(source, kind)?;
+            if is_last && !is_void && !command.gives_rows() {
+                body.clear();
+                break;
+            }
+            body.push(Stmt {
+                line: i + 1,
+                kind: StmtKind::SqlStep { command, is_last },
+            });
+        }
+        if body.is_empty() && !is_void {
+            return Err(SqlError::Pg {
+                code: "42P13",
+                message: "return type mismatch in function: it has no result".into(),
+            }
+            .with_detail(
+                "Function's final statement must be SELECT or INSERT/UPDATE/DELETE RETURNING.",
+            ));
+        }
+        Ok(Function {
+            signature: signature.name.clone(),
+            name: signature.name,
+            returns: signature.returns,
+            is_sql: true,
+            variables: std::mem::take(&mut self.variables),
+            inputs,
+            outputs,
+            found,
+            trigger: None,
+            body: Block {
+                label: None,
+                declarations: Vec::new(),
+                body,
+                exceptions: None,
+            },
         })
     }
 

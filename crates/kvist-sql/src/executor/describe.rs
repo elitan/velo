@@ -6,6 +6,7 @@ use std::rc::Rc;
 use super::columns::{is_always_generated, update_of_generated};
 use super::select::Bindings;
 use super::*;
+use crate::builtins::is_builtin;
 use crate::parser::reject_calls;
 use crate::typing::{
     TypeEnv, expect_type, infer_params, needs_check, needs_resolve, resolve, resolve_assigned,
@@ -16,7 +17,7 @@ use crate::typing::{
 type Columns = Vec<(String, Option<DataType>)>;
 
 /// Names and types of the columns of a `FROM` item.
-type Relation = (Vec<(Option<String>, String)>, Vec<DataType>);
+pub(super) type Relation = (Vec<(Option<String>, String)>, Vec<DataType>);
 
 /// Where a table keeps an expression.
 #[derive(Clone, Copy)]
@@ -222,6 +223,7 @@ impl<'a> Describer<'a> {
             parent,
             params: self.params,
             subquery,
+            functions: self.session,
         }
     }
 
@@ -333,6 +335,27 @@ impl<'a> Describer<'a> {
                 let args = [Some(start), Some(stop), step.as_ref()];
                 let types = args.map(|e| e.and_then(|e| static_type(e, &env)));
                 (vec![series_name(alias, column)], vec![series_type(&types)])
+            }
+            TableFactor::Unnest {
+                exprs,
+                is_call: true,
+                with_ordinality,
+                alias,
+                col_aliases,
+                ..
+            } => {
+                let Some(Expr::Function { name, args, .. }) = exprs.first() else {
+                    return Relation::default();
+                };
+                let types = args.iter().map(|e| static_type(e, &env)).collect();
+                let names = (alias, &col_aliases[..]);
+                (self.session)
+                    .function_columns(name, args, types, names, *with_ordinality)
+                    .unwrap_or_else(|e| {
+                        self.report(e);
+                        self.unsure();
+                        Relation::default()
+                    })
             }
             TableFactor::Unnest {
                 exprs,
@@ -551,6 +574,13 @@ impl Describer<'_> {
             }
         }
         infer_params(expr, env);
+        if let Expr::Function { name, args, .. } = expr
+            && self.check_types
+            && !is_builtin(name)
+        {
+            let types = args.iter().map(|e| static_type(e, env)).collect();
+            (self.session.check_function(name, args, types)).unwrap_or_else(|e| self.report(e));
+        }
     }
 
     /// Visit an expression that has to be of type `t`.
@@ -1050,6 +1080,11 @@ impl Session {
                 "cannot use subquery in {what}"
             )));
         }
+        if functions::has_user_call(expr) && !matches!(place, TableExpr::Default(_)) {
+            return Err(SqlError::feature_not_supported(format!(
+                "cannot use functions made with CREATE FUNCTION in {what}"
+            )));
+        }
         if contains_subquery(expr)
             && matches!(
                 place,
@@ -1061,6 +1096,9 @@ impl Session {
             )));
         }
         reject_calls(expr, what)?;
+        if matches!(place, TableExpr::Default(_)) {
+            self.check_functions(expr)?;
+        }
         let types: Vec<DataType> = schema.columns.iter().map(|c| c.data_type.clone()).collect();
         let relation = match place {
             TableExpr::Default(_) => Relation::default(),
@@ -1118,6 +1156,7 @@ impl Session {
             parent: None,
             params: &self.param_types,
             subquery: &subquery,
+            functions: self,
         })
     }
 

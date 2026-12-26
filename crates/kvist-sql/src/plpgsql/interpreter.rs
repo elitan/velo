@@ -363,6 +363,14 @@ impl<'a, 'h> Frame<'a, 'h> {
 
     fn place_text(&self, fault: Option<&Fault>) -> String {
         let name = &self.function.signature;
+        if self.function.is_sql {
+            return match fault {
+                Some(Fault::At(statement, _)) => {
+                    format!("SQL function \"{name}\" statement {statement}")
+                }
+                _ => format!("SQL function \"{name}\""),
+            };
+        }
         match fault {
             Some(Fault::At(line, what)) => format!("PL/pgSQL function {name} line {line} {what}"),
             _ => format!("PL/pgSQL function {name}"),
@@ -863,6 +871,7 @@ impl<'a, 'h> Frame<'a, 'h> {
     /// Whether no handler may see an error, because the whole statement has to end.
     fn is_fatal(&self, e: &SqlError) -> bool {
         self.budget.is_used_up()
+            || self.host.must_end(e)
             // The statement is run again with all columns.
             || matches!(e, SqlError::ColumnNotRead { .. })
             // The connection is going away.
@@ -943,6 +952,12 @@ impl<'a, 'h> Frame<'a, 'h> {
             StmtKind::Continue(jump) => {
                 if self.is_taken(jump)? {
                     return Ok(Flow::Continue(jump.label.as_deref()));
+                }
+            }
+            StmtKind::SqlStep { command, is_last } => {
+                self.sql_step(command, *is_last)?;
+                if *is_last {
+                    return Ok(Flow::Return);
                 }
             }
             StmtKind::Return(value) => {
@@ -1274,6 +1289,69 @@ impl<'a, 'h> Frame<'a, 'h> {
         }
     }
 
+    /// A statement of a function in `LANGUAGE sql`.
+    #[inline(never)]
+    fn sql_step(&mut self, sql: &'a Sql, is_last: bool) -> SqlResult<()> {
+        let returns = &self.function.returns;
+        let is_void = matches!(returns, Returns::Void) && self.function.outputs.is_empty();
+        if !is_last || is_void {
+            return self.run(sql, None).map(drop);
+        }
+        let Plan::Statement(stmt) = &sql.bound.plan else {
+            // A single value.
+            let value = self.eval(sql)?;
+            match self.function.outputs[..] {
+                [variable] => self.set(variable, value)?,
+                _ => self.result = value,
+            }
+            return Ok(());
+        };
+        if let Returns::SetOf(_) = returns {
+            let result = self.run(sql, None)?;
+            return self.return_rows(result);
+        }
+        let is_query = matches!(**stmt, Statement::Query(_));
+        let result = self.run(sql, is_query.then_some(1))?;
+        let columns: Columns = result.columns.into();
+        let row = result.rows.into_iter().next();
+        if !self.function.outputs.is_empty() {
+            check_width(
+                columns.len(),
+                self.function.outputs.len(),
+                "return type mismatch in function",
+            )?;
+            for (variable, value) in self.function.outputs.iter().zip(row.into_iter().flatten()) {
+                self.set(*variable, Datum::Value(value))?;
+            }
+            return Ok(());
+        }
+        let ty = match returns {
+            Returns::One(ty) => self.resolve_type(ty)?,
+            _ => return Err(SqlError::internal("unexpected return type")),
+        };
+        // `SELECT p FROM people p` gives a row as a single value.
+        let is_value = match (&ty, &row) {
+            (Type::Scalar(_), _) => {
+                check_width(columns.len(), 1, "return type mismatch in function")?;
+                true
+            }
+            (Type::Row(wanted), _) => {
+                columns.len() == 1
+                    && wanted
+                        .first()
+                        .is_none_or(|c| wanted.len() > 1 || c.data_type != columns[0].data_type)
+            }
+            (_, Some(row)) => matches!(row[..], [Value::Jsonb(_)]),
+            _ => false,
+        };
+        self.result = match row {
+            None => Datum::Value(Value::Null),
+            Some(mut row) if is_value => Datum::Value(row.pop().unwrap_or(Value::Null)),
+            Some(row) => Datum::Record(Record::new(columns, Some(row))),
+        };
+        Ok(())
+    }
+
     // ---- Returned rows
 
     fn next_row(&mut self, value: Datum) -> SqlResult<Vec<Value>> {
@@ -1528,6 +1606,7 @@ impl StmtKind {
             Self::Continue(_) => "at CONTINUE",
             Self::Perform(_) => "at PERFORM",
             Self::Sql { .. } => "at SQL statement",
+            Self::SqlStep { .. } => "at SQL statement",
             Self::Dynamic { .. } => "at EXECUTE",
             Self::Return(_) => "at RETURN",
             Self::ReturnNext(_) => "at RETURN NEXT",
@@ -1706,7 +1785,7 @@ fn bind_records(text: &str, args: &[Slot]) -> SqlResult<Bound> {
     late.bind(&by_variable.collect(), &BTreeSet::new())
 }
 
-fn returns_rows(stmt: &Statement) -> bool {
+pub(super) fn returns_rows(stmt: &Statement) -> bool {
     match stmt {
         Statement::Query(_) | Statement::Show { .. } | Statement::Explain { .. } => true,
         Statement::Insert(s) => !s.returning.is_empty(),

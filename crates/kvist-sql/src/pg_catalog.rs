@@ -38,6 +38,13 @@ fn estimate_rows<V: KvView + ?Sized>(view: &V, table_id: u32) -> f64 {
         .unwrap_or(0) as f64
 }
 
+mod functions;
+
+pub(crate) use functions::function_oid;
+
+/// The `oid` of `LANGUAGE plpgsql`.
+const PLPGSQL_OID: i64 = 13_573;
+
 pub struct VirtualTable {
     pub columns: Vec<ColumnInfo>,
     pub rows: Vec<Vec<Value>>,
@@ -1625,7 +1632,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("typndims", DataType::Int4),
                 ];
                 // (oid, name, len, cat, elem, array)
-                let types: [(i64, &str, i64, &str, i64, i64); 38] = [
+                let types: [(i64, &str, i64, &str, i64, i64); 41] = [
                     (16, "bool", 1, "B", 0, 1000),
                     (17, "bytea", -1, "U", 0, 1001),
                     (18, "char", 1, "S", 0, 1002),
@@ -1664,6 +1671,9 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     (3643, "_tsvector", -1, "A", 3614, 0),
                     (3645, "_tsquery", -1, "A", 3615, 0),
                     (3802, "jsonb", -1, "U", 0, 3807),
+                    (2249, "record", -1, "P", 0, 2287),
+                    (2278, "void", 4, "P", 0, 0),
+                    (2279, "trigger", 4, "P", 0, 0),
                 ];
                 let mut rows: Vec<Vec<Value>> = types
                     .into_iter()
@@ -1673,7 +1683,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Value::Text(name.into()),
                             Value::Int64(11),
                             Value::Int64(len),
-                            Value::Text("b".into()),
+                            Value::Text(if cat == "P" { "p" } else { "b" }.into()),
                             Value::Text(cat.into()),
                             Value::Text(",".into()),
                             Value::Int64(elem),
@@ -2446,6 +2456,13 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     ],
                     rows: vec![
                         vec![
+                            Value::Int64(PLPGSQL_OID),
+                            Value::Text("plpgsql".into()),
+                            Value::Int64(10),
+                            Value::Bool(true),
+                            Value::Bool(true),
+                        ],
+                        vec![
                             Value::Int64(12),
                             Value::Text("internal".into()),
                             Value::Int64(10),
@@ -2463,20 +2480,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                 }));
             }
             "pg_proc" => {
-                return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("oid", DataType::Int4),
-                        col("proname", DataType::Text),
-                        col("pronamespace", DataType::Int4),
-                        col("proowner", DataType::Int4),
-                        col("prolang", DataType::Int4),
-                        col("prokind", DataType::Text),
-                        col("prorettype", DataType::Int4),
-                        col("proargtypes", DataType::Array(Box::new(DataType::Int4))),
-                        col("prosrc", DataType::Text),
-                    ],
-                    rows: Vec::new(),
-                }));
+                return functions::pg_proc(view).map(Some);
             }
             "pg_statistic_ext" => {
                 return Ok(Some(VirtualTable {

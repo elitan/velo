@@ -14,8 +14,8 @@ use kvist_sql::ast::{
     SetExpr, Statement, TableFactor, UpdateStmt,
 };
 use kvist_sql::catalog::{
-    PREFIX_CAT_ENUM, PREFIX_CAT_SEQUENCE, PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW,
-    TableNameLookup, encode_row_key_i64_stack,
+    PREFIX_CAT_ENUM, PREFIX_CAT_FUNCTION, PREFIX_CAT_SEQUENCE, PREFIX_CAT_TABLE, PREFIX_CAT_VIEW,
+    PREFIX_ROW, TableNameLookup, encode_row_key_i64_stack,
 };
 use kvist_sql::copy::write_record;
 use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single, encode_value};
@@ -312,6 +312,7 @@ fn extract_changed_tables_and_ddl(
             }
         } else if inner.starts_with(PREFIX_CAT_VIEW)
             || inner.starts_with(PREFIX_CAT_ENUM)
+            || inner.starts_with(PREFIX_CAT_FUNCTION)
             || inner.starts_with(PREFIX_CAT_SEQUENCE)
         {
             ddl = true;
@@ -2526,7 +2527,15 @@ impl Connection {
             self.session.fail_transaction();
         }
         self.session.take_channel_actions();
+        self.write_notices();
         write_sql_error(&mut self.link.out, e);
+    }
+
+    /// What functions had to say while the last statement ran.
+    fn write_notices(&mut self) {
+        for notice in self.session.take_notices() {
+            write_notice(&mut self.link.out, &notice);
+        }
     }
 
     /// Portals do not outlive their transaction.
@@ -2669,6 +2678,7 @@ impl Connection {
 
     fn end_statement(&mut self, stmt: &Statement) -> Result<(), Stop> {
         self.check_revoked()?;
+        self.write_notices();
         self.listener.apply(&mut self.session);
         match stmt {
             Statement::Commit | Statement::Rollback { to_savepoint: None } => self.drop_portals(),

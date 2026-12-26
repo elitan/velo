@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::eval::pg_quote_ident;
-use crate::typing::{TypeEnv, resolve_assigned};
+use crate::typing::{NoFunctions, TypeEnv, resolve_assigned};
 
 /// What applies to new rows of a table before their constraints do.
 pub(super) struct RowRules {
@@ -160,6 +160,7 @@ fn generated_columns(schema: &TableSchema) -> SqlResult<Vec<(usize, Expr)>> {
         parent: None,
         params: &params,
         subquery: &|_, _| Vec::new(),
+        functions: &NoFunctions,
     };
     let mut out = Vec::new();
     for (i, col) in schema.columns.iter().enumerate() {
@@ -240,6 +241,7 @@ pub(super) fn find_mutable_call(expr: &Expr) -> Option<String> {
                 | "concat_ws"
                 | "format"
                 | "array_to_string"
+                | "timezone"
                 | "to_json"
                 | "to_jsonb"
                 | "row_to_json"
