@@ -36,8 +36,10 @@ async fn explain(db: &SqlitePool, sql: &str) -> Vec<SqliteRow> {
         .execute(&mut *conn)
         .await
         .unwrap();
-    // Test-only SQL built from string literals in this file.
+    // Test-only SQL built from string literals in this file. Not cached: for the same reason, a
+    // cached `EXPLAIN` would read the freed tables of the old schema and crash.
     sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+        .persistent(false)
         .fetch_all(&mut *conn)
         .await
         .unwrap()
@@ -328,6 +330,7 @@ async fn every_event_filter_uses_its_index() {
             for sql in statements {
                 let explain = format!("EXPLAIN QUERY PLAN {sql}");
                 let mut query = sqlx::query(sqlx::AssertSqlSafe(explain))
+                    .persistent(false)
                     .bind(project)
                     .bind(branch)
                     .bind(None::<String>)
