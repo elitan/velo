@@ -6,6 +6,14 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
   verify:
@@ -25,10 +33,21 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: "1.5.0"
+
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-1.5.0-${{ hashFiles('web/bun.lock', 'packages/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bun-1.5.0-
 
       - name: Setup just & sqlx-cli
         uses: taiki-e/install-action@v2
@@ -40,6 +59,9 @@ jobs:
 
       - name: Install SDK dependencies
         run: cd packages && bun install --frozen-lockfile
+
+      - name: Test installer and Homebrew formula scripts
+        run: sh scripts/test-install.sh
 
       - name: Run northstack CI verification (Rust, web, SDK & ORM compatibility)
         env:

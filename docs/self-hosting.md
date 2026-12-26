@@ -7,9 +7,63 @@ Kvist ships as two binaries:
 | Binary | What it is | Authentication |
 |---|---|---|
 | `kvistdb` | The database server on its own | A separate password for each [branch](branching.md). Turn on [TLS](#the-kvistdb-server) before you accept connections from other machines |
-| `app` | Database, web dashboard, REST API and branch proxy | Dashboard login, API keys, and a separate SCRAM-SHA-256 password for every [branch](branching.md) |
+| `kvist` (built as `app` from source) | Database, web dashboard, REST API and branch proxy | Dashboard login, API keys, and a separate SCRAM-SHA-256 password for every [branch](branching.md) |
 
-Build the full version with `just setup && just build`, then run `./target/release/app`. This needs Rust, Bun and [just](https://github.com/casey/just).
+## Install
+
+### Prebuilt binaries
+
+Download and verify release binaries (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`) against `SHA256SUMS.txt`:
+
+```sh
+# Standalone database server (`kvistdb`)
+curl -fsSL https://raw.githubusercontent.com/elitan/kvist/main/scripts/install.sh | sh
+
+# Both `kvistdb` and the full `kvist` server (dashboard + REST API + proxy)
+curl -fsSL https://raw.githubusercontent.com/elitan/kvist/main/scripts/install.sh | sh -s -- --with-server
+```
+
+Set `KVIST_VERSION=v0.3.0` to pin a release or `KVIST_INSTALL_DIR=/usr/local/bin` to change the target directory (default: `~/.local/bin`).
+
+### Docker
+
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to GHCR on every release, running as non-root user `kvist` with `/data` as the persistent volume:
+
+```sh
+# Full Kvist server (dashboard on :3000, PostgreSQL wire proxy on :54320)
+docker run -d --name kvist \
+  -p 3000:3000 \
+  -p 54320:54320 \
+  -v kvist-data:/data \
+  ghcr.io/elitan/kvist:latest
+
+# Standalone KvistDB server (PostgreSQL wire protocol on :5432)
+docker run -d --name kvistdb \
+  -p 127.0.0.1:5432:5432 \
+  -v kvistdb-data:/data \
+  ghcr.io/elitan/kvistdb:latest
+```
+
+To build locally from the multi-stage [`Dockerfile`](../Dockerfile):
+
+```sh
+docker build -t kvist .                  # full server (`kvist` target, default)
+docker build --target kvistdb -t kvistdb . # standalone database (`kvistdb` target)
+```
+
+### Homebrew
+
+Every tagged release attaches a ready-to-use `kvist.rb` formula (generated from [`packaging/homebrew/kvist.rb`](../packaging/homebrew/kvist.rb) via `scripts/render-homebrew-formula.sh` with exact SHA-256 checksums for macOS ARM64 and Linux x86\_64/ARM64). Once published to a Homebrew tap (e.g. `Formula/kvist.rb` in `elitan/homebrew-tap`):
+
+```sh
+brew install elitan/tap/kvist
+```
+
+Without a tap, use the [prebuilt binary installer](#prebuilt-binaries) (`--with-server`) above.
+
+### Build from source
+
+Build the standalone database with `cargo install --locked --path crates/kvist-db`, or build the full version with `just setup && just build` and run `./target/release/app`. Building the full server needs Rust, Bun and [just](https://github.com/casey/just).
 
 ## The `kvistdb` server
 

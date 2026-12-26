@@ -1,8 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import net from "node:net";
 import { Kysely, PostgresDialect, sql } from "kysely";
 import { Pool } from "pg";
 import {
@@ -41,35 +40,62 @@ interface Database {
   };
 }
 
-function getFreePort(): Promise<number> {
-  return new Promise((res, rej) => {
-    const srv = net.createServer();
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address();
-      const port = typeof addr === "object" && addr ? addr.port : 0;
-      srv.close(() => res(port));
-    });
-    srv.on("error", rej);
-  });
-}
-
-async function waitForPort(port: number, timeoutMs = 10_000): Promise<void> {
+async function waitForServer(
+  proc: ReturnType<typeof Bun.spawn>,
+  branches: KvistBranches,
+  timeoutMs = 15_000,
+): Promise<string> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
+    if (proc.exitCode !== null) {
+      throw new Error(`kvistdb exited early with code ${proc.exitCode}`);
+    }
     try {
-      await new Promise<void>((res, rej) => {
-        const s = net.connect({ host: "127.0.0.1", port }, () => {
-          s.end();
-          res();
-        });
-        s.on("error", rej);
-      });
-      return;
+      return await branches.url("main");
     } catch {
-      await Bun.sleep(50);
+      await Bun.sleep(40);
     }
   }
-  throw new Error(`Timed out waiting for KvistDB on port ${port}`);
+  throw new Error("Timed out waiting for kvistdb to accept branch commands");
+}
+
+async function spawnKvistdb(dataDir: string): Promise<{
+  proc: ReturnType<typeof Bun.spawn>;
+  branches: KvistBranches;
+  connectionString: string;
+}> {
+  const repoRoot = resolve(import.meta.dir, "../../..");
+  const targetDir = process.env.CARGO_TARGET_DIR
+    ? resolve(repoRoot, process.env.CARGO_TARGET_DIR)
+    : join(repoRoot, "target");
+  const binPath = join(targetDir, "debug/kvistdb");
+
+  if (!existsSync(binPath)) {
+    throw new Error(
+      `kvistdb binary not found at ${binPath}. Run \`cargo build -p kvist-db --bin kvistdb\` first.`,
+    );
+  }
+
+  // Let kvistdb pick an ephemeral port (`127.0.0.1:0`) to avoid TOCTOU port races,
+  // and avoid unread stdout/stderr pipes that can deadlock on Linux 64 KB pipe buffers.
+  const proc = Bun.spawn([binPath, "--data-dir", dataDir, "--listen", "127.0.0.1:0"], {
+    stdout: "ignore",
+    stderr: "inherit",
+  });
+
+  const branches = kvistdbBranches({ dataDir });
+  try {
+    const connectionString = await waitForServer(proc, branches);
+    return { proc, branches, connectionString };
+  } catch (err) {
+    try {
+      proc.kill();
+      await proc.exited;
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 5_000, label = "condition"): Promise<void> {
@@ -83,27 +109,18 @@ async function waitFor(predicate: () => boolean, timeoutMs = 5_000, label = "con
 
 describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely + @kvist/live + @kvist/react)", () => {
   let tempDir: string;
-  let dbPort: number;
-  let kvistProc: ReturnType<typeof Bun.spawn>;
+  let kvistProc: ReturnType<typeof Bun.spawn> | undefined;
   let connectionString: string;
   let branches: KvistBranches;
   let pool: Pool;
-  let db: Kysely<Database>;
+  let db: Kysely<Database> | undefined;
 
   beforeAll(async () => {
     tempDir = mkdtempSync(join(tmpdir(), "kvist-live-e2e-"));
-    dbPort = await getFreePort();
-    const repoRoot = resolve(import.meta.dir, "../../..");
-    const binPath = join(repoRoot, "target/debug/kvistdb");
-
-    kvistProc = Bun.spawn([binPath, "--data-dir", tempDir, "--listen", `127.0.0.1:${dbPort}`], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-
-    await waitForPort(dbPort);
-    branches = kvistdbBranches({ dataDir: tempDir });
-    connectionString = await branches.url("main");
+    const started = await spawnKvistdb(tempDir);
+    kvistProc = started.proc;
+    branches = started.branches;
+    connectionString = started.connectionString;
     pool = new Pool({ connectionString, max: 10 });
     db = new Kysely<Database>({
       dialect: new PostgresDialect({ pool }),
@@ -152,23 +169,23 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
 
   afterAll(async () => {
     try {
-      await db.destroy();
+      await db?.destroy();
     } catch {
       // ignore
     }
     try {
-      kvistProc.kill();
-      await kvistProc.exited;
+      kvistProc?.kill();
+      if (kvistProc) await kvistProc.exited;
     } catch {
       // ignore
     }
-    rmSync(tempDir, { recursive: true, force: true });
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   });
 
   it("delivers whole-function Kysely reactivity, isolation, no-op suppression, atomic batches, optimistic UI, permissions, time-travel & branching", async () => {
     const fullScanWarnings: Array<{ queryName: string; tables: string[] }> = [];
     const engine = createKvistLive<import("kysely").Transaction<Database>, { userId: string }>({
-      runner: kyselyAdapter(db),
+      runner: kyselyAdapter(db!),
       connectionString,
       branches,
       connect: (url) =>
@@ -831,19 +848,13 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
       expect(longDir.length).toBeGreaterThan(120);
       mkdirSync(longDir, { recursive: true });
 
-      const port = await getFreePort();
-      const repoRoot = resolve(import.meta.dir, "../../..");
-      const binPath = join(repoRoot, "target/debug/kvistdb");
-      const proc = Bun.spawn([binPath, "--data-dir", longDir, "--listen", `127.0.0.1:${port}`], {
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-
       const longPools: Pool[] = [];
+      let proc: ReturnType<typeof Bun.spawn> | undefined;
       try {
-        await waitForPort(port);
-        const longBranches = kvistdbBranches({ dataDir: longDir });
-        const longMainUrl = await longBranches.url("main");
+        const started = await spawnKvistdb(longDir);
+        proc = started.proc;
+        const longBranches = started.branches;
+        const longMainUrl = started.connectionString;
         const mainPool = new Pool({ connectionString: longMainUrl, max: 2 });
         longPools.push(mainPool);
 
@@ -916,8 +927,8 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
           }
         }
         try {
-          proc.kill();
-          await proc.exited;
+          proc?.kill();
+          if (proc) await proc.exited;
         } catch {
           // ignore
         }
