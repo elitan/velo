@@ -2335,6 +2335,13 @@ impl Session {
                 None => wb.delete(k),
             };
         }
+        // Statements of a `READ COMMITTED` transaction may each have seen another commit. Then
+        // there is no single one that all of them are checked against.
+        if let Some(ws) = tx.staged.last()
+            && tx.staged.iter().all(|ws| ws.is_based_on(&tx.snapshot))
+        {
+            wb = ws.net_changes(wb)?;
+        }
         // Not under the write lock of the store.
         let read_ranges = tx.take_read_ranges();
         // Detects Write-Write (G0/P4) AND Read-Write anti-dependencies (G2-item) atomically with
@@ -2945,6 +2952,9 @@ impl Session {
         }
         let (snap, cat_ver) = self.statement_snapshot()?;
         let ws = WriteSet::new((snap, cat_ver), db_prefix, &batch, effects);
+        if batch.len() > 1 {
+            batch = ws.net_changes(batch)?;
+        }
         let mut locks = std::mem::take(&mut self.statement_locks);
         if !ws.is_locked_by(&locks) {
             // Never wait for a lock while holding others from an earlier attempt.

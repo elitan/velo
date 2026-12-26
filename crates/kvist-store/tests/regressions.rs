@@ -8,8 +8,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use kvist_store::{
-    AdvisoryKey, Clock, DiffEntry, DiffRange, KvistStore, MergeStrategy, PAGE_SIZE, ReadSnapshot,
-    SimClock, SimIo, StorageIo, StoreConfig, StoreError, WriteBatch,
+    AdvisoryKey, Clock, DiffEntry, DiffRange, KvOp, KvistStore, MergeStrategy, PAGE_SIZE,
+    ReadSnapshot, SimClock, SimIo, StorageIo, StoreConfig, StoreError, WriteBatch,
 };
 
 type Kv = (Vec<u8>, Vec<u8>);
@@ -101,6 +101,48 @@ fn bulk_append_onto_an_uneven_tree_keeps_every_key() {
             store.commit(wb).unwrap();
         }
         assert!(dump(&store, "main") == expected, "{leaves} leaves");
+    }
+}
+
+#[test]
+fn net_changes_have_the_same_effect_as_the_whole_batch() {
+    let store = mem();
+    let mut seed = 11u64;
+    let mut random = |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % n
+    };
+    store.create_branch("net", "main").unwrap();
+    for round in 0..200 {
+        let (mut all, mut net) = (WriteBatch::new("main"), WriteBatch::new("net"));
+        for _ in 0..random(300) {
+            let key = random(150).to_be_bytes();
+            if random(3) == 0 {
+                all.delete(key);
+                net.delete(key);
+            } else {
+                // Few different values, so that many writes change nothing. Some do not fit in a page.
+                let value = vec![b'v'; [0, 1, 9_000][random(3) as usize]];
+                all.put(key, value.clone());
+                net.put(key, value);
+            }
+        }
+        let before = store.read_branch("net").unwrap();
+        // The keys 0 to 9 are not checked by the caller.
+        let checked = |k: &[u8]| k[7] >= 10;
+        let net = net.net_changes(&before, checked).unwrap();
+        assert!(net.ops().is_sorted_by(|a, b| a.key() < b.key()));
+        for op in net.ops() {
+            let old = before.get(op.key()).unwrap();
+            let same = match op {
+                KvOp::Put { value, .. } => old.as_ref() == Some(value),
+                KvOp::Delete { .. } => old.is_none(),
+            };
+            assert!(!same || !checked(op.key()), "round {round}");
+        }
+        store.commit(all).unwrap();
+        store.commit(net).unwrap();
+        assert!(dump(&store, "main") == dump(&store, "net"), "round {round}");
     }
 }
 

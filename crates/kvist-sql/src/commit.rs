@@ -210,6 +210,18 @@ impl WriteSet {
         }
     }
 
+    /// The part of `batch` that changes something. The keys of the rest stay in this write set:
+    /// they must not have changed on the branch either. (Index entries follow from their row.)
+    pub fn net_changes(&self, batch: WriteBatch) -> SqlResult<WriteBatch> {
+        // Counters are never checked, but merged.
+        let is_checked = |k: &[u8]| !is_counter_key(strip_db_namespace(k));
+        Ok(batch.net_changes(&self.snapshot, is_checked)?)
+    }
+
+    pub fn is_based_on(&self, snapshot: &ReadSnapshot) -> bool {
+        self.snapshot.commit_id() == snapshot.commit_id()
+    }
+
     /// Lock everything this write set touches, in key order. Locks already in `held` are kept.
     pub fn lock(&self, locker: &Locker<'_>, held: &mut LockSet) -> SqlResult<()> {
         let keys = match self.is_bulk() {

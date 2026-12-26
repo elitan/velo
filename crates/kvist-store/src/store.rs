@@ -1789,6 +1789,49 @@ impl WriteBatch {
         self
     }
 
+    /// Reduce the batch to what it changes in `base`: the last write of every key, in key order,
+    /// without those that leave the key as it is. That is much cheaper to apply, and does not
+    /// need the writer lock.
+    ///
+    /// The result is only the same if the branch has the same values as `base` for all keys that
+    /// were left out. `is_checked` says for which keys the caller makes sure of that.
+    pub fn net_changes(
+        mut self,
+        base: &ReadSnapshot,
+        is_checked: impl Fn(&[u8]) -> bool,
+    ) -> Result<Self> {
+        self.lookup_index = None;
+        // The sort is stable, so the last write of a key stays the last.
+        self.ops.sort_by(|a, b| a.key().cmp(b.key()));
+        self.ops.dedup_by(|next, prev| {
+            let same = next.key() == prev.key();
+            if same {
+                std::mem::swap(next, prev);
+            }
+            same
+        });
+        let mut res = Ok(());
+        self.ops.retain(|op| {
+            if res.is_err() || !is_checked(op.key()) {
+                return true;
+            }
+            let (key, new) = match op {
+                KvOp::Put { key, value } => (key, Some(value)),
+                KvOp::Delete { key } => (key, None),
+            };
+            let is_same = |old: &[u8]| new.is_some_and(|new| new == old);
+            let (io, cache) = (&*base.shared.data_io, &base.shared.cache);
+            match btree_get_with(io, cache, base.root_page, key, is_same) {
+                Ok(same) => !same.unwrap_or(new.is_none()),
+                Err(e) => {
+                    res = Err(e);
+                    true
+                }
+            }
+        });
+        res.map(|()| self)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
     }

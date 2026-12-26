@@ -14,6 +14,14 @@ pub enum KvOp {
     Delete { key: Vec<u8> },
 }
 
+impl KvOp {
+    pub fn key(&self) -> &[u8] {
+        match self {
+            Self::Put { key, .. } | Self::Delete { key } => key,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WalOp {
     CommitBatch {
