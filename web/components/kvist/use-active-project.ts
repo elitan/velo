@@ -11,9 +11,10 @@ import {
   type RealtimeStatus,
   type RpcClientError,
 } from "northstack";
+import { BRANCH_LIST_KEY, getBranchList } from "@/lib/branch-list";
 import { steadyQuery } from "@/lib/steady-query";
 
-const { setConnected, ...overviewQuery } = steadyQuery(["branches", "overview", null], (signal) =>
+const { setConnected, ...overviewQuery } = steadyQuery(BRANCH_LIST_KEY, (signal) =>
   call("branches.overview", null, { signal }),
 );
 
@@ -32,8 +33,7 @@ export function useBranchListReconnect(status: RealtimeStatus) {
 
 /** Whether the loaded list has this branch. */
 export function isBranchListed(client: QueryClient, id: string): boolean {
-  const list = client.getQueryData<BranchOverview>(overviewQuery.queryKey);
-  return list?.branches.some(({ branch }) => branch.id === id) ?? false;
+  return getBranchList(client)?.branches.some(({ branch }) => branch.id === id) ?? false;
 }
 
 /** Every branch on the engine. One shared query: the sidebar and tree filter it locally. */

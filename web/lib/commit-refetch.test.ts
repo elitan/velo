@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { BRANCH_LIST_KEY } from "./branch-list";
 import { isDiffCurrent, refetchAfterCommits, refetchInTurn } from "./commit-refetch";
 
 const settled = () => new Promise((resolve) => setTimeout(resolve, 5));
@@ -65,7 +66,7 @@ const rowsOf = (branchId: string) => ["explorer", "rows", { branchId, table: "t"
 
 function dashboard() {
   const client = new QueryClient();
-  client.setQueryData(["branches", "list", {}], {
+  client.setQueryData(BRANCH_LIST_KEY, {
     branches: [branch("1", "main"), branch("2", "dev"), branch("3", "test"), branch("4", "main", "q")],
   });
   const keys = [DAG, OTHER_DAG, diffOf("2", "1"), diffOf("3", "1"), rowsOf("1"), rowsOf("2"), rowsOf("9")];
