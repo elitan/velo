@@ -607,6 +607,31 @@ mod tests {
                 "title",
                 "SELECT id FROM docs WHERE owner > 0 AND title = 'three' LIMIT 1",
             ),
+            // Conditions on the first table that run before the joins
+            (
+                "title",
+                "SELECT d.id, u.name FROM docs d LEFT JOIN users u ON d.owner = u.owner WHERE d.title = 'three'",
+            ),
+            (
+                "title",
+                "SELECT d.id, u.name FROM docs d LEFT JOIN users u ON d.owner = u.owner WHERE d.id = 3 AND d.title = 'three'",
+            ),
+            (
+                "title",
+                "SELECT d.id, u.name FROM docs d, users u WHERE d.owner = u.owner AND d.title = 'three'",
+            ),
+            (
+                "title",
+                "SELECT d.id, l.name FROM docs d CROSS JOIN LATERAL (SELECT name FROM users u WHERE u.owner = d.owner) l WHERE d.title = 'three'",
+            ),
+            (
+                "title",
+                "SELECT d.id, (SELECT count(*) FROM users u LEFT JOIN copies c ON c.id = u.owner WHERE d.title = 'three' AND u.owner = d.owner) FROM docs d ORDER BY 1",
+            ),
+            (
+                "owner",
+                "SELECT d.id, (SELECT u.name FROM users u LEFT JOIN copies c ON c.id = u.owner WHERE u.owner = d.owner) FROM docs d ORDER BY 1",
+            ),
         ];
         let mut s = session();
         // Rows that are written in the transaction have all columns, and come first.
