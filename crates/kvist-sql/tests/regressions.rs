@@ -272,6 +272,21 @@ fn deeply_nested_sql_is_rejected_not_a_stack_overflow() {
             };
             let ors = format!("SELECT 1 WHERE 1 = 2{}", " OR 1 = 1".repeat(chain));
             assert_eq!(q(&mut s, &ors), "1");
+            // The same as a list of keys.
+            run(
+                &mut s,
+                "CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1), (5000)",
+            );
+            let ids: Vec<String> = (0..chain).map(|i| format!("id = {i}")).collect();
+            let ids = ids.join(" OR ");
+            for sql in [
+                format!("SELECT id FROM t WHERE {ids}"),
+                format!("SELECT count(*) FROM t WHERE {ids}"),
+                format!("UPDATE t SET id = 1 WHERE {ids} RETURNING id"),
+                format!("DELETE FROM t WHERE {ids} RETURNING id"),
+            ] {
+                assert_eq!(q(&mut s, &sql), "1", "{sql:.30}");
+            }
             let parens = format!("SELECT {}1{}", "(".repeat(nest), ")".repeat(nest));
             assert_eq!(q(&mut s, &parens), "1");
             let mut sub = "SELECT 1 AS x".to_string();

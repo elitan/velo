@@ -8,8 +8,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use kvist_store::btree::sample_positions;
 use kvist_store::{
-    AdvisoryKey, CommitId, DiffEntry, KvOp, KvistStore, ReadSet, ReadSnapshot, RowLockGuard,
-    StoreError, WalSyncFuture, WriteBatch, next_prefix,
+    AdvisoryKey, CommitId, DiffEntry, KeyRange, KvOp, KvistStore, ReadSet, ReadSnapshot,
+    RowLockGuard, StoreError, WalSyncFuture, WriteBatch, next_prefix,
 };
 
 use crate::ast::*;
@@ -20,6 +20,7 @@ use crate::error::{SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, apply_parent_changes, check_references};
 use crate::interrupt::{ClientWait, Interrupt, Locker, parse_duration_ms};
+use crate::key_lookup::FEW_LOOKUPS;
 use crate::multimodal::{
     HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
     fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes, gin_index_prefix,
@@ -30,7 +31,7 @@ use crate::numeric::PgNumeric;
 use crate::parser::parse_sql;
 use crate::pg_catalog::resolve_virtual_table;
 use crate::planner::{
-    BoundExpr, ScanPlan, extract_col_for_scan, format_explain_query, gives_text_vector,
+    BoundExpr, Planning, ScanPlan, extract_col_for_scan, format_explain_query, gives_text_vector,
     plan_table_scan,
 };
 use crate::tsearch;
@@ -136,7 +137,9 @@ impl QueryResult {
 /// `None` for a deleted key.
 type OverlayValue = Option<Vec<u8>>;
 type OverlayMap = BTreeMap<Vec<u8>, OverlayValue>;
-type ReadRangeList = Vec<(Option<Vec<u8>>, Option<Vec<u8>>)>;
+/// Encoded `[start, end)`.
+pub(crate) type EncodedRange = (Option<Vec<u8>>, Option<Vec<u8>>);
+type ReadRangeList = Vec<EncodedRange>;
 
 /// Active MVCC explicit transaction state with read-your-own-writes overlay, savepoints,
 /// per-row locks for `READ COMMITTED` EvalPlanQual concurrency, and read-set / range-set
@@ -315,8 +318,27 @@ impl TxState {
         }
     }
 
-    /// A row or index entry read by this transaction was changed by someone else.
-    fn read_conflict(&self, store: &KvistStore, head: &ReadSnapshot) -> SqlResult<bool> {
+    /// The ranges a serializable transaction has read, merged. Leaves none behind.
+    fn take_read_ranges(&self) -> Vec<KeyRange> {
+        if self.isolation != IsolationLevel::Serializable {
+            return Vec::new();
+        }
+        let ranges = self.read_ranges.take().into_iter();
+        let mut ranges = ranges
+            .map(|(start, end)| KeyRange::new(start, end))
+            .collect();
+        KeyRange::merge(&mut ranges);
+        ranges
+    }
+
+    /// A row or index entry read by this transaction was changed by someone else. `ranges` are
+    /// those of [`Self::take_read_ranges`].
+    fn read_conflict(
+        &self,
+        store: &KvistStore,
+        head: &ReadSnapshot,
+        ranges: &[KeyRange],
+    ) -> SqlResult<bool> {
         if self.isolation != IsolationLevel::Serializable
             || head.commit_id() == self.snapshot.commit_id()
         {
@@ -324,13 +346,8 @@ impl TxState {
         }
         let (diffs, _) = store.diff_commits(self.snapshot.commit_id(), head.commit_id())?;
         let keys = self.read_keys.borrow();
-        let ranges = self.read_ranges.borrow();
         Ok(diffs.iter().map(diff_key).any(|k| {
-            self.tracks_reads_of(k)
-                && (keys.contains(k)
-                    || ranges.iter().any(|(s, e)| {
-                        s.as_ref().is_none_or(|s| k >= s) && e.as_ref().is_none_or(|e| k < e)
-                    }))
+            self.tracks_reads_of(k) && (keys.contains(k) || KeyRange::any_contains(ranges, k))
         }))
     }
 }
@@ -350,6 +367,13 @@ fn overlay_range<'a>(
         None => Bound::Unbounded,
     };
     map.range::<[u8], _>((lo, hi)).filter(move |_| !empty)
+}
+
+/// At most how many entries the pending writes add to a range. Does not count far.
+fn rough_overlay_size(map: &OverlayMap, start: Option<&[u8]>, end: Option<&[u8]>) -> u64 {
+    const FAR: usize = 256;
+    let n = overlay_range(map, start, end).take(FAR).count();
+    (if n < FAR { n } else { map.len() }) as u64
 }
 
 /// Scan `base` with the pending writes in `overlay` applied on top.
@@ -482,6 +506,11 @@ impl KvView for TxView<'_> {
         self.tx.record_range(start, end);
         estimate_with_overlay(&*self.tx.snapshot, self.overlay, start, end)
     }
+
+    fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+        Ok(self.tx.snapshot.kv_rough_size(start, end)?
+            + rough_overlay_size(self.overlay, start, end))
+    }
 }
 
 /// Lightweight `KvView` wrapper recording all keys & ranges touched by a standalone tracked query.
@@ -534,6 +563,10 @@ impl KvView for TrackingSnapshotView<'_> {
             rs.record_range(start.map(Vec::from), end.map(Vec::from));
         }
         self.snap.kv_estimate_range(start, end)
+    }
+
+    fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+        self.snap.kv_rough_size(start, end)
     }
 }
 
@@ -601,6 +634,10 @@ impl KvView for OverlayView<'_> {
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         estimate_with_overlay(self.base, &self.pending, start, end)
     }
+
+    fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+        Ok(self.base.kv_rough_size(start, end)? + rough_overlay_size(&self.pending, start, end))
+    }
 }
 
 /// What a statement reads: the open transaction or one snapshot, narrowed to one database.
@@ -654,6 +691,10 @@ impl KvView for BaseView<'_> {
 
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         self.scoped().kv_estimate_range(start, end)
+    }
+
+    fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+        self.scoped().kv_rough_size(start, end)
     }
 }
 
@@ -1861,6 +1902,8 @@ impl Session {
                 None => wb.delete(k),
             };
         }
+        // Not under the write lock of the store.
+        let read_ranges = tx.take_read_ranges();
         // Detects Write-Write (G0/P4) AND Read-Write anti-dependencies (G2-item) atomically with
         // the commit itself.
         let (commit, staged) = self.store.stage_commit(
@@ -1879,7 +1922,7 @@ impl Session {
                         return Err(SqlError::serialization_failure());
                     }
                 }
-                if tx.read_conflict(&self.store, head)? {
+                if tx.read_conflict(&self.store, head, &read_ranges)? {
                     return Err(SqlError::serialization_failure());
                 }
                 merge_counters(head, ops)
@@ -3627,13 +3670,22 @@ impl Session {
             None,
             params,
             &self.branch,
+            &self.interrupt,
             &mut false,
         )?;
+        let mut conditions: Vec<Condition> = Vec::new();
+        match where_clause {
+            // Not with several tables: a compiled name is not checked for being ambiguous.
+            Some(wc) if others.is_none() => {
+                let mut conjuncts = Vec::new();
+                split_and_conjuncts(wc, &mut conjuncts);
+                let conjuncts = conjuncts.into_iter();
+                conditions.extend(conjuncts.map(|e| (compile_expr(e, &names, params), e)));
+            }
+            wc => conditions.extend(wc.map(|e| (None, e))),
+        }
         let matches = |values: &[Value]| -> SqlResult<bool> {
             self.interrupt.tick()?;
-            let Some(wc) = where_clause else {
-                return Ok(true);
-            };
             let env = RowEnv {
                 col_names: &names,
                 values,
@@ -3642,7 +3694,7 @@ impl Session {
                 active_branch: &self.branch,
                 outer: &[],
             };
-            Ok(self.eval_expr_full(wc, &env, ctes)?.as_bool()? == Some(true))
+            self.all_true(&conditions, &env, ctes)
         };
         let mut rows = Vec::new();
         for (rk, mut row) in candidates {
@@ -4674,10 +4726,32 @@ impl Session {
             }
         }
 
-        let where_c = match &sel.where_clause {
+        let where_clause = match &sel.where_clause {
             Some(wc) => {
-                let wc = self.resolve_condition(wc, "WHERE", &col_bindings, &col_types, ctes)?;
-                let Some(c) = compile_expr(&wc, &col_bindings, params) else {
+                Some(self.resolve_condition(wc, "WHERE", &col_bindings, &col_types, ctes)?)
+            }
+            None => None,
+        };
+        // A few rows are better looked up, which the general path does.
+        if where_clause.is_some() {
+            let view = self.base_view()?;
+            let start = row_prefix(schema.id);
+            let rows = view.kv_rough_size(Some(&start), next_prefix(&start).as_deref())?;
+            let planning = Planning {
+                view: &view,
+                env: &RowEnv::empty(params, &self.branch),
+                interrupt: &self.interrupt,
+                max_lookup_cost: (rows / STREAMED_ROWS_PER_LOOKUP).max(FEW_LOOKUPS),
+            };
+            let (alias, filter) = (alias.as_deref(), where_clause.as_deref());
+            let plan = plan_table_scan(&planning, &schema, alias, filter, &[], None)?;
+            if matches!(plan, ScanPlan::KeyLookup(_)) {
+                return Ok(None);
+            }
+        }
+        let where_c = match where_clause.as_deref() {
+            Some(wc) => {
+                let Some(c) = compile_expr(wc, &col_bindings, params) else {
                     return Ok(None);
                 };
                 Some(c)
@@ -5312,19 +5386,13 @@ impl Session {
                 remaining_preds.push(e);
             }
         }
-        if !remaining_preds.is_empty() {
-            let compiled: Option<Vec<CompiledExpr>> = (remaining_preds.iter())
-                .map(|e| compile_expr(e, &col_bindings, params))
+        if !remaining_preds.is_empty() && !rows.is_empty() {
+            let conditions: Vec<Condition> = (remaining_preds.iter())
+                .map(|e| (compile_expr(e, &col_bindings, params), &**e))
                 .collect();
             let mut kept = Vec::with_capacity(rows.len());
-            'rows: for r in rows {
+            for r in rows {
                 self.interrupt.tick()?;
-                if let Some(preds) = &compiled {
-                    if matches_all(preds, &r)? {
-                        kept.push(r);
-                    }
-                    continue;
-                }
                 let env = RowEnv {
                     col_names: &col_bindings,
                     values: &r,
@@ -5333,12 +5401,9 @@ impl Session {
                     active_branch: &self.branch,
                     outer: &outer,
                 };
-                for e in &remaining_preds {
-                    if self.eval_expr_full(e, &env, ctes)?.as_bool()? != Some(true) {
-                        continue 'rows;
-                    }
+                if self.all_true(&conditions, &env, ctes)? {
+                    kept.push(r);
                 }
-                kept.push(r);
             }
             rows = kept;
         }
@@ -5944,6 +6009,7 @@ impl Session {
                     limit_hint,
                     params,
                     &self.branch,
+                    &self.interrupt,
                     &mut was_full_scan,
                 )?;
                 if was_full_scan && self.is_tracking_reads() {
@@ -6124,6 +6190,24 @@ impl Session {
             }
         }
         Ok(out)
+    }
+
+    fn all_true(
+        &self,
+        conditions: &[Condition<'_>],
+        env: &RowEnv<'_>,
+        ctes: &CteMap,
+    ) -> SqlResult<bool> {
+        for (compiled, expr) in conditions {
+            let holds = match compiled {
+                Some(c) => c.eval_bool(env.values)?,
+                None => self.eval_expr_full(expr, env, ctes)?.as_bool()? == Some(true),
+            };
+            if !holds {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn eval_expr_full(&self, expr: &Expr, env: &RowEnv<'_>, ctes: &CteMap) -> SqlResult<Value> {
@@ -7529,7 +7613,17 @@ impl Session {
                     .into_iter()
                     .map(|t| (t.name.to_ascii_lowercase(), t))
                     .collect();
-                format_explain_query(q, &|name| tables.get(&name.to_ascii_lowercase()).cloned())
+                let table = |name: &str| tables.get(&name.to_ascii_lowercase()).cloned();
+                let env = RowEnv::empty(params, &self.branch);
+                self.with_view(|view| {
+                    let planning = Planning {
+                        view,
+                        env: &env,
+                        interrupt: &self.interrupt,
+                        max_lookup_cost: u64::MAX,
+                    };
+                    format_explain_query(q, &table, &planning)
+                })?
             }
             other => vec![format!("Execute {:?}", std::mem::discriminant(other))],
         };
@@ -7555,8 +7649,15 @@ impl Session {
 // Internal Helpers: Index Maintenance, Constraints, Fast-Path Scans, Rewrites
 // ============================================================================
 
+/// A part of a `WHERE`, compiled if that is possible.
+type Condition<'a> = (Option<CompiledExpr>, &'a Expr);
+
+/// One row found by its key costs about as much as this many in a scan that aggregates on all cores
+/// without copying rows.
+const STREAMED_ROWS_PER_LOOKUP: u64 = 64;
+
 #[allow(clippy::too_many_arguments)]
-fn scan_table_candidates(
+pub(crate) fn scan_table_candidates(
     view: &dyn KvView,
     schema: &TableSchema,
     alias: Option<&str>,
@@ -7565,11 +7666,18 @@ fn scan_table_candidates(
     limit_hint: Option<usize>,
     params: &[Value],
     branch: &str,
+    interrupt: &Interrupt,
     was_full_scan: &mut bool,
 ) -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
-    let plan = plan_table_scan(schema, alias, where_clause, order_by, limit_hint);
     let env = RowEnv::empty(params, branch);
     let rows = RowDecoder::new(schema);
+    let planning = Planning {
+        view,
+        env: &env,
+        interrupt,
+        max_lookup_cost: u64::MAX,
+    };
+    let plan = plan_table_scan(&planning, schema, alias, where_clause, order_by, limit_hint)?;
 
     match plan {
         ScanPlan::PkLookup { pk_expr, .. } => {
@@ -7622,35 +7730,7 @@ fn scan_table_candidates(
             limit_pushdown,
             ..
         } => {
-            let (cidx, pref) = match &index {
-                None => (schema.primary_key[0], row_prefix(schema.id)),
-                Some((_, index_id, cidx)) => (*cidx, index_prefix(schema.id, *index_id)),
-            };
-            let dt = &schema.columns[cidx].data_type;
-            // Encoded bound and whether entries equal to it may match.
-            let bound = |b: BoundExpr| -> SqlResult<Option<(Vec<u8>, bool)>> {
-                let (e, inclusive) = match b {
-                    BoundExpr::Unbounded => return Ok(None),
-                    BoundExpr::Inclusive(e) => (e, true),
-                    BoundExpr::Exclusive(e) => (e, false),
-                };
-                let (v, exact) = key_bound(eval_expr(&e, &env)?, dt)?;
-                let mut k = pref.clone();
-                encode_sort_key(&[v], &mut k);
-                // `x < 1.5` must include 1. The WHERE clause is checked again later, so a bound
-                // that is slightly too wide is fine.
-                Ok(Some((k, inclusive || !exact)))
-            };
-            let start_key = match bound(low)? {
-                None => Some(pref.clone()),
-                Some((k, true)) => Some(k),
-                Some((k, false)) => next_prefix(&k),
-            };
-            let end_key = match bound(high)? {
-                None => next_prefix(&pref),
-                Some((k, true)) => next_prefix(&k),
-                Some((k, false)) => Some(k),
-            };
+            let (start_key, end_key) = index_range(schema, index.as_ref(), &low, &high, &env)?;
             let hits =
                 view.kv_range_limit(start_key.as_deref(), end_key.as_deref(), limit_pushdown)?;
             let mut out = Vec::with_capacity(hits.len());
@@ -7660,6 +7740,40 @@ fn scan_table_candidates(
                     continue;
                 }
                 let rk = index_entry_row_key(&k, 1)?.to_vec();
+                if let Some(rv) = view.kv_get(&rk)? {
+                    out.push((rk, rows.decode(&rv)?));
+                }
+            }
+            Ok(out)
+        }
+        ScanPlan::KeyLookup(lookup) => {
+            let mut out = Vec::new();
+            let Some((_, index_id)) = lookup.index else {
+                for key in lookup.keys {
+                    interrupt.tick()?;
+                    if !lookup.whole_row_key {
+                        for (rk, rv) in view.kv_scan_prefix(&key)? {
+                            interrupt.tick()?;
+                            out.push((rk, rows.decode(&rv)?));
+                        }
+                    } else if let Some(rv) = view.kv_get(&key)? {
+                        out.push((key, rows.decode(&rv)?));
+                    }
+                }
+                return Ok(out);
+            };
+            let idx = schema.indexes.iter().find(|i| i.id == index_id);
+            let width = idx.expect("planned index exists").columns.len();
+            // In the order of the table, like a scan.
+            let mut row_keys = BTreeSet::new();
+            for key in &lookup.keys {
+                interrupt.tick()?;
+                for (entry, _) in view.kv_scan_prefix(key)? {
+                    row_keys.insert(index_entry_row_key(&entry, width)?.to_vec());
+                }
+            }
+            for rk in row_keys {
+                interrupt.tick()?;
                 if let Some(rv) = view.kv_get(&rk)? {
                     out.push((rk, rows.decode(&rv)?));
                 }
@@ -7753,6 +7867,7 @@ fn scan_table_candidates(
                 None,
                 params,
                 branch,
+                interrupt,
                 was_full_scan,
             )
         }
@@ -7922,9 +8037,49 @@ impl NearestRows<'_> {
     }
 }
 
+/// The entries an `IndexRangeScan` reads.
+pub(crate) fn index_range(
+    schema: &TableSchema,
+    index: Option<&(String, u32, usize)>,
+    low: &BoundExpr,
+    high: &BoundExpr,
+    env: &RowEnv<'_>,
+) -> SqlResult<EncodedRange> {
+    let (cidx, pref) = match index {
+        None => (schema.primary_key[0], row_prefix(schema.id)),
+        Some((_, index_id, cidx)) => (*cidx, index_prefix(schema.id, *index_id)),
+    };
+    let dt = &schema.columns[cidx].data_type;
+    // Encoded bound and whether entries equal to it may match.
+    let bound = |b: &BoundExpr| -> SqlResult<Option<(Vec<u8>, bool)>> {
+        let (e, inclusive) = match b {
+            BoundExpr::Unbounded => return Ok(None),
+            BoundExpr::Inclusive(e) => (e, true),
+            BoundExpr::Exclusive(e) => (e, false),
+        };
+        let (v, exact) = key_bound(eval_expr(e, env)?, dt)?;
+        let mut k = pref.clone();
+        encode_sort_key(&[v], &mut k);
+        // `x < 1.5` must include 1. The WHERE clause is checked again later, so a bound
+        // that is slightly too wide is fine.
+        Ok(Some((k, inclusive || !exact)))
+    };
+    let start_key = match bound(low)? {
+        None => Some(pref.clone()),
+        Some((k, true)) => Some(k),
+        Some((k, false)) => next_prefix(&k),
+    };
+    let end_key = match bound(high)? {
+        None => next_prefix(&pref),
+        Some((k, true)) => next_prefix(&k),
+        Some((k, false)) => Some(k),
+    };
+    Ok((start_key, end_key))
+}
+
 /// Convert a comparison operand to the type of an indexed column. The flag is `false` if the
 /// column cannot hold the exact value (e.g. `int_col < 1.5`); the result is then rounded down.
-fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
+pub(crate) fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
     match (v, dt) {
         // NaN is greater than all numbers.
         (Value::Float64(f), DataType::Int2 | DataType::Int4 | DataType::Int8) if f.is_nan() => {

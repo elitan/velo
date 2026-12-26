@@ -448,6 +448,10 @@ impl KvView for Counting<'_> {
         self.count(&rows.iter().map(|(k, _)| k.as_slice()).collect::<Vec<_>>());
         Ok(rows)
     }
+
+    fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+        self.inner.kv_rough_size(start, end)
+    }
 }
 
 /// Checks the totals and scores of `docs.body` on a branch against the rows of the table.

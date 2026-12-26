@@ -595,6 +595,58 @@ pub fn btree_collect_range_subtrees(
     Ok(frontier)
 }
 
+/// Roughly how many entries `[start, end)` holds, for choosing a plan for each query. Reads about one
+/// page per tree level, while [`btree_estimate_range`] is closer but may read hundreds: the fan-out of
+/// one node stands for that of its siblings.
+pub fn btree_rough_range_size(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+) -> Result<u64> {
+    if root == 0 {
+        return Ok(0);
+    }
+    let mut nodes = vec![root];
+    let mut scale = 1u64;
+    let mut depth = 0;
+    loop {
+        check_depth(nodes[0], depth)?;
+        depth += 1;
+        let mut entries = 0u64;
+        let mut children = Vec::new();
+        for &pid in &nodes {
+            let page = cache.get(io, pid)?;
+            let n = page.entry_count();
+            match page.kind() {
+                PageKind::Leaf => {
+                    let at = |key: &[u8]| match page.leaf_search(key) {
+                        Ok(i) | Err(i) => i,
+                    };
+                    let last = end.map_or(n, at);
+                    entries += last.saturating_sub(start.map_or(0, at)) as u64;
+                }
+                PageKind::Internal => {
+                    let first = start.map_or(0, |s| page.internal_find_child(s).0);
+                    let last = end.map_or(n, |e| page.internal_find_child(e).0);
+                    children.extend((first..=last).map(|i| page.internal_child_at(i)));
+                }
+                other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
+            }
+        }
+        if children.is_empty() {
+            return Ok(entries.saturating_mul(scale));
+        }
+        // The outer nodes may lie mostly outside the range, those between them never do.
+        if children.len() > 2 {
+            scale = scale.saturating_mul(children.len() as u64 - 1);
+            children = vec![children[children.len() / 2]];
+        }
+        nodes = children;
+    }
+}
+
 /// Zero-copy streaming prefix scan: visits every `(key, val)` in `[start, end)` directly from 4KB
 /// leaf pages without allocating `Vec<(Vec<u8>, Vec<u8>)>`! Return `Ok(false)` from `f` to stop early.
 pub fn btree_for_each_range<E>(

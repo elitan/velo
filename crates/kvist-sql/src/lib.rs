@@ -15,6 +15,7 @@ mod foreign_keys;
 pub mod format;
 mod interrupt;
 pub mod interval;
+mod key_lookup;
 pub mod lexer;
 pub mod merge;
 pub mod multimodal;

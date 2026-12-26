@@ -85,6 +85,40 @@ mod tests {
     }
 
     #[test]
+    fn rough_range_sizes_are_close() {
+        let (data, wal) = (Arc::new(SimIo::new()), Arc::new(SimIo::new()));
+        let clock = Arc::new(SimClock::new(1_000));
+        let store = KvistStore::open_with_io(data, wal, clock, StoreConfig::default()).unwrap();
+        let mut n = 0u32;
+        for size in [0u32, 10, 1_000, 60_000] {
+            let mut wb = WriteBatch::new("main");
+            for i in n..size {
+                wb.put(i.to_be_bytes(), vec![7; 20 + i as usize % 60]);
+            }
+            n = size;
+            store.commit(wb).unwrap();
+            let snap = store.read_branch("main").unwrap();
+            for (lo, hi) in [
+                (0, size),
+                (size / 3, size / 2),
+                (5, 9),
+                (size / 2, size),
+                (9, 5),
+            ] {
+                let exact = u64::from(hi.min(size).saturating_sub(lo));
+                let got = (snap.rough_range_size(Some(&lo.to_be_bytes()), Some(&hi.to_be_bytes())))
+                    .unwrap();
+                assert!(
+                    (exact / 3..=exact * 3).contains(&got),
+                    "{lo}..{hi} of {size}: {got}"
+                );
+            }
+            let all = snap.rough_range_size(None, None).unwrap();
+            assert!((u64::from(size) / 3..=u64::from(size) * 3).contains(&all));
+        }
+    }
+
+    #[test]
     fn basic_crud_branching_pitr_diff_merge() {
         let data_io = Arc::new(SimIo::new());
         let wal_io = Arc::new(SimIo::new());
