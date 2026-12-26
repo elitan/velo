@@ -16,10 +16,10 @@ use kvist_proxy::{
 };
 use kvist_wire::auth::MAX_SASL_MESSAGE_LEN;
 use rustls_pki_types::pem::PemObject;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_postgres::NoTls;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 struct TestController {
     kvistdb: Arc<KvistDbManager>,
@@ -942,12 +942,12 @@ async fn login_answers(port: u16, user: &str, messages: &[u8]) -> Vec<String> {
     }
 }
 
-/// Nobody can find out which branches exist by sending odd logins: the proxy itself answers for
-/// a branch that does not exist, and must do so exactly like the server of a branch.
-#[tokio::test]
-async fn odd_logins_do_not_tell_which_branches_exist() {
-    let tmp = tempfile::tempdir().unwrap();
-    let kvistdb = Arc::new(KvistDbManager::new(tmp.path()).unwrap());
+/// A proxy in front of the branch `main`, on this port until the guard is dropped.
+async fn proxy_with_main_branch(
+    dir: &std::path::Path,
+    tls: Option<ProxyTlsConfig>,
+) -> (u16, DropGuard) {
+    let kvistdb = Arc::new(KvistDbManager::new(dir).unwrap());
     kvistdb.create_root_branch("proj", "b-main").await.unwrap();
     let routes = Arc::new(BranchRouteTable::new());
     routes.upsert(BranchRoute {
@@ -970,6 +970,7 @@ async fn odd_logins_do_not_tell_which_branches_exist() {
     let config = ProxyConfig {
         freeze_after: None,
         stop_after: None,
+        tls,
         ..ProxyConfig::default()
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -978,7 +979,15 @@ async fn odd_logins_do_not_tell_which_branches_exist() {
     let stopped = stop.clone();
     let server = ProxyServer::new(config, routes, controller);
     tokio::spawn(async move { server.serve_listener(listener, stopped).await });
-    let _stop = stop.drop_guard();
+    (port, stop.drop_guard())
+}
+
+/// Nobody can find out which branches exist by sending odd logins: the proxy itself answers for
+/// a branch that does not exist, and must do so exactly like the server of a branch.
+#[tokio::test]
+async fn odd_logins_do_not_tell_which_branches_exist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (port, _stop) = proxy_with_main_branch(tmp.path(), None).await;
 
     const KIB: usize = 1024;
     let end = "end: UnexpectedEof".to_string();
@@ -1120,4 +1129,147 @@ async fn odd_logins_do_not_tell_which_branches_exist() {
             "{user}: {answer:?}"
         );
     }
+}
+
+/// A startup packet whose parameters need not be UTF-8.
+fn startup_packet(user: &str, params: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
+    let mut body = 196_608u32.to_be_bytes().to_vec();
+    body.extend([b"user\0", user.as_bytes(), b"\0"].concat());
+    for (name, value) in params {
+        body.extend([name, &b"\0"[..], value, b"\0"].concat());
+    }
+    body.push(0);
+    [&(body.len() as u32 + 4).to_be_bytes()[..], &body].concat()
+}
+
+/// Everything a client gets to see if it sends nothing but this startup packet, and how the
+/// connection ends.
+async fn startup_answers<S>(mut s: S, packet: &[u8]) -> (Vec<u8>, std::io::Result<()>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    s.write_all(packet).await.unwrap();
+    // Fails if the proxy already hung up.
+    let _ = s.shutdown().await;
+    let mut answers = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut answers));
+    let end = read.await.expect("still open").map(|_| ());
+    (answers, end)
+}
+
+/// The same for startup packets: the proxy reads them before it looks for the branch, and passes
+/// them on only to a branch that exists.
+#[tokio::test]
+async fn odd_startups_do_not_tell_which_branches_exist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cert, key) = (tmp.path().join("tls.crt"), tmp.path().join("tls.key"));
+    generate_self_signed_cert(&cert, &key, "db.odd.local");
+    let tls = ProxyTlsConfig {
+        cert_path: cert.clone(),
+        key_path: key,
+        require_tls: false,
+        sni_base_domain: None,
+    };
+    let (port, _stop) = proxy_with_main_branch(tmp.path(), Some(tls)).await;
+
+    let login = b"R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0";
+    let unknown_options = |names: &[&str]| {
+        let mut body = [0i32.to_be_bytes(), (names.len() as i32).to_be_bytes()].concat();
+        names
+            .iter()
+            .for_each(|n| body.extend([n.as_bytes(), b"\0"].concat()));
+        [&frame(b'v', &body)[..], login].concat()
+    };
+    let refused = Vec::new;
+
+    // Parameters besides the user, and the answer.
+    type Case<'a> = (String, Vec<(&'a [u8], Vec<u8>)>, Vec<u8>);
+    let mut cases: Vec<Case> = Vec::new();
+    for (names, answer) in [
+        (&[][..], login.to_vec()),
+        (&["_pq_.x"][..], unknown_options(&["_pq_.x"])),
+        (
+            &["_pq_.b", "application_name", "_pq_.a", "_pq_.b"],
+            unknown_options(&["_pq_.b", "_pq_.a", "_pq_.b"]),
+        ),
+        (&["_pq_."], unknown_options(&["_pq_."])),
+        (&["_pq_", "_PQ_.x", "x_pq_.x"], login.to_vec()),
+    ] {
+        let params = names.iter().map(|n| (n.as_bytes(), b"1".to_vec()));
+        cases.push((format!("{names:?}"), params.collect(), answer));
+    }
+    cases.push((
+        "an option that is not UTF-8".into(),
+        vec![(b"_pq_.\xff", b"\xff".to_vec())],
+        unknown_options(&["_pq_.\u{fffd}"]),
+    ));
+
+    // The server of a branch gets the packet without the name of the branch, but with the address
+    // of the client, and takes up to 16 KiB. The port of the client has four or five digits.
+    const MAX: usize = 16 * 1024;
+    let added = "kvist.client_addr\x00127.0.0.1:50000\0".len() - "@main".len();
+    let empty = startup_packet("postgres@main", &[(b"x", Vec::new())]).len();
+    for (len, fits) in [
+        (MAX - added - 1, true),
+        (MAX - added, true),
+        (MAX - added + 2, false),
+        (MAX, false),
+        (MAX + 1, false),
+    ] {
+        let answer = if fits { login.to_vec() } else { refused() };
+        let filler = vec![b'a'; len - empty];
+        cases.push((format!("length {len}"), vec![(b"x", filler)], answer));
+    }
+    // Every byte that is not UTF-8 becomes three.
+    for (len, answer) in [(5_000, login.to_vec()), (6_000, refused())] {
+        cases.push((
+            format!("{len} bytes that are not UTF-8"),
+            vec![(b"x", vec![0xff; len])],
+            answer,
+        ));
+    }
+    // The server of a branch never gets these.
+    cases.push((
+        "a long address".into(),
+        vec![(b"kvist.client_addr", vec![b'1'; 16_300])],
+        login.to_vec(),
+    ));
+    cases.push((
+        "a long option".into(),
+        vec![(b"_pq_.x", vec![b'1'; 16_300])],
+        unknown_options(&["_pq_.x"]),
+    ));
+
+    let mut wrong = Vec::new();
+    for (name, params, expected) in cases {
+        for encrypted in [false, true] {
+            let mut seen = Vec::new();
+            for user in ["postgres@main", "postgres@nope"] {
+                let packet = startup_packet(user, &params);
+                seen.push(if encrypted {
+                    let s = tls_connect(port, &cert, "db.odd.local").await.unwrap();
+                    startup_answers(s, &packet).await
+                } else {
+                    let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                    startup_answers(s, &packet).await
+                });
+            }
+            let ends: Vec<_> = seen.iter().map(|(_, end)| end.as_ref().err()).collect();
+            // How exactly it fails depends on whether the goodbye of the client or the end of the
+            // connection comes first.
+            let same_end = ends[0].is_none() == ends[1].is_none();
+            if !same_end || seen.iter().any(|(answers, _)| *answers != expected) {
+                let show = |b: &[u8]| b.escape_ascii().to_string();
+                wrong.push(format!(
+                    "{name}, encrypted: {encrypted}\n  expected {}\n  known    {} {:?}\n  unknown  {} {:?}",
+                    show(&expected),
+                    show(&seen[0].0),
+                    ends[0],
+                    show(&seen[1].0),
+                    ends[1],
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

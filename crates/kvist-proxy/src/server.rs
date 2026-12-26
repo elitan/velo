@@ -20,8 +20,8 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 use crate::protocol::{
-    CancelRequest, HandshakeStep, KeySniffingStream, RouteResolution, encode_pg_error,
-    read_handshake_step, reject_unknown_branch_scram, startup_with_client_addr,
+    CancelRequest, HandshakeStep, KeySniffingStream, MAX_STARTUP_LEN, RouteResolution,
+    encode_pg_error, read_handshake_step, reject_unknown_branch_scram, startup_with_client_addr,
 };
 use crate::router::{BranchRouteTable, ConnStart};
 use crate::sni::route_key_from_sni;
@@ -424,9 +424,15 @@ async fn reject_before_startup(
         }
     })
     .await;
-    let err_pkt = encode_pg_error(sqlstate, message);
-    let _ = client.write_all(&err_pkt).await;
+    turn_away(client, sqlstate, message).await;
     Ok(())
+}
+
+/// Tell a client why it can't log in. One that does not read must not keep its connection slot:
+/// what it was sent before, like the answer to its protocol options, can fill the buffers.
+async fn turn_away<S: AsyncWrite + Unpin>(client: &mut S, sqlstate: &str, message: &str) {
+    let error = encode_pg_error(sqlstate, message);
+    let _ = tokio::time::timeout(LINGER, client.write_all(&error)).await;
 }
 
 /// Notice clients whose machine or network disappeared without a word: within two minutes if they
@@ -513,11 +519,12 @@ async fn handle_client(mut client: TcpStream, runtime: Arc<SharedProxyRuntime>) 
         }
         HandshakeStep::Startup(startup) => {
             if runtime.require_tls {
-                let err_pkt = encode_pg_error(
+                turn_away(
+                    &mut client,
                     "28000",
                     "TLS is required by Kvist proxy. Reconnect with sslmode=require.",
-                );
-                let _ = client.write_all(&err_pkt).await;
+                )
+                .await;
                 return Ok(());
             }
             proxy_startup_stream(client, peer, startup, None, runtime).await
@@ -560,6 +567,19 @@ async fn proxy_startup_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // The rewritten packet can be longer than the one of the client. Look at it before the branch:
+    // if only the server of a branch refused it, clients could tell which branches exist.
+    let packet = match &peer {
+        Some(addr) => startup_with_client_addr(&startup.rewritten_bytes, addr),
+        None => startup.rewritten_bytes,
+    };
+    if packet.len() > MAX_STARTUP_LEN {
+        return Err(KvistError::Proxy(format!(
+            "startup packet too long for a branch: {}",
+            packet.len()
+        )));
+    }
+
     // Only derive a branch route from TLS SNI when `sni_base_domain` is explicitly configured;
     // otherwise TLS to `db.example.com` would misroute the default branch to a branch named `"db"`.
     let sni_route = runtime.sni_base_domain.as_deref().and_then(|base| {
@@ -578,13 +598,14 @@ where
             return Ok(());
         }
         let requested = route_token.unwrap_or("<default>");
-        let err_pkt = encode_pg_error(
+        turn_away(
+            &mut client,
             "3D000",
             &format!(
                 "Kvist branch '{requested}' was not found. Check branch slug or create it first."
             ),
-        );
-        let _ = client.write_all(&err_pkt).await;
+        )
+        .await;
         return Ok(());
     };
 
@@ -605,8 +626,7 @@ where
                 route.branch_slug, runtime.max_connections_per_branch
             )
         };
-        let err_pkt = encode_pg_error("53300", &msg);
-        let _ = client.write_all(&err_pkt).await;
+        turn_away(&mut client, "53300", &msg).await;
         return Ok(());
     };
 
@@ -619,17 +639,12 @@ where
             } else {
                 format!("Kvist failed to wake branch: {err}")
             };
-            let err_pkt = encode_pg_error("57P03", &msg);
-            let _ = client.write_all(&err_pkt).await;
+            turn_away(&mut client, "57P03", &msg).await;
             return Err(err);
         }
     };
 
     // Forward the rewritten v3 StartupMessage cleanly to upstream PostgreSQL.
-    let packet = match &peer {
-        Some(addr) => startup_with_client_addr(&startup.rewritten_bytes, addr),
-        None => startup.rewritten_bytes,
-    };
     backend
         .write_all(&packet)
         .await
@@ -1027,6 +1042,14 @@ mod tests {
         assert_eq!(&session.await.unwrap(), b"query");
         drop((from_proxy, to_proxy));
         relayed.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_never_reads_is_turned_away() {
+        let (_client, mut proxy_side) = tokio::io::duplex(16);
+        let turned_away = turn_away(&mut proxy_side, "53300", "too many connections");
+        let ended = tokio::time::timeout(Duration::from_secs(60), turned_away).await;
+        assert!(ended.is_ok(), "it holds its slot");
     }
 
     #[tokio::test]
