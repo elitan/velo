@@ -164,6 +164,9 @@ pub struct EnumSchema {
     pub schema: String,
     pub name: String,
     pub variants: Vec<String>,
+    /// How often a label got another name. Transactions that wrote rows with the old one notice.
+    #[serde(default)]
+    pub renames: u32,
 }
 
 /// A sequence. Its position is not part of this, as that is not subject to transactions.

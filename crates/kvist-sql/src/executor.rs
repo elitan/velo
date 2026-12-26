@@ -20,7 +20,7 @@ use crate::catalog_lookup::CatalogLookup;
 use crate::columns::{LazyFilter, RowColumnsView, UsedNames};
 use crate::commit::{Effects, LockSet, WriteSet, diff_key, merge_counters};
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
-use crate::ctid::{query_uses_ctid, statement_uses_ctid};
+use crate::ctid::{CtidUse, query_uses_ctid, statement_uses_ctid};
 use crate::error::{SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, apply_parent_changes, check_references};
@@ -1092,6 +1092,8 @@ pub struct Session {
     pending_locks: RefCell<PendingLocks>,
     /// The running query needs the `ctid` of every row, to lock it or because it uses the column.
     needs_ctid: Cell<bool>,
+    /// Where the running query uses the column.
+    ctid_use: RefCell<CtidUse>,
     /// The last table scan has applied the whole WHERE clause.
     where_done: Cell<bool>,
     /// The running statement reads all columns, because it used one that was left out.
@@ -1284,6 +1286,7 @@ impl Session {
             in_subquery_cache: RefCell::default(),
             pending_locks: RefCell::default(),
             needs_ctid: Cell::new(false),
+            ctid_use: RefCell::default(),
             where_done: Cell::new(false),
             read_all_columns: Cell::new(false),
             changed_session_locks: Cell::new(false),
@@ -1743,7 +1746,7 @@ impl Session {
             self.in_subquery_cache.get_mut().clear();
             self.retry.set(false);
             self.changed_session_locks.set(false);
-            self.needs_ctid.set(false);
+            self.set_ctid_use(CtidUse::default());
             self.outer_scope.take();
             self.view_depth.set(0);
             *self.statement.get_mut() = StatementState::default();
@@ -1936,7 +1939,7 @@ impl Session {
             if ver != tx.cat_ver {
                 for (key, seen) in &tx.schema_deps {
                     // Our own rows are still laid out for the old schema.
-                    if snap.kv_get(key)? != *seen {
+                    if is_outdated(key, seen.as_deref(), snap.kv_get(key)?.as_deref()) {
                         return Err(SqlError::serialization_failure());
                     }
                 }
@@ -2365,7 +2368,7 @@ impl Session {
                     }
                 }
                 for (key, seen) in &tx.schema_deps {
-                    if head.kv_get(key)? != *seen {
+                    if is_outdated(key, seen.as_deref(), head.kv_get(key)?.as_deref()) {
                         return Err(SqlError::serialization_failure());
                     }
                 }
@@ -2459,7 +2462,7 @@ impl Session {
                 Statement::Set { .. } | Statement::Show { .. } | Statement::ResetAll
             );
         }
-        self.needs_ctid.set(statement_uses_ctid(stmt));
+        self.set_ctid_use(statement_uses_ctid(stmt));
 
         self.check_statement(stmt)?;
 
@@ -2997,12 +3000,55 @@ impl Session {
         Ok(())
     }
 
+    /// The catalog keys of the enums in the tables that a statement writes to or defines, for
+    /// `schema_deps`. Rows and defaults hold the labels as text, and the schema of a table does not
+    /// change with them.
+    fn new_enum_deps(
+        &self,
+        batch: &WriteBatch,
+        used: &[Vec<u8>],
+        db_prefix: &[u8],
+    ) -> SqlResult<Vec<Vec<u8>>> {
+        let known = |key: &Vec<u8>| {
+            let key = [db_prefix, key].concat();
+            (self.tx.as_ref()).is_some_and(|tx| tx.schema_deps.contains_key(&key))
+        };
+        // This transaction may have added a column to a table that is known already.
+        let has_ddl = OnceCell::new();
+        let mut tables: Vec<TableSchema> = Vec::new();
+        for key in used.iter().filter(|k| k.starts_with(PREFIX_CAT_TABLE)) {
+            if known(key) && !*has_ddl.get_or_init(|| self.has_staged_ddl()) {
+                continue;
+            }
+            if let Some(raw) = self.with_view(|v| v.kv_get(key))? {
+                tables.push(from_json(&raw)?);
+            }
+        }
+        for op in batch.ops() {
+            if let KvOp::Put { key, value } = op
+                && strip_db_namespace(key).starts_with(PREFIX_CAT_TABLE)
+            {
+                tables.push(from_json(value)?);
+            }
+        }
+        let mut found = Vec::new();
+        for table in tables {
+            for name in table.columns.iter().filter_map(|c| c.type_display.as_ref()) {
+                if let Some(ty) = self.find_enum(name)? {
+                    found.push(enum_catalog_key_in_schema(&ty.schema, &ty.name));
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// Add a statement's writes to the open transaction.
     fn stage(&mut self, batch: WriteBatch, effects: Effects, db_prefix: &[u8]) -> SqlResult<()> {
+        let types = self.new_enum_deps(&batch, &effects.catalog, db_prefix)?;
         let Some(tx) = self.tx.as_mut() else {
             return Err(SqlError::internal("no active transaction"));
         };
-        for key in &effects.catalog {
+        for key in effects.catalog.iter().chain(&types) {
             let key = [db_prefix, key].concat();
             if !tx.schema_deps.contains_key(&key) {
                 let seen = tx.snapshot.kv_get(&key)?;
@@ -3725,6 +3771,7 @@ impl Session {
             || !schema.check_constraints.is_empty()
             || !upd.returning.is_empty()
             || schema.has_row_rules()
+            || self.needs_ctid.get()
         {
             return Ok(None);
         }
@@ -3780,6 +3827,9 @@ impl Session {
         let (pk_val, true) = key_bound(pk_raw, &pk_col.data_type)? else {
             return Ok(None);
         };
+        if pk_val.has_other_keys() {
+            return Ok(None);
+        }
         let rk = match pk_val {
             Value::Int64(n) => encode_row_key_i64_stack(schema.id, n).to_vec(),
             other => encode_row_key(schema.id, &[other]),
@@ -4147,6 +4197,12 @@ impl Session {
         let where_clause = where_clause.as_deref();
         let mut names = column_bindings(schema, table);
         let mut types = column_types(schema);
+        // Follows the columns of the table, like in a query.
+        let with_ctid = self.needs_ctid.get();
+        if with_ctid {
+            names.push((Some(table.to_string()), "ctid".into()));
+            types.push(DataType::Text);
+        }
         let mut others = None;
         if !from.is_empty() {
             let (from_names, from_types, rows) =
@@ -4166,10 +4222,7 @@ impl Session {
             });
             let index = key.map(|(target_col, col)| {
                 // The table's own values join in once their type is known to be a float.
-                let float = matches!(
-                    schema.columns[target_col].data_type,
-                    DataType::Float4 | DataType::Float8
-                );
+                let float = matches!(types[target_col], DataType::Float4 | DataType::Float8);
                 let float = float.then_some(&Value::Float64(0.0));
                 let keys = JoinKeys::new(rows.iter().map(|r| &r[col]).chain(float));
                 let mut map: HashMap<HashableValue, Vec<usize>> = HashMap::new();
@@ -4199,7 +4252,7 @@ impl Session {
             schema,
             alias,
             // The planner only knows about conditions on this table.
-            where_clause.filter(|_| others.is_none()),
+            where_clause.filter(|_| others.is_none() && !self.has_positional_ctid(schema, table)),
             &[],
             None,
             params,
@@ -4231,7 +4284,11 @@ impl Session {
             self.all_true(&conditions, &env, ctes)
         };
         let mut rows = Vec::new();
-        for (rk, mut row) in candidates {
+        let has_rowid = schema.primary_key.is_empty();
+        for (i, (rk, mut row)) in candidates.into_iter().enumerate() {
+            if with_ctid {
+                row.push(ctid(&rk, has_rowid, i));
+            }
             if let (Some(tx), Some(before)) = (&self.tx, &before) {
                 // Another part of the same statement was first.
                 let key = [&self.db_prefix, &rk[..]].concat();
@@ -4388,6 +4445,9 @@ impl Session {
         let (pk_val, true) = key_bound(pk_raw, &pk_col.data_type)? else {
             return Ok(None);
         };
+        if pk_val.has_other_keys() {
+            return Ok(None);
+        }
         let rk = self.scope_physical_key(&encode_row_key(schema.id, &[pk_val]));
         let cols: Vec<ColumnInfo> = proj_indices
             .iter()
@@ -5196,6 +5256,9 @@ impl Session {
                     return Ok(None);
                 }
                 for a in &aggs {
+                    if takes_pairs(a, &RowEnv::empty(params, &self.branch)) {
+                        return Ok(None);
+                    }
                     if let Expr::Function {
                         name,
                         filter,
@@ -6470,9 +6533,11 @@ impl Session {
                         });
                     }
                     self.view_depth.set(depth + 1);
-                    let outer_needs_ctid = self.needs_ctid.replace(query_uses_ctid(&vs.query));
+                    let outer_needs_ctid = self.needs_ctid.get();
+                    let outer_ctid_use = self.set_ctid_use(query_uses_ctid(&vs.query));
                     // The view cannot see the `WITH` queries around it.
                     let res = self.exec_query_with_ctes(&vs.query, params, &CteMap::new());
+                    self.set_ctid_use(outer_ctid_use);
                     self.needs_ctid.set(outer_needs_ctid);
                     self.view_depth.set(depth);
                     let qr = res?;
@@ -6516,7 +6581,10 @@ impl Session {
                 });
                 let effective_where = bound_where.as_ref().or(where_clause);
                 let mut columns = used.and_then(|u| u.columns_of(&qual, &tbl));
-                if let Some(where_clause) = effective_where.filter(|_| used.is_some()) {
+                let has_rowid = tbl.primary_key.is_empty();
+                let by_position = self.has_positional_ctid(&tbl, &qual);
+                let filter = effective_where.filter(|_| used.is_some() && !by_position);
+                if let Some(where_clause) = filter {
                     let all = || Columns::new(tbl.id, vec![true; tbl.columns.len()]);
                     columns = Some(columns.unwrap_or_else(all).with_filter(LazyFilter {
                         where_clause,
@@ -6533,10 +6601,7 @@ impl Session {
                 };
                 let mut was_full_scan = false;
                 let order_by = bound_order_by.as_deref().unwrap_or(order_by);
-                // With a primary key, `ctid` is the position in the scan, so it must not skip rows.
-                let has_rowid = tbl.primary_key.is_empty();
-                let may_skip_rows = has_rowid || !self.needs_ctid.get();
-                let limit = limit_hint.filter(|_| may_skip_rows);
+                let limit = limit_hint.filter(|_| !by_position);
                 let planning = Planning {
                     view: &scoped_view,
                     env: &RowEnv::empty(params, &self.branch),
@@ -6544,8 +6609,14 @@ impl Session {
                     max_lookup_cost: u64::MAX,
                 };
                 let (alias, wc) = (alias.as_deref(), effective_where);
-                let base = plan_table_scan(&planning, &tbl, alias, wc, order_by, limit_hint)?;
-                let ordered = plan_ordered_scan(&tbl, alias, wc, order_by, limit, &base);
+                let (wc, order_by) = match by_position {
+                    true => (None, &[][..]),
+                    false => (wc, order_by),
+                };
+                let base = plan_table_scan(&planning, &tbl, alias, wc, order_by, limit)?;
+                let ordered = (!by_position)
+                    .then(|| plan_ordered_scan(&tbl, alias, wc, order_by, limit, &base))
+                    .flatten();
                 let tracks_reads = self.is_tracking_reads()
                     || (self.tx.as_ref())
                         .is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
@@ -6593,6 +6664,18 @@ impl Session {
                 Ok((names, types, rows))
             }
         }
+    }
+
+    /// With a primary key, `ctid` is the position in a full scan. If the query uses it, the scan must
+    /// return all rows in the order of their keys, or else the same row would have several.
+    fn has_positional_ctid(&self, table: &TableSchema, name: &str) -> bool {
+        !table.primary_key.is_empty() && self.ctid_use.borrow().may_be_of(name)
+    }
+
+    /// Returns the previous one.
+    fn set_ctid_use(&self, ctid_use: CtidUse) -> CtidUse {
+        self.needs_ctid.set(ctid_use.anywhere);
+        self.ctid_use.replace(ctid_use)
     }
 
     /// The values of `generate_series(start, stop [, step])`, and their type.
@@ -7115,7 +7198,10 @@ impl Session {
                 }
             }
             Expr::Function { name, args, .. }
-                if name == "__kvist_regclass" || name == "__kvist_regclass_text" =>
+                if matches!(
+                    name.as_str(),
+                    "__kvist_regclass" | "__kvist_regclass_text" | "__kvist_regclass_oid"
+                ) =>
             {
                 let v = if let Some(a0) = args.first() {
                     self.eval_expr_full(a0, env, ctes)?
@@ -7124,12 +7210,13 @@ impl Session {
                 };
                 match v {
                     Value::Null => Ok(Value::Null),
+                    Value::Int64(oid) if name == "__kvist_regclass_oid" => Ok(Value::Int64(oid)),
                     Value::Int64(oid) => self.relation_name(oid).map(Value::Text),
                     other => {
                         let oid = self.relation_oid(&other.to_pg_text())?;
                         Ok(match name.as_str() {
-                            "__kvist_regclass" => Value::Int64(oid),
-                            _ => Value::Text(self.relation_name(oid)?),
+                            "__kvist_regclass_text" => Value::Text(self.relation_name(oid)?),
+                            _ => Value::Int64(oid),
                         })
                     }
                 }
@@ -7906,21 +7993,12 @@ impl Session {
         let own_aggs = agg_exprs.len();
         agg_exprs.extend_from_slice(outer_aggs);
 
-        // Disable compiled fast-path if any aggregate uses FILTER, ORDER BY, or 2-arg json_object_agg
+        let empty_env = RowEnv::empty(params, &self.branch);
+        // Disable compiled fast-path if any aggregate uses FILTER, ORDER BY, or two values per row
         let has_special_agg = agg_exprs.iter().any(|ae| match ae {
             Expr::Function {
-                name,
-                filter,
-                order_by,
-                ..
-            } => {
-                filter.is_some()
-                    || !order_by.is_empty()
-                    || matches!(
-                        name.to_ascii_lowercase().as_str(),
-                        "json_object_agg" | "jsonb_object_agg"
-                    )
-            }
+                filter, order_by, ..
+            } => filter.is_some() || !order_by.is_empty() || takes_pairs(ae, &empty_env),
             _ => false,
         });
 
@@ -7955,7 +8033,6 @@ impl Session {
         // Group rows into hash buckets (chunked 1,024-row vectorized pass)
         let mut groups: HashMap<GroupKey, (Vec<Value>, Vec<AggState>)> = HashMap::new();
         let mut group_order: Vec<GroupKey> = Vec::new();
-        let empty_env = RowEnv::empty(params, &self.branch);
 
         if let (Some(cg), Some(ca)) = (&compiled_groups, &compiled_aggs) {
             let mut gkey_buf = Vec::with_capacity(cg.len());
@@ -8019,26 +8096,17 @@ impl Session {
             for gkey in &group_order {
                 let r_indices = &grouped_rows[gkey];
                 let sample_row = rows[r_indices[0]].clone();
-                let sample_env = RowEnv {
-                    col_names: col_bindings,
-                    values: &sample_row,
-                    types: col_types,
-                    params,
-                    active_branch: &self.branch,
-                    outer: &outer,
-                };
                 let mut states = Vec::with_capacity(agg_exprs.len());
                 for ae in &agg_exprs {
-                    let mut st = make_agg_state(ae, &sample_env);
+                    let mut st = make_agg_state(ae, &empty_env);
+                    let is_pair = takes_pairs(ae, &empty_env);
                     if let Expr::Function {
-                        name,
                         args,
                         filter,
                         order_by,
                         ..
                     } = ae
                     {
-                        let lname = name.to_ascii_lowercase();
                         // Apply optional aggregate ORDER BY within this group
                         let ordered_indices: Vec<usize> = if order_by.is_empty() {
                             r_indices.clone()
@@ -8091,9 +8159,7 @@ impl Session {
                             {
                                 continue;
                             }
-                            if matches!(lname.as_str(), "json_object_agg" | "jsonb_object_agg")
-                                && args.len() >= 2
-                            {
+                            if is_pair {
                                 let kv = self.eval_expr_full(&args[0], &env, ctes)?;
                                 let vv = self.eval_expr_full(&args[1], &env, ctes)?;
                                 st.update_pair(&kv, &vv)?;
@@ -9133,6 +9199,22 @@ fn primary_key_of(schema: &TableSchema, row: &[Value]) -> Option<Vec<u8>> {
     Some(encode_row_key(schema.id, &pk))
 }
 
+/// Do rows made with the catalog entry `seen` not fit the entry `now`?
+fn is_outdated(key: &[u8], seen: Option<&[u8]>, now: Option<&[u8]>) -> bool {
+    if seen == now {
+        return false;
+    }
+    if strip_db_namespace(key).starts_with(PREFIX_CAT_ENUM)
+        && let (Some(seen), Some(now)) = (seen, now)
+        && let (Ok(seen), Ok(now)) = (from_json::<EnumSchema>(seen), from_json::<EnumSchema>(now))
+    {
+        // New labels do not matter.
+        return seen.renames != now.renames
+            || !seen.variants.iter().all(|v| now.variants.contains(v));
+    }
+    true
+}
+
 /// The `ctid` system column. It identifies a row only in tables without a primary key.
 fn ctid(row_key: &[u8], has_rowid: bool, position: usize) -> Value {
     let rowid = (row_key.last_chunk::<8>())
@@ -9689,6 +9771,7 @@ fn is_session_function(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "__kvist_regclass"
             | "__kvist_regclass_text"
+            | "__kvist_regclass_oid"
             | "__kvist_regtype"
             | "__kvist_regtype_array"
             | "__kvist_regnamespace"
@@ -9789,6 +9872,36 @@ fn contains_volatile(expr: &Expr) -> bool {
     }
 }
 
+/// The separator of a `string_agg`, if it is the same for all rows.
+fn constant_separator(call: &Expr, env: &RowEnv<'_>) -> Option<String> {
+    let Expr::Function { name, args, .. } = call else {
+        return None;
+    };
+    let separator = (args.get(1)).filter(|_| name.eq_ignore_ascii_case("string_agg"))?;
+    let mut varies = contains_volatile(separator) || contains_subquery(separator);
+    for_each_column(separator, &mut |_, _| varies = true);
+    if varies {
+        return None;
+    }
+    // An error is reported once there is a row.
+    match eval_expr(separator, env).ok()? {
+        Value::Null => Some(String::new()),
+        v => Some(v.to_pg_text()),
+    }
+}
+
+/// Does this aggregate need two values from each row, for `AggState::update_pair`?
+fn takes_pairs(call: &Expr, env: &RowEnv<'_>) -> bool {
+    let Expr::Function { name, args, .. } = call else {
+        return false;
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "json_object_agg" | "jsonb_object_agg" => args.len() >= 2,
+        "string_agg" => args.len() >= 2 && constant_separator(call, env).is_none(),
+        _ => false,
+    }
+}
+
 fn make_agg_state(ae: &Expr, env: &RowEnv<'_>) -> AggState {
     if let Expr::Function {
         name,
@@ -9801,11 +9914,7 @@ fn make_agg_state(ae: &Expr, env: &RowEnv<'_>) -> AggState {
         if lower == "count" && matches!(args.first(), Some(Expr::Wildcard) | None) {
             return AggState::CountStar(0);
         }
-        let delim = if lower == "string_agg" && args.len() >= 2 {
-            eval_expr(&args[1], env).ok().map(|v| v.to_pg_text())
-        } else {
-            None
-        };
+        let delim = constant_separator(ae, env);
         AggState::new(&lower, *distinct, delim).unwrap_or(AggState::CountStar(0))
     } else {
         AggState::CountStar(0)
@@ -9906,7 +10015,7 @@ fn default_expr_name(expr: &Expr) -> String {
                     Some(cast) if cast.starts_with("reg") => (args.first().and_then(find))
                         .filter(|(_, strong)| *strong)
                         .or_else(|| {
-                            let cast = cast.trim_end_matches("_array").trim_end_matches("_text");
+                            let cast = cast.split('_').next().unwrap_or(cast);
                             Some((cast.into(), false))
                         }),
                     Some(_) => None,

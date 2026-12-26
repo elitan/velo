@@ -1764,6 +1764,7 @@ impl Session {
         for label in renamed.variants.iter_mut().filter(|l| *l == from) {
             *label = to.to_string();
         }
+        renamed.renames += 1;
         let mut wb = WriteBatch::new(&self.branch).with_message("ALTER TYPE");
         let key = enum_catalog_key_in_schema(&ty.schema, &ty.name);
         wb.put(key, to_json(&renamed)?);
@@ -1871,6 +1872,7 @@ impl Session {
             schema: schema.clone(),
             name: name.to_string(),
             variants: variants.to_vec(),
+            renames: 0,
         };
         wb.put(enum_catalog_key_in_schema(&schema, name), to_json(&ty)?);
         self.commit_or_stage(wb, effects)?;
