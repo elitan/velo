@@ -1,7 +1,10 @@
 //! Reading only the rows of a joined table that can match, by key.
 
 use super::first_table::and;
+use super::ordered::has_odd_keys;
 use super::*;
+use crate::key_lookup::{has_one_key, is_in_lookup_key};
+use crate::types::sort_key_value_len;
 
 /// Can equal values of these types be compared by key? Others may need a conversion first.
 fn same_kind(a: &DataType, b: &DataType) -> bool {
@@ -72,6 +75,7 @@ impl Session {
         let bound = bind_outer_refs(&condition, &table, Some(qual), &early.outer);
         let plan = self.plan_early_scan(&table, qual, Some(&bound), params, max_lookup_cost);
         let scan = match plan {
+            Ok((plan, true)) if !self.finds_all_rows(&table, &plan, params)? => return Ok(None),
             Ok((_, true)) => self.scan_table_factor(
                 &join.right,
                 columns,
@@ -101,8 +105,64 @@ impl Session {
         Ok(Some((names, types, rows)))
     }
 
+    /// Does `plan` find all rows by their key? Values that are equal can have different keys, also
+    /// because an older version wrote other ones, see [`has_odd_keys`].
+    fn finds_all_rows(
+        &self,
+        table: &TableSchema,
+        plan: &ScanPlan,
+        params: &[Value],
+    ) -> SqlResult<bool> {
+        let index_columns = |id: u32| {
+            let index = table.indexes.iter().find(|i| i.id == id);
+            &index.expect("planned index exists").columns
+        };
+        let data_type = |column: usize| &table.columns[column].data_type;
+        self.with_view(|view| {
+            let one_key = |start: Vec<u8>, column: usize, value: &Expr| {
+                let env = RowEnv::empty(params, &self.branch);
+                Ok(has_one_key(value, data_type(column), &env)
+                    && !has_odd_keys(view, &start, data_type(column))?)
+            };
+            let lookup = match plan {
+                ScanPlan::PkLookup { pk_expr, .. } => {
+                    return one_key(row_prefix(table.id), table.primary_key[0], pk_expr);
+                }
+                ScanPlan::IndexScan {
+                    index_id: id,
+                    key_expr,
+                    ..
+                } => return one_key(index_prefix(table.id, *id), index_columns(*id)[0], key_expr),
+                ScanPlan::KeyLookup(lookup) => lookup,
+                _ => return Ok(false),
+            };
+            let (start, columns) = match &lookup.index {
+                None => (row_prefix(table.id), &table.primary_key),
+                Some((_, id)) => (index_prefix(table.id, *id), index_columns(*id)),
+            };
+            // Where the next column starts in each key.
+            let mut ends = vec![start.len(); lookup.keys.len()];
+            for &column in &columns[..lookup.columns.len()] {
+                let mut last = None;
+                for (key, end) in lookup.keys.iter().zip(&mut ends) {
+                    self.interrupt.tick()?;
+                    let before = &key[..*end];
+                    // Keys are in order, so equal starts are next to each other.
+                    if last != Some(before) && has_odd_keys(view, before, data_type(column))? {
+                        return Ok(false);
+                    }
+                    last = Some(before);
+                    *end += (sort_key_value_len(&key[*end..]))
+                        .ok_or_else(|| SqlError::internal("corrupt lookup key"))?;
+                }
+            }
+            Ok(true)
+        })
+    }
+
     /// A condition on the right side of `join` alone that holds for all rows that can match those in
-    /// `left`. Columns with more than `max_values` different values on the left do not count.
+    /// `left`. Columns that no lookup can use do not count, nor do those with more than `max_values`
+    /// different values on the left.
     fn joined_rows_condition(
         &self,
         left: &[Relation],
@@ -153,18 +213,21 @@ impl Session {
         }
         for (t, l, r) in pairs {
             let (_, types, rows) = &left[t];
-            if !same_kind(&types[l], &table.columns[r].data_type) {
+            if !is_in_lookup_key(table, r) || !same_kind(&types[l], &table.columns[r].data_type) {
                 continue;
             }
             let mut values = BTreeMap::new();
+            let mut key = Vec::new();
             for row in rows {
                 self.interrupt.tick()?;
                 if row[l].loaded()?.is_null() {
                     continue;
                 }
-                let mut key = Vec::new();
+                key.clear();
                 encode_sort_key(&row[l..=l], &mut key);
-                values.entry(key).or_insert(&row[l]);
+                if !values.contains_key(&key) {
+                    values.insert(key.clone(), &row[l]);
+                }
                 if values.len() as u64 > max_values {
                     break;
                 }

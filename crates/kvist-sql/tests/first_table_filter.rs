@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use kvist_sql::Session;
-use kvist_store::{KvistStore, RegisterSummary};
+use kvist_store::{KvistStore, RegisterSummary, WriteBatch};
 
 /// Small deterministic random numbers.
 struct Rng(u64);
@@ -37,21 +37,78 @@ impl Rng {
         self.or_null(format!("{n}{scale}"))
     }
 
+    fn float(&mut self) -> String {
+        match self.below(8) {
+            0 => "'-0'".into(),
+            1 => "'NaN'".into(),
+            _ => self.numeric(),
+        }
+    }
+
     fn text(&mut self) -> String {
         let s = self.pick(&["''", "'a'", "'A'", "'b'", "'ab'", "'2'", "'2.0'", "' '"]);
         self.or_null(s.into())
     }
 }
 
+/// More columns of `a` and `b`, with values. Some are written differently, but are equal.
+const TYPED: [(&str, &[&str]); 10] = [
+    (
+        "uu",
+        &[
+            "'00000000-0000-0000-0000-000000000001'",
+            "'00000000-0000-0000-0000-000000000002'",
+        ],
+    ),
+    ("da", &["'2024-01-01'", "'2024-01-02'"]),
+    (
+        "ts",
+        &["'2024-01-01'", "'2024-01-01 12:00'", "'2024-01-02'"],
+    ),
+    (
+        "tz",
+        &[
+            "'2024-01-01 00:00+00'",
+            "'2024-01-01 02:00+02'",
+            "'2024-01-02 00:00+00'",
+        ],
+    ),
+    ("bo", &["true", "false"]),
+    ("iv", &["'1 day'", "'24:00:00'", "'1 mon'", "'30 days'"]),
+    (
+        "js",
+        &[
+            "'1'",
+            "'1.0'",
+            "'[1, 2]'",
+            "'{\"a\": 1, \"b\": 2}'",
+            "'{\"b\": 2, \"a\": 1.0}'",
+        ],
+    ),
+    ("ar", &["'{1,2}'", "'{}'", "'{1,NULL}'"]),
+    ("en", &["'sad'", "'ok'", "'happy'"]),
+    ("ba", &["'\\x01'", "'\\x0100'"]),
+];
+
 const TABLES: &str = "
-    CREATE TABLE a (id INT PRIMARY KEY, k INT, big BIGINT, num NUMERIC, t TEXT, f DOUBLE PRECISION);
-    CREATE TABLE b (id BIGINT PRIMARY KEY, k INT, v SMALLINT, num NUMERIC(8,2), t VARCHAR(20), f REAL);
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE a (id INT PRIMARY KEY, k INT, big BIGINT, num NUMERIC, t TEXT, f DOUBLE PRECISION,
+        uu UUID, da DATE, ts TIMESTAMP, tz TIMESTAMPTZ, bo BOOL, iv INTERVAL, js JSONB, ar INT[],
+        en mood, ba BYTEA);
+    CREATE TABLE b (id BIGINT PRIMARY KEY, k INT, v SMALLINT, num NUMERIC(8,2), t VARCHAR(20), f REAL,
+        uu UUID, da DATE, ts TIMESTAMP, tz TIMESTAMPTZ, bo BOOL, iv INTERVAL, js JSONB, ar INT[],
+        en mood, ba BYTEA);
     CREATE TABLE c (k INT, v INT, t TEXT);
     CREATE TABLE d (x INT, y TEXT, v INT, PRIMARY KEY (x, y));
     CREATE INDEX b_kv ON b (k, v);
     CREATE INDEX b_num ON b (num);
     CREATE INDEX b_t ON b (t);
     CREATE INDEX b_f ON b (f);
+    CREATE INDEX a_f ON a (f);
+    CREATE INDEX b_uu ON b (uu); CREATE INDEX b_da ON b (da); CREATE INDEX b_ts ON b (ts);
+    CREATE INDEX b_tz ON b (tz); CREATE INDEX b_bo ON b (bo, k); CREATE INDEX b_iv ON b (iv);
+    CREATE INDEX b_js ON b (js); CREATE INDEX b_ar ON b (ar); CREATE INDEX b_en ON b (en);
+    CREATE INDEX b_ba ON b (ba);
     CREATE INDEX a_k ON a (k);
     CREATE INDEX a_part ON a (big) WHERE k > 2;
     CREATE INDEX c_expr ON c ((k + 1));
@@ -60,13 +117,13 @@ const TABLES: &str = "
 
 fn insert_row(r: &mut Rng, table: &str, id: u64) -> String {
     let values = match table {
-        "a" => {
-            let v = [r.small(), r.small(), r.numeric(), r.text(), r.numeric()];
-            format!("{id}, {}", v.join(", "))
-        }
-        "b" => {
-            let v = [r.small(), r.small(), r.numeric(), r.text(), r.numeric()];
-            format!("{id}, {}", v.join(", "))
+        "a" | "b" => {
+            let v = [r.small(), r.small(), r.numeric(), r.text(), r.float()];
+            let typed = TYPED.map(|(_, of)| {
+                let v = r.pick(of).to_string();
+                r.or_null(v)
+            });
+            format!("{id}, {}, {}", v.join(", "), typed.join(", "))
         }
         "c" => [r.small(), r.small(), r.text()].join(", "),
         _ => format!("{}, 't{id}', {}", id % 8, r.small()),
@@ -89,8 +146,18 @@ fn condition(r: &mut Rng, (l, lt): (&str, &str), (n, nt): (&str, &str)) -> Strin
     };
     let mut parts = Vec::new();
     for _ in 0..=r.below(2) {
+        let have_typed = matches!((lt, nt), ("a" | "b", "a" | "b"));
         let (x, y) = match r.below(6) {
             0 => (texts(lt), texts(nt)),
+            2 | 3 if have_typed => {
+                let x = r.pick(&TYPED.map(|(name, _)| name));
+                let y = if matches!(x, "da" | "ts") {
+                    r.pick(&["da", "ts"])
+                } else {
+                    x
+                };
+                (x, y)
+            }
             1 => (r.pick(numeric(lt)), r.pick(numeric(nt))),
             _ => (r.pick(ints(lt)), r.pick(ints(nt))),
         };
@@ -182,11 +249,12 @@ fn random_query(r: &mut Rng) -> String {
     let mut from = format!("{first} t0");
     let mut filters = Vec::new();
     let mut after_comma = 0;
+    let mut using = None;
     for alias in ["t1", "t2"].into_iter().take(1 + r.below(2) as usize) {
         let table = r.pick(&tables);
-        let kind = r.below(12);
+        let kind = r.below(13);
         // `a, b JOIN c ON ...` joins `b` and `c` first, so `ON` cannot use `a`.
-        let first = if matches!(kind, 0 | 9..) {
+        let first = if matches!(kind, 0 | 10..) {
             0
         } else {
             after_comma
@@ -194,8 +262,12 @@ fn random_query(r: &mut Rng) -> String {
         let left = used[first + r.below((used.len() - first) as u64) as usize];
         let on = condition(r, left, (alias, table)).replace("t0.k = 1", "t0.v = 1");
         let on = fix_columns(&on, &used, (alias, table));
+        let with_k = used[after_comma..]
+            .iter()
+            .filter(|(_, t)| *t != "d")
+            .count();
         match kind {
-            9.. => {
+            10.. => {
                 let kind = r.pick(&["LEFT JOIN", "LEFT JOIN", "JOIN"]);
                 let query = correlated(r, "x.*", left, table);
                 from += &format!(" {kind} LATERAL ({query}) {alias} ON true");
@@ -207,10 +279,12 @@ fn random_query(r: &mut Rng) -> String {
             }
             1 => from += &format!(" RIGHT JOIN {table} {alias} ON {on}"),
             2 => from += &format!(" FULL JOIN {table} {alias} ON {on}"),
-            3 if used.len() == 1 && used[0].1 != "d" && table != "d" => {
-                let using = r.pick(&["k", "t", "k, t"]);
+            // Only one table on the left has the column, or the join before was on the same ones.
+            3 | 9 if table != "d" && (using.is_some() || with_k == 1) => {
+                let columns = using.unwrap_or_else(|| r.pick(&["k", "t", "k, t"]));
                 let kind = r.pick(&["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"]);
-                from += &format!(" {kind} {table} {alias} USING ({using})");
+                from += &format!(" {kind} {table} {alias} USING ({columns})");
+                using = (used.len() == 1).then_some(columns);
             }
             4..=6 => from += &format!(" LEFT JOIN {table} {alias} ON {on}"),
             _ => from += &format!(" JOIN {table} {alias} ON {on}"),
@@ -225,7 +299,11 @@ fn random_query(r: &mut Rng) -> String {
             _ => "x",
         };
         let n = r.below(6);
-        filters.push(match r.below(8) {
+        filters.push(match r.below(9) {
+            8 if matches!(table, "a" | "b") => {
+                let (col, values) = TYPED[r.below(10) as usize];
+                format!("{alias}.{col} = {}", r.pick(values))
+            }
             7 => format!("{} = {n}", guarded_cast(alias, table)),
             6 => {
                 let inner = r.pick(&tables);
@@ -322,7 +400,7 @@ fn compare_seed(seed: u64) -> (usize, usize) {
     let mut sessions = [sess(&st), sess(&plain)];
     run(&mut sessions[0], TABLES);
     let plain_tables: Vec<String> = (TABLES.split(';'))
-        .filter(|sql| sql.contains("CREATE TABLE"))
+        .filter(|sql| !sql.contains("CREATE INDEX"))
         .map(|sql| {
             sql.replace(" PRIMARY KEY,", ",")
                 .replace(", PRIMARY KEY (x, y)", "")
@@ -392,6 +470,32 @@ fn filtering_before_joins_never_changes_the_result() {
     let failed: usize = counts.iter().map(|c| c.1).sum();
     assert!(failed > 20, "only {failed} queries failed");
     assert!(matched > 400, "only {matched} queries found any rows");
+}
+
+/// Every row of `b` finds the rows with the same value, through an index if one value has one key.
+#[test]
+fn joins_find_the_same_rows_by_keys_of_all_types() {
+    let st = store();
+    let mut s = sess(&st);
+    run(&mut s, TABLES);
+    let mut r = Rng(0x2545_F491_4F6C_DD1D);
+    for id in 0..30 {
+        run(&mut s, &insert_row(&mut r, "b", id));
+    }
+    let columns = TYPED.map(|(name, _)| name);
+    for col in columns.iter().chain(&["k", "num", "t", "f"]) {
+        let mut by_key = 0;
+        for id in 0..30 {
+            let sql =
+                format!("SELECT y.id FROM b x JOIN b y ON y.{col} = x.{col} WHERE x.id = {id}");
+            let all = q(&mut s, &format!("{sql} AND x.ctid IS NOT NULL ORDER BY 1"));
+            assert_eq!(q(&mut s, &format!("{sql} ORDER BY 1")), all, "{sql}");
+            let scans = tracked(&mut s, &sql, "key").full_table_scans;
+            by_key += usize::from(scans.is_empty() && !all.is_empty());
+        }
+        let has_keys = !matches!(*col, "iv" | "js" | "ar");
+        assert_eq!(by_key > 0, has_keys, "{col}: {by_key} joins by key");
+    }
 }
 
 /// Two tables of `n` rows, where row `i` of `o` belongs to row `i + n / 2` of `c`.
@@ -630,6 +734,65 @@ fn joins_for_update_lock_the_rows_they_looked_up() {
     run(&mut a, "COMMIT");
 }
 
+/// `WHERE` on a joined table may also use an index, but not if that has other keys for equal values.
+#[test]
+fn conditions_on_joined_tables_find_equal_values_with_other_keys() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE a (id INT PRIMARY KEY, f FLOAT8);
+         CREATE TABLE b (id INT PRIMARY KEY, a_id INT, f FLOAT8, js JSONB, t TEXT);
+         CREATE INDEX b_f ON b (f); CREATE INDEX b_js ON b (js); CREATE INDEX b_t ON b (t);
+         INSERT INTO a VALUES (1, 0), (2, 'NaN');
+         INSERT INTO b VALUES (10, 1, 0, '1.0', '1.0'), (20, 2, 'NaN', '{\"a\": 1.0}', '01');
+         INSERT INTO b SELECT i, i, i, to_jsonb(i), i FROM generate_series(100, 200) i",
+    );
+    let check = |s: &mut Session, keys: &str| {
+        for (filter, want) in [
+            ("b.f = 0", "10"),
+            ("b.f = 'NaN'", "20"),
+            ("b.js = '1'", "10"),
+            ("b.js = '{\"a\": 1}'", "20"),
+            ("b.f = a.f", "10;20"),
+            ("b.f = a.f AND a.id = 1", "10"),
+        ] {
+            let sql = format!("SELECT b.id FROM a JOIN b ON b.a_id = a.id WHERE {filter}");
+            assert_eq!(q(s, &format!("{sql} ORDER BY 1")), want, "{keys}: {sql}");
+        }
+    };
+    check(&mut s, "keys as of now");
+    // Older versions had another key for `-0`, and for a NaN with a sign.
+    let float = |bits: u64| [&[0x03][..], &bits.to_be_bytes()].concat();
+    let mut wb = WriteBatch::new("main");
+    let mut moved = 0;
+    for (k, v) in st.read_branch("main").unwrap().range(None, None).unwrap() {
+        for (new, old) in [
+            (float(1 << 63), float(0x7FFF_FFFF_FFFF_FFFF)),
+            (float(0xFFF8_0000_0000_0000), float(0x0007_FFFF_FFFF_FFFF)),
+        ] {
+            if let Some(at) = k.windows(9).position(|w| w == new) {
+                wb.delete(k.clone());
+                wb.put([&k[..at], &old, &k[at + 9..]].concat(), v.clone());
+                moved += 1;
+            }
+        }
+    }
+    assert_eq!(moved, 2);
+    st.commit(wb).unwrap();
+    check(&mut s, "old keys");
+}
+
+/// Only what a lookup can use is collected, so this has no influence on the plan.
+#[test]
+fn joins_use_an_index_next_to_columns_without_one() {
+    let st = orders(4000);
+    let mut s = sess(&st);
+    let sql = "SELECT o.id FROM c JOIN o ON o.v = c.id - 3000 AND o.c_id = c.id WHERE c.id = 3000";
+    assert_eq!(q(&mut s, sql), "1000");
+    assert!(tracked(&mut s, sql, "few").full_table_scans.is_empty());
+}
+
 /// Without a primary key, rows are locked by their `ctid`.
 #[test]
 fn joins_for_update_lock_rows_without_a_primary_key() {
@@ -749,6 +912,12 @@ fn a_key_is_only_computed_if_other_conditions_allow_it() {
                     "SELECT string_agg(n::text, ',' ORDER BY id) FROM (SELECT ev.id, (
                      SELECT count(*) FROM p {join} u ON u.id = p.u WHERE {guard} AND p.id {key}
                      ) AS n FROM ev) x"
+                );
+                assert_eq!(q(&mut s, &sql), "0,1", "{sql}");
+                let sql = format!(
+                    "SELECT string_agg(n::text, ',' ORDER BY id) FROM (SELECT ev.id, (
+                     SELECT count(p.id) FROM u {join} p ON p.u = u.id AND {guard} AND p.id {key}
+                     WHERE u.id = 1) AS n FROM ev) x"
                 );
                 assert_eq!(q(&mut s, &sql), "0,1", "{sql}");
             }
