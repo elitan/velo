@@ -6,7 +6,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::{BufMut, BytesMut};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
@@ -53,15 +53,21 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 }
 
 /// PBKDF2-HMAC-SHA256 (`Hi(str, salt, i)` per RFC 5802).
+///
+/// Keep this as fast as `pbkdf2_sha256_dummy` in `kvist-proxy`: a difference would tell clients
+/// which branches exist.
 fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let mut salt_block = Vec::with_capacity(salt.len() + 4);
-    salt_block.extend_from_slice(salt);
-    salt_block.extend_from_slice(&1u32.to_be_bytes());
-
-    let mut u = hmac_sha256(password, &salt_block);
+    // Hashing the key takes as long as hashing a round, so do it only once.
+    let keyed = HmacSha256::new_from_slice(password).expect("HMAC accepts any key length");
+    let mut first = keyed.clone();
+    first.update(salt);
+    first.update(&1u32.to_be_bytes());
+    let mut u: [u8; 32] = first.finalize().into_bytes().into();
     let mut out = u;
     for _ in 1..iterations {
-        u = hmac_sha256(password, &u);
+        let mut round = keyed.clone();
+        round.update(&u);
+        u = round.finalize().into_bytes().into();
         for (o, b) in out.iter_mut().zip(u.iter()) {
             *o ^= *b;
         }
@@ -220,5 +226,62 @@ impl ScramServerState {
         let server_key = hmac_sha256(&self.salted_password, b"Server Key");
         let server_sig = hmac_sha256(&server_key, auth_message.as_bytes());
         Ok(format!("v={}", B64.encode(server_sig)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The example exchange of RFC 7677, section 3.
+    #[test]
+    fn scram_matches_the_rfc() {
+        let salt = B64.decode("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
+        let nonce = "rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
+        let state = ScramServerState {
+            salted_password: pbkdf2_sha256(b"pencil", &salt, 4096),
+            combined_nonce: nonce.into(),
+            auth_message_prefix: format!(
+                "n=user,r=rOprNGfwEbeRWgbNEkqO,r={nonce},s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096,"
+            ),
+            channel_binding: "c=biws,".into(),
+        };
+        let client_final =
+            format!("c=biws,r={nonce},p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
+        assert_eq!(
+            state.handle_final(client_final.as_bytes()).unwrap(),
+            "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+        );
+        assert!(
+            state
+                .handle_final(client_final.replace("dHzb", "dHzc").as_bytes())
+                .is_err()
+        );
+    }
+
+    /// Keys longer than a SHA-256 block are hashed first.
+    #[test]
+    fn pbkdf2_accepts_any_password_length() {
+        // hashlib.pbkdf2_hmac("sha256", password, b"salt", 1000)
+        for (password, expected) in [
+            (
+                &b""[..],
+                "94fb56af3ea22e5d3ed1b054085b136ca301b75d8b406c802c489479f27387c6",
+            ),
+            (
+                &[b'x'; 64],
+                "94efbf499329c0aaa1d5374b3d29083d0f6e423b6ee14c8f29f79342949a3d2f",
+            ),
+            (
+                &[b'x'; 65],
+                "7a376e3c42d7a023046642e9868ba805fe08a73c53e2c489a4a06279d921a43e",
+            ),
+        ] {
+            let hex: String = pbkdf2_sha256(password, b"salt", 1000)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(hex, expected);
+        }
     }
 }

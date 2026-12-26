@@ -22,7 +22,7 @@ chrono.workspace = true
 dashmap.workspace = true
 flate2 = "1"
 hex = "0.4"
-hmac = "0.12"
+hmac.workspace = true
 rand.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rust-embed.workspace = true
