@@ -11,7 +11,9 @@ use kvist_db::admin::{AdminServer, BranchPasswords, lock_data_dir};
 use kvist_db::cli::mcp::McpServer;
 use kvist_db::cli::{Command, ServeOptions, USAGE, parse_args, run_branch};
 use kvist_store::StoreConfig;
-use kvist_wire::{AuthMode, PgWireServer, load_tls_acceptor};
+use kvist_wire::{
+    AuthMode, DEFAULT_MAX_CONNECTIONS, PgWireServer, load_tls_acceptor, server_runtime,
+};
 use tokio::net::TcpSocket;
 use tokio::sync::watch;
 
@@ -57,7 +59,11 @@ fn main() -> ExitCode {
                 .map(|()| 0)
                 .map_err(|e| e.to_string())
         }),
-        Command::Serve(opts) => serve(opts).map(|()| 0).map_err(|e| e.to_string()),
+        Command::Serve(opts) => server_runtime(DEFAULT_MAX_CONNECTIONS)
+            .map_err(Into::into)
+            .and_then(|runtime| runtime.block_on(serve(opts)))
+            .map(|()| 0)
+            .map_err(|e| e.to_string()),
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -65,7 +71,6 @@ fn main() -> ExitCode {
     }
 }
 
-#[tokio::main]
 async fn serve(opts: ServeOptions) -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = opts.data_dir;
     let listen = opts.listen;

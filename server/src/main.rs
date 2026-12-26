@@ -15,9 +15,12 @@ use server::ops::reconcile_on_startup;
 use server::security::{redact_old_audit_logs, seed_admin_from_env};
 use server::{AppState, KvistRuntimeConfig};
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let runtime_cfg = KvistRuntimeConfig::from_env();
+    kvist_db::server_runtime(runtime_cfg.proxy_max_connections)?.block_on(run(runtime_cfg))
+}
+
+async fn run(runtime_cfg: KvistRuntimeConfig) -> anyhow::Result<()> {
     let realtime = if runtime_cfg.auth_required {
         Realtime::new()
     } else {

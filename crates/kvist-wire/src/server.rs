@@ -49,7 +49,7 @@ const MAX_MESSAGE_LEN: usize = 16 * 1024 * 1024;
 /// As long as nobody knows who the client is.
 const MAX_LOGIN_MESSAGE_LEN: usize = 64 * 1024;
 /// Maximum concurrent client connections per `PgWireServer` instance (prevents task/FD exhaustion).
-const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 /// How much either side of a connection within the process can send before the other one reads it.
 const LOCAL_BUFFER_BYTES: usize = 64 * 1024;
 /// Flush `COPY ... FROM STDIN` lines in 2 MiB chunks, and

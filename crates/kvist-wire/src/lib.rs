@@ -3,14 +3,17 @@
 pub mod auth;
 pub mod codec;
 mod fingerprint;
+mod runtime;
 pub mod server;
 pub mod telemetry;
 mod tls;
 
 pub use auth::AuthMode;
 pub use fingerprint::redact_sql;
+pub use runtime::server_runtime;
 pub use server::{
-    NotifyHub, PgWireServer, PinnedBranchResolver, SingleStoreResolver, StoreResolver,
+    DEFAULT_MAX_CONNECTIONS, NotifyHub, PgWireServer, PinnedBranchResolver, SingleStoreResolver,
+    StoreResolver,
 };
 pub use telemetry::BranchTelemetry;
 pub use tls::load_tls_acceptor;
