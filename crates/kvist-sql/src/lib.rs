@@ -26,6 +26,7 @@ pub mod numeric;
 pub mod parser;
 pub mod pg_catalog;
 pub mod planner;
+pub mod plpgsql;
 mod regex;
 pub mod tsearch;
 pub mod types;
