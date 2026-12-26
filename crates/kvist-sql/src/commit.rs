@@ -8,12 +8,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use kvist_store::{
-    DiffEntry, KvOp, KvistStore, ReadSnapshot, RowLockGuard, WriteBatch, next_prefix,
+    DiffEntry, KvOp, KvistStore, ReadSnapshot, RowLockGuard, SequenceState, WriteBatch, next_prefix,
 };
 
 use crate::catalog::{
-    DbScopedView, KvView, PREFIX_ROW, PREFIX_VEC, TableSchema, decode_u64, encode_row_key,
-    encode_u64, is_counter_key, list_tables, row_key_table_id, strip_db_namespace,
+    DbScopedView, KvView, PREFIX_CAT_SEQ, PREFIX_ROW, PREFIX_VEC, TableSchema, decode_u64,
+    encode_row_key, encode_u64, is_counter_key, list_tables, row_key_table_id, strip_db_namespace,
 };
 use crate::error::SqlResult;
 use crate::interrupt::Locker;
@@ -286,14 +286,19 @@ fn exists(snap: &ReadSnapshot, prefix: &[u8]) -> SqlResult<bool> {
 }
 
 /// Combine totals that several writers change with the latest ones: never move a counter
-/// backwards, and count the documents of all writers in full-text indexes.
+/// backwards or a sequence to an older state, and count the documents of all writers in full-text indexes.
 pub(crate) fn merge_counters(head: &ReadSnapshot, ops: &mut Vec<KvOp>) -> SqlResult<()> {
     for op in ops.iter_mut() {
         if let KvOp::Put { key, value } = op
             && is_counter_key(strip_db_namespace(key))
             && let Some(cur) = head.get(key)?
         {
-            *value = encode_u64(decode_u64(&cur).max(decode_u64(value)));
+            let version = |raw: &[u8]| SequenceState::decode(raw).map(|s| s.version);
+            if !strip_db_namespace(key).starts_with(PREFIX_CAT_SEQ) {
+                *value = encode_u64(decode_u64(&cur).max(decode_u64(value)));
+            } else if version(&cur) > version(value) {
+                *value = cur;
+            }
         }
     }
     update_fts_stats(head, ops)

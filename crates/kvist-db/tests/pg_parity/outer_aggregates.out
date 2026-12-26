@@ -1,0 +1,147 @@
+-- Aggregates in subqueries that belong to the outer query, and the snapshot of WITH
+# create table users(id int primary key, n int, g int); create table posts(id int, uid int);
+CREATE TABLE
+CREATE TABLE
+# insert into users values(1,5,1),(2,7,1),(3,1,2); insert into posts values(1,1),(2,1),(3,2);
+INSERT 0 3
+INSERT 0 3
+# select (select sum(u.n) from posts p) from users u;
+ERROR 21000 more than one row returned by a subquery used as an expression
+# select (select sum(u.n) from posts p limit 1) from users u;
+sum
+ 13
+SELECT 1
+# select (select sum(u.n)) from users u;
+sum
+ 13
+SELECT 1
+# select (select count(u.n)) from users u;
+count
+ 3
+SELECT 1
+# select (select sum(u.n) + count(*) from posts p) from users u;
+?column?
+ 16
+SELECT 1
+# select id, (select sum(u.n + p.id) from posts p where p.uid = u.id) from users u order by 1;
+id|sum
+ 1|13
+ 2|10
+ 3|NULL
+SELECT 3
+# select g, (select max(u.n) from posts p limit 1) from users u group by g order by g;
+g|max
+ 1|7
+ 2|1
+SELECT 2
+# select g, (select max(u.n) - min(p.id) from posts p) as x, count(*) from users u group by g order by g;
+g|x|count
+ 1|6|2
+ 2|0|1
+SELECT 2
+# select g from users u group by g having (select sum(u.n) from posts limit 1) > 5;
+g
+ 1
+SELECT 1
+# select id from users u where (select sum(u.n) from posts) > 1;
+ERROR 42803 aggregate functions are not allowed in WHERE
+# select id from users u where exists (select 1 from posts p where p.uid = u.id group by p.uid having count(*) > 1);
+id
+ 1
+SELECT 1
+# select id from users u where id = (select max(p.uid) from posts p where p.uid = u.id);
+id
+ 1
+ 2
+SELECT 2
+# select (select (select sum(u.n)) from posts p limit 1) from users u;
+sum
+ 13
+SELECT 1
+# select id, (select (select sum(p.id + u.id)) from posts p) from users u order by 1;
+id|sum
+ 1|9
+ 2|12
+ 3|15
+SELECT 3
+# select (select sum(n) from posts) from users where false;
+ERROR 21000 more than one row returned by a subquery used as an expression
+# select (select sum(u.n) from posts p limit 1), count(*) from users u where g = 1;
+sum|count
+ 12|2
+SELECT 1
+# select (select sum(u.n) filter (where u.g = 1) from posts p limit 1) from users u;
+sum
+ 12
+SELECT 1
+# select (select string_agg(u.n::text, ',' order by u.n desc) from posts p limit 1) from users u;
+string_agg
+ 7,5,1
+SELECT 1
+# select (select array_agg(p.id order by p.id) from posts p where p.uid = u.id) from users u order by u.id;
+array_agg
+ {1,2}
+ {3}
+ NULL
+SELECT 3
+# select id from users u order by (select count(p.id) from posts p where p.uid = u.id) desc, id;
+id
+ 1
+ 2
+ 3
+SELECT 3
+# select (select avg(u.n) from posts p limit 1)::numeric(6,2) as a, (select sum(u.n)) as b from users u;
+a|b
+ 4.33|13
+SELECT 1
+# select exists(select 1 from posts p having sum(u.n) > 12) from users u;
+exists
+ t
+SELECT 1
+# select 13 in (select sum(u.n) from posts) from users u;
+?column?
+ t
+SELECT 1
+# select id, (select sum(u.n)) from users u;
+ERROR 42803 column "u.id" must appear in the GROUP BY clause or be used in an aggregate function
+# with p as (select * from posts) select (select sum(u.n) from p limit 1) from users u;
+sum
+ 13
+SELECT 1
+# select (with n as (select 1 as n) select sum(n) from n) from users u order by 1;
+sum
+ 1
+ 1
+ 1
+SELECT 3
+# select sum((select count(p.id) from posts p where p.uid = u.id)) from users u;
+sum
+ 3
+SELECT 1
+# create table t(id int primary key, v int); insert into t values (1, 1), (2, 2);
+CREATE TABLE
+INSERT 0 2
+# with d as (delete from t where id = 1 returning *) select (select count(*) from t), (select count(*) from d);
+count|count
+ 2|1
+SELECT 1
+# with d as (insert into t values (9, 9) returning *) select * from t order by id;
+id|v
+ 2|2
+SELECT 1
+# with d as (update t set v = 100 returning *) select * from t order by id;
+id|v
+ 2|2
+ 9|9
+SELECT 2
+# with d as (update t set v = v + 1 where id = 2 returning *), e as (delete from t where id = 9 returning *) insert into t select id + 10, v from t returning *;
+id|v
+ 12|100
+ 19|100
+INSERT 0 2
+# select * from t order by id;
+id|v
+ 2|101
+ 12|100
+ 19|100
+SELECT 3

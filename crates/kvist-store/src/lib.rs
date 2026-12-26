@@ -34,8 +34,8 @@ pub use page::{PAGE_SIZE, PageId};
 pub use reactive::{CommitEvent, KeyRange, ReactiveRegistry, ReadSet, RegisterSummary};
 pub use store::{
     CheckpointReader, DATABASE_KEY_PREFIX, KvistStore, MergeReport, ReadSnapshot,
-    SEQUENCE_KEY_PREFIX, StoreConfig, StoreStats, VacuumReport, WalSyncFuture, WriteBatch,
-    next_prefix, strip_database_prefix,
+    SEQUENCE_KEY_PREFIX, SequenceState, StoreConfig, StoreStats, VacuumReport, WalSyncFuture,
+    WriteBatch, next_prefix, strip_database_prefix,
 };
 pub use superblock::FIRST_DATA_PAGE;
 pub use wal::KvOp;

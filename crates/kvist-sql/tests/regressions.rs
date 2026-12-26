@@ -1236,7 +1236,6 @@ fn round1_review_sql_correctness_regressions() {
         "42704"
     );
     assert_eq!(code(&mut s, "CREATE TEMP TABLE tmp_t (id INT)"), "0A000");
-    assert_eq!(code(&mut s, "CREATE SEQUENCE my_seq"), "0A000");
 
     // 12. HNSW search after heavy deletes and selective WHERE filter.
     run(

@@ -1,0 +1,252 @@
+-- GENERATED ALWAYS AS (...) STORED
+# create table g1(a int, b int generated always as (a*2) stored default 5);
+ERROR 42601 
+# create table g1(a int, b int generated always as identity default 5);
+ERROR 42601 
+# create table g1(a int, b int generated always as identity generated always as (a) stored);
+ERROR 42601 
+# create table g1(a int, b int generated always as (random()) stored);
+ERROR 42P17 generation expression is not immutable
+# create table g1(a int, b int generated always as ((select 1)) stored);
+ERROR 0A000 cannot use subquery in column generation expression
+# create table g1(a int, b int generated always as (sum(a)) stored);
+ERROR 42803 aggregate functions are not allowed in column generation expressions
+# create table g1(a int, b int generated always as (a) stored, c int generated always as (b+1) stored);
+ERROR 42P17 cannot use generated column "b" in column generation expression
+  detail: A generated column cannot reference another generated column.
+# create table g1(a int, b int generated always as (b+1) stored);
+ERROR 42P17 cannot use generated column "b" in column generation expression
+  detail: A generated column cannot reference another generated column.
+# create table g1(a int, b int generated always as (nope+1) stored);
+ERROR 42703 column "nope" does not exist
+# create table g1(a text, b int generated always as (a) stored);
+ERROR 42804 column "b" is of type integer but default expression is of type text
+  hint: You will need to rewrite or cast the expression.
+# create table g1(a int, b int generated always as (a*2) stored, c text, d text generated always as (c || 'x' || a) stored);
+CREATE TABLE
+# create table g1(a int, b int generated always as (a*2) stored, c text, d text generated always as (upper(c) || 'x') stored);
+ERROR 42P07 relation "g1" already exists
+# insert into g1 values (1, 5);
+ERROR 428C9 cannot insert a non-DEFAULT value into column "b"
+  detail: Column "b" is a generated column.
+# insert into g1(a,b) values (1, 5);
+ERROR 428C9 cannot insert a non-DEFAULT value into column "b"
+  detail: Column "b" is a generated column.
+# insert into g1(a,b) values (1, default),(2,3);
+ERROR 428C9 cannot insert a non-DEFAULT value into column "b"
+  detail: Column "b" is a generated column.
+# insert into g1(a,b) select 1,2;
+ERROR 428C9 cannot insert a non-DEFAULT value into column "b"
+  detail: Column "b" is a generated column.
+# insert into g1(a,b,c) values (1, default, 'q') returning *;
+a|b|c|d
+ 1|2|q|qx1
+INSERT 0 1
+# update g1 set b = 4;
+ERROR 428C9 column "b" can only be updated to DEFAULT
+  detail: Column "b" is a generated column.
+# update g1 set b = default, a = 10 returning *;
+a|b|c|d
+ 10|20|q|qx10
+UPDATE 1
+# alter table g1 drop column a;
+ERROR 2BP01 cannot drop column a of table g1 because other objects depend on it
+  detail: column b of table g1 depends on column a of table g1\ncolumn d of table g1 depends on column a of table g1
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# alter table g1 alter column a type bigint;
+ERROR 0A000 cannot alter type of a column used by a generated column
+  detail: Column "a" is used by generated column "b".
+# alter table g1 alter column b type bigint;
+ALTER TABLE
+# alter table g1 alter column b set default 4;
+ERROR 42601 
+# alter table g1 alter column a set default 4;
+ALTER TABLE
+# alter table g1 alter column b drop default;
+ERROR 42601 
+# alter table g1 alter column b drop expression;
+ALTER TABLE
+# alter table g1 alter column b drop expression;
+ERROR 55000 column "b" of relation "g1" is not a generated column
+# alter table g1 alter column b drop expression if exists;
+ALTER TABLE
+# alter table g1 alter column d set expression as (lower(c));
+ALTER TABLE
+# select * from g1;
+a|b|c|d
+ 10|20|q|q
+SELECT 1
+# alter table g1 alter column b set expression as (a);
+ERROR 55000 column "b" of relation "g1" is not a generated column
+# alter table g1 rename column c to cc;
+ALTER TABLE
+# select column_name,is_generated,generation_expression,column_default from information_schema.columns where table_name='g1' order by ordinal_position;
+column_name|is_generated|generation_expression|column_default
+ a|NEVER|NULL|4
+ b|NEVER|NULL|NULL
+ cc|NEVER|NULL|NULL
+ d|ALWAYS|lower(cc)|NULL
+SELECT 4
+# select attname,attgenerated,atthasdef from pg_attribute where attrelid='g1'::regclass and attnum>0 order by attnum;
+attname|attgenerated|atthasdef
+ a||t
+ b||f
+ cc||f
+ d|s|t
+SELECT 4
+# select pg_get_expr(adbin,adrelid) from pg_attrdef where adrelid='g1'::regclass;
+pg_get_expr
+ 4
+ lower(cc)
+SELECT 2
+# select pg_get_expr(adbin,adrelid,true) from pg_attrdef where adrelid='g1'::regclass;
+pg_get_expr
+ 4
+ lower(cc)
+SELECT 2
+# alter table g1 drop column cc cascade;
+ALTER TABLE
+# select * from g1;
+a|b
+ 10|20
+SELECT 1
+# alter table g1 add column e int generated always as (a+1) stored;
+ALTER TABLE
+# select * from g1;
+a|b|e
+ 10|20|11
+SELECT 1
+# alter table g1 add column f int generated always as (e+1) stored;
+ERROR 42P17 cannot use generated column "e" in column generation expression
+  detail: A generated column cannot reference another generated column.
+# insert into g1(a) values (null) returning *;
+a|b|e
+ NULL|NULL|NULL
+INSERT 0 1
+# drop table g1;
+DROP TABLE
+# create table g2(a int primary key, b int generated always as (a) stored references g2(a));
+CREATE TABLE
+# create table g3(a int references g2(a) on update cascade, b int generated always as (a) stored references g2(b) on update cascade);
+ERROR 42830 there is no unique constraint matching given keys for referenced table "g2"
+# create table g3(a int references g2(a) on update cascade, b int generated always as (a) stored references g2(a) on delete set null);
+ERROR 42601 
+# drop table g2;
+DROP TABLE
+
+-- Upserts, COPY, foreign keys and nulls.
+# create table u(id int primary key, a int, b int generated always as (a * 2 + coalesce(id, 0)) stored, c boolean generated always as (a > 5) stored);
+CREATE TABLE
+# insert into u(id, a) values (1, 1), (2, 6) on conflict (id) do nothing returning *;
+id|a|b|c
+ 1|1|3|f
+ 2|6|14|t
+INSERT 0 2
+# insert into u(id, a) values (1, 9), (3, 3) on conflict (id) do update set a = excluded.a + excluded.b returning *;
+id|a|b|c
+ 1|28|57|t
+ 3|3|9|f
+INSERT 0 2
+# insert into u(id, a) values (1, 9) on conflict (id) do update set b = 4;
+ERROR 428C9 column "b" can only be updated to DEFAULT
+  detail: Column "b" is a generated column.
+# insert into u(id, a) values (1, 9) on conflict (id) do update set b = default returning *;
+id|a|b|c
+ 1|28|57|t
+INSERT 0 1
+# insert into u values (4, 4, default, default) returning *;
+id|a|b|c
+ 4|4|12|f
+INSERT 0 1
+# insert into u default values;
+ERROR 23502 null value in column "id" of relation "u" violates not-null constraint
+  detail: Failing row contains (null, null, null, null).
+  schema: public
+  table: u
+  column: id
+# copy u from stdin (format csv);
+COPY 1
+# copy u(id, b) from stdin (format csv);
+ERROR 42P10 column "b" is a generated column
+  detail: Generated columns cannot be used in COPY.
+# copy (select * from u order by id) to stdout (format csv, header);
+copy out, 4 columns
+ > id,a,b,c\n
+ > 1,28,57,t\n
+ > 2,6,14,t\n
+ > 3,3,9,f\n
+ > 4,4,12,f\n
+ > 7,7,21,t\n
+COPY 5
+# copy (select b from u order by id) to stdout;
+copy out, 1 columns
+ > 57\n
+ > 14\n
+ > 9\n
+ > 12\n
+ > 21\n
+COPY 5
+# create unique index u_b on u(b);
+CREATE INDEX
+# insert into u(id, a) values (8, 10), (9, 9);
+INSERT 0 2
+# insert into u(id, a) values (10, 11), (21, 0) returning b;
+ERROR 23505 duplicate key value violates unique constraint "u_b"
+  detail: Key (b)=(21) already exists.
+  schema: public
+  table: u
+  constraint: u_b
+# insert into u(id, a) values (22, 5), (12, 10) returning b;
+ERROR 23505 duplicate key value violates unique constraint "u_b"
+  detail: Key (b)=(32) already exists.
+  schema: public
+  table: u
+  constraint: u_b
+# select id from u where b = 32;
+id
+SELECT 0
+# update u set a = a + 1 where c and id = 1 returning id, b, c;
+id|b|c
+ 1|59|t
+UPDATE 1
+# select column_name, is_generated, generation_expression from information_schema.columns where table_name = 'u' order by ordinal_position;
+column_name|is_generated|generation_expression
+ id|NEVER|NULL
+ a|NEVER|NULL
+ b|ALWAYS|((a * 2) + COALESCE(id, 0))
+ c|ALWAYS|(a > 5)
+SELECT 4
+# begin; alter table u drop column b; select * from u order by id limit 1; rollback;
+BEGIN
+ALTER TABLE
+id|a|c
+ 1|29|t
+SELECT 1
+ROLLBACK
+# create table parent(id int primary key); create table child(p int references parent on update cascade, twice int generated always as (p * 2) stored);
+CREATE TABLE
+CREATE TABLE
+# insert into parent values (1); insert into child values (1);
+INSERT 0 1
+INSERT 0 1
+# update parent set id = 4; select * from child;
+UPDATE 1
+p|twice
+ 4|8
+SELECT 1
+# create table n(a int, b int generated always as (a / 0) stored);
+CREATE TABLE
+# insert into n values (1);
+ERROR 22012 division by zero
+# insert into n values (null) returning *;
+a|b
+ NULL|NULL
+INSERT 0 1
+# create table v(a varchar(3), b varchar(3) generated always as (a || a) stored);
+CREATE TABLE
+# insert into v values ('ab');
+ERROR 22001 value too long for type character varying(3)
+# insert into v values ('a') returning *;
+a|b
+ a|aa
+INSERT 0 1

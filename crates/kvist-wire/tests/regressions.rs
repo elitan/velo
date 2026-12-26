@@ -869,3 +869,190 @@ async fn failed_commit_does_not_leak_pending_notify() {
     let notifies = msgs.iter().filter(|m| m.0 == b'A').count();
     assert_eq!(notifies, 0, "failed COMMIT leaked pending NOTIFY");
 }
+
+// ---- Pipelines, as PostgreSQL 18 runs them ----
+
+impl Raw {
+    /// Parse, bind and execute without a `Sync`.
+    async fn execute(&mut self, sql: &str) {
+        let parse = [b"\0", sql.as_bytes(), b"\0\0\0"].concat();
+        self.send(b'P', &parse).await;
+        self.send(b'B', b"\0\0\0\0\0\0\0\0").await;
+        self.send(b'E', b"\0\0\0\0\0").await;
+    }
+
+    async fn sync(&mut self) -> (Option<String>, u8) {
+        self.send(b'S', b"").await;
+        self.ready().await
+    }
+}
+
+/// A server with `t(id, v)`, which has the row (1, 1).
+async fn with_table() -> (Server, Raw) {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    let setup = "CREATE TABLE t (id INT PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1)";
+    assert_eq!(c.query(setup).await.0, None);
+    (srv, c)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_in_a_pipeline_commits_at_sync() {
+    for with_sync in [false, true] {
+        let (srv, mut c) = with_table().await;
+        c.execute("COPY t FROM STDIN").await;
+        c.send(b'H', b"").await;
+        c.until(b'G').await;
+        c.send(b'd', b"2\t2\n3\t3\n").await;
+        c.send(b'c', b"").await;
+        if with_sync {
+            assert_eq!(c.sync().await, (None, b'I'));
+            assert_eq!(count(&srv.store), "Int64(3)");
+            continue;
+        }
+        c.send(b'H', b"").await;
+        c.until(b'C').await;
+        // Nobody else sees the rows yet, and they are gone with the connection.
+        assert_eq!(count(&srv.store), "Int64(1)");
+        drop(c);
+        let mut other = Raw::connect(srv.port).await;
+        let blocked = "SET lock_timeout = '5s'; INSERT INTO t VALUES (2, 9)";
+        assert_eq!(other.query(blocked).await.0, None);
+        assert_eq!(count(&srv.store), "Int64(2)");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_in_a_pipeline_releases_locks_before_sync() {
+    let (srv, mut c) = with_table().await;
+    c.execute("UPDATE t SET v = 2 WHERE id = 1").await;
+    c.execute("SELECT 1 / 0").await;
+    c.send(b'H', b"").await;
+    c.until(b'E').await;
+    let mut other = Raw::connect(srv.port).await;
+    let update = "SET lock_timeout = '2s'; UPDATE t SET v = v + 10 WHERE id = 1";
+    assert_eq!(other.query(update).await, (None, b'I'));
+    assert_eq!(c.sync().await, (None, b'I'));
+    assert_eq!(values(&srv.store), "[[Int64(11)]]");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_an_error_everything_up_to_sync_is_skipped() {
+    let (srv, mut c) = with_table().await;
+    c.execute("SELECT 1 / 0").await;
+    c.send(b'Q', b"INSERT INTO t VALUES (2, 2)\0").await;
+    assert_eq!(c.sync().await, (Some("22012".into()), b'I'));
+    assert_eq!(count(&srv.store), "Int64(1)");
+    // There is only one answer: the next one is for this query.
+    assert_eq!(c.query("INSERT INTO t VALUES (3, 3)").await, (None, b'I'));
+    assert_eq!(count(&srv.store), "Int64(2)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transaction_statements_fail_in_an_implicit_transaction() {
+    let (srv, mut c) = with_table().await;
+    for (sql, code) in [
+        ("SAVEPOINT a", "25P01"),
+        ("ROLLBACK TO a", "25P01"),
+        ("BEGIN ISOLATION LEVEL SERIALIZABLE", "25001"),
+    ] {
+        c.execute("INSERT INTO t VALUES (2, 2)").await;
+        c.execute(sql).await;
+        c.execute("INSERT INTO t VALUES (3, 3)").await;
+        assert_eq!(c.sync().await, (Some(code.into()), b'I'), "{sql}");
+        let batch = format!("INSERT INTO t VALUES (2, 2); {sql}; INSERT INTO t VALUES (3, 3)");
+        assert_eq!(c.query(&batch).await, (Some(code.into()), b'I'), "{sql}");
+        assert_eq!(count(&srv.store), "Int64(1)", "{sql}");
+    }
+}
+
+// ---- COPY ----
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_copies_run_in_parts() {
+    const ROWS: usize = 40_000;
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    let setup = "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)";
+    assert_eq!(c.query(setup).await.0, None);
+    let filler = "a \"\"quoted\"\", ångström\r\n".repeat(4);
+    let mut data = String::from("id,v\n");
+    for i in 0..ROWS {
+        data.push_str(&format!("{i},\"{i} {filler}\"\n"));
+    }
+    c.send(b'Q', b"COPY t FROM STDIN (FORMAT csv, HEADER)\0")
+        .await;
+    c.until(b'G').await;
+    // The parts end anywhere, also inside of characters.
+    for part in data.as_bytes().chunks(10_007) {
+        c.send(b'd', part).await;
+    }
+    c.send(b'c', b"").await;
+    assert_eq!(c.ready().await, (None, b'I'));
+
+    c.send(b'Q', b"COPY t TO STDOUT (FORMAT csv, HEADER)\0")
+        .await;
+    let msgs = c.until(b'Z').await;
+    let lines = msgs.iter().filter(|m| m.0 == b'd').map(|m| &m.1[..]);
+    assert_eq!(lines.clone().count(), ROWS + 1);
+    assert!(lines.collect::<Vec<_>>().concat() == data.as_bytes());
+    let tag = msgs.iter().find(|m| m.0 == b'C').unwrap();
+    assert_eq!(tag.1, format!("COPY {ROWS}\0").as_bytes());
+
+    // An error late in the data takes back the parts that were written before.
+    assert_eq!(c.query("DELETE FROM t").await.0, None);
+    c.send(b'Q', b"COPY t FROM STDIN (FORMAT csv, HEADER)\0")
+        .await;
+    c.until(b'G').await;
+    for part in data.as_bytes().chunks(60_000) {
+        c.send(b'd', part).await;
+    }
+    c.send(b'd', b"nope,x\n").await;
+    c.send(b'c', b"").await;
+    assert_eq!(c.ready().await, (Some("22P02".into()), b'I'));
+    assert_eq!(count(&srv.store), "Int64(0)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_that_fails_early_skips_the_rest_of_its_data() {
+    let (srv, mut c) = with_table().await;
+    c.start_copy().await;
+    c.send(b'd', b"2\tx\n").await;
+    for _ in 0..50 {
+        c.send(b'd', &b"3\t3\n".repeat(20_000)).await;
+    }
+    c.send(b'c', b"").await;
+    assert_eq!(c.ready().await, (Some("22P02".into()), b'I'));
+    // The client gives up.
+    c.start_copy().await;
+    c.send(b'd', b"4\t4\n").await;
+    c.send(b'f', b"changed my mind\0").await;
+    assert_eq!(c.ready().await, (Some("57014".into()), b'I'));
+    assert_eq!(count(&srv.store), "Int64(1)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_out_sees_one_snapshot_and_can_be_cancelled() {
+    let srv = start().await;
+    let (mut c, key) = Raw::connect_with(srv.port, b"").await;
+    let setup = "CREATE TABLE t (id INT PRIMARY KEY, v TEXT);
+         INSERT INTO t SELECT i, repeat_me.x FROM generate_series(1, 20000) i,
+            (SELECT string_agg('0123456789', '') AS x FROM generate_series(1, 100)) repeat_me";
+    assert_eq!(c.query(setup).await.0, None);
+    // Far more than fits in the buffers, so the server waits for this client.
+    c.send(b'Q', b"COPY t TO STDOUT\0").await;
+    c.until(b'd').await;
+    let mut other = Raw::connect(srv.port).await;
+    let change = "UPDATE t SET v = 'new'; INSERT INTO t VALUES (0, 'new'), (30000, 'new')";
+    assert_eq!(other.query(change).await.0, None);
+    let msgs = c.until(b'Z').await;
+    let lines: Vec<_> = msgs.iter().filter(|m| m.0 == b'd').collect();
+    assert_eq!(lines.len(), 19_999);
+    assert!(lines.iter().all(|m| m.1.len() > 1000));
+
+    assert_eq!(c.query("UPDATE t SET v = v || (SELECT string_agg('0123456789', '') FROM generate_series(1, 100))").await.0, None);
+    c.send(b'Q', b"COPY t TO STDOUT\0").await;
+    c.until(b'd').await;
+    drop(send_untyped(srv.port, 80_877_102, &key).await);
+    assert_eq!(c.ready().await, (Some("57014".into()), b'I'));
+}

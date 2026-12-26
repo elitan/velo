@@ -82,7 +82,7 @@ impl TypeEnv<'_> {
                 if self.any_column(&|q, n| is(q, table) && n.eq_ignore_ascii_case(name)) {
                     Ok(())
                 } else if self.any_column(&|q, _| is(q, table)) {
-                    Err(SqlError::undefined_column(&format!("{table}.{name}")))
+                    Err(SqlError::undefined_column_in(table, name))
                 } else {
                     Err(SqlError::Pg {
                         code: "42P01",
@@ -383,7 +383,16 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "transaction_timestamp"
         | "pg_postmaster_start_time" => T::Timestamptz,
         "current_date" => T::Date,
-        "__kvist_regclass" | "__kvist_regnamespace" | "pg_current_xact_id" => T::Int8,
+        "__kvist_regclass"
+        | "__kvist_regnamespace"
+        | "pg_current_xact_id"
+        | "nextval"
+        | "currval"
+        | "lastval"
+        | "setval"
+        | "pg_sequence_last_value" => T::Int8,
+        "__kvist_enum_rank" => T::Int4,
+        "__kvist_enum_label" | "__kvist_regclass_text" | "pg_get_serial_sequence" => T::Text,
         "pg_partition_ancestors" => first?,
         "date_trunc" => match args.get(1).cloned().flatten()? {
             T::Date => T::Timestamptz,

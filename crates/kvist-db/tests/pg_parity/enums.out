@@ -1,0 +1,339 @@
+-- ALTER TYPE ... ADD VALUE, and the order of values
+# create type m as enum('a','b','c');
+CREATE TYPE
+# alter type m add value 'b';
+ERROR 42710 enum label "b" already exists
+# alter type m add value if not exists 'b';
+ALTER TYPE
+# alter type m add value 'z' before 'nope';
+ERROR 22023 "nope" is not an existing enum label
+# alter type m add value 'a2' after 'a';
+ALTER TYPE
+# alter type m add value 'a0' before 'a';
+ALTER TYPE
+# alter type nope add value 'x';
+ERROR 42704 type "nope" does not exist
+# alter type m add value '';
+ALTER TYPE
+# alter type m add value 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
+ERROR 42602 invalid enum label "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  detail: Labels must be 63 bytes or less.
+# select enumlabel from pg_enum e join pg_type t on t.oid=e.enumtypid where t.typname='m' order by enumsortorder;
+enumlabel
+ a0
+ a
+ a2
+ b
+ c
+ 
+SELECT 6
+# create table e1(id int, v m default 'a');
+CREATE TABLE
+# insert into e1 values (1,'c'),(2,'a0'),(3,'a2'),(4,default);
+INSERT 0 4
+# select * from e1 order by v, id;
+id|v
+ 2|a0
+ 4|a
+ 3|a2
+ 1|c
+SELECT 4
+# select * from e1 order by v desc, id;
+id|v
+ 1|c
+ 3|a2
+ 4|a
+ 2|a0
+SELECT 4
+# select min(v), max(v) from e1;
+min|max
+ a0|c
+SELECT 1
+# select * from e1 where v > 'a' order by id;
+id|v
+ 1|c
+ 3|a2
+SELECT 2
+# insert into e1 values (5,'bad');
+ERROR 22P02 invalid input value for enum m: "bad"
+# select * from e1 where v = 'bad';
+ERROR 22P02 invalid input value for enum m: "bad"
+# create table e2(v m default 'bad');
+ERROR 22P02 invalid input value for enum m: "bad"
+# drop type m;
+ERROR 2BP01 cannot drop type m because other objects depend on it
+  detail: column v of table e1 depends on type m
+  hint: Use DROP ... CASCADE to drop the dependent objects too.
+# alter type m rename value 'a' to 'aa';
+ALTER TYPE
+# alter type m rename value 'nope' to 'aa2';
+ERROR 22023 "nope" is not an existing enum label
+# alter type m rename value 'b' to 'aa';
+ERROR 42710 enum label "aa" already exists
+# select * from e1 order by id;
+id|v
+ 1|c
+ 2|a0
+ 3|a2
+ 4|aa
+SELECT 4
+# drop type m cascade;
+DROP TYPE
+# select * from e1 order by id;
+id
+ 1
+ 2
+ 3
+ 4
+SELECT 4
+# drop table e1;
+DROP TABLE
+
+# create type mood as enum ('sad','ok','happy');
+CREATE TYPE
+# create table p(id int primary key, m mood, n int);
+CREATE TABLE
+# insert into p values (1,'happy',1),(2,'sad',2),(3,'ok',3),(4,null,4),(5,'sad',5);
+INSERT 0 5
+# alter type mood add value 'angry' before 'ok';
+ALTER TYPE
+# insert into p values (6,'angry',6);
+INSERT 0 1
+# select * from p order by m, id;
+id|m|n
+ 2|sad|2
+ 5|sad|5
+ 6|angry|6
+ 3|ok|3
+ 1|happy|1
+ 4|NULL|4
+SELECT 6
+# select * from p order by m desc, id;
+id|m|n
+ 4|NULL|4
+ 1|happy|1
+ 3|ok|3
+ 6|angry|6
+ 2|sad|2
+ 5|sad|5
+SELECT 6
+# select * from p order by 2, 1 limit 3;
+id|m|n
+ 2|sad|2
+ 5|sad|5
+ 6|angry|6
+SELECT 3
+# select m from p order by m nulls first limit 2;
+m
+ NULL
+ sad
+SELECT 2
+# select distinct m from p order by m;
+m
+ sad
+ angry
+ ok
+ happy
+ NULL
+SELECT 5
+# select distinct on (m) m, id from p order by m, id desc;
+m|id
+ sad|5
+ angry|6
+ ok|3
+ happy|1
+ NULL|4
+SELECT 5
+# select m as x from p order by x;
+x
+ sad
+ sad
+ angry
+ ok
+ happy
+ NULL
+SELECT 6
+# select min(m), max(m) from p;
+min|max
+ sad|happy
+SELECT 1
+# select min(m) a from p having min(m) < 'ok';
+a
+ sad
+SELECT 1
+# select n % 2, min(m), max(m) from p group by 1 order by 1;
+?column?|min|max
+ 0|sad|angry
+ 1|sad|happy
+SELECT 2
+# select m, count(*) from p group by m order by m;
+m|count
+ sad|2
+ angry|1
+ ok|1
+ happy|1
+ NULL|1
+SELECT 5
+# select id from p where m > 'sad' order by id;
+id
+ 1
+ 3
+ 6
+SELECT 3
+# select id from p where m >= $$ok$$ order by id;
+id
+ 1
+ 3
+SELECT 2
+# select id from p where m between 'angry' and 'ok' order by id;
+id
+ 3
+ 6
+SELECT 2
+# select id from p where m = 'bad';
+ERROR 22P02 invalid input value for enum mood: "bad"
+# select id from p where m in ('bad');
+ERROR 22P02 invalid input value for enum mood: "bad"
+# select id from p where m < 'bad';
+ERROR 22P02 invalid input value for enum mood: "bad"
+# select id from p where m in ('ok','sad') order by id;
+id
+ 2
+ 3
+ 5
+SELECT 3
+# select array_agg(m order by m) from p;
+array_agg
+ {sad,sad,angry,ok,happy,NULL}
+SELECT 1
+# select id, row_number() over (order by m, id) from p order by id;
+id|row_number
+ 1|5
+ 2|1
+ 3|4
+ 4|6
+ 5|2
+ 6|3
+SELECT 6
+# select * from (select m, id from p) s order by m, id;
+m|id
+ sad|2
+ sad|5
+ angry|6
+ ok|3
+ happy|1
+ NULL|4
+SELECT 6
+# select s.m from (select m, id from p) s where s.m > 'sad' order by 1;
+m
+ angry
+ ok
+ happy
+SELECT 3
+# create view v as select m, id from p;
+CREATE VIEW
+# select * from v order by m, id;
+m|id
+ sad|2
+ sad|5
+ angry|6
+ ok|3
+ happy|1
+ NULL|4
+SELECT 6
+# select a.id, b.id from p a join p b on a.m < b.m order by a.m, b.m, a.id, b.id;
+id|id
+ 2|6
+ 5|6
+ 2|3
+ 5|3
+ 2|1
+ 5|1
+ 6|3
+ 6|1
+ 3|1
+SELECT 9
+# update p set n = 100 where m > 'ok' returning id;
+id
+ 1
+UPDATE 1
+# delete from p where m < 'angry' returning id;
+id
+ 2
+ 5
+DELETE 2
+# delete from p where m = 'nope';
+ERROR 22P02 invalid input value for enum mood: "nope"
+# select m from p union select m from p order by m;
+m
+ angry
+ ok
+ happy
+ NULL
+SELECT 4
+# select m from p union all select 'sad' order by 1;
+m
+ sad
+ angry
+ ok
+ happy
+ NULL
+SELECT 5
+# with c as (select m from p) select m from c order by m;
+m
+ angry
+ ok
+ happy
+ NULL
+SELECT 4
+# select id from p where m::text > 'ok' order by m::text;
+id
+SELECT 0
+# select max(id) from p where m <> 'ok';
+max
+ 6
+SELECT 1
+# select case when m > 'angry' then 'hi' else 'lo' end from p order by id;
+case
+ hi
+ hi
+ lo
+ lo
+SELECT 4
+# begin; alter type mood add value 'new'; rollback; alter type mood add value 'new';
+BEGIN
+ALTER TYPE
+ROLLBACK
+ALTER TYPE
+# create schema app; create type app.level as enum ('low', 'high'); alter type app.level add value if not exists 'mid' after 'low';
+CREATE SCHEMA
+CREATE TYPE
+ALTER TYPE
+# create table app.t(l app.level not null default 'mid', id serial); insert into app.t(l) values ('high'), (default), ('low');
+CREATE TABLE
+INSERT 0 3
+# select l, id from app.t order by l; insert into app.t values ('none');
+l|id
+ low|3
+ mid|2
+ high|1
+SELECT 3
+ERROR 22P02 invalid input value for enum app.level: "none"
+# select id from app.t where l between 'low' and 'mid' order by l desc;
+id
+ 2
+ 3
+SELECT 2
+# copy app.t(l) from stdin;
+ERROR 22P02 invalid input value for enum app.level: "bad"
+  context: COPY t, line 2, column l: "bad"
+# create type shade as enum ('dark', 'light');
+CREATE TYPE
+# create table shades (a shade, b text, c int);
+CREATE TABLE
+# select attname, attcollation = 0 as none from pg_attribute where attrelid = 'shades'::regclass and attnum > 0 order by attnum;
+attname|none
+ a|t
+ b|f
+ c|t
+SELECT 3

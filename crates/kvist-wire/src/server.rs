@@ -10,12 +10,14 @@ use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
 use kvist_sql::ast::{
-    BinaryOp, ColumnDef, CteBody, Expr, InsertSource, InsertStmt, Query, SelectItem, SetExpr,
-    Statement, TableFactor, UpdateStmt,
+    BinaryOp, ColumnDef, CopyHeader, CteBody, Expr, InsertSource, InsertStmt, Query, SelectItem,
+    SetExpr, Statement, TableFactor, UpdateStmt,
 };
 use kvist_sql::catalog::{
-    PREFIX_CAT_ENUM, PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW, encode_row_key_i64_stack,
+    PREFIX_CAT_ENUM, PREFIX_CAT_SEQUENCE, PREFIX_CAT_TABLE, PREFIX_CAT_VIEW, PREFIX_ROW,
+    encode_row_key_i64_stack,
 };
+use kvist_sql::copy::write_record;
 use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single};
 use kvist_sql::{
     ChannelAction, ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate, QueryResult,
@@ -50,11 +52,10 @@ const MAX_LOGIN_MESSAGE_LEN: usize = 64 * 1024;
 const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 /// How much either side of a connection within the process can send before the other one reads it.
 const LOCAL_BUFFER_BYTES: usize = 64 * 1024;
-/// Flush `COPY ... FROM STDIN` lines in 2 MiB chunks, cap single-line length at 16 MiB, and
+/// Flush `COPY ... FROM STDIN` lines in 2 MiB chunks, and
 /// enforce a default 256 MiB total staged limit (overridable via `KVIST_MAX_COPY_BYTES`) so
 /// one client cannot exhaust process memory across projects.
 const COPY_CHUNK_BYTES: usize = 2 * 1024 * 1024;
-const MAX_COPY_LINE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_COPY_BYTES: usize = 256 * 1024 * 1024;
 
 fn max_copy_bytes() -> usize {
@@ -259,7 +260,10 @@ fn extract_changed_tables_and_ddl(store: &KvistStore, ev: &CommitEvent) -> (Vec<
             if !name.is_empty() {
                 table_names.insert(name);
             }
-        } else if inner.starts_with(PREFIX_CAT_VIEW) || inner.starts_with(PREFIX_CAT_ENUM) {
+        } else if inner.starts_with(PREFIX_CAT_VIEW)
+            || inner.starts_with(PREFIX_CAT_ENUM)
+            || inner.starts_with(PREFIX_CAT_SEQUENCE)
+        {
             ddl = true;
         }
     }
@@ -1208,6 +1212,7 @@ fn is_plain_table(schema: &TableSchema) -> bool {
         && schema.unique_constraints.is_empty()
         && schema.foreign_keys.is_empty()
         && schema.check_constraints.is_empty()
+        && !schema.has_row_rules()
 }
 
 fn compile_pk_update(session: &Session, upd: &UpdateStmt) -> Option<PkUpdatePlan> {
@@ -1999,6 +2004,13 @@ fn ends_or_needs_no_transaction(stmt: &Statement) -> bool {
     )
 }
 
+fn is_copy(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::CopyFromStdin { .. } | Statement::CopyToStdout { .. }
+    )
+}
+
 /// Does it send rows after it has changed something?
 fn returns_written_rows(stmt: &Statement) -> bool {
     match stmt {
@@ -2267,7 +2279,7 @@ impl Connection {
             self.session.fail_transaction();
         }
         self.session.take_channel_actions();
-        write_error_response(&mut self.link.out, e.sqlstate(), &e.to_string());
+        write_sql_error(&mut self.link.out, e);
     }
 
     /// Portals do not outlive their transaction.
@@ -2378,14 +2390,15 @@ impl Connection {
             self.check_revoked()?;
             let query = queries.get(i);
             let running = self.link.tracker.begin(query, &self.session);
-            let is_copy = matches!(stmt, Statement::CopyFromStdin { .. });
+            let is_copy = is_copy(stmt);
+            let is_upload = matches!(stmt, Statement::CopyFromStdin { .. });
             // Statements that came before it without a Sync still wait for theirs.
-            let commits = several || is_copy && self.session.tx_status_byte() == b'I';
+            let commits = several || is_upload && self.session.tx_status_byte() == b'I';
             if several && !ends_or_needs_no_transaction(stmt) {
                 self.session.begin_implicit()?;
             }
             let res = match is_copy {
-                true => self.copy_in(stmt).await.map(Cow::from),
+                true => self.copy(stmt).await.map(Cow::from),
                 false => self.run_simple(stmt).await,
             };
             let tag = self.finish(running, query, stmt, res, |tag| Affected::from_tag(tag))?;
@@ -2687,9 +2700,9 @@ impl Connection {
             self.check_revoked()?;
             return Ok(done);
         }
-        if let Statement::CopyFromStdin { .. } = &ps.stmt {
+        if is_copy(&ps.stmt) {
             portal.run = Run::Done(None);
-            let tag = self.copy_in(&ps.stmt).await?;
+            let tag = self.copy(&ps.stmt).await?;
             self.link.write_tag(&tag);
             return Ok(Affected::from_tag(&tag));
         }
@@ -2723,40 +2736,71 @@ impl Connection {
         Ok(done)
     }
 
-    /// `COPY ... FROM STDIN`. Returns the tag. The rows are written in parts, to keep little of a
-    /// large upload in memory, so someone has to commit afterwards.
+    /// `COPY`. Returns the tag.
+    async fn copy(&mut self, stmt: &Statement) -> Result<String, Stop> {
+        match stmt {
+            Statement::CopyToStdout { .. } => self.copy_out(stmt).await,
+            _ => self.copy_in(stmt).await,
+        }
+    }
+
+    /// `COPY ... TO STDOUT`. Rows are read and sent in parts.
+    async fn copy_out(&mut self, stmt: &Statement) -> Result<String, Stop> {
+        let session = &mut self.session;
+        let mut copy = run_sync(|| session.begin_copy_out(stmt))?;
+        check_columns(&copy.columns)?;
+        // It can be cancelled until the last row is sent.
+        let running = self.session.wait_for_client()?;
+        self.check_revoked()?;
+        write_copy_out_response(&mut self.link.out, copy.columns.len());
+        let mut line = Vec::new();
+        if copy.format.header != CopyHeader::None {
+            let names = (copy.columns.iter()).map(|c| Some(Cow::Borrowed(c.name.as_bytes())));
+            write_record(&mut line, &copy.format, names, |_| false);
+            write_copy_data(&mut self.link.out, &line);
+        }
+        let forced: Vec<bool> = (copy.columns.iter())
+            .map(|c| (copy.format.csv.as_ref()).is_some_and(|f| f.force_quote.includes(&c.name)))
+            .collect();
+        let mut sent = 0;
+        while let Some(rows) = {
+            let session = &self.session;
+            run_sync(|| session.copy_out_rows(&mut copy))?
+        } {
+            for row in rows {
+                let fields = (row.iter().zip(&copy.columns)).map(|(v, c)| match v {
+                    Value::Text(s) => Some(Cow::Borrowed(s.as_bytes())),
+                    v => encode_field(v, &c.data_type, 0).map(Cow::Owned),
+                });
+                line.clear();
+                write_record(&mut line, &copy.format, fields, |i| forced[i]);
+                write_copy_data(&mut self.link.out, &line);
+                sent += 1;
+                if self.link.out.len() > MAX_BUFFERED_ANSWERS {
+                    self.link.flush().await?;
+                    running.check()?;
+                }
+            }
+            running.check()?;
+            self.check_revoked()?;
+        }
+        write_copy_done(&mut self.link.out);
+        Ok(format!("COPY {sent}"))
+    }
+
+    /// `COPY ... FROM STDIN`. The rows are written in parts, to keep little of a large upload in
+    /// memory, so someone has to commit afterwards.
     async fn copy_in(&mut self, stmt: &Statement) -> Result<String, Stop> {
-        let Statement::CopyFromStdin {
-            schema,
-            table,
-            columns,
-            delimiter,
-        } = stmt
-        else {
-            return Err(SqlError::internal("not a COPY statement").into());
-        };
-        self.session.check_not_aborted()?;
-        let found = (self
-            .session
-            .resolve_table_cached(schema.as_deref(), table)?)
-        .ok_or_else(|| SqlError::undefined_table(table))?;
-        let ncols = columns.as_ref().map_or(found.columns.len(), Vec::len);
+        let mut copy = self.session.begin_copy_in(stmt)?;
         // Kept to the end, so that no cancel gets lost between two parts.
         let upload = self.session.wait_for_client()?;
         self.session.begin_implicit()?;
-        write_copy_in_response(&mut self.link.out, ncols);
+        write_copy_in_response(&mut self.link.out, copy.column_count());
         self.link.flush().await?;
 
-        let too_large = |message: String| {
-            Stop::Sql(SqlError::Pg {
-                code: "54000",
-                message,
-            })
-        };
         let mut look = tokio::time::interval(COPY_CHECK_EVERY);
         let max_bytes = max_copy_bytes();
-        let (mut data, mut received, mut copied) = (Vec::new(), 0, 0);
-        let (mut at_end, mut ignore_rest) = (false, false);
+        let (mut received, mut copied, mut at_end) = (0, 0, false);
         while !at_end {
             let (kind, body) = tokio::select! {
                 biased;
@@ -2771,20 +2815,20 @@ impl Connection {
                 b'd' => {
                     received += body.len();
                     if received > max_bytes {
-                        return Err(too_large(format!(
-                            "COPY from stdin payload exceeds maximum size of {max_bytes} bytes \
-                             (set KVIST_MAX_COPY_BYTES to raise)"
-                        )));
+                        return Err(Stop::Sql(SqlError::Pg {
+                            code: "54000",
+                            message: format!(
+                                "COPY from stdin payload exceeds maximum size of {max_bytes} \
+                                 bytes (set KVIST_MAX_COPY_BYTES to raise)"
+                            ),
+                        }));
                     }
-                    if ignore_rest {
-                        continue;
-                    }
-                    data.extend_from_slice(&self.link.read_buf[body]);
-                    if data.len() < COPY_CHUNK_BYTES {
-                        continue;
-                    }
+                    copy.push(&self.link.read_buf[body]);
                 }
-                b'c' => at_end = true,
+                b'c' => {
+                    copy.finish();
+                    at_end = true;
+                }
                 b'f' => {
                     let mut msg = Fields {
                         buf: &self.link.read_buf[body],
@@ -2805,27 +2849,9 @@ impl Connection {
                     return Err(Stop::Fatal("08P01", message.into()));
                 }
             }
-            let whole_lines = match data.iter().rposition(|&b| b == b'\n') {
-                _ if at_end => data.len(),
-                Some(newline) => newline + 1,
-                None if data.len() > MAX_COPY_LINE_BYTES => {
-                    return Err(too_large(format!(
-                        "COPY from stdin line exceeds maximum length of {MAX_COPY_LINE_BYTES} bytes"
-                    )));
-                }
-                None => continue,
-            };
-            let text = utf8(&data[..whole_lines])?;
-            let session = &mut self.session;
-            copied += run_sync(|| {
-                let (schema, columns) = (schema.as_deref(), columns.as_deref());
-                session.exec_copy_from_text_in_schema(schema, table, columns, *delimiter, text)
-            })?;
-            // The old end marker, which `copy_from_text` stops at.
-            ignore_rest |= text.lines().any(|line| line == "\\.");
-            data.drain(..whole_lines);
-            if ignore_rest {
-                data.clear();
+            if at_end || copy.ready_bytes().is_none_or(|n| n >= COPY_CHUNK_BYTES) {
+                let session = &mut self.session;
+                copied += run_sync(|| session.copy_rows(&mut copy))?;
             }
         }
         upload.check()?;

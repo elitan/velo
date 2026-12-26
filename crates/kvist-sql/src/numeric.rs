@@ -903,9 +903,16 @@ impl PgNumeric {
             if !rounded.is_zero() {
                 let int_digits = rounded.integer_digit_count();
                 if int_digits > max_int_digits {
-                    return Err(SqlError::numeric_overflow(format!(
-                        "numeric field overflow: A field with precision {p}, scale {s} must round to an absolute value less than 10^{max_int_digits}"
-                    )));
+                    let limit = match max_int_digits {
+                        0 => "1".into(),
+                        n => format!("10^{n}"),
+                    };
+                    let detail = format!(
+                        "A field with precision {p}, scale {s} must round to an absolute value \
+                         less than {limit}."
+                    );
+                    let e = SqlError::numeric_overflow("numeric field overflow".to_string());
+                    return Err(e.with_detail(detail));
                 }
             }
         }

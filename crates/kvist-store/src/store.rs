@@ -191,8 +191,48 @@ pub fn strip_database_prefix(key: &[u8]) -> &[u8] {
 /// Key prefix of persisted sequence counters.
 pub const SEQUENCE_KEY_PREFIX: &[u8] = b"\x01cat/seq/";
 
-/// In-memory sequence positions per branch.
-type SequenceMap = HashMap<String, HashMap<Vec<u8>, u64>>;
+/// Where a SQL sequence is. Later states have a larger `version`, so that commits which land out
+/// of order never move the persisted state back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SequenceState {
+    pub version: u64,
+    pub last: i64,
+    /// If not, `last` is the next value to hand out.
+    pub is_called: bool,
+}
+
+impl SequenceState {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(17);
+        out.extend(self.version.to_le_bytes());
+        out.extend(self.last.to_le_bytes());
+        out.push(u8::from(self.is_called));
+        out
+    }
+
+    /// Older versions only stored the next value, as a `u64`.
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if let Ok(next) = raw.try_into().map(u64::from_le_bytes) {
+            return Some(Self {
+                version: 0,
+                last: i64::try_from(next).unwrap_or(i64::MAX),
+                is_called: false,
+            });
+        }
+        Some(Self {
+            version: u64::from_le_bytes(*raw.first_chunk()?),
+            last: i64::from_le_bytes(*raw.get(8..)?.first_chunk()?),
+            is_called: *raw.get(16)? != 0,
+        })
+    }
+}
+
+fn newest(a: Option<SequenceState>, b: Option<SequenceState>) -> Option<SequenceState> {
+    [a, b].into_iter().flatten().max_by_key(|s| s.version)
+}
+
+/// States of sequences per branch, with the changes of transactions that are still open.
+type SequenceMap = HashMap<String, HashMap<Vec<u8>, SequenceState>>;
 /// Rich callback invoked after the WAL `fsync` barrier completes with full `CommitEvent` metadata.
 pub type CommitEventListener = Arc<dyn Fn(&CommitEvent) + Send + Sync>;
 
@@ -252,6 +292,8 @@ struct StoreShared {
     commit_listeners: RwLock<Vec<CommitListener>>,
     /// Next value handed out per `(branch, sequence key)`; the persisted value is only a floor.
     sequences: Mutex<SequenceMap>,
+    /// Next values by branch and key.
+    counters: Mutex<HashMap<(String, Vec<u8>), u64>>,
     /// Set once by the first failed checkpoint or unsynced write. Memory and disk may then differ,
     /// so every later write is refused until the database is reopened and recovered.
     poisoned: OnceLock<String>,
@@ -1399,6 +1441,7 @@ impl KvistStore {
             implicit_rowid_seq: AtomicU64::new(0),
             commit_listeners: RwLock::new(Vec::new()),
             sequences: Mutex::default(),
+            counters: Mutex::default(),
             poisoned: OnceLock::new(),
             _dir_lock: dir_lock,
             commit_event_listeners: RwLock::new(Vec::new()),
@@ -1776,29 +1819,48 @@ impl KvistStore {
             .fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Take the next value of a sequence, never below `floor` (its persisted position).
+    /// Take the next value of a counter, never below `floor` (its persisted position).
     /// Values are unique across all sessions on `branch`, committed or not.
-    pub fn sequence_next(&self, branch: &str, key: &[u8], floor: u64) -> u64 {
-        let mut map = self.shared.sequences.lock();
+    pub fn counter_next(&self, branch: &str, key: &[u8], floor: u64) -> u64 {
+        let mut map = self.shared.counters.lock();
         let next = map
-            .entry(branch.to_string())
-            .or_default()
-            .entry(key.to_vec())
+            .entry((branch.to_string(), key.to_vec()))
             .or_insert(floor);
         let v = (*next).max(floor);
         *next = v + 1;
         v
     }
 
-    /// Make sure later `sequence_next` calls return at least `min_next`.
-    pub fn sequence_advance(&self, branch: &str, key: &[u8], min_next: u64) {
+    /// Change the state of a SQL sequence for all sessions on `branch` at once, whatever becomes
+    /// of their transactions. `initial` is used if it has none yet. The caller has to persist the
+    /// new state with its next commit. If `f` fails, nothing changes.
+    pub fn update_sequence<R, E: From<StoreError>>(
+        &self,
+        branch: &str,
+        key: &[u8],
+        initial: SequenceState,
+        f: impl FnOnce(&mut SequenceState) -> std::result::Result<R, E>,
+    ) -> std::result::Result<R, E> {
+        let stored = self.get(branch, key)?;
+        let stored = stored.and_then(|raw| SequenceState::decode(&raw));
         let mut map = self.shared.sequences.lock();
-        let next = map
-            .entry(branch.to_string())
-            .or_default()
-            .entry(key.to_vec())
-            .or_insert(min_next);
-        *next = (*next).max(min_next);
+        let states = map.entry(branch.to_string()).or_default();
+        let mut state = newest(states.get(key).copied(), stored).unwrap_or(initial);
+        let result = f(&mut state)?;
+        state.version += 1;
+        states.insert(key.to_vec(), state);
+        Ok(result)
+    }
+
+    /// The state of a SQL sequence, unless it still has its initial one.
+    pub fn sequence_state(&self, branch: &str, key: &[u8]) -> Result<Option<SequenceState>> {
+        let stored = self.get(branch, key)?;
+        let map = self.shared.sequences.lock();
+        let current = map.get(branch).and_then(|states| states.get(key).copied());
+        Ok(newest(
+            current,
+            stored.and_then(|raw| SequenceState::decode(&raw)),
+        ))
     }
 
     /// Identifies a session to `lock_row` and `advisory_lock`.

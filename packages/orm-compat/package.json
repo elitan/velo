@@ -13,7 +13,8 @@
     "@prisma/driver-adapter-utils": "^7.10.1",
     "drizzle-orm": "^0.45.4",
     "kysely": "^0.28.2",
-    "pg": "^8.16.0"
+    "pg": "^8.16.0",
+    "postgres": "^3.4.7"
   },
   "devDependencies": {
     "@types/bun": "^1.2.0",

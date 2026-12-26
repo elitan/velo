@@ -1,8 +1,11 @@
-use kvist_store::{ReadSnapshot, WriteBatch, next_prefix};
+use std::collections::BTreeSet;
+
+use kvist_store::{ReadSnapshot, SequenceState, WriteBatch, next_prefix};
 use serde::{Deserialize, Serialize};
 
 use crate::ast::{ColumnDef, Expr, ForeignKeyAction, IndexMethod, Query, TableConstraint, UnaryOp};
 use crate::error::{SqlError, SqlResult};
+use crate::executor::for_each_child;
 use crate::multimodal::VectorMetric;
 use crate::types::{DataType, Value, encode_sort_key, sort_key_value_len};
 
@@ -12,6 +15,8 @@ pub const PREFIX_CAT_ENUM: &[u8] = b"\x01cat/enum/";
 pub const PREFIX_CAT_SCHEMA: &[u8] = b"\x01cat/schema/";
 pub const PREFIX_CAT_DB: &[u8] = b"\x01cat/db/";
 pub const PREFIX_CAT_META: &[u8] = b"\x01cat/meta/";
+pub const PREFIX_CAT_SEQUENCE: &[u8] = b"\x01cat/sequence/";
+/// States of sequences, which change without any regard for transactions.
 pub const PREFIX_CAT_SEQ: &[u8] = kvist_store::SEQUENCE_KEY_PREFIX;
 pub const PREFIX_ROW: u8 = 0x02;
 pub const PREFIX_IDX: u8 = 0x03;
@@ -156,6 +161,142 @@ pub struct EnumSchema {
     pub variants: Vec<String>,
 }
 
+/// A sequence. Its position is not part of this, as that is not subject to transactions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SequenceSchema {
+    /// Shares its numbers with tables and indexes.
+    pub id: u32,
+    pub schema: String,
+    pub name: String,
+    /// `Int2`, `Int4` or `Int8`.
+    pub data_type: DataType,
+    pub start: i64,
+    pub increment: i64,
+    pub min_value: i64,
+    pub max_value: i64,
+    pub cycle: bool,
+    pub cache: i64,
+    /// Table and column that this is dropped with.
+    #[serde(default)]
+    pub owner: Option<(u32, String)>,
+    /// Tells the key of its state. `RESTART` takes a new one, so that it can be rolled back.
+    pub state_id: u32,
+    /// The first value of that state.
+    pub first: i64,
+    /// Whether `first` was handed out before.
+    #[serde(default)]
+    pub first_is_called: bool,
+    /// The column that a sequence without a catalog entry of its own belongs to. Tables made
+    /// before there were sequences count this way.
+    #[serde(skip)]
+    pub implicit: Option<usize>,
+}
+
+impl SequenceSchema {
+    pub fn catalog_key(&self) -> Vec<u8> {
+        sequence_catalog_key(&self.schema, &self.name)
+    }
+
+    pub fn state_key(&self) -> Vec<u8> {
+        match self.implicit {
+            Some(column) => seq_key(self.state_id, column as u32),
+            None => seq_key(self.state_id, 0),
+        }
+    }
+
+    pub fn initial_state(&self) -> SequenceState {
+        SequenceState {
+            version: 0,
+            last: self.first,
+            is_called: self.first_is_called,
+        }
+    }
+
+    /// The name with its schema, quoted where necessary.
+    pub fn qualified_name(&self) -> String {
+        let quote = crate::eval::pg_quote_ident;
+        format!("{}.{}", quote(&self.schema), quote(&self.name))
+    }
+
+    /// Smallest and largest value of a type.
+    pub fn bounds_of(data_type: &DataType) -> (i64, i64) {
+        match data_type {
+            DataType::Int2 => (i16::MIN.into(), i16::MAX.into()),
+            DataType::Int4 => (i32::MIN.into(), i32::MAX.into()),
+            _ => (i64::MIN, i64::MAX),
+        }
+    }
+
+    /// The one of a `SERIAL` column made before there were sequences.
+    pub(crate) fn implicit(table: &TableSchema, column: usize) -> Self {
+        let col = &table.columns[column];
+        Self {
+            // Above all others.
+            id: 0x4000_0000 + table.id * 0x100 + column as u32,
+            schema: table.schema.clone(),
+            name: format!("{}_{}_seq", table.name, col.name),
+            data_type: col.data_type.clone(),
+            start: 1,
+            increment: 1,
+            min_value: 1,
+            max_value: Self::bounds_of(&col.data_type).1,
+            cycle: false,
+            cache: 1,
+            owner: Some((table.id, col.name.clone())),
+            state_id: table.id,
+            first: 1,
+            first_is_called: false,
+            implicit: Some(column),
+        }
+    }
+}
+
+pub fn sequence_catalog_key(schema: &str, name: &str) -> Vec<u8> {
+    let mut k = PREFIX_CAT_SEQUENCE.to_vec();
+    k.extend_from_slice(schema.to_ascii_lowercase().as_bytes());
+    k.push(b'.');
+    k.extend_from_slice(name.to_ascii_lowercase().as_bytes());
+    k
+}
+
+fn implicit_sequences(table: &TableSchema) -> impl Iterator<Item = SequenceSchema> + '_ {
+    (table.columns.iter().enumerate())
+        .filter(|(_, c)| c.auto_increment)
+        .map(|(i, _)| SequenceSchema::implicit(table, i))
+}
+
+pub fn load_sequence<V: KvView + ?Sized>(
+    view: &V,
+    schema: &str,
+    name: &str,
+) -> SqlResult<Option<SequenceSchema>> {
+    if let Some(raw) = view.kv_get(&sequence_catalog_key(schema, name))? {
+        let found = serde_json::from_slice(&raw).map_err(|e| SqlError::internal(e.to_string()))?;
+        return Ok(Some(found));
+    }
+    if !name.to_ascii_lowercase().ends_with("_seq") {
+        return Ok(None);
+    }
+    let tables = list_tables(view)?;
+    let mut found = (tables
+        .iter()
+        .filter(|t| t.schema.eq_ignore_ascii_case(schema)))
+    .flat_map(implicit_sequences)
+    .filter(|s| s.name.eq_ignore_ascii_case(name));
+    Ok(found.next())
+}
+
+/// All sequences by schema and name.
+pub fn list_sequences<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<SequenceSchema>> {
+    let mut all = (view.kv_scan_prefix(PREFIX_CAT_SEQUENCE)?.iter())
+        .map(|(_, raw)| serde_json::from_slice(raw))
+        .collect::<Result<Vec<SequenceSchema>, _>>()
+        .map_err(|e| SqlError::internal(e.to_string()))?;
+    all.extend(list_tables(view)?.iter().flat_map(implicit_sequences));
+    all.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+    Ok(all)
+}
+
 impl ForeignKeyConstraint {
     pub fn references(&self, t: &TableSchema) -> bool {
         t.is_named(&self.ref_schema, &self.ref_table)
@@ -169,6 +310,11 @@ impl TableSchema {
         idx.method == IndexMethod::Gin
             && (idx.text_expression
                 || first.is_some_and(|&c| self.columns[c].data_type == DataType::TsVector))
+    }
+
+    /// Do values of some columns have to be checked or computed, besides their constraints?
+    pub fn has_row_rules(&self) -> bool {
+        (self.columns.iter()).any(|c| c.generated_expr.is_some() || c.type_display.is_some())
     }
 
     pub fn col_index(&self, name: &str) -> Option<usize> {
@@ -218,7 +364,7 @@ impl TableSchema {
             } = &tc
             {
                 pk_name.clone_from(cname);
-                primary_key = column_positions(&columns, cols)?;
+                primary_key = column_positions(&columns, cols, undefined_key_column)?;
                 for &idx in &primary_key {
                     columns[idx].nullable = false;
                     columns[idx].primary_key = true;
@@ -326,15 +472,28 @@ impl TableSchema {
     }
 }
 
-pub(crate) fn column_positions(columns: &[ColumnDef], names: &[String]) -> SqlResult<Vec<usize>> {
+/// `missing` is the error for a name that is none of `columns`.
+pub(crate) fn column_positions(
+    columns: &[ColumnDef],
+    names: &[String],
+    missing: impl Fn(&str) -> SqlError,
+) -> SqlResult<Vec<usize>> {
     names
         .iter()
         .map(|n| {
             (columns.iter())
                 .position(|c| c.name.eq_ignore_ascii_case(n))
-                .ok_or_else(|| SqlError::undefined_column(n))
+                .ok_or_else(|| missing(n))
         })
         .collect()
+}
+
+/// For a key made of a column that does not exist.
+pub(crate) fn undefined_key_column(name: &str) -> SqlError {
+    SqlError::Pg {
+        code: "42703",
+        message: format!("column \"{name}\" named in key does not exist"),
+    }
 }
 
 pub(crate) fn has_index(indexes: &[IndexSchema], name: &str) -> bool {
@@ -435,7 +594,8 @@ impl NewConstraints {
                 columns: cols,
             } => {
                 let name = self.name(name, &format!("{}_key", cols.join("_")))?;
-                self.unique.push((name, column_positions(columns, &cols)?));
+                let positions = column_positions(columns, &cols, undefined_key_column)?;
+                self.unique.push((name, positions));
             }
             TableConstraint::ForeignKey {
                 name,
@@ -449,7 +609,12 @@ impl NewConstraints {
                 let name = self.name(name, &format!("{}_fkey", cols.join("_")))?;
                 self.foreign_keys.push(ForeignKeyConstraint {
                     name: Some(name),
-                    columns: column_positions(columns, &cols)?,
+                    columns: column_positions(columns, &cols, |name| SqlError::Pg {
+                        code: "42703",
+                        message: format!(
+                            "column \"{name}\" referenced in foreign key constraint does not exist"
+                        ),
+                    })?,
                     ref_schema: ref_schema.unwrap_or_else(|| self.schema.clone()),
                     ref_table,
                     ref_columns,
@@ -458,11 +623,29 @@ impl NewConstraints {
                 });
             }
             TableConstraint::Check { name, expr } => {
-                let name = self.name(name, "check")?;
+                let mut used = BTreeSet::new();
+                collect_column_names(&expr, &mut used);
+                // Named after the column, if there is only one.
+                let suffix = match (used.pop_first(), used.is_empty()) {
+                    (Some(column), true) => format!("{column}_check"),
+                    _ => "check".to_string(),
+                };
+                let name = self.name(name, &suffix)?;
                 self.checks.push((name, expr));
             }
         }
         Ok(())
+    }
+}
+
+/// The names of all columns that `expr` reads, outside of subqueries.
+pub(crate) fn collect_column_names(expr: &Expr, names: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Identifier(name) => {
+            names.insert(name.clone());
+        }
+        Expr::CompoundIdent(parts) => names.extend(parts.last().cloned()),
+        _ => for_each_child(expr, &mut |e| collect_column_names(e, names)),
     }
 }
 
@@ -614,7 +797,8 @@ pub fn index_entry_row_key(entry: &[u8], columns: usize) -> SqlResult<&[u8]> {
     Ok(rest)
 }
 
-/// Counters that only ever grow. Concurrent writers never conflict on them: the larger value wins.
+/// Counters and states of sequences. Concurrent writers never conflict on them: the larger value
+/// or later state wins.
 pub fn is_counter_key(key: &[u8]) -> bool {
     key.starts_with(PREFIX_CAT_SEQ) || key == next_table_id_key()
 }
@@ -1089,6 +1273,14 @@ pub fn format_expr_sql(expr: &Expr) -> String {
         } => {
             let d = if *distinct { "DISTINCT " } else { "" };
             let a: Vec<String> = args.iter().map(format_expr_sql).collect();
+            // These are not functions to PostgreSQL.
+            let is_keyword = ["coalesce", "greatest", "least", "nullif"]
+                .iter()
+                .any(|k| name.eq_ignore_ascii_case(k));
+            let name = match is_keyword {
+                true => name.to_ascii_uppercase(),
+                false => name.clone(),
+            };
             format!("{name}({d}{})", a.join(", "))
         }
         Expr::ArrayLiteral(items) => {

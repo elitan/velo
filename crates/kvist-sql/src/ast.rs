@@ -63,12 +63,39 @@ pub enum Statement {
     Truncate {
         tables: Vec<(Option<String>, String)>,
         cascade: bool,
+        restart_identity: bool,
     },
     CopyFromStdin {
         schema: Option<String>,
         table: String,
         columns: Option<Vec<String>>,
-        delimiter: char,
+        format: CopyFormat,
+    },
+    CopyToStdout {
+        source: CopySource,
+        format: CopyFormat,
+    },
+    CreateSequence {
+        schema: Option<String>,
+        name: String,
+        if_not_exists: bool,
+        options: SequenceOptions,
+    },
+    AlterSequence {
+        schema: Option<String>,
+        name: String,
+        if_exists: bool,
+        action: AlterSequenceAction,
+    },
+    DropSequences {
+        names: Vec<(Option<String>, String)>,
+        if_exists: bool,
+        cascade: bool,
+    },
+    AlterEnum {
+        schema: Option<String>,
+        name: String,
+        action: AlterEnumAction,
     },
     Vacuum,
     Analyze,
@@ -103,6 +130,7 @@ pub enum Statement {
         schema: Option<String>,
         name: String,
         if_exists: bool,
+        cascade: bool,
     },
     Insert(InsertStmt),
     Update(UpdateStmt),
@@ -142,6 +170,116 @@ pub enum Statement {
     Empty,
 }
 
+/// What `COPY ... TO STDOUT` sends.
+#[derive(Debug, Clone)]
+pub enum CopySource {
+    Table {
+        schema: Option<String>,
+        table: String,
+        columns: Option<Vec<String>>,
+    },
+    Query(Box<Query>),
+}
+
+/// The options of `COPY`. All special characters are ASCII.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyFormat {
+    pub delimiter: u8,
+    /// Stands for `NULL`.
+    pub null: String,
+    /// Stands for the default of a column.
+    pub default: Option<String>,
+    pub header: CopyHeader,
+    /// `None` for the text format.
+    pub csv: Option<CsvFormat>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CopyHeader {
+    #[default]
+    None,
+    Present,
+    /// The names have to be those of the columns.
+    Match,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CsvFormat {
+    pub quote: u8,
+    pub escape: u8,
+    pub force_quote: ColumnChoice,
+    pub force_not_null: ColumnChoice,
+    pub force_null: ColumnChoice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnChoice {
+    All,
+    Only(Vec<String>),
+}
+
+impl ColumnChoice {
+    pub fn includes(&self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(names) => names.iter().any(|n| n.eq_ignore_ascii_case(name)),
+        }
+    }
+}
+
+/// The options of `CREATE SEQUENCE` and `ALTER SEQUENCE` that are given.
+#[derive(Debug, Clone, Default)]
+pub struct SequenceOptions {
+    pub data_type: Option<DataType>,
+    pub start: Option<i64>,
+    /// `RESTART` without a value is `Some(None)`.
+    pub restart: Option<Option<i64>>,
+    pub increment: Option<i64>,
+    /// `NO MINVALUE` is `Some(None)`.
+    pub min_value: Option<Option<i64>>,
+    pub max_value: Option<Option<i64>>,
+    pub cycle: Option<bool>,
+    pub cache: Option<i64>,
+    /// `OWNED BY NONE` is `Some(None)`.
+    pub owned_by: Option<Option<SequenceOwner>>,
+    /// `SEQUENCE NAME` of an identity column.
+    pub name: Option<(Option<String>, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SequenceOwner {
+    pub schema: Option<String>,
+    pub table: String,
+    pub column: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum AlterSequenceAction {
+    Set(Box<SequenceOptions>),
+    Rename(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum AlterEnumAction {
+    AddValue {
+        value: String,
+        if_not_exists: bool,
+        position: Option<EnumPosition>,
+    },
+    RenameValue {
+        from: String,
+        to: String,
+    },
+    /// Nothing that has a meaning here, like a new owner.
+    Nothing,
+}
+
+#[derive(Debug, Clone)]
+pub enum EnumPosition {
+    Before(String),
+    After(String),
+}
+
 impl Statement {
     /// True if running this can never change data, schema, settings of others, locks or the live
     /// queries of clients. Data-modifying CTEs are only allowed at the top level of a query.
@@ -153,6 +291,11 @@ impl Statement {
                     // also in parts of the syntax tree that are added later.
                     && serde_json::to_value(q).is_ok_and(|q| !has_side_effect(&q))
             }
+            Self::CopyToStdout {
+                source: CopySource::Query(q),
+                ..
+            } => Self::Query((**q).clone()).is_read_only(),
+            Self::CopyToStdout { .. } => true,
             Self::Explain { inner, .. } => inner.is_read_only(),
             Self::Show { .. } | Self::Empty => true,
             _ => false,
@@ -174,6 +317,7 @@ fn has_side_effect(node: &serde_json::Value) -> bool {
                     name.contains("advisory_")
                         || name.starts_with("kvist_register_")
                         || name.starts_with("kvist_unregister_")
+                        || matches!(name, "nextval" | "setval")
                 }),
                 _ => false,
             };
@@ -199,6 +343,8 @@ pub struct ColumnDef {
     pub nullable: bool,
     pub primary_key: bool,
     pub unique: bool,
+    /// `SERIAL` or identity. A stored column only has this if it was created before there were
+    /// sequences: its values then come from a counter of the table.
     pub auto_increment: bool,
     pub default_expr: Option<Expr>,
     pub check_expr: Option<Expr>,
@@ -212,6 +358,12 @@ pub struct ColumnDef {
     pub type_display: Option<String>,
     #[serde(default)]
     pub char_max_length: Option<u32>,
+    /// `GENERATED ALWAYS AS (...) STORED`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_expr: Option<Expr>,
+    /// Options of the sequence to create for a new `SERIAL` or identity column.
+    #[serde(skip)]
+    pub sequence_options: Option<Box<SequenceOptions>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -269,6 +421,8 @@ pub enum TableConstraint {
 pub enum AlterTableAction {
     AddColumn {
         col: ColumnDef,
+        /// Those of the column that `col` can't hold, because they have a name.
+        constraints: Vec<TableConstraint>,
         if_not_exists: bool,
     },
     DropColumn {
@@ -289,6 +443,22 @@ pub enum AlterTableAction {
         expr: Expr,
     },
     AlterColumnDropDefault(String),
+    /// `ADD GENERATED ... AS IDENTITY`
+    AlterColumnAddIdentity {
+        name: String,
+        options: Box<SequenceOptions>,
+    },
+    /// `SET EXPRESSION AS (...)`
+    AlterColumnSetExpression {
+        name: String,
+        expr: Expr,
+    },
+    AlterColumnDropExpression {
+        name: String,
+        if_exists: bool,
+    },
+    /// Nothing that has a meaning here, like a new owner.
+    Nothing,
     AlterColumnType {
         name: String,
         data_type: DataType,
