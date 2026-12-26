@@ -952,6 +952,12 @@ async fn run_statement(
     let types = types.to_vec();
     match stmt {
         Statement::Commit => Ok(QueryResult::empty(commit(session).await?)),
+        Statement::ReleaseSavepoint(name)
+        | Statement::Rollback {
+            to_savepoint: Some(name),
+        } if session.changes_since_savepoint(name) > 1_000 => {
+            run_sync(|| session.execute_typed(stmt, params, types))
+        }
         Statement::Begin { .. }
         | Statement::Rollback { .. }
         | Statement::Savepoint(_)

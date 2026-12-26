@@ -136,6 +136,124 @@ describe("a browser that reads slower than the server sends", () => {
   }, 20_000);
 });
 
+/** Shared queries that load in parallel, and what the server did for them. */
+function setupShared(padding = 0) {
+  const work = { commit: 5, version: 0, running: 0, peak: 0, encoded: 0 };
+  const execRaw = async (sql: string) => {
+    if (sql.includes("kvist_current_commit")) return [{ cid: work.commit }];
+    return [{ summary: JSON.stringify({ commitId: work.commit }) }];
+  };
+  const engine = createKvistLive<null, null>({
+    runner: {
+      maxConnections: 10,
+      execRaw,
+      runInTransaction: async (fn) => {
+        work.peak = Math.max(work.peak, ++work.running);
+        try {
+          return await fn({ trx: null, execRaw });
+        } finally {
+          work.running -= 1;
+        }
+      },
+    },
+    connectionString: "postgresql://127.0.0.1:1/none",
+  });
+  const text = "x".repeat(padding);
+  engine.defineQuery<number>(
+    "doc",
+    async ({ input, dependsOn }) => {
+      dependsOn("doc");
+      await Bun.sleep(1);
+      const { version } = work;
+      return { input, version, text: { toJSON: () => ((work.encoded += 1), text) } };
+    },
+    { shared: true },
+  );
+  const bump = async () => {
+    work.version += 1;
+    work.commit += 1;
+    await engine.invalidateTag("doc");
+  };
+  return { engine, work, bump };
+}
+
+describe("a slow browser that shares its queries with others", () => {
+  const inputs = Array.from({ length: 12 }, (_, i) => i);
+
+  it("gets its own missing results, and the others get nothing twice", async () => {
+    const { engine, work, bump } = setupShared();
+    const open = async (name: string, stalled = false) => {
+      const got: LiveCommitBatchMessage[] = [];
+      const socket = {
+        stalled,
+        send: (data: string) => (socket.stalled ? 0 : got.push(JSON.parse(data))),
+        getBufferedAmount: () => (socket.stalled ? 1 : 0),
+      };
+      const sess = new KvistLiveSession(engine, socket, { auth: null });
+      const load = Promise.all(
+        inputs.map((input) =>
+          sess.handleRawMessage(
+            JSON.stringify({ type: "subscribe", subKey: `${name}-${input}`, queryName: "doc", input }),
+          ),
+        ),
+      );
+      return { got, socket, sess, load };
+    };
+    const all = await Promise.all([open("slow", true), open("fast"), open("other")]);
+    const [slow, ...others] = all;
+    await Promise.all(all.map((c) => c.load));
+    expect(work.peak).toBeGreaterThan(1);
+    await bump();
+    await bump();
+    // Each result was turned into JSON once, also for the browser that did not get it.
+    expect(work.encoded).toBe(3 * inputs.length);
+    expect(slow.got).toEqual([]);
+    for (const { got } of others) expect(got).toHaveLength(inputs.length + 2);
+
+    slow.socket.stalled = false;
+    await until(() => slow.got.length > 0);
+    await Bun.sleep(80);
+    expect(slow.got).toHaveLength(1);
+    for (const { got } of others) expect(got).toHaveLength(inputs.length + 2);
+    await bump();
+
+    for (const [i, name] of ["slow", "fast", "other"].entries()) {
+      const { got, sess } = all[i]!;
+      const expected = (version: number) =>
+        inputs.map((input) => ({ subKey: `${name}-${input}`, data: { input, version, text: "" } }));
+      const results = (msg: LiveCommitBatchMessage) =>
+        msg.patches
+          .map(({ subKey, data }) => ({ subKey, data: data as { input: number } }))
+          .sort((a, b) => a.data.input - b.data.input);
+      expect(got.slice(-2).map(results)).toMatchObject([expected(2), expected(3)]);
+      expect(got.slice(-2).map((m) => m.commitId)).toEqual([7, 8]);
+      await sess.close();
+    }
+    expect(engine.metrics.activeSharedSubscriptions).toBe(0);
+  });
+
+  it("loads a page larger than the socket's limit while another one is fast", async () => {
+    const { engine, work } = setupShared(1_500_000);
+    const [slow, fast] = await Promise.all([openPage(engine, 20_000_000), openPage(engine)]);
+    const many = Array.from({ length: 20 }, (_, i) => i);
+    for (const page of [slow, fast]) {
+      for (const i of many) page.client.subscribeQuery("doc", i, () => {});
+    }
+    const loaded = (page: typeof slow) =>
+      many.every((i) => page.client.getQuerySnapshot<{ input: number }>("doc", i).data?.input === i);
+    await until(() => loaded(fast));
+    expect(loaded(slow)).toBe(false);
+    await until(() => loaded(slow));
+    expect(work.peak).toBeGreaterThan(1);
+    expect(engine.metrics.executions).toBe(20);
+    for (const page of [slow, fast]) {
+      expect(page.connections()).toBe(1);
+      expect(page.received()).toBeLessThan(31_000_000);
+      page.close();
+    }
+  }, 20_000);
+});
+
 const until = async (done: () => boolean) => {
   for (let i = 0; i < 1000 && !done(); i++) await Bun.sleep(10);
   expect(done()).toBe(true);
