@@ -57,6 +57,7 @@ mod ddl;
 mod describe;
 mod enums;
 mod fast;
+mod first_table;
 mod joins;
 mod levels;
 mod ordered;
@@ -74,6 +75,7 @@ use describe::{series_name, settle_types, unnest_names, values_types};
 pub(crate) use enums::enum_call_argument;
 use enums::{EnumType, label_position};
 pub use fast::{CompiledFor, PkUpdate, RowLockWait};
+use first_table::uses_ctid;
 use joins::{
     EarlyWhere, JoinKey, Joined, RowIndex, connected, equal_columns, is_constant_cast, keep_rows,
     may_go_first,
@@ -5749,18 +5751,14 @@ impl Session {
             let can_use_where_hint = sel.joins.is_empty();
             let limit_hint = scan_limit(sel, limit_hint).filter(|_| outer_aggs.is_empty());
             self.where_done.set(false);
-            let can_pushdown_left =
-                !sel.joins.is_empty() && sel.joins.iter().all(|j| j.join_type == JoinType::Inner);
-            let (mut names, mut types, mut cur_rows) = if can_pushdown_left
-                && let Some(fast_l) = self.try_streaming_filtered_scan(
-                    &sel.from[0],
-                    used,
-                    &conjuncts,
-                    &mut used_conjuncts,
-                    params,
-                    ctes,
-                )? {
-                fast_l
+            // RIGHT and FULL joins make up rows for those that are missing on the left.
+            let makes_rows = |j: &Join| matches!(j.join_type, JoinType::Right | JoinType::Full);
+            let early = (!sel.joins.is_empty() && !sel.joins.iter().any(makes_rows))
+                .then(|| self.early_where(sel, &conjuncts, &outer, params, ctes));
+            let (mut names, mut types, mut cur_rows) = if let Some(early) = &early
+                && !uses_ctid(sel, order_by)
+            {
+                self.scan_first_table(early, used, &mut used_conjuncts, ctes)?
             } else {
                 self.scan_table_factor(
                     &sel.from[0],
@@ -5776,12 +5774,13 @@ impl Session {
                     ctes,
                 )?
             };
-            if self.where_done.take() {
+            // The first table of a join has only seen the conditions that need no other table.
+            if self.where_done.take() && sel.joins.is_empty() {
                 used_conjuncts.fill(true);
             }
 
             let commas = self.leading_commas(&sel.joins);
-            if commas > 0 {
+            if let Some(early) = early.as_ref().filter(|_| commas > 0) {
                 let mut tables = vec![(names, types, cur_rows)];
                 for join in &sel.joins[..commas] {
                     tables.push(self.scan_table_factor(
@@ -5794,19 +5793,12 @@ impl Session {
                         ctes,
                     )?);
                 }
-                let early = self.early_where(&conjuncts, params, ctes);
                 (names, types, cur_rows) =
-                    self.join_commas(tables, &early, &mut used_conjuncts, params, ctes)?;
+                    self.join_commas(tables, early, &mut used_conjuncts, params, ctes)?;
             }
 
             for (join_idx, join) in sel.joins.iter().enumerate().skip(commas) {
-                let is_lateral = matches!(
-                    &join.right,
-                    TableFactor::Subquery { lateral: true, .. }
-                        | TableFactor::GenerateSeries { lateral: true, .. }
-                        | TableFactor::Unnest { lateral: true, .. }
-                );
-                if is_lateral {
+                if is_lateral(&join.right) {
                     let (new_names, new_types, new_rows) =
                         self.eval_lateral_join(&names, &types, &cur_rows, join, params, ctes)?;
                     names = new_names;
@@ -6148,13 +6140,7 @@ impl Session {
         let (mut names, mut types, mut cur_rows) =
             self.scan_table_factor(&from[0], None, None, &[], None, params, ctes)?;
         for join in joins {
-            let is_lateral = matches!(
-                &join.right,
-                TableFactor::Subquery { lateral: true, .. }
-                    | TableFactor::GenerateSeries { lateral: true, .. }
-                    | TableFactor::Unnest { lateral: true, .. }
-            );
-            if is_lateral {
+            if is_lateral(&join.right) {
                 let (nn, nt, nr) =
                     self.eval_lateral_join(&names, &types, &cur_rows, join, params, ctes)?;
                 names = nn;
@@ -6690,10 +6676,12 @@ impl Session {
         Ok((data_type, out))
     }
 
-    /// The conditions of `WHERE` for use before a comma join.
+    /// The conditions of `WHERE` for use before the joins of `sel`.
     fn early_where<'a>(
         &self,
+        sel: &'a SelectStmt,
         conjuncts: &[&'a Expr],
+        outer: &Arc<Vec<OuterRow>>,
         params: &'a [Value],
         ctes: &CteMap,
     ) -> EarlyWhere<'a> {
@@ -6723,7 +6711,35 @@ impl Session {
                 _ => Cow::Borrowed(c),
             })
             .collect();
-        EarlyWhere { conjuncts, params }
+        EarlyWhere {
+            sel,
+            conjuncts,
+            outer: Arc::clone(outer),
+            params,
+        }
+    }
+
+    /// Drop the rows that `early` leaves out without other tables. They are the last `width` of
+    /// `names`. Conditions in `used` have been checked.
+    fn filter_early(
+        &self,
+        rows: &mut Vec<Vec<Value>>,
+        early: &EarlyWhere<'_>,
+        (names, types): (&[(Option<String>, String)], &[DataType]),
+        width: usize,
+        used: &[bool],
+        ctes: &CteMap,
+    ) -> SqlResult<()> {
+        let start = names.len() - width;
+        let conditions = early.on_last(names, width, used);
+        let (names, types) = (&names[start..], &types[start..]);
+        // An invalid condition is reported when `WHERE` runs. The types of outer columns are only
+        // known before their values are filled in.
+        let preds: Vec<CompiledExpr> = conditions
+            .filter_map(|c| self.resolve_condition(c, "WHERE", names, types, ctes).ok())
+            .filter_map(|c| early.compile(&c, names))
+            .collect();
+        keep_rows(rows, &preds, &self.interrupt)
     }
 
     /// How many of the first joins are commas (or `CROSS JOIN`s) that [`Self::join_commas`] can do.
@@ -6732,15 +6748,7 @@ impl Session {
         if (joins.iter()).any(|j| matches!(j.join_type, JoinType::Right | JoinType::Full)) {
             return 0;
         }
-        let is_comma = |j: &&Join| {
-            let is_lateral = matches!(
-                &j.right,
-                TableFactor::Subquery { lateral: true, .. }
-                    | TableFactor::GenerateSeries { lateral: true, .. }
-                    | TableFactor::Unnest { lateral: true, .. }
-            );
-            j.join_type == JoinType::Cross && !is_lateral
-        };
+        let is_comma = |j: &&Join| j.join_type == JoinType::Cross && !is_lateral(&j.right);
         joins.iter().take_while(is_comma).count()
     }
 
@@ -6762,15 +6770,7 @@ impl Session {
             let width = table_names.len();
             names.append(table_names);
             types.append(table_types);
-            // An invalid condition is reported when `WHERE` runs.
-            let conditions = early.on_last(&names, width);
-            let start = names.len() - width;
-            let (names, types) = (&names[start..], &types[start..]);
-            let preds: Vec<CompiledExpr> = conditions
-                .filter_map(|c| self.resolve_condition(c, "WHERE", names, types, ctes).ok())
-                .filter_map(|c| compile_expr(&c, names, params))
-                .collect();
-            keep_rows(rows, &preds, &self.interrupt)?;
+            self.filter_early(rows, early, (&names, &types), width, used, ctes)?;
         }
         if tables.iter().any(|t| t.2.is_empty()) {
             return Ok((names, types, Vec::new()));
@@ -8510,6 +8510,10 @@ fn run_table_scan(
             let (val, true) = key_bound(eval_expr(&key_expr, &env)?, &col.data_type)? else {
                 return Ok(Vec::new());
             };
+            // Nothing equals NULL.
+            if val.is_null() {
+                return Ok(Vec::new());
+            }
             if val.has_other_keys() {
                 *was_full_scan = true;
                 return all_rows(view, schema);
@@ -9189,6 +9193,23 @@ pub(crate) fn coerce_column_value(val: Value, col: &ColumnDef) -> SqlResult<Valu
     Ok(casted)
 }
 
+/// The value of a column of an enclosing query, from the innermost one that has it.
+fn outer_value(outer: &[OuterRow], qual: Option<&str>, col: &str) -> Option<Value> {
+    let matches = |(q, c): &(Option<String>, String)| {
+        c.eq_ignore_ascii_case(col)
+            && qual.is_none_or(|qual| q.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(qual)))
+    };
+    for row in outer.iter().rev() {
+        let mut found = (row.names.iter().zip(&row.values)).filter(|(name, _)| matches(name));
+        if let Some((_, value)) = found.next() {
+            // An ambiguous name is not resolved here, and a column that was not read is not NULL.
+            let is_clear = found.next().is_none() && value.loaded().is_ok();
+            return is_clear.then(|| value.clone());
+        }
+    }
+    None
+}
+
 /// Substitute bound outer-scope column values into `expr` (leaving references to `schema`/`alias`
 /// untouched) so the physical planner can use indexes for correlated subqueries (`WHERE o.uid = u.id`).
 fn bind_outer_refs(
@@ -9200,39 +9221,15 @@ fn bind_outer_refs(
     if extract_col_for_scan(expr, schema, alias).is_some() {
         return expr.clone();
     }
-    let lookup_outer = |qual: Option<&str>, col: &str| -> Option<Value> {
-        for row in outer.iter().rev() {
-            let mut found = None;
-            let mut count = 0usize;
-            for ((t, c), v) in row.names.iter().zip(&row.values) {
-                let name_ok = c.eq_ignore_ascii_case(col);
-                let qual_ok = match qual {
-                    Some(q) => t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(q)),
-                    None => true,
-                };
-                if name_ok && qual_ok {
-                    found = Some(v.clone());
-                    count += 1;
-                }
-            }
-            if count == 1 {
-                return found;
-            }
-            if count > 1 {
-                return None;
-            }
-        }
-        None
-    };
     match expr {
-        Expr::Identifier(c) => lookup_outer(None, c)
-            .filter(|v| !v.is_null() && v.loaded().is_ok())
+        Expr::Identifier(c) => outer_value(outer, None, c)
             .map(Expr::Literal)
             .unwrap_or_else(|| expr.clone()),
-        Expr::CompoundIdent(parts) if parts.len() == 2 => lookup_outer(Some(&parts[0]), &parts[1])
-            .filter(|v| !v.is_null() && v.loaded().is_ok())
-            .map(Expr::Literal)
-            .unwrap_or_else(|| expr.clone()),
+        Expr::CompoundIdent(parts) if parts.len() == 2 => {
+            outer_value(outer, Some(&parts[0]), &parts[1])
+                .map(Expr::Literal)
+                .unwrap_or_else(|| expr.clone())
+        }
         Expr::Binary { left, op, right } => Expr::Binary {
             left: Box::new(bind_outer_refs(left, schema, alias, outer)),
             op: *op,
@@ -9564,6 +9561,15 @@ pub(crate) fn copy_ops(src: &WriteBatch, dst: &mut WriteBatch) {
             }
         }
     }
+}
+
+fn is_lateral(tf: &TableFactor) -> bool {
+    matches!(
+        tf,
+        TableFactor::Subquery { lateral: true, .. }
+            | TableFactor::GenerateSeries { lateral: true, .. }
+            | TableFactor::Unnest { lateral: true, .. }
+    )
 }
 
 fn resolve_equi_join_cols(

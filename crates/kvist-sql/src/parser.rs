@@ -473,7 +473,8 @@ fn only_outer_aggregates(expr: &Expr, from: &[TableFactor], joins: &[Join]) -> b
     all
 }
 
-fn may_be_named(factor: &TableFactor, name: &str) -> bool {
+/// Whether columns of `factor` may be written as `name.column`.
+pub(crate) fn may_be_named(factor: &TableFactor, name: &str) -> bool {
     if let Some((from, joins)) = factor.as_joins() {
         return (from.iter())
             .chain(joins.iter().map(|j| &j.right))

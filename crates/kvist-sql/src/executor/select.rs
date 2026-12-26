@@ -217,6 +217,20 @@ pub(super) fn rewrite_srfs(expr: &Expr, calls: &[Expr]) -> Expr {
     replace_calls(expr, &calls, "srf")
 }
 
+/// Does `expr`, or a subquery in it, use a `ctid`?
+pub(super) fn contains_ctid(expr: &Expr) -> bool {
+    contains(expr, |e| match e {
+        Expr::Identifier(name) => name.eq_ignore_ascii_case("ctid"),
+        Expr::CompoundIdent(parts) => {
+            (parts.last()).is_some_and(|name| name.eq_ignore_ascii_case("ctid"))
+        }
+        Expr::Exists { .. } | Expr::Subquery(_) | Expr::InSubquery { .. } => {
+            format!("{e:?}").to_ascii_lowercase().contains("\"ctid\"")
+        }
+        _ => false,
+    })
+}
+
 pub(super) fn collect_aggregates(expr: &Expr, out: &mut Vec<Expr>) {
     collect(expr, is_aggregate_call, out);
 }

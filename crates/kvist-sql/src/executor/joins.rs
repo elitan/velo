@@ -2,12 +2,15 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
-use super::select::column_of;
-use crate::ast::{BinaryOp, Expr};
+use super::select::{column_of, for_each_child_mut};
+use super::{OuterRow, outer_value};
+use crate::ast::{BinaryOp, Expr, SelectStmt};
 use crate::compiled::{CompiledExpr, compile_expr};
 use crate::error::SqlResult;
 use crate::interrupt::Interrupt;
+use crate::parser::may_be_named;
 use crate::types::Value;
 use crate::vectorized::{HashableValue, JoinKeys};
 
@@ -170,26 +173,65 @@ fn row_key<'v>(
         .collect()
 }
 
-/// The `AND`ed conditions of a `WHERE`, to leave out rows before a comma join.
+/// The `AND`ed conditions of a `WHERE`, to leave out rows before a join.
 ///
 /// `WHERE` itself still runs on the joined rows and has the last word. So an error here just keeps
 /// the row.
 pub(super) struct EarlyWhere<'a> {
+    pub sel: &'a SelectStmt,
     pub conjuncts: Vec<Cow<'a, Expr>>,
+    /// Rows of the enclosing queries
+    pub outer: Arc<Vec<OuterRow>>,
     pub params: &'a [Value],
 }
 
 impl EarlyWhere<'_> {
-    /// The conditions that only need the last `width` columns of `names`.
-    pub fn on_last(&self, names: &Bindings, width: usize) -> impl Iterator<Item = &Expr> {
+    /// `expr` with the values of enclosing queries, if it needs no columns other than `names`.
+    pub fn compile(&self, expr: &Expr, names: &Bindings) -> Option<CompiledExpr> {
+        if self.outer.is_empty() {
+            return compile_expr(expr, names, self.params);
+        }
+        let mut expr = expr.clone();
+        self.bind_outer_columns(&mut expr);
+        compile_expr(&expr, names, self.params)
+    }
+
+    /// Replace columns of enclosing queries by their values. Only names like `posts.id`, where
+    /// `posts` is no table of the query: any other name may be a column of one of those.
+    fn bind_outer_columns(&self, expr: &mut Expr) {
+        if let Expr::CompoundIdent(parts) = expr {
+            let sel = self.sel;
+            let mut tables = sel.from.iter().chain(sel.joins.iter().map(|j| &j.right));
+            if let [qual, col] = parts.as_slice()
+                && !tables.any(|t| may_be_named(t, qual))
+                && let Some(value) = outer_value(&self.outer, Some(qual), col)
+            {
+                *expr = Expr::Literal(value);
+            }
+            return;
+        }
+        for_each_child_mut(expr, &mut |e| self.bind_outer_columns(e));
+    }
+
+    /// The conditions, other than those in `used`, that only need the last `width` columns of
+    /// `names`.
+    pub fn on_last(
+        &self,
+        names: &Bindings,
+        width: usize,
+        used: &[bool],
+    ) -> impl Iterator<Item = &Expr> {
         let is_on_last = move |c: &&Expr| {
-            compile_expr(c, names, self.params).is_some_and(|c| {
+            self.compile(c, names).is_some_and(|c| {
                 let mut used = vec![false; names.len()];
                 c.mark_cols(&mut used);
                 !used[..names.len() - width].contains(&true)
             })
         };
-        self.conjuncts.iter().map(|c| &**c).filter(is_on_last)
+        (self.conjuncts.iter().zip(used))
+            .filter(|(_, used)| !**used)
+            .map(|(c, _)| &**c)
+            .filter(is_on_last)
     }
 }
 
