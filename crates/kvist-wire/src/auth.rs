@@ -12,6 +12,12 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// The longest message of a client that logs in, not counting the byte for its type.
+///
+/// Must stay equal to the limit in `server.rs`. `kvist-proxy` uses this one where it answers for
+/// branches that don't exist, and its tests compare the two.
+pub const MAX_SASL_MESSAGE_LEN: usize = 64 * 1024;
+
 /// Looks up the password for a branch; `None` if the branch does not exist.
 pub type BranchPasswordFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -37,7 +43,8 @@ impl AuthMode {
     }
 }
 
-pub(crate) fn random_password() -> String {
+/// Stands in for the password of a user or branch that does not exist.
+pub fn random_password() -> String {
     let mut raw = [0u8; 24];
     rand::rng().fill_bytes(&mut raw);
     B64.encode(raw)
@@ -53,9 +60,6 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 }
 
 /// PBKDF2-HMAC-SHA256 (`Hi(str, salt, i)` per RFC 5802).
-///
-/// Keep this as fast as `pbkdf2_sha256_dummy` in `kvist-proxy`: a difference would tell clients
-/// which branches exist.
 fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
     // Hashing the key takes as long as hashing a round, so do it only once.
     let keyed = HmacSha256::new_from_slice(password).expect("HMAC accepts any key length");
@@ -109,6 +113,44 @@ pub fn write_auth_sasl_final(buf: &mut BytesMut, server_final: &str) {
     buf.extend_from_slice(server_final.as_bytes());
 }
 
+/// The parts of a client-first-message that the server needs.
+#[derive(Debug, PartialEq)]
+struct ClientFirst<'a> {
+    gs2_header: &'a str,
+    /// The message without the GS2 header.
+    bare: &'a str,
+    nonce: &'a str,
+}
+
+impl<'a> ClientFirst<'a> {
+    fn parse(message: &'a [u8]) -> Result<Self, String> {
+        let message = std::str::from_utf8(message)
+            .map_err(|_| "non-UTF8 SCRAM client-first-message".to_string())?;
+
+        // The GS2 header: no channel binding, no other user.
+        let (gs2_header, bare) = message
+            .split_at_checked(3)
+            .filter(|(header, _)| ["n,,", "y,,"].contains(header))
+            .ok_or_else(|| "bad GS2 header in SCRAM client-first-message".to_string())?;
+
+        let mut nonces = bare.split(',').filter_map(|part| part.strip_prefix("r="));
+        let nonce = nonces
+            .next()
+            .ok_or_else(|| "missing client nonce in SCRAM".to_string())?;
+        if nonces.next().is_some() {
+            return Err("more than one client nonce in SCRAM".into());
+        }
+        if nonce.is_empty() || !nonce.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid client nonce in SCRAM".into());
+        }
+        Ok(Self {
+            gs2_header,
+            bare,
+            nonce,
+        })
+    }
+}
+
 /// Active server-side SCRAM-SHA-256 handshake state.
 pub struct ScramServerState {
     salted_password: [u8; 32],
@@ -137,23 +179,7 @@ impl ScramServerState {
         if init_len < 0 || pos + 4 + init_len as usize > body.len() {
             return Err("invalid SASLInitialResponse payload length".into());
         }
-        let client_first = std::str::from_utf8(&body[pos + 4..pos + 4 + init_len as usize])
-            .map_err(|_| "non-UTF8 SCRAM client-first-message".to_string())?;
-
-        // The GS2 header: no channel binding, no other user.
-        let (gs2_header, client_first_bare) = client_first
-            .split_at_checked(3)
-            .filter(|(header, _)| ["n,,", "y,,"].contains(header))
-            .ok_or_else(|| "bad GS2 header in SCRAM client-first-message".to_string())?;
-
-        let mut client_nonce = None;
-        for part in client_first_bare.split(',') {
-            if let Some(r) = part.strip_prefix("r=") {
-                client_nonce = Some(r.to_string());
-            }
-        }
-        let client_nonce =
-            client_nonce.ok_or_else(|| "missing client nonce in SCRAM".to_string())?;
+        let client_first = ClientFirst::parse(&body[pos + 4..pos + 4 + init_len as usize])?;
 
         let mut salt = [0u8; 16];
         let mut srv_nonce_raw = [0u8; 18];
@@ -161,19 +187,19 @@ impl ScramServerState {
         rand::rng().fill_bytes(&mut srv_nonce_raw);
         let salt_b64 = B64.encode(salt);
         let srv_nonce = B64.encode(srv_nonce_raw);
-        let combined_nonce = format!("{client_nonce}{srv_nonce}");
+        let combined_nonce = format!("{}{srv_nonce}", client_first.nonce);
         let iterations = 4096u32;
 
         let salted_password = pbkdf2_sha256(password.as_bytes(), &salt, iterations);
         let server_first = format!("r={combined_nonce},s={salt_b64},i={iterations}");
-        let auth_message_prefix = format!("{client_first_bare},{server_first},");
+        let auth_message_prefix = format!("{},{server_first},", client_first.bare);
 
         Ok((
             Self {
                 salted_password,
                 combined_nonce,
                 auth_message_prefix,
-                channel_binding: format!("c={},", B64.encode(gs2_header)),
+                channel_binding: format!("c={},", B64.encode(client_first.gs2_header)),
             },
             server_first,
         ))
@@ -257,6 +283,44 @@ mod tests {
                 .handle_final(client_final.replace("dHzb", "dHzc").as_bytes())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn client_first_messages() {
+        for (message, header, nonce) in [
+            ("n,,n=user,r=abc", "n,,", "abc"),
+            ("y,,n=,r=a=b/+", "y,,", "a=b/+"),
+            ("n,,n=\u{e9},r=abc,x=1,x=2", "n,,", "abc"),
+        ] {
+            let parsed = ClientFirst {
+                gs2_header: header,
+                bare: &message[3..],
+                nonce,
+            };
+            assert_eq!(ClientFirst::parse(message.as_bytes()), Ok(parsed));
+        }
+        for message in [
+            &b""[..],
+            b"n,",
+            b"n,,",
+            b"n,,n=",
+            b"n,,n=,r=",
+            b"n,,n=,r=a,r=b",
+            b"n,,n=,r=a,r=a",
+            b"n,,n=,r=a,r=",
+            b"n,,n=,r=a b",
+            b"n,,n=,r=a\0",
+            b"n,,n=,r=a\x7f",
+            b"n,,n=,r=\xc3\xa9",
+            b"n,,n=\xff,r=a",
+            b"n=,r=a",
+            b"x,,n=,r=a",
+            b"n,a=admin,,n=,r=a",
+            b"p=tls-unique,,n=,r=a",
+        ] {
+            let parsed = ClientFirst::parse(message);
+            assert!(parsed.is_err(), "{message:?}: {parsed:?}");
+        }
     }
 
     /// Keys longer than a SHA-256 block are hashed first.

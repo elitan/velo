@@ -14,6 +14,7 @@ use kvist_proxy::{
     BranchLifecycleController, BranchRoute, BranchRouteTable, ProxyConfig, ProxyServer,
     ProxyTlsConfig, WakeOutcome,
 };
+use kvist_wire::auth::MAX_SASL_MESSAGE_LEN;
 use rustls_pki_types::pem::PemObject;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
@@ -882,4 +883,241 @@ async fn proxy_live_tls_cert_reload_on_sighup() {
 
     shutdown.cancel();
     kvistdb.shutdown_all().await;
+}
+
+fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
+    let len = (body.len() as u32 + 4).to_be_bytes();
+    [&[kind], &len[..], body].concat()
+}
+
+/// A `SASLInitialResponse` with this client-first-message.
+fn sasl_initial(client_first: &[u8]) -> Vec<u8> {
+    let len = (client_first.len() as i32).to_be_bytes();
+    frame(b'p', &[b"SCRAM-SHA-256\0", &len[..], client_first].concat())
+}
+
+/// The same, with a username that makes the length field of the message exactly `len`.
+fn sasl_initial_of_len(len: usize) -> Vec<u8> {
+    let user = "u".repeat(len - 4 - 14 - 4 - "n,,n=,r=abc".len());
+    let message = sasl_initial(format!("n,,n={user},r=abc").as_bytes());
+    assert_eq!(message.len(), len + 1);
+    message
+}
+
+/// Starts a login as `user`, and reads the request to authenticate.
+async fn start_login(port: u16, user: &str) -> TcpStream {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let startup = kvist_proxy::protocol::encode_v3_startup(&[("user".into(), user.into())]);
+    s.write_all(&startup).await.unwrap();
+    let mut request = [0; 24];
+    s.read_exact(&mut request).await.unwrap();
+    assert_eq!(&request, b"R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0");
+    s
+}
+
+/// Everything a client gets to see after it sent `messages`, one line per answer. What the
+/// server picked at random is cut out.
+async fn login_answers(port: u16, user: &str, messages: &[u8]) -> Vec<String> {
+    let mut s = start_login(port, user).await;
+    // The server may hang up before it read everything.
+    let _ = s.write_all(messages).await;
+    let mut seen = Vec::new();
+    loop {
+        let mut header = [0; 5];
+        let read = tokio::time::timeout(Duration::from_secs(20), s.read_exact(&mut header));
+        if let Err(e) = read.await.expect("no answer") {
+            seen.push(format!("end: {:?}", e.kind()));
+            return seen;
+        }
+        let len = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        let mut body = vec![0; len - 4];
+        s.read_exact(&mut body).await.unwrap();
+        let mut text = String::from_utf8(body).unwrap();
+        if header[0] == b'R' {
+            // "<nonce of the server>,s=<salt>,i=4096"
+            let random = text.split_off(text.len() - (24 + 3 + 24 + 7));
+            assert_eq!((&random[24..27], &random[51..]), (",s=", ",i=4096"));
+        }
+        seen.push(format!("{} {text:?}", header[0] as char));
+    }
+}
+
+/// Nobody can find out which branches exist by sending odd logins: the proxy itself answers for
+/// a branch that does not exist, and must do so exactly like the server of a branch.
+#[tokio::test]
+async fn odd_logins_do_not_tell_which_branches_exist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kvistdb = Arc::new(KvistDbManager::new(tmp.path()).unwrap());
+    kvistdb.create_root_branch("proj", "b-main").await.unwrap();
+    let routes = Arc::new(BranchRouteTable::new());
+    routes.upsert(BranchRoute {
+        branch_id: "b-main".into(),
+        project_slug: "acme".into(),
+        branch_slug: "main".into(),
+        route_keys: vec!["main".into()],
+        state: BranchLifecycleState::Running,
+        is_root: true,
+        auto_scale_to_zero: false,
+        last_active_at: Utc::now(),
+        last_wake_ms: None,
+    });
+    let controller = Arc::new(TestController {
+        kvistdb,
+        project_id: "proj".into(),
+        slugs: DashMap::from_iter([("b-main".to_string(), "main".to_string())]),
+        versions: DashMap::new(),
+    });
+    let config = ProxyConfig {
+        freeze_after: None,
+        stop_after: None,
+        ..ProxyConfig::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = CancellationToken::new();
+    let stopped = stop.clone();
+    let server = ProxyServer::new(config, routes, controller);
+    tokio::spawn(async move { server.serve_listener(listener, stopped).await });
+    let _stop = stop.drop_guard();
+
+    const KIB: usize = 1024;
+    let end = "end: UnexpectedEof".to_string();
+    let error = "E \"SFATAL\\0VFATAL\\0C28P01\\0Mpassword authentication failed for user \\\"postgres\\\"\\0\\0\"";
+    let refused = vec![error.to_string(), end.clone()];
+    let hung_up = vec![end.clone()];
+    let challenged = |nonce: &str| {
+        let challenge = format!("R {:?}", format!("\0\0\0\x0br={nonce}"));
+        vec![challenge, error.to_string(), end.clone()]
+    };
+    let bad_final = frame(b'p', b"c=biws,r=abc,p=AAAA");
+
+    let mut cases: Vec<(String, Vec<u8>, Vec<String>)> = Vec::new();
+    for (first, expected) in [
+        // Fine, apart from the proof.
+        (&b"n,,n=,r=abc"[..], challenged("abc")),
+        (b"y,,n=postgres,r=abc", challenged("abc")),
+        (b"n,,r=abc", challenged("abc")),
+        (b"n,,n=\xc3\xa9,r=a=b/+", challenged("a=b/+")),
+        (b"n,,n=,r=abc,x=1,x=2,,y", challenged("abc")),
+        // Nonces
+        (b"n,,n=,r=a,r=b", refused.clone()),
+        (b"n,,n=,r=a,r=a", refused.clone()),
+        (b"n,,n=,r=a,r=", refused.clone()),
+        (b"n,,n=,r=a,x=1,r=b", refused.clone()),
+        (b"n,,n=", refused.clone()),
+        (b"n,,n=,R=abc", refused.clone()),
+        (b"n,,n=,r=", refused.clone()),
+        (b"n,,n=,r=a\x01", refused.clone()),
+        (b"n,,n=,r=a\0", refused.clone()),
+        (b"n,,n=,r=a b", refused.clone()),
+        (b"n,,n=,r=\xc3\xa9", refused.clone()),
+        (b"n,,n=,r=\xff", refused.clone()),
+        // GS2 headers
+        (b"", refused.clone()),
+        (b"n,,", refused.clone()),
+        (b"n,", refused.clone()),
+        (b"n=,r=abc", refused.clone()),
+        (b",,n=,r=abc", refused.clone()),
+        (b"x,,n=,r=abc", refused.clone()),
+        (b"N,,n=,r=abc", refused.clone()),
+        (b"n,a=admin,,n=,r=abc", refused.clone()),
+        (b"n,a=admin,n=,r=abc", refused.clone()),
+        (b"p=tls-unique,,n=,r=abc", refused.clone()),
+        (b"p=tls-server-end-point,,n=,r=abc", refused.clone()),
+        (b"\xc3\xa9,,n=,r=abc", refused.clone()),
+    ] {
+        let name = String::from_utf8_lossy(first).into_owned();
+        cases.push((name, sasl_initial(first), expected));
+    }
+    for (body, expected) in [
+        (&b""[..], &refused),
+        (b"SCRAM-SHA-256", &refused),
+        (b"SCRAM-SHA-256\0", &refused),
+        (b"SCRAM-SHA-256\0\0\0\0", &refused),
+        (b"SCRAM-SHA-256\0\xff\xff\xff\xff", &refused),
+        (b"SCRAM-SHA-256\0\0\0\0\x0cn,,n=,r=abc", &refused),
+        (
+            b"SCRAM-SHA-256\0\0\0\0\x0bn,,n=,r=abc,r=d",
+            &challenged("abc"),
+        ),
+        (b"SCRAM-SHA-256-PLUS\0\0\0\0\x0bn,,n=,r=abc", &refused),
+        (b"\xff\0\0\0\0\x0bn,,n=,r=abc", &refused),
+    ] {
+        let name = format!("body {:?}", String::from_utf8_lossy(body));
+        cases.push((name, frame(b'p', body), expected.clone()));
+    }
+    cases.push((
+        "a query".into(),
+        frame(b'Q', b"SELECT 1\0"),
+        hung_up.clone(),
+    ));
+    cases.push(("length 3".into(), b"p\0\0\0\x03".to_vec(), hung_up.clone()));
+    for (len, fits) in [
+        (16 * KIB, true),
+        (16 * KIB + 1, true),
+        (MAX_SASL_MESSAGE_LEN, true),
+        (MAX_SASL_MESSAGE_LEN + 1, false),
+        (2 * MAX_SASL_MESSAGE_LEN, false),
+    ] {
+        let abc = challenged("abc");
+        let expected = if fits { &abc } else { &hung_up };
+        cases.push((
+            format!("first message, length {len}"),
+            sasl_initial_of_len(len),
+            expected.clone(),
+        ));
+        let expected = if fits {
+            &abc[..]
+        } else {
+            &[abc[0].clone(), end.clone()]
+        };
+        cases.push((
+            format!("last message, length {len}"),
+            [
+                sasl_initial(b"n,,n=,r=abc"),
+                frame(b'p', &vec![b'x'; len - 4]),
+            ]
+            .concat(),
+            expected.to_vec(),
+        ));
+    }
+    assert_eq!(MAX_SASL_MESSAGE_LEN, 64 * KIB);
+
+    let mut wrong = Vec::new();
+    for (name, mut messages, expected) in cases {
+        messages.extend(&bad_final);
+        let known = login_answers(port, "postgres@main", &messages).await;
+        let unknown = login_answers(port, "postgres@no-such", &messages).await;
+        if known != expected || unknown != expected {
+            wrong.push(format!(
+                "{name}\n  expected {expected:?}\n  known    {known:?}\n  unknown  {unknown:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // Even a message of the wrong kind is read to its end first.
+    for user in ["postgres@main", "postgres@no-such"] {
+        let mut s = start_login(port, user).await;
+        s.write_all(b"Q\0\0\0\x08").await.unwrap();
+        let early = tokio::time::timeout(Duration::from_millis(100), s.read_u8()).await;
+        assert!(early.is_err(), "{user}: {early:?}");
+        s.write_all(b"abcd").await.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(20), s.read_u8()).await;
+        assert!(end.expect("still open").is_err(), "{user}");
+    }
+
+    // A client that stops sending still gets the answer.
+    for user in ["postgres@main", "postgres@no-such"] {
+        let mut s = start_login(port, user).await;
+        s.write_all(&sasl_initial(b"n,,n=,r=abc")).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut answer = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(20), s.read_to_end(&mut answer));
+        read.await.expect("still open").unwrap();
+        assert!(
+            answer[5..].starts_with(b"\0\0\0\x0br=abc"),
+            "{user}: {answer:?}"
+        );
+    }
 }

@@ -1235,15 +1235,13 @@ name = "kvist-proxy"
 version = "0.3.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "bytes",
  "chrono",
  "dashmap",
- "hmac 0.13.0",
  "kvist-core",
  "kvist-db",
+ "kvist-wire",
  "libc",
- "rand 0.9.5",
  "rustls",
  "rustls-pki-types",
  "serde",

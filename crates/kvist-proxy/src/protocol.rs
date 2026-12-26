@@ -3,15 +3,17 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
-use hmac::{Hmac, KeyInit, Mac};
+use bytes::BytesMut;
 use kvist_core::{KvistError, Result};
-use rand::RngCore;
-use sha2::Sha256;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use kvist_wire::auth::{
+    MAX_SASL_MESSAGE_LEN, ScramServerState, random_password, write_auth_sasl,
+    write_auth_sasl_continue,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
-type HmacSha256 = Hmac<Sha256>;
+use crate::server::relay;
+
+/// As long as the server of a branch gives a client to log in.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(60);
 
 const SSL_REQUEST_CODE: u32 = 80877103;
@@ -332,140 +334,59 @@ pub fn encode_pg_error(sqlstate: &str, message: &str) -> Vec<u8> {
     out
 }
 
-/// Takes exactly as long as `pbkdf2_sha256` in `kvist-wire`, see there.
-fn pbkdf2_sha256_dummy(password: &[u8], salt: &[u8], iterations: u32) {
-    let keyed = HmacSha256::new_from_slice(password).expect("HMAC accepts any key length");
-    let mut first = keyed.clone();
-    first.update(salt);
-    first.update(&1u32.to_be_bytes());
-    let mut u: [u8; 32] = first.finalize().into_bytes().into();
-    let mut out = u;
-    for _ in 1..iterations {
-        let mut round = keyed.clone();
-        round.update(&u);
-        u = round.finalize().into_bytes().into();
-        for (o, b) in out.iter_mut().zip(u.iter()) {
-            *o ^= *b;
-        }
-    }
-    std::hint::black_box(out);
-}
-
-fn encode_auth_sasl() -> Vec<u8> {
-    let mech = b"SCRAM-SHA-256\0\0";
-    let mut out = Vec::with_capacity(1 + 4 + 4 + mech.len());
-    out.push(b'R');
-    out.extend_from_slice(&((4 + 4 + mech.len()) as i32).to_be_bytes());
-    out.extend_from_slice(&10i32.to_be_bytes());
-    out.extend_from_slice(mech);
-    out
-}
-
-fn encode_auth_sasl_continue(server_first: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + 4 + 4 + server_first.len());
-    out.push(b'R');
-    out.extend_from_slice(&((4 + 4 + server_first.len()) as i32).to_be_bytes());
-    out.extend_from_slice(&11i32.to_be_bytes());
-    out.extend_from_slice(server_first.as_bytes());
-    out
-}
-
-async fn read_sasl_message<S>(stream: &mut S) -> Result<Option<Vec<u8>>>
-where
-    S: AsyncRead + Unpin,
-{
-    let mut header = [0u8; 5];
-    match tokio::time::timeout(LOGIN_TIMEOUT, stream.read_exact(&mut header)).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Ok(Err(e)) => return Err(KvistError::Proxy(format!("failed reading SASL frame: {e}"))),
-        Err(_) => return Err(KvistError::Proxy("SASL auth handshake timed out".into())),
-    }
-    if header[0] != b'p' {
+/// A message of a client that logs in. `None` if it is too long or of another kind, which the
+/// server of a branch notices only after it read the whole message.
+async fn read_sasl_message(stream: &mut DuplexStream) -> io::Result<Option<Vec<u8>>> {
+    let kind = stream.read_u8().await?;
+    let len = stream.read_u32().await? as usize;
+    if !(4..=MAX_SASL_MESSAGE_LEN).contains(&len) {
         return Ok(None);
     }
-    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-    if !(4..=MAX_STARTUP_LEN).contains(&len) {
-        return Err(KvistError::Proxy("invalid SASL message length".into()));
-    }
     let mut body = vec![0u8; len - 4];
-    tokio::time::timeout(LOGIN_TIMEOUT, stream.read_exact(&mut body))
-        .await
-        .map_err(|_| KvistError::Proxy("SASL auth handshake timed out".into()))?
-        .map_err(|e| KvistError::Proxy(format!("failed reading SASL payload: {e}")))?;
-    Ok(Some(body))
+    stream.read_exact(&mut body).await?;
+    Ok((kind == b'p').then_some(body))
 }
 
-/// Run a dummy SCRAM-SHA-256 challenge-response handshake for an unknown branch and reject with
-/// SQLSTATE `28P01`, so unauthenticated clients cannot enumerate which branches exist.
+/// What the server of a branch does if a client logs in with a wrong password.
+async fn fail_login(mut stream: DuplexStream, user: String) -> io::Result<()> {
+    let mut out = BytesMut::new();
+    write_auth_sasl(&mut out);
+    stream.write_all(&out).await?;
+    out.clear();
+
+    let Some(initial) = read_sasl_message(&mut stream).await? else {
+        return Ok(());
+    };
+    if let Ok((scram, server_first)) =
+        ScramServerState::handle_initial(&random_password(), &initial)
+    {
+        write_auth_sasl_continue(&mut out, &server_first);
+        stream.write_all(&out).await?;
+
+        let Some(last) = read_sasl_message(&mut stream).await? else {
+            return Ok(());
+        };
+        // Whatever the proof is worth, there is no branch to log in to.
+        let _ = scram.handle_final(&last);
+    }
+    let message = format!("password authentication failed for user \"{user}\"");
+    stream.write_all(&encode_pg_error("28P01", &message)).await
+}
+
+/// Turn away a client that asks for an unknown branch with SQLSTATE `28P01`, after the same
+/// SCRAM-SHA-256 handshake as at a branch that exists, so that unauthenticated clients cannot
+/// find out which ones do.
+///
+/// It also takes the same way through `relay`, which decides how answers are split up and how
+/// the connection ends.
 pub async fn reject_unknown_branch_scram<S>(stream: &mut S, user: &str) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let auth_failed = || {
-        encode_pg_error(
-            "28P01",
-            &format!("password authentication failed for user \"{user}\""),
-        )
-    };
-    stream
-        .write_all(&encode_auth_sasl())
-        .await
-        .map_err(|e| KvistError::Proxy(format!("failed writing SASL challenge: {e}")))?;
-
-    let Some(init_body) = read_sasl_message(stream).await? else {
-        return Ok(());
-    };
-    let Some(mech_end) = init_body.iter().position(|&b| b == 0) else {
-        let _ = stream.write_all(&auth_failed()).await;
-        return Ok(());
-    };
-    let mech = std::str::from_utf8(&init_body[..mech_end]).unwrap_or("");
-    let pos = mech_end + 1;
-    if mech != "SCRAM-SHA-256" || pos + 4 > init_body.len() {
-        let _ = stream.write_all(&auth_failed()).await;
-        return Ok(());
-    }
-    let init_len = i32::from_be_bytes(init_body[pos..pos + 4].try_into().unwrap());
-    if init_len < 0 || pos + 4 + init_len as usize > init_body.len() {
-        let _ = stream.write_all(&auth_failed()).await;
-        return Ok(());
-    }
-    let Ok(client_first) = std::str::from_utf8(&init_body[pos + 4..pos + 4 + init_len as usize])
-    else {
-        let _ = stream.write_all(&auth_failed()).await;
-        return Ok(());
-    };
-    let Some((_, bare)) = client_first.split_once(",,") else {
-        let _ = stream.write_all(&auth_failed()).await;
-        return Ok(());
-    };
-    let Some(client_nonce) = bare.split(',').find_map(|p| p.strip_prefix("r=")) else {
-        let _ = stream.write_all(&auth_failed()).await;
-        return Ok(());
-    };
-
-    let mut salt = [0u8; 16];
-    let mut srv_nonce = [0u8; 18];
-    let mut dummy_pw = [0u8; 24];
-    rand::rng().fill_bytes(&mut salt);
-    rand::rng().fill_bytes(&mut srv_nonce);
-    rand::rng().fill_bytes(&mut dummy_pw);
-    pbkdf2_sha256_dummy(&dummy_pw, &salt, 4096);
-    let server_first = format!(
-        "r={client_nonce}{},s={},i=4096",
-        B64.encode(srv_nonce),
-        B64.encode(salt)
-    );
-    stream
-        .write_all(&encode_auth_sasl_continue(&server_first))
-        .await
-        .map_err(|e| KvistError::Proxy(format!("failed writing SASL continue: {e}")))?;
-
-    if read_sasl_message(stream).await?.is_none() {
-        return Ok(());
-    }
-    let _ = stream.write_all(&auth_failed()).await;
+    let (proxy, backend) = tokio::io::duplex(MAX_SASL_MESSAGE_LEN);
+    let login = fail_login(backend, user.to_string());
+    tokio::spawn(tokio::time::timeout(LOGIN_TIMEOUT, login));
+    relay(stream, proxy).await;
     Ok(())
 }
 

@@ -272,11 +272,20 @@ async fn hostile_clients_give_their_slot_back() {
             client.write_all(bytes).await.unwrap();
             if stalls {
                 // The clock jumps to the next timeout whenever everybody waits.
+                // It can do so before the system delivers what the proxy sent, so that only the
+                // real time tells whether the proxy waits forever.
+                let started = std::time::Instant::now();
                 tokio::time::pause();
-                let mut answer = Vec::new();
-                let end = tokio::time::timeout(LONG, client.read_to_end(&mut answer)).await;
+                loop {
+                    match tokio::time::timeout(LONG, client.read(&mut [0; 512])).await {
+                        Ok(Ok(1..)) => {}
+                        Ok(Ok(0) | Err(_)) => break,
+                        Err(_) => {
+                            assert!(started.elapsed() < LONG, "{name}: the proxy waits forever")
+                        }
+                    }
+                }
                 tokio::time::resume();
-                assert!(end.is_ok(), "{name}: the proxy waits forever");
             }
             drop(client);
             // Nobody else gets in as long as this one counts.

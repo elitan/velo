@@ -669,7 +669,10 @@ enum NoMoreRequests {
 /// It is over when the backend closes it, whatever the client does then: one that never hangs up,
 /// or never reads, must not keep its connection slot. It is not over when only the client stops
 /// sending.
-async fn relay<C: AsyncRead + AsyncWrite + Unpin>(client: &mut C, backend: DuplexStream) {
+pub(crate) async fn relay<C: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut C,
+    backend: DuplexStream,
+) {
     let (mut from_client, mut to_client) = tokio::io::split(client);
     let (mut from_backend, mut to_backend) = tokio::io::split(backend);
     // The client did not take an answer for a while.
