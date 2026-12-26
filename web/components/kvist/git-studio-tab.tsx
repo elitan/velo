@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { ArrowRightIcon, GitMergeIcon } from "lucide-react";
-import { api, navigate, type BranchView, type DataDiffOutput } from "northstack";
+import { api, navigate, type BranchListItem, type BranchView, type DataDiffOutput } from "northstack";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -121,7 +121,7 @@ function Studio({ view, into }: { view: BranchView; into?: string }) {
   );
 }
 
-function Changes({ source, target }: { source: BranchView; target: BranchView }) {
+function Changes({ source, target }: { source: BranchView; target: BranchListItem }) {
   const diff = api.branches.dataDiff.useQuery({
     sourceBranchId: source.branch.id,
     targetBranchId: target.branch.id,
@@ -204,7 +204,7 @@ function MergeButton({
   keep,
 }: {
   source: BranchView;
-  target: BranchView;
+  target: BranchListItem;
   diff: DataDiffOutput;
   keep: Side | null;
 }) {

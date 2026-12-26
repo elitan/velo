@@ -6,7 +6,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { BranchView, Snapshot } from "northstack";
+import type { BranchListItem, BranchView, Snapshot } from "northstack";
 import { CreateBackupDialog } from "./create-backup-dialog";
 import { CreateBranchDialog } from "./create-branch-dialog";
 import {
@@ -22,9 +22,9 @@ import type { RecoverySource } from "./use-recovery";
 
 export type DialogRequest =
   | { kind: "create-branch"; projectId: string; parentId?: string; snapshot?: Snapshot }
-  | { kind: "reset-branch"; view: BranchView }
-  | { kind: "delete-branch"; view: BranchView }
-  | { kind: "rotate-password"; view: BranchView }
+  | { kind: "reset-branch"; view: BranchListItem }
+  | { kind: "delete-branch"; view: BranchListItem }
+  | { kind: "rotate-password"; view: BranchListItem }
   | { kind: "expiry"; view: BranchView }
   | { kind: "new-project" }
   | { kind: "create-backup"; projectId: string }

@@ -31,7 +31,7 @@ use server::features::backups::types::{
     CreateBackupOutput, DeleteBackupOutput, ListBackupsOutput, RecoveryOutput, TestS3Output,
     VerifyBackupOutput,
 };
-use server::features::branches::types::{CreateBranchOutput, ListBranchesOutput};
+use server::features::branches::types::{BranchView, CreateBranchOutput};
 use server::features::explorer::types::RunSqlOutput;
 use server::features::projects::types::CreateProjectOutput;
 use server::features::system::types::SystemOverview;
@@ -793,22 +793,17 @@ async fn proxy_bind_vs_public_host_and_port_uris_and_api_keys_flag() {
         .await
         .unwrap();
 
-    // Connection URIs from branches.list use public host & port, not 0.0.0.0!
+    // Connection URIs from branches.get use public host & port, not 0.0.0.0!
     let overview: SystemOverview = client.call("system.overview", &()).await.unwrap();
     assert_eq!(overview.proxy_host, "db.acme.internal");
     assert_eq!(overview.proxy_port, 5432);
     assert_eq!(overview.proxy_bind_host, "0.0.0.0");
     assert_eq!(overview.proxy_bind_port, 54320);
 
-    let branches: ListBranchesOutput = client
-        .call("branches.list", &json!({ "projectId": proj.project.id }))
+    let root_view: BranchView = client
+        .call("branches.get", &json!({ "id": proj.root_branch.id }))
         .await
         .unwrap();
-    let root_view = branches
-        .branches
-        .iter()
-        .find(|b| b.branch.id == proj.root_branch.id)
-        .expect("root branch view");
     assert_eq!(root_view.connection.proxy_host, "db.acme.internal");
     assert_eq!(root_view.connection.proxy_port, 5432);
     assert!(

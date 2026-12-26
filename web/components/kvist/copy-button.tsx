@@ -5,11 +5,16 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
-async function writeClipboard(text: string): Promise<void> {
+async function writeClipboard(value: string | Promise<string>): Promise<void> {
   if (navigator.clipboard) {
-    await navigator.clipboard.writeText(text);
-    return;
+    if (typeof value === "string") return navigator.clipboard.writeText(value);
+    // Safari only allows a write that starts during the click, so it gets the promise.
+    const blob = value.then((text) => new Blob([text], { type: "text/plain" }));
+    // A failure is also reported by `write`, and by the caller's own promise.
+    blob.catch(() => {});
+    return navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
   }
+  const text = typeof value === "string" ? value : await value;
   // Plain-http hosts (common when self-hosting) have no async clipboard.
   const area = document.createElement("textarea");
   area.value = text;
@@ -23,20 +28,24 @@ async function writeClipboard(text: string): Promise<void> {
   if (!ok) throw new Error("copy failed");
 }
 
-/** Copies `value`. Icon-only by default; pass `children` for a labelled button. */
+/**
+ * Copies `value`, or what `value` loads when clicked. Icon-only by default; pass
+ * `children` for a labelled button.
+ */
 export function CopyButton({
   value,
   label,
   children,
   className,
 }: {
-  value: string;
+  value: string | (() => Promise<string>);
   /** What gets copied, e.g. "connection URI". */
   label: string;
   children?: string;
   className?: string;
 }) {
   const [copied, setCopied] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
 
   useEffect(
     function resetAfterCopy() {
@@ -48,8 +57,22 @@ export function CopyButton({
   );
 
   async function copy() {
+    if (isLoading) return;
+    const text = typeof value === "string" ? value : value();
+    const written = writeClipboard(text);
+    // Handled below, but only after the text itself has loaded.
+    written.catch(() => {});
+    setIsLoading(true);
     try {
-      await writeClipboard(value);
+      await text;
+    } catch (error) {
+      toast.error(`Could not load the ${label}`, { description: (error as Error).message });
+      return;
+    } finally {
+      setIsLoading(false);
+    }
+    try {
+      await written;
       setCopied(true);
     } catch {
       toast.error(`Could not copy the ${label}`, {
@@ -76,7 +99,11 @@ export function CopyButton({
           size="icon-sm"
           onClick={copy}
           aria-label={`Copy ${label}`}
-          className={cn("text-muted-foreground hover:text-foreground", className)}
+          aria-busy={isLoading}
+          className={cn(
+            "text-muted-foreground hover:text-foreground aria-busy:animate-pulse",
+            className,
+          )}
         >
           {icon}
         </Button>

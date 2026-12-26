@@ -1,8 +1,51 @@
-import { api, useParams, usePathname, useSearchParams, type ProjectSummary } from "northstack";
+import { useMemo } from "react";
+import { useSuspenseQuery, type QueryClient } from "@tanstack/react-query";
+import {
+  api,
+  call,
+  useParams,
+  usePathname,
+  useSearchParams,
+  type ListBranchesOutput,
+  type ProjectSummary,
+  type RpcClientError,
+} from "northstack";
+import { inTurn } from "@/lib/in-turn";
+
+const LIST_KEY = ["branches", "list", {}];
+
+let listClient: QueryClient | undefined;
+const loadList = inTurn(
+  (signal) => call("branches.list", {}, { signal }),
+  (list) => listClient?.setQueryData<ListBranchesOutput>(LIST_KEY, list),
+);
+
+/**
+ * Not `api.branches.list.useQuery`: that starts over on every change to any branch,
+ * so a long list would stand still for as long as someone keeps creating branches.
+ */
+export function useBranchList(): ListBranchesOutput {
+  return useSuspenseQuery<ListBranchesOutput, RpcClientError>({
+    queryKey: LIST_KEY,
+    queryFn: ({ client }) => {
+      listClient = client;
+      return loadList();
+    },
+  }).data;
+}
 
 /** Every branch on the engine. One shared query: the sidebar and tree filter it locally. */
 export function useAllBranches() {
-  return api.branches.list.useQuery({}).branches;
+  return useBranchList().branches;
+}
+
+/** One project's branches. The same array until something in the list changes. */
+export function useProjectBranches(projectId: string | undefined) {
+  const branches = useAllBranches();
+  return useMemo(
+    () => branches.filter((b) => b.branch.projectId === projectId),
+    [branches, projectId],
+  );
 }
 
 /**

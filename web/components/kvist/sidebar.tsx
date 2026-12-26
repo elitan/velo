@@ -1,3 +1,4 @@
+import { useMemo, useState } from "react";
 import {
   ActivityIcon,
   ArchiveRestoreIcon,
@@ -23,14 +24,15 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { plural } from "@/lib/format";
-import { flattenTree } from "@/lib/tree";
+import { flattenTree, type TreeNode } from "@/lib/tree";
 import { cn } from "@/lib/utils";
 import { KvistMark } from "./brand";
 import { CommandButton } from "./command-palette";
 import { useOpenDialog } from "./dialogs";
 import { PanelBoundary, SkeletonRows } from "./panel-boundary";
 import { StatusDot } from "./status";
-import { projectHref, useActiveProject, useAllBranches } from "./use-active-project";
+import { projectHref, useActiveProject, useProjectBranches } from "./use-active-project";
+import { useRowWindow } from "./use-row-window";
 
 export function Sidebar() {
   return (
@@ -198,36 +200,69 @@ function ProjectSwitcher() {
 }
 
 function BranchJumpList({ projectId }: { projectId: string | undefined }) {
-  const pathname = usePathname();
-  const rows = flattenTree(useAllBranches().filter((b) => b.branch.projectId === projectId));
+  const branches = useProjectBranches(projectId);
+  const rows = useMemo(() => flattenTree(branches), [branches]);
   if (rows.length === 0) return <div className="flex-1" />;
   return (
     <nav aria-label="Jump to branch" className="mt-6 flex min-h-0 flex-1 flex-col">
       <p className="px-5 pb-1.5 text-xs text-muted-foreground">Jump to branch</p>
-      <ul className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-3 pb-3">
-        {rows.map(({ depth, view: { branch } }) => {
-          const href = `/branches/${branch.id}`;
-          const isCurrent = pathname === href;
-          return (
-            <li key={branch.id}>
-              <a
-                href={href}
-                aria-current={isCurrent ? "page" : undefined}
-                title={branch.name}
-                className={cn(navItemClass(isCurrent), "h-7 max-lg:h-9")}
-                // Shows the tree's shape, but stops before deep names run out of room.
-                style={{ paddingLeft: 8 + Math.min(depth, 4) * 12 }}
-              >
-                <span className="flex w-4 shrink-0 justify-center">
-                  <StatusDot status={branch.status} />
-                </span>
-                <span className="truncate">{branch.name}</span>
-              </a>
-            </li>
-          );
-        })}
-      </ul>
+      <JumpRows rows={rows} />
     </nav>
+  );
+}
+
+function JumpRows({ rows }: { rows: TreeNode[] }) {
+  const pathname = usePathname();
+  const [focusedId, setFocusedId] = useState<string>();
+  const current = rows.findIndex(({ view }) => pathname === `/branches/${view.branch.id}`);
+  const focused = rows.findIndex(({ view }) => view.branch.id === focusedId);
+  const { ref, pieces, rowHeight, isPartial } = useRowWindow<HTMLUListElement>({
+    count: rows.length,
+    estimate: 30,
+    keep: focused === -1 ? [current] : [current, focused - 1, focused, focused + 1],
+  });
+  return (
+    <ul ref={ref} className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pb-2.5">
+      {pieces.map((piece) => {
+        if ("rows" in piece) {
+          return (
+            <li
+              key={`gap-${piece.before}`}
+              aria-hidden="true"
+              className="shrink-0"
+              style={{ height: piece.rows * rowHeight }}
+            />
+          );
+        }
+        const node = rows[piece.row];
+        if (!node) return null;
+        const { branch } = node.view;
+        const isCurrent = piece.row === current;
+        return (
+          <li
+            key={branch.id}
+            aria-setsize={isPartial ? rows.length : undefined}
+            aria-posinset={isPartial ? piece.row + 1 : undefined}
+            onFocus={() => setFocusedId(branch.id)}
+            className="shrink-0 pb-0.5"
+          >
+            <a
+              href={`/branches/${branch.id}`}
+              aria-current={isCurrent ? "page" : undefined}
+              title={branch.name}
+              className={cn(navItemClass(isCurrent), "h-7 max-lg:h-9")}
+              // Shows the tree's shape, but stops before deep names run out of room.
+              style={{ paddingLeft: 8 + Math.min(node.depth, 4) * 12 }}
+            >
+              <span className="flex w-4 shrink-0 justify-center">
+                <StatusDot status={branch.status} />
+              </span>
+              <span className="truncate">{branch.name}</span>
+            </a>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 

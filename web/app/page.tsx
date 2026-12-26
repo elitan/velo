@@ -6,13 +6,13 @@ import { NoProject } from "@/components/kvist/no-project";
 import { PanelBoundary } from "@/components/kvist/panel-boundary";
 import { Page, PageHeader, Section } from "@/components/kvist/section";
 import { TelemetryStrip, TelemetryStripFallback } from "@/components/kvist/telemetry-strip";
-import { useActiveProject, useAllBranches } from "@/components/kvist/use-active-project";
+import { useActiveProject, useProjectBranches } from "@/components/kvist/use-active-project";
 import { plural } from "@/lib/format";
 
 export default function BranchesPage() {
   const { active } = useActiveProject();
   const openDialog = useOpenDialog();
-  const branches = useAllBranches().filter((b) => b.branch.projectId === active?.project.id);
+  const branches = useProjectBranches(active?.project.id);
 
   if (!active) {
     return (

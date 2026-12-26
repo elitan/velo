@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-use crate::db::{Branch, BranchCloneStrategy, BranchEvent, BranchEventType};
+use crate::db::{Branch, BranchCloneStrategy, BranchEvent, BranchEventType, BranchStatus};
 use crate::ops::BranchConnectionInfo;
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -33,7 +33,43 @@ pub struct ListBranchesInput {
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ListBranchesOutput {
-    pub branches: Vec<BranchView>,
+    pub branches: Vec<BranchListItem>,
+    /// Branches have a password of their own, see `BranchConnectionInfo`.
+    pub has_passwords: bool,
+}
+
+/// A branch as the dashboard lists it: the part of [`BranchView`] that a list shows. Every page
+/// loads all branches, so connection strings, which are long and hold the password, are only in
+/// the answer about one branch.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchListItem {
+    pub branch: ListedBranch,
+    pub project_slug: String,
+    pub parent_slug: Option<String>,
+    pub active_connections: u32,
+    pub snapshot_count: i64,
+    pub warm_standby_ready: bool,
+}
+
+/// The columns of [`Branch`] that a list shows.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ListedBranch {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub parent_branch_id: Option<Uuid>,
+    pub slug: String,
+    pub name: String,
+    pub is_root: bool,
+    pub status: BranchStatus,
+    pub clone_strategy: BranchCloneStrategy,
+    pub last_create_ms: Option<f64>,
+    pub last_wake_ms: Option<f64>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub last_active_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub protected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

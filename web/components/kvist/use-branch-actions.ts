@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { api, navigate, type BranchView } from "northstack";
+import { api, navigate, type BranchListItem, type BranchView } from "northstack";
 import { toast } from "sonner";
 import { describePhases, formatMs } from "@/lib/format";
 
@@ -9,11 +9,16 @@ export function toastError(title: string) {
   };
 }
 
+/** Reports a failure even when the row that started it is no longer drawn. */
+function report(action: Promise<unknown>, failure: string) {
+  action.catch(toastError(failure));
+}
+
 /** Shown wherever protection turns delete and reset off. */
 export const PROTECTED_HINT = "Protected branch — unprotect to delete or reset";
 
 /** Quick actions on one branch, each with a toast that says what happened and how fast. */
-export function useBranchActions(view: BranchView) {
+export function useBranchActions(view: BranchListItem) {
   const queryClient = useQueryClient();
   const { id, slug } = view.branch;
 
@@ -70,18 +75,15 @@ export function useBranchActions(view: BranchView) {
   });
 
   return {
-    freeze: () => freeze.mutate({ id }, { onError: toastError(`Could not freeze ${slug}`) }),
-    stop: () => stop.mutate({ id }, { onError: toastError(`Could not stop ${slug}`) }),
-    wake: () => wake.mutate({ id }, { onError: toastError(`Could not wake ${slug}`) }),
+    freeze: () => report(freeze.mutateAsync({ id }), `Could not freeze ${slug}`),
+    stop: () => report(stop.mutateAsync({ id }), `Could not stop ${slug}`),
+    wake: () => report(wake.mutateAsync({ id }), `Could not wake ${slug}`),
     snapshot: () =>
-      snapshot.mutate(
-        { branchId: id },
-        { onError: toastError(`Could not capture a snapshot of ${slug}`) },
-      ),
+      report(snapshot.mutateAsync({ branchId: id }), `Could not capture a snapshot of ${slug}`),
     toggleProtected: () =>
-      protect.mutate(
-        { id, protected: !view.branch.protected },
-        { onError: toastError(`Could not change protection on ${slug}`) },
+      report(
+        protect.mutateAsync({ id, protected: !view.branch.protected }),
+        `Could not change protection on ${slug}`,
       ),
     isPending:
       freeze.isPending ||

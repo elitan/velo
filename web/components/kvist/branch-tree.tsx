@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useDeferredValue, useMemo, useState, type ReactNode } from "react";
 import {
   ClockIcon,
   EllipsisIcon,
@@ -15,7 +15,7 @@ import {
   Trash2Icon,
   ZapIcon,
 } from "lucide-react";
-import type { BranchStatus, BranchView } from "northstack";
+import { api, type BranchListItem, type BranchStatus } from "northstack";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -46,7 +46,9 @@ import { COLUMN_HEAD } from "./section";
 import { Segmented } from "./segmented";
 import { StatusDot, StatusText, statusLabel } from "./status";
 import { TimeAgo, useNow } from "./time";
+import { useBranchList } from "./use-active-project";
 import { PROTECTED_HINT, useBranchActions } from "./use-branch-actions";
+import { useRowWindow } from "./use-row-window";
 
 type StatusFilter = "all" | BranchStatus;
 
@@ -54,14 +56,34 @@ type StatusFilter = "all" | BranchStatus;
 const FILTER_ORDER: BranchStatus[] = ["error", "creating", "running", "frozen", "stopped"];
 
 /** The project's branches as a tree, with a way to narrow it down. */
-export function BranchTree({ branches }: { branches: BranchView[] }) {
+export function BranchTree({ branches }: { branches: BranchListItem[] }) {
+  // Asked here and handed down: a row that asks would refetch the list as it scrolls into view.
+  const { hasPasswords } = useBranchList();
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState<StatusFilter>("all");
 
-  if (branches.length <= 1) return <BranchTable rows={flattenTree(branches)} />;
+  // The text box answers at once. A long list follows when there is time to draw it.
+  const text = useDeferredValue(query.trim());
+  const isFiltered = text !== "" || status !== "all";
 
-  const counts = new Map<BranchStatus, number>();
-  for (const { branch } of branches) counts.set(branch.status, (counts.get(branch.status) ?? 0) + 1);
+  const counts = useMemo(() => {
+    const counts = new Map<BranchStatus, number>();
+    for (const { branch } of branches) {
+      counts.set(branch.status, (counts.get(branch.status) ?? 0) + 1);
+    }
+    return counts;
+  }, [branches]);
+  const { rows, matchIds } = useMemo(() => {
+    const { branches: shown, matchIds } = withAncestors(
+      branches,
+      ({ branch }) =>
+        (status === "all" || branch.status === status) && matches(text, branch.name, branch.slug),
+    );
+    return { rows: flattenTree(shown), matchIds };
+  }, [branches, text, status]);
+
+  if (branches.length <= 1) return <BranchTable rows={rows} hasPasswords={hasPasswords} />;
+
   const options = [
     { value: "all" as StatusFilter, label: `All ${formatCount(branches.length)}` },
     // The chosen state stays listed after its last branch leaves it.
@@ -70,14 +92,6 @@ export function BranchTree({ branches }: { branches: BranchView[] }) {
       label: `${statusLabel(s)} ${formatCount(counts.get(s) ?? 0)}`,
     })),
   ];
-
-  const text = query.trim();
-  const isFiltered = text !== "" || status !== "all";
-  const { branches: shown, matchIds } = withAncestors(
-    branches,
-    ({ branch }) =>
-      (status === "all" || branch.status === status) && matches(text, branch.name, branch.slug),
-  );
 
   return (
     <>
@@ -123,21 +137,49 @@ export function BranchTree({ branches }: { branches: BranchView[] }) {
           </Button>
         </div>
       ) : (
-        <BranchTable rows={flattenTree(shown)} matchIds={isFiltered ? matchIds : undefined} />
+        <BranchTable
+          rows={rows}
+          matchIds={isFiltered ? matchIds : undefined}
+          hasPasswords={hasPasswords}
+        />
       )}
     </>
   );
 }
 
-function BranchTable({ rows, matchIds }: { rows: TreeNode[]; matchIds?: Set<string> }) {
+const BranchTable = memo(function BranchTable({
+  rows,
+  matchIds,
+  hasPasswords,
+}: {
+  rows: TreeNode[];
+  matchIds?: Set<string>;
+  hasPasswords: boolean;
+}) {
+  const [focusedId, setFocusedId] = useState<string>();
+  const focused = rows.findIndex((node) => node.view.branch.id === focusedId);
+  const { ref, pieces, rowHeight, isPartial } = useRowWindow<HTMLTableSectionElement>({
+    count: rows.length,
+    estimate: 57,
+    // Its neighbours too, so Tab goes on from a row that was scrolled away.
+    keep: focused === -1 ? [] : [focused - 1, focused, focused + 1],
+  });
+  // Columns fit what is drawn. Without a floor they would shift while you scroll.
+  const atLeast = (width: string) => isPartial && width;
   return (
-    <Table>
+    <Table aria-rowcount={isPartial ? rows.length + 1 : undefined}>
       <TableHeader>
-        <TableRow className="hover:bg-transparent">
+        <TableRow className="hover:bg-transparent" aria-rowindex={isPartial ? 1 : undefined}>
           <TableHead className={cn(COLUMN_HEAD, "pl-5")}>Branch</TableHead>
-          <TableHead className={cn(COLUMN_HEAD, "hidden px-4 sm:table-cell")}>State</TableHead>
-          <TableHead className={cn(COLUMN_HEAD, "hidden px-4 md:table-cell")}>Created</TableHead>
-          <TableHead className={cn(COLUMN_HEAD, "hidden px-4 lg:table-cell")}>Last wake</TableHead>
+          <TableHead className={cn(COLUMN_HEAD, "hidden px-4 sm:table-cell", atLeast("min-w-22"))}>
+            State
+          </TableHead>
+          <TableHead className={cn(COLUMN_HEAD, "hidden px-4 md:table-cell", atLeast("min-w-30"))}>
+            Created
+          </TableHead>
+          <TableHead className={cn(COLUMN_HEAD, "hidden px-4 lg:table-cell", atLeast("min-w-24"))}>
+            Last wake
+          </TableHead>
           <TableHead className={cn(COLUMN_HEAD, "hidden px-4 text-right lg:table-cell")}>
             Connections
           </TableHead>
@@ -149,26 +191,61 @@ function BranchTable({ rows, matchIds }: { rows: TreeNode[]; matchIds?: Set<stri
           </TableHead>
         </TableRow>
       </TableHeader>
-      <TableBody>
-        {rows.map((node) => (
-          <BranchRow
-            key={node.view.branch.id}
-            node={node}
-            isContext={matchIds !== undefined && !matchIds.has(node.view.branch.id)}
-          />
-        ))}
+      <TableBody ref={ref}>
+        {pieces.map((piece): ReactNode => {
+          if ("rows" in piece) {
+            return (
+              <tr
+                key={`gap-${piece.before}`}
+                aria-hidden="true"
+                style={{ height: piece.rows * rowHeight }}
+              >
+                <td className="p-0" />
+              </tr>
+            );
+          }
+          const node = rows[piece.row];
+          if (!node) return null;
+          const { id } = node.view.branch;
+          return (
+            <BranchRow
+              key={id}
+              node={node}
+              isContext={matchIds !== undefined && !matchIds.has(id)}
+              hasPassword={hasPasswords}
+              rowIndex={isPartial ? piece.row + 2 : undefined}
+              onFocus={setFocusedId}
+            />
+          );
+        })}
       </TableBody>
     </Table>
   );
-}
+});
 
 /** `isContext` marks an ancestor that is only here to place a match in the tree. */
-function BranchRow({ node, isContext }: { node: TreeNode; isContext: boolean }) {
+const BranchRow = memo(function BranchRow({
+  node,
+  isContext,
+  hasPassword,
+  rowIndex,
+  onFocus,
+}: {
+  node: TreeNode;
+  isContext: boolean;
+  hasPassword: boolean;
+  /** Its place in the whole table, for screen readers, when only a part is drawn. */
+  rowIndex: number | undefined;
+  onFocus: (id: string) => void;
+}) {
   const { view } = node;
   const { branch } = view;
   const openDialog = useOpenDialog();
   return (
     <TableRow
+      aria-rowindex={rowIndex}
+      // Also fires for the row's menu, which is drawn elsewhere on the page.
+      onFocus={() => onFocus(branch.id)}
       className={cn(
         "relative border-0 [&>td]:border-t first:[&>td]:border-t-0",
         isContext && "[&>td>*]:opacity-50 hover:[&>td>*]:opacity-100 focus-within:[&>td>*]:opacity-100",
@@ -256,15 +333,20 @@ function BranchRow({ node, isContext }: { node: TreeNode; isContext: boolean }) 
             <TooltipContent>Branch from here</TooltipContent>
           </Tooltip>
           <CopyButton
-            value={view.connection.uri}
+            value={() => loadConnectionUri(branch.id)}
             label="connection URI"
             className="hidden sm:inline-flex"
           />
-          <BranchMenu view={view} />
+          <BranchMenu view={view} hasPassword={hasPassword} />
         </div>
       </TableCell>
     </TableRow>
   );
+});
+
+/** The list leaves connection strings out, since they hold passwords. */
+async function loadConnectionUri(id: string): Promise<string> {
+  return (await api.branches.get.call({ id })).connection.uri;
 }
 
 function Quiet({ value }: { value: number }) {
@@ -369,7 +451,15 @@ export function ExpiryPill({ iso }: { iso: string }) {
 }
 
 /** `inHeader` leaves out what the branch page already has as buttons. */
-export function BranchMenu({ view, inHeader }: { view: BranchView; inHeader?: boolean }) {
+export function BranchMenu({
+  view,
+  hasPassword,
+  inHeader,
+}: {
+  view: BranchListItem;
+  hasPassword: boolean;
+  inHeader?: boolean;
+}) {
   const { branch } = view;
   const openDialog = useOpenDialog();
   const actions = useBranchActions(view);
@@ -425,7 +515,7 @@ export function BranchMenu({ view, inHeader }: { view: BranchView; inHeader?: bo
           {branch.protected ? <ShieldOffIcon /> : <ShieldIcon />}
           {branch.protected ? "Unprotect" : "Protect"}
         </DropdownMenuItem>
-        {view.connection.password ? (
+        {hasPassword ? (
           <DropdownMenuItem onSelect={() => openDialog({ kind: "rotate-password", view })}>
             <KeyRoundIcon />
             Rotate password

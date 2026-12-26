@@ -1,10 +1,10 @@
-import { api, navigate, usePathname, type BranchView } from "northstack";
+import { api, navigate, usePathname, type BranchListItem } from "northstack";
 import { toast } from "sonner";
 import { describePhases, formatMs, plural } from "@/lib/format";
 import { ConfirmDialog } from "./confirm-dialog";
-import { projectHref } from "./use-active-project";
+import { projectHref, useAllBranches } from "./use-active-project";
 
-type Props = { view: BranchView; open: boolean; onOpenChange: (open: boolean) => void };
+type Props = { view: BranchListItem; open: boolean; onOpenChange: (open: boolean) => void };
 
 export function ResetBranchDialog({ view, open, onOpenChange }: Props) {
   const { id, slug } = view.branch;
@@ -45,7 +45,7 @@ export function ResetBranchDialog({ view, open, onOpenChange }: Props) {
 export function DeleteBranchDialog({ view, open, onOpenChange }: Props) {
   const { id, slug, projectId } = view.branch;
   const pathname = usePathname();
-  const siblings = api.branches.list.useQuery({}).branches;
+  const siblings = useAllBranches();
   const children = siblings.filter((b) => b.branch.parentBranchId === id);
   const remove = api.branches.delete.useMutation({
     onSuccess: () => {

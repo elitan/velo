@@ -20,10 +20,10 @@ import {
   SlidersHorizontalIcon,
   type LucideIcon,
 } from "lucide-react";
-import { navigate, usePathname, type BranchView } from "northstack";
+import { navigate, usePathname, type BranchListItem } from "northstack";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
-import { plural } from "@/lib/format";
+import { formatCount, plural } from "@/lib/format";
 import { IS_MAC } from "@/lib/platform";
 import { useOpenDialog, type DialogRequest } from "./dialogs";
 import { PanelBoundary, SkeletonRows } from "./panel-boundary";
@@ -134,6 +134,8 @@ function Kbd({ children, className = "" }: { children: ReactNode; className?: st
 
 /** Before you type, a long branch list would push everything else out of view. */
 const UNFILTERED_BRANCHES = 7;
+/** Nobody reads further than this. Typing one more letter is quicker. */
+const MAX_BRANCHES = 50;
 
 type Command = {
   id: string;
@@ -155,14 +157,18 @@ function Commands({ onDone }: { onDone: () => void }) {
   // This project's branches first, most recently used on top.
   const sorted = useMemo(
     () =>
-      [...branches].sort(
-        (a, b) =>
-          Number(b.branch.projectId === projectId) - Number(a.branch.projectId === projectId) ||
-          Date.parse(b.branch.lastActiveAt) - Date.parse(a.branch.lastActiveAt),
-      ),
+      branches
+        .map(({ branch }) => ({
+          id: branch.id,
+          isHere: Number(branch.projectId === projectId),
+          usedAt: Date.parse(branch.lastActiveAt),
+        }))
+        .sort((a, b) => b.isHere - a.isHere || b.usedAt - a.usedAt)
+        .map(({ id }) => id),
     // The order holds still while the palette is open.
     [],
   );
+  const byId = useMemo(() => new Map(branches.map((view) => [view.branch.id, view])), [branches]);
 
   const go = (href: string) => () => navigate(href);
   const dialog = (request: DialogRequest) => () => openDialog(request);
@@ -245,7 +251,7 @@ function Commands({ onDone }: { onDone: () => void }) {
     };
   }
 
-  function branchItem({ branch, projectSlug }: BranchView): SearchItem {
+  function branchItem({ branch, projectSlug }: BranchListItem): SearchItem {
     return {
       id: branch.id,
       onSelect: select(go(`/branches/${branch.id}`)),
@@ -268,8 +274,8 @@ function Commands({ onDone }: { onDone: () => void }) {
 
   function groupsFor(query: string): SearchGroup[] {
     // Live state comes from `branches`, the held order from `sorted`.
-    const found = sorted.flatMap(({ branch: { id } }) => {
-      const view = branches.find((b) => b.branch.id === id);
+    const found = sorted.flatMap((id) => {
+      const view = byId.get(id);
       if (!view) return [];
       const { name, slug, status } = view.branch;
       const text = [name, slug, view.projectSlug, statusLabel(status), "branch"];
@@ -279,8 +285,11 @@ function Commands({ onDone }: { onDone: () => void }) {
       commands.filter((c) => matches(query, c.label, c.keywords)).map(commandItem);
     return [
       {
-        heading: "Branches",
-        items: found.slice(0, query ? undefined : UNFILTERED_BRANCHES).map(branchItem),
+        heading:
+          query && found.length > MAX_BRANCHES
+            ? `Branches, first ${MAX_BRANCHES} of ${formatCount(found.length)}`
+            : "Branches",
+        items: found.slice(0, query ? MAX_BRANCHES : UNFILTERED_BRANCHES).map(branchItem),
       },
       { heading: "Actions", items: hits(actions) },
       { heading: "Go to", items: hits(pages) },

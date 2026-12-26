@@ -4,7 +4,7 @@ import {
   navigate,
   refresh,
   type BranchCloneStrategy,
-  type BranchView,
+  type BranchListItem,
   type Snapshot,
 } from "northstack";
 import { toast } from "sonner";
@@ -33,6 +33,7 @@ import { cn } from "@/lib/utils";
 import { FormError } from "./confirm-dialog";
 import { TTL_PRESETS } from "./expiry-dialog";
 import { StatusDot } from "./status";
+import { useProjectBranches } from "./use-active-project";
 import { useIsNativeEngine } from "./use-native-engine";
 
 const STRATEGIES: Array<{
@@ -77,9 +78,7 @@ export function CreateBranchDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const isNative = useIsNativeEngine();
-  const branches = api.branches.list
-    .useQuery({})
-    .branches.filter((b) => b.branch.projectId === projectId);
+  const branches = useProjectBranches(projectId);
   const root = branches.find((b) => b.branch.isRoot);
 
   const [name, setName] = useState("");
@@ -265,7 +264,7 @@ function StrategyPicker({
 }: {
   value: BranchCloneStrategy;
   onChange: (value: BranchCloneStrategy) => void;
-  parent: BranchView | undefined;
+  parent: BranchListItem | undefined;
 }) {
   const noStandby = value === "warm_standby" && parent && !parent.warmStandbyReady;
   return (

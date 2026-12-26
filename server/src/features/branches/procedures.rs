@@ -20,8 +20,55 @@ use crate::security::{audit, require_auth};
 
 pub async fn list(ctx: Ctx<AppState>, input: ListBranchesInput) -> RpcResult<ListBranchesOutput> {
     require_auth(&ctx).await?;
-    let branches = list_branches_inner(&ctx.state, input.project_id).await?;
-    Ok(ListBranchesOutput { branches })
+    let state = &ctx.state;
+    let projects = sqlx::query!(r#"SELECT id, slug FROM projects"#)
+        .fetch_all(&state.db)
+        .await?;
+    let projects: HashMap<Uuid, String> = projects.into_iter().map(|p| (p.id, p.slug)).collect();
+
+    let branches = sqlx::query_as!(
+        ListedBranch,
+        r#"SELECT id, project_id, parent_branch_id, slug, name, is_root, status, clone_strategy,
+                  last_create_ms, last_wake_ms, expires_at, last_active_at, created_at, protected
+           FROM branches WHERE $1 IS NULL OR project_id = $1
+           ORDER BY is_root DESC, created_at ASC"#,
+        input.project_id
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let slugs: HashMap<Uuid, String> = branches.iter().map(|b| (b.id, b.slug.clone())).collect();
+
+    let snapshots = sqlx::query!(
+        r#"SELECT branch_id, COUNT(*) AS "count!: i64" FROM snapshots GROUP BY branch_id"#
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let snapshots: HashMap<Uuid, i64> = (snapshots.into_iter())
+        .map(|r| (r.branch_id, r.count))
+        .collect();
+
+    let connections: HashMap<String, u32> = (state.routes.all_stats().into_iter())
+        .map(|s| (s.branch_id, s.active_connections))
+        .collect();
+
+    let branches = branches
+        .into_iter()
+        .filter_map(|branch| {
+            Some(BranchListItem {
+                // A project created since the first query is in the next list.
+                project_slug: projects.get(&branch.project_id)?.clone(),
+                parent_slug: (branch.parent_branch_id).and_then(|id| slugs.get(&id).cloned()),
+                active_connections: *connections.get(&branch.id.to_string()).unwrap_or(&0),
+                snapshot_count: *snapshots.get(&branch.id).unwrap_or(&0),
+                warm_standby_ready: false,
+                branch,
+            })
+        })
+        .collect();
+    Ok(ListBranchesOutput {
+        branches,
+        has_passwords: state.kvistdb.auth_enabled(),
+    })
 }
 
 pub async fn list_branches_inner(
