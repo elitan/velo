@@ -895,3 +895,32 @@ fn a_bulk_write_that_runs_again_keeps_its_place_in_the_queue() {
     }
     assert_eq!(q(&mut c, "SELECT sum(n) FROM t"), "2006");
 }
+
+#[test]
+fn ddl_on_another_branch_does_not_restart_a_checked_statement() {
+    let st = store();
+    let mut a = sess(&st);
+    run(&mut a, BIG);
+    st.create_branch("b", "main").unwrap();
+    let bump = parse("UPDATE t SET n = n + 1 RETURNING id");
+    for (branch, expected) in [("b", 1), ("main", 2)] {
+        let ddl = std::cell::RefCell::new(Session::new(st.clone(), branch));
+        let attempts = std::cell::Cell::new(0);
+        // Another branch changes its tables during every attempt, this one only during the first.
+        let change = || {
+            attempts.set(attempts.get() + 1);
+            if branch == "b" || attempts.get() == 1 {
+                let sql = "ALTER TABLE t ALTER COLUMN n SET DEFAULT 1;
+                     CREATE TABLE x (id INT); DROP TABLE x";
+                run(&mut ddl.borrow_mut(), sql);
+            }
+            Ok(())
+        };
+        a.execute_write_checked(&bump, &[], vec![], |_| Ok(()), |_, _| change())
+            .unwrap();
+        assert_eq!(attempts.replace(0), expected, "write, DDL on {branch}");
+        a.execute_checked(&bump, &[], vec![], |_| change()).unwrap();
+        assert_eq!(attempts.get(), expected, "checked, DDL on {branch}");
+    }
+    assert_eq!(q(&mut a, "SELECT sum(n) FROM t"), "8000");
+}
