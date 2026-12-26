@@ -312,8 +312,9 @@ async fn backup_archive_disaster_recovery_when_live_snapshot_is_missing() {
             .unwrap();
     }
 
-    let (vault_dir, _, _, _, _) = mgr.create_backup("proj1", "main", "bk1").unwrap();
-    assert!(vault_dir.exists());
+    mgr.export_backup("proj1", "main", "bk1").unwrap();
+    mgr.publish_backup("proj1", "bk1").unwrap();
+    assert!(mgr.backup_vault_dir("proj1", "bk1").exists());
 
     // Mutate `main` AND delete the live CoW snapshot `_bk_bk1` to simulate snapshot loss.
     {
@@ -457,4 +458,19 @@ fn a_vacuum_shrinks_a_lazily_opened_database() {
     assert_eq!(s.execute_sql(&sql).unwrap()[0].rows, [[Value::Int64(5000)]]);
     drop((s, store, _io, db));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn shutdown_stops_a_backup_and_discard_removes_it() {
+    let dir = temp_dir("bk-stop");
+    let mgr = KvistDbManager::new(&dir).unwrap();
+    mgr.get_or_open_store("proj1").unwrap();
+    mgr.shutdown_all().await;
+    let err = mgr.export_backup("proj1", "main", "bk1").unwrap_err();
+    assert!(err.to_string().contains("stopped"), "{err}");
+    mgr.discard_backup("proj1", "bk1");
+    assert!(mgr.list_backup_dirs().is_empty());
+    let store = mgr.get_or_open_store("proj1").unwrap();
+    assert!(store.list_snapshots().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }

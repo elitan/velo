@@ -26,6 +26,12 @@ import { StatusDot } from "./status";
 import { useAllBranches } from "./use-active-project";
 
 export function toastBackedUp(backup: Backup) {
+  if (backup.status === "running") {
+    toast.info(`Still backing up ${backup.branchSlug}`, {
+      description: "It goes on in the background. The backup vault shows when it is done.",
+    });
+    return;
+  }
   const saved = formatSavings(backup.compressedBytes, backup.logicalBytes);
   toast.success(`Backed up ${backup.branchSlug} in ${formatMs(backup.durationMs)}`, {
     description: [

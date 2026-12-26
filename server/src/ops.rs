@@ -377,6 +377,7 @@ pub async fn log_branch_event(
 /// On server startup:
 /// 1. If no project exists yet, create a ready-to-use `default` project with a live `main` branch.
 /// 2. Reconcile all persisted KvistDB branches into `kvist-proxy`'s in-memory route table.
+/// 3. Settle backups that the last shutdown or crash interrupted.
 pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
     let projects = sqlx::query_as!(Project, r#"SELECT * FROM projects ORDER BY created_at ASC"#)
         .fetch_all(&state.db)
@@ -478,5 +479,5 @@ pub async fn reconcile_on_startup(state: &AppState) -> anyhow::Result<()> {
         }
     }
 
-    Ok(())
+    crate::features::backups::reconcile_interrupted_backups(state).await
 }

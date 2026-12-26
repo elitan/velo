@@ -24,6 +24,11 @@ fn ids(store: &KvistStore, branch: &str) -> String {
     ids.join(" ")
 }
 
+fn back_up(mgr: &KvistDbManager, id: &str) {
+    mgr.export_backup(P, "main", id).unwrap();
+    mgr.publish_backup(P, id).unwrap();
+}
+
 /// A time that is after everything so far and before everything that comes.
 fn now() -> u64 {
     let pause = || std::thread::sleep(Duration::from_millis(3));
@@ -52,7 +57,7 @@ async fn a_restore_does_not_erase_what_it_undid() {
         let first = now();
         run(&store, "main", "INSERT INTO t VALUES (2)");
         mgr.create_snapshot(P, "snap", "main").unwrap();
-        mgr.create_backup(P, "main", "bk").unwrap();
+        back_up(&mgr, "bk");
         let second = now();
         run(&store, "main", "INSERT INTO t VALUES (3)");
         let third = now();
@@ -115,7 +120,7 @@ async fn a_branch_from_a_backup_has_the_history_of_the_backup() {
     let store = mgr.get_or_open_store(P).unwrap();
     run(&store, "main", "CREATE TABLE t (id INT PRIMARY KEY)");
     run(&store, "main", "INSERT INTO t VALUES (1)");
-    mgr.create_backup(P, "main", "bk").unwrap();
+    back_up(&mgr, "bk");
     let saved = store.branch_head("main").unwrap();
     run(&store, "main", "INSERT INTO t VALUES (2)");
 
@@ -302,7 +307,7 @@ async fn a_backup_under_load_is_one_state() {
         });
         for i in 0..BACKUPS {
             std::thread::sleep(Duration::from_millis(20));
-            mgr.create_backup(P, "main", &format!("b{i}")).unwrap();
+            back_up(&mgr, &format!("b{i}"));
         }
     });
 

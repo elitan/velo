@@ -10,6 +10,7 @@
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::{DashMap, DashSet, Entry};
@@ -24,6 +25,11 @@ use tokio::sync::watch;
 
 use crate::admin::BranchPasswords;
 use crate::observability::BranchTelemetryMap;
+use crate::tiering::{LocalObjectStore, ObjectStore, TierError, TierResult};
+
+/// Folder name prefix of a backup that is still being written. Only a finished backup is renamed to
+/// its plain id, so a folder with this prefix never holds a usable backup.
+const PARTIAL_BACKUP_PREFIX: &str = ".partial-";
 
 /// Connects to a running branch from within this process. The connections speak the regular
 /// Postgres protocol, including the login.
@@ -73,6 +79,18 @@ impl std::fmt::Debug for KvistDbBranchCreated {
     }
 }
 
+/// A complete backup that still has its temporary folder name. See [`KvistDbManager::publish_backup`].
+#[derive(Debug, Clone)]
+pub struct BackupExport {
+    pub staging_dir: PathBuf,
+    /// Same as [`crate::sha256_path`] of the complete vault.
+    pub sha256: String,
+    pub logical_bytes: u64,
+    pub archived_bytes: u64,
+    pub wal_lsn: String,
+    pub duration_ms: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct KvistDbBenchStep {
     pub id: String,
@@ -106,6 +124,8 @@ pub struct KvistDbManager {
     auth_enabled: bool,
     /// Sessions and query statistics of the branches that were opened.
     telemetry: BranchTelemetryMap,
+    /// Set on shutdown, so that a long backup stops instead of holding up the exit.
+    closing: AtomicBool,
 }
 
 impl KvistDbManager {
@@ -124,6 +144,7 @@ impl KvistDbManager {
             commit_hook: None,
             auth_enabled: true,
             telemetry: BranchTelemetryMap::default(),
+            closing: AtomicBool::new(false),
         })
     }
 
@@ -940,50 +961,120 @@ impl KvistDbManager {
             .join(backup_id)
     }
 
-    /// Create a durable immutable-page backup of a project's branch into `<root>/backups/<project>/<id>`.
+    /// Where a backup is written until it is complete.
+    pub fn backup_staging_dir(&self, project_id: &str, backup_id: &str) -> PathBuf {
+        self.root_dir
+            .join("backups")
+            .join(project_id)
+            .join(format!("{PARTIAL_BACKUP_PREFIX}{backup_id}"))
+    }
+
+    /// Copy a project's branch into the backup's staging folder. Blocks for as long as that takes.
+    ///
     /// Pins a CoW DAG snapshot (`_bk_<backup_id>`) for instant sub-ms local restore AND exports
-    /// deduplicated 4KB immutable pages to the local object-store vault.
-    pub fn create_backup(
+    /// deduplicated 4KB immutable pages. The backup counts only after [`Self::publish_backup`];
+    /// every other outcome must end in [`Self::discard_backup`].
+    pub fn export_backup(
         &self,
         project_id: &str,
         branch_slug: &str,
         backup_id: &str,
-    ) -> Result<(PathBuf, u64, u64, String, f64)> {
+    ) -> Result<BackupExport> {
         let t0 = Instant::now();
         let store = self.get_or_open_store(project_id)?;
-        let snap_name = format!("_bk_{backup_id}");
         store
-            .create_snapshot(&snap_name, branch_slug)
+            .create_snapshot(&format!("_bk_{backup_id}"), branch_slug)
             .map_err(store_err)?;
-        let vault_dir = self.backup_vault_dir(project_id, backup_id);
-        let export_res = (|| -> Result<()> {
-            store
-                .checkpoint()
-                .map_err(|e| KvistError::Storage(e.to_string()))?;
-            let bucket = crate::tiering::LocalObjectStore::new(&vault_dir)
-                .map_err(|e| KvistError::Storage(e.to_string()))?;
-            let _report = crate::tiering::push_to_object_store(&store, backup_id, &bucket)
-                .map_err(|e| KvistError::Storage(e.to_string()))?;
+        store
+            .checkpoint()
+            .map_err(|e| KvistError::Storage(e.to_string()))?;
+
+        let staging_dir = self.backup_staging_dir(project_id, backup_id);
+        let bucket = StoppableStore {
+            inner: LocalObjectStore::new(&staging_dir)
+                .map_err(|e| KvistError::Storage(e.to_string()))?,
+            stopped: &|| self.backup_stopped(project_id),
+        };
+        crate::tiering::push_to_object_store(&store, backup_id, &bucket)
+            .map_err(|e| KvistError::Storage(e.to_string()))?;
+        let sha256 = crate::client::sha256_path_sync(&staging_dir, &|| {
+            if self.backup_stopped(project_id) {
+                return Err(KvistError::Storage(BACKUP_STOPPED.into()));
+            }
             Ok(())
-        })();
-        if let Err(err) = export_res {
-            let _ = store.delete_snapshot(&snap_name);
-            let _ = std::fs::remove_dir_all(&vault_dir);
-            return Err(err);
-        }
+        })?;
 
         let st = store.stats();
-        let logical_bytes = (st.next_page_id * kvist_store::PAGE_SIZE as u64).max(4096);
-        let archived_bytes = dir_size(&vault_dir).max(4096);
-        let wal_lsn = format!("0/{:X}", st.wal_lsn.max(1));
-        let duration_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
-        Ok((
-            vault_dir,
-            logical_bytes,
-            archived_bytes,
-            wal_lsn,
-            duration_ms,
-        ))
+        Ok(BackupExport {
+            sha256,
+            logical_bytes: (st.next_page_id * kvist_store::PAGE_SIZE as u64).max(4096),
+            archived_bytes: dir_size(&staging_dir).max(4096),
+            wal_lsn: format!("0/{:X}", st.wal_lsn.max(1)),
+            duration_ms: round4(t0.elapsed().as_secs_f64() * 1000.0),
+            staging_dir,
+        })
+    }
+
+    /// Whether a backup of this project must give up. Long steps ask this often, because a server that
+    /// shuts down waits for them.
+    pub fn backup_stopped(&self, project_id: &str) -> bool {
+        // `delete_project` drops the store from the map.
+        self.is_closing() || !self.stores.contains_key(project_id)
+    }
+
+    /// Whether [`Self::shutdown_all`] was called.
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Relaxed)
+    }
+
+    /// Give an exported backup its final name, which is what marks it as complete. Survives a power
+    /// cut once this returns. If it fails, the backup keeps its temporary name.
+    pub fn publish_backup(&self, project_id: &str, backup_id: &str) -> Result<()> {
+        let staging = self.backup_staging_dir(project_id, backup_id);
+        let vault = self.backup_vault_dir(project_id, backup_id);
+        std::fs::rename(&staging, &vault)?;
+        // The folders above may be new too.
+        let backups = self.root_dir.join("backups");
+        for dir in [&backups.join(project_id), &backups, &self.root_dir] {
+            if let Err(err) = sync_dir(dir) {
+                let _ = std::fs::rename(&vault, &staging);
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove an unfinished backup and its pinned snapshot. Never touches a published vault.
+    pub fn discard_backup(&self, project_id: &str, backup_id: &str) {
+        let store = self.stores.get(project_id).map(|s| s.clone());
+        if let Some(store) = store {
+            let _ = store.delete_snapshot(&format!("_bk_{backup_id}"));
+        }
+        let _ = std::fs::remove_dir_all(self.backup_staging_dir(project_id, backup_id));
+        // Only succeeds if it is empty: a backup can outlive the deletion of its project.
+        let _ = std::fs::remove_dir(self.root_dir.join("backups").join(project_id));
+    }
+
+    /// `(project_id, folder name)` of everything in the backup vault.
+    pub fn list_backup_dirs(&self) -> Vec<(String, String)> {
+        let subdirs = |dir: &Path| -> Vec<String> {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        };
+        let root = self.root_dir.join("backups");
+        subdirs(&root)
+            .into_iter()
+            .flat_map(|project| {
+                subdirs(&root.join(&project))
+                    .into_iter()
+                    .map(move |name| (project.clone(), name))
+            })
+            .collect()
     }
 
     /// Restore a KvistDB backup onto a new branch (instant CoW snapshot fast path, or full
@@ -1106,6 +1197,7 @@ impl KvistDbManager {
     }
 
     pub async fn shutdown_all(&self) {
+        self.closing.store(true, Ordering::Relaxed);
         let keys: Vec<String> = self.running.iter().map(|e| e.key().clone()).collect();
         for k in keys {
             if let Some((_, l)) = self.running.remove(&k) {
@@ -1225,6 +1317,43 @@ fn benchmark_steps(store: &KvistStore, tag: i64) -> Result<Vec<KvistDbBenchStep>
     Ok(steps)
 }
 
+const BACKUP_STOPPED: &str =
+    "the backup was stopped: the server is shutting down or the project was deleted";
+
+/// Fails every write once `stopped` says so.
+struct StoppableStore<'a> {
+    inner: LocalObjectStore,
+    stopped: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
+impl ObjectStore for StoppableStore<'_> {
+    fn put_object(&self, key: &str, bytes: &[u8]) -> TierResult<()> {
+        if (self.stopped)() {
+            return Err(TierError::Io(std::io::Error::other(BACKUP_STOPPED)));
+        }
+        self.inner.put_object(key, bytes)
+    }
+
+    fn batch_size(&self) -> usize {
+        self.inner.batch_size()
+    }
+
+    fn put_objects(&self, objects: &[(String, Vec<u8>)]) -> TierResult<()> {
+        if (self.stopped)() {
+            return Err(TierError::Io(std::io::Error::other(BACKUP_STOPPED)));
+        }
+        self.inner.put_objects(objects)
+    }
+
+    fn get_object(&self, key: &str) -> TierResult<Vec<u8>> {
+        self.inner.get_object(key)
+    }
+
+    fn exists(&self, key: &str) -> TierResult<bool> {
+        self.inner.exists(key)
+    }
+}
+
 /// Turn the schema rows of a branch diff into a Git-style line diff.
 pub(crate) fn schema_diff_result(
     schema_diffs: Vec<kvist_sql::SqlDiffRow>,
@@ -1341,6 +1470,20 @@ fn sql_err(e: SqlError) -> KvistError {
         e if e.sqlstate() == "XX000" => KvistError::Storage(e.to_string()),
         e => KvistError::Conflict(e.to_string()),
     }
+}
+
+/// The backup id in the folder name of an unfinished backup, or `None` for any other folder.
+pub fn partial_backup_id(folder: &str) -> Option<&str> {
+    folder.strip_prefix(PARTIAL_BACKUP_PREFIX)
+}
+
+/// Make created and renamed entries of `dir` survive a power cut.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 fn create_private_dir(path: &Path) -> std::io::Result<()> {

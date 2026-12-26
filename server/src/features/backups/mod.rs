@@ -4,11 +4,14 @@
 mod jobs;
 mod leftovers;
 mod procedures;
+mod run;
 pub mod s3;
 pub mod types;
 
+pub use jobs::RunBackupMaintenance;
 pub use leftovers::{delete_s3_objects_now, queue_s3_deletes};
 pub use procedures::{check_pitr_window, ensure_backup_policy};
+pub use run::{BackupRuns, reconcile_interrupted_backups};
 
 use northstack::{Cron, Jobs, Rpc};
 

@@ -8,6 +8,7 @@ use kvist_proxy::{BranchRouteTable, ProxyTlsConfig};
 use northstack::Realtime;
 use sqlx::SqlitePool;
 
+use crate::features::backups::BackupRuns;
 use crate::lifecycle::ProjectLocks;
 
 fn env_bool(key: &str, default: bool) -> bool {
@@ -108,6 +109,9 @@ pub struct KvistRuntimeConfig {
     pub s3_access_key_id: Option<String>,
     /// Optional S3/R2 secret access key for off-site backups (`KVIST_S3_SECRET_ACCESS_KEY` / `S3_SECRET_ACCESS_KEY` / `AWS_SECRET_ACCESS_KEY`).
     pub s3_secret_access_key: Option<String>,
+    /// How long `backups.create` waits for the backup before it answers with status `running`:
+    /// two thirds of `REQUEST_TIMEOUT_SECS`, and 20 s at most.
+    pub backup_wait: Duration,
 }
 
 // Written by hand to keep secrets out of logs.
@@ -172,6 +176,9 @@ impl KvistRuntimeConfig {
                 "S3_SECRET_ACCESS_KEY",
                 "AWS_SECRET_ACCESS_KEY",
             ]),
+            backup_wait: Duration::from_secs(env_parsed("REQUEST_TIMEOUT_SECS").unwrap_or(30))
+                .mul_f64(2.0 / 3.0)
+                .min(Duration::from_secs(20)),
         }
     }
 
@@ -281,6 +288,7 @@ pub struct AppState {
     pub realtime: Realtime,
     pub config: KvistRuntimeConfig,
     pub project_locks: ProjectLocks,
+    pub backups: Arc<BackupRuns>,
 }
 
 impl AppState {
@@ -299,6 +307,7 @@ impl AppState {
             realtime,
             config,
             project_locks: ProjectLocks::default(),
+            backups: Arc::default(),
         }
     }
 }

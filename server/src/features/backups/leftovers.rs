@@ -64,16 +64,22 @@ pub async fn delete_s3_objects_now(state: &AppState, policy: &BackupPolicy, keys
     }
 }
 
-/// For an upload that failed: it may still arrive, even after we stopped waiting for it.
-pub async fn delete_failed_upload(state: &AppState, policy: &BackupPolicy, key: String) {
-    let Some(job) = job(policy, key) else { return };
+/// Like [`queue_s3_deletes`], for an upload that failed: it may still arrive, even after we stopped
+/// waiting for it.
+pub async fn queue_failed_upload(
+    tx: &mut sqlx::SqliteConnection,
+    policy: &BackupPolicy,
+    key: String,
+) -> sqlx::Result<()> {
+    let Some(job) = job(policy, key) else {
+        return Ok(());
+    };
     let opts = EnqueueOptions {
         run_at: Some(Utc::now() + ChronoDuration::minutes(10)),
         ..EnqueueOptions::default()
     };
-    if let Err(err) = northstack::jobs::enqueue_with(&state.db, &job, opts).await {
-        tracing::error!(key = job.key, error = %err, "a failed backup may stay in S3");
-    }
+    northstack::jobs::enqueue_with(&mut *tx, &job, opts).await?;
+    Ok(())
 }
 
 fn job(policy: &BackupPolicy, key: String) -> Option<DeleteS3Object> {

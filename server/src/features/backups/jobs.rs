@@ -1,9 +1,16 @@
+use std::time::Duration;
+
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use northstack::{ErrorCode, RpcError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sqlx::SqlitePool;
+use tokio::sync::OwnedMutexGuard;
+use uuid::Uuid;
 
 use super::leftovers::{queue_s3_deletes, remove_old_temporary_files};
-use super::procedures::{create_backup_inner, ensure_backup_policy};
+use super::procedures::ensure_backup_policy;
+use super::run::start_backup;
 use super::types::CreateBackupInput;
 use crate::AppState;
 use crate::alerts::{AlertSeverity, send_alert};
@@ -18,8 +25,11 @@ impl northstack::Job for RunBackupMaintenance {
     const KIND: &'static str = "backups.maintenance";
 }
 
+/// How long the maintenance job waits for scheduled backups before it goes on with the rest.
+const SCHEDULED_BACKUP_WAIT: Duration = Duration::from_secs(60);
+
 /// Runs every 15 minutes:
-/// 1. Takes scheduled CoW backups when due (`schedule_interval_hours > 0`).
+/// 1. Starts scheduled CoW backups when due (`schedule_interval_hours > 0`).
 /// 2. Takes fast local CoW anchor snapshots for root branches when PITR is enabled.
 /// 3. Prunes expired unpinned backups and stale automatic snapshots.
 /// 4. Drops commit history older than the PITR window.
@@ -33,6 +43,7 @@ pub async fn run_backup_maintenance(
 
     let now = Utc::now();
     let mut histories = Vec::new();
+    let mut due_backups = Vec::new();
 
     // One project that fails must not keep the others from their backups.
     for project in projects {
@@ -44,20 +55,34 @@ pub async fn run_backup_maintenance(
             }
         };
         histories.push((
-            project.id.to_string(),
+            project.id,
             project.slug.clone(),
             policy.pitr_retention_hours,
         ));
-        if let Err(err) = maintain_project(&state, &project, &policy, now).await {
+        if let Err(err) = maintain_project(&state, &project, &policy, now, &mut due_backups).await {
             report_failure(&state, &project, &err.to_string()).await;
         }
     }
 
-    // 5. Forget history outside the PITR window so its disk space can be reused
+    // 5. Take the due backups, one after the other. They can take longer than this job may, so they
+    // go on without it. If the last run's are not done yet, a later run takes the ones that remain.
+    if !due_backups.is_empty()
+        && let Some(turn) = state.backups.scheduled_turn()
+    {
+        let backups = tokio::spawn(run_scheduled_backups(state.clone(), due_backups, turn));
+        let _ = tokio::time::timeout(SCHEDULED_BACKUP_WAIT, backups).await;
+    }
+
+    // 6. Forget history outside the PITR window so its disk space can be reused
     for (project_id, slug, pitr_hours) in histories {
+        // The vacuum would wait until the backup is done. A later run gets it.
+        if state.backups.is_running(project_id) {
+            continue;
+        }
+        let project_id = project_id.to_string();
         let kvistdb = std::sync::Arc::clone(&state.kvistdb);
         // With PITR off, the last hour stays available for `AS OF` queries and undoing mistakes.
-        let keep = std::time::Duration::from_secs(pitr_hours.max(1).unsigned_abs() * 3600);
+        let keep = Duration::from_secs(pitr_hours.max(1).unsigned_abs() * 3600);
         let res = tokio::task::spawn_blocking(move || kvistdb.maintain_history(&project_id, keep))
             .await
             .map_err(anyhow::Error::from)
@@ -115,6 +140,7 @@ async fn maintain_project(
     project: &Project,
     policy: &BackupPolicy,
     now: DateTime<Utc>,
+    due_backups: &mut Vec<(Project, Uuid)>,
 ) -> anyhow::Result<()> {
     let root = sqlx::query_as!(
         Branch,
@@ -125,51 +151,10 @@ async fn maintain_project(
     .await?;
 
     // 1. Scheduled full backup check
-    if policy.schedule_interval_hours > 0
-        && let Some(ref root_branch) = root
+    if let Some(ref root_branch) = root
+        && scheduled_backup_is_due(&state.db, project.id).await?
     {
-        let latest_scheduled = sqlx::query_scalar!(
-            r#"SELECT created_at FROM backups
-               WHERE project_id = $1 AND status = 'ready' AND kind = 'scheduled'
-               ORDER BY created_at DESC LIMIT 1"#,
-            project.id
-        )
-        .fetch_optional(&state.db)
-        .await?;
-
-        let due = match latest_scheduled {
-            Some(ts) => (now - ts) >= ChronoDuration::hours(policy.schedule_interval_hours),
-            None => true,
-        };
-
-        if due {
-            let name = format!("daily-{}", now.format("%Y-%m-%d-%H%M"));
-            if let Err(err) = create_backup_inner(
-                state,
-                CreateBackupInput {
-                    project_id: project.id,
-                    branch_id: Some(root_branch.id),
-                    name: Some(name),
-                    kind: Some(BackupKind::Scheduled),
-                    pinned: Some(false),
-                },
-            )
-            .await
-            {
-                tracing::warn!(project = %project.slug, error = %err, "scheduled backup failed");
-                send_alert(
-                    &state.config,
-                    AlertSeverity::Critical,
-                    "backup.scheduled_failed",
-                    &format!(
-                        "Scheduled backup failed for project '{}': {err}",
-                        project.slug
-                    ),
-                    json!({ "project": project.slug, "projectId": project.id }),
-                )
-                .await;
-            }
-        }
+        due_backups.push((project.clone(), root_branch.id));
     }
 
     // 2. Fast local CoW PITR anchor snapshot check
@@ -283,4 +268,76 @@ async fn maintain_project(
         }
     }
     Ok(())
+}
+
+/// Whether the project has a schedule, and no scheduled backup within its interval.
+async fn scheduled_backup_is_due(db: &SqlitePool, project_id: Uuid) -> sqlx::Result<bool> {
+    let interval = sqlx::query_scalar!(
+        r#"SELECT schedule_interval_hours FROM backup_policies WHERE project_id = $1"#,
+        project_id
+    )
+    .fetch_optional(db)
+    .await?
+    .unwrap_or(0);
+    if interval <= 0 {
+        return Ok(false);
+    }
+    let latest = sqlx::query_scalar!(
+        r#"SELECT created_at FROM backups
+           WHERE project_id = $1 AND status = 'ready' AND kind = 'scheduled'
+           ORDER BY created_at DESC LIMIT 1"#,
+        project_id
+    )
+    .fetch_optional(db)
+    .await?;
+    Ok(latest.is_none_or(|ts| Utc::now() - ts >= ChronoDuration::hours(interval)))
+}
+
+async fn run_scheduled_backups(
+    state: AppState,
+    due: Vec<(Project, Uuid)>,
+    _turn: OwnedMutexGuard<()>,
+) {
+    for (project, branch_id) in due {
+        // The next start takes the rest.
+        if state.kvistdb.is_closing() {
+            return;
+        }
+        // Earlier backups may have taken hours: the project or its schedule can be gone by now, or
+        // the backup already taken. If a manual one is running, the next maintenance run tries again.
+        let due = scheduled_backup_is_due(&state.db, project.id).await;
+        if !matches!(due, Ok(true)) || state.backups.is_running(project.id) {
+            continue;
+        }
+        let input = CreateBackupInput {
+            project_id: project.id,
+            branch_id: Some(branch_id),
+            name: Some(format!("daily-{}", Utc::now().format("%Y-%m-%d-%H%M"))),
+            kind: Some(BackupKind::Scheduled),
+            pinned: Some(false),
+        };
+        let res = match start_backup(&state, input, Duration::ZERO).await {
+            Ok((_, run)) => run.await.unwrap_or_else(|err| Err(RpcError::internal(err))),
+            // A manual backup was faster. The next maintenance run tries again.
+            Err(err) if err.code == ErrorCode::Conflict => continue,
+            Err(err) => Err(err),
+        };
+        // An interrupted backup is no failure: the next start settles it, and takes a new one.
+        if let Err(err) = res
+            && !state.kvistdb.is_closing()
+        {
+            tracing::warn!(project = %project.slug, error = %err, "scheduled backup failed");
+            send_alert(
+                &state.config,
+                AlertSeverity::Critical,
+                "backup.scheduled_failed",
+                &format!(
+                    "Scheduled backup failed for project '{}': {err}",
+                    project.slug
+                ),
+                json!({ "project": project.slug, "projectId": project.id }),
+            )
+            .await;
+        }
+    }
 }

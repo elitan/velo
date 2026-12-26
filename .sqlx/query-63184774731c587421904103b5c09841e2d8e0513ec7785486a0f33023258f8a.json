@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT p.backup_retention_days FROM backup_policies p\n           JOIN backups b ON b.project_id = p.project_id WHERE b.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "name": "backup_retention_days",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "backup_policies",
+            "name": "backup_retention_days"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "63184774731c587421904103b5c09841e2d8e0513ec7785486a0f33023258f8a"
+}

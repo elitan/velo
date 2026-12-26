@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE backups\n           SET status = $1, verified_at = $2, expires_at = CASE WHEN pinned THEN NULL ELSE $3 END\n           WHERE id = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "a25eb957b6c5da9c606dd0e1ebb3ea74663fe167c0328c3cedc3605bae3ba409"
+}

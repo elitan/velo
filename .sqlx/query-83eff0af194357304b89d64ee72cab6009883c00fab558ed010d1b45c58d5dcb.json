@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT created_at FROM backups\n               WHERE project_id = $1 AND status = 'ready' AND kind = 'scheduled'\n               ORDER BY created_at DESC LIMIT 1",
+  "query": "SELECT created_at FROM backups\n           WHERE project_id = $1 AND status = 'ready' AND kind = 'scheduled'\n           ORDER BY created_at DESC LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "3bc15659d93839958ec5919cee8201aa619eb8ac2814ef224940c5e57c5c9043"
+  "hash": "83eff0af194357304b89d64ee72cab6009883c00fab558ed010d1b45c58d5dcb"
 }
