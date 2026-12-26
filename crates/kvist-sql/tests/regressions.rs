@@ -1750,8 +1750,16 @@ fn merges_finish_while_the_target_is_written_to() {
         "CREATE TABLE t (id INT PRIMARY KEY, v INT);
          INSERT INTO t SELECT g, 0 FROM generate_series(1, 200) g",
     );
+    /// Also stops the writer if something below panics: the scope waits for it.
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
     let stop = AtomicBool::new(false);
     let writes = std::thread::scope(|sc| {
+        let stop_writer = StopOnDrop(&stop);
         let writer = sc.spawn(|| {
             let mut s = sess(&st);
             let mut n = 0;
@@ -1776,7 +1784,7 @@ fn merges_finish_while_the_target_is_written_to() {
                 res.map(|r| r.conflicts.len()).map_err(|e| e.to_string())
             })
             .collect();
-        stop.store(true, Ordering::Relaxed);
+        drop(stop_writer);
         let writes = writer.join().unwrap();
         assert_eq!(merged, vec![Ok(0); 10]);
         writes
