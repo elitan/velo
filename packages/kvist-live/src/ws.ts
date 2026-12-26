@@ -141,6 +141,7 @@ export class KvistLiveSession<TTx, TAuth = unknown> {
           if (existing) {
             this.subs.delete(msg.subKey);
             await existing.unsubscribe();
+            this.outbox.forget(msg.subKey);
           }
           break;
         }

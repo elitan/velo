@@ -1,48 +1,49 @@
 import type { LiveCommitBatchMessage, LiveQueryPatch, ServerToClientMessage } from "./types";
 
 export interface SocketLike {
-  /** Bun returns `0` if it threw the message away. A wrapper should return what Bun returned. */
   send(data: string): unknown;
   close?(): void;
-  /** Bun: how many bytes still wait for the browser. */
+  /** Bun: how many bytes still wait for the browser. Needed to see that a message was dropped. */
   getBufferedAmount?(): number;
 }
 
 /** Messages kept for a browser that does not read. After that, only the newest data is kept. */
 const MAX_WAITING = 100;
-const FIRST_RETRY_MS = 50;
-const MAX_RETRY_MS = 5000;
+const RETRY_MS = 50;
 
 /**
  * Sends messages in order and keeps what the socket throws away.
  *
  * Bun drops messages while more than 16 MB wait for a browser. From the first dropped message on,
- * everything waits here until the browser has read the rest. Commit batches that wait next to each
- * other become one batch, which leaves the browser in the same state as all of them would.
+ * everything waits here until the browser has read the rest. Commit batches that follow each other
+ * become one batch, which leaves the browser in the same state as all of them would.
  */
 export class Outbox {
   private waiting: ServerToClientMessage[] = [];
   private timer: ReturnType<typeof setTimeout> | undefined;
-  private retryMs = FIRST_RETRY_MS;
   private closed = false;
 
   constructor(private readonly socket: SocketLike) {}
 
   send(msg: ServerToClientMessage): void {
     if (this.closed) return;
-    if (this.waiting.length === 0) {
-      if (this.trySend(msg)) return;
+    const text = encode(msg);
+    if (text === undefined) return;
+    if (this.waiting.length > 0) {
+      this.wait(msg);
+    } else if (!this.trySend(text)) {
       this.waiting.push(msg);
       this.retryLater();
-      return;
     }
-    const last = this.waiting.at(-1)!;
-    const full = this.waiting.length >= MAX_WAITING;
-    if (msg.type === "batch" && last.type === "batch" && (full || sameView(last, msg))) {
-      this.waiting[this.waiting.length - 1] = mergeBatches(last, msg);
-    } else if (msg.type === "batch" || !full) {
-      this.waiting.push(msg);
-    }
+  }
+
+  /** The page does not watch this query any more. */
+  forget(subKey: string): void {
+    this.waiting = this.waiting.map((msg) =>
+      msg.type === "batch"
+        ? { ...msg, patches: msg.patches.filter((p) => p.subKey !== subKey) }
+        : msg,
+    );
   }
 
   close(): void {
@@ -51,28 +52,58 @@ export class Outbox {
     clearTimeout(this.timer);
   }
 
-  private trySend(msg: ServerToClientMessage): boolean {
+  private wait(msg: ServerToClientMessage): void {
+    const full = this.waiting.length >= MAX_WAITING;
+    if (msg.type === "batch") {
+      // Errors and new forks do not change what the page shows, so a batch may pass them.
+      let at = this.waiting.length - 1;
+      while (this.waiting[at]?.type === "error" || this.waiting[at]?.type === "forked") at -= 1;
+      const last = this.waiting[at];
+      if (last?.type === "batch" && (full || sameView(last, msg))) {
+        this.waiting[at] = mergeBatches(last, msg);
+        return;
+      }
+    } else if (full) {
+      return;
+    }
+    this.waiting.push(msg);
+  }
+
+  /** False only if the socket surely dropped the message. */
+  private trySend(text: string): boolean {
+    const before = this.socket.getBufferedAmount?.() ?? 0;
     try {
-      return this.socket.send(JSON.stringify(msg)) !== 0;
+      if (this.socket.send(text) !== 0) return true;
     } catch {
       return true; // socket closed
     }
+    // Other libraries return 0 for a message they took, but Bun only drops one if others wait.
+    return before === 0 || this.socket.getBufferedAmount!() > before;
   }
 
   private retryLater(): void {
-    this.timer = setTimeout(() => this.retry(), this.retryMs);
+    this.timer = setTimeout(() => this.retry(), RETRY_MS);
     this.timer.unref?.();
   }
 
   private retry(): void {
-    if ((this.socket.getBufferedAmount?.() ?? 0) === 0) {
-      const before = this.waiting.length;
-      while (this.waiting.length > 0 && this.trySend(this.waiting[0]!)) this.waiting.shift();
-      // A socket that takes nothing although it is empty is probably closed.
-      const stuck = this.waiting.length === before;
-      this.retryMs = stuck ? Math.min(this.retryMs * 2, MAX_RETRY_MS) : FIRST_RETRY_MS;
+    if (this.socket.getBufferedAmount!() === 0) {
+      while (this.waiting.length > 0) {
+        const text = encode(this.waiting[0]!);
+        if (text !== undefined && !this.trySend(text)) break;
+        this.waiting.shift();
+      }
     }
     if (this.waiting.length > 0) this.retryLater();
+  }
+}
+
+/** Nothing if a result cannot be JSON, such as a BigInt. It must not end up in a merged batch. */
+function encode(msg: ServerToClientMessage): string | undefined {
+  try {
+    return JSON.stringify(msg);
+  } catch {
+    return undefined;
   }
 }
 

@@ -86,13 +86,11 @@ describe("a browser that reads slower than the server sends", () => {
 
   it("can still unsubscribe and travel in time while it takes nothing", async () => {
     const { engine, bump } = setup();
-    let result = 0;
+    let stalled = true;
     const got: ServerToClientMessage[] = [];
-    const send = (data: string) => {
-      if (result !== 0) got.push(JSON.parse(data));
-      return result;
-    };
-    const sess = new KvistLiveSession(engine, { send }, { auth: null, allowDevTools: true });
+    const send = (data: string) => (stalled ? 0 : got.push(JSON.parse(data)));
+    const socket = { send, getBufferedAmount: () => (stalled ? 1 : 0) };
+    const sess = new KvistLiveSession(engine, socket, { auth: null, allowDevTools: true });
     const say = (msg: object) => sess.handleRawMessage(JSON.stringify(msg));
     const keys = Array.from({ length: 12 }, (_, i) => `k${i}`);
     const loads = keys.map((subKey, input) =>
@@ -104,7 +102,7 @@ describe("a browser that reads slower than the server sends", () => {
     await say({ type: "set_time_travel", commitId: 3 });
     expect(got).toEqual([]);
 
-    result = 1;
+    stalled = false;
     await until(() => got.length >= 3);
     await sess.close();
     expect(engine.metrics.activeSharedSubscriptions).toBe(0);
@@ -114,8 +112,10 @@ describe("a browser that reads slower than the server sends", () => {
       3,
       "dev_state",
     ]);
-    const last = got[1] as LiveCommitBatchMessage;
-    expect(last.patches.map((p) => p.subKey).sort()).toEqual(keys.slice(1).sort());
+    // The query that the page unsubscribed from is in none of them.
+    for (const msg of got.slice(0, 2) as LiveCommitBatchMessage[]) {
+      expect(msg.patches.map((p) => p.subKey).sort()).toEqual(keys.slice(1).sort());
+    }
   });
 
   it("gets errors and the DevTools state behind a result larger than the socket's limit", async () => {

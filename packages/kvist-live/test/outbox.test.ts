@@ -91,7 +91,57 @@ describe("Outbox", () => {
     }
   });
 
-  it("keeps errors and batches in order after a dropped message until the buffer is empty", async () => {
+  it("sends once on a socket that returns 0 for a message it took", async () => {
+    const msgs = [batch(1, { a: 1 }), error("x"), batch(2, { a: 2 }), error("y")];
+    for (const buffered of [
+      undefined, // crossws on Node: no way to ask
+      () => 0, // nothing queued, or a closed Bun socket
+      (got: number) => 1000 + got, // uWebSockets.js: queued
+    ]) {
+      const got: ServerToClientMessage[] = [];
+      const send = (data: string) => (got.push(JSON.parse(data)), 0);
+      const outbox = new Outbox({
+        send,
+        getBufferedAmount: buffered && (() => buffered(got.length)),
+      });
+      for (const m of msgs) outbox.send(m);
+      expect(got).toEqual(msgs);
+      await Bun.sleep(120);
+      expect(got).toEqual(msgs);
+    }
+  });
+
+  it("forgets the results of queries that the page stopped watching", async () => {
+    const { socket, outbox } = setup();
+    Object.assign(socket, { result: 0, buffered: 1 });
+    outbox.send(batch(1, { a: 1 }));
+    for (let i = 2; i < 200; i++) {
+      outbox.send(batch(i, { [`search${i}`]: "result" }));
+      outbox.send(error("unknown"));
+      outbox.forget(`search${i}:null`);
+    }
+    Object.assign(socket, { result: 1, buffered: 0 });
+    await Bun.sleep(120);
+    const batches = socket.got.filter((m) => m.type === "batch");
+    const kept = { ...batch(1, { a: 1 }).patches[0]!, commitId: 1 };
+    expect(batches).toEqual([batch(199, {}, { patches: [kept] })]);
+  });
+
+  it("loses only the result that cannot be JSON", async () => {
+    const { socket, outbox } = setup();
+    outbox.send(batch(1, { a: 1n }));
+    Object.assign(socket, { result: 0, buffered: 1 });
+    outbox.send(batch(2, { b: 2 }));
+    outbox.send(batch(3, { a: 3n }));
+    outbox.send(batch(4, { c: 4 }));
+    Object.assign(socket, { result: 1, buffered: 0 });
+    await Bun.sleep(120);
+    const page = openPage();
+    for (const m of socket.got) page.receive(m);
+    expect(page.shows().queries.map((q) => q.data)).toEqual([undefined, 2, 4]);
+  });
+
+  it("keeps errors and batches after a dropped message until the buffer is empty", async () => {
     const { socket, outbox } = setup();
     Object.assign(socket, { result: 0, buffered: 20_000_000 });
     outbox.send(error("first"));
@@ -106,31 +156,30 @@ describe("Outbox", () => {
     await Bun.sleep(120);
     expect(socket.got.map((m) => (m.type === "batch" ? m.commitId : m.type))).toEqual([
       "error",
-      10,
-      "error",
       11,
+      "error",
     ]);
     outbox.send(batch(12, { a: 12 }));
-    expect(socket.got).toHaveLength(5);
+    expect(socket.got).toHaveLength(4);
   });
 
   it("does not collect errors without end, and never loses a batch", async () => {
     const { socket, outbox } = setup();
-    socket.result = 0;
+    Object.assign(socket, { result: 0, buffered: 1 });
     for (let i = 0; i < 5000; i++) outbox.send(error(`${i}`));
     outbox.send(batch(9, { a: 9 }));
-    socket.result = 1;
-    await Bun.sleep(300);
+    Object.assign(socket, { result: 1, buffered: 0 });
+    await Bun.sleep(120);
     expect(socket.got).toHaveLength(101);
     expect(socket.got.at(-1)).toEqual(batch(9, { a: 9 }));
   });
 
   it("stops when it is closed", async () => {
     const { socket, outbox } = setup();
-    socket.result = 0;
+    Object.assign(socket, { result: 0, buffered: 1 });
     outbox.send(batch(9, { a: 9 }));
     outbox.close();
-    socket.result = 1;
+    Object.assign(socket, { result: 1, buffered: 0 });
     outbox.send(batch(10, { a: 10 }));
     await Bun.sleep(80);
     expect(socket.got).toEqual([]);
@@ -187,7 +236,7 @@ describe("mergeBatches", () => {
         for (const p of [all, some]) p.edit(query, (d) => `${String(d)}+edit`, commit);
       }
       const { socket, outbox } = setup();
-      socket.result = 0;
+      Object.assign(socket, { result: 0, buffered: 1 });
       for (let i = 0; i < 1 + random(6); i++) {
         const value = (q: string) => `${q}${round}.${i}`;
         const everything = { a: value("a"), b: value("b"), c: value("c") };
@@ -219,7 +268,7 @@ describe("mergeBatches", () => {
           sent += 1;
         }
       }
-      socket.result = 1;
+      Object.assign(socket, { result: 1, buffered: 0 });
       checks.push(() => {
         received += socket.got.length;
         for (const msg of socket.got) some.receive(msg);
