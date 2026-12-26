@@ -2149,6 +2149,7 @@ impl Session {
             pending_settings: RefCell::default(),
             schema_cache: self.schema_cache.clone(),
             virtual_columns: RefCell::default(),
+            directory: self.directory.clone(),
             references_cache: self.references_cache.clone(),
             outer_scope: RefCell::default(),
             in_statement: true,

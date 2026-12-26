@@ -193,8 +193,9 @@ pub fn compile_expr(
                 .position(|(_, c)| c.eq_ignore_ascii_case(name))?;
             Some(CompiledExpr::Col(idx))
         }
-        Expr::CompoundIdent(parts) if parts.len() == 2 => {
-            let (q, c) = (&parts[0], &parts[1]);
+        // The schema in `public.users.id` is not checked, as in `eval_expr`.
+        Expr::CompoundIdent(parts) if parts.len() >= 2 => {
+            let (q, c) = (&parts[parts.len() - 2], &parts[parts.len() - 1]);
             let idx = col_bindings.iter().position(|(t, cn)| {
                 t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(q))
                     && cn.eq_ignore_ascii_case(c)

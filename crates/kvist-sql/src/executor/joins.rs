@@ -201,6 +201,22 @@ impl EarlyWhere<'_> {
         compile_expr(&expr, names, self.params)
     }
 
+    /// Like `compile`, for an expression that still has to be resolved.
+    pub fn bind<'s>(
+        &'s self,
+        expr: &Expr,
+        names: &Bindings,
+        reads: &OuterReads<'s>,
+    ) -> Option<Expr> {
+        let mut expr = expr.clone();
+        if !self.outer.is_empty() {
+            self.bind_outer_columns(&mut expr, reads);
+        }
+        compile_expr(&expr, names, self.params)
+            .is_some()
+            .then_some(expr)
+    }
+
     /// Replace columns of enclosing queries by their values. Only names like `posts.id`, where
     /// `posts` is no table of the query: any other name may be a column of one of those.
     fn bind_outer_columns<'s>(&'s self, expr: &mut Expr, reads: &OuterReads<'s>) {

@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use kvist_store::{ReadSnapshot, SequenceState, WriteBatch, next_prefix};
 use serde::de::{DeserializeOwned, IgnoredAny};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ast::{
     ColumnDef, Expr, ForeignKeyAction, FunctionArg, FunctionOptions, FunctionReturns, FunctionType,
@@ -107,6 +107,16 @@ pub struct IndexSchema {
     pub include_columns: Vec<String>,
 }
 
+fn method_name(method: IndexMethod, access_method: Option<&str>) -> &str {
+    access_method.unwrap_or(match method {
+        IndexMethod::BTree => "btree",
+        IndexMethod::Gin => "gin",
+        IndexMethod::Bm25 => "bm25",
+        IndexMethod::Hnsw => "hnsw",
+        IndexMethod::Gist => "gist",
+    })
+}
+
 /// Is this an operator class of `pg_trgm`?
 pub(crate) fn is_trigram_class(class: &str) -> bool {
     matches!(class, "gin_trgm_ops" | "gist_trgm_ops")
@@ -138,14 +148,7 @@ impl IndexSchema {
 
     /// The access method as PostgreSQL shows it.
     pub fn method_name(&self) -> &str {
-        match (&self.access_method, self.method) {
-            (Some(name), _) => name,
-            (None, IndexMethod::BTree) => "btree",
-            (None, IndexMethod::Gin) => "gin",
-            (None, IndexMethod::Bm25) => "bm25",
-            (None, IndexMethod::Hnsw) => "hnsw",
-            (None, IndexMethod::Gist) => "gist",
-        }
+        method_name(self.method, self.access_method.as_deref())
     }
 
     /// Is there a trigram class for the first column or expression? Then the index holds neither
@@ -450,10 +453,19 @@ pub fn load_sequence<V: KvView + ?Sized>(
 
 /// All sequences by schema and name.
 pub fn list_sequences<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<SequenceSchema>> {
+    let implicit = list_tables(view)?;
+    list_sequences_with(view, implicit.iter().flat_map(implicit_sequences))
+}
+
+/// The same, given those of `SERIAL` columns made before there were sequences.
+pub(crate) fn list_sequences_with<V: KvView + ?Sized>(
+    view: &V,
+    implicit: impl IntoIterator<Item = SequenceSchema>,
+) -> SqlResult<Vec<SequenceSchema>> {
     let mut all = (view.kv_scan_prefix(PREFIX_CAT_SEQUENCE)?.iter())
         .map(|(_, raw)| from_json(raw))
         .collect::<SqlResult<Vec<SequenceSchema>>>()?;
-    all.extend(list_tables(view)?.iter().flat_map(implicit_sequences));
+    all.extend(implicit);
     all.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
     Ok(all)
 }
@@ -1429,8 +1441,16 @@ fn json_depth(raw: &[u8]) -> (usize, usize) {
     (most_objects, most_arrays)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many tables [`read_table`] has decoded, for tests.
+    pub(crate) static DECODED_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Read a table of the catalog.
 pub(crate) fn read_table(raw: &[u8]) -> SqlResult<TableSchema> {
+    #[cfg(test)]
+    DECODED_TABLES.set(DECODED_TABLES.get() + 1);
     let mut table: TableSchema = from_json(raw)?;
     if table.schema.is_empty() {
         table.schema = default_public_schema();
@@ -1849,6 +1869,157 @@ pub fn list_tables<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<TableSchema>> 
     }
     out.sort_by_key(|t| t.id);
     Ok(out)
+}
+
+/// What the catalog tables need to know about every table: all but the details of its columns, which
+/// take the longest to decode.
+#[derive(Debug, Deserialize)]
+pub(crate) struct TableHead {
+    pub id: u32,
+    /// Empty while reading an entry from before there were schemas: see [`read_table`].
+    #[serde(default)]
+    pub schema: String,
+    pub name: String,
+    pub columns: Vec<ColumnHead>,
+    #[serde(deserialize_with = "count")]
+    pub primary_key: usize,
+    #[serde(default)]
+    pub pk_name: Option<String>,
+    #[serde(default, deserialize_with = "count")]
+    pub pk_include: usize,
+    #[serde(deserialize_with = "count")]
+    pub unique_constraints: usize,
+    pub foreign_keys: Vec<Reference>,
+    #[serde(deserialize_with = "count")]
+    pub check_constraints: usize,
+    pub indexes: Vec<IndexHead>,
+    #[serde(default, deserialize_with = "count")]
+    pub triggers: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ColumnHead {
+    pub auto_increment: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Reference {
+    #[serde(default = "default_public_schema")]
+    pub ref_schema: String,
+    pub ref_table: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct IndexHead {
+    pub id: u32,
+    pub name: String,
+    #[serde(deserialize_with = "count")]
+    columns: usize,
+    method: IndexMethod,
+    #[serde(default, deserialize_with = "count")]
+    expressions: usize,
+    #[serde(default)]
+    access_method: Option<String>,
+    #[serde(default)]
+    pub operator_classes: Vec<String>,
+    #[serde(default, deserialize_with = "count")]
+    include_columns: usize,
+}
+
+impl IndexHead {
+    /// The number of its columns, with those of `INCLUDE`.
+    pub fn all_columns(&self) -> usize {
+        self.include_columns
+            + match self.expressions {
+                0 => self.columns,
+                n => n,
+            }
+    }
+
+    pub fn method_name(&self) -> &str {
+        method_name(self.method, self.access_method.as_deref())
+    }
+}
+
+/// The length of a list, without decoding what is in it.
+fn count<'de, D: Deserializer<'de>>(list: D) -> Result<usize, D::Error> {
+    Vec::<IgnoredAny>::deserialize(list).map(|items| items.len())
+}
+
+impl TableHead {
+    fn read(raw: &[u8]) -> SqlResult<Self> {
+        let head: Self = from_json(raw)?;
+        if head.schema.is_empty() {
+            return Ok(Self::of(&read_table(raw)?));
+        }
+        Ok(head)
+    }
+
+    fn of(t: &TableSchema) -> Self {
+        let index = |i: &IndexSchema| IndexHead {
+            id: i.id,
+            name: i.name.clone(),
+            columns: i.columns.len(),
+            method: i.method,
+            expressions: i.expressions.len(),
+            access_method: i.access_method.clone(),
+            operator_classes: i.operator_classes.clone(),
+            include_columns: i.include_columns.len(),
+        };
+        let reference = |fk: &ForeignKeyConstraint| Reference {
+            ref_schema: fk.ref_schema.clone(),
+            ref_table: fk.ref_table.clone(),
+        };
+        Self {
+            id: t.id,
+            schema: t.schema.clone(),
+            name: t.name.clone(),
+            columns: (t.columns.iter())
+                .map(|c| ColumnHead {
+                    auto_increment: c.auto_increment,
+                })
+                .collect(),
+            primary_key: t.primary_key.len(),
+            pk_name: t.pk_name.clone(),
+            pk_include: t.pk_include.len(),
+            unique_constraints: t.unique_constraints.len(),
+            foreign_keys: t.foreign_keys.iter().map(reference).collect(),
+            check_constraints: t.check_constraints.len(),
+            indexes: t.indexes.iter().map(index).collect(),
+            triggers: t.triggers.len(),
+        }
+    }
+
+    pub fn primary_key_name(&self) -> Option<String> {
+        let name = || (self.pk_name.clone()).unwrap_or_else(|| format!("{}_pkey", self.name));
+        (self.primary_key > 0).then(name)
+    }
+
+    pub fn constraints(&self) -> usize {
+        usize::from(self.primary_key > 0)
+            + self.unique_constraints
+            + self.foreign_keys.len()
+            + self.check_constraints
+    }
+}
+
+/// The heads of all tables by id, and the sequences of `SERIAL` columns made before there were
+/// sequences.
+pub(crate) fn list_table_heads(
+    view: &dyn KvView,
+) -> SqlResult<(Vec<TableHead>, Vec<SequenceSchema>)> {
+    let entries = view.kv_scan_prefix(PREFIX_CAT_TABLE)?;
+    let mut heads = Vec::with_capacity(entries.len());
+    let mut sequences = Vec::new();
+    for (_, raw) in entries {
+        let head = TableHead::read(&raw)?;
+        if head.columns.iter().any(|c| c.auto_increment) {
+            sequences.extend(implicit_sequences(&read_table(&raw)?));
+        }
+        heads.push(head);
+    }
+    heads.sort_by_key(|t| t.id);
+    Ok((heads, sequences))
 }
 
 /// Lowercase schema and name of a table.

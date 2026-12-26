@@ -81,6 +81,17 @@ impl<'a> UsedNames<'a> {
             .then(|| Columns::new(table.id, wanted))
     }
 
+    /// Whether a query may use this column of a table in `FROM`, where it is called `qualifier`.
+    pub(crate) fn uses(&self, qualifier: &str, column: &str) -> bool {
+        let is_table = |name: &str| name.eq_ignore_ascii_case(qualifier);
+        self.everything
+            || self.whole_rows.iter().any(|q| is_table(q))
+            || (self.names.iter()).any(|(q, name)| match q {
+                Some(q) => is_table(q) && name.eq_ignore_ascii_case(column),
+                None => is_table(name) || name.eq_ignore_ascii_case(column),
+            })
+    }
+
     fn query(&mut self, q: &'a Query) {
         let Query {
             with,
