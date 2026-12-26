@@ -59,9 +59,9 @@ mod enums;
 mod fast;
 mod joins;
 mod levels;
-mod ordered;
 #[cfg(test)]
 mod netting_tests;
+mod ordered;
 #[cfg(test)]
 mod savepoint_tests;
 mod select;

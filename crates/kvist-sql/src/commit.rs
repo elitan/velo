@@ -230,8 +230,10 @@ impl WriteSet {
         }
         batch.net_changes(&self.snapshot, |key| {
             interrupt.tick()?;
-            // Counters are never checked, but merged.
-            Ok(!self.only_new_rows && !is_counter_key(strip_db_namespace(key)))
+            // Any write of a catalog key tells other sessions to look at the schema again. (Counters
+            // are catalog keys too. They are never checked, but merged.)
+            let is_catalog = strip_db_namespace(key).first() == Some(&0x01);
+            Ok(!self.only_new_rows && !is_catalog)
         })
     }
 

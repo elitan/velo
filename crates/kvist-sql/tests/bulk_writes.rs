@@ -92,6 +92,46 @@ fn single_writes_are_never_left_out() {
     }
 }
 
+/// The schema stays the same here, but other sessions must still see that there was DDL.
+#[test]
+fn ddl_that_changes_only_rows_or_nothing_still_makes_others_run_again() {
+    let st = store();
+    let (mut a, mut b) = (sess(&st), sess(&st));
+    run(
+        &mut a,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT DEFAULT 1); CREATE INDEX t_n ON t (n);
+         CREATE TABLE o (id INT PRIMARY KEY, n INT DEFAULT 1);
+         INSERT INTO t SELECT g, g FROM generate_series(1, 5) g;",
+    );
+    let ddl = [
+        "ALTER TABLE t ALTER COLUMN n TYPE INT USING n + 1",
+        "BEGIN; ALTER TABLE t ALTER COLUMN n SET DEFAULT 1;
+         ALTER TABLE o ALTER COLUMN n SET DEFAULT 1; COMMIT",
+        "BEGIN; ALTER TABLE t ALTER COLUMN n SET DEFAULT 1; UPDATE t SET n = n + 1; COMMIT",
+    ];
+    for (i, ddl) in ddl.into_iter().enumerate() {
+        let insert = format!("INSERT INTO t VALUES ({}, 0) RETURNING id", 10 + i);
+        let mut attempts = 0;
+        let res = a.execute_write_checked(
+            &kvist_sql::parse_sql(&insert).unwrap().remove(0),
+            &[],
+            vec![],
+            |_| Ok(()),
+            |_, _| {
+                attempts += 1;
+                if attempts == 1 {
+                    run(&mut b, ddl);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(res.unwrap().rows.len(), 1);
+        assert_eq!(attempts, 2, "{ddl}");
+    }
+    assert_eq!(q(&mut a, "SELECT sum(n) FROM t WHERE id < 10"), "25");
+    assert_eq!(q(&mut a, "SELECT id FROM t WHERE n = 7"), "5");
+}
+
 #[test]
 fn live_queries_notice_changes_of_columns_that_are_not_indexed() {
     let st = store();
