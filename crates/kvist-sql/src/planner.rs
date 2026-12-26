@@ -3,6 +3,7 @@
 //! Chooses between:
 //! - `PkLookup` (O(log N) direct CoW B+Tree primary-key equality lookup)
 //! - `IndexScan` (O(log N) secondary B-Tree index equality scan)
+//! - `KeyLookup` (one lookup per combination of values for `a = 1 AND b IN (2, 3)`, through the best key)
 //! - `IndexRangeScan` (O(log N + K) B-Tree range scan on PK or secondary index for `>`, `>=`, `<`, `<=`, `BETWEEN`, `LIKE 'prefix%'`)
 //! - `GinJsonbScan` (CoW GIN inverted path intersection for JSONB `@>`)
 //! - `GinTextScan` (CoW GIN lexeme postings for `tsvector @@ tsquery`)
@@ -13,7 +14,11 @@
 use crate::ast::{
     BinaryOp, Expr, IndexMethod, OrderByExpr, Query, SelectStmt, SetExpr, TableFactor,
 };
-use crate::catalog::{IndexSchema, TableSchema, format_expr_sql};
+use crate::catalog::{IndexSchema, KvView, TableSchema, format_expr_sql};
+use crate::error::SqlResult;
+use crate::eval::RowEnv;
+use crate::interrupt::Interrupt;
+use crate::key_lookup::{KeyLookup, find_key_lookup};
 use crate::multimodal::VectorMetric;
 use crate::tsearch;
 use crate::types::{DataType, Value};
@@ -39,6 +44,7 @@ pub enum ScanPlan {
         index_id: u32,
         key_expr: Expr,
     },
+    KeyLookup(KeyLookup),
     IndexRangeScan {
         table: String,
         /// `None` = Primary Key B+Tree, `Some((index_name, index_id, col_idx))` = Secondary B-Tree.
@@ -89,6 +95,7 @@ impl ScanPlan {
             Self::IndexScan {
                 table, index_name, ..
             } => format!("IndexScan on {table} using {index_name} (OLTP O(log N))"),
+            Self::KeyLookup(k) => k.describe(),
             Self::IndexRangeScan {
                 table,
                 index,
@@ -138,12 +145,46 @@ impl ScanPlan {
     }
 }
 
+/// What choosing a plan needs to know besides the statement.
+pub struct Planning<'a> {
+    /// Only for estimates.
+    pub view: &'a dyn KvView,
+    pub env: &'a RowEnv<'a>,
+    pub interrupt: &'a Interrupt,
+    /// Do not consider a `KeyLookup` that costs more than this.
+    pub max_lookup_cost: u64,
+}
+
 /// Choose the optimal scan operator for a single table given `WHERE`, `ORDER BY`, and `LIMIT`.
 ///
 /// `alias` is the scan's table alias if one was specified (otherwise `None`, matching `schema.name`).
 /// Only columns belonging to this scan are accepted, so outer-table predicates in correlated
 /// subqueries are never mistaken for predicates on the inner table.
 pub fn plan_table_scan(
+    planning: &Planning<'_>,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    where_clause: Option<&Expr>,
+    order_by: &[OrderByExpr],
+    limit_hint: Option<usize>,
+) -> SqlResult<ScanPlan> {
+    let plan = plan_by_rules(schema, alias, where_clause, order_by, limit_hint);
+    Ok(match (&plan, where_clause) {
+        (
+            ScanPlan::PkLookup { .. }
+            | ScanPlan::HnswVectorScan { .. }
+            | ScanPlan::Bm25FtsScan { .. },
+            _,
+        )
+        | (_, None) => plan,
+        (_, Some(wc)) => {
+            find_key_lookup(planning, schema, alias, wc, &plan)?.map_or(plan, ScanPlan::KeyLookup)
+        }
+    })
+}
+
+/// The first operator that fits, without looking at the data.
+fn plan_by_rules(
     schema: &TableSchema,
     alias: Option<&str>,
     where_clause: Option<&Expr>,
@@ -522,7 +563,7 @@ pub(crate) fn extract_col_for_scan<'a>(
     }
 }
 
-fn is_const_or_param(expr: &Expr) -> bool {
+pub(crate) fn is_const_or_param(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Param(_) => true,
         Expr::Cast { expr, .. } | Expr::Unary { expr, .. } => is_const_or_param(expr),
@@ -674,7 +715,8 @@ fn simplify(expr: &Expr, schema: &TableSchema, alias: Option<&str>) -> Expr {
 pub fn format_explain_query(
     query: &Query,
     lookup_table: &dyn Fn(&str) -> Option<TableSchema>,
-) -> Vec<String> {
+    planning: &Planning<'_>,
+) -> SqlResult<Vec<String>> {
     let mut lines = Vec::new();
     if let Some(lim) = &query.limit {
         lines.push(format!("Limit (expr={lim:?})"));
@@ -689,12 +731,13 @@ pub fn format_explain_query(
                 &query.order_by,
                 &query.limit,
                 lookup_table,
+                planning,
                 &mut lines,
                 1,
-            );
+            )?;
         }
         SetExpr::Query(q) => {
-            for line in format_explain_query(q, lookup_table) {
+            for line in format_explain_query(q, lookup_table, planning)? {
                 lines.push(format!("  {line}"));
             }
         }
@@ -711,7 +754,7 @@ pub fn format_explain_query(
             lines.push(format!("  ValuesScan (rows={})", rows.len()));
         }
     }
-    lines
+    Ok(lines)
 }
 
 fn format_explain_select(
@@ -719,9 +762,10 @@ fn format_explain_select(
     order_by: &[OrderByExpr],
     limit: &Option<Expr>,
     lookup_table: &dyn Fn(&str) -> Option<TableSchema>,
+    planning: &Planning<'_>,
     lines: &mut Vec<String>,
     indent: usize,
-) {
+) -> SqlResult<()> {
     let pad = "  ".repeat(indent);
     if !sel.group_by.is_empty() {
         lines.push(format!(
@@ -759,12 +803,13 @@ fn format_explain_select(
             } => {
                 let mut desc = if let Some(schema) = lookup_table(name) {
                     plan_table_scan(
+                        planning,
                         &schema,
                         alias.as_deref(),
                         sel.where_clause.as_ref(),
                         order_by,
                         lim_hint,
-                    )
+                    )?
                     .describe()
                 } else {
                     format!("VirtualScan on {name}")
@@ -794,6 +839,7 @@ fn format_explain_select(
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -829,7 +875,7 @@ mod tests {
             panic!("not a SELECT")
         };
         let filter = select.where_clause.as_ref();
-        let plan = |table: &TableSchema| plan_table_scan(table, None, filter, &[], None);
+        let plan = |table: &TableSchema| plan_by_rules(table, None, filter, &[], None);
         assert!(matches!(plan(&table), ScanPlan::GinTextScan { .. }));
         // Schemas of older versions do not have the flag.
         table.indexes[0].text_expression = false;

@@ -12,11 +12,14 @@ use std::sync::RwLock;
 use serde::{Deserialize, Serialize};
 
 use crate::dag::CommitId;
+use crate::store::{next_prefix, strip_database_prefix};
 
 /// Maximum active reactive subscriptions allowed per store (prevents unbounded memory growth).
 pub const MAX_REACTIVE_SUBSCRIPTIONS: usize = 100_000;
-/// Maximum exact point keys kept per ReadSet before collapsing to a coarse full-branch range.
+/// Maximum exact point keys, and maximum ranges, kept per ReadSet before collapsing to coarser ones.
 pub const MAX_KEYS_PER_READ_SET: usize = 16_384;
+/// A table with more of them than this is then watched as a whole.
+const MAX_KEYS_PER_TABLE: usize = MAX_KEYS_PER_READ_SET / 16;
 
 /// Rich durable commit event emitted after the WAL `fsync` barrier completes.
 #[derive(Debug, Clone)]
@@ -41,6 +44,27 @@ pub struct KeyRange {
 impl KeyRange {
     pub fn new(start: Option<Vec<u8>>, end: Option<Vec<u8>>) -> Self {
         Self { start, end }
+    }
+
+    /// Sort ranges and join those that overlap or touch.
+    pub fn merge(ranges: &mut Vec<Self>) {
+        ranges.sort_by(|a, b| a.start.cmp(&b.start));
+        ranges.dedup_by(|r, last| {
+            let overlaps = match (&last.end, &r.start) {
+                (None, _) | (_, None) => true,
+                (Some(end), Some(start)) => start <= end,
+            };
+            if overlaps && last.end.is_some() && (r.end.is_none() || r.end > last.end) {
+                last.end = r.end.take();
+            }
+            overlaps
+        });
+    }
+
+    /// Is `key` in one of `ranges`, which come from [`Self::merge`]?
+    pub fn any_contains(ranges: &[Self], key: &[u8]) -> bool {
+        let after = ranges.partition_point(|r| r.start.as_deref().is_none_or(|s| s <= key));
+        after > 0 && ranges[after - 1].contains(key)
     }
 
     #[inline]
@@ -75,6 +99,13 @@ impl KeyRange {
             None => true,
         }
     }
+}
+
+/// The part of a key that says which table's rows or index entries it belongs to: the database, the
+/// kind of entry and the table id.
+fn table_prefix(key: &[u8]) -> &[u8] {
+    let database = key.len() - strip_database_prefix(key).len();
+    &key[..key.len().min(database + 5)]
 }
 
 /// Union of all keys and key ranges read by a reactive transaction (across one or many queries).
@@ -117,43 +148,33 @@ impl ReadSet {
     /// Sort and coalesce overlapping/adjacent ranges so commit matching stays fast.
     /// Enforces `MAX_KEYS_PER_READ_SET` to keep per-subscription memory strictly bounded.
     pub fn normalize(&mut self) {
-        if self.keys.len() > MAX_KEYS_PER_READ_SET {
+        KeyRange::merge(&mut self.ranges);
+        if self.keys.len() > MAX_KEYS_PER_READ_SET || self.ranges.len() > MAX_KEYS_PER_READ_SET {
+            self.watch_whole_tables();
+        }
+        if self.keys.len() > MAX_KEYS_PER_READ_SET || self.ranges.len() > MAX_KEYS_PER_READ_SET {
             self.keys.clear();
-            self.ranges.clear();
-            self.ranges.push(KeyRange::new(None, None));
+            self.ranges = vec![KeyRange::new(None, None)];
         }
-        if self.ranges.len() <= 1 {
-            self.full_table_scans.sort();
-            self.full_table_scans.dedup();
-            return;
-        }
-        self.ranges.sort_by(|a, b| a.start.cmp(&b.start));
-        let mut merged: Vec<KeyRange> = Vec::with_capacity(self.ranges.len());
-        for r in self.ranges.drain(..) {
-            if let Some(last) = merged.last_mut() {
-                let overlaps = match (&last.end, &r.start) {
-                    (None, _) => true,
-                    (Some(_), None) => true,
-                    (Some(le), Some(rs)) => rs.as_slice() <= le.as_slice(),
-                };
-                if overlaps {
-                    match (&last.end, &r.end) {
-                        (None, _) => {}
-                        (_, None) => last.end = None,
-                        (Some(le), Some(re)) => {
-                            if re.as_slice() > le.as_slice() {
-                                last.end = Some(re.clone());
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-            merged.push(r);
-        }
-        self.ranges = merged;
         self.full_table_scans.sort();
         self.full_table_scans.dedup();
+    }
+
+    /// Replace the keys and ranges of tables that have many of them by all of the table.
+    fn watch_whole_tables(&mut self) {
+        let starts = self.ranges.iter().filter_map(|r| r.start.as_ref());
+        let mut tables: HashMap<Vec<u8>, usize> = HashMap::new();
+        for key in self.keys.iter().chain(starts) {
+            *tables.entry(table_prefix(key).to_vec()).or_default() += 1;
+        }
+        tables.retain(|_, n| *n > MAX_KEYS_PER_TABLE);
+        self.keys.retain(|k| !tables.contains_key(table_prefix(k)));
+        let whole = tables.into_keys().map(|table| {
+            let end = next_prefix(&table);
+            KeyRange::new(Some(table), end)
+        });
+        self.ranges.extend(whole);
+        KeyRange::merge(&mut self.ranges);
     }
 
     /// True if `event` may affect any key or range in this `ReadSet`.
@@ -397,5 +418,79 @@ mod tests {
         assert!(reg.unregister("main", "sub_a"));
         reg.remove_branch("main");
         assert_eq!(reg.active_count(), 0);
+    }
+
+    #[test]
+    fn many_keys_of_a_table_are_watched_as_the_table() {
+        let key = |db: &[u8], kind: u8, table: u32, n: u32| {
+            [db, &[kind], &table.to_be_bytes(), &n.to_be_bytes()].concat()
+        };
+        let other_db = b"\x10shop\0".as_slice();
+        for db in [b"".as_slice(), other_db] {
+            let woken = |rs: &ReadSet, key: Vec<u8>| {
+                rs.intersects(&CommitEvent {
+                    branch: "main".into(),
+                    commit_id: CommitId(11),
+                    timestamp_ms: 0,
+                    written_keys: vec![key],
+                    full_branch_invalidation: false,
+                })
+            };
+            let mut rs = ReadSet::new("main", CommitId(10));
+            for n in 0..20_000 {
+                // Every second row of table 7, and every second entry of an index on table 8.
+                rs.record_key(key(db, 2, 7, n * 2));
+                rs.record_range(Some(key(db, 3, 8, n * 2)), Some(key(db, 3, 8, n * 2 + 1)));
+            }
+            rs.record_key(key(db, 2, 9, 5));
+            rs.normalize();
+            assert_eq!((rs.keys.len(), rs.ranges.len()), (1, 2));
+            // Nothing that was read is missed.
+            for (kind, table) in [(2, 7), (3, 8)] {
+                for n in [0, 20_000, 39_998] {
+                    assert!(woken(&rs, key(db, kind, table, n)));
+                }
+            }
+            assert!(woken(&rs, key(db, 2, 9, 5)));
+            // Other tables, databases and rows are left alone.
+            for (kind, table) in [(2, 6), (2, 8), (3, 7), (3, 9), (2, 9)] {
+                assert!(!woken(&rs, key(db, kind, table, 1)), "{kind} {table}");
+            }
+            assert!(!woken(&rs, key(b"\x10blog\0", 2, 7, 0)));
+        }
+        // Too many tables for that.
+        let mut rs = ReadSet::new("main", CommitId(10));
+        (0..20_000).for_each(|n| rs.record_key(key(b"", 2, n, 1)));
+        rs.normalize();
+        assert_eq!(rs.ranges, [KeyRange::new(None, None)]);
+    }
+
+    #[test]
+    fn merged_ranges_contain_the_same_keys() {
+        let key = |n: u64| (n != 0).then(|| vec![n as u8]);
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        for _ in 0..2_000 {
+            // With open ends, and with ranges that end before they start.
+            let ranges: Vec<KeyRange> = (0..next(6))
+                .map(|_| {
+                    let start = next(30);
+                    KeyRange::new(key(start), key((start + next(8)).saturating_sub(2)))
+                })
+                .collect();
+            let mut merged = ranges.clone();
+            KeyRange::merge(&mut merged);
+            for k in 0..40u8 {
+                let want = ranges.iter().any(|r| r.contains(&[k]));
+                assert_eq!(
+                    KeyRange::any_contains(&merged, &[k]),
+                    want,
+                    "{k} {ranges:?}"
+                );
+            }
+        }
     }
 }

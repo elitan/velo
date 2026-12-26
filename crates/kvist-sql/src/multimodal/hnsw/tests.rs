@@ -75,6 +75,10 @@ impl KvView for Memory {
     fn kv_range(&self, _: Option<&[u8]>, _: Option<&[u8]>) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         unimplemented!("not used by the index")
     }
+
+    fn kv_rough_size(&self, _: Option<&[u8]>, _: Option<&[u8]>) -> SqlResult<u64> {
+        unimplemented!("not used by the index")
+    }
 }
 
 /// An index next to the vectors that it should hold.

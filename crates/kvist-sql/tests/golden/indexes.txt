@@ -130,3 +130,63 @@ BEGIN
 => {"affected":0,"names":[],"rows":[],"types":[]}
 ROLLBACK
 => {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE TABLE lists (id INT PRIMARY KEY, a INT, t TEXT, d DATE, n NUMERIC)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+INSERT INTO lists SELECT i, i % 10, 't' || i, '2024-01-01'::date + i, i FROM generate_series(1, 200) i
+=> {"affected":200,"names":[],"rows":[],"types":[]}
+CREATE INDEX lists_a_t ON lists (a, t)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX lists_t ON lists (t)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX lists_d ON lists (d)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+CREATE INDEX lists_n ON lists (n)
+=> {"affected":0,"names":[],"rows":[],"types":[]}
+SELECT id FROM lists WHERE id = ANY('{10,30}') ORDER BY 1
+=> {"affected":2,"names":["id"],"rows":[["10"],["30"]],"types":[23]}
+SELECT id FROM lists WHERE id = ANY(' {10, NULL, 30, 9000}') ORDER BY 1
+=> {"affected":2,"names":["id"],"rows":[["10"],["30"]],"types":[23]}
+SELECT id FROM lists WHERE id = ANY('{{10,30},{NULL,7}}') ORDER BY 1
+=> {"affected":3,"names":["id"],"rows":[["7"],["10"],["30"]],"types":[23]}
+SELECT id FROM lists WHERE id = ANY(ARRAY[[10,30],[NULL,7]]) ORDER BY 1
+=> {"affected":3,"names":["id"],"rows":[["7"],["10"],["30"]],"types":[23]}
+SELECT id FROM lists WHERE id = ANY('{}') ORDER BY 1
+=> {"affected":0,"names":["id"],"rows":[],"types":[23]}
+SELECT id FROM lists WHERE id = ANY('{NULL}') ORDER BY 1
+=> {"affected":0,"names":["id"],"rows":[],"types":[23]}
+SELECT id FROM lists WHERE id = ANY('{1,x}') ORDER BY 1
+=> {"error":"22P02"}
+SELECT id FROM lists WHERE id = ANY('{1,99999999999}') ORDER BY 1
+=> {"error":"22003"}
+SELECT id FROM lists WHERE id = ANY('{1,99999999999}'::bigint[]) ORDER BY 1
+=> {"affected":1,"names":["id"],"rows":[["1"]],"types":[23]}
+SELECT id FROM lists WHERE t = ANY('{t3,t4,"t 5",NULL}') ORDER BY 1
+=> {"affected":2,"names":["id"],"rows":[["3"],["4"]],"types":[23]}
+SELECT id FROM lists WHERE t = ANY(ARRAY[['t3','t4'],['t5','no']]) ORDER BY 1
+=> {"affected":3,"names":["id"],"rows":[["3"],["4"],["5"]],"types":[23]}
+SELECT id FROM lists WHERE a = 3 AND t = ANY('{t3,t4,t13}') ORDER BY 1
+=> {"affected":2,"names":["id"],"rows":[["3"],["13"]],"types":[23]}
+SELECT id FROM lists WHERE a = ANY('{3,4}') AND t = ANY('{t3,t4,t15}') ORDER BY 1
+=> {"affected":2,"names":["id"],"rows":[["3"],["4"]],"types":[23]}
+SELECT id FROM lists WHERE d = ANY('{2024-01-05,2024-01-09}') ORDER BY 1
+=> {"affected":2,"names":["id"],"rows":[["4"],["8"]],"types":[23]}
+SELECT id FROM lists WHERE n = ANY('{5.0,6.5,7}') ORDER BY 1
+=> {"affected":2,"names":["id"],"rows":[["5"],["7"]],"types":[23]}
+SELECT id FROM lists WHERE id = ANY('{1,2,3}') AND id <> ALL('{{2,9}}') ORDER BY 1
+=> {"affected":2,"names":["id"],"rows":[["1"],["3"]],"types":[23]}
+SELECT id FROM lists WHERE id = ANY('{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20}') AND lower(t) <> 't4' ORDER BY 1
+=> {"affected":19,"names":["id"],"rows":[["1"],["2"],["3"],["5"],["6"],["7"],["8"],["9"],["10"],["11"],["12"],["13"],["14"],["15"],["16"],["17"],["18"],["19"],["20"]],"types":[23]}
+SELECT count(*), sum(id) FROM lists WHERE id = ANY('{1,2,3}')
+=> {"affected":1,"names":["count","sum"],"rows":[["3","6"]],"types":[20,20]}
+SELECT a, count(*) FROM lists WHERE a = ANY('{{3,4}}') GROUP BY a ORDER BY a
+=> {"affected":2,"names":["a","count"],"rows":[["3","20"],["4","20"]],"types":[23,20]}
+SELECT l.id, (SELECT count(*) FROM lists x WHERE x.id = ANY('{1,2,3}') AND x.a = l.a) FROM lists l WHERE l.id < 5 ORDER BY 1
+=> {"affected":4,"names":["id","count"],"rows":[["1","1"],["2","1"],["3","1"],["4","0"]],"types":[23,20]}
+UPDATE lists SET a = 99 WHERE id = ANY('{{1,2},{3,NULL}}') RETURNING id
+=> {"affected":3,"names":["id"],"rows":[["1"],["2"],["3"]],"types":[23]}
+DELETE FROM lists WHERE t = ANY('{t1,t200}') RETURNING id
+=> {"affected":2,"names":["id"],"rows":[["200"],["1"]],"types":[23]}
+SELECT id FROM lists WHERE id IN ('1', 'x')
+=> {"error":"22P02"}
+SELECT id FROM lists WHERE id IN ('2', '3') ORDER BY 1
+=> {"affected":2,"names":["id"],"rows":[["2"],["3"]],"types":[23]}

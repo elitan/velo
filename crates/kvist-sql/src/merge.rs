@@ -1250,6 +1250,9 @@ impl KvView for NoView {
     fn kv_range(&self, _: Option<&[u8]>, _: Option<&[u8]>) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         Ok(Vec::new())
     }
+    fn kv_rough_size(&self, _: Option<&[u8]>, _: Option<&[u8]>) -> SqlResult<u64> {
+        Ok(0)
+    }
 }
 
 impl MergePlan {

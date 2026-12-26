@@ -731,9 +731,16 @@ fn cmp_vectors(a: &[f32], b: &[f32]) -> Ordering {
 impl Value {
     /// Compare with a string like PostgreSQL does with an untyped literal: as this value's type.
     fn cmp_literal(&self, literal: &str) -> Option<Ordering> {
-        let text = || Self::Text(literal.to_string());
-        let parsed = match self {
-            Self::Int64(_) | Self::Numeric(_) => PgNumeric::parse(literal).map(Self::Numeric),
+        match self.parse_literal(literal) {
+            Some(v) => self.cmp_sql(&v),
+            None => Some(self.to_pg_text().as_str().cmp(literal)),
+        }
+    }
+
+    /// The literal as a value of the type of `self`. `None` if the two are compared as text.
+    fn parse_literal(&self, literal: &str) -> Option<Self> {
+        match self {
+            Self::Int64(_) | Self::Numeric(_) => PgNumeric::parse(literal).map(Self::Numeric).ok(),
             Self::Float64(_)
             | Self::Bool(_)
             | Self::Uuid(_)
@@ -744,14 +751,23 @@ impl Value {
             | Self::Array(_)
             | Self::Interval(_)
             | Self::TsVector(_)
-            | Self::TsQuery(_) => text().cast_to(&self.data_type()),
+            | Self::TsQuery(_) => {
+                let text = Self::Text(literal.to_string());
+                text.cast_to(&self.data_type()).ok()
+            }
             // The literal may have another number of dimensions.
-            Self::Vector(_) => text().cast_to(&DataType::Vector(0)),
-            _ => Ok(text()),
-        };
-        match parsed {
-            Ok(v) if !matches!(v, Self::Text(_)) => self.cmp_sql(&v),
-            _ => Some(self.to_pg_text().as_str().cmp(literal)),
+            Self::Vector(_) => Self::Text(literal.to_string())
+                .cast_to(&DataType::Vector(0))
+                .ok(),
+            _ => None,
+        }
+    }
+
+    /// If this is a string: what [`Self::cmp_sql`] reads it as when it is compared with `other`.
+    pub(crate) fn parse_literal_for(&self, other: &Self) -> Option<Self> {
+        match self {
+            Self::Text(s) => other.parse_literal(s),
+            _ => None,
         }
     }
 }

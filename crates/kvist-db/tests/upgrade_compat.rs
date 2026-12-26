@@ -318,6 +318,114 @@ fn numeric_and_interval_columns_of_the_first_release_find_their_rows() {
     check(&db, "old", find);
 }
 
+/// Several keys at once are made like the first version made them, or not used.
+#[test]
+fn lists_and_composite_keys_find_the_rows_of_the_first_release() {
+    /// `condition` finds what it finds when every row is checked. Returns how many rows that are.
+    #[track_caller]
+    fn same(db: &KvistDb, branch: &str, table: &str, condition: &str, by_key: bool) -> usize {
+        let rows = format!("SELECT * FROM {table} WHERE");
+        let plan = on(db, branch, &format!("EXPLAIN {rows} {condition}"));
+        assert_eq!(plan.contains("KeyLookup"), by_key, "{condition}: {plan}");
+        let found = on(db, branch, &format!("{rows} {condition} ORDER BY 1, 2"));
+        let scan = format!("{rows} CASE WHEN {condition} THEN true ELSE false END ORDER BY 1, 2");
+        assert_eq!(found, on(db, branch, &scan), "{branch}: {condition}");
+        assert!(!found.starts_with("ERROR"), "{condition}: {found}");
+        let count = format!("SELECT count(*) FROM {table} WHERE {condition}");
+        let count = on(db, branch, &count).parse().unwrap();
+        assert_eq!(count == 0, found.is_empty(), "{branch}: {condition}");
+        count
+    }
+
+    let (_dir, db) = old_database();
+    for branch in ["main", "dev"] {
+        let total = if branch == "dev" { "11.75" } else { "10.50" };
+        for (table, condition, rows) in [
+            // Stored as floats.
+            ("prices", "amount IN (1.5, 2.750, 7)", 2),
+            ("prices", "amount IN (1.5::float8, 100, NULL)", 2),
+            ("prices", "amount = ANY('{1.5,-3.25,100}')", 3),
+            ("prices", "amount = ANY(ARRAY[[100, 2.75], [8, 9]])", 2),
+            ("prices", "(amount = 1.5 OR amount = '100')", 2),
+            ("orders", &format!("total IN ({total}, 9)"), 2),
+            ("orders", &format!("total = ANY('{{{total},20.25}}')"), 2),
+            // Stored with a time zone.
+            (
+                "orders",
+                "local IN ('2025-01-02 03:04:05', '2025-01-04 03:04:05')",
+                2,
+            ),
+            ("orders", "local = ANY('{2025-01-03 03:04:05}')", 1),
+            ("multi", "a = 1 AND b = 'y'", 1),
+            ("multi", "a IN (1, 2) AND b = ANY('{x,y,z}')", 2),
+            ("multi", "b IN ('x', 'z') AND c IN (1, 2)", 1),
+            // Rows without the last column, and keys that `DROP COLUMN` left elsewhere.
+            ("merged", "id IN (1, 2, 3)", 3),
+            ("cut", "c IN ('c1', 'c2', 'x')", 2),
+            ("moved", "a IN (1, 2)", 2),
+        ] {
+            assert_eq!(
+                same(&db, branch, table, condition, true),
+                rows,
+                "{condition}"
+            );
+        }
+        // The index is gone.
+        assert_eq!(same(&db, branch, "moved", "u IN (2, 3)", false), 2);
+    }
+
+    let by_index = &[
+        ("wait IN ('1 day', '2 hours') AND total IN (10.5, 7)", 1),
+        ("wait IN ('1 day', '3 months') AND total IN (10.50, 7)", 1),
+        ("wait = ANY('{1 day,3 months}')", 2),
+    ];
+    check(
+        &db,
+        "main",
+        &[
+            ("CREATE INDEX orders_wait_total ON orders (wait, total)", ""),
+            ("INSERT INTO prices VALUES (7.25, 'new')", ""),
+            (
+                "UPDATE prices SET label = 'LOW' WHERE amount IN (1.5, 7.25) RETURNING label",
+                "LOW LOW",
+            ),
+            (
+                "DELETE FROM prices WHERE amount = ANY('{100,2.75}') RETURNING amount",
+                "2.75 100",
+            ),
+        ],
+    );
+    assert_eq!(
+        same(&db, "main", "prices", "amount IN (1.5, 7.25)", true),
+        2
+    );
+    for (condition, rows) in by_index {
+        assert_eq!(same(&db, "main", "orders", condition, true), *rows);
+    }
+    // Now as they were meant to be. Equal intervals can have different keys.
+    check(
+        &db,
+        "main",
+        &[
+            (
+                "ALTER TABLE orders ALTER COLUMN total TYPE NUMERIC(10,2)",
+                "",
+            ),
+            (
+                "ALTER TABLE orders ALTER COLUMN wait TYPE INTERVAL USING wait::interval",
+                "",
+            ),
+            ("ALTER TABLE prices ALTER COLUMN amount TYPE NUMERIC", ""),
+        ],
+    );
+    assert_eq!(
+        same(&db, "main", "prices", "amount IN (1.50, 7.25)", true),
+        2
+    );
+    assert_eq!(same(&db, "main", "orders", "total IN (10.5, 9)", true), 2);
+    assert_eq!(same(&db, "main", "orders", by_index[2].0, false), 2);
+}
+
 /// `DROP COLUMN` left the keys behind the column where they were, even if there is no such column.
 #[test]
 fn tables_that_lost_a_column_in_the_first_release_still_work() {

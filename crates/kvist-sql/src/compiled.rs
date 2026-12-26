@@ -3,10 +3,17 @@
 //! Eliminates per-row `eq_ignore_ascii_case` column-name scans and `RowEnv` allocations
 //! by compiling AST expressions ONCE into tight integer-indexed bytecode over `&[Value]`.
 
+use std::collections::HashSet;
+use std::mem::{Discriminant, discriminant};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
+
 use crate::ast::{BinaryOp, Expr, UnaryOp};
 use crate::error::SqlResult;
-use crate::eval::eval_binary;
+use crate::eval::{RowEnv, any_all_items, eval_binary, eval_expr, is_array_text};
+use crate::key_lookup::is_const_list;
 use crate::types::{DataType, Value, check_int_range};
+use crate::vectorized::HashableValue;
 
 #[derive(Debug, Clone)]
 pub enum CompiledExpr {
@@ -43,11 +50,130 @@ pub enum CompiledExpr {
         list: Vec<CompiledExpr>,
         negated: bool,
     },
+    /// `InList` for many constants.
+    InSet {
+        expr: Box<CompiledExpr>,
+        set: Arc<ValueSet>,
+        negated: bool,
+    },
     Case {
         operand: Option<Box<CompiledExpr>>,
         when_then: Vec<(CompiledExpr, CompiledExpr)>,
         else_result: Option<Box<CompiledExpr>>,
     },
+}
+
+/// Lists longer than this are hashed.
+const SMALL_LIST: usize = 16;
+
+/// A list is hashed once more values than this are looked up in it.
+const UNHASHED_PROBES: u32 = 4;
+
+type Hashed = Option<(Kind, HashSet<HashableValue>)>;
+
+/// The constants of a list, hashed so that a row is not compared with each of them.
+#[derive(Debug)]
+pub struct ValueSet {
+    /// Without NULLs.
+    items: Vec<Value>,
+    has_null: bool,
+    /// Counts up to `UNHASHED_PROBES`.
+    probes: AtomicU32,
+    /// The kind of all items, if they are of one, and their hash keys.
+    keys: OnceLock<Hashed>,
+    /// Strings read as the type of the first row value that is not one, if all of them are valid.
+    parsed: OnceLock<Hashed>,
+}
+
+/// Values of one kind are equal if their [`HashableValue`]s are.
+type Kind = Discriminant<Value>;
+
+fn hashable_kind(v: &Value) -> Option<Kind> {
+    match v {
+        // Compared by value with each other.
+        Value::Int64(_) | Value::Numeric(_) => Some(discriminant(&Value::Int64(0))),
+        Value::Text(_)
+        | Value::Uuid(_)
+        | Value::Date(_)
+        | Value::Timestamp(_)
+        | Value::LocalTimestamp(_) => Some(discriminant(v)),
+        _ => None,
+    }
+}
+
+fn hash_all(items: &[Value]) -> Hashed {
+    let kind = hashable_kind(items.first()?)?;
+    let same = items.iter().all(|v| hashable_kind(v) == Some(kind));
+    same.then(|| (kind, items.iter().map(HashableValue::from_value).collect()))
+}
+
+impl ValueSet {
+    fn new(mut items: Vec<Value>) -> Self {
+        let len = items.len();
+        items.retain(|v| !v.is_null());
+        Self {
+            has_null: items.len() < len,
+            items,
+            probes: AtomicU32::new(0),
+            keys: OnceLock::new(),
+            parsed: OnceLock::new(),
+        }
+    }
+
+    /// Is `v`, which is not NULL, equal to an item?
+    fn contains(&self, v: &Value) -> SqlResult<bool> {
+        // A subquery that runs for each row of another one often looks up a single value.
+        let hash =
+            self.keys.get().is_some() || self.probes.fetch_add(1, Relaxed) >= UNHASHED_PROBES;
+        if hash
+            && let Some(kind) = hashable_kind(v)
+            && let Some((items_kind, keys)) = self.keys.get_or_init(|| hash_all(&self.items))
+        {
+            if *items_kind == kind {
+                return Ok(keys.contains(&HashableValue::from_value(v)));
+            }
+            let parsed = self.parsed.get_or_init(|| {
+                let items = self.items.iter().map(|i| i.parse_literal_for(v));
+                hash_all(&items.collect::<Option<Vec<_>>>()?)
+            });
+            if let Some((parsed_kind, keys)) = parsed
+                && *parsed_kind == kind
+            {
+                return Ok(keys.contains(&HashableValue::from_value(v)));
+            }
+        }
+        for item in &self.items {
+            if eval_binary(BinaryOp::Eq, v.clone(), item.clone())?.as_bool()? == Some(true) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn in_list(expr: Box<CompiledExpr>, list: Vec<CompiledExpr>, negated: bool) -> CompiledExpr {
+    let constant = |e: &CompiledExpr| matches!(e, CompiledExpr::Lit(_));
+    if list.len() <= SMALL_LIST || !list.iter().all(constant) {
+        return CompiledExpr::InList {
+            expr,
+            list,
+            negated,
+        };
+    }
+    let items = list.into_iter().filter_map(|e| match e {
+        CompiledExpr::Lit(v) => Some(v),
+        _ => None,
+    });
+    CompiledExpr::InSet {
+        expr,
+        set: Arc::new(ValueSet::new(items.collect())),
+        negated,
+    }
+}
+
+/// Evaluate a constant part of a list. An error is left for the interpreter to report.
+fn compile_list(expr: &Expr, params: &[Value]) -> Option<Value> {
+    (is_const_list(expr).then(|| eval_expr(expr, &RowEnv::empty(params, "")).ok())).flatten()
 }
 
 /// Compile an AST `Expr` against `col_bindings` into a zero-string-lookup `CompiledExpr`.
@@ -135,13 +261,31 @@ pub fn compile_expr(
             let e = Box::new(compile_expr(expr, col_bindings, params)?);
             let mut cl = Vec::with_capacity(list.len());
             for item in list {
-                cl.push(compile_expr(item, col_bindings, params)?);
+                cl.push(match compile_list(item, params) {
+                    Some(v) => CompiledExpr::Lit(v),
+                    None => compile_expr(item, col_bindings, params)?,
+                });
             }
-            Some(CompiledExpr::InList {
-                expr: e,
-                list: cl,
-                negated: *negated,
-            })
+            Some(in_list(e, cl, *negated))
+        }
+        // `= ANY(..)` is `IN (..)`, `<> ALL(..)` is `NOT IN (..)`.
+        Expr::AnyAll {
+            expr,
+            op: op @ (BinaryOp::Eq | BinaryOp::Neq),
+            all,
+            right,
+        } if *all == (*op == BinaryOp::Neq) => {
+            let e = Box::new(compile_expr(expr, col_bindings, params)?);
+            let list = compile_list(right, params).filter(|l| !is_array_text(l))?;
+            let Some(items) = any_all_items(list, DataType::Text).ok()? else {
+                return Some(CompiledExpr::Lit(Value::Null));
+            };
+            if items.is_empty() {
+                // Even if `expr` is NULL.
+                return Some(CompiledExpr::Lit(Value::Bool(*all)));
+            }
+            let list = items.into_iter().map(CompiledExpr::Lit).collect();
+            Some(in_list(e, list, *all))
         }
         Expr::Case {
             operand,
@@ -201,7 +345,8 @@ impl CompiledExpr {
             CompiledExpr::Not(a)
             | CompiledExpr::Neg(a)
             | CompiledExpr::Cast(a, _)
-            | CompiledExpr::IsNull { expr: a, .. } => a.mark_cols(mask),
+            | CompiledExpr::IsNull { expr: a, .. }
+            | CompiledExpr::InSet { expr: a, .. } => a.mark_cols(mask),
             CompiledExpr::Between {
                 expr, low, high, ..
             } => {
@@ -438,6 +583,18 @@ impl CompiledExpr {
                     Ok(Value::Bool(*negated))
                 }
             }
+            CompiledExpr::InSet { expr, set, negated } => {
+                let v = expr.eval_val(row)?;
+                Ok(if v.is_null() {
+                    Value::Null
+                } else if set.contains(&v)? {
+                    Value::Bool(!negated)
+                } else if set.has_null {
+                    Value::Null
+                } else {
+                    Value::Bool(*negated)
+                })
+            }
             CompiledExpr::Case {
                 operand,
                 when_then,
@@ -492,5 +649,80 @@ pub fn split_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
         split_and_conjuncts(right, out);
     } else {
         out.push(expr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::eval_any_all;
+    use crate::numeric::PgNumeric;
+
+    #[test]
+    fn hashed_lists_equal_the_comparison_with_each_item() {
+        let text = |s: &str| Value::Text(s.into());
+        let num = |s: &str| Value::Numeric(PgNumeric::parse(s).unwrap());
+        let cast = |s: &str, t: DataType| text(s).cast_to(&t).unwrap();
+        let groups = [
+            vec![Value::Int64(1), Value::Int64(-7), Value::Int64(i64::MAX)],
+            vec![
+                num("1"),
+                num("1.50"),
+                num("1.5"),
+                num("1e30"),
+                num("NaN"),
+                Value::Int64(0),
+            ],
+            vec![text("1"), text("1.0"), text(" 7"), text("-7")],
+            vec![text("a"), text("1"), text(""), text("NaN")],
+            vec![
+                text("2024-01-02"),
+                text("2024-01-02 00:00:00"),
+                text("2024-01-02 03:00:00+03"),
+            ],
+            vec![text("00000000-0000-0000-0000-00000000000A")],
+            vec![cast("00000000-0000-0000-0000-00000000000a", DataType::Uuid)],
+            vec![cast("2024-01-02", DataType::Date)],
+            vec![cast("2024-01-02", DataType::Timestamp)],
+            vec![cast("2024-01-02", DataType::Timestamptz)],
+            vec![cast("2024-01-02", DataType::Timestamp), Value::Timestamp(1)],
+            vec![
+                Value::Float64(0.0),
+                Value::Float64(-0.0),
+                Value::Float64(f64::NAN),
+            ],
+            vec![
+                Value::Float64(1.5),
+                Value::Int64(1),
+                text("7"),
+                Value::Bool(true),
+            ],
+        ];
+        let mut probes: Vec<Value> = groups.concat();
+        probes.push(Value::Null);
+        for group in &groups {
+            for with_null in [false, true] {
+                let mut items = vec![group.clone(); SMALL_LIST + 1].concat();
+                if with_null {
+                    items.push(Value::Null);
+                }
+                let lits = items.iter().cloned().map(CompiledExpr::Lit).collect();
+                let hashed = in_list(Box::new(CompiledExpr::Col(0)), lits, false);
+                assert!(matches!(hashed, CompiledExpr::InSet { .. }));
+                for first in &probes {
+                    // Which value comes first decides how strings are read.
+                    let hashed = hashed.clone();
+                    // The first few are not looked up by their hash.
+                    let first = std::iter::repeat_n(first, UNHASHED_PROBES as usize + 1);
+                    for v in first.chain(&probes) {
+                        let list = Value::Array(items.clone());
+                        let want = eval_any_all(BinaryOp::Eq, false, v.clone(), list);
+                        let got = hashed.eval_val(std::slice::from_ref(v));
+                        let [got, want] = [got, want].map(|r| r.map_err(|e| e.sqlstate()));
+                        assert_eq!(got, want, "{v:?} in {group:?}");
+                    }
+                }
+            }
+        }
     }
 }

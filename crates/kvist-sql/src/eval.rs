@@ -815,20 +815,33 @@ fn jsonb_concat(a: serde_json::Value, b: serde_json::Value) -> serde_json::Value
     }
 }
 
-pub fn eval_any_all(op: BinaryOp, all: bool, lv: Value, rv: Value) -> SqlResult<Value> {
-    let items = match rv {
-        Value::Null => return Ok(Value::Null),
-        Value::Array(a) => a,
-        // An untyped literal such as `'{1,2}'`.
-        Value::Text(s) if s.trim_start().starts_with('{') => {
-            match Value::Text(s).cast_to(&DataType::Array(Box::new(lv.data_type())))? {
-                Value::Array(a) => a,
-                other => vec![other],
-            }
-        }
-        other => vec![other],
+/// An untyped literal such as `'{1,2}'`, whose item type depends on what it is compared with.
+pub(crate) fn is_array_text(v: &Value) -> bool {
+    matches!(v, Value::Text(s) if s.trim_start().starts_with('{'))
+}
+
+/// The items that `= ANY(list)` and the like compare with a value of type `item`, also those of
+/// nested arrays. `None` if the list is NULL.
+pub(crate) fn any_all_items(list: Value, item: DataType) -> SqlResult<Option<Vec<Value>>> {
+    let list = if is_array_text(&list) {
+        list.cast_to(&DataType::Array(Box::new(item)))?
+    } else {
+        list
     };
-    let items = flat_items(&items);
+    Ok(match list {
+        Value::Null => None,
+        Value::Array(items) if items.iter().any(|i| matches!(i, Value::Array(_))) => {
+            Some(flat_items(&items).into_iter().cloned().collect())
+        }
+        Value::Array(items) => Some(items),
+        other => Some(vec![other]),
+    })
+}
+
+pub fn eval_any_all(op: BinaryOp, all: bool, lv: Value, rv: Value) -> SqlResult<Value> {
+    let Some(items) = any_all_items(rv, lv.data_type())? else {
+        return Ok(Value::Null);
+    };
     if items.is_empty() {
         return Ok(Value::Bool(all));
     }
@@ -837,7 +850,7 @@ pub fn eval_any_all(op: BinaryOp, all: bool, lv: Value, rv: Value) -> SqlResult<
     }
     let mut saw_null = false;
     for item in items {
-        let res = eval_binary(op, lv.clone(), item.clone())?;
+        let res = eval_binary(op, lv.clone(), item)?;
         match res.as_bool()? {
             Some(true) if !all => return Ok(Value::Bool(true)),
             Some(false) if all => return Ok(Value::Bool(false)),

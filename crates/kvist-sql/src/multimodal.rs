@@ -969,6 +969,10 @@ impl<V: KvView + ?Sized> KvView for BatchOverlayView<'_, V> {
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         self.overlay(self.base.kv_range(start, end)?, start, end)
     }
+
+    fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+        self.base.kv_rough_size(start, end)
+    }
 }
 
 impl<V: KvView + ?Sized> BatchOverlayView<'_, V> {

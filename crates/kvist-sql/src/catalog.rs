@@ -848,6 +848,9 @@ pub trait KvView {
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         Ok(self.kv_range(start, end)?.len() as u64)
     }
+    /// Roughly how many entries `[start, end)` holds, from a few pages. Only for choosing a plan: this is
+    /// never a tracked read.
+    fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64>;
 }
 
 impl KvView for ReadSnapshot {
@@ -879,6 +882,10 @@ impl KvView for ReadSnapshot {
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         Ok(self.estimate_range(start, end)?)
     }
+
+    fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+        Ok(self.rough_range_size(start, end)?)
+    }
 }
 
 /// Database-scoped `KvView` transparently prefixing every key with `db_prefix`.
@@ -888,6 +895,14 @@ pub struct DbScopedView<'a, V: KvView + ?Sized> {
 }
 
 impl<'a, V: KvView + ?Sized> DbScopedView<'a, V> {
+    /// A range of this database as one of the whole store.
+    fn scope_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> (Vec<u8>, Option<Vec<u8>>) {
+        (
+            start.map_or_else(|| self.prefix.to_vec(), |k| self.scope_key(k)),
+            end.map_or_else(|| next_prefix(self.prefix), |k| Some(self.scope_key(k))),
+        )
+    }
+
     fn scope_key(&self, key: &[u8]) -> Vec<u8> {
         if self.prefix.is_empty() {
             return key.to_vec();
@@ -943,14 +958,7 @@ impl<V: KvView + ?Sized> KvView for DbScopedView<'_, V> {
         if self.prefix.is_empty() {
             self.inner.kv_range(start, end)
         } else {
-            let s = match start {
-                Some(k) => self.scope_key(k),
-                None => self.prefix.to_vec(),
-            };
-            let e = match end {
-                Some(k) => Some(self.scope_key(k)),
-                None => next_prefix(self.prefix),
-            };
+            let (s, e) = self.scope_range(start, end);
             let entries = self.inner.kv_range(Some(&s), e.as_deref())?;
             Ok(self.unscope_entries(entries))
         }
@@ -965,14 +973,7 @@ impl<V: KvView + ?Sized> KvView for DbScopedView<'_, V> {
         if self.prefix.is_empty() {
             self.inner.kv_range_limit(start, end, limit)
         } else {
-            let s = match start {
-                Some(k) => self.scope_key(k),
-                None => self.prefix.to_vec(),
-            };
-            let e = match end {
-                Some(k) => Some(self.scope_key(k)),
-                None => next_prefix(self.prefix),
-            };
+            let (s, e) = self.scope_range(start, end);
             let entries = self.inner.kv_range_limit(Some(&s), e.as_deref(), limit)?;
             Ok(self.unscope_entries(entries))
         }
@@ -982,12 +983,16 @@ impl<V: KvView + ?Sized> KvView for DbScopedView<'_, V> {
         if self.prefix.is_empty() {
             return self.inner.kv_estimate_range(start, end);
         }
-        let s = self.scope_key(start.unwrap_or_default());
-        let e = match end {
-            Some(k) => Some(self.scope_key(k)),
-            None => next_prefix(self.prefix),
-        };
+        let (s, e) = self.scope_range(start, end);
         self.inner.kv_estimate_range(Some(&s), e.as_deref())
+    }
+
+    fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
+        if self.prefix.is_empty() {
+            return self.inner.kv_rough_size(start, end);
+        }
+        let (s, e) = self.scope_range(start, end);
+        self.inner.kv_rough_size(Some(&s), e.as_deref())
     }
 }
 
@@ -1903,6 +1908,10 @@ mod tests {
             _: Option<&[u8]>,
             _: Option<&[u8]>,
         ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+            unreachable!()
+        }
+
+        fn kv_rough_size(&self, _: Option<&[u8]>, _: Option<&[u8]>) -> SqlResult<u64> {
             unreachable!()
         }
     }
