@@ -108,6 +108,8 @@ Columns can be `GEOMETRY` or `GEOGRAPHY`, with or without a type and an SRID. Cl
 CREATE TABLE markets (id INT PRIMARY KEY, boundary GEOMETRY(MultiPolygon, 4326));
 CREATE TABLE places (id INT PRIMARY KEY, location GEOGRAPHY(Point, 4326));
 CREATE INDEX markets_boundary ON markets USING gist (boundary);
+INSERT INTO markets VALUES (1, 'MULTIPOLYGON(((18 59, 19 59, 19 60, 18 60, 18 59)))');
+INSERT INTO places VALUES (1, 'POINT(18.0686 59.3293)');
 
 -- Which market is each place in?
 SELECT p.id, m.id

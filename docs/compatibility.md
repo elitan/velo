@@ -58,6 +58,7 @@ CI runs these against a real `kvistdb`:
 - `ON DELETE SET DEFAULT`, `EXCLUDE`, `UNIQUE NULLS NOT DISTINCT` and virtual generated columns are missing.
 - `TIME`, `TIMETZ`, `INET`, `CIDR`, `MONEY` and `BIT` are missing. `JSON` columns are stored like `JSONB`.
 - Indexes can be `btree`, `gin`, `rum`, `hnsw` or `bm25`, but not `hash` or `brin`. `gist` only works with `gist_trgm_ops`, and on `GEOMETRY` and `GEOGRAPHY`, where queries do not use it yet.
+- PostGIS is limited to two dimensions and [the most common functions](sql.md#geometry-and-geography). Drivers that look up unknown types, such as tokio-postgres, cannot read these columns directly: select `ST_AsText(...)` or cast to `TEXT`.
 
 **`COPY`**
 
