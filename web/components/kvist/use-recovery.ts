@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { api, navigate, type Backup, type RecoveryOutput } from "northstack";
+import { api, navigate, type Backup, type BackupRestore, type RecoveryOutput } from "northstack";
 import { toast } from "sonner";
 import { describePhases, formatDateTime, formatMs } from "@/lib/format";
 import { refreshUntil } from "@/lib/steady-query";
@@ -9,7 +9,8 @@ import { currentTimeZone } from "./use-time-zone";
 /** What to recover: a moment in the PITR window, or one stored backup. */
 export type RecoverySource =
   | { kind: "pitr"; projectId: string; targetTime: string; commitId?: number }
-  | { kind: "backup"; backup: Backup };
+  /** `restores` are the ones of this backup that the vault shows. */
+  | { kind: "backup"; backup: Backup; restores: BackupRestore[] };
 
 /** The moment the recovered data comes from. */
 export function sourceTime(source: RecoverySource): string {
@@ -64,6 +65,16 @@ function toastRestored(source: RecoverySource, output: RecoveryOutput) {
   );
 }
 
+function toastGoesOn({ branchSlug, mode }: BackupRestore) {
+  toast.info(`Still restoring ${branchSlug}`, {
+    duration: 15_000,
+    description:
+      mode === "restore_in_place"
+        ? "It goes on in the background, and the branch keeps its data until then. The backup vault shows when it's done."
+        : "It goes on in the background. The backup vault shows when it's done.",
+  });
+}
+
 /** One call for both kinds of source, so the dialogs don't care which they have. */
 export function useRecovery(source: RecoverySource, onDone: () => void) {
   const client = useQueryClient();
@@ -80,7 +91,13 @@ export function useRecovery(source: RecoverySource, onDone: () => void) {
     toastRecovered(output);
   }
   const pitr = api.backups.recoverPitr.useMutation({ onSuccess });
-  const backup = api.backups.recoverFromBackup.useMutation({ onSuccess });
+  const backup = api.backups.recoverFromBackup.useMutation({
+    onSuccess: (output, input) => {
+      if (output.status === "done") return onSuccess(output, input);
+      onDone();
+      toastGoesOn(output.restore);
+    },
+  });
 
   function run(
     options:
@@ -91,7 +108,9 @@ export function useRecovery(source: RecoverySource, onDone: () => void) {
       const { projectId, targetTime } = source;
       pitr.mutate({ projectId, targetTime, ...options });
     } else {
-      backup.mutate({ backupId: source.backup.id, ...options });
+      // Whoever clicks again has seen how the last one ended, and wants a new one.
+      const seen = source.restores.filter((r) => r.status !== "running").map((r) => r.id);
+      backup.mutate({ backupId: source.backup.id, seen, ...options });
     }
   }
 
@@ -104,5 +123,5 @@ function explainFailure(source: RecoverySource, error: { status: number; message
   if (error.status !== 408) return error.message;
   return source.kind === "pitr"
     ? "Recovery timed out, and no branch was changed. This happens when nothing was written after the time you picked. Try an earlier time, or use a backup from the vault."
-    : "Recovery timed out, and no branch was changed. Try again, or use another backup.";
+    : "The server did not answer in time. The backup vault shows whether the restore goes on.";
 }

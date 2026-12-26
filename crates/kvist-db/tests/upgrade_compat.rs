@@ -1120,7 +1120,8 @@ async fn a_backup_of_the_first_release_restores_into_a_new_database() {
     manager.create_root_branch("p", "main").await.unwrap();
     let store = manager.get_or_open_store("p").unwrap();
     let restore = |vault: &Path, id: &str| {
-        manager.restore_backup_in_place_from_archive("p", id, vault, "main", "main", None)
+        let prepared = manager.prepare_restore("p", id, vault, "main", None)?;
+        manager.publish_restore_in_place(&prepared, "main", None)
     };
     let find = || {
         let mut session = kvist_sql::Session::new(store.clone(), "main");

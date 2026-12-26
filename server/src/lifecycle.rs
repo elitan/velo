@@ -11,6 +11,7 @@ use std::time::Duration;
 use dashmap::DashMap;
 use northstack::{RpcError, RpcResult};
 use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
@@ -55,7 +56,7 @@ impl Drop for ProjectLock {
     }
 }
 
-/// The work of all [`finish`] calls.
+/// The work of all [`spawn_work`] calls.
 static WORK: LazyLock<TaskTracker> = LazyLock::new(TaskTracker::new);
 
 /// Wait for work whose callers are gone already, before the process ends.
@@ -66,11 +67,18 @@ pub async fn wait_for_work(limit: Duration) {
     }
 }
 
+/// Run `work` in a task of its own, which [`wait_for_work`] waits for.
+pub fn spawn_work<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> JoinHandle<T> {
+    WORK.spawn(work)
+}
+
 /// Run `work` to the end, also if the caller goes away.
 pub async fn finish<T: Send + 'static>(
     work: impl Future<Output = RpcResult<T>> + Send + 'static,
 ) -> RpcResult<T> {
-    WORK.spawn(work).await.map_err(RpcError::internal)?
+    spawn_work(work).await.map_err(RpcError::internal)?
 }
 
 /// Run `work` to the end, while nothing else changes the branches of the project.

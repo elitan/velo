@@ -978,7 +978,7 @@ impl KvistDbManager {
         self.is_closing() || !self.stores.contains_key(project_id)
     }
 
-    /// Whether [`Self::shutdown_all`] was called.
+    /// Whether [`Self::stop_long_work`] or [`Self::shutdown_all`] was called.
     pub fn is_closing(&self) -> bool {
         self.closing.load(Ordering::Relaxed)
     }
@@ -1043,62 +1043,14 @@ impl KvistDbManager {
         new_branch_slug: &str,
     ) -> Result<KvistDbBranchCreated> {
         let vault_dir = self.backup_vault_dir(project_id, backup_id);
-        self.restore_backup_to_new_branch_from_archive(
+        let prepared = self.prepare_restore(
             project_id,
             backup_id,
             &vault_dir,
             "main",
-            branch_id,
-            new_branch_slug,
-        )
-        .await
-    }
-
-    /// Restore a KvistDB backup onto a new branch, falling back to `archive_path` if the
-    /// live CoW snapshot `_bk_<backup_id>` is no longer present in the store.
-    pub async fn restore_backup_to_new_branch_from_archive(
-        &self,
-        project_id: &str,
-        backup_id: &str,
-        archive_path: &Path,
-        source_branch_slug: &str,
-        branch_id: &str,
-        new_branch_slug: &str,
-    ) -> Result<KvistDbBranchCreated> {
-        let t0 = Instant::now();
-        let store = self.get_or_open_store(project_id)?;
-        let snap_name = format!("_bk_{backup_id}");
-        let snapshots = store.list_snapshots();
-        let strategy = if let Some(snap) = snapshots.into_iter().find(|s| s.name == snap_name) {
-            let now_ms = chrono::Utc::now().timestamp_millis() as u64;
-            store
-                .create_branch_at_commit(new_branch_slug, snap.commit, now_ms)
-                .map_err(store_err)?;
-            "kvistdb_backup_restore"
-        } else {
-            let store_clone = store.clone();
-            let root_dir = self.root_dir.clone();
-            let backup_id_owned = backup_id.to_string();
-            let archive_owned = archive_path.to_path_buf();
-            let source_slug_owned = source_branch_slug.to_string();
-            let new_slug_owned = new_branch_slug.to_string();
-            tokio::task::spawn_blocking(move || {
-                restore_branch_from_vault_archive(
-                    &store_clone,
-                    &root_dir,
-                    &backup_id_owned,
-                    &archive_owned,
-                    &source_slug_owned,
-                    &new_slug_owned,
-                    None,
-                    true,
-                )
-            })
-            .await
-            .map_err(|e| KvistError::Storage(format!("backup restore task failed: {e}")))??;
-            "kvistdb_archive_disaster_recovery"
-        };
-        self.start_created(project_id, branch_id, new_branch_slug, store, strategy, t0)
+            Some(new_branch_slug),
+        )?;
+        self.publish_restore_as_branch(&prepared, project_id, branch_id, new_branch_slug)
     }
 
     /// Restore a KvistDB backup in-place onto an existing branch (instant CoW snapshot fast path,
@@ -1110,50 +1062,120 @@ impl KvistDbManager {
         target_branch_slug: &str,
     ) -> Result<f64> {
         let vault_dir = self.backup_vault_dir(project_id, backup_id);
-        self.restore_backup_in_place_from_archive(
-            project_id,
-            backup_id,
-            &vault_dir,
-            "main",
-            target_branch_slug,
-            None,
-        )
+        let prepared = self.prepare_restore(project_id, backup_id, &vault_dir, "main", None)?;
+        self.publish_restore_in_place(&prepared, target_branch_slug, None)
     }
 
-    /// Restore a KvistDB backup in-place onto an existing branch with an explicit archive vault path.
-    pub fn restore_backup_in_place_from_archive(
+    /// The slow part of a restore: get the content of a backup into the store, on a hidden branch.
+    /// No other branch changes. [`Self::publish_restore_as_branch`] or
+    /// [`Self::publish_restore_in_place`] is the rest, in one step.
+    ///
+    /// It uses the snapshot `_bk_<backup_id>` if the store still has it, and `archive_path` if not.
+    /// Stops with an error if [`Self::backup_stopped`]. `new_branch` is the name of the branch that
+    /// it will become, if that is a new one.
+    pub fn prepare_restore(
         &self,
         project_id: &str,
         backup_id: &str,
         archive_path: &Path,
         source_branch_slug: &str,
-        target_branch_slug: &str,
-        expected_target_branch_id: Option<u64>,
-    ) -> Result<f64> {
-        let t0 = Instant::now();
+        new_branch: Option<&str>,
+    ) -> Result<PreparedRestore> {
+        let started = Instant::now();
         let store = self.get_or_open_store(project_id)?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut prepared = PreparedRestore {
+            stage_branch: format!(
+                "{STAGE_PREFIX}{}_{nanos}@{}",
+                std::process::id(),
+                new_branch.unwrap_or_default()
+            ),
+            snapshot: None,
+            backup_id: backup_id.to_string(),
+            store,
+            started,
+        };
         let snap_name = format!("_bk_{backup_id}");
-        if store.read_snapshot(&snap_name).is_ok() {
-            store
-                .restore_snapshot_if_id(&snap_name, target_branch_slug, expected_target_branch_id)
+        let snapshots = prepared.store.list_snapshots();
+        if let Some(snap) = snapshots.into_iter().find(|s| s.name == snap_name) {
+            let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+            prepared
+                .store
+                .create_branch_at_commit(&prepared.stage_branch, snap.commit, now_ms)
                 .map_err(store_err)?;
+            prepared.snapshot = Some(snap.commit);
         } else {
-            restore_branch_from_vault_archive(
-                &store,
+            stage_vault_archive(
+                &prepared,
                 &self.root_dir,
-                backup_id,
                 archive_path,
                 source_branch_slug,
-                target_branch_slug,
-                expected_target_branch_id,
-                false,
+                &|| self.backup_stopped(project_id),
             )?;
         }
-        Ok(round4(t0.elapsed().as_secs_f64() * 1000.0))
+        Ok(prepared)
+    }
+
+    /// Make a new branch of a prepared restore. Keep `prepared` until the branch is recorded
+    /// everywhere: if the process ends before that, [`interrupted_restore`] tells the next start.
+    pub fn publish_restore_as_branch(
+        &self,
+        prepared: &PreparedRestore,
+        project_id: &str,
+        branch_id: &str,
+        slug: &str,
+    ) -> Result<KvistDbBranchCreated> {
+        let store = &prepared.store;
+        let strategy = if let Some(commit) = prepared.snapshot {
+            let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+            store
+                .create_branch_at_commit(slug, commit, now_ms)
+                .map_err(store_err)?;
+            "kvistdb_backup_restore"
+        } else {
+            prepared.publish(slug, None, true)?;
+            "kvistdb_archive_disaster_recovery"
+        };
+        self.start_created(
+            project_id,
+            branch_id,
+            slug,
+            store.clone(),
+            strategy,
+            prepared.started,
+        )
+    }
+
+    /// Give an existing branch the content of a prepared restore. Returns the milliseconds since the
+    /// restore began.
+    pub fn publish_restore_in_place(
+        &self,
+        prepared: &PreparedRestore,
+        target_slug: &str,
+        expected_target_id: Option<u64>,
+    ) -> Result<f64> {
+        if prepared.snapshot.is_some() {
+            let snap_name = format!("_bk_{}", prepared.backup_id);
+            prepared
+                .store
+                .restore_snapshot_if_id(&snap_name, target_slug, expected_target_id)
+                .map_err(store_err)?;
+        } else {
+            prepared.publish(target_slug, expected_target_id, false)?;
+        }
+        Ok(round4(prepared.started.elapsed().as_secs_f64() * 1000.0))
+    }
+
+    /// Stop running backups and restores before their next step, because the process will end soon.
+    pub fn stop_long_work(&self) {
+        self.closing.store(true, Ordering::Relaxed);
     }
 
     pub async fn shutdown_all(&self) {
-        self.closing.store(true, Ordering::Relaxed);
+        self.stop_long_work();
         let keys: Vec<String> = self.running.iter().map(|e| e.key().clone()).collect();
         for k in keys {
             if let Some((_, l)) = self.running.remove(&k) {
@@ -1426,17 +1448,73 @@ fn dir_size(path: &Path) -> u64 {
     sum
 }
 
-#[allow(clippy::too_many_arguments)]
-fn restore_branch_from_vault_archive(
-    store: &KvistStore,
+const STAGE_PREFIX: &str = "_restore_stage_";
+
+/// A backup in the store, on a hidden branch that goes away with this.
+pub struct PreparedRestore {
+    store: KvistStore,
+    stage_branch: String,
+    /// The commit of the backup, if the store still had it.
+    snapshot: Option<kvist_store::CommitId>,
+    backup_id: String,
+    started: Instant,
+}
+
+impl PreparedRestore {
+    /// The final B+Tree root becomes ONE commit on the target:
+    /// - New branch: no parent (zero unrelated `main` history, zero partial intermediate commits).
+    /// - In place: the old head stays the parent, for child branches and pre-restore PITR.
+    fn publish(&self, target: &str, expected_target_id: Option<u64>, create: bool) -> Result<()> {
+        self.store
+            .publish_branch_root(
+                target,
+                expected_target_id,
+                &self.stage_branch,
+                create,
+                !create,
+                format!("restore backup {} from archive", self.backup_id),
+            )
+            .map_err(store_err)?;
+        let _ = self.store.checkpoint();
+        Ok(())
+    }
+}
+
+impl Drop for PreparedRestore {
+    fn drop(&mut self) {
+        let _ = self.store.delete_branch(&self.stage_branch);
+    }
+}
+
+/// If a store branch was left by a restore that never ended, returns the name of the branch that it
+/// should have become, or an empty string for a restore in place.
+///
+/// Such a new branch may exist already. It is only complete if it was recorded elsewhere too.
+pub fn interrupted_restore(store_branch: &str) -> Option<&str> {
+    let rest = store_branch.strip_prefix(STAGE_PREFIX)?;
+    Some(rest.split_once('@').map_or("", |(_, slug)| slug))
+}
+
+/// Copy the content of an archive to the stage branch, in chunks that fit in memory and the WAL.
+fn stage_vault_archive(
+    prepared: &PreparedRestore,
     root_dir: &Path,
-    backup_id: &str,
     archive_path: &Path,
     source_branch_slug: &str,
-    target_branch_slug: &str,
-    expected_target_branch_id: Option<u64>,
-    create_target_branch: bool,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<()> {
+    let (store, backup_id) = (&prepared.store, prepared.backup_id.as_str());
+    let stage_branch = &prepared.stage_branch;
+    let go_on = || -> Result<()> {
+        if stopped() {
+            return Err(KvistError::Storage(
+                "the restore was stopped: the server is shutting down or the project was deleted"
+                    .into(),
+            ));
+        }
+        Ok(())
+    };
+    go_on()?;
     if !archive_path.exists() {
         return Err(KvistError::Storage(format!(
             "backup snapshot '_bk_{backup_id}' is missing and archive '{}' does not exist",
@@ -1465,7 +1543,14 @@ fn restore_branch_from_vault_archive(
     let _cleanup = DirCleanup(staging_dir.clone());
 
     if crate::pack::is_pack(archive_path) {
-        let check = |bytes| check_disk_space(root_dir, bytes).map_err(std::io::Error::other);
+        let check = |bytes| {
+            go_on()
+                .and_then(|()| match bytes {
+                    0 => Ok(()),
+                    _ => check_disk_space(root_dir, bytes),
+                })
+                .map_err(std::io::Error::other)
+        };
         crate::pack::restore_pack(archive_path, backup_id, &staging_dir, &check)
     } else {
         // Older backups have one file per page.
@@ -1491,18 +1576,7 @@ fn restore_branch_from_vault_archive(
         .cursor_prefix(&[])
         .map_err(|e| KvistError::Storage(format!("failed opening recovered backup cursor: {e}")))?;
 
-    // Stream entries in bounded memory/WAL chunks onto an isolated orphan-root staging branch,
-    // then publish the final B+Tree root as ONE single commit on `target_branch_slug`:
-    // - New branch: `parent: None` (zero unrelated `main` history, zero partial intermediate commits).
-    // - In-place: `parent: Some(old_head)` (preserves child LCA & pre-restore PITR, atomic under write lock).
-    let stage_branch = format!(
-        "_restore_stage_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
+    // The entries go to an orphan-root branch, so a reader never sees a part of them.
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1511,69 +1585,50 @@ fn restore_branch_from_vault_archive(
     // auto-checkpoint during staging persists the new floor!
     store.advance_implicit_rowid_floor(recovered_rowid_floor);
     store
-        .create_branch_at_commit(&stage_branch, kvist_store::CommitId(0), now_ms)
+        .create_branch_at_commit(stage_branch, kvist_store::CommitId(0), now_ms)
         .map_err(|e| KvistError::Storage(e.to_string()))?;
 
-    let apply_res = (|| -> Result<()> {
-        const MAX_CHUNK_ENTRIES: usize = 50_000;
-        const MAX_CHUNK_BYTES: usize = 32 * 1024 * 1024;
-        let mut batch = kvist_store::WriteBatch::new(&stage_branch)
-            .with_message(format!("stage backup {backup_id}"));
-        let mut chunk_entries = 0usize;
-        let mut chunk_bytes = 0usize;
+    const MAX_CHUNK_ENTRIES: usize = 50_000;
+    const MAX_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+    let mut batch = kvist_store::WriteBatch::new(stage_branch)
+        .with_message(format!("stage backup {backup_id}"));
+    let mut chunk_entries = 0usize;
+    let mut chunk_bytes = 0usize;
 
-        loop {
-            let page = cursor.next_batch(64).map_err(|e| {
-                KvistError::Storage(format!("failed streaming backup entries: {e}"))
-            })?;
-            if page.is_empty() {
-                break;
-            }
-            for (k, v) in page {
-                let entry_bytes = 9 + k.len() + v.len();
-                if chunk_entries > 0
-                    && (chunk_entries >= MAX_CHUNK_ENTRIES
-                        || chunk_bytes.saturating_add(entry_bytes) > MAX_CHUNK_BYTES)
-                {
-                    check_disk_space(root_dir, MAX_CHUNK_BYTES as u64)?;
-                    store
-                        .commit(batch)
-                        .map_err(|e| KvistError::Storage(e.to_string()))?;
-                    batch = kvist_store::WriteBatch::new(&stage_branch)
-                        .with_message(format!("stage backup {backup_id}"));
-                    chunk_entries = 0;
-                    chunk_bytes = 0;
-                }
-                batch.put(k, v);
-                chunk_entries += 1;
-                chunk_bytes = chunk_bytes.saturating_add(entry_bytes);
-            }
+    loop {
+        let page = cursor
+            .next_batch(64)
+            .map_err(|e| KvistError::Storage(format!("failed streaming backup entries: {e}")))?;
+        if page.is_empty() {
+            break;
         }
-        if chunk_entries > 0 {
-            store
-                .commit(batch)
-                .map_err(|e| KvistError::Storage(e.to_string()))?;
+        for (k, v) in page {
+            let entry_bytes = 9 + k.len() + v.len();
+            if chunk_entries > 0
+                && (chunk_entries >= MAX_CHUNK_ENTRIES
+                    || chunk_bytes.saturating_add(entry_bytes) > MAX_CHUNK_BYTES)
+            {
+                go_on()?;
+                check_disk_space(root_dir, MAX_CHUNK_BYTES as u64)?;
+                store
+                    .commit(batch)
+                    .map_err(|e| KvistError::Storage(e.to_string()))?;
+                batch = kvist_store::WriteBatch::new(stage_branch)
+                    .with_message(format!("stage backup {backup_id}"));
+                chunk_entries = 0;
+                chunk_bytes = 0;
+            }
+            batch.put(k, v);
+            chunk_entries += 1;
+            chunk_bytes = chunk_bytes.saturating_add(entry_bytes);
         }
-        drop(cursor);
-        drop(snap);
-        drop(recovered);
-
+    }
+    if chunk_entries > 0 {
         store
-            .publish_branch_root(
-                target_branch_slug,
-                expected_target_branch_id,
-                &stage_branch,
-                create_target_branch,
-                !create_target_branch,
-                format!("restore backup {backup_id} from archive"),
-            )
-            .map_err(store_err)?;
-        let _ = store.checkpoint();
-        Ok(())
-    })();
-
-    let _ = store.delete_branch(&stage_branch);
-    apply_res
+            .commit(batch)
+            .map_err(|e| KvistError::Storage(e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Fails if writing `bytes` below `path` would leave less free disk space than

@@ -296,14 +296,24 @@ pub fn disk_usage_for_path(path: &Path) -> Result<DiskUsage> {
 
 /// Compute lowercase hex SHA-256 digest of a file or directory (hashing all files in sorted order).
 pub async fn sha256_path(path: &Path) -> Result<String> {
+    sha256_path_unless(path, || false).await
+}
+
+/// Like [`sha256_path`], but ends with an error as soon as `stopped` returns true.
+pub async fn sha256_path_unless(
+    path: &Path,
+    stopped: impl Fn() -> bool + Send + 'static,
+) -> Result<String> {
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || sha256_path_sync(&path))
+    tokio::task::spawn_blocking(move || sha256_path_sync(&path, &stopped))
         .await
         .map_err(|e| KvistError::Storage(format!("sha256 task failed: {e}")))?
 }
 
-fn sha256_path_sync(path: &Path) -> Result<String> {
+fn sha256_path_sync(path: &Path, stopped: &dyn Fn() -> bool) -> Result<String> {
     let mut hasher = Sha256::new();
+    // With small reads, a disk is several times slower than the hash.
+    let mut buf = vec![0u8; 1024 * 1024];
     if path.is_dir() {
         let mut files = Vec::new();
         collect_files_sorted(path, path, &mut files)?;
@@ -311,10 +321,10 @@ fn sha256_path_sync(path: &Path) -> Result<String> {
         for (rel, abs) in files {
             hasher.update(rel.as_bytes());
             hasher.update([0u8]);
-            hash_file_into(&abs, &mut hasher)?;
+            hash_file_into(&abs, &mut hasher, &mut buf, stopped)?;
         }
     } else {
-        hash_file_into(path, &mut hasher)?;
+        hash_file_into(path, &mut hasher, &mut buf, stopped)?;
     }
     let digest = hasher.finalize();
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
@@ -342,11 +352,18 @@ fn collect_files_sorted(
     Ok(())
 }
 
-fn hash_file_into(path: &Path, hasher: &mut Sha256) -> Result<()> {
+fn hash_file_into(
+    path: &Path,
+    hasher: &mut Sha256,
+    buf: &mut [u8],
+    stopped: &dyn Fn() -> bool,
+) -> Result<()> {
     let mut file = File::open(path)?;
-    let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf)?;
+        if stopped() {
+            return Err(KvistError::Storage("the checksum was stopped".into()));
+        }
+        let n = file.read(buf)?;
         if n == 0 {
             break;
         }
@@ -357,7 +374,16 @@ fn hash_file_into(path: &Path, hasher: &mut Sha256) -> Result<()> {
 
 /// Verify that a backup file or directory matches its recorded SHA-256 checksum.
 pub async fn verify_backup_sha256(path: &Path, expected_hex: &str) -> Result<()> {
-    let actual = sha256_path(path).await?;
+    verify_backup_sha256_unless(path, expected_hex, || false).await
+}
+
+/// Like [`verify_backup_sha256`], but ends with an error as soon as `stopped` returns true.
+pub async fn verify_backup_sha256_unless(
+    path: &Path,
+    expected_hex: &str,
+    stopped: impl Fn() -> bool + Send + 'static,
+) -> Result<()> {
+    let actual = sha256_path_unless(path, stopped).await?;
     if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
         return Err(KvistError::Conflict(format!(
             "backup archive checksum mismatch for {}: expected {}, got {}",

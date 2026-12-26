@@ -70,6 +70,7 @@ import type { ProjectSummary } from "./types/ProjectSummary";
 import type { QueryStatsInput } from "./types/QueryStatsInput";
 import type { QueryStatsResult } from "./types/QueryStatsResult";
 import type { RecoverFromBackupInput } from "./types/RecoverFromBackupInput";
+import type { RecoverFromBackupOutput } from "./types/RecoverFromBackupOutput";
 import type { RecoverPitrInput } from "./types/RecoverPitrInput";
 import type { RecoveryOutput } from "./types/RecoveryOutput";
 import type { RequestPasswordResetInput } from "./types/RequestPasswordResetInput";
@@ -123,7 +124,7 @@ export type Procedures = {
   "backups.getPolicy": { kind: "query"; input: ProjectBackupInput; output: BackupPolicy };
   "backups.list": { kind: "query"; input: ProjectBackupInput; output: ListBackupsOutput };
   "backups.pin": { kind: "mutation"; input: PinBackupInput; output: Backup };
-  "backups.recoverFromBackup": { kind: "mutation"; input: RecoverFromBackupInput; output: RecoveryOutput };
+  "backups.recoverFromBackup": { kind: "mutation"; input: RecoverFromBackupInput; output: RecoverFromBackupOutput };
   "backups.recoverPitr": { kind: "mutation"; input: RecoverPitrInput; output: RecoveryOutput };
   "backups.status": { kind: "query"; input: ProjectBackupInput; output: BackupStatusOutput };
   "backups.testS3": { kind: "mutation"; input: ProjectBackupInput; output: TestS3Output };

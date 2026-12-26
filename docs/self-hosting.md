@@ -202,7 +202,9 @@ For off-site copies, set `KVIST_S3_ACCESS_KEY_ID` and `KVIST_S3_SECRET_ACCESS_KE
 
 Full backups on a schedule and point-in-time restore cover the root branch (`main`), not its child branches.
 
-You can restore a backup or a moment in the past to a new branch, or in place. Restoring in place first takes a snapshot of the current state, and is refused for protected branches. If the local copy of a backup is gone, it is downloaded from S3. If that takes longer than about 20 s, you get an error that says so. The download goes on, so try again a few minutes later. The whole backup is checked with SHA-256 before anything is restored.
+You can restore a backup or a moment in the past to a new branch, or in place. Restoring in place first takes a snapshot of the current state, and is refused for protected branches. If the local copy of a backup is gone, it is downloaded from S3. The whole backup is checked with SHA-256 before anything is restored.
+
+A restore that takes longer than about 20 s goes on in the background. The API then answers with `"status": "running"`. The backup vault in the dashboard and `backups.list` show how it ends, and so does the same call again. The result is kept for an hour. A backup can't be deleted while it is restored. If the server stops before the end, nothing is restored, and you can start again.
 
 A backup is one file with all data and history, so it needs as much free disk space as the project's data file. Older versions of Kvist can't restore it. Backups from older versions still work.
 

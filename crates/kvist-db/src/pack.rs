@@ -104,7 +104,7 @@ pub fn write_pack(
 /// the size and checksum that its manifest promises.
 ///
 /// Fails if `target_dir` already has a database. `check` gets the size in bytes before anything is
-/// written, and an error from it stops the restore.
+/// written, and then 0 before every chunk. An error from it stops the restore.
 pub fn restore_pack(
     dir: &Path,
     backup_id: &str,
@@ -156,6 +156,7 @@ pub fn restore_pack(
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         };
+        check(0)?;
         hasher.update(&buf[..n]);
         dst.write_all(&buf[..n])?;
     }

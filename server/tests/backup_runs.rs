@@ -19,7 +19,9 @@ use uuid::Uuid;
 
 use server::db::{Backup, BackupStatus};
 use server::features::backups::reconcile_interrupted_backups;
-use server::features::backups::types::{CreateBackupOutput, ListBackupsOutput, RecoveryOutput};
+use server::features::backups::types::{
+    CreateBackupOutput, ListBackupsOutput, RecoverFromBackupOutput,
+};
 use server::features::explorer::types::RunSqlOutput;
 use server::features::projects::types::CreateProjectOutput;
 use server::{AppState, KvistRuntimeConfig, MIGRATOR};
@@ -302,14 +304,15 @@ async fn long_backup_answers_running_then_finishes_and_blocks_a_second_one() {
     assert!(!env.staging(first.id).exists() && env.vault(first.id).exists());
 
     env.sql("DELETE FROM t").await;
-    let restored: RecoveryOutput = env
-        .client
-        .call(
-            "backups.recoverFromBackup",
-            &json!({ "backupId": first.id, "mode": "new_branch", "newBranchName": "back" }),
-        )
-        .await
-        .unwrap();
+    let input = json!({ "backupId": first.id, "mode": "new_branch", "newBranchName": "back" });
+    let restored = loop {
+        let rpc = "backups.recoverFromBackup";
+        match env.client.call(rpc, &input).await.unwrap() {
+            // A slow machine needs longer than `backup_wait`.
+            RecoverFromBackupOutput::Running { .. } => {}
+            RecoverFromBackupOutput::Done(restored) => break restored,
+        }
+    };
     let rows: RunSqlOutput = env
         .client
         .call(

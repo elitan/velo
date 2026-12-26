@@ -21,7 +21,8 @@ pub use client::{
     connect_local, create_database, create_role, delete_database, delete_role, disk_usage_for_path,
     execute_sql, execute_sql_at_commit, execute_sql_url, get_table_rows, is_mutating_sql,
     list_databases, list_databases_detailed, list_roles, list_schemas, list_tables,
-    reset_role_password, sha256_path, verify_backup_sha256,
+    reset_role_password, sha256_path, sha256_path_unless, verify_backup_sha256,
+    verify_backup_sha256_unless,
 };
 pub use embed::KvistDb;
 pub use kvist_sql::{DataType, QueryResult, Session, SqlDiffRow, SqlError, SqlResult, Value};
@@ -32,7 +33,7 @@ pub use kvist_wire::telemetry::{CancelOutcome, MAX_LOG_ENTRIES, MAX_STATEMENTS};
 pub use kvist_wire::{redact_sql, server_runtime};
 pub use manager::{
     BackupExport, BranchBackend, KvistDbBenchStep, KvistDbBranchCreated, KvistDbManager,
-    check_disk_space, partial_backup_id,
+    PreparedRestore, check_disk_space, interrupted_restore, partial_backup_id,
 };
 pub use replication::{ReplicaSyncReport, ReplicationPrimary, ReplicationReplica};
 pub use tiering::{

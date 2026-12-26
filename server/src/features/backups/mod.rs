@@ -1,10 +1,11 @@
 //! Backups vault, configurable Continuous PITR (0h to X days), long-term retention (months/years/forever),
 //! and safe recovery (new branch OR atomic in-place restore with automatic pre-restore safety snapshot).
 
-mod downloads;
 mod jobs;
 mod leftovers;
+mod long_work;
 mod procedures;
+mod restore;
 mod run;
 pub mod s3;
 pub mod types;
@@ -29,7 +30,7 @@ pub fn rpc() -> Rpc<AppState> {
         .mutation("backups.delete", procedures::delete)
         .mutation("backups.verify", procedures::verify)
         .mutation("backups.testS3", procedures::test_s3)
-        .mutation("backups.recoverFromBackup", procedures::recover_from_backup)
+        .mutation("backups.recoverFromBackup", restore::recover_from_backup)
         .mutation("backups.recoverPitr", procedures::recover_pitr)
 }
 

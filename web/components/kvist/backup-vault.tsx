@@ -7,7 +7,7 @@ import {
   PinIcon,
   Trash2Icon,
 } from "lucide-react";
-import { api, type Backup, type BackupKind } from "northstack";
+import { api, type Backup, type BackupKind, type BackupRestore } from "northstack";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -84,7 +84,7 @@ export function BackupVault({ projectId }: { projectId: string }) {
 }
 
 function VaultBody({ projectId }: { projectId: string }) {
-  const { backups } = api.backups.list.useQuery({ projectId });
+  const { backups, restores } = api.backups.list.useQuery({ projectId });
   const status = api.backups.status.useQuery({ projectId });
   const [showAll, setShowAll] = useState(false);
   const [until, setUntil] = useState("");
@@ -152,6 +152,7 @@ function VaultBody({ projectId }: { projectId: string }) {
               <BackupRow
                 key={backup.id}
                 backup={backup}
+                restores={restores.filter((r) => r.backupId === backup.id)}
                 retentionDays={status.policy.backupRetentionDays}
               />
             ))}
@@ -175,7 +176,15 @@ function VaultHead({ children, className }: { children: ReactNode; className?: s
   );
 }
 
-function BackupRow({ backup, retentionDays }: { backup: Backup; retentionDays: number }) {
+function BackupRow({
+  backup,
+  restores,
+  retentionDays,
+}: {
+  backup: Backup;
+  restores: BackupRestore[];
+  retentionDays: number;
+}) {
   const openDialog = useOpenDialog();
   const [confirming, setConfirming] = useState<"unpin" | "delete" | null>(null);
   const now = useNow();
@@ -183,7 +192,8 @@ function BackupRow({ backup, retentionDays }: { backup: Backup; retentionDays: n
   const ageSecs = (now - Date.parse(backup.createdAt)) / 1000;
   const age = formatAge(ageSecs);
   const isReady = backup.status === "ready";
-  const source = { kind: "backup", backup } as const;
+  const isRestoring = restores.some((r) => r.status === "running");
+  const source = { kind: "backup", backup, restores } as const;
 
   const pin = api.backups.pin.useMutation({
     onSuccess: (next) => {
@@ -250,6 +260,9 @@ function BackupRow({ backup, retentionDays }: { backup: Backup; retentionDays: n
           <span className="xl:hidden">, {KIND_LABELS[backup.kind].toLowerCase()}</span>
           <span className="sm:hidden">, {age}</span>
         </p>
+        {restores.map((restore) => (
+          <RestoreLine key={restore.id} restore={restore} />
+        ))}
       </TableCell>
       <TableCell className="hidden pr-6 tabular-nums sm:table-cell">
         <time dateTime={backup.createdAt} className="block">
@@ -315,11 +328,11 @@ function BackupRow({ backup, retentionDays }: { backup: Backup; retentionDays: n
               <DropdownMenuSeparator />
               <DropdownMenuItem
                 variant="destructive"
-                disabled={backup.pinned || backup.status === "running"}
+                disabled={backup.pinned || backup.status === "running" || isRestoring}
                 onSelect={() => setConfirming("delete")}
               >
                 <Trash2Icon />
-                {backup.pinned ? "Unpin to delete" : "Delete"}
+                {backup.pinned ? "Unpin to delete" : isRestoring ? "Can't delete while restoring" : "Delete"}
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -363,6 +376,31 @@ function BackupRow({ backup, retentionDays }: { backup: Backup; retentionDays: n
         />
       </TableCell>
     </TableRow>
+  );
+}
+
+/** A restore that took longer than the dialog stayed open. */
+function RestoreLine({ restore }: { restore: BackupRestore }) {
+  const { status, branchSlug, error } = restore;
+  const text =
+    status === "running"
+      ? `Restoring ${branchSlug}…`
+      : status === "done"
+        ? `Restored ${branchSlug}`
+        : `Could not restore ${branchSlug}: ${error ?? "unknown error"}`;
+  return (
+    <p
+      role="status"
+      title={text}
+      className={cn(
+        "mt-0.5 truncate text-xs",
+        status === "running" && "text-warn",
+        status === "done" && "text-muted-foreground",
+        status === "failed" && "text-destructive",
+      )}
+    >
+      {text}
+    </p>
   );
 }
 

@@ -1,15 +1,18 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use kvist_core::BranchLifecycleState;
-use kvist_db::{KvistDbBranchCreated, sha256_path, verify_backup_sha256};
+use kvist_db::{KvistDbBranchCreated, sha256_path_unless, verify_backup_sha256_unless};
 use northstack::{Ctx, RpcError, RpcResult, S3Config, ensure};
 use serde_json::json;
 use sqlx::SqlitePool;
+use tokio::time::Instant;
 use uuid::Uuid;
 
-use super::downloads::download;
 use super::leftovers::{delete_s3_objects_now, queue_s3_deletes};
+use super::restore::state_of_restores;
 use super::run::create_backup_inner;
 use super::s3::{
     S3ChecksumMismatchError, hydrate_backup_from_s3, resolve_s3_config,
@@ -25,7 +28,7 @@ use crate::db::{
 use crate::errors::map_kvist_err;
 use crate::features::branches::{branch_slug, list_branches_inner};
 use crate::features::snapshots::create_snapshot_locked;
-use crate::lifecycle::{ProjectLock, change_project, finish};
+use crate::lifecycle::{ProjectLock, finish};
 use crate::ops::{build_branch_route, ensure_branch_running, is_default_project, log_branch_event};
 use crate::security::{AuditScope, audit, require_auth};
 
@@ -291,7 +294,8 @@ pub async fn list(ctx: Ctx<AppState>, input: ProjectBackupInput) -> RpcResult<Li
     )
     .fetch_all(&ctx.state.db)
     .await?;
-    Ok(ListBackupsOutput { backups })
+    let restores = state_of_restores(&ctx.state, input.project_id);
+    Ok(ListBackupsOutput { backups, restores })
 }
 
 pub async fn create(ctx: Ctx<AppState>, input: CreateBackupInput) -> RpcResult<CreateBackupOutput> {
@@ -370,6 +374,8 @@ async fn delete_inner(
         "backup is still running — wait until it is done before deleting it"
     );
 
+    let _deleting = ctx.state.backups.uses.delete(backup.id)?;
+
     let policy = ensure_backup_policy(&ctx.state.db, backup.project_id).await?;
     let mut tx = northstack::db::begin(&ctx.state.db).await?;
     let deleted = sqlx::query!(
@@ -422,59 +428,82 @@ async fn delete_inner(
     Ok(DeleteBackupOutput { deleted })
 }
 
-/// Re-verify a backup vault's SHA-256 checksum.
+/// Re-verify a backup vault's SHA-256 checksum. Fails if that takes too long for a request, but the
+/// check goes on, and the next call gets the result.
 pub async fn verify(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<VerifyBackupOutput> {
     require_auth(&ctx).await?;
-    let backup = sqlx::query_as!(Backup, r#"SELECT * FROM backups WHERE id = $1"#, input.id)
-        .fetch_optional(&ctx.state.db)
-        .await?
-        .ok_or_else(|| RpcError::not_found("backup not found"))?;
+    let state = ctx.state.clone();
+    let deadline = Instant::now() + state.config.backup_wait;
+    let backup = load_backup(&state, input.id).await?;
     ensure!(
         backup.status != BackupStatus::Running,
         "backup is still running — wait until it is done before verifying it"
     );
+    let checks = &state.backups.checks;
+    let caller = match checks.join(&backup.id) {
+        Some(caller) => caller,
+        None => {
+            let using = state.backups.uses.read(backup.id)?;
+            let (id, owned) = (backup.id, state.clone());
+            let work = |_| async move {
+                let _using = using;
+                check_backup(&owned, &backup).await
+            };
+            checks
+                .start(&id, |_| false, (), work, || ())
+                .map_err(|_| RpcError::conflict("the backup is being checked"))?
+        }
+    };
+    caller.wait(deadline).await.unwrap_or_else(|| {
+        Err(RpcError::conflict(
+            "the backup is still being checked, and that goes on in the background. Try again in \
+             a few minutes to get the result",
+        ))
+    })
+}
 
-    let canonical_vault = ctx
-        .state
+async fn check_backup(state: &AppState, backup: &Backup) -> RpcResult<VerifyBackupOutput> {
+    let canonical_vault = state
         .kvistdb
         .backup_vault_dir(&backup.project_id.to_string(), &backup.id.to_string());
-    let recorded_path = PathBuf::from(&backup.archive_path);
-    let local_path = if canonical_vault.exists() {
-        Some(canonical_vault)
-    } else if recorded_path.exists() {
-        Some(recorded_path)
-    } else {
-        None
-    };
-    let local = match local_path {
-        Some(path) => Some(sha256_path(&path).await.map_err(map_kvist_err)?),
+    let local = match [canonical_vault, PathBuf::from(&backup.archive_path)]
+        .into_iter()
+        .find(|path| path.exists())
+    {
+        Some(path) => {
+            let kvistdb = Arc::clone(&state.kvistdb);
+            let digest = sha256_path_unless(&path, move || kvistdb.is_closing()).await;
+            Some(digest.map_err(map_kvist_err)?)
+        }
         None => None,
     };
     // A recovery takes the copy in S3 if the one here is damaged, so that is the one to check.
-    match (backup.s3_key.clone(), local) {
-        (_, Some(digest)) if has_digest(&backup, &digest) => {
-            record_check(&ctx.state, &backup, digest).await
+    match (backup.s3_key.as_deref(), local) {
+        (_, Some(digest)) if has_digest(backup, &digest) => {
+            record_check(state, backup, digest).await
         }
         (Some(key), local) => {
-            let (state, checked) = (ctx.state.clone(), backup.clone());
-            let check = async move {
-                let digest = sha256_in_s3(&state, &checked, &key).await?;
-                record_check(&state, &checked, digest).await
-            };
-            let done = download(&ctx.state, backup.id, check, |out| {
-                (!out.valid).then_some("the copy in S3 is damaged")
-            });
-            match (done.await?, local) {
-                (Err(_), Some(digest)) => record_check(&ctx.state, &backup, digest).await,
-                (done, _) => done,
+            let digest = unless_closing(state, sha256_in_s3(state, backup, key)).await;
+            match (digest, local) {
+                (Ok(digest), _) | (Err(_), Some(digest)) => {
+                    record_check(state, backup, digest).await
+                }
+                (Err(err), None) => Err(err),
             }
         }
-        (None, Some(digest)) => record_check(&ctx.state, &backup, digest).await,
+        (None, Some(digest)) => record_check(state, backup, digest).await,
         (None, None) => Err(RpcError::not_found(format!(
             "backup archive '{}' not found on disk",
             backup.name
         ))),
     }
+}
+
+pub(super) async fn load_backup(state: &AppState, id: Uuid) -> RpcResult<Backup> {
+    sqlx::query_as!(Backup, r#"SELECT * FROM backups WHERE id = $1"#, id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| RpcError::not_found("backup not found"))
 }
 
 fn has_digest(backup: &Backup, digest: &str) -> bool {
@@ -568,31 +597,6 @@ pub async fn test_s3(ctx: Ctx<AppState>, input: ProjectBackupInput) -> RpcResult
     }
 }
 
-/// Recover a CoW backup either as a safe new branch or by atomically restoring a target branch in-place.
-pub async fn recover_from_backup(
-    ctx: Ctx<AppState>,
-    input: RecoverFromBackupInput,
-) -> RpcResult<RecoveryOutput> {
-    let actor = require_auth(&ctx).await?;
-    let backup = sqlx::query_as!(
-        Backup,
-        r#"SELECT * FROM backups WHERE id = $1"#,
-        input.backup_id
-    )
-    .fetch_optional(&ctx.state.db)
-    .await?
-    .ok_or_else(|| RpcError::not_found("backup not found"))?;
-    ensure!(
-        backup.status == BackupStatus::Ready,
-        "backup is not ready for recovery"
-    );
-    // A download goes on if the caller gives up, for the next try. Nothing is restored then.
-    let archive_path = local_archive(&ctx.state, &backup).await?;
-    let lock = lock_for(&ctx.state, input.mode, backup.project_id).await;
-    let work = recover_from_backup_inner(ctx, input, actor, backup, archive_path, lock);
-    finish(work).await
-}
-
 /// Restoring in place waits for its turn before it starts, see [`change_project`]. A new branch
 /// only needs the lock when it is added.
 async fn lock_for(state: &AppState, mode: RecoveryMode, project_id: Uuid) -> Option<ProjectLock> {
@@ -603,7 +607,7 @@ async fn lock_for(state: &AppState, mode: RecoveryMode, project_id: Uuid) -> Opt
 }
 
 /// The verified archive of a backup on this disk, downloaded from S3 if it is missing or damaged.
-async fn local_archive(state: &AppState, backup: &Backup) -> RpcResult<PathBuf> {
+pub(super) async fn local_archive(state: &AppState, backup: &Backup) -> RpcResult<PathBuf> {
     let damaged = match intact_archive(state, backup).await {
         Ok(Some(path)) => return Ok(path),
         Ok(None) => None,
@@ -620,15 +624,12 @@ async fn local_archive(state: &AppState, backup: &Backup) -> RpcResult<PathBuf> 
     if damaged.is_some() {
         tracing::warn!(backup = %backup.name, "local backup archive is damaged, trying S3");
     }
-    let (owned, wanted) = (state.clone(), backup.clone());
-    let work = async move {
-        // An earlier request may have downloaded it while this one waited for its turn.
-        if let Ok(Some(path)) = intact_archive(&owned, &wanted).await {
-            return Ok(path);
-        }
-        download_archive(&owned, &wanted, &key).await
-    };
-    let downloaded = download(state, backup.id, work, |_| None).await?;
+    let _turn = state.backups.downloading.lock(backup.id).await;
+    // Others may have downloaded it while this one waited for its turn.
+    if let Ok(Some(path)) = intact_archive(state, backup).await {
+        return Ok(path);
+    }
+    let downloaded = unless_closing(state, download_archive(state, backup, &key)).await;
     downloaded.map_err(|err| match damaged {
         Some(damaged) => {
             tracing::warn!(backup = %backup.name, error = %err, "no intact copy in S3");
@@ -636,6 +637,22 @@ async fn local_archive(state: &AppState, backup: &Backup) -> RpcResult<PathBuf> 
         }
         None => err,
     })
+}
+
+/// Drop `work` if the server shuts down. It is for downloads, which can't stop on their own.
+async fn unless_closing<T>(
+    state: &AppState,
+    work: impl Future<Output = RpcResult<T>>,
+) -> RpcResult<T> {
+    let closing = async {
+        while !state.kvistdb.is_closing() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    tokio::select! {
+        res = work => res,
+        () = closing => Err(RpcError::conflict("the server is shutting down")),
+    }
 }
 
 /// The archive of a backup on this disk, if there is one. An error if it is damaged.
@@ -650,7 +667,9 @@ async fn intact_archive(state: &AppState, backup: &Backup) -> RpcResult<Option<P
         return Ok(None);
     };
     if let Some(expected) = &backup.sha256 {
-        let verified = verify_backup_sha256(&path, expected).await;
+        let kvistdb = Arc::clone(&state.kvistdb);
+        let stopped = move || kvistdb.is_closing();
+        let verified = verify_backup_sha256_unless(&path, expected, stopped).await;
         verified.map_err(map_kvist_err)?;
     }
     Ok(Some(path))
@@ -704,161 +723,6 @@ async fn download_archive(state: &AppState, backup: &Backup, key: &str) -> RpcRe
         "hydrated local backup archive from S3"
     );
     Ok(canonical_vault)
-}
-
-async fn recover_from_backup_inner(
-    ctx: Ctx<AppState>,
-    input: RecoverFromBackupInput,
-    actor: String,
-    backup: Backup,
-    archive_path: PathBuf,
-    lock: Option<ProjectLock>,
-) -> RpcResult<RecoveryOutput> {
-    let project = sqlx::query_as!(
-        Project,
-        r#"SELECT * FROM projects WHERE id = $1"#,
-        backup.project_id
-    )
-    .fetch_optional(&ctx.state.db)
-    .await?
-    .ok_or_else(|| RpcError::not_found("project not found"))?;
-
-    let anchor_kind = format!("kvistdb_backup:{}", backup.name);
-
-    let out = match input.mode {
-        RecoveryMode::NewBranch => {
-            let raw_name = input
-                .new_branch_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("recover-{}", Utc::now().format("%m%d-%H%M%S")));
-            let slug = branch_slug(&raw_name)?;
-
-            let branch_id = Uuid::now_v7();
-            let created = ctx
-                .state
-                .kvistdb
-                .restore_backup_to_new_branch_from_archive(
-                    &project.id.to_string(),
-                    &backup.id.to_string(),
-                    &archive_path,
-                    &backup.branch_slug,
-                    &branch_id.to_string(),
-                    &slug,
-                )
-                .await
-                .map_err(map_kvist_err)?;
-
-            finalize_new_recovered_branch(
-                &ctx.state,
-                &project,
-                branch_id,
-                &slug,
-                &raw_name,
-                created,
-                anchor_kind,
-            )
-            .await?
-        }
-        RecoveryMode::RestoreInPlace => {
-            let target =
-                unprotected_target(&ctx.state.db, project.id, input.target_branch_id).await?;
-            let safety_name = capture_pre_restore_snapshot(&ctx.state, &target).await?;
-            let kvistdb = std::sync::Arc::clone(&ctx.state.kvistdb);
-            let project_id_str = project.id.to_string();
-            let backup_id_str = backup.id.to_string();
-            let archive_owned = archive_path.clone();
-            let source_slug_owned = backup.branch_slug.clone();
-            let target_slug_owned = target.slug.clone();
-            let expected_store_bid = target.store_branch_id.and_then(|v| u64::try_from(v).ok());
-            let restore_ms = tokio::task::spawn_blocking(move || {
-                kvistdb.restore_backup_in_place_from_archive(
-                    &project_id_str,
-                    &backup_id_str,
-                    &archive_owned,
-                    &source_slug_owned,
-                    &target_slug_owned,
-                    expected_store_bid,
-                )
-            })
-            .await
-            .map_err(|e| RpcError::internal(format!("backup restore task failed: {e}")))?
-            .map_err(map_kvist_err)?;
-            ensure_branch_running(&ctx.state, target.id)
-                .await
-                .map_err(map_kvist_err)?;
-            let handle = ctx
-                .state
-                .kvistdb
-                .get_handle(&target.id.to_string())
-                .unwrap_or(kvist_core::ComputeHandle {
-                    branch_id: target.id.to_string(),
-                    pid: std::process::id(),
-                    state: BranchLifecycleState::Running,
-                    pgdata_dir: PathBuf::new(),
-                    socket_dir: PathBuf::new(),
-                    started_at: Utc::now(),
-                });
-            let created = KvistDbBranchCreated {
-                slot_id: target.slot_id.clone(),
-                handle,
-                timings: kvist_core::PhaseTimings {
-                    storage_driver: ctx.state.kvistdb.driver_name().into(),
-                    strategy: "kvistdb_backup_restore".into(),
-                    quiesce_ms: 0.0,
-                    clone_ms: restore_ms,
-                    prepare_ms: 0.0,
-                    spawn_ms: 0.0,
-                    ready_ms: 0.0,
-                    total_ms: restore_ms,
-                },
-                password: None,
-                store_branch_id: target.store_branch_id.unwrap_or(0) as u64,
-            };
-            let res = finalize_in_place_restore(
-                &ctx.state,
-                &project,
-                &target,
-                created,
-                safety_name,
-                anchor_kind,
-            )
-            .await?;
-            // Nobody has to wait for the webhook.
-            drop(lock);
-
-            send_alert(
-                &ctx.state.config,
-                AlertSeverity::Info,
-                "backup.restore_in_place",
-                &format!(
-                    "Restored branch '{}' in-place from backup '{}'",
-                    target.slug, backup.name
-                ),
-                json!({ "project": project.slug, "branch": target.slug, "backup": backup.name, "actor": actor }),
-            )
-            .await;
-
-            res
-        }
-    };
-
-    audit(
-        &ctx.state,
-        &out.branch.branch,
-        &actor,
-        "backups.recover_from_backup",
-        &out.branch.branch.slug,
-        Some(&format!("mode={:?}, backup={}", input.mode, backup.name)),
-    )
-    .await;
-
-    if let Some(rt) = ctx.realtime() {
-        rt.invalidate_many(["branches", "snapshots", "backups", "projects", "system"]);
-    }
-    Ok(out)
 }
 
 /// Fails unless the project's backup policy lets it go back to `target_time`.
@@ -945,6 +809,7 @@ async fn recover_pitr_inner(
                 )
                 .await
                 .map_err(map_kvist_err)?;
+            let _lock = ctx.state.project_locks.lock(project.id).await;
             finalize_new_recovered_branch(
                 &ctx.state,
                 &project,
@@ -1064,7 +929,7 @@ async fn recover_pitr_inner(
     Ok(out)
 }
 
-async fn resolve_target_branch(
+pub(super) async fn resolve_target_branch(
     db: &SqlitePool,
     project_id: Uuid,
     target_branch_id: Option<Uuid>,
@@ -1096,23 +961,32 @@ async fn unprotected_target(
     target_branch_id: Option<Uuid>,
 ) -> RpcResult<Branch> {
     let target = resolve_target_branch(db, project_id, target_branch_id).await?;
+    ensure_unprotected(&target)?;
+    Ok(target)
+}
+
+pub(super) fn ensure_unprotected(target: &Branch) -> RpcResult<()> {
     ensure!(
         !target.protected,
         "branch '{}' is protected — unprotect it before restoring in place",
         target.slug
     );
-    Ok(target)
+    Ok(())
 }
 
-async fn capture_pre_restore_snapshot(state: &AppState, target: &Branch) -> RpcResult<String> {
+pub(super) async fn capture_pre_restore_snapshot(
+    state: &AppState,
+    target: &Branch,
+) -> RpcResult<String> {
     let snap_name = format!("pre-restore-{}", Utc::now().format("%Y%m%d-%H%M%S"));
     let created = create_snapshot_locked(state, target, snap_name).await?;
     state.realtime.invalidate("snapshots");
     Ok(created.snapshot.name)
 }
 
-/// Add a branch that was recovered into the store to everything else, or remove it again.
-async fn finalize_new_recovered_branch(
+/// Add a branch that was recovered into the store to everything else, or remove it again. The caller
+/// holds the lock of the project.
+pub(super) async fn finalize_new_recovered_branch(
     state: &AppState,
     project: &Project,
     branch_id: Uuid,
@@ -1121,38 +995,25 @@ async fn finalize_new_recovered_branch(
     created: KvistDbBranchCreated,
     anchor_kind: String,
 ) -> RpcResult<RecoveryOutput> {
-    let (owned, project) = (state.clone(), project.clone());
-    let (slug, name) = (slug.to_string(), name.to_string());
-    change_project(state, project.id, async move {
-        let store_branch_id = created.store_branch_id;
-        let added = add_recovered_branch(
-            &owned,
-            &project,
-            branch_id,
-            &slug,
-            &name,
-            created,
-            anchor_kind,
-        )
-        .await;
-        if added.is_err() {
-            let _ = sqlx::query!(r#"DELETE FROM branches WHERE id = $1"#, branch_id)
-                .execute(&owned.db)
-                .await;
-            owned.routes.remove(&branch_id.to_string());
-            let _ = owned
-                .kvistdb
-                .delete_branch_checked(
-                    &project.id.to_string(),
-                    &branch_id.to_string(),
-                    &slug,
-                    Some(store_branch_id),
-                )
-                .await;
-        }
-        added
-    })
-    .await
+    let store_branch_id = created.store_branch_id;
+    let added =
+        add_recovered_branch(state, project, branch_id, slug, name, created, anchor_kind).await;
+    if added.is_err() {
+        let _ = sqlx::query!(r#"DELETE FROM branches WHERE id = $1"#, branch_id)
+            .execute(&state.db)
+            .await;
+        state.routes.remove(&branch_id.to_string());
+        let _ = state
+            .kvistdb
+            .delete_branch_checked(
+                &project.id.to_string(),
+                &branch_id.to_string(),
+                slug,
+                Some(store_branch_id),
+            )
+            .await;
+    }
+    added
 }
 
 async fn add_recovered_branch(
@@ -1247,7 +1108,7 @@ async fn add_recovered_branch(
     })
 }
 
-async fn finalize_in_place_restore(
+pub(super) async fn finalize_in_place_restore(
     state: &AppState,
     project: &Project,
     target: &Branch,

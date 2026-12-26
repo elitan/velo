@@ -9,4 +9,9 @@ newBranchName?: string,
 /**
  * Target branch when `mode == restore_in_place` (defaults to the project's root branch).
  */
-targetBranchId?: string, };
+targetBranchId?: string, 
+/**
+ * Ended restores from `backups.list` that the caller knows about. Without this, a call for the
+ * same backup and branch gets the result of the last one instead of starting a new one.
+ */
+seen?: Array<string>, };
