@@ -57,12 +57,13 @@ async fn seed(srv: &Server) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn branches_expire_also_while_the_server_is_down() {
     let mut srv = Server::start("ttl", &[]);
-    let url = srv.branch(&["create", "short", "--ttl", "2s"]);
-    srv.branch(&["create", "down", "--ttl", "3s"]);
     srv.branch(&["create", "long", "--ttl", "1h"]);
     srv.branch(&["create", "forever"]);
+    let url = srv.branch(&["create", "short", "--ttl", "2s"]);
+    // Right away: nothing slow may come between this and the two seconds.
     let open = connect(&url).await.unwrap();
     open.batch_execute("SELECT 1").await.unwrap();
+    srv.branch(&["create", "down", "--ttl", "3s"]);
 
     wait_until("short expires", || !names(&srv).contains("short"));
     // No command has to come in for the branch to go, and its connections go with it.

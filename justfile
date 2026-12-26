@@ -13,12 +13,12 @@ check:
 
 # Everything: check + format + lint + tests + offline query cache + frontend build + SDK/ORM tests.
 verify:
-    @{{ns}} check --full
+    @scripts/check.sh --full
     @just test-sdk
 
 # CI: like verify, but fails if generated files are stale.
 ci *args:
-    @{{ns}} check --ci {{args}}
+    @scripts/check.sh --ci {{args}}
     @just test-sdk
 
 # Start local dev environment (api on :3000, proxy on KVIST_PROXY_PORT, Vite on :5173).
@@ -54,6 +54,10 @@ db-reset:
 # Run KvistDB standalone server on port 5432.
 kvistdb *args:
     cargo run --release -p kvist-db --bin kvistdb -- {{args}}
+
+# Check that a failing test shows up in the output of `just verify` and `just ci`.
+test-check:
+    scripts/test-check.sh
 
 # Run all Rust tests across workspace crates.
 test-rust:

@@ -658,13 +658,16 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
           auth: null,
           branch,
         });
-      const latest = (branch: string) =>
-        batches.filter((b) => b.branch === branch).at(-1)?.patches[0]?.data;
+      // What a client shows. A batch without patches only moves the commit forward; the resync
+      // after a reconnect sends one at any time.
+      const lastUpdate = (branch: string) =>
+        batches.filter((b) => b.branch === branch && b.patches.length > 0).at(-1);
+      const latest = (branch: string) => lastUpdate(branch)?.patches[0]?.data;
       const add = (id: number, branch: string) =>
         engine.mutate((c) => c.query("INSERT INTO org_members VALUES ($1, 'org_x', 'u', 'r')", [id]), {
           branch,
         });
-      return { engine, errors, batches, watch, latest, add };
+      return { engine, errors, batches, watch, lastUpdate, latest, add };
     }
 
     it("keeps live queries on two branches apart", async () => {
@@ -692,7 +695,7 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
     }, 15_000);
 
     it("follows a branch that is reset to an older commit", async () => {
-      const { engine, errors, watch, latest, batches, add } = await openEngine("reset");
+      const { engine, errors, watch, latest, lastUpdate, add } = await openEngine("reset");
       await engine.forkBranchAtCommit("scratch", await engine.currentCommit());
       const before = (await watch("scratch")).patch.data as number;
       await add(910, "scratch");
@@ -700,7 +703,7 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
 
       await branches.reset("scratch", { from: "main" });
       await waitFor(() => latest("scratch") === before, 5_000, "update after reset");
-      expect(batches.at(-1)?.rewound).toBe(true);
+      expect(lastUpdate("scratch")?.rewound).toBe(true);
       await add(911, "scratch");
       await waitFor(() => latest("scratch") === before + 1, 5_000, "update after new commit");
       expect(errors).toEqual([]);
