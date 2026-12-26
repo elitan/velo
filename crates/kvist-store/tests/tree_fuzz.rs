@@ -44,6 +44,7 @@ impl Disks {
             cache_pages: 512,
             sync_wal_on_commit: false,
             auto_checkpoint_wal_bytes: 512 * 1024,
+            background_checkpoints: false,
             history_retention: Some(Duration::ZERO),
         };
         KvistStore::open_with_io(

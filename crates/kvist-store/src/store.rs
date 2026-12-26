@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::ops::Deref;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -8,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use parking_lot::{Mutex, ReentrantMutex, RwLock, RwLockReadGuard};
+use parking_lot::{Mutex, MutexGuard, ReentrantMutex, RwLock, RwLockReadGuard};
 
 use crate::btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, MergeConflict, PageAlloc, btree_bulk_put_sorted,
@@ -18,6 +19,7 @@ use crate::btree::{
     collect_reachable_pages, read_meta_blob,
 };
 use crate::cache::{FxHashMap, PageCache};
+use crate::checkpoint::{ChainStart, Checkpointer, MetaWriter};
 use crate::dag::{
     BranchInfo, CatalogVersion, CommitId, CommitNode, DagState, MergeStrategy, SnapshotInfo,
 };
@@ -37,6 +39,9 @@ pub struct StoreConfig {
     pub cache_pages: usize,
     pub sync_wal_on_commit: bool,
     pub auto_checkpoint_wal_bytes: u64,
+    /// Run automatic checkpoints on their own thread. Without it, the commit that makes one
+    /// necessary runs it, which is slower but deterministic.
+    pub background_checkpoints: bool,
     /// How far back time travel reaches after a [`KvistStore::vacuum`]. `None` keeps everything.
     /// Snapshots and branch heads are always kept.
     pub history_retention: Option<Duration>,
@@ -48,6 +53,7 @@ impl Default for StoreConfig {
             cache_pages: 65_536, // 256 MB default page cache
             sync_wal_on_commit: true,
             auto_checkpoint_wal_bytes: 128 * 1024 * 1024, // 128 MB WAL auto-checkpoint
+            background_checkpoints: true,
             history_retention: None,
         }
     }
@@ -250,6 +256,34 @@ struct WriteState {
     freed_meta: Vec<PageId>,
 }
 
+impl WriteState {
+    fn alloc_page(&mut self) -> PageId {
+        self.free_pages.pop().unwrap_or_else(|| {
+            self.superblock.next_page_id += 1;
+            self.superblock.next_page_id - 1
+        })
+    }
+}
+
+/// Commits encoded at once while the DAG is locked for reading, which holds up new commits.
+const COMMITS_PER_STEP: usize = if cfg!(test) { 3 } else { 1024 };
+/// Below these numbers of commits and changed pages, a checkpoint does all of its work at once: it
+/// is quick, and doing it in advance costs another sync. Low in tests, so that they cover both.
+const MANY_COMMITS: usize = if cfg!(test) { 20 } else { 4096 };
+const MANY_DIRTY_PAGES: usize = if cfg!(test) { 8 } else { 1024 };
+
+/// The old part of the commit history, written before the checkpoint that it is for.
+struct WrittenHistory {
+    /// Starts with a preliminary head.
+    start: ChainStart,
+    head_len: usize,
+    commits: usize,
+    /// Commits from this id on are not included.
+    end: u64,
+    /// Pages set aside for the history that it did not need.
+    unused_pages: Vec<PageId>,
+}
+
 /// Callback invoked in nanoseconds whenever a new `CommitId` lands on a branch.
 pub type CommitListener = Arc<dyn Fn(&str, CommitId) + Send + Sync>;
 
@@ -432,8 +466,63 @@ struct Dispatch {
     running: Cell<bool>,
 }
 
-/// Shared immutable/concurrent resources enabling lock-free parallel MVCC reads!
+/// What all handles of an open store share.
 struct StoreShared {
+    /// Dropped first: it uses `core`.
+    checkpointer: Checkpointer,
+    core: Arc<StoreCore>,
+}
+
+impl Deref for StoreShared {
+    type Target = StoreCore;
+
+    fn deref(&self) -> &StoreCore {
+        &self.core
+    }
+}
+
+impl StoreShared {
+    /// Pin `commit`. Requires the DAG lock, so GC (which takes it exclusively) cannot free the
+    /// pages between looking up the root and pinning it.
+    fn pin(self: &Arc<Self>, dag: &DagState, commit: CommitId) -> Result<ReadSnapshot> {
+        let root_page = dag.commit(commit)?.root_page;
+        *self.pinned_readers.lock().entry(commit).or_insert(0) += 1;
+        let pin = Arc::new(SnapshotPin {
+            shared: Arc::clone(self),
+            commit_id: commit,
+        });
+        Ok(ReadSnapshot {
+            shared: Arc::clone(self),
+            commit_id: commit,
+            root_page,
+            pin,
+        })
+    }
+
+    /// Call this after adding `wal_bytes` in total to the WAL, without holding locks.
+    fn maybe_auto_checkpoint(&self, wal_bytes: u64) -> Result<()> {
+        if !self.is_checkpoint_due(wal_bytes) {
+            return Ok(());
+        }
+        // Wait for it if checkpoints can't keep up, so that the WAL does not grow forever.
+        if !self.config.background_checkpoints
+            || wal_bytes / 2 >= self.config.auto_checkpoint_wal_bytes
+        {
+            return self.checkpoint_if_due();
+        }
+        self.checkpointer.request(|| {
+            let core = Arc::clone(&self.core);
+            move || {
+                // After a failure, the next commit reports it.
+                let _ = core.checkpoint_if_due();
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Shared immutable/concurrent resources enabling lock-free parallel MVCC reads!
+struct StoreCore {
     /// Dropped first: these finish writing before `_dir_lock` lets another process in.
     flusher: Flusher,
     writeback: Writeback,
@@ -449,8 +538,11 @@ struct StoreShared {
     pinned_readers: Mutex<FxHashMap<CommitId, usize>>,
     /// Point reads in progress that are not in `pinned_readers`.
     point_reads: PointReads,
-    /// Taken for writing by GC. Taken before `write_state`.
+    /// Taken for writing by GC. Taken before `checkpoint_lock`.
     gc_lock: RwLock<GcState>,
+    /// Held during a checkpoint. Commits can be added meanwhile, but none removed. Taken before
+    /// `write_state`.
+    checkpoint_lock: Mutex<()>,
     /// [`StoreConfig::history_retention`] in milliseconds; `u64::MAX` keeps everything.
     history_retention_ms: AtomicU64,
     /// Serialized write/checkpoint coordinator.
@@ -490,7 +582,7 @@ struct StoreShared {
     reactive: Arc<ReactiveRegistry>,
 }
 
-impl StoreShared {
+impl StoreCore {
     fn has_listeners(&self) -> bool {
         self.has_commit_listeners.load(Ordering::Acquire)
             || self.has_commit_event_listeners.load(Ordering::Acquire)
@@ -577,23 +669,6 @@ impl StoreShared {
                 pins.remove(&commit);
             }
         }
-    }
-
-    /// Pin `commit`. Requires the DAG lock, so GC (which takes it exclusively) cannot free the
-    /// pages between looking up the root and pinning it.
-    fn pin(self: &Arc<Self>, dag: &DagState, commit: CommitId) -> Result<ReadSnapshot> {
-        let root_page = dag.commit(commit)?.root_page;
-        *self.pinned_readers.lock().entry(commit).or_insert(0) += 1;
-        let pin = Arc::new(SnapshotPin {
-            shared: Arc::clone(self),
-            commit_id: commit,
-        });
-        Ok(ReadSnapshot {
-            shared: Arc::clone(self),
-            commit_id: commit,
-            root_page,
-            pin,
-        })
     }
 
     #[inline]
@@ -947,63 +1022,80 @@ impl StoreShared {
         res
     }
 
+    fn is_checkpoint_due(&self, wal_bytes: u64) -> bool {
+        let limit = self.config.auto_checkpoint_wal_bytes;
+        limit > 0 && wal_bytes >= limit
+    }
+
+    fn checkpoint_if_due(&self) -> Result<()> {
+        let running = self.checkpoint_lock.lock();
+        // Somebody else may have been faster.
+        let wal_bytes = self.write_state.lock().wal.write_offset();
+        if self.is_checkpoint_due(wal_bytes) {
+            drop(self.checkpoint(&running)?);
+        }
+        Ok(())
+    }
+
+    /// Make everything committed so far part of the data file, and empty the WAL. Returns with the
+    /// writer lock still held, so nothing has been committed since.
+    ///
+    /// Readers and writers carry on while the bulk of the pages is written. Nothing on disk refers
+    /// to these pages yet, so a crash in the meantime leaves the last checkpoint and the WAL,
+    /// which are both unchanged. `checkpoint_inner` does the rest, with writers locked out.
+    fn checkpoint(&self, _: &MutexGuard<'_, ()>) -> Result<MutexGuard<'_, WriteState>> {
+        self.check_writable()?;
+        let res = self.write_in_advance();
+        let history = self.poison_on_err(res)?;
+        let mut ws = self.write_state.lock();
+        self.check_writable()?;
+        let res = self.checkpoint_inner(&mut ws, history);
+        self.poison_on_err(res)?;
+        Ok(ws)
+    }
+
+    /// Like `checkpoint`, but does everything with writers locked out. Also needs
+    /// `checkpoint_lock`, unless nobody else can use the store yet.
     fn checkpoint_locked(&self, ws: &mut WriteState) -> Result<()> {
         self.check_writable()?;
-        let res = self.checkpoint_inner(ws);
+        let res = self.checkpoint_inner(ws, None);
         self.poison_on_err(res)
     }
 
-    fn checkpoint_inner(&self, ws: &mut WriteState) -> Result<()> {
-        let tx_id = ws.next_tx_id;
-        ws.next_tx_id += 1;
+    /// Write what a checkpoint can write without locking out writers, if it is worth it.
+    fn write_in_advance(&self) -> Result<Option<WrittenHistory>> {
+        let mut history = None;
+        if self.dag.read().commits.len() >= MANY_COMMITS {
+            history = Some(self.write_history()?);
+        }
+        // Few pages are left after the first round, unless the disk is slow and commits are fast.
+        for _ in 0..3 {
+            if history.is_none() && self.cache.dirty_count() < MANY_DIRTY_PAGES {
+                break;
+            }
+            let _file = self.writeback.pause()?;
+            self.cache.flush_dirty(&*self.data_io)?;
+            if self.cache.dirty_count() < MANY_DIRTY_PAGES {
+                break;
+            }
+        }
+        Ok(history)
+    }
 
-        let (dag_len, meta_page, meta_pages) = {
-            // In front, so that the metadata only gets these if there is nothing else.
-            let has_freed = !ws.freed_meta.is_empty();
-            ws.free_pages.splice(0..0, ws.freed_meta.drain(..));
-            let mut dag = self.dag.write();
-            let rowid_seq = self.implicit_rowid_seq.load(Ordering::Acquire);
-            dag.next_implicit_rowid = dag.next_implicit_rowid.max(rowid_seq);
-            // The encoded DAG includes the free list, so take the pages for the blob itself off
-            // that list first. Otherwise recovery would hand out live metadata pages.
-            std::mem::swap(&mut dag.free_pages, &mut ws.free_pages);
-            // Take exactly as many as get used: the others would be missing in the list on disk.
-            // Each page taken off the list makes the blob 8 bytes shorter.
-            let len = dag.encode().len();
-            let mut take = len.div_ceil(Page::OVERFLOW_CAPACITY + 8);
-            take = take.min(dag.free_pages.len());
-            if (len - 8 * take).div_ceil(Page::OVERFLOW_CAPACITY) < take {
-                take -= 1;
-            }
-            let keep = dag.free_pages.len() - take;
-            let mut reserved = dag.free_pages.split_off(keep);
-            let bytes = dag.encode();
-            let mut alloc = PageAlloc::new(
-                &*self.data_io,
-                &self.cache,
-                &mut ws.superblock.next_page_id,
-                &mut reserved,
-                tx_id,
-            );
-            let mp = alloc.write_meta_blob(&bytes);
-            let meta_pages: Vec<PageId> = alloc.owned_in_tx.iter().copied().collect();
-            debug_assert!(reserved.is_empty());
-            std::mem::swap(&mut dag.free_pages, &mut ws.free_pages);
-            if has_freed {
-                sort_free_pages(&mut ws.free_pages);
-            }
-            (bytes.len() as u64, mp, meta_pages)
-        };
+    fn checkpoint_inner(&self, ws: &mut WriteState, history: Option<WrittenHistory>) -> Result<()> {
+        let _file = self.writeback.pause()?;
+        let (meta_page, meta_len, meta_pages) = self.write_meta(ws, history)?;
 
         // 1. Flush and sync all dirty CoW data + meta pages to data file (readers continue uninterrupted!).
-        let _file = self.writeback.pause()?;
+        // The sync also covers what was written in advance.
         self.cache.flush_dirty(&*self.data_io)?;
 
-        // 2. Flip inactive dual-superblock atomically.
+        // 2. Flip inactive dual-superblock atomically. A crash before the end of this leaves the
+        // other superblock and the WAL.
         let mut next_sb = ws.superblock.clone();
         next_sb.generation += 1;
         next_sb.dag_meta_page = meta_page;
-        next_sb.dag_meta_len = dag_len;
+        next_sb.dag_meta_len = meta_len;
         next_sb.wal_checkpoint_lsn = ws.wal.current_lsn();
         next_sb.write_to(&*self.data_io)?;
         self.data_io.sync()?;
@@ -1030,14 +1122,148 @@ impl StoreShared {
         res.map_err(|e| StoreError::Io(std::io::Error::other(e)))
     }
 
-    fn maybe_auto_checkpoint(&self, ws: &mut WriteState) -> Result<bool> {
-        if self.config.auto_checkpoint_wal_bytes > 0
-            && ws.wal.write_offset() >= self.config.auto_checkpoint_wal_bytes
-        {
-            self.checkpoint_locked(ws)?;
-            return Ok(true);
+    /// Write all commits made so far to unused pages, while others may add new ones.
+    fn write_history(&self) -> Result<WrittenHistory> {
+        // Commits never change, and only GC removes them, which waits for us.
+        let end = self.dag.read().next_commit_id;
+        let mut unused_pages: Vec<PageId> = Vec::new();
+        let mut alloc = || {
+            if unused_pages.is_empty() {
+                let mut ws = self.write_state.lock();
+                unused_pages.extend((0..256).map(|_| ws.alloc_page()));
+                // Handed out from the end. Neighbours can be written together.
+                unused_pages.sort_unstable_by(|a, b| b.cmp(a));
+            }
+            Ok(unused_pages.pop().expect("just filled"))
+        };
+        let tx_id = {
+            let mut ws = self.write_state.lock();
+            ws.next_tx_id += 1;
+            ws.next_tx_id - 1
+        };
+        let first_page = alloc()?;
+        let write = |offset: u64, bytes: &[u8]| {
+            let _file = self.writeback.pause()?;
+            self.data_io.write_at(offset, bytes)
+        };
+        let mut out = MetaWriter::new(&write, tx_id, first_page, &mut alloc);
+        // The number of commits in it is not known yet, but its size does not depend on that.
+        let mut head = Vec::new();
+        self.dag.read().encode_head(&mut head);
+        let head_len = head.len();
+        out.append(|buf| *buf = head)?;
+        let (mut from, mut commits) = (0, 0);
+        while from < end {
+            // The ids have gaps, so a step can get past `end`. The newer commits are fine too:
+            // `end` moves along.
+            let mut step = (0, None);
+            out.append(|buf| {
+                let dag = self.dag.read();
+                step = dag.encode_commits(from, COMMITS_PER_STEP, buf);
+            })?;
+            let (count, Some(last)) = step else { break };
+            commits += count;
+            from = last + 1;
         }
-        Ok(false)
+        let start = out.pause(first_page)?;
+        Ok(WrittenHistory {
+            start,
+            head_len,
+            commits,
+            end: from,
+            unused_pages,
+        })
+    }
+
+    /// Write the DAG and the free list. Of the commits, only those that `history` does not include.
+    /// Returns the first page, the number of bytes, and all pages. Writeback must be paused.
+    fn write_meta(
+        &self,
+        ws: &mut WriteState,
+        mut history: Option<WrittenHistory>,
+    ) -> Result<(PageId, u64, Vec<PageId>)> {
+        let tx_id = ws.next_tx_id;
+        ws.next_tx_id += 1;
+        if let Some(h) = &mut history {
+            ws.free_pages.append(&mut h.unused_pages);
+        }
+        // In front, so that the metadata only gets these if there is nothing else.
+        let has_freed = !ws.freed_meta.is_empty();
+        ws.free_pages.splice(0..0, ws.freed_meta.drain(..));
+
+        {
+            let mut dag = self.dag.write();
+            let rowid = self.implicit_rowid_seq.load(Ordering::Acquire);
+            dag.next_implicit_rowid = dag.next_implicit_rowid.max(rowid);
+        }
+        // Commits need `write_state`, so none can come in between. Readers can go on.
+        let dag = self.dag.read();
+        let (from, written) = history.as_ref().map_or((0, 0), |h| (h.end, h.commits));
+        let mut head = Vec::new();
+        dag.encode_head(&mut head);
+        let mut tail = Vec::new();
+        let (count, _) = dag.encode_commits(from, usize::MAX, &mut tail);
+        if written + count != dag.commits.len()
+            || history.as_ref().is_some_and(|h| h.head_len != head.len())
+        {
+            // Never write a checkpoint like this: the WAL still has everything.
+            return Err(StoreError::Serialization("commits are missing".into()));
+        }
+        dag.encode_refs(&mut tail);
+
+        // The free list is part of what we write, so take the pages for it off that list first.
+        // Otherwise recovery would hand out live metadata pages. Take exactly as many as get used:
+        // the others would be missing in the list on disk. Each one makes the list shorter.
+        // The history already has the page that its last bytes go to.
+        let (before, has_page) = match &history {
+            Some(h) => (h.start.pending_len(), 1),
+            None => (head.len(), 0),
+        };
+        let mut end_without_list = Vec::new();
+        dag.encode_tail(&[], &mut end_without_list);
+        let bytes = before + tail.len() + end_without_list.len();
+        let need = |from_free_list: usize| {
+            let list = 8 * (ws.free_pages.len() - from_free_list);
+            (bytes + list).div_ceil(Page::OVERFLOW_CAPACITY) - has_page
+        };
+        let mut from_free_list = need(0).min(ws.free_pages.len());
+        while need(from_free_list) < from_free_list {
+            from_free_list -= 1;
+        }
+        let new_pages = need(from_free_list) - from_free_list;
+        let keep = ws.free_pages.len() - from_free_list;
+        let mut pages = ws.free_pages.split_off(keep);
+        let end = ws.superblock.next_page_id;
+        pages.extend(end..end + new_pages as u64);
+        ws.superblock.next_page_id += new_pages as u64;
+        pages.sort_unstable_by(|a, b| b.cmp(a));
+        dag.encode_tail(&ws.free_pages, &mut tail);
+        drop(dag);
+        if has_freed {
+            sort_free_pages(&mut ws.free_pages);
+        }
+
+        let mut alloc = || Ok(pages.pop().expect("enough pages were set aside"));
+        let write = |offset: u64, bytes: &[u8]| self.data_io.write_at(offset, bytes);
+        let (first_page, mut out) = match history {
+            Some(h) => {
+                let first_page = h.start.first_page;
+                (
+                    first_page,
+                    h.start.resume(&head, &write, tx_id, &mut alloc)?,
+                )
+            }
+            None => {
+                let first_page = alloc()?;
+                let mut out = MetaWriter::new(&write, tx_id, first_page, &mut alloc);
+                out.append(|buf| *buf = head)?;
+                (first_page, out)
+            }
+        };
+        out.append(|buf| buf.append(&mut tail))?;
+        let (len, all_pages) = out.finish()?;
+        debug_assert!(pages.is_empty());
+        Ok((first_page, len, all_pages))
     }
 
     /// Forget commits and make every page nothing refers to any more reusable.
@@ -1056,6 +1282,9 @@ impl StoreShared {
         let known_refs = gc.refs.take();
 
         let (kept, dropped, not_in_trees, end, next_commit) = {
+            // The pages of a checkpoint in progress would look like garbage, and it must not lose
+            // commits. One that starts after this is fine: it only uses pages that we skip.
+            let _checkpoint = self.checkpoint_lock.lock();
             let mut ws = self.write_state.lock();
             self.check_writable()?;
             let mut dag = self.dag.write();
@@ -1108,11 +1337,13 @@ impl StoreShared {
             .filter(|&pid| is_candidate[pid as usize] && !refs.is_used(pid))
             .collect();
 
+        let running = self.checkpoint_lock.lock();
         let mut ws = self.write_state.lock();
         // Only a damaged list has pages that were in use before we started.
         ws.free_pages.retain(|&pid| !refs.is_used(pid));
+        drop(ws);
         // Checkpoint BEFORE adding `garbage` into `free_pages` so dual-superblock atomicity holds!
-        self.checkpoint_locked(&mut ws)?;
+        let mut ws = self.checkpoint(&running)?;
         let pages_freed = garbage.len() + self.release_old_meta(&mut ws);
         if !garbage.is_empty() {
             // No branch can move while we hold `write_state`, so point reads that start now only
@@ -1124,7 +1355,8 @@ impl StoreShared {
             self.cache.bump_gc_epoch();
             ws.free_pages.extend(&garbage);
             sort_free_pages(&mut ws.free_pages);
-            self.checkpoint_locked(&mut ws)?;
+            drop(ws);
+            ws = self.checkpoint(&running)?;
             self.release_old_meta(&mut ws);
         }
         let pages_truncated = self.shrink_data_file(&mut ws)?;
@@ -1794,7 +2026,7 @@ impl KvistStore {
             .unwrap_or(0);
         let writeback =
             Writeback::new(Arc::clone(&cache), Arc::clone(&data_io), config.cache_pages);
-        let shared = Arc::new(StoreShared {
+        let core = Arc::new(StoreCore {
             flusher,
             writeback,
             data_io,
@@ -1807,6 +2039,7 @@ impl KvistStore {
             pinned_readers: Mutex::default(),
             point_reads: PointReads(Default::default()),
             gc_lock: RwLock::default(),
+            checkpoint_lock: Mutex::new(()),
             write_state: Mutex::new(ws),
             main_root_page: AtomicU64::new(init_main_root),
             locks: Arc::new(LockTable::new()),
@@ -1825,6 +2058,10 @@ impl KvistStore {
             branch_delete_listeners: RwLock::new(Vec::new()),
             branch_deletes: AtomicU64::new(0),
             reactive: Arc::new(ReactiveRegistry::new()),
+        });
+        let shared = Arc::new(StoreShared {
+            checkpointer: Checkpointer::default(),
+            core,
         });
 
         let mut max_wal_rowid = 0u64;
@@ -1929,7 +2166,7 @@ impl KvistStore {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let shared = &*self.shared;
         let sync = shared.config.sync_wal_on_commit;
-        let (commit, lsn) = {
+        let (commit, lsn, wal_bytes) = {
             let mut ws = shared.write_state.lock();
             shared.check_writable()?;
             validate(&mut op)?;
@@ -1951,13 +2188,13 @@ impl KvistStore {
                 pending.commit_id = commit;
                 shared.pending_notifies.lock().insert(lsn, pending);
             }
-            shared.maybe_auto_checkpoint(&mut ws)?;
-            (commit, lsn)
+            (commit, lsn, ws.wal.write_offset())
         };
         on_applied();
         if sync {
             shared.flusher.flush();
         }
+        shared.maybe_auto_checkpoint(wal_bytes)?;
         shared.writeback.throttle();
         Ok(WalSyncFuture {
             store: self.clone(),
@@ -2961,8 +3198,9 @@ impl KvistStore {
     }
 
     pub fn checkpoint(&self) -> Result<()> {
-        let mut ws = self.shared.write_state.lock();
-        self.shared.checkpoint_locked(&mut ws)
+        let running = self.shared.checkpoint_lock.lock();
+        drop(self.shared.checkpoint(&running)?);
+        Ok(())
     }
 
     pub fn gc_pages(&self, prune_unreachable_commits: bool) -> Result<usize> {
@@ -2994,13 +3232,15 @@ impl KvistStore {
     /// Write a checkpoint, if there is anything new, and read it for a backup or a replica.
     pub fn read_checkpoint(&self) -> Result<CheckpointReader<'_>> {
         let no_gc = self.shared.gc_lock.read();
+        let running = self.shared.checkpoint_lock.lock();
         let mut ws = self.shared.write_state.lock();
         // Later checkpoints make `freed_meta` reusable, so the free list of this one must have it.
         if self.shared.cache.dirty_count() > 0
             || ws.wal.write_offset() > 0
             || !ws.freed_meta.is_empty()
         {
-            self.shared.checkpoint_locked(&mut ws)?;
+            drop(ws);
+            ws = self.shared.checkpoint(&running)?;
         }
         let branch_heads = self
             .shared
@@ -3024,6 +3264,8 @@ impl KvistStore {
     pub fn audit(&self) -> Result<PageAudit> {
         let shared = &*self.shared;
         let _no_gc = shared.gc_lock.read();
+        // A checkpoint in progress has pages that nothing refers to yet.
+        let _checkpoint = shared.checkpoint_lock.lock();
         let ws = shared.write_state.lock();
         let dag = shared.dag.read();
         let (io, cache) = (&*shared.data_io, &shared.cache);

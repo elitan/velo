@@ -53,6 +53,7 @@ pub fn run_dst(seed: u64, num_ops: usize) -> DstReport {
         cache_pages: 128, // Small cache forces heavy eviction + disk reads!
         sync_wal_on_commit: true,
         auto_checkpoint_wal_bytes: 32 * 1024, // Frequent checkpoints
+        background_checkpoints: false,
         history_retention: Some(HISTORY_RETENTION),
     };
 
