@@ -293,6 +293,8 @@ async fn hostile_clients_give_their_slot_back() {
             })
             .await;
             proxy.wait_until_free().await;
+            // One that came late must not count for the next case.
+            while proxy.opened.try_recv().is_ok() {}
         }
     }
 }
