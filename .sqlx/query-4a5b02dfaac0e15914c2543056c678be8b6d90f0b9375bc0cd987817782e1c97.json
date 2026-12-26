@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT schedule_interval_hours FROM backup_policies WHERE project_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "name": "schedule_interval_hours",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "backup_policies",
+            "name": "schedule_interval_hours"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4a5b02dfaac0e15914c2543056c678be8b6d90f0b9375bc0cd987817782e1c97"
+}

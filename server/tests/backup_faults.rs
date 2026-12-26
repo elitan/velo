@@ -40,6 +40,7 @@ struct Bucket {
     on_put: Option<Fault>,
     on_get: Option<Fault>,
     on_delete: Option<Fault>,
+    downloads: usize,
     /// The next upload or download says so on the first one, and then waits for the second one.
     pause: Option<(Arc<Notify>, Arc<Notify>)>,
 }
@@ -117,7 +118,8 @@ impl S3 {
 }
 
 impl Bucket {
-    fn get(&self, key: &str) -> Response {
+    fn get(&mut self, key: &str) -> Response {
+        self.downloads += 1;
         let Some(object) = self.objects.get(key) else {
             return StatusCode::NOT_FOUND.into_response();
         };
@@ -187,8 +189,13 @@ async fn maintain(srv: &Server) {
 
 /// A server and a project whose backups go to S3.
 async fn setup() -> (Server, Target, S3) {
+    setup_with(Duration::from_secs(20)).await
+}
+
+async fn setup_with(backup_wait: Duration) -> (Server, Target, S3) {
     let (url, s3) = S3::start().await;
     let srv = Server::start_with(|c| {
+        c.backup_wait = backup_wait;
         c.s3_access_key_id = Some("key".into());
         c.s3_secret_access_key = Some("secret".into());
     })
@@ -458,6 +465,47 @@ async fn bad_downloads_change_nothing() {
     check_restored(&srv, &back, "a new branch").await;
     srv.call("backups.recoverFromBackup", in_place).await;
     check_restored(&srv, &main, "in place").await;
+}
+
+/// The answer comes in time, and the next request gets what the first one started.
+#[tokio::test]
+async fn a_long_download_goes_on_in_the_background() {
+    let (srv, main, s3) = setup_with(Duration::from_secs(2)).await;
+    text(&srv, &main, SCHEMA).await;
+    let id = backup(&srv, &main).await;
+    text(&srv, &main, "DELETE FROM t").await;
+    lose_local_copy(&srv, &main, &id);
+    let hold = || {
+        let go_on = Arc::new(Notify::new());
+        s3.with(|b| b.pause = Some((Arc::default(), go_on.clone())));
+        go_on
+    };
+
+    let input = json!({ "backupId": id, "mode": "restore_in_place" });
+    let go_on = hold();
+    for _ in 0..2 {
+        let restore = srv.error("backups.recoverFromBackup", input.clone());
+        let err = within(10, "an answer", restore).await;
+        assert!(err.contains("still being downloaded"), "{err}");
+        assert_eq!(text(&srv, &main, "SELECT count(*) FROM t").await, "0");
+    }
+    go_on.notify_one();
+    srv.call("backups.recoverFromBackup", input).await;
+    check_restored(&srv, &main, "after a long download").await;
+    assert_eq!(s3.with(|b| b.downloads), 1);
+
+    lose_local_copy(&srv, &main, &id);
+    let input = json!({ "id": id });
+    let go_on = hold();
+    s3.with(|b| b.on_get = Some(Fault::FlippedBit));
+    let err = srv.error("backups.verify", input.clone()).await;
+    assert!(err.contains("still being downloaded"), "{err}");
+    go_on.notify_one();
+    let err = srv.error("backups.verify", input.clone()).await;
+    assert!(err.contains("the last download"), "{err}");
+    s3.with(|b| b.on_get = None);
+    let checked = srv.call("backups.verify", input).await;
+    assert_eq!(checked["valid"], true);
 }
 
 #[tokio::test]

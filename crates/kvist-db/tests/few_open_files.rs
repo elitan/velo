@@ -25,7 +25,8 @@ async fn a_backup_works_with_a_low_limit_of_open_files() {
     };
     // SAFETY: `limit` is valid for the whole call.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
-    mgr.create_backup("p", "main", "bk").unwrap();
+    mgr.export_backup("p", "main", "bk").unwrap();
+    mgr.publish_backup("p", "bk").unwrap();
     let vault = mgr.backup_vault_dir("p", "bk");
     let pages = walk(&vault);
     assert!(pages > 256, "{pages} files");

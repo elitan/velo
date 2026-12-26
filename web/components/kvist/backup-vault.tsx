@@ -315,7 +315,7 @@ function BackupRow({ backup, retentionDays }: { backup: Backup; retentionDays: n
               <DropdownMenuSeparator />
               <DropdownMenuItem
                 variant="destructive"
-                disabled={backup.pinned}
+                disabled={backup.pinned || backup.status === "running"}
                 onSelect={() => setConfirming("delete")}
               >
                 <Trash2Icon />

@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::db::Branch;
 
-/// One lock per project, for as long as somebody uses it.
+/// One lock per project, or per anything else with an id, for as long as somebody uses it.
 #[derive(Clone, Default)]
 pub struct ProjectLocks(Arc<DashMap<Uuid, Arc<Mutex<()>>>>);
 
@@ -39,6 +39,11 @@ impl ProjectLocks {
         let lock = Arc::clone(&*self.0.entry(project_id).or_default());
         held.guard = Some(lock.lock_owned().await);
         held
+    }
+
+    /// Whether somebody has the lock or waits for it.
+    pub fn is_used(&self, project_id: Uuid) -> bool {
+        self.0.contains_key(&project_id)
     }
 }
 
