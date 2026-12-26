@@ -115,17 +115,26 @@ function isWanted(shared: { bindings: Map<string, SubscriberBinding> }): boolean
 interface StaleRuns<TSub> {
   headCommit: number;
   subs: TSub[];
+  /** All queries that ran without a failure, also those that are not stale. */
+  ran: TSub[];
   /** `BranchState.resyncs` when they started. */
   resyncs: number;
 }
 
-/** Does a page show another result than the newest one, or none yet? */
+/**
+ * Does a page show an older result than the newest one, or none yet? Some results differ at every
+ * run, so another result of the same commit does not count: pages could update each other forever.
+ */
 function isOutdated(shared: {
   bindings: Map<string, SubscriberBinding>;
   lastState?: EvaluatedState;
 }): boolean {
   for (const { sent } of shared.bindings.values()) {
-    if (!sent || sent.state.hash !== shared.lastState?.hash) return true;
+    if (!sent) return true;
+    const { lastState } = shared;
+    if (lastState && sent.commitId < lastState.commitId && sent.state.hash !== lastState.hash) {
+      return true;
+    }
   }
   return false;
 }
@@ -843,6 +852,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     const stale: StaleRuns<SharedSubscription<TTx, TAuth>> = {
       headCommit: commitId,
       subs: [],
+      ran: [],
       resyncs: state.resyncs,
     };
 
@@ -856,6 +866,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
             0,
             false,
           );
+          stale.ran.push(shared);
           if (staleHead !== null && staleHead > commitId) {
             if (staleHead > stale.headCommit) stale.headCommit = staleHead;
             stale.subs.push(shared);
@@ -921,7 +932,7 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
    */
   private async catchUp(
     state: BranchState<TTx>,
-    { headCommit, subs, resyncs }: StaleRuns<SharedSubscription<TTx, TAuth>>,
+    { headCommit, subs, resyncs }: Omit<StaleRuns<SharedSubscription<TTx, TAuth>>, "ran">,
   ): Promise<void> {
     // A resync runs all queries, and the branch may not have `headCommit` any more.
     if (state.resyncs !== resyncs) return;
@@ -944,7 +955,8 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     );
     // Another page can have an old result of a query that it shares: it opened the query during the
     // run, or the commit that changed the result was matched with what the query reads by now.
-    const missed = ofPages.filter(isOutdated);
+    // Not after a failure, which would only happen again: a reconnect runs all queries.
+    const missed = stale.ran.filter(isOutdated);
     if (stale.subs.length + missed.length === 0) return;
     // With writes that never stop, there is always a next time. Let other pages have their turn.
     void this.enqueue(state, async () => {

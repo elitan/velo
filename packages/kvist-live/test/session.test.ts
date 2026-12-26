@@ -24,32 +24,38 @@ function fakeDb(delayMs = 2) {
     pins: [] as number[],
     runner: null as unknown as TransactionRunner<null>,
   };
-  let pinned = 0;
-  const execRaw = async (sql: string, params: unknown[] = []) => {
-    await Bun.sleep(delayMs);
-    const pin = /as_of_commit = (\d+)/.exec(sql);
-    if (pin) db.pins.push((pinned = Number(pin[1])));
-    if (sql.includes("kvist_current_commit")) return [{ cid: db.commit }];
-    if (sql.includes("kvist_register_read_set")) {
-      db.readSets.add(String(params[0]));
-      const stale = db.stale > 0 && db.stale-- > 0;
-      const headCommit = Math.max(db.commit, pinned) + 1;
-      return [{ summary: JSON.stringify({ commitId: db.commit, stale, headCommit }) }];
-    }
-    if (sql.includes("kvist_unregister_read_set(")) {
-      await Bun.sleep(db.unregisterDelayMs);
-      db.readSets.delete(String(params[0]));
-    }
-    return [];
+  /** One connection, which remembers the commit that its transaction reads. */
+  const connect = () => {
+    let pinned = db.commit;
+    return async (sql: string, params: unknown[] = []) => {
+      await Bun.sleep(delayMs);
+      const pin = /as_of_commit = (\d+)/.exec(sql);
+      if (pin) db.pins.push((pinned = Number(pin[1])));
+      if (sql.includes("kvist_current_commit")) return [{ cid: db.commit }];
+      if (sql.includes("kvist_register_read_set")) {
+        db.readSets.add(String(params[0]));
+        const stale = db.stale > 0 && db.stale-- > 0;
+        const headCommit = Math.max(db.commit, pinned) + 1;
+        return [{ summary: JSON.stringify({ commitId: pinned, stale, headCommit }) }];
+      }
+      if (sql.includes("kvist_unregister_read_set(")) {
+        await Bun.sleep(db.unregisterDelayMs);
+        db.readSets.delete(String(params[0]));
+      }
+      return [];
+    };
   };
   db.runner = {
-    execRaw,
+    execRaw: (sql, params) => connect()(sql, params),
     async runInTransaction(fn) {
       db.running += 1;
       db.peak = Math.max(db.peak, db.running);
       try {
-        if (db.fail) throw new Error("database is gone");
-        return await fn({ trx: null, execRaw });
+        if (db.fail) {
+          await Bun.sleep(1);
+          throw new Error("database is gone");
+        }
+        return await fn({ trx: null, execRaw: connect() });
       } finally {
         db.running -= 1;
       }
@@ -62,10 +68,12 @@ function setup(maxParallelLoads?: number, poolSize: number | undefined = 10) {
   const main = fakeDb();
   const side = fakeDb();
   const runs: Array<{ branch: string; input: unknown }> = [];
+  const errors: Error[] = [];
   const engine = createKvistLive<null, null>({
     runner: { ...main.runner, maxConnections: poolSize },
     maxParallelLoads,
     connectionString: URL,
+    onError: (err) => errors.push(err),
     connect: () => ({ ...side.runner, maxConnections: 5 }),
     branches: {
       list: async () => [{ name: "main", headCommit: 7 }, { name: "side", headCommit: 7 }],
@@ -98,7 +106,7 @@ function setup(maxParallelLoads?: number, poolSize: number | undefined = 10) {
       batches: () => sent.filter((m): m is LiveCommitBatchMessage => m.type === "batch"),
     };
   };
-  return { main, side, runs, engine, open };
+  return { main, side, runs, errors, engine, open };
 }
 
 const keys = (n: number) => Array.from({ length: n }, (_, i) => `k${i}`);
@@ -407,6 +415,124 @@ describe("KvistLiveSession message order", () => {
     await engine.invalidateTag("own");
     for (let i = 0; i < 100 && shown(second) !== 2; i++) await Bun.sleep(5);
     expect([first, second].map(shown)).toEqual([2, 2]);
+  });
+
+  /** Pages with one query per name. Every query has its own name as its tag. */
+  async function openPages(
+    { engine, open }: ReturnType<typeof setup>,
+    results: Record<string, () => unknown>,
+    ...pages: string[][]
+  ) {
+    for (const [name, result] of Object.entries(results)) {
+      const run = async ({ dependsOn }: { dependsOn(tag: string): void }) => {
+        dependsOn(name);
+        return result();
+      };
+      engine.defineQuery(name, run, { shared: name !== "own" });
+    }
+    return Promise.all(
+      pages.map(async (names) => {
+        const page = open();
+        const sub = (queryName: string) =>
+          page.say({ type: "subscribe", subKey: queryName, queryName, input: null });
+        await Promise.all(names.map(sub));
+        const shown = (name: string) =>
+          page.batches().flatMap((b) => b.patches).filter((p) => p.queryName === name).at(-1)?.data;
+        return { ...page, sub, shown };
+      }),
+    );
+  }
+  /** Until no query has run for a while. Fails if that never happens. */
+  async function untilQuiet(engine: ReturnType<typeof setup>["engine"]) {
+    let [runs, since] = [-1, 0];
+    for (let i = 0; i < 100 && since < 10; i++) {
+      since = engine.metrics.executions === runs ? since + 1 : 0;
+      runs = engine.metrics.executions;
+      await Bun.sleep(10);
+    }
+    expect(since).toBe(10);
+  }
+
+  it("stops with results that are different at every run", async () => {
+    const env = setup();
+    const { main, engine } = env;
+    let n = 0;
+    const next = () => ++n;
+    const pages = await openPages(
+      env,
+      { own: () => 0, x: next, y: next },
+      ["own", "x"],
+      ["x", "y"],
+      ["y"],
+    );
+    const before = engine.metrics.executions;
+    main.stale = 1;
+    await engine.invalidateTag("own");
+    await untilQuiet(engine);
+    // The run that was overtaken, and then one round for each page.
+    expect(engine.metrics.executions - before).toBeLessThan(12);
+    expect(pages.map((p) => p.batches().at(-1)!.commitId)).toEqual([8, 8, 8]);
+
+    // Without a commit, a tag still reaches every page.
+    main.commit = 8;
+    for (const tag of ["x", "y", "x"]) await engine.invalidateTag(tag);
+    await untilQuiet(engine);
+    expect([pages[0]!.shown("x"), pages[1]!.shown("x")]).toEqual([n, n]);
+    expect([pages[1]!.shown("y"), pages[2]!.shown("y")]).toEqual([n - 1, n - 1]);
+  });
+
+  it("does not try again and again when the database is gone", async () => {
+    const env = setup();
+    const { main, errors, engine } = env;
+    let version = 1;
+    let onShared = () => {};
+    const results = { own: () => version, shared: () => (onShared(), version) };
+    const pages = await openPages(env, results, ["own", "shared"], ["shared"]);
+    version = 2;
+    main.stale = 1;
+    // The follow-up for the first page still works, and the one for the second page does not.
+    onShared = () => void (main.fail = true);
+    const before = engine.metrics.executions;
+    await engine.invalidateTag("own");
+    await untilQuiet(engine);
+    expect(engine.metrics.executions - before).toBeLessThan(8);
+    expect(errors.length).toBeGreaterThan(0);
+    expect(errors.length).toBeLessThan(5);
+
+    main.fail = false;
+    onShared = () => {};
+    version = 3;
+    const internals = engine as unknown as {
+      branch(name: string): Promise<object>;
+      enqueueResync(state: object): Promise<void>;
+    };
+    await internals.enqueueResync(await internals.branch("main"));
+    expect(pages.map((p) => p.shown("shared"))).toEqual([3, 3]);
+  });
+
+  it("does not try again and again while a first load runs and the database is gone", async () => {
+    const env = setup();
+    const { main, errors, engine } = env;
+    const gate = Promise.withResolvers<void>();
+    let onOwn = () => {};
+    const results = { own: () => onOwn(), shared: () => gate.promise.then(() => "ok") };
+    const pages = await openPages(env, results, ["own"], []);
+    const loads = pages.map((p) => p.sub("shared"));
+    while (main.running === 0) await Bun.sleep(1);
+    await Bun.sleep(20);
+    main.stale = 1;
+    onOwn = () => void (main.fail = true);
+    const before = engine.metrics.executions;
+    await engine.invalidateTag("own");
+    await untilQuiet(engine);
+    expect(engine.metrics.executions - before).toBeLessThan(6);
+    expect(errors.length).toBeLessThan(5);
+
+    main.fail = false;
+    gate.resolve();
+    await Promise.all(loads);
+    await untilQuiet(engine);
+    expect(pages.map((p) => p.shown("shared"))).toEqual(["ok", "ok"]);
   });
 
   for (const [when, overtaken, pins] of [

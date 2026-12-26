@@ -875,6 +875,16 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
           { shared: isShared(name) },
         );
       }
+      // Shared by all pages, with another result at every run.
+      let ticks = 0;
+      engine.defineQuery<null, { tick: number; count: number }>(
+        "ticks",
+        async ({ trx }) => {
+          const { rows } = await trx.query("SELECT count(*)::int AS count FROM rw_a");
+          return { tick: ++ticks, count: rows[0].count };
+        },
+        { shared: true },
+      );
       await engine.start();
 
       const sessions = new Map<object, KvistLiveSession<any, null>>();
@@ -911,6 +921,7 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
         for (const name of Object.keys(queries)) {
           client.subscribeQuery(name, isShared(name) ? 0 : i, check);
         }
+        client.subscribeQuery("ticks", null, () => {});
         return { i, client, shown, pool: branch === "main" ? pool : sidePool };
       });
       /** Pages load their queries one by one, also after a reconnect. */
@@ -922,6 +933,9 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
             const { rows } = await page.pool.query(text(page.i));
             if (!Bun.deepEquals(page.shown(name), rows)) out.push(`page ${page.i}: ${name}`);
           }
+          const { rows } = await page.pool.query("SELECT count(*)::int AS count FROM rw_a");
+          const ticks = page.client.getQuerySnapshot<{ count: number }>("ticks", null).data;
+          if (ticks?.count !== rows[0].count) out.push(`page ${page.i}: ticks`);
         }
         return out;
       };
@@ -978,6 +992,14 @@ describe("KvistDB End-to-End Convex-Grade Reactive Stack (Rust kvistdb + Kysely 
       }
       expect(torn).toBe(0);
       expect(engine.metrics.resyncs).toBeGreaterThanOrEqual(4);
+      // Without more commits, the queries stop running.
+      let [runs, quiet] = [-1, 0];
+      for (let t = 0; t < 100 && quiet < 5; t++) {
+        quiet = engine.metrics.executions === runs ? quiet + 1 : 0;
+        runs = engine.metrics.executions;
+        await Bun.sleep(50);
+      }
+      expect(quiet).toBe(5);
 
       for (const page of pages) page.client.close();
       server.stop(true);
