@@ -1,7 +1,5 @@
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
-import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { coalesce } from "./coalesce";
-import { refetchInTurn } from "./refetch";
 
 beforeEach(() => void jest.useFakeTimers());
 afterEach(() => void jest.useRealTimers());
@@ -92,46 +90,4 @@ test("stopping leaves no timer and no later run", async () => {
   job.request();
   await advance(5_000);
   expect(runs).toBe(1);
-});
-
-test("a refetch lets the request in flight finish, then asks again", async () => {
-  const client = new QueryClient();
-  const asked: Array<{ signal: AbortSignal; give: (value: string) => void }> = [];
-  const observer = new QueryObserver(client, {
-    queryKey: ["explorer", "rows"],
-    queryFn: ({ signal }) => {
-      const next = answer<string>();
-      asked.push({ signal, give: next.give });
-      return next.promise;
-    },
-  });
-  const unsubscribe = observer.subscribe(() => {});
-  await settle();
-  asked[0]?.give("before the commit");
-  await settle();
-
-  // Another refetch is under way when the commit arrives. It may have read too early.
-  void client.invalidateQueries({ queryKey: ["explorer"] });
-  await settle();
-  const done = refetchInTurn(client, { queryKey: ["explorer"] });
-  await settle();
-  expect(asked.length).toBe(2);
-  expect(asked[1]?.signal.aborted).toBe(false);
-
-  asked[1]?.give("maybe before the commit");
-  await advance(0);
-  expect(asked.length).toBe(3);
-  asked[2]?.give("after the commit");
-  await done;
-  expect(observer.getCurrentResult().data).toBe("after the commit");
-  unsubscribe();
-  client.clear();
-});
-
-test("a refetch marks queries stale that no component shows", async () => {
-  const client = new QueryClient();
-  client.setQueryData(["explorer", "rows"], "old");
-  await refetchInTurn(client, { queryKey: ["explorer"] });
-  expect(client.getQueryState(["explorer", "rows"])?.isInvalidated).toBe(true);
-  client.clear();
 });

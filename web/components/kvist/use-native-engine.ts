@@ -1,26 +1,23 @@
 import { useCallback, useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  api,
-  useRealtime,
-  type ExplorerMetadataInput,
-  type ListBranchesOutput,
-} from "northstack";
+import { api, useRealtime } from "northstack";
 import { coalesce, type Coalesced } from "@/lib/coalesce";
-import { refetchInTurn } from "@/lib/refetch";
+import { refetchAfterCommits, type CommitsEvent } from "@/lib/commit-refetch";
+import { settle, type Settled } from "@/lib/settle";
 
 /** KvistDB records every write as a commit. Row diffs, merges and live queries need that. */
 export function useIsNativeEngine(): boolean {
   return api.system.overview.useQuery(null).storageDriver.startsWith("kvistdb");
 }
 
-/** The branches that advanced since the last event. The server sends a few of these a second at most. */
-type CommitsEvent = Array<{ projectId: string; branch: string; commitId: number }>;
-
 const EVENT = "kvist.commits";
 const GAP_MS = 250;
 /** Longer than the server waits between events, so a branch that is being written to isn't quiet. */
 const QUIET_MS = 400;
+const MAX_WAIT_MS = 5_000;
+
+/** Every branch of a project, or only the ones with these slugs. */
+type Scope = { projectId: string; slugs?: string[] };
 
 function useCoalesced(job: () => unknown): () => void {
   const latest = useRef(job);
@@ -34,77 +31,74 @@ function useCoalesced(job: () => unknown): () => void {
   return useCallback(() => runs.current?.request(), []);
 }
 
-/**
- * Runs after commits. Given a slug it follows that branch: at once for the first
- * commit, then again while they keep coming. Without one it follows the whole
- * project and waits for a quiet moment, because diffs and graphs cost the database
- * too much to redo during a stream of writes.
- *
- * Return a promise and the next run waits for it. Also runs when a dropped event
- * stream is back, since it may have missed some.
- */
-export function useCommits(
-  { projectId, slug }: { projectId: string; slug?: string },
-  onCommit: () => unknown,
-) {
-  const request = useCoalesced(onCommit);
-  const quiet = useRef<ReturnType<typeof setTimeout>>(undefined);
-  useEffect(() => () => clearTimeout(quiet.current), []);
+/** Calls `request` after commits in scope, and when the event stream opens, since it may have missed some. */
+function useCommitEvents({ projectId, slugs }: Scope, request: () => void) {
   const status = useRealtime<CommitsEvent>(EVENT, (commits) => {
     const isOurs = commits.some(
-      (c) => c.projectId === projectId && (slug === undefined || c.branch === slug),
+      (c) => c.projectId === projectId && (slugs === undefined || slugs.includes(c.branch)),
     );
-    if (!isOurs) return;
-    if (slug !== undefined) return request();
-    clearTimeout(quiet.current);
-    quiet.current = setTimeout(request, QUIET_MS);
+    if (isOurs) request();
   });
 
-  const wasOpen = useRef(false);
+  // Nothing was missed if it was already open when this mounted.
+  const isCaughtUp = useRef(status === "open");
   useEffect(
-    function catchUpAfterReconnect() {
-      if (status !== "open") return;
-      if (wasOpen.current) request();
-      wasOpen.current = true;
+    function catchUpOnOpen() {
+      if (status !== "open") isCaughtUp.current = false;
+      else if (!isCaughtUp.current) {
+        isCaughtUp.current = true;
+        request();
+      }
     },
     [status, request],
   );
 }
 
 /**
- * Keeps table lists and rows fresh after a commit by anyone. Mounted once, in
- * the shell, so pages that aren't open are marked stale too. Commits on other
- * branches cost nothing.
+ * Runs after commits: at once for the first, then again while they keep coming.
+ * Return a promise and the next run waits for it.
  */
-export function useExplorerSync() {
+export function useCommits(scope: Scope, onCommit: () => unknown) {
+  useCommitEvents(scope, useCoalesced(onCommit));
+}
+
+/**
+ * Like `useCommits`, for answers that cost the database a lot, such as diffs.
+ * Waits for a quiet moment, or a few seconds when the writes never stop.
+ */
+export function useSettledCommits(scope: Scope, onCommit: () => unknown) {
+  const run = useCoalesced(onCommit);
+  const settled = useRef<Settled>(undefined);
+  useEffect(() => {
+    const current = settle(run, QUIET_MS, MAX_WAIT_MS);
+    settled.current = current;
+    return () => current.stop();
+  }, [run]);
+  useCommitEvents(
+    scope,
+    useCallback(() => settled.current?.request(), []),
+  );
+}
+
+/**
+ * Keeps what the cache knows about tables, diffs and commits right after a commit
+ * by anyone. Mounted once, in the shell, so it covers pages that aren't open.
+ * Commits on other branches don't refetch anything.
+ */
+export function useCommitSync() {
   const client = useQueryClient();
-  const advanced = useRef(new Set<string>());
+  const waiting = useRef(new Map<string, CommitsEvent[number]>());
 
   const request = useCoalesced(() => {
-    const changed = advanced.current;
-    advanced.current = new Set();
-
-    // Commits carry a slug, queries a branch id. Slugs never change.
-    const list = client.getQueryData<ListBranchesOutput>(["branches", "list", {}]);
-    const keys = new Map(
-      list?.branches.map(({ branch }) => [branch.id, keyOf(branch.projectId, branch.slug)]),
-    );
-    return refetchInTurn(client, {
-      queryKey: ["explorer"],
-      predicate: ({ queryKey }) => {
-        const key = keys.get((queryKey[2] as ExplorerMetadataInput).branchId);
-        // A branch that isn't in the list yet may be the one that changed.
-        return key === undefined || changed.has(key);
-      },
-    });
+    const commits = [...waiting.current.values()];
+    waiting.current.clear();
+    return refetchAfterCommits(client, commits);
   });
 
   useRealtime<CommitsEvent>(EVENT, (commits) => {
-    for (const { projectId, branch } of commits) advanced.current.add(keyOf(projectId, branch));
+    for (const commit of commits) {
+      waiting.current.set(`${commit.projectId}/${commit.branch}`, commit);
+    }
     request();
   });
-}
-
-function keyOf(projectId: string, slug: string): string {
-  return `${projectId}/${slug}`;
 }

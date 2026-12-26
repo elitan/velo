@@ -3,14 +3,14 @@ import { api, type BranchView } from "northstack";
 import { Button } from "@/components/ui/button";
 import { groupByTable } from "@/lib/data-diff";
 import { formatBytes, formatCount, plural, strategyLabel } from "@/lib/format";
-import { refetchInTurn } from "@/lib/refetch";
+import { refetchInTurn } from "@/lib/commit-refetch";
 import { ConnectCard } from "./connect-card";
 import { ChangeCounts } from "./data-diff";
 import { MicroBar, Ms } from "./latency";
 import { PanelBoundary } from "./panel-boundary";
 import { Section, Stat } from "./section";
 import { TimeAgo } from "./time";
-import { useCommits } from "./use-native-engine";
+import { useSettledCommits } from "./use-native-engine";
 
 export function OverviewTab({ view }: { view: BranchView }) {
   const { branch } = view;
@@ -67,7 +67,7 @@ function ChangesSummary({
     sourceBranchId: branch.id,
     targetBranchId: parentId,
   });
-  useCommits({ projectId: branch.projectId }, () =>
+  useSettledCommits({ projectId: branch.projectId, slugs: [branch.slug, parentSlug] }, () =>
     refetchInTurn(queryClient, { queryKey: ["branches", "dataDiff"] }),
   );
   const tables = groupByTable(diff.rows);

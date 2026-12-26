@@ -3,7 +3,7 @@
 //! The engine calls its commit hook for every commit, which can be thousands of
 //! times a second. The first commit after a quiet moment is published at once.
 //! Commits that land within [`WINDOW`] of a publish wait for the next one, which
-//! names each branch once, with its newest commit. Nothing is dropped: every
+//! names each branch once, with the commit it is at now. Nothing is dropped: every
 //! branch that advanced is in a later batch.
 
 use std::collections::HashMap;
@@ -19,7 +19,7 @@ pub const WINDOW: Duration = Duration::from_millis(300);
 /// Name of the realtime event. Its payload is a list of [`BranchCommit`].
 pub const EVENT: &str = "kvist.commits";
 
-/// A branch that advanced, and the newest commit it advanced to.
+/// A branch that moved, and the commit it is at now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchCommit {
@@ -30,7 +30,7 @@ pub struct BranchCommit {
 
 #[derive(Default)]
 pub struct CommitFeed {
-    /// `project_id` -> `branch` -> newest commit not published yet.
+    /// `project_id` -> `branch` -> the commit it is at, not published yet.
     pending: Mutex<HashMap<String, HashMap<String, u64>>>,
     wake: Notify,
 }
@@ -45,8 +45,8 @@ impl CommitFeed {
             }
             if let Some(branches) = pending.get_mut(project_id) {
                 match branches.get_mut(branch) {
-                    // Hooks of concurrent commits can arrive out of order.
-                    Some(newest) => *newest = commit_id.max(*newest),
+                    // The store reports commits in order, and a reset goes back to an older id.
+                    Some(head) => *head = commit_id,
                     None => {
                         branches.insert(branch.to_string(), commit_id);
                     }
@@ -157,12 +157,12 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_batch_names_every_branch_once_with_its_newest_commit() {
+    async fn a_batch_names_every_branch_once_with_its_last_commit() {
         let (feed, published) = start();
         feed.record("p", "main", 1);
         sleep(Duration::from_millis(1)).await;
+        feed.record("p", "main", 3);
         feed.record("p", "main", 4);
-        feed.record("p", "main", 3); // a late hook
         feed.record("p", "dev", 2);
         feed.record("q", "main", 9);
         sleep(WINDOW * 2).await;
@@ -175,6 +175,20 @@ mod tests {
         };
         assert_eq!(last, [commit("dev", 2), commit("main", 4), other_project]);
         assert_eq!(published.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reset_publishes_the_older_commit_the_branch_is_at() {
+        let (feed, published) = start();
+        feed.record("p", "main", 1);
+        sleep(Duration::from_millis(1)).await;
+        feed.record("p", "main", 9);
+        feed.record("p", "main", 5); // reset to an earlier commit
+        sleep(WINDOW * 2).await;
+        assert_eq!(
+            published.lock().unwrap().last().unwrap().1,
+            [commit("main", 5)]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

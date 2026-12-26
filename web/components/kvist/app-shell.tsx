@@ -12,7 +12,7 @@ import {
 import { KvistMark } from "./brand";
 import { CommandIconButton, CommandPaletteProvider } from "./command-palette";
 import { Sidebar } from "./sidebar";
-import { useExplorerSync } from "./use-native-engine";
+import { useCommitSync } from "./use-native-engine";
 
 /** The persistent frame: sidebar on desktop, drawer on small screens. */
 export function AppShell({ children }: { children: ReactNode }) {
@@ -46,7 +46,7 @@ function AuthGate({ children }: { children: ReactNode }) {
   }
   return (
     <CommandPaletteProvider>
-      <ExplorerSync />
+      <CommitSync />
       <button
         type="button"
         onClick={() => contentRef.current?.focus()}
@@ -70,8 +70,8 @@ function AuthGate({ children }: { children: ReactNode }) {
 }
 
 /** Its own component, so it only runs once somebody is signed in. */
-function ExplorerSync() {
-  useExplorerSync();
+function CommitSync() {
+  useCommitSync();
   return null;
 }
 

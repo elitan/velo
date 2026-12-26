@@ -29,6 +29,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { historyOf } from "@/lib/commit-graph";
+import { refetchInTurn } from "@/lib/commit-refetch";
 import { formatCount, plural } from "@/lib/format";
 import { IS_MAC } from "@/lib/platform";
 import { isReadOnly, toCsv } from "@/lib/sql";
@@ -42,7 +43,7 @@ import { SqlEditor } from "./sql-editor";
 import { remember, sqlSession, type SqlOutput, type SqlRequest } from "./sql-session";
 import { statusLabel } from "./status";
 import { useFillViewport } from "./stream";
-import { useCommits, useIsNativeEngine } from "./use-native-engine";
+import { useCommits, useIsNativeEngine, useSettledCommits } from "./use-native-engine";
 
 const PRESETS = [
   {
@@ -141,7 +142,7 @@ export function SqlTab({ view }: { view: BranchView }) {
     return done;
   }
 
-  useCommits({ projectId: branch.projectId, slug: branch.slug }, async () => {
+  useCommits({ projectId: branch.projectId, slugs: [branch.slug] }, async () => {
     if (!liveNow.current) return;
     // A query that is still running may have read before this commit.
     await inFlight.current;
@@ -391,7 +392,11 @@ function CommitPinSelect({
   value: number | undefined;
   onChange: (commitId: number | undefined) => void;
 }) {
+  const queryClient = useQueryClient();
   const { commits } = api.branches.commitDag.useQuery({ projectId });
+  useSettledCommits({ projectId, slugs: [branchSlug] }, () =>
+    refetchInTurn(queryClient, { queryKey: ["branches", "commitDag"] }),
+  );
   const branchCommits = useMemo(() => {
     const ids = historyOf(commits, branchSlug);
     return commits.filter((c) => ids.has(c.id)).slice(0, 30);
