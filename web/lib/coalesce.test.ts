@@ -7,9 +7,12 @@ afterEach(() => void jest.useRealTimers());
 const settle = async () => {
   for (let i = 0; i < 20; i++) await Promise.resolve();
 };
+/** Small steps, because promises only run between calls: a timer set by a finished run must get its turn. */
 const advance = async (ms: number) => {
-  jest.advanceTimersByTime(ms);
-  await settle();
+  for (let left = ms; left > 0; left -= 50) {
+    jest.advanceTimersByTime(Math.min(left, 50));
+    await settle();
+  }
 };
 
 /** A promise that the test resolves by hand. */
