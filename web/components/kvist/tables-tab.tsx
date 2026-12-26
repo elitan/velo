@@ -1,6 +1,6 @@
 import { useState, type CSSProperties } from "react";
 import { ChevronLeftIcon, ChevronRightIcon, SearchIcon, SquareTerminalIcon, TableIcon } from "lucide-react";
-import { api, navigate, useRealtime, type BranchView, type TableInfo } from "northstack";
+import { api, navigate, type BranchView, type TableInfo } from "northstack";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -20,6 +20,7 @@ import { ResultGrid } from "./result-grid";
 import { matches } from "./search-list";
 import { draftSql } from "./sql-session";
 import { useFillViewport } from "./stream";
+import { useLive } from "./use-live";
 import { useIsNativeEngine } from "./use-native-engine";
 import { WakeGate } from "./wake-gate";
 
@@ -249,7 +250,7 @@ function TableRows({
 }) {
   // KvistDB announces every commit, whoever makes it. Postgres only tells us about our own.
   const isNative = useIsNativeEngine();
-  const isLive = useRealtime() === "open" && isNative;
+  const isLive = useLive() === "open" && isNative;
   const page = api.explorer.rows.useQuery({
     branchId,
     database,

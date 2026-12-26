@@ -1,7 +1,12 @@
-import { expect, test } from "bun:test";
+import { expect, jest, test } from "bun:test";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { BRANCH_LIST_KEY } from "./branch-list";
-import { isDiffCurrent, refetchAfterCommits, refetchInTurn } from "./commit-refetch";
+import {
+  isDiffCurrent,
+  refetchAfterAbsence,
+  refetchAfterCommits,
+  refetchInTurn,
+} from "./commit-refetch";
 
 const settled = () => new Promise((resolve) => setTimeout(resolve, 5));
 
@@ -124,4 +129,94 @@ test("a diff is current until one of its branches moves, also while it is loadin
   now.targetCommit = 2; // the target was reset
   expect(await isCurrent()).toBe(false);
   client.clear();
+});
+
+/** A query on screen that the test answers by hand. */
+function onScreen(client: QueryClient, queryKey: unknown[]) {
+  const asked: Array<{ signal: AbortSignal; give: (value: string) => void }> = [];
+  client.setQueryData(queryKey, "old");
+  const observer = new QueryObserver(client, {
+    queryKey,
+    staleTime: Infinity,
+    queryFn: ({ signal }) => {
+      const next = answer<string>();
+      asked.push({ signal, give: next.give });
+      return next.promise;
+    },
+  });
+  observer.subscribe(() => {});
+  return { asked, shown: () => observer.getCurrentResult().data };
+}
+
+test("after an absence, what is on screen is asked once and shows what was missed", async () => {
+  const client = new QueryClient();
+  const rows = onScreen(client, rowsOf("1"));
+  const done = refetchAfterAbsence(client);
+  await settled();
+  expect(rows.asked.length).toBe(1);
+  rows.asked[0]?.give("changed while away");
+  await done;
+  expect(rows.shown()).toBe("changed while away");
+  client.clear();
+});
+
+test("after an absence, a request in flight finishes and is made again, and holds up no other", async () => {
+  const client = new QueryClient();
+  const rows = onScreen(client, rowsOf("1"));
+  const list = onScreen(client, ["projects", "list", null]);
+  // The browser window got the focus back, just before the stream is open.
+  void client.refetchQueries({ queryKey: ["explorer"] });
+  await settled();
+  const done = refetchAfterAbsence(client);
+  await settled();
+  expect(rows.asked.length).toBe(1);
+  expect(rows.asked[0]?.signal.aborted).toBe(false);
+  expect(list.asked.length).toBe(1);
+  list.asked[0]?.give("new list");
+
+  rows.asked[0]?.give("read before the last change");
+  await settled();
+  expect(rows.asked.length).toBe(2);
+  rows.asked[1]?.give("after the last change");
+  await done;
+  expect(rows.shown()).toBe("after the last change");
+  client.clear();
+});
+
+test("after an absence, diffs and commit lists are left to the tabs that show them", async () => {
+  const { client, stale } = dashboard();
+  const diff = onScreen(client, diffOf("2", "1"));
+  const dag = onScreen(client, DAG);
+  await refetchAfterAbsence(client);
+  await settled();
+  expect(diff.asked.length + dag.asked.length).toBe(0);
+  // The next focus must not ask for them just because of this.
+  expect(stale()).toEqual([OTHER_DAG, diffOf("3", "1"), rowsOf("1"), rowsOf("2"), rowsOf("9")]);
+  client.clear();
+});
+
+test("after an absence, a request that never gets an answer is made again", async () => {
+  jest.useFakeTimers();
+  try {
+    const client = new QueryClient();
+    const rows = onScreen(client, rowsOf("1"));
+    void client.refetchQueries({ queryKey: ["explorer"] });
+    const done = refetchAfterAbsence(client);
+    for (let ms = 0; ms < 6_000; ms += 100) {
+      jest.advanceTimersByTime(100);
+      await Promise.resolve();
+    }
+    expect(rows.asked.length).toBe(2);
+    expect(rows.asked[0]?.signal.aborted).toBe(true);
+    rows.asked[1]?.give("new");
+    for (let i = 0; i < 20; i++) {
+      jest.advanceTimersByTime(10);
+      await Promise.resolve();
+    }
+    await done;
+    expect(rows.shown()).toBe("new");
+    client.clear();
+  } finally {
+    jest.useRealTimers();
+  }
 });

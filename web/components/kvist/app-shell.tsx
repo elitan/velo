@@ -12,6 +12,7 @@ import {
 import { KvistMark } from "./brand";
 import { CommandIconButton, CommandPaletteProvider } from "./command-palette";
 import { Sidebar } from "./sidebar";
+import { useStreamGate } from "./use-live";
 import { useCommitSync } from "./use-native-engine";
 
 /** The persistent frame: sidebar on desktop, drawer on small screens. */
@@ -71,6 +72,7 @@ function AuthGate({ children }: { children: ReactNode }) {
 
 /** Its own component, so it only runs once somebody is signed in. */
 function CommitSync() {
+  useStreamGate();
   useCommitSync();
   return null;
 }
