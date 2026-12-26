@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -557,6 +557,9 @@ struct StatementState {
 /// Columns by schema, if a query names one, and table.
 type ColumnsByTable = HashMap<(Option<String>, String), Vec<ColumnInfo>>;
 
+/// Stands for the schemas of any pinned commit. The versions of a store start at 1.
+const NO_CATALOG_VERSION: u64 = 0;
+
 /// Interactive SQL session bound to one branch of a `KvistStore` and an isolated database.
 pub struct Session {
     store: KvistStore,
@@ -586,6 +589,8 @@ pub struct Session {
     /// Columns of the virtual tables that queries named so far. They never change, but
     /// `resolve_virtual_table` also makes all rows.
     virtual_columns: RefCell<ColumnsByTable>,
+    /// Which tables reference which in a `catalog_version`.
+    references_cache: RefCell<Option<(u64, Arc<References>)>>,
     /// Outer row bindings stack for correlated subqueries & LATERAL joins (`WHERE x.b < t1.b`).
     outer_scope: RefCell<Arc<Vec<OuterRow>>>,
     /// Set while `run_statement` is active; reads outside of it always see the newest commit.
@@ -759,6 +764,7 @@ impl Session {
             db_prefix: db_namespace_prefix(&database),
             schema_cache: RefCell::new((store.catalog_version(), HashMap::new())),
             virtual_columns: RefCell::default(),
+            references_cache: RefCell::new(None),
             store,
             branch,
             database,
@@ -871,10 +877,27 @@ impl Session {
     fn open_read_snapshot(&self) -> SqlResult<(Arc<ReadSnapshot>, u64)> {
         if let Some(cid) = self.effective_as_of_commit() {
             // Pinned sessions never use the schema cache and cannot write.
-            return Ok((Arc::new(self.store.read_commit(cid)?), 0));
+            return Ok((Arc::new(self.store.read_commit(cid)?), NO_CATALOG_VERSION));
         }
         let (snap, ver) = self.store.read_branch_versioned(&self.branch)?;
         Ok((Arc::new(snap), ver))
+    }
+
+    /// Make reads see `target`, or the newest commit again for `None`.
+    fn pin_commit(&mut self, target: Option<CommitId>, is_local: bool) -> SqlResult<()> {
+        self.ensure_tx_can_move("kvist.as_of_commit")?;
+        if !is_local {
+            self.as_of_commit = target;
+        }
+        if let Some(tx) = self.tx.as_mut() {
+            tx.as_of_commit = Some(target);
+        }
+        let (snap, ver) = self.open_read_snapshot()?;
+        if let Some(tx) = self.tx.as_mut() {
+            tx.snapshot = snap;
+            tx.cat_ver = ver;
+        }
+        Ok(())
     }
 
     /// The pinned commit of a transaction is fixed once it has written something, or once it
@@ -1025,6 +1048,13 @@ impl Session {
         Ok(found)
     }
 
+    /// Does a catalog version describe the schemas that the session sees? If not, they must not be
+    /// cached: they are historical, or this transaction has changed them.
+    fn has_catalog_version(&self) -> bool {
+        let historical = (self.tx.as_ref()).is_some_and(|tx| tx.cat_ver == NO_CATALOG_VERSION);
+        !historical && !self.is_as_of_pinned() && !self.has_staged_ddl()
+    }
+
     fn lookup_table_cached(
         &self,
         schema: Option<&str>,
@@ -1038,9 +1068,7 @@ impl Session {
             };
             Ok(resolve_table_in_search_path(v, schema, name, &path)?.map(Arc::new))
         };
-        // Historical schemas are never cached, and a transaction that staged DDL must see its own
-        // uncommitted schemas.
-        if self.is_as_of_pinned() || self.has_staged_ddl() {
+        if !self.has_catalog_version() {
             return self.with_view(load);
         }
         let mut key = name.to_ascii_lowercase();
@@ -1083,6 +1111,46 @@ impl Session {
         }
         cache.1.insert(key, Arc::clone(&schema));
         Ok(Some(schema))
+    }
+
+    /// Which tables have foreign keys to which, as the running statement sees them.
+    pub(crate) fn references(&self) -> SqlResult<Arc<References>> {
+        let load = || Ok(Arc::new(References::load(&self.base_view()?)?));
+        if !self.has_catalog_version() {
+            return load();
+        }
+        let ver = match &self.tx {
+            Some(tx) => tx.cat_ver,
+            None => self.statement_snapshot()?.1,
+        };
+        if let Some((v, refs)) = &*self.references_cache.borrow()
+            && *v == ver
+        {
+            return Ok(Arc::clone(refs));
+        }
+        let refs = load()?;
+        *self.references_cache.borrow_mut() = Some((ver, Arc::clone(&refs)));
+        Ok(refs)
+    }
+
+    /// Finds the tables with a foreign key to a table, by id.
+    fn referencing_tables(&self) -> impl Fn(&TableSchema) -> SqlResult<Vec<Arc<TableSchema>>> {
+        let loaded: OnceCell<Arc<References>> = OnceCell::new();
+        move |parent| {
+            let refs = match loaded.get() {
+                Some(refs) => Arc::clone(refs),
+                None => {
+                    let refs = self.references()?;
+                    Arc::clone(loaded.get_or_init(|| refs))
+                }
+            };
+            (refs.children(parent).iter())
+                .map(|(_, schema, name)| {
+                    self.lookup_table_cached(Some(schema), name)?
+                        .ok_or_else(|| SqlError::undefined_table(name))
+                })
+                .collect()
+        }
     }
 
     /// The open transaction has changed the schema.
@@ -1951,18 +2019,7 @@ impl Session {
         if let Some(raw) = value {
             match lower {
                 "kvist.as_of_commit" => {
-                    let target = parse_as_of_commit_setting(raw.trim())?;
-                    if !is_local {
-                        self.as_of_commit = target;
-                    }
-                    if let Some(tx) = self.tx.as_mut() {
-                        tx.as_of_commit = Some(target);
-                    }
-                    let (snap, ver) = self.open_read_snapshot()?;
-                    if let Some(tx) = self.tx.as_mut() {
-                        tx.snapshot = snap;
-                        tx.cat_ver = ver;
-                    }
+                    self.pin_commit(parse_as_of_commit_setting(raw.trim())?, is_local)?;
                 }
                 "kvist.track_reads" => {
                     let on = parse_bool_setting(raw.trim())?;
@@ -1979,12 +2036,7 @@ impl Session {
                 _ => {}
             }
         } else if lower == "kvist.as_of_commit" {
-            if !is_local {
-                self.as_of_commit = None;
-            }
-            if let Some(tx) = self.tx.as_mut() {
-                tx.as_of_commit = Some(None);
-            }
+            self.pin_commit(None, is_local)?;
         } else if lower == "kvist.track_reads" {
             if let Some(tx) = self.tx.as_mut() {
                 tx.track_reads = false;
@@ -2174,18 +2226,7 @@ impl Session {
                         cid.0
                     )));
                 }
-                self.ensure_tx_can_move("kvist.as_of_commit")?;
-                if !is_local {
-                    self.as_of_commit = target;
-                }
-                if let Some(tx) = self.tx.as_mut() {
-                    tx.as_of_commit = Some(target);
-                }
-                let (snap, ver) = self.open_read_snapshot()?;
-                if let Some(tx) = self.tx.as_mut() {
-                    tx.snapshot = snap;
-                    tx.cat_ver = ver;
-                }
+                self.pin_commit(target, is_local)?;
             }
             "kvist.track_reads" => {
                 let on = parse_bool_setting(clean)?;
@@ -2851,6 +2892,7 @@ impl Session {
             &mut effects,
             schema,
             changes,
+            &self.referencing_tables(),
             (&self.branch, &self.interrupt),
         )?;
         check_references(&ov, &mut effects, schema, &written)?;
@@ -3241,6 +3283,7 @@ impl Session {
             &mut effects,
             &schema,
             changes,
+            &self.referencing_tables(),
             (&self.branch, &self.interrupt),
         )?;
         check_references(&ov, &mut effects, &schema, &written)?;
@@ -3323,6 +3366,7 @@ impl Session {
             &mut effects,
             &schema,
             deleted,
+            &self.referencing_tables(),
             (&self.branch, &self.interrupt),
         )?;
 
