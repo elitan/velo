@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
-use kvist_core::BranchLifecycleState;
 use kvist_db::admin::OnConflict;
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use uuid::Uuid;
@@ -11,9 +10,10 @@ use crate::AppState;
 use crate::db::{Branch, BranchEvent, BranchEventType, BranchStatus, Project, Snapshot};
 use crate::errors::map_kvist_err;
 use crate::features::backups::check_pitr_window;
+use crate::lifecycle::{change_branch, change_project};
 use crate::ops::{
     build_branch_route, build_connection_info, ensure_branch_running, from_clone_strategy,
-    is_default_project, log_branch_event, search_words,
+    is_default_project, listed_password, log_branch_event, pause_branch, search_words,
 };
 use crate::security::{audit, require_auth};
 
@@ -82,14 +82,7 @@ pub async fn list_branches_inner(
             .and_then(|pid| slug_by_id.get(&pid).cloned());
         let stats = proxy_stats.get(&branch.id.to_string());
         let snapshot_count = snap_counts.get(&branch.id).copied().unwrap_or(0);
-        let password = state
-            .kvistdb
-            .branch_password(
-                &project.id.to_string(),
-                &branch.slug,
-                branch.password_version.max(1) as u64,
-            )
-            .map_err(map_kvist_err)?;
+        let password = listed_password(state, &branch).map_err(map_kvist_err)?;
         let connection = build_connection_info(
             &state.config,
             &project.slug,
@@ -123,20 +116,7 @@ pub async fn get(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<BranchVi
 
 pub async fn create(ctx: Ctx<AppState>, input: CreateBranchInput) -> RpcResult<CreateBranchOutput> {
     let actor = require_auth(&ctx).await?;
-    let out = create_branch_inner(&ctx.state, input).await?;
-    audit(
-        &ctx.state,
-        &out.branch.branch,
-        &actor,
-        "branches.create",
-        &out.branch.branch.slug,
-        Some(&format!("durable={}", out.branch.branch.durable)),
-    )
-    .await;
-    if let Some(rt) = ctx.realtime() {
-        rt.invalidate_many(["branches", "projects", "system"]);
-    }
-    Ok(out)
+    create_branch_inner(&ctx.state, input, &actor).await
 }
 
 /// The slug a branch called `name` gets.
@@ -160,6 +140,33 @@ pub fn expiry_from_ttl_hours(hours: f64) -> RpcResult<DateTime<Utc>> {
 }
 
 pub async fn create_branch_inner(
+    state: &AppState,
+    input: CreateBranchInput,
+    actor: &str,
+) -> RpcResult<CreateBranchOutput> {
+    let (owned, actor) = (state.clone(), actor.to_string());
+    change_project(state, input.project_id, async move {
+        let out = create_branch_locked(&owned, input).await?;
+        let branch = &out.branch.branch;
+        let detail = format!("durable={}", branch.durable);
+        audit(
+            &owned,
+            branch,
+            &actor,
+            "branches.create",
+            &branch.slug,
+            Some(&detail),
+        )
+        .await;
+        owned
+            .realtime
+            .invalidate_many(["branches", "projects", "system"]);
+        Ok(out)
+    })
+    .await
+}
+
+async fn create_branch_locked(
     state: &AppState,
     input: CreateBranchInput,
 ) -> RpcResult<CreateBranchOutput> {
@@ -289,7 +296,7 @@ pub async fn create_branch_inner(
     let parent_id = parent_branch.as_ref().map(|p| p.id);
     let store_branch_id = created.store_branch_id as i64;
 
-    let branch = sqlx::query_as!(
+    let inserted = sqlx::query_as!(
         Branch,
         r#"INSERT INTO branches
            (id, project_id, parent_branch_id, slug, name, is_root, slot_id, status, clone_strategy,
@@ -313,7 +320,23 @@ pub async fn create_branch_inner(
         store_branch_id
     )
     .fetch_one(&state.db)
-    .await?;
+    .await;
+    let branch = match inserted {
+        Ok(branch) => branch,
+        Err(err) => {
+            // Without its row nobody could ever delete it.
+            let _ = state
+                .kvistdb
+                .delete_branch_checked(
+                    &project.id.to_string(),
+                    &branch_id.to_string(),
+                    &slug,
+                    Some(created.store_branch_id),
+                )
+                .await;
+            return Err(err.into());
+        }
+    };
 
     let is_default = is_default_project(&state.db, project.id).await;
     state
@@ -363,44 +386,47 @@ pub async fn create_branch_inner(
 }
 
 pub async fn freeze(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<BranchView> {
+    pause(ctx, input.id, BranchStatus::Frozen).await
+}
+
+/// Freeze or stop a branch, until someone connects to it.
+async fn pause(ctx: Ctx<AppState>, id: Uuid, status: BranchStatus) -> RpcResult<BranchView> {
     require_auth(&ctx).await?;
-    let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, input.id)
-        .fetch_optional(&ctx.state.db)
-        .await?
-        .ok_or_else(|| RpcError::not_found("branch not found"))?;
-    ensure!(!branch.is_root, "cannot freeze the root branch");
-
-    let now = Utc::now();
-    let status = BranchStatus::Frozen;
-    sqlx::query!(
-        r#"UPDATE branches SET status = $1, updated_at = $2 WHERE id = $3"#,
-        status,
-        now,
-        branch.id
-    )
-    .execute(&ctx.state.db)
-    .await?;
-
-    ctx.state
-        .routes
-        .update_state(&branch.id.to_string(), BranchLifecycleState::Frozen);
-
-    log_branch_event(
-        &ctx.state.db,
-        branch.project_id,
-        Some(branch.id),
-        &branch.slug,
-        BranchEventType::Frozen,
-        Some("kvistdb_idle"),
-        Some(0.0),
-        Some("Paused branch (0% CPU, 0 KB idle RAM)"),
-    )
-    .await;
-
-    if let Some(rt) = ctx.realtime() {
-        rt.invalidate_many(["branches", "system"]);
-    }
-    get_branch_inner(&ctx.state, branch.id).await
+    let (verb, event, strategy, detail) = if status == BranchStatus::Frozen {
+        (
+            "freeze",
+            BranchEventType::Frozen,
+            "kvistdb_idle",
+            "Paused branch (0% CPU, 0 KB idle RAM)",
+        )
+    } else {
+        (
+            "stop",
+            BranchEventType::Stopped,
+            "kvistdb_stop",
+            "Stopped branch wire listener (0 KB RAM)",
+        )
+    };
+    change_branch(&ctx.state, id, move |state, branch| async move {
+        ensure!(!branch.is_root, "cannot {verb} the root branch");
+        let pause_ms = pause_branch(&state, branch.id, status)
+            .await
+            .map_err(map_kvist_err)?;
+        log_branch_event(
+            &state.db,
+            branch.project_id,
+            Some(branch.id),
+            &branch.slug,
+            event,
+            Some(strategy),
+            Some(pause_ms),
+            Some(detail),
+        )
+        .await;
+        state.realtime.invalidate_many(["branches", "system"]);
+        get_branch_inner(&state, branch.id).await
+    })
+    .await
 }
 
 pub async fn wake(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<WakeBranchOutput> {
@@ -418,73 +444,40 @@ pub async fn wake(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<WakeBra
 }
 
 pub async fn stop(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<BranchView> {
-    require_auth(&ctx).await?;
-    let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, input.id)
-        .fetch_optional(&ctx.state.db)
-        .await?
-        .ok_or_else(|| RpcError::not_found("branch not found"))?;
-    ensure!(!branch.is_root, "cannot stop the root branch");
-
-    let started = std::time::Instant::now();
-    ctx.state.kvistdb.stop_branch(&branch.id.to_string());
-    let stop_ms = (started.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
-
-    let now = Utc::now();
-    let status = BranchStatus::Stopped;
-    sqlx::query!(
-        r#"UPDATE branches SET status = $1, updated_at = $2 WHERE id = $3"#,
-        status,
-        now,
-        branch.id
-    )
-    .execute(&ctx.state.db)
-    .await?;
-
-    ctx.state
-        .routes
-        .update_state(&branch.id.to_string(), BranchLifecycleState::Stopped);
-
-    log_branch_event(
-        &ctx.state.db,
-        branch.project_id,
-        Some(branch.id),
-        &branch.slug,
-        BranchEventType::Stopped,
-        Some("kvistdb_stop"),
-        Some(stop_ms),
-        Some("Stopped branch wire listener (0 KB RAM)"),
-    )
-    .await;
-
-    if let Some(rt) = ctx.realtime() {
-        rt.invalidate_many(["branches", "system"]);
-    }
-    get_branch_inner(&ctx.state, branch.id).await
+    pause(ctx, input.id, BranchStatus::Stopped).await
 }
 
 pub async fn reset(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<ResetBranchOutput> {
     let actor = require_auth(&ctx).await?;
-    let out = reset_branch_inner(&ctx.state, input.id).await?;
-    audit(
-        &ctx.state,
-        &out.branch.branch,
-        &actor,
-        "branches.reset",
-        &out.branch.branch.slug,
-        None,
-    )
-    .await;
-    if let Some(rt) = ctx.realtime() {
-        rt.invalidate_many(["branches", "system"]);
-    }
-    Ok(out)
+    reset_branch_inner(&ctx.state, input.id, &actor).await
 }
 
-pub async fn reset_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<ResetBranchOutput> {
-    let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, branch_id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| RpcError::not_found("branch not found"))?;
+pub async fn reset_branch_inner(
+    state: &AppState,
+    branch_id: Uuid,
+    actor: &str,
+) -> RpcResult<ResetBranchOutput> {
+    let actor = actor.to_string();
+    change_branch(state, branch_id, move |state, branch| async move {
+        let out = reset_branch_locked(&state, &branch).await?;
+        audit(
+            &state,
+            &branch,
+            &actor,
+            "branches.reset",
+            &branch.slug,
+            None,
+        )
+        .await;
+        state
+            .realtime
+            .invalidate_many(["branches", "explorer", "system"]);
+        Ok(out)
+    })
+    .await
+}
+
+async fn reset_branch_locked(state: &AppState, branch: &Branch) -> RpcResult<ResetBranchOutput> {
     ensure!(!branch.is_root, "cannot reset the root branch");
     ensure!(
         !branch.protected,
@@ -505,32 +498,19 @@ pub async fn reset_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<
         .reset_branch(&branch.project_id.to_string(), &branch.slug, &parent.slug)
         .await
         .map_err(map_kvist_err)?;
-    state
-        .kvistdb
-        .ensure_branch_running(
-            &branch.project_id.to_string(),
-            &branch.id.to_string(),
-            &branch.slug,
-            branch.password_version.max(1) as u64,
-            branch.store_branch_id.and_then(|v| u64::try_from(v).ok()),
-        )
+    ensure_branch_running(state, branch.id)
+        .await
         .map_err(map_kvist_err)?;
     let now = Utc::now();
-    let status = BranchStatus::Running;
     sqlx::query!(
-        r#"UPDATE branches
-           SET slot_id = $1, status = $2, last_create_ms = $3,
-               last_active_at = $4, updated_at = $4
-           WHERE id = $5"#,
-        branch.slot_id,
-        status,
+        r#"UPDATE branches SET last_create_ms = $1, last_active_at = $2, updated_at = $2
+           WHERE id = $3"#,
         reset_ms,
         now,
         branch.id
     )
     .execute(&state.db)
     .await?;
-    state.routes.mark_running(&branch.id.to_string(), None);
     log_branch_event(
         &state.db,
         branch.project_id,
@@ -591,6 +571,20 @@ pub struct BranchPatch {
 }
 
 pub async fn update_branch_inner(
+    state: &AppState,
+    branch_id: Uuid,
+    patch: BranchPatch,
+    actor: &str,
+) -> RpcResult<BranchView> {
+    let actor = actor.to_string();
+    // Waits for a reset or merge that started while the branch was not protected yet.
+    change_branch(state, branch_id, move |state, branch| async move {
+        update_branch_locked(&state, branch.id, patch, &actor).await
+    })
+    .await
+}
+
+async fn update_branch_locked(
     state: &AppState,
     branch_id: Uuid,
     patch: BranchPatch,
@@ -713,11 +707,10 @@ pub async fn rotate_branch_password_inner(
         "branch passwords are disabled on this server"
     );
 
-    // Run commit + live revocation + event + audit + SSE invalidation inside a spawned task so
-    // request cancellation or HTTP timeouts can never commit a rotation without revoking old sessions.
-    let task_state = state.clone();
+    // Run commit + live revocation + event + audit + SSE invalidation to the end so request
+    // cancellation or HTTP timeouts can never commit a rotation without revoking old sessions.
     let actor_owned = actor.to_string();
-    let updated = tokio::spawn(async move {
+    change_branch(state, branch_id, move |task_state, _| async move {
         let now = Utc::now();
         let mut tx = northstack::db::begin(&task_state.db).await?;
         let updated = sqlx::query_as!(
@@ -770,47 +763,46 @@ pub async fn rotate_branch_password_inner(
             .realtime
             .invalidate_many(["branches", "projects", "system"]);
 
-        Ok::<Branch, RpcError>(updated)
+        let view = get_branch_inner(&task_state, updated.id).await?;
+        Ok(RotateBranchPasswordOutput { branch: view })
     })
     .await
-    .map_err(RpcError::internal)??;
-
-    let view = get_branch_inner(state, updated.id).await?;
-    Ok(RotateBranchPasswordOutput { branch: view })
 }
 
 pub async fn delete(ctx: Ctx<AppState>, input: BranchIdInput) -> RpcResult<DeleteBranchOutput> {
     let actor = require_auth(&ctx).await?;
-    let branch = sqlx::query_as!(Branch, r#"SELECT * FROM branches WHERE id = $1"#, input.id)
-        .fetch_optional(&ctx.state.db)
-        .await?;
-    let deleted = delete_branch_inner(&ctx.state, input.id).await?;
-    if let Some(branch) = branch.filter(|_| deleted) {
-        audit(
-            &ctx.state,
-            &branch,
-            &actor,
-            "branches.delete",
-            &branch.slug,
-            None,
-        )
-        .await;
-    }
-    if let Some(rt) = ctx.realtime() {
-        rt.invalidate_many(["branches", "projects", "snapshots", "system"]);
-    }
+    let deleted = delete_branch_inner(&ctx.state, input.id, &actor).await?;
     Ok(DeleteBranchOutput { deleted })
 }
 
-pub async fn delete_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<bool> {
-    delete_branch_if(state, branch_id, |_| true).await
+pub async fn delete_branch_inner(
+    state: &AppState,
+    branch_id: Uuid,
+    actor: &str,
+) -> RpcResult<bool> {
+    delete_branch_if(state, branch_id, Some(actor), |_| true).await
 }
 
 /// Delete a branch unless `still_wanted` says no. The checks and the delete are one transaction, so
-/// a branch that is protected or given more time meanwhile is kept.
+/// a branch that is protected or given more time meanwhile is kept. Deletes by an `actor` are in
+/// the audit log.
 pub async fn delete_branch_if(
     state: &AppState,
     branch_id: Uuid,
+    actor: Option<&str>,
+    still_wanted: impl FnOnce(&Branch) -> bool + Send + 'static,
+) -> RpcResult<bool> {
+    let actor = actor.map(str::to_string);
+    change_branch(state, branch_id, move |state, branch| async move {
+        delete_branch_locked(&state, branch.id, actor.as_deref(), still_wanted).await
+    })
+    .await
+}
+
+async fn delete_branch_locked(
+    state: &AppState,
+    branch_id: Uuid,
+    actor: Option<&str>,
     still_wanted: impl FnOnce(&Branch) -> bool,
 ) -> RpcResult<bool> {
     let mut tx = northstack::db::begin(&state.db).await?;
@@ -861,7 +853,7 @@ pub async fn delete_branch_if(
         return Ok(false);
     }
 
-    state
+    let removed = state
         .kvistdb
         .delete_branch_checked(
             &branch.project_id.to_string(),
@@ -869,8 +861,16 @@ pub async fn delete_branch_if(
             &branch.slug,
             branch.store_branch_id.and_then(|v| u64::try_from(v).ok()),
         )
-        .await
-        .map_err(map_kvist_err)?;
+        .await;
+    // For users the branch is gone now, also if the store failed.
+    if let Some(actor) = actor {
+        let slug = &branch.slug;
+        audit(state, &branch, actor, "branches.delete", slug, None).await;
+    }
+    state
+        .realtime
+        .invalidate_many(["branches", "projects", "snapshots", "system"]);
+    removed.map_err(map_kvist_err)?;
     for snap in snaps {
         let _ = state
             .kvistdb
@@ -1040,6 +1040,10 @@ pub async fn get_branch_inner(state: &AppState, branch_id: Uuid) -> RpcResult<Br
 
 pub async fn commit_dag(ctx: Ctx<AppState>, input: CommitDagInput) -> RpcResult<CommitDagOutput> {
     require_auth(&ctx).await?;
+    sqlx::query_scalar!(r#"SELECT id FROM projects WHERE id = $1"#, input.project_id)
+        .fetch_optional(&ctx.state.db)
+        .await?
+        .ok_or_else(|| RpcError::not_found("project not found"))?;
     let (commits, branches) = ctx
         .state
         .kvistdb
@@ -1133,28 +1137,63 @@ pub fn data_diff_inner(state: &AppState, src: &Branch, tgt: &Branch) -> RpcResul
 
 pub async fn merge(ctx: Ctx<AppState>, input: MergeBranchInput) -> RpcResult<MergeBranchOutput> {
     let actor = require_auth(&ctx).await?;
-    let src = load_branch(&ctx.state, input.source_branch_id, "source").await?;
-    let tgt = load_branch(&ctx.state, input.target_branch_id, "target").await?;
-    let strategy = match input.strategy.as_deref().unwrap_or("abort") {
+    let on_conflict = match input.strategy.as_deref().unwrap_or("abort") {
+        "abort" => OnConflict::Abort,
         "source" => OnConflict::Source,
         "target" => OnConflict::Target,
-        _ => OnConflict::Abort,
+        other => {
+            return Err(RpcError::bad_request(format!(
+                "unknown strategy '{other}': use 'abort', 'source' or 'target'"
+            )));
+        }
     };
-    merge_branch_inner(&ctx.state, &src, &tgt, strategy, &actor).await
+    let merge = Merge {
+        source: input.source_branch_id,
+        target: input.target_branch_id,
+        on_conflict,
+        confirm_protected_write: input.confirm_protected_write.unwrap_or(false),
+    };
+    merge_branch_inner(&ctx.state, merge, &actor).await
+}
+
+pub struct Merge {
+    pub source: Uuid,
+    pub target: Uuid,
+    pub on_conflict: OnConflict,
+    /// Needed to merge into a protected branch.
+    pub confirm_protected_write: bool,
 }
 
 pub async fn merge_branch_inner(
     state: &AppState,
-    src: &Branch,
-    tgt: &Branch,
-    on_conflict: OnConflict,
+    merge: Merge,
     actor: &str,
 ) -> RpcResult<MergeBranchOutput> {
+    let actor = actor.to_string();
+    change_branch(state, merge.target, move |state, target| async move {
+        merge_branch_locked(&state, merge, &target, &actor).await
+    })
+    .await
+}
+
+async fn merge_branch_locked(
+    state: &AppState,
+    merge: Merge,
+    tgt: &Branch,
+    actor: &str,
+) -> RpcResult<MergeBranchOutput> {
+    let src = &load_branch(state, merge.source, "source").await?;
     ensure!(
         src.project_id == tgt.project_id,
         "branches must belong to the same project"
     );
     ensure!(src.id != tgt.id, "cannot merge a branch into itself");
+    if tgt.protected && !merge.confirm_protected_write {
+        return Err(RpcError::forbidden(format!(
+            "Branch '{}' is protected. Send \"confirmProtectedWrite\": true to merge into it.",
+            tgt.slug
+        )));
+    }
 
     let t0 = std::time::Instant::now();
     let rep = state
@@ -1163,7 +1202,7 @@ pub async fn merge_branch_inner(
             &src.project_id.to_string(),
             &src.slug,
             &tgt.slug,
-            on_conflict.into(),
+            merge.on_conflict.into(),
         )
         .map_err(map_kvist_err)?;
     let duration_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
@@ -1196,7 +1235,7 @@ pub async fn merge_branch_inner(
 
     state
         .realtime
-        .invalidate_many(["branches", "projects", "system"]);
+        .invalidate_many(["branches", "projects", "explorer", "system"]);
 
     Ok(MergeBranchOutput {
         new_commit: rep.new_commit as i64,

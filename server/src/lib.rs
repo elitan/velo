@@ -5,6 +5,7 @@ pub mod controller;
 pub mod db;
 pub mod errors;
 pub mod features;
+pub mod lifecycle;
 pub mod metrics;
 pub mod ops;
 pub mod security;

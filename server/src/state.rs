@@ -8,6 +8,8 @@ use kvist_proxy::{BranchRouteTable, ProxyTlsConfig};
 use northstack::Realtime;
 use sqlx::SqlitePool;
 
+use crate::lifecycle::ProjectLocks;
+
 fn env_bool(key: &str, default: bool) -> bool {
     match std::env::var(key) {
         Ok(v) => matches!(
@@ -260,6 +262,7 @@ pub struct AppState {
     pub routes: Arc<BranchRouteTable>,
     pub realtime: Realtime,
     pub config: KvistRuntimeConfig,
+    pub project_locks: ProjectLocks,
 }
 
 impl AppState {
@@ -277,6 +280,7 @@ impl AppState {
             routes,
             realtime,
             config,
+            project_locks: ProjectLocks::default(),
         }
     }
 }

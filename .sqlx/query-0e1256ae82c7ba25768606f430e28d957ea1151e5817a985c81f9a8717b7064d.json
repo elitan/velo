@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO backup_policies\n           (project_id, pitr_retention_hours, backup_retention_days, schedule_interval_hours,\n            snapshot_interval_minutes, s3_enabled, s3_endpoint, s3_bucket, s3_region, s3_prefix, updated_at)\n           SELECT id, 168, 365, 24, 15, false, NULL, NULL, 'auto', 'kvist-backups', $1\n           FROM projects WHERE id = $2\n           ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "0e1256ae82c7ba25768606f430e28d957ea1151e5817a985c81f9a8717b7064d"
+}

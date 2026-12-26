@@ -142,9 +142,12 @@ impl<'a> Iterator for Lexer<'a> {
                 if let Some(open) = self.dollar_tag() {
                     let tag = &self.sql[start..open];
                     string(self.sql[open..].find(tag).map(|n| open + n + tag.len()))
-                } else {
+                } else if self.at(start + 1).is_ascii_digit() {
                     let end = self.while_ascii(start + 1, |b| b.is_ascii_digit());
                     (Kind::Param, end)
+                } else {
+                    // Can be a tag that only Postgres knows, such as `$é$`.
+                    string(None)
                 }
             }
             b'0'..=b'9' => {
@@ -159,16 +162,19 @@ impl<'a> Iterator for Lexer<'a> {
                     }
                     end = self.while_ascii(end, |b| b.is_ascii_digit());
                 }
+                // The rest of `0xDEADBEEF` or `1_000`.
+                end = self.while_ascii(end, |b| b.is_ascii_alphanumeric() || b == b'_');
                 (Kind::Number, end)
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
                 (Kind::Word, self.while_ascii(start, ident))
             }
-            _ => {
-                let ch = self.sql[start..].chars().next().map_or(1, char::len_utf8);
-                (Kind::Punct(b), start + ch)
-            }
+            _ => match self.sql[start..].chars().next() {
+                // Quotes from a text editor. This does not parse.
+                Some('‘' | '’' | '“' | '”') => string(None),
+                ch => (Kind::Punct(b), start + ch.map_or(1, char::len_utf8)),
+            },
         };
         self.pos = end;
         Some(Tok {
@@ -525,6 +531,18 @@ mod tests {
                 "SELECT * FROM t WHERE id = $1 LIMIT ?",
             ),
             ("SELECT -5, 'é'", "SELECT -?, ?"),
+            (
+                "SELECT 0xDEADBEEF, 1_234_567, 0b1011, 1.5_1",
+                "SELECT ?, ?, ?, ?",
+            ),
+            (
+                "SELECT X'DEAD', '\\xDEAD'::bytea, B'101'",
+                "SELECT X?, ?::bytea, B?",
+            ),
+            (
+                "SELECT '', '''', E'\\'pw', 'a\nb -- c /* '\n-- it's\n, $a$ $$ ' $b$ $a$ /* ' */ FROM t",
+                "SELECT ?, ?, ?, ? , ? FROM t",
+            ),
             ("", ""),
             (" ;; ", ""),
         ];
@@ -599,6 +617,8 @@ mod tests {
             "SELECT \"hunter2",
             "SELECT 1 WHERE pw=hunter2'",
             "SELECT 'hunter2",
+            "SELECT $é$ hunter2 $é$",
+            "SELECT * FROM t WHERE pw = ‘hunter2’",
         ] {
             let text = normalize_broken(sql);
             assert!(!text.contains("hunter2"), "{text}");

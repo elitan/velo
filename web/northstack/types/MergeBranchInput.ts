@@ -4,4 +4,8 @@ export type MergeBranchInput = { sourceBranchId: string, targetBranchId: string,
 /**
  * `"abort"` | `"source"` | `"target"`
  */
-strategy?: string, };
+strategy?: string, 
+/**
+ * Needed to merge into a protected branch.
+ */
+confirmProtectedWrite?: boolean, };

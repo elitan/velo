@@ -139,6 +139,7 @@ async fn main() -> anyhow::Result<()> {
         )
         .await;
     }
+    server::lifecycle::wait_for_work(Duration::from_secs(runtime_cfg.shutdown_drain_secs)).await;
     if let Some(kdb) = kvistdb_for_shutdown.lock().await.take() {
         kdb.shutdown_all().await;
     }

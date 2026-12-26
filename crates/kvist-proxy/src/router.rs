@@ -96,10 +96,11 @@ impl BranchRouteTable {
     pub fn upsert(&self, route: BranchRoute) {
         let branch_id = route.branch_id.clone();
         let route_keys = route.route_keys.clone();
+        let mut old_keys = Vec::new();
 
         if let Some(existing) = self.slots.get(&branch_id) {
             if let Ok(mut w) = existing.route.write() {
-                *w = route;
+                old_keys = std::mem::replace(&mut *w, route).route_keys;
             }
         } else {
             let slot = Arc::new(BranchRuntimeSlot {
@@ -112,8 +113,31 @@ impl BranchRouteTable {
             self.slots.insert(branch_id.clone(), slot);
         }
 
-        for k in route_keys {
-            self.keys.insert(k.to_ascii_lowercase(), branch_id.clone());
+        self.move_keys(&branch_id, old_keys, route_keys);
+    }
+
+    /// Change which names lead to a branch, and nothing else about its route.
+    pub fn set_route_keys(&self, branch_id: &str, route_keys: Vec<String>) {
+        let mut old_keys = Vec::new();
+        {
+            let Some(slot) = self.slots.get(branch_id) else {
+                return;
+            };
+            if let Ok(mut w) = slot.route.write() {
+                old_keys = std::mem::replace(&mut w.route_keys, route_keys.clone());
+            }
+        }
+        self.move_keys(branch_id, old_keys, route_keys);
+    }
+
+    fn move_keys(&self, branch_id: &str, old: Vec<String>, new: Vec<String>) {
+        for k in old.iter().filter(|k| !new.contains(k)) {
+            self.keys
+                .remove_if(&k.to_ascii_lowercase(), |_, v| v == branch_id);
+        }
+        for k in new {
+            self.keys
+                .insert(k.to_ascii_lowercase(), branch_id.to_string());
         }
     }
 
@@ -191,12 +215,22 @@ impl BranchRouteTable {
         self.slots.get(branch_id).map(|s| Arc::clone(&s.wake_lock))
     }
 
-    pub fn mark_conn_start(&self, branch_id: &str) {
+    /// Count a new connection, unless the branch has `limit` of them already.
+    pub fn try_conn_start(&self, branch_id: &str, limit: usize) -> bool {
         if let Some(slot) = self.slots.get(branch_id) {
-            slot.active_connections.fetch_add(1, Ordering::SeqCst);
+            // Checked and counted in one step: connections arrive at the same time.
+            let counted =
+                slot.active_connections
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                        ((n as usize) < limit).then_some(n + 1)
+                    });
+            if counted.is_err() {
+                return false;
+            }
             slot.total_connections.fetch_add(1, Ordering::Relaxed);
         }
         self.touch(branch_id);
+        true
     }
 
     pub fn mark_conn_end(&self, branch_id: &str) {
@@ -248,5 +282,69 @@ impl BranchRouteTable {
                 )
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(id: &str, keys: &[&str]) -> BranchRoute {
+        BranchRoute {
+            branch_id: id.into(),
+            project_slug: "p".into(),
+            branch_slug: "b".into(),
+            route_keys: keys.iter().map(|k| k.to_string()).collect(),
+            state: BranchLifecycleState::Running,
+            is_root: false,
+            auto_scale_to_zero: false,
+            last_active_at: Utc::now(),
+            last_wake_ms: None,
+        }
+    }
+
+    #[test]
+    fn names_that_a_branch_loses_do_not_lead_to_it() {
+        let table = BranchRouteTable::new();
+        let owner = |name: &str| table.resolve(Some(name)).map(|r| r.branch_id);
+        table.upsert(route("1", &["p/b", "b"]));
+        table.upsert(route("1", &["p/b"]));
+        assert_eq!((owner("p/b"), owner("b")), (Some("1".into()), None));
+        table.set_route_keys("1", vec!["p/b".into(), "b".into()]);
+        assert_eq!(owner("B"), Some("1".into()));
+
+        // A name that another branch took over stays with that one.
+        table.upsert(route("2", &["b"]));
+        table.set_route_keys("1", vec!["p/b".into()]);
+        assert_eq!(owner("b"), Some("2".into()));
+        table.remove("1");
+        table.set_route_keys("1", vec!["p/b".into()]);
+        assert_eq!((owner("p/b"), owner("b")), (None, Some("2".into())));
+        table.remove("2");
+        assert!(table.keys.is_empty() && table.slots.is_empty());
+    }
+
+    #[test]
+    fn a_burst_of_connections_stays_below_the_limit() {
+        let table = BranchRouteTable::new();
+        table.upsert(route("1", &["b"]));
+        for _ in 0..50 {
+            let barrier = std::sync::Barrier::new(4);
+            let started: usize = std::thread::scope(|s| {
+                let burst: Vec<_> = (0..4)
+                    .map(|_| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            (0..5).filter(|_| table.try_conn_start("1", 7)).count()
+                        })
+                    })
+                    .collect();
+                burst.into_iter().map(|t| t.join().unwrap()).sum()
+            });
+            assert_eq!(started, 7);
+            assert_eq!(table.active_connections("1"), 7);
+            (0..7).for_each(|_| table.mark_conn_end("1"));
+        }
+        assert_eq!(table.active_connections("1"), 0);
     }
 }

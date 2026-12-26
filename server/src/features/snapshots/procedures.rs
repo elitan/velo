@@ -1,12 +1,14 @@
 use chrono::Utc;
+use kvist_core::naming::display_name;
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use uuid::Uuid;
 
 use super::types::*;
 use crate::AppState;
-use crate::db::{Branch, BranchEventType, BranchStatus, Snapshot};
+use crate::db::{Branch, BranchEventType, Snapshot};
 use crate::errors::map_kvist_err;
-use crate::ops::log_branch_event;
+use crate::lifecycle::{change_branch, change_project};
+use crate::ops::{ensure_branch_running, log_branch_event};
 use crate::security::{audit, require_auth};
 
 pub async fn list(ctx: Ctx<AppState>, input: ListSnapshotsInput) -> RpcResult<ListSnapshotsOutput> {
@@ -47,45 +49,49 @@ pub async fn create(
     input: CreateSnapshotInput,
 ) -> RpcResult<CreateSnapshotOutput> {
     let actor = require_auth(&ctx).await?;
-    let out = create_snapshot_inner(&ctx.state, input).await?;
-    audit(
-        &ctx.state,
-        &out.snapshot,
-        &actor,
-        "snapshots.create",
-        &out.snapshot.name,
-        None,
-    )
-    .await;
-    if let Some(rt) = ctx.realtime() {
-        rt.invalidate_many(["snapshots", "branches", "system"]);
-    }
-    Ok(out)
+    create_snapshot_inner(&ctx.state, input, Some(&actor)).await
 }
 
 pub async fn create_snapshot_inner(
     state: &AppState,
     input: CreateSnapshotInput,
+    actor: Option<&str>,
 ) -> RpcResult<CreateSnapshotOutput> {
-    let branch = sqlx::query_as!(
-        Branch,
-        r#"SELECT * FROM branches WHERE id = $1"#,
-        input.branch_id
-    )
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| RpcError::not_found("branch not found"))?;
+    let name = match input.name.as_deref().map(str::trim) {
+        None | Some("") => format!("snap-{}", Utc::now().format("%H%M%S")),
+        Some(name) => display_name(name, "snapshot", 100).map_err(map_kvist_err)?,
+    };
+    let actor = actor.map(str::to_string);
+    change_branch(state, input.branch_id, move |state, branch| async move {
+        let out = create_snapshot_locked(&state, &branch, name).await?;
+        if let Some(actor) = actor {
+            let detail = format!("branch={}", branch.slug);
+            audit(
+                &state,
+                &branch,
+                &actor,
+                "snapshots.create",
+                &out.snapshot.name,
+                Some(&detail),
+            )
+            .await;
+        }
+        state
+            .realtime
+            .invalidate_many(["snapshots", "branches", "system"]);
+        Ok(out)
+    })
+    .await
+}
 
+/// Needs the lock of the project.
+pub async fn create_snapshot_locked(
+    state: &AppState,
+    branch: &Branch,
+    name: String,
+) -> RpcResult<CreateSnapshotOutput> {
     let now = Utc::now();
     let snap_id = Uuid::now_v7();
-    let name = input
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("snap-{}", now.format("%H%M%S")));
-
     let snapshot_slot_id = format!("snap-{}", snap_id);
     let capture_ms = state
         .kvistdb
@@ -103,7 +109,7 @@ pub async fn create_snapshot_inner(
         ..Default::default()
     };
 
-    let snapshot = sqlx::query_as!(
+    let inserted = sqlx::query_as!(
         Snapshot,
         r#"INSERT INTO snapshots (id, project_id, branch_id, name, slot_id, capture_ms, logical_bytes, created_at)
            VALUES ($1, $2, $3, $4, $5, $6, 0, $7)
@@ -117,7 +123,15 @@ pub async fn create_snapshot_inner(
         now
     )
     .fetch_one(&state.db)
-    .await?;
+    .await;
+    let snapshot = match inserted {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            let project_id = branch.project_id.to_string();
+            let _ = (state.kvistdb).delete_snapshot(&project_id, &snapshot_slot_id);
+            return Err(err.into());
+        }
+    };
 
     log_branch_event(
         &state.db,
@@ -142,43 +156,36 @@ pub async fn rollback(
     input: RollbackSnapshotInput,
 ) -> RpcResult<RollbackSnapshotOutput> {
     let actor = require_auth(&ctx).await?;
-    let snap_id = input.snapshot_id;
-    let target = sqlx::query_as!(
-        Branch,
-        r#"SELECT * FROM branches WHERE id = $1"#,
-        input.branch_id
-    )
-    .fetch_optional(&ctx.state.db)
-    .await?
-    .ok_or_else(|| RpcError::not_found("branch not found"))?;
-    let out = rollback_snapshot_inner(&ctx.state, input).await?;
-    audit(
+    let snapshot_id = input.snapshot_id;
+    change_branch(
         &ctx.state,
-        &target,
-        &actor,
-        "snapshots.rollback",
-        &target.slug,
-        Some(&format!("snapshot={snap_id}")),
+        input.branch_id,
+        move |state, branch| async move {
+            let out = rollback_snapshot_locked(&state, &branch, snapshot_id).await?;
+            let detail = format!("snapshot={snapshot_id}");
+            audit(
+                &state,
+                &branch,
+                &actor,
+                "snapshots.rollback",
+                &branch.slug,
+                Some(&detail),
+            )
+            .await;
+            state
+                .realtime
+                .invalidate_many(["branches", "snapshots", "explorer", "system"]);
+            Ok(out)
+        },
     )
-    .await;
-    if let Some(rt) = ctx.realtime() {
-        rt.invalidate_many(["branches", "snapshots", "system"]);
-    }
-    Ok(out)
+    .await
 }
 
-pub async fn rollback_snapshot_inner(
+async fn rollback_snapshot_locked(
     state: &AppState,
-    input: RollbackSnapshotInput,
+    branch: &Branch,
+    snapshot_id: Uuid,
 ) -> RpcResult<RollbackSnapshotOutput> {
-    let branch = sqlx::query_as!(
-        Branch,
-        r#"SELECT * FROM branches WHERE id = $1"#,
-        input.branch_id
-    )
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| RpcError::not_found("branch not found"))?;
     ensure!(
         !branch.protected,
         "branch '{}' is protected — unprotect it before rolling back",
@@ -187,7 +194,7 @@ pub async fn rollback_snapshot_inner(
     let snapshot = sqlx::query_as!(
         Snapshot,
         r#"SELECT * FROM snapshots WHERE id = $1 AND project_id = $2"#,
-        input.snapshot_id,
+        snapshot_id,
         branch.project_id
     )
     .fetch_optional(&state.db)
@@ -202,15 +209,8 @@ pub async fn rollback_snapshot_inner(
             &snapshot.slot_id,
         )
         .map_err(map_kvist_err)?;
-    state
-        .kvistdb
-        .ensure_branch_running(
-            &branch.project_id.to_string(),
-            &branch.id.to_string(),
-            &branch.slug,
-            branch.password_version.max(1) as u64,
-            branch.store_branch_id.and_then(|v| u64::try_from(v).ok()),
-        )
+    ensure_branch_running(state, branch.id)
+        .await
         .map_err(map_kvist_err)?;
     let timings = kvist_core::PhaseTimings {
         storage_driver: state.kvistdb.driver_name().into(),
@@ -221,19 +221,13 @@ pub async fn rollback_snapshot_inner(
     };
 
     let now = Utc::now();
-    let status = BranchStatus::Running;
     sqlx::query!(
-        r#"UPDATE branches
-           SET status = $1, last_active_at = $2, updated_at = $2
-           WHERE id = $3"#,
-        status,
+        r#"UPDATE branches SET last_active_at = $1, updated_at = $1 WHERE id = $2"#,
         now,
         branch.id
     )
     .execute(&state.db)
     .await?;
-
-    state.routes.mark_running(&branch.id.to_string(), None);
 
     log_branch_event(
         &state.db,
@@ -267,32 +261,24 @@ pub async fn delete(ctx: Ctx<AppState>, input: SnapshotIdInput) -> RpcResult<Del
     .await?
     .ok_or_else(|| RpcError::not_found("snapshot not found"))?;
 
-    ctx.state
-        .kvistdb
-        .delete_snapshot(&snap.project_id.to_string(), &snap.slot_id)
-        .map_err(map_kvist_err)?;
-
-    let deleted = sqlx::query!(r#"DELETE FROM snapshots WHERE id = $1"#, snap.id)
-        .execute(&ctx.state.db)
-        .await?
-        .rows_affected()
-        > 0;
-
-    if deleted {
-        audit(
-            &ctx.state,
-            &snap,
-            &actor,
-            "snapshots.delete",
-            &snap.name,
-            None,
-        )
-        .await;
-    }
-
-    if let Some(rt) = ctx.realtime() {
-        rt.invalidate_many(["snapshots", "branches"]);
-    }
+    let state = ctx.state.clone();
+    let deleted = change_project(&ctx.state, snap.project_id, async move {
+        state
+            .kvistdb
+            .delete_snapshot(&snap.project_id.to_string(), &snap.slot_id)
+            .map_err(map_kvist_err)?;
+        let deleted = sqlx::query!(r#"DELETE FROM snapshots WHERE id = $1"#, snap.id)
+            .execute(&state.db)
+            .await?
+            .rows_affected()
+            > 0;
+        if deleted {
+            audit(&state, &snap, &actor, "snapshots.delete", &snap.name, None).await;
+        }
+        state.realtime.invalidate_many(["snapshots", "branches"]);
+        Ok(deleted)
+    })
+    .await?;
 
     Ok(DeleteSnapshotOutput { deleted })
 }

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dashmap::{DashMap, Entry};
+use dashmap::{DashMap, DashSet, Entry};
 use kvist_core::{
     BranchLifecycleState, ComputeHandle, KvistError, PhaseTimings, Result, StorageUsage,
 };
@@ -85,6 +85,9 @@ pub struct KvistDbManager {
     running: DashMap<String, RunningBranch>,
     /// `project_id` -> when its store was last vacuumed
     last_vacuum: DashMap<String, Instant>,
+    /// Projects that were deleted. Ids are never reused, so a late request for one of them must
+    /// not create its directory again.
+    deleted_projects: DashSet<String>,
     /// Optional reactive commit hook invoked whenever any branch advances to a new CommitId.
     commit_hook: Option<ManagerCommitHook>,
     /// Enforce per-branch SCRAM-SHA-256 passwords on every branch (default: true).
@@ -105,6 +108,7 @@ impl KvistDbManager {
             notify_hubs: DashMap::new(),
             running: DashMap::new(),
             last_vacuum: DashMap::new(),
+            deleted_projects: DashSet::new(),
             commit_hook: None,
             auth_enabled: true,
             telemetry: BranchTelemetryMap::default(),
@@ -207,6 +211,7 @@ impl KvistDbManager {
             Entry::Occupied(e) => return Ok(e.get().clone()),
             Entry::Vacant(e) => e,
         };
+        self.check_not_deleted(project_id)?;
         let dir = self.project_dir(project_id);
         create_private_dir(&dir)?;
         tighten_store_file_permissions(&dir)?;
@@ -236,16 +241,19 @@ impl KvistDbManager {
         if !self.auth_enabled {
             return Ok(None);
         }
-        let store = self.get_or_open_store(project_id)?;
-        if let Some(pw) = self.passwords.get(project_id) {
-            return Ok(Some(pw.clone()));
+        self.get_or_open_store(project_id)?;
+        // Loaded together with the store.
+        let Some(pw) = self.passwords.get(project_id) else {
+            return Err(project_deleted(project_id));
+        };
+        Ok(Some(pw.clone()))
+    }
+
+    fn check_not_deleted(&self, project_id: &str) -> Result<()> {
+        if self.deleted_projects.contains(project_id) {
+            return Err(project_deleted(project_id));
         }
-        let dir = self.project_dir(project_id);
-        let pw = BranchPasswords::load_or_create(&dir, store).map_err(|e| {
-            KvistError::Storage(format!("failed loading branch password secret: {e}"))
-        })?;
-        self.passwords.insert(project_id.to_string(), pw.clone());
-        Ok(Some(pw))
+        Ok(())
     }
 
     fn version_channel(&self, branch_id: &str, version: u64) -> watch::Sender<u64> {
@@ -323,9 +331,9 @@ impl KvistDbManager {
             )));
         }
 
-        let version_tx = self.version_channel(branch_id, password_version);
         let slot = match self.running.entry(branch_id.to_string()) {
             Entry::Occupied(e) => {
+                self.version_channel(branch_id, password_version);
                 let handle = self.handle_of(branch_id, e.get());
                 return Ok((e.get().backend.clone(), handle, actual_branch_id));
             }
@@ -333,13 +341,16 @@ impl KvistDbManager {
         };
 
         // Re-verify immutable store branch ID right before publishing the server so a concurrent
-        // delete+recreate can never bind an old branch UUID to a replacement branch.
+        // delete+recreate can never bind an old branch UUID to a replacement branch. A delete that
+        // comes later waits for `slot`, and then finds everything that is added below.
+        self.check_not_deleted(project_id)?;
         if store.branch_id(branch_slug) != Some(actual_branch_id) {
             return Err(KvistError::NotFound(format!(
                 "branch '{branch_slug}' was deleted or replaced during wake"
             )));
         }
 
+        let version_tx = self.version_channel(branch_id, password_version);
         let hub = self
             .notify_hubs
             .entry(project_id.to_string())
@@ -428,6 +439,61 @@ impl KvistDbManager {
         })
     }
 
+    /// Start a branch that was just created in the store, or remove it again if that fails: a
+    /// branch nobody knows about would block its name forever.
+    fn start_created(
+        &self,
+        project_id: &str,
+        branch_id: &str,
+        branch_slug: &str,
+        store: KvistStore,
+        strategy: &str,
+        t0: Instant,
+    ) -> Result<KvistDbBranchCreated> {
+        let clone_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
+        let store_id = store.branch_id(branch_slug);
+        let started = self
+            .start_branch(branch_id, project_id, branch_slug, store.clone(), 1, None)
+            .and_then(|started| {
+                let password = self.branch_password(project_id, branch_slug, 1)?;
+                Ok((started, password))
+            });
+        let ((_, handle, store_branch_id), password) = match started {
+            Ok(started) => started,
+            Err(err) => {
+                self.forget_branch(branch_id);
+                if store_id.is_some() {
+                    let _ = store.delete_branch_if_id(branch_slug, store_id);
+                }
+                return Err(err);
+            }
+        };
+        let total_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
+        Ok(KvistDbBranchCreated {
+            slot_id: format!("kvistdb:{project_id}:{branch_slug}"),
+            handle,
+            timings: PhaseTimings {
+                storage_driver: self.driver_name().into(),
+                strategy: strategy.into(),
+                quiesce_ms: 0.0,
+                clone_ms,
+                prepare_ms: 0.0,
+                spawn_ms: 0.0,
+                ready_ms: round4(total_ms - clone_ms),
+                total_ms,
+            },
+            password,
+            store_branch_id,
+        })
+    }
+
+    /// Stop a branch and drop what is kept in memory for it.
+    fn forget_branch(&self, branch_id: &str) {
+        self.stop_branch(branch_id);
+        self.password_versions.remove(branch_id);
+        self.telemetry.remove_branch(branch_id);
+    }
+
     /// Instant O(1) CoW branch creation in microseconds!
     pub async fn create_branch(
         &self,
@@ -438,35 +504,17 @@ impl KvistDbManager {
     ) -> Result<KvistDbBranchCreated> {
         let t0 = Instant::now();
         let store = self.get_or_open_store(project_id)?;
-        let t_clone = Instant::now();
         store
             .create_branch(branch_slug, parent_slug)
             .map_err(store_err)?;
-        let clone_ms = round4(t_clone.elapsed().as_secs_f64() * 1000.0);
-
-        let t_bind = Instant::now();
-        let (_, handle, store_branch_id) =
-            self.start_branch(branch_id, project_id, branch_slug, store, 1, None)?;
-        let password = self.branch_password(project_id, branch_slug, 1)?;
-        let ready_ms = round4(t_bind.elapsed().as_secs_f64() * 1000.0);
-        let total_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
-
-        Ok(KvistDbBranchCreated {
-            slot_id: format!("kvistdb:{project_id}:{branch_slug}"),
-            handle,
-            timings: PhaseTimings {
-                storage_driver: self.driver_name().into(),
-                strategy: "kvistdb_cow_dag".into(),
-                quiesce_ms: 0.0,
-                clone_ms,
-                prepare_ms: 0.0,
-                spawn_ms: 0.0,
-                ready_ms,
-                total_ms,
-            },
-            password,
-            store_branch_id,
-        })
+        self.start_created(
+            project_id,
+            branch_id,
+            branch_slug,
+            store,
+            "kvistdb_cow_dag",
+            t0,
+        )
     }
 
     pub async fn create_branch_from_snapshot(
@@ -487,27 +535,14 @@ impl KvistDbManager {
         store
             .create_branch_at_commit(branch_slug, snap.commit, now_ms)
             .map_err(store_err)?;
-        let clone_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
-        let (_, handle, store_branch_id) =
-            self.start_branch(branch_id, project_id, branch_slug, store, 1, None)?;
-        let password = self.branch_password(project_id, branch_slug, 1)?;
-        let total_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
-        Ok(KvistDbBranchCreated {
-            slot_id: format!("kvistdb:{project_id}:{branch_slug}"),
-            handle,
-            timings: PhaseTimings {
-                storage_driver: self.driver_name().into(),
-                strategy: "kvistdb_cow_snapshot".into(),
-                quiesce_ms: 0.0,
-                clone_ms,
-                prepare_ms: 0.0,
-                spawn_ms: 0.0,
-                ready_ms: round4(total_ms - clone_ms),
-                total_ms,
-            },
-            password,
-            store_branch_id,
-        })
+        self.start_created(
+            project_id,
+            branch_id,
+            branch_slug,
+            store,
+            "kvistdb_cow_snapshot",
+            t0,
+        )
     }
 
     /// Start a branch, unless it is running already. Also returns how many milliseconds that took.
@@ -527,8 +562,8 @@ impl KvistDbManager {
                 "branch '{branch_slug}' was deleted or replaced"
             )));
         }
-        self.set_branch_password_version(branch_id, password_version);
         if let Some(b) = self.running.get(branch_id) {
+            self.set_branch_password_version(branch_id, password_version);
             return Ok((b.backend.clone(), 0.0));
         }
         let t0 = Instant::now();
@@ -592,23 +627,26 @@ impl KvistDbManager {
         branch_slug: &str,
         expected_store_branch_id: Option<u64>,
     ) -> Result<()> {
-        if let Some((_, l)) = self.running.remove(branch_id) {
-            let _ = l.shutdown_tx.send(true);
-        }
-        self.password_versions.remove(branch_id);
-        self.telemetry.remove_branch(branch_id);
-        if branch_slug != "main" {
-            let store = self.get_or_open_store(project_id)?;
-            match store.delete_branch_if_id(branch_slug, expected_store_branch_id) {
-                Ok(()) | Err(kvist_store::StoreError::BranchNotFound(_)) => {}
-                Err(e) => return Err(KvistError::Storage(e.to_string())),
+        self.stop_branch(branch_id);
+        let deleted = if branch_slug == "main" {
+            Ok(())
+        } else {
+            match self
+                .get_or_open_store(project_id)?
+                .delete_branch_if_id(branch_slug, expected_store_branch_id)
+            {
+                Ok(()) | Err(StoreError::BranchNotFound(_)) => Ok(()),
+                Err(e) => Err(KvistError::Storage(e.to_string())),
             }
-        }
-        Ok(())
+        };
+        // Until the store has deleted it, a new connection can have started the branch again.
+        self.forget_branch(branch_id);
+        deleted
     }
 
     /// Stop all branches, release cached state, and remove on-disk data for a deleted project.
     pub async fn delete_project(&self, project_id: &str) {
+        self.deleted_projects.insert(project_id.to_string());
         let branch_ids: Vec<String> = self
             .running
             .iter()
@@ -616,16 +654,13 @@ impl KvistDbManager {
             .map(|e| e.key().clone())
             .collect();
         for bid in branch_ids {
-            if let Some((_, l)) = self.running.remove(&bid) {
-                let _ = l.shutdown_tx.send(true);
-            }
-            self.password_versions.remove(&bid);
+            self.forget_branch(&bid);
         }
         self.telemetry.remove_project(project_id);
+        self.stores.remove(project_id);
         self.passwords.remove(project_id);
         self.notify_hubs.remove(project_id);
         self.last_vacuum.remove(project_id);
-        self.stores.remove(project_id);
 
         let proj_dir = self.project_dir(project_id);
         let backups_dir = self.root_dir.join("backups").join(project_id);
@@ -695,27 +730,14 @@ impl KvistDbManager {
         store
             .create_branch_at_time(branch_slug, source_branch_slug, target_timestamp_ms)
             .map_err(store_err)?;
-        let clone_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
-        let (_, handle, store_branch_id) =
-            self.start_branch(branch_id, project_id, branch_slug, store, 1, None)?;
-        let password = self.branch_password(project_id, branch_slug, 1)?;
-        let total_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
-        Ok(KvistDbBranchCreated {
-            slot_id: format!("kvistdb:{project_id}:{branch_slug}"),
-            handle,
-            timings: PhaseTimings {
-                storage_driver: self.driver_name().into(),
-                strategy: "kvistdb_zero_replay_pitr".into(),
-                quiesce_ms: 0.0,
-                clone_ms,
-                prepare_ms: 0.0,
-                spawn_ms: 0.0,
-                ready_ms: round4(total_ms - clone_ms),
-                total_ms,
-            },
-            password,
-            store_branch_id,
-        })
+        self.start_created(
+            project_id,
+            branch_id,
+            branch_slug,
+            store,
+            "kvistdb_zero_replay_pitr",
+            t0,
+        )
     }
 
     /// Create a branch at an exact commit in `source_branch_slug`'s history.
@@ -742,27 +764,14 @@ impl KvistDbManager {
         store
             .create_branch_at_commit(branch_slug, CommitId(commit), now_ms)
             .map_err(store_err)?;
-        let clone_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
-        let (_, handle, store_branch_id) =
-            self.start_branch(branch_id, project_id, branch_slug, store, 1, None)?;
-        let password = self.branch_password(project_id, branch_slug, 1)?;
-        let total_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
-        Ok(KvistDbBranchCreated {
-            slot_id: format!("kvistdb:{project_id}:{branch_slug}"),
-            handle,
-            timings: PhaseTimings {
-                storage_driver: self.driver_name().into(),
-                strategy: "kvistdb_commit".into(),
-                quiesce_ms: 0.0,
-                clone_ms,
-                prepare_ms: 0.0,
-                spawn_ms: 0.0,
-                ready_ms: round4(total_ms - clone_ms),
-                total_ms,
-            },
-            password,
-            store_branch_id,
-        })
+        self.start_created(
+            project_id,
+            branch_id,
+            branch_slug,
+            store,
+            "kvistdb_commit",
+            t0,
+        )
     }
 
     /// Zero-replay PITR in-place restore: reset `target_branch_slug` to the exact historical commit
@@ -1115,39 +1124,7 @@ impl KvistDbManager {
             .map_err(|e| KvistError::Storage(format!("backup restore task failed: {e}")))??;
             "kvistdb_archive_disaster_recovery"
         };
-        let clone_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
-        let (_, handle, store_branch_id) = match self.start_branch(
-            branch_id,
-            project_id,
-            new_branch_slug,
-            store.clone(),
-            1,
-            None,
-        ) {
-            Ok(bound) => bound,
-            Err(err) => {
-                let _ = store.delete_branch(new_branch_slug);
-                return Err(err);
-            }
-        };
-        let password = self.branch_password(project_id, new_branch_slug, 1)?;
-        let total_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
-        Ok(KvistDbBranchCreated {
-            slot_id: format!("kvistdb:{project_id}:{new_branch_slug}"),
-            handle,
-            timings: PhaseTimings {
-                storage_driver: self.driver_name().into(),
-                strategy: strategy.into(),
-                quiesce_ms: 0.0,
-                clone_ms,
-                prepare_ms: 0.0,
-                spawn_ms: 0.0,
-                ready_ms: round4(total_ms - clone_ms),
-                total_ms,
-            },
-            password,
-            store_branch_id,
-        })
+        self.start_created(project_id, branch_id, new_branch_slug, store, strategy, t0)
     }
 
     /// Restore a KvistDB backup in-place onto an existing branch (instant CoW snapshot fast path,
@@ -1304,6 +1281,10 @@ pub(crate) fn schema_diff_result(
         lines: diff_lines,
         unified_diff: unified.join("\n"),
     }
+}
+
+fn project_deleted(project_id: &str) -> KvistError {
+    KvistError::NotFound(format!("project {project_id} was deleted"))
 }
 
 /// Keep errors the caller can act on apart from storage failures.
