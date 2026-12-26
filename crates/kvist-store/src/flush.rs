@@ -114,6 +114,8 @@ impl Shared {
             match res {
                 Ok(()) => {
                     buf.clear();
+                    // Let go of the memory of a huge record.
+                    buf.shrink_to(WAL_GROW_BYTES as usize);
                     st.synced_lsn = st.synced_lsn.max(lsn);
                     st.error = None;
                 }
@@ -183,6 +185,23 @@ impl Flusher {
         drop(st);
         self.mark_synced(wal.current_lsn());
         Ok(())
+    }
+
+    /// Wait until everything appended so far is durable. Tries again if the last write failed.
+    pub fn wait_for_all(&self) -> std::result::Result<(), String> {
+        let lsn = {
+            let mut st = self.shared.state.lock();
+            if st.synced_lsn >= st.written_lsn {
+                return Ok(());
+            }
+            if st.error.take().is_some() {
+                st.has_work = true;
+            }
+            st.written_lsn
+        };
+        // Whoever appended it may not have come to this yet.
+        self.flush();
+        self.wait(lsn)
     }
 
     pub fn wait(&self, lsn: u64) -> std::result::Result<(), String> {

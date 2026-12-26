@@ -177,6 +177,19 @@ impl CacheShard {
             self.clean_count -= 1;
         }
     }
+
+    /// Call this after the page became clean.
+    fn queue_for_eviction(&mut self, pid: PageId) {
+        self.clean_count += 1;
+        self.evict_queue.push_back(pid);
+        // Pages that were removed or changed leave their entry behind, and nothing takes it out
+        // while the shard has room.
+        if self.evict_queue.len() > 2 * self.pages.len().max(self.capacity) {
+            let (pages, mut seen) = (&self.pages, FxHashSet::default());
+            self.evict_queue
+                .retain(|pid| pages.get(pid).is_some_and(|e| !e.dirty) && seen.insert(*pid));
+        }
+    }
 }
 
 /// 64-shard cache-line-padded concurrent page cache with FxHash and thread-local immutable
@@ -341,8 +354,7 @@ impl PageCache {
                 dirty: false,
             },
         );
-        shard.clean_count += 1;
-        shard.evict_queue.push_back(page_id);
+        shard.queue_for_eviction(page_id);
         Ok(page)
     }
 
@@ -424,8 +436,11 @@ impl PageCache {
         self.dirty.load(Ordering::Relaxed)
     }
 
-    /// Write all dirty pages to the data file, in the order of their ids. Pages may change in the
-    /// meantime, and then stay dirty, but only one thread at a time may call this.
+    /// Write all dirty pages to the data file, in the order of their ids, and sync it. Pages may
+    /// change in the meantime, and then stay dirty, but only one thread at a time may call this.
+    ///
+    /// All pages stay dirty, and so in memory, if this fails: after a failed sync, the disk may
+    /// have any version of them.
     pub fn flush_dirty(&self, io: &dyn StorageIo) -> Result<usize> {
         let mut dirty: Vec<(PageId, Arc<Page>)> = Vec::new();
         for s in &self.shards {
@@ -443,23 +458,54 @@ impl PageCache {
                     page.write_sealed(&mut buf);
                 }
                 io.write_at(run[0].0 * PAGE_SIZE as u64, &buf)?;
-                for (id, page) in run {
-                    let mut shard = self.shard(*id).write();
-                    if let Some(entry) = shard.pages.get_mut(id)
-                        && entry.dirty
-                        && Arc::ptr_eq(&entry.page, page)
-                    {
-                        entry.dirty = false;
-                        self.dirty.fetch_sub(1, Ordering::Relaxed);
-                        shard.clean_count += 1;
-                        shard.evict_queue.push_back(*id);
-                    }
-                }
+            }
+        }
+        io.sync()?;
+
+        for (id, page) in &dirty {
+            let mut shard = self.shard(*id).write();
+            if let Some(entry) = shard.pages.get_mut(id)
+                && entry.dirty
+                && Arc::ptr_eq(&entry.page, page)
+            {
+                entry.dirty = false;
+                self.dirty.fetch_sub(1, Ordering::Relaxed);
+                shard.queue_for_eviction(*id);
             }
         }
         for s in &self.shards {
             s.0.write().maybe_evict();
         }
         Ok(dirty.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::SimIo;
+
+    /// A small database that is vacuumed all the time never evicts anything.
+    #[test]
+    fn the_eviction_queue_does_not_grow_forever() {
+        let (cache, io) = (PageCache::new(6_400), SimIo::new());
+        for _ in 0..20 {
+            for pid in 3..1_003 {
+                cache.remove(pid);
+                cache.put_dirty(pid, Page::new(PageKind::Leaf, 1));
+            }
+            cache.flush_dirty(&io).unwrap();
+        }
+        let queued = |s: &PaddedShard| s.0.read().evict_queue.len();
+        let queued: usize = cache.shards.iter().map(queued).sum();
+        assert!(queued <= 2 * 6_400, "{queued} entries for 1,000 pages");
+
+        // Nothing that can be evicted was forgotten.
+        for shard in &cache.shards {
+            let mut shard = shard.0.write();
+            shard.capacity = 1;
+            shard.maybe_evict();
+            assert!(shard.pages.is_empty() && shard.clean_count == 0);
+        }
     }
 }
