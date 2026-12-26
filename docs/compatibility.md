@@ -67,7 +67,8 @@ CI runs these against a real `kvistdb`:
 **Functions**
 
 - [Functions you make](sql.md#functions) can't be used in `CHECK`, indexes and generated columns, and can nest 64 calls deep.
-- A function you make can't have the name of a built-in one, also not in another schema. It doesn't see the rows that a running `UPDATE` or `DELETE` has changed so far.
+- A function you make can't have the name of a built-in one, also not in another schema. It doesn't see the rows that the running `INSERT`, `UPDATE` or `DELETE` has written so far.
+- With `ORDER BY` and `LIMIT`, a function called in a subquery of the select list also runs for the rows that `LIMIT` leaves out.
 - Many less common ones are missing, such as `to_char()`, `regexp_replace()`, `age()` and `pg_sleep()`.
 - Regular expressions have no back references or lookaround.
 - Text search has the `english` and `simple` configurations. `ts_headline()` and binary `TSVECTOR` parameters are missing.

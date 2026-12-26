@@ -1150,3 +1150,87 @@ fn attempts_notify_once() {
     });
     assert_eq!(q(&mut s, "SELECT n FROM t ORDER BY id"), "60;0");
 }
+
+/// Calls that wait for `LIMIT` leave the rest of their expression as it is.
+#[test]
+fn calls_after_limit_keep_conditions() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+         CREATE TABLE t (id INT PRIMARY KEY, m mood); CREATE TABLE log (id INT);
+         INSERT INTO t VALUES (0, 'happy'), (1, 'sad'), (2, 'ok');
+         CREATE FUNCTION f(i INT) RETURNS INT LANGUAGE sql AS $$
+         INSERT INTO log VALUES (i) RETURNING id $$;
+         CREATE FUNCTION b(x BOOLEAN) RETURNS BOOLEAN LANGUAGE sql AS 'SELECT x'",
+    );
+    for (sql, want, log) in [
+        (
+            "SELECT f(id) IN (SELECT 1) FROM t ORDER BY id DESC LIMIT 1",
+            "f",
+            "2",
+        ),
+        (
+            "SELECT f(id) = ANY (SELECT 2) FROM t ORDER BY id DESC LIMIT 1",
+            "t",
+            "2",
+        ),
+        (
+            "SELECT CASE WHEN id = 0 THEN 0 ELSE f(100 / id) END FROM t ORDER BY id",
+            "0;100;50",
+            "50;100",
+        ),
+        (
+            "SELECT f(100 / id) FROM t ORDER BY id DESC LIMIT 1",
+            "50",
+            "50",
+        ),
+        (
+            "SELECT id = 1 OR f(id) = 2 FROM t ORDER BY id DESC LIMIT 2",
+            "t;t",
+            "2",
+        ),
+        (
+            "SELECT f(id + (SELECT max(id) FROM t)) FROM t ORDER BY id LIMIT 1",
+            "2",
+            "2",
+        ),
+        (
+            "SELECT b(m > 'ok'), b(m BETWEEN 'sad' AND 'ok') FROM t ORDER BY id",
+            "t|f;f|t;f|t",
+            "",
+        ),
+    ] {
+        assert_eq!(q(&mut s, sql), want, "{sql}");
+        assert_eq!(q(&mut s, "SELECT id FROM log ORDER BY id"), log, "{sql}");
+        run(&mut s, "DELETE FROM log");
+    }
+}
+
+#[test]
+fn functions_do_not_change_tables_in_use() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');
+         CREATE FUNCTION f() RETURNS INT LANGUAGE plpgsql AS $$
+         BEGIN CREATE INDEX t_v ON t (v); RETURN 5; END $$;
+         CREATE FUNCTION g() RETURNS INT LANGUAGE sql SET work_mem = '64MB' AS 'SELECT 1'",
+    );
+    for sql in [
+        "INSERT INTO t VALUES (f(), 'b')",
+        "UPDATE t SET id = f()",
+        "DELETE FROM t WHERE id < f()",
+        "INSERT INTO t VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET id = f()",
+    ] {
+        assert_eq!(code(&mut s, sql), "55006", "{sql}");
+    }
+    assert_eq!(q(&mut s, "SELECT f()"), "5");
+    run(&mut s, "INSERT INTO t VALUES (2, 'b')");
+    assert_eq!(q(&mut s, "SELECT id FROM t WHERE v = 'b'"), "2");
+    // The statement does not run twice, so it takes the lock once.
+    run(&mut s, "SELECT pg_advisory_lock(1), g()");
+    run(&mut s, "SELECT pg_advisory_unlock(1)");
+    assert_eq!(q(&mut sess(&st), "SELECT pg_try_advisory_lock(1)"), "t");
+}

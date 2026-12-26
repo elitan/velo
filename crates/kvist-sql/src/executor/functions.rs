@@ -175,6 +175,7 @@ impl UserFunction {
                         | "execute"
                         | "exception"
                         | "notify"
+                        | "set"
                 )
             });
         let mut calls: Vec<String> = Vec::new();
@@ -996,7 +997,10 @@ impl Session {
 
     /// Whether the function, or one that it calls, may write.
     fn may_write(&self, function: &UserFunction, seen: &mut Vec<u32>) -> SqlResult<bool> {
-        if function.may_write {
+        let needs_fork = |(name, value): &(String, String)| {
+            name != "search_path" || self.needs_search_path(value)
+        };
+        if function.may_write || function.schema.options.settings.iter().any(needs_fork) {
             return Ok(true);
         }
         if seen.contains(&function.schema.id) {
@@ -1449,7 +1453,11 @@ pub(super) fn take_late_calls(query: &Query) -> Option<(Query, LateCalls)> {
         let SelectItem::Expr { expr, alias } = item else {
             continue;
         };
-        if !has_user_call(expr) || contains_srf(expr) || plan.sort.contains(&SortKey::Column(i)) {
+        if !has_user_call(expr)
+            || !can_wait(expr, false)
+            || contains_srf(expr)
+            || plan.sort.contains(&SortKey::Column(i))
+        {
             continue;
         }
         let place = format!("\0call{}", calls.places.len());
@@ -1480,28 +1488,65 @@ fn argument_name(i: usize) -> String {
     format!("\0argument{i}")
 }
 
-/// Replace what `expr` needs from the tables by the names of columns.
+/// Whether an expression with calls gives the same when only the columns and subqueries in it are
+/// evaluated earlier. A subquery behind a condition may not be needed at all.
+fn can_wait(expr: &Expr, is_conditional: bool) -> bool {
+    let is_conditional = match expr {
+        Expr::Subquery(_) | Expr::Exists { .. } => return !is_conditional,
+        Expr::InSubquery { .. } => return !is_conditional && !has_user_call(expr),
+        // Not a single value.
+        Expr::AnyAll { .. } if has_real_subquery(expr) => return false,
+        Expr::Function { name, .. } if has_real_subquery(expr) && is_builtin(name) => true,
+        Expr::Case { .. } => true,
+        Expr::Binary { op, .. } => is_conditional || matches!(op, BinaryOp::And | BinaryOp::Or),
+        _ => is_conditional,
+    };
+    let mut all = true;
+    for_each_child(expr, &mut |e| all = all && can_wait(e, is_conditional));
+    all
+}
+
+/// Replace the columns and subqueries in `expr` by the names of columns that have their values.
+/// Everything else waits, too: it could fail for rows that are left out, or never be needed.
 fn take_arguments(expr: &mut Expr, taken: &mut Vec<Expr>) {
-    match expr {
-        Expr::Literal(_) | Expr::Param(_) => return,
-        Expr::Function { name, args, .. } if name == NAMED_ARG || name == VARIADIC_ARG => {
-            if let Some(value) = args.last_mut() {
-                take_arguments(value, taken);
-            }
-            return;
+    let is_column = |e: &Expr| matches!(e, Expr::Identifier(_) | Expr::CompoundIdent(_));
+    let is_constant = |e: &Expr| match e {
+        Expr::Literal(_) | Expr::Param(_) => true,
+        Expr::Cast { expr, .. } => matches!(**expr, Expr::Literal(_)),
+        _ => false,
+    };
+    let is_plain = |e: &Expr| is_column(e) || is_constant(e);
+    let is_taken = match &*expr {
+        Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => true,
+        // Only next to its table does the column of an enum have an order.
+        Expr::Binary { left, op, right } => {
+            is_plain(left)
+                && is_plain(right)
+                && (is_column(left) || is_column(right))
+                && matches!(
+                    op,
+                    BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte
+                )
         }
-        _ => {}
-    }
-    let is_query = matches!(
-        expr,
-        Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. }
-    );
-    if is_query || !(has_user_call(expr) || contains_volatile(expr)) {
+        Expr::Between {
+            expr, low, high, ..
+        } => is_column(expr) && is_plain(low) && is_plain(high),
+        e => is_column(e),
+    };
+    if is_taken {
         let name = Expr::Identifier(argument_name(taken.len()));
         taken.push(std::mem::replace(expr, name));
         return;
     }
-    for_each_child_mut(expr, &mut |e| take_arguments(e, taken));
+    match expr {
+        // The other one is a name.
+        Expr::Function { name, args, .. } if name == NAMED_ARG => {
+            if let Some(value) = args.last_mut() {
+                take_arguments(value, taken);
+            }
+        }
+        _ => for_each_child_mut(expr, &mut |e| take_arguments(e, taken)),
+    }
 }
 
 impl Session {
@@ -2101,12 +2146,20 @@ impl Session {
 
     /// The same before the statement goes on to change `rows`, which it found without seeing what
     /// its functions wrote. From here on, it sees that.
-    pub(super) fn end_functions_on(&mut self, rows: &[(Vec<u8>, Vec<Value>)]) -> SqlResult<()> {
-        if let Some(changes) = self.changed_by_functions()
-            && (rows.iter())
-                .any(|(key, _)| changes.contains_key(&[&self.db_prefix, &key[..]].concat()))
-        {
-            return Err(modified_by_function());
+    pub(super) fn end_functions_on(
+        &mut self,
+        table: &TableSchema,
+        rows: &[(Vec<u8>, Vec<Value>)],
+    ) -> SqlResult<()> {
+        if let Some(changes) = self.changed_by_functions() {
+            let is_changed =
+                |key: &[u8]| changes.contains_key(&[&self.db_prefix[..], key].concat());
+            if is_changed(&table.catalog_key()) {
+                return Err(table_changed_by_function());
+            }
+            if rows.iter().any(|(key, _)| is_changed(key)) {
+                return Err(modified_by_function());
+            }
         }
         self.end_functions(Ok(()))
     }
@@ -2147,6 +2200,10 @@ impl Session {
                     .take_while(|(key, _)| key.starts_with(&prefix))
                     .any(|(_, value)| !is_gone || value.is_none())
             };
+            // It has used the tables as they were.
+            if effects.catalog.iter().any(|key| changed_in(key, false)) {
+                return Err(table_changed_by_function());
+            }
             let mut is_related = is_written
                 || effects.unique.iter().any(|p| changed_in(p, false))
                 || effects.parents.iter().any(|p| changed_in(p, true));
@@ -2198,6 +2255,15 @@ fn select_expr(expr: Expr) -> Query {
         offset: None,
         locking: None,
         id: QueryId::default(),
+    }
+}
+
+fn table_changed_by_function() -> SqlError {
+    SqlError::Pg {
+        code: "55006",
+        message: "a function cannot change a table that is being used by the statement that calls \
+                  it"
+        .into(),
     }
 }
 

@@ -3492,7 +3492,7 @@ impl Session {
         ctes: &CteMap,
     ) -> SqlResult<QueryResult> {
         // The new rows may not collide with those of a function in `VALUES`.
-        self.end_functions(Ok(()))?;
+        self.end_functions_on(schema, &[])?;
         let defaults_only = matches!(ins.source, InsertSource::DefaultValues);
         let mut given = target_cols.iter().enumerate();
         // `OVERRIDING USER VALUE` makes the values of identity columns count as left out.
@@ -3651,7 +3651,7 @@ impl Session {
             for (ri, raw) in input_rows.iter_mut().enumerate() {
                 *raw = fill(self, ri, std::mem::take(raw))?;
             }
-            self.end_functions(Ok(()))?;
+            self.end_functions_on(schema, &[])?;
         }
 
         let base = self.base_view()?;
@@ -4204,7 +4204,7 @@ impl Session {
                 .into_iter(),
             false => Vec::new().into_iter(),
         };
-        self.end_functions_on(&rows)?;
+        self.end_functions_on(&schema, &rows)?;
 
         let base = self.base_view()?;
         let mut ov = OverlayView::new(&base);
@@ -4312,7 +4312,7 @@ impl Session {
             params,
             ctes,
         )?;
-        self.end_functions_on(&targets.rows)?;
+        self.end_functions_on(&schema, &targets.rows)?;
 
         let base = self.base_view()?;
         let mut ov = OverlayView::new(&base);
