@@ -424,6 +424,12 @@ pub fn decode_wal_op(src: &[u8]) -> Result<WalOp> {
             )));
         }
     };
+    if pos < src.len() {
+        return Err(StoreError::Serialization(format!(
+            "{} unknown bytes after a WalOp",
+            src.len() - pos
+        )));
+    }
     Ok(op)
 }
 
@@ -698,33 +704,46 @@ impl<'a> WalReader<'a> {
     }
 
     /// The next record, also if the checkpoint already includes it. `None` at the end of the log.
+    ///
+    /// A complete record that this version cannot read comes from a newer one. That is an error,
+    /// as the log would otherwise be cut off there, unless the checkpoint includes it.
     pub fn next_record(&mut self) -> Result<Option<WalRecord>> {
-        let Some(hdr) = self.peek(WAL_HEADER_SIZE)? else {
-            return Ok(None);
-        };
-        if hdr[0..4] != WAL_MAGIC {
-            return Ok(None);
+        loop {
+            let Some(hdr) = self.peek(WAL_HEADER_SIZE)? else {
+                return Ok(None);
+            };
+            if hdr[0..4] != WAL_MAGIC {
+                return Ok(None);
+            }
+            let hdr16: [u8; 16] = hdr[0..16].try_into().unwrap();
+            let payload_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+            let lsn = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+            let stored_csum = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+            if !self.is_next(lsn) {
+                return Ok(None);
+            }
+            let Some(record) = self.peek(WAL_HEADER_SIZE + payload_len)? else {
+                return Ok(None);
+            };
+            let payload = &record[WAL_HEADER_SIZE..];
+            if checksum64_prefix16(&hdr16, payload) != stored_csum {
+                return Ok(None);
+            }
+            let op = decode_wal_op(payload);
+            let offset = self.end;
+            self.end += (WAL_HEADER_SIZE + payload_len) as u64;
+            self.last_lsn = Some(lsn);
+            match op {
+                Ok(op) => return Ok(Some(WalRecord { lsn, op })),
+                Err(_) if lsn <= self.checkpoint_lsn => {}
+                Err(e) => {
+                    return Err(StoreError::CorruptWal {
+                        offset,
+                        reason: format!("cannot read record {lsn}, maybe of a newer version: {e}"),
+                    });
+                }
+            }
         }
-        let hdr16: [u8; 16] = hdr[0..16].try_into().unwrap();
-        let payload_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-        let lsn = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-        let stored_csum = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-        if !self.is_next(lsn) {
-            return Ok(None);
-        }
-        let Some(record) = self.peek(WAL_HEADER_SIZE + payload_len)? else {
-            return Ok(None);
-        };
-        let payload = &record[WAL_HEADER_SIZE..];
-        if checksum64_prefix16(&hdr16, payload) != stored_csum {
-            return Ok(None);
-        }
-        let Ok(op) = decode_wal_op(payload) else {
-            return Ok(None);
-        };
-        self.end += (WAL_HEADER_SIZE + payload_len) as u64;
-        self.last_lsn = Some(lsn);
-        Ok(Some(WalRecord { lsn, op }))
     }
 
     fn is_next(&self, lsn: u64) -> bool {
