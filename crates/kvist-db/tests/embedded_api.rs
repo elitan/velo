@@ -338,7 +338,10 @@ fn a_statement_timeout_stops_a_slow_query_and_keeps_the_session() {
     let started = Instant::now();
     for sql in [
         "SELECT count(*) FROM generate_series(1, 3000) a, generate_series(1, 100000) b",
-        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n FROM r WHERE n = 1) SELECT count(*) FROM r",
+        // Every step takes a while, so that the limit on the number of steps is far away.
+        "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n FROM r
+         WHERE (SELECT count(*) FROM generate_series(1, 100000) g WHERE g > r.n) > 0)
+         SELECT count(*) FROM r",
     ] {
         assert_eq!(code(session.execute_sql(sql)), "57014", "{sql}");
     }
