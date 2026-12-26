@@ -63,7 +63,7 @@ fn env_port(key: &str) -> Option<u16> {
 }
 
 /// Runtime configuration for the Kvist control plane & embedded PostgreSQL-wire proxy.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct KvistRuntimeConfig {
     /// Local IP address the PostgreSQL wire proxy binds to (`KVIST_PROXY_HOST`, default `127.0.0.1`).
     pub proxy_host: String,
@@ -108,6 +108,24 @@ pub struct KvistRuntimeConfig {
     pub s3_access_key_id: Option<String>,
     /// Optional S3/R2 secret access key for off-site backups (`KVIST_S3_SECRET_ACCESS_KEY` / `S3_SECRET_ACCESS_KEY` / `AWS_SECRET_ACCESS_KEY`).
     pub s3_secret_access_key: Option<String>,
+}
+
+// Written by hand to keep secrets out of logs.
+impl std::fmt::Debug for KvistRuntimeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KvistRuntimeConfig")
+            .field("proxy_host", &self.proxy_host)
+            .field("proxy_port", &self.proxy_port)
+            .field("proxy_public_host", &self.proxy_public_host)
+            .field("proxy_public_port", &self.proxy_public_port)
+            .field("proxy_require_tls", &self.proxy_require_tls)
+            .field("auth_required", &self.auth_required)
+            .field("db_auth_disabled", &self.db_auth_disabled)
+            .field("allow_open_api", &self.allow_open_api)
+            .field("allow_signup", &self.allow_signup)
+            .field("public_metrics", &self.public_metrics)
+            .finish_non_exhaustive()
+    }
 }
 
 impl KvistRuntimeConfig {

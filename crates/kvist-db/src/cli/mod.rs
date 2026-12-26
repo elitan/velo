@@ -42,7 +42,7 @@ impl std::fmt::Debug for Target {
             Self::Local { data_dir } => f.debug_tuple("Local").field(data_dir).finish(),
             Self::Remote { url, project, .. } => f
                 .debug_struct("Remote")
-                .field("url", url)
+                .field("url", &without_secrets(url))
                 .field("project", project)
                 .finish_non_exhaustive(),
         }
@@ -62,8 +62,35 @@ impl Target {
     }
 }
 
+/// A URL for an error message. People mix up the address of the server with a connection string or a
+/// key, so only the parts are shown that can not be a secret.
+fn without_secrets(url: &str) -> String {
+    let parts = url.split_once("://");
+    let Some((scheme, rest)) = parts.filter(|(s, _)| s.bytes().all(|b| b.is_ascii_alphabetic()))
+    else {
+        return "***".into();
+    };
+    // A password may contain any character, also those that end a password in a proper URL.
+    let (user, rest) = match rest.rsplit_once('@') {
+        Some((user, _)) if user.contains(['?', '#']) => return format!("{scheme}://***"),
+        Some((_, rest)) => ("***@", rest),
+        None => ("", rest),
+    };
+    let (rest, cut) = match rest.find(['?', '#']) {
+        Some(end) => (&rest[..end], "..."),
+        None => (rest, ""),
+    };
+    // `user:password` without a host looks like a host with a strange port.
+    let host = rest.split('/').next().unwrap_or_default();
+    let port = host.rsplit(']').next().and_then(|h| h.split_once(':'));
+    if port.is_some_and(|(_, port)| port.parse::<u16>().is_err()) {
+        return format!("{scheme}://***");
+    }
+    format!("{scheme}://{user}{rest}{cut}")
+}
+
 /// A branch as printed by `--json` and returned by the MCP tools.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Branch {
     pub name: String,
@@ -78,6 +105,20 @@ pub struct Branch {
     pub protected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+}
+
+// Written by hand to keep the password out of logs.
+impl std::fmt::Debug for Branch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Branch")
+            .field("name", &self.name)
+            .field("id", &self.id)
+            .field("parent", &self.parent)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("protected", &self.protected)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

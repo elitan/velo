@@ -660,9 +660,10 @@ async fn run_query(
     ApiJson(body): ApiJson<RestQuery>,
 ) -> RestResult {
     let (project, branch) = path.load(&state, &caller, ApiKeyRole::Read).await?;
+    let allowed = caller.require_role(ApiKeyRole::Write);
+    let read_only = body.read_only || allowed.is_err();
     if is_mutating_sql(&body.sql) {
-        let allowed = caller.require_role(ApiKeyRole::Write);
-        if body.read_only || allowed.is_err() {
+        if read_only {
             // Tell about a syntax error as such.
             kvist_db::check_syntax(&body.sql)?;
         }
@@ -680,7 +681,7 @@ async fn run_query(
         confirm_protected_write: Some(body.confirm_protected_write),
         as_of_commit: body.as_of_commit,
     };
-    let out = run_sql_inner(&state, input, &caller.actor).await?;
+    let out = run_sql_inner(&state, input, &caller.actor, read_only).await?;
     Ok(Json(out).into_response())
 }
 

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use kvist_core::KvistError;
 use kvist_db::{
     execute_sql_at_commit, get_table_rows, is_mutating_sql, list_databases, list_schemas,
     list_tables, redact_sql,
@@ -90,13 +91,16 @@ pub async fn rows(ctx: Ctx<AppState>, input: ExplorerRowsInput) -> RpcResult<Exp
 
 pub async fn run_sql(ctx: Ctx<AppState>, input: RunSqlInput) -> RpcResult<RunSqlOutput> {
     let actor = require_auth(&ctx).await?;
-    run_sql_inner(&ctx.state, input, &actor).await
+    run_sql_inner(&ctx.state, input, &actor, false).await
 }
 
+/// With `read_only`, SQL that looks like a read must not change anything through a view either. The
+/// caller has refused all other SQL. The same goes for a protected branch without a confirmation.
 pub async fn run_sql_inner(
     state: &AppState,
     input: RunSqlInput,
     actor: &str,
+    read_only: bool,
 ) -> RpcResult<RunSqlOutput> {
     let sql = input.sql.trim();
     ensure!(!sql.is_empty(), "SQL query cannot be empty");
@@ -112,13 +116,17 @@ pub async fn run_sql_inner(
     .ok_or_else(|| RpcError::not_found("branch not found"))?;
 
     let mutating = is_mutating_sql(sql);
-    if branch.protected && mutating && input.confirm_protected_write != Some(true) {
-        // SQL that can't be read counts as a write, but agreeing to it would not help.
-        kvist_db::check_syntax(sql).map_err(map_kvist_err)?;
-        return Err(RpcError::forbidden(format!(
+    let needs_confirmation = || {
+        RpcError::forbidden(format!(
             "Branch '{}' is protected. Confirm protected write before running mutating SQL.",
             branch.slug
-        )));
+        ))
+    };
+    let unconfirmed = branch.protected && input.confirm_protected_write != Some(true);
+    if unconfirmed && mutating {
+        // SQL that can't be read counts as a write, but agreeing to it would not help.
+        kvist_db::check_syntax(sql).map_err(map_kvist_err)?;
+        return Err(needs_confirmation());
     }
 
     let ep = ensure_branch_running(state, input.branch_id)
@@ -132,10 +140,14 @@ pub async fn run_sql_inner(
         ep.password.as_deref(),
         sql,
         input.as_of_commit,
+        read_only || unconfirmed,
         Duration::from_secs(30),
     )
     .await
-    .map_err(map_kvist_err)?;
+    .map_err(|e| match e {
+        KvistError::ReadOnly(_) if unconfirmed && !read_only => needs_confirmation(),
+        e => map_kvist_err(e),
+    })?;
     if !result.command.starts_with("SELECT")
         && !result.command.starts_with("SHOW")
         && !result.command.starts_with("EXPLAIN")

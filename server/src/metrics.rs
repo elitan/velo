@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::AppState;
 use crate::db::{Branch, Project};
-use crate::security::authenticate_token;
+use crate::security::{authenticate_token, bearer_token};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -28,9 +28,7 @@ async fn authorize_metrics(state: &AppState, headers: &HeaderMap) -> bool {
     }
 
     if let Some(auth) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())
-        && let Some(token) = auth
-            .strip_prefix("Bearer ")
-            .or_else(|| auth.strip_prefix("bearer "))
+        && let Some(token) = bearer_token(auth)
     {
         if let Some(ref expected) = state.config.metrics_token
             && constant_time_eq(token.as_bytes(), expected.as_bytes())

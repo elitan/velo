@@ -4,7 +4,7 @@
 //! of a local server, and whatever is protected on a remote one) can be read and copied, but not
 //! changed or deleted.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -16,6 +16,10 @@ use super::{Backend, Branch, parse_ttl};
 const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_ROWS: usize = 100;
 const MAX_ROWS: usize = 1000;
+/// Longest message, in bytes.
+const MAX_MESSAGE: usize = 16 << 20;
+/// Most messages in one batch.
+const MAX_BATCH: usize = 1000;
 
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
@@ -248,13 +252,17 @@ impl McpServer {
     }
 
     /// Answer messages until the input ends.
-    pub fn serve(&self, input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
-        for line in input.split(b'\n') {
-            let line = line?;
+    pub fn serve(&self, mut input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+        let mut line = Vec::new();
+        while let Some(whole) = read_message(&mut input, &mut line)? {
             if line.trim_ascii().is_empty() {
                 continue;
             }
-            if let Some(answer) = self.handle(&line) {
+            let answer = match whole {
+                true => self.handle(&line),
+                false => Some(refuse(format!("longer than {MAX_MESSAGE} bytes"))),
+            };
+            if let Some(answer) = answer {
                 // Serialized JSON has no line breaks, which would end the message.
                 writeln!(output, "{answer}")?;
                 output.flush()?;
@@ -266,6 +274,9 @@ impl McpServer {
     /// Handle one line: a message or a batch of them. Notifications have no answer.
     pub fn handle(&self, line: &[u8]) -> Option<Value> {
         match serde_json::from_slice(line) {
+            Ok(Value::Array(batch)) if batch.len() > MAX_BATCH => {
+                Some(refuse(format!("more than {MAX_BATCH} messages in a batch")))
+            }
             Ok(Value::Array(batch)) if !batch.is_empty() => {
                 let answers: Vec<Value> =
                     batch.into_iter().filter_map(|m| self.message(m)).collect();
@@ -457,6 +468,27 @@ impl McpServer {
             _ => Err(format!("unknown tool: {tool}")),
         }
     }
+}
+
+/// Read the next line into `line`. Returns whether it is all of it, or `None` when the input ended.
+/// The rest of a line that is too long is thrown away.
+fn read_message(input: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<Option<bool>> {
+    line.clear();
+    let limit = MAX_MESSAGE as u64 + 1;
+    if input.by_ref().take(limit).read_until(b'\n', line)? == 0 {
+        return Ok(None);
+    }
+    if line.ends_with(b"\n") || line.len() <= MAX_MESSAGE {
+        return Ok(Some(true));
+    }
+    input.skip_until(b'\n')?;
+    Ok(Some(false))
+}
+
+/// The answer to a message that was not looked at, so its id is not known.
+fn refuse(why: String) -> Value {
+    let error = RpcError::new(INVALID_REQUEST, format!("invalid request: {why}"));
+    answer(Value::Null, Err(error))
 }
 
 fn answer(id: Value, result: Result<Value, RpcError>) -> Value {

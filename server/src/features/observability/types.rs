@@ -131,7 +131,7 @@ pub struct ListRolesOutput {
     pub roles: Vec<RoleInfo>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[derive(Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateRoleInput {
     pub branch_id: Uuid,
@@ -147,7 +147,19 @@ pub struct CreateRoleInput {
     pub can_create_db: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+// Written by hand to keep secrets out of logs.
+impl std::fmt::Debug for CreateRoleInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateRoleInput")
+            .field("branch_id", &self.branch_id)
+            .field("name", &self.name)
+            .field("superuser", &self.superuser)
+            .field("can_create_db", &self.can_create_db)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateRoleOutput {
     pub name: String,
@@ -156,7 +168,16 @@ pub struct CreateRoleOutput {
     pub connection_uri: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+// Written by hand to keep secrets out of logs.
+impl std::fmt::Debug for CreateRoleOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateRoleOutput")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ResetRolePasswordInput {
     pub branch_id: Uuid,
@@ -164,6 +185,16 @@ pub struct ResetRolePasswordInput {
     #[serde(default)]
     #[ts(optional)]
     pub password: Option<String>,
+}
+
+// Written by hand to keep secrets out of logs.
+impl std::fmt::Debug for ResetRolePasswordInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResetRolePasswordInput")
+            .field("branch_id", &self.branch_id)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
