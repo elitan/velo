@@ -22,7 +22,7 @@ ci *args:
     @just test-sdk
 
 # The CI workflow runs the parts of `just ci` as parallel jobs: `ci-checks`, `ci-tests storage`,
-# `ci-tests rest` and `test-sdk`.
+# `ci-tests rest` and `test-sdk`. What you add to `ci` must also be in one of them.
 
 # `just ci` without the Rust tests (it does run doc tests) and `test-sdk`.
 ci-checks:

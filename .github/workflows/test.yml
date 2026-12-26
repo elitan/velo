@@ -42,8 +42,9 @@ jobs:
         with:
           bun-version: "1.5.0"
 
+      # Only `sdk` saves these, because only it installs all of them.
       - name: Cache Bun packages
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-1.5.0-${{ hashFiles('web/bun.lock', 'packages/bun.lock') }}
@@ -110,7 +111,7 @@ jobs:
 
       - name: Cache Bun packages
         if: matrix.part == 'rest'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.bun/install/cache
           key: ${{ runner.os }}-${{ runner.arch }}-bun-1.5.0-${{ hashFiles('web/bun.lock', 'packages/bun.lock') }}
