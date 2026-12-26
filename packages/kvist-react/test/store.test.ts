@@ -187,4 +187,125 @@ describe("@kvist/react store unit tests", () => {
     client.close();
     await expect(p2).rejects.toThrow("KvistLiveClient closed");
   });
+
+  describe("reconnecting", () => {
+    const subKey = makeSubKey("q", null);
+    const batch = (data: string, more: object = {}) => ({
+      type: "batch",
+      branch: "main",
+      commitId: 5,
+      timestampMs: 0,
+      pinnedCommit: null,
+      patches: [{ subKey, queryName: "q", status: "ok", data }],
+      ...more,
+    });
+    const setup = () => {
+      MockWebSocket.instances.length = 0;
+      const client = new KvistLiveClient({
+        url: "ws://mock",
+        WebSocketImpl: MockWebSocket as unknown as WebSocketConstructorLike,
+      });
+      client.subscribeQuery("q", null, () => {});
+      const first = MockWebSocket.instances[0]!;
+      first.openNow();
+      /** Drops the connection and waits for the next one, which is not open yet. */
+      const drop = async () => {
+        const count = MockWebSocket.instances.length;
+        MockWebSocket.instances.at(-1)!.close();
+        while (MockWebSocket.instances.length === count) await Bun.sleep(10);
+        return MockWebSocket.instances.at(-1)!;
+      };
+      const views = (ws: MockWebSocket) => ws.sent.filter((m) => String(m.type).startsWith("set_"));
+      return { client, first, drop, views };
+    };
+
+    it("ignores a socket that was replaced", () => {
+      const { client, first } = setup();
+      // A real socket reports `onclose` later, as in a <StrictMode> double mount.
+      first.close = () => {};
+      client.close();
+      client.open();
+      const second = MockWebSocket.instances[1]!;
+      second.openNow();
+      second.receive(batch("pinned", { commitId: 3, pinnedCommit: 3 }));
+
+      first.receive(batch("late"));
+      first.onclose?.({});
+      expect(client.getQuerySnapshot("q", null)).toMatchObject({ data: "pinned", pinnedCommit: 3 });
+      expect(client.getDevState().connectionState).toBe("open");
+      client.setTimeTravel(null);
+      expect(second.sent.at(-1)).toEqual({ type: "set_time_travel", commitId: null });
+      client.close();
+    });
+
+    it("closes a socket that opens after it was replaced", () => {
+      MockWebSocket.instances.length = 0;
+      const client = new KvistLiveClient({
+        url: "ws://mock",
+        WebSocketImpl: MockWebSocket as unknown as WebSocketConstructorLike,
+      });
+      const first = MockWebSocket.instances[0]!;
+      let closes = 0;
+      first.close = () => void (closes += 1);
+      client.close();
+      client.open();
+      first.openNow();
+      expect(closes).toBe(2);
+      expect(client.getDevState().connectionState).toBe("connecting");
+      client.close();
+    });
+
+    it("asks again for a view that the server had not shown yet", async () => {
+      const { client, first, drop, views } = setup();
+      first.receive(batch("pinned", { commitId: 3, pinnedCommit: 3 }));
+      client.setTimeTravel(null);
+      const second = await drop();
+      client.setBranch("side");
+      client.setTimeTravel(4);
+      second.openNow();
+      expect(views(second)).toEqual([
+        { type: "set_branch", branch: "side" },
+        { type: "set_time_travel", commitId: 4 },
+      ]);
+      client.setTimeTravel(null);
+      client.setBranch("main");
+      const third = await drop();
+      third.openNow();
+      expect(views(third)).toEqual([]);
+      client.close();
+    });
+
+    it("keeps the view it shows if the server refused another one", async () => {
+      const { client, first, drop, views } = setup();
+      first.receive(batch("pinned", { commitId: 3, pinnedCommit: 3 }));
+      client.setTimeTravel(999);
+      first.receive({ type: "error", message: "commit not found" });
+      const second = await drop();
+      second.openNow();
+      expect(views(second)).toEqual([{ type: "set_time_travel", commitId: 3 }]);
+      client.close();
+    });
+  });
+
+  it("forgets commits of the old branch if only the DevTools state reports the switch", () => {
+    MockWebSocket.instances.length = 0;
+    const client = new KvistLiveClient({
+      url: "ws://mock",
+      WebSocketImpl: MockWebSocket as unknown as WebSocketConstructorLike,
+    });
+    const ws = MockWebSocket.instances.at(-1)!;
+    ws.openNow();
+    ws.receive({ type: "batch", branch: "main", commitId: 100, timestampMs: 0, pinnedCommit: null, patches: [] });
+    // The page has no queries, so the server sends no batch for the new branch.
+    ws.receive({ type: "dev_state", branch: "side", pinnedCommit: null, headCommit: 8, commits: [], branches: [] });
+
+    client.subscribeQuery("counter", null, () => {});
+    const patch = { subKey: makeSubKey("counter", null), queryName: "counter", status: "ok", data: 1 };
+    ws.receive({ type: "batch", branch: "side", commitId: 8, timestampMs: 0, pinnedCommit: null, patches: [patch] });
+    const opt = client.beginOptimistic((s) => s.update<number>("counter", null, (n) => n + 1));
+    opt.resolveAtCommit(9);
+    // Commit 9 of this branch has not arrived, so the old value must not flash up.
+    expect(client.getQuerySnapshot<number>("counter", null).data).toBe(2);
+    client.close();
+  });
 });
