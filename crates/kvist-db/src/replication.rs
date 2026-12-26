@@ -165,9 +165,12 @@ async fn handle_replica_conn(
     let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, &mut stream);
     let known_count = tokio::time::timeout(REQUEST_TIMEOUT, reader.read_u32()).await??;
     let mut known: HashMap<PageId, [u8; 32]> = HashMap::new();
+    let mut digest = Sha256::new();
+    digest.update(known_count.to_be_bytes());
     let mut entry_buf = [0u8; 40];
     for _ in 0..known_count {
         tokio::time::timeout(REQUEST_TIMEOUT, reader.read_exact(&mut entry_buf)).await??;
+        digest.update(entry_buf);
         let pid = u64::from_be_bytes(entry_buf[0..8].try_into().unwrap());
         if pid < next_page_id {
             known.insert(pid, entry_buf[8..40].try_into().unwrap());
@@ -229,11 +232,10 @@ async fn handle_replica_conn(
         .map_err(|_| std::io::Error::other("replication producer aborted"))??;
 
     // Response format: [4B magic "KREP"] [8B gen] [8B total_pages] [4B delta_count]
-    //                  { [8B pid] [4096B page] }* [32B mac of all of this]
+    //                  { [8B pid] [4096B page] }* [32B mac of the request and all of this]
     // Enforce per-write timeouts so a stalled replica drops `page_rx`, unblocks the producer,
     // and releases `CheckpointReader`'s GC read lock promptly.
     let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, &mut stream);
-    let mut digest = Sha256::new();
     let header = [
         REPL_MAGIC.as_slice(),
         &generation.to_be_bytes(),
@@ -336,6 +338,8 @@ fn invalid(what: impl Into<String>) -> std::io::Error {
 
 /// Read-Replica client: pulls ONLY changed 4KB CoW pages from a `ReplicationPrimary` over TCP
 /// and atomically refreshes its local `KvistStore` with zero WAL replay!
+///
+/// The primary has to confirm what it sent, which older versions do not do: upgrade it first.
 pub struct ReplicationReplica {
     primary_addr: SocketAddr,
     local_dir: PathBuf,
@@ -399,17 +403,16 @@ impl ReplicationReplica {
         let mut stream = tokio::io::BufStream::with_capacity(64 * 1024, 64 * 1024, stream);
         let count =
             u32::try_from(known.len()).map_err(|_| invalid("the data file is too large"))?;
+        let mut digest = Sha256::new();
+        digest.update(count.to_be_bytes());
         tokio::time::timeout(limit, stream.write_u32(count)).await??;
         for (pid, hash) in known {
-            tokio::time::timeout(limit, async {
-                stream.write_u64(*pid).await?;
-                stream.write_all(hash).await
-            })
-            .await??;
+            let entry = [&pid.to_be_bytes()[..], hash].concat();
+            digest.update(&entry);
+            tokio::time::timeout(limit, stream.write_all(&entry)).await??;
         }
         tokio::time::timeout(limit, stream.flush()).await??;
 
-        let mut digest = Sha256::new();
         let mut header = [0u8; 24];
         let prepare = limit.saturating_mul(PREPARE_FACTOR);
         tokio::time::timeout(prepare, stream.read_exact(&mut header)).await??;
@@ -445,7 +448,12 @@ impl ReplicationReplica {
             staged.write_page(pid, page.try_into().unwrap())?;
         }
         let mut mac = [0u8; 32];
-        tokio::time::timeout(limit, stream.read_exact(&mut mac)).await??;
+        tokio::time::timeout(limit, stream.read_exact(&mut mac))
+            .await?
+            .map_err(|e| {
+                let why = "the primary did not confirm the pages; if it runs an older version, upgrade it first";
+                std::io::Error::new(e.kind(), format!("{why} ({e})"))
+            })?;
         if !mac_matches(
             &mac,
             &stream_mac(&self.secret, &server_nonce, &client_nonce, digest),
@@ -466,13 +474,6 @@ impl ReplicationReplica {
     ///
     /// If this fails, or its future is dropped, the replica stays as it was.
     pub async fn sync_once(&mut self) -> std::io::Result<ReplicaSyncReport> {
-        fs::create_dir_all(&self.local_dir)?;
-        // Acquire exclusive directory ownership BEFORE reading the data file so no other
-        // writer or replica can replace it between advertising hashes and the final rename.
-        let dir_lock =
-            DirLock::acquire(&self.local_dir).map_err(|e| std::io::Error::other(e.to_string()))?;
-        crate::tiering::remove_stale_tmp_files(&self.local_dir)?;
-
         let data_path = self.local_dir.join("kvist.data");
         let wal_path = self.local_dir.join("kvist.wal");
         let wal_bak = self.local_dir.join("kvist.wal.sync_bak");
@@ -480,15 +481,23 @@ impl ReplicationReplica {
         // Copy the existing `kvist.data` BEFORE opening the replication stream so
         // copying a large local file never stalls the primary's response write timeout.
         let (mut staged, known) = tokio::task::spawn_blocking({
-            let data_path = data_path.clone();
-            move || StagedFile::copy_of(&data_path, dir_lock)
+            let (local_dir, data_path) = (self.local_dir.clone(), data_path.clone());
+            move || {
+                fs::create_dir_all(&local_dir)?;
+                // Acquire exclusive directory ownership BEFORE reading the data file so no other
+                // writer or replica can replace it between advertising hashes and the final rename.
+                let dir_lock = DirLock::acquire(&local_dir)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                crate::tiering::remove_stale_tmp_files(&local_dir)?;
+                StagedFile::copy_of(&data_path, dir_lock)
+            }
         })
         .await
         .map_err(std::io::Error::other)??;
         let report = self.receive(&mut staged, &known).await?;
 
         // Never replace a working replica with something that cannot be opened.
-        let staged_io = OsFileIo::open_read_only(&staged.path);
+        let staged_io = OsFileIo::open(&staged.path);
         let opened = staged_io.and_then(|io| {
             let (wal, clock) = (Arc::new(SimIo::new()), Arc::new(SystemClock));
             KvistStore::open_with_io(Arc::new(io), wal, clock, StoreConfig::default())

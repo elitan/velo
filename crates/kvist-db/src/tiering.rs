@@ -54,6 +54,8 @@ impl TierError {
                     | ConnectionRefused
                     | ConnectionReset
                     | ConnectionAborted
+                    | HostUnreachable
+                    | NetworkUnreachable
                     | BrokenPipe
                     | UnexpectedEof
             ),
@@ -652,7 +654,11 @@ pub fn cold_recover_from_object_store(
             return Err(e);
         }
     };
-    if data_path.exists() && has_wal_records {
+    // The target can be the cache of a lazily opened database. Its metadata lists the pages that
+    // are not there yet, and only `TieredStorageIo` may write to it: a page that is missing in the
+    // list gets fetched again, over the newer one.
+    let meta_path = data_path.with_extension("meta");
+    if data_path.exists() && has_wal_records && !meta_path.exists() {
         let existing_data: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&data_path)?);
         let existing_wal: Arc<dyn StorageIo> = Arc::new(OsFileIo::open(&wal_path)?);
         match KvistStore::open_with_io(
@@ -681,15 +687,14 @@ pub fn cold_recover_from_object_store(
         }
     }
 
-    // Park any existing WAL aside before swapping `kvist.data`:
-    // - If `rename(staged_path, data_path)` fails, we restore the original WAL intact.
-    // - If we crash after `rename`, `KvistStore::open` will never replay `kvist.wal.recover_bak`.
-    let wal_bak = target_dir.join("kvist.wal.recover_bak");
-    let parked_wal = match fs::rename(&wal_path, &wal_bak) {
+    // First of all, park the metadata. Without it, nobody opens what is left of a cache after a
+    // crash, and takes it for the whole database.
+    let meta_bak = target_dir.join("kvist.meta.recover_bak");
+    let parked_meta = match fs::rename(&meta_path, &meta_bak) {
         Ok(()) => {
             if let Err(e) = sync_parent_dir(&data_path) {
                 let _ = fs::remove_file(&staged_path);
-                let _ = fs::rename(&wal_bak, &wal_path);
+                let _ = fs::rename(&meta_bak, &meta_path);
                 return Err(e.into());
             }
             true
@@ -700,26 +705,41 @@ pub fn cold_recover_from_object_store(
             return Err(e.into());
         }
     };
-
-    // The target can be the cache of a lazily opened database. Its metadata lists the pages that
-    // are not there yet, which would then be fetched over newer ones of the recovered database.
-    let meta_path = data_path.with_extension("meta");
-    let meta_bak = target_dir.join("kvist.meta.recover_bak");
-    let parked_meta = fs::rename(&meta_path, &meta_bak);
-    let swapped = match &parked_meta {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.kind().into()),
-        _ => sync_parent_dir(&data_path).and_then(|()| fs::rename(&staged_path, &data_path)),
-    };
-
-    if let Err(e) = swapped {
-        let _ = fs::remove_file(&staged_path);
-        if parked_meta.is_ok() {
+    let unpark_meta = || {
+        if parked_meta {
             let _ = fs::rename(&meta_bak, &meta_path);
         }
+    };
+
+    // Park any existing WAL aside before swapping `kvist.data`:
+    // - If `rename(staged_path, data_path)` fails, we restore the original WAL intact.
+    // - If we crash after `rename`, `KvistStore::open` will never replay `kvist.wal.recover_bak`.
+    let wal_bak = target_dir.join("kvist.wal.recover_bak");
+    let parked_wal = match fs::rename(&wal_path, &wal_bak) {
+        Ok(()) => {
+            if let Err(e) = sync_parent_dir(&data_path) {
+                let _ = fs::remove_file(&staged_path);
+                let _ = fs::rename(&wal_bak, &wal_path);
+                unpark_meta();
+                return Err(e.into());
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = fs::remove_file(&staged_path);
+            unpark_meta();
+            return Err(e.into());
+        }
+    };
+
+    if let Err(e) = fs::rename(&staged_path, &data_path) {
+        let _ = fs::remove_file(&staged_path);
         if parked_wal {
             let _ = fs::rename(&wal_bak, &wal_path);
-            let _ = sync_parent_dir(&data_path);
         }
+        unpark_meta();
+        let _ = sync_parent_dir(&data_path);
         return Err(e.into());
     }
     sync_parent_dir(&data_path)?;
@@ -759,7 +779,7 @@ struct TieredLocalMeta {
 }
 
 const PAGE_LOCK_STRIPES: usize = 64;
-const MAX_UNFINISHED_PUSHES: usize = 16;
+const MAX_UNFINISHED_PUSHES: usize = 1000;
 
 /// Bottomless lazy on-demand 4KB page-faulting `StorageIo`!
 ///
@@ -968,10 +988,13 @@ impl TieredStorageIo {
     /// so all of its pages are in the cache.
     fn begin_push(&self, generation: u64, manifest_sha256: &str) -> kvist_store::Result<()> {
         {
+            let push = (generation, manifest_sha256.to_string());
             let mut pushes = self.unfinished_pushes.lock().unwrap();
-            let forget = (pushes.len() + 1).saturating_sub(MAX_UNFINISHED_PUSHES);
-            pushes.drain(..forget);
-            pushes.push((generation, manifest_sha256.to_string()));
+            if !pushes.contains(&push) {
+                let forget = (pushes.len() + 1).saturating_sub(MAX_UNFINISHED_PUSHES);
+                pushes.drain(..forget);
+                pushes.push(push);
+            }
         }
         self.sync()
     }
@@ -1103,6 +1126,19 @@ impl StorageIo for TieredStorageIo {
             .into_iter()
             .map(|s| self.page_locks[s].lock().unwrap())
             .collect();
+
+        // Opening a store writes its superblock again. That is not a change, and a cache that was
+        // only read has to stay clean: otherwise it could never move on to a newer manifest.
+        if !self.local_dirty.load(Ordering::Acquire) {
+            let is_local = {
+                let mat = self.materialized.read().unwrap();
+                (first_page..=last_page).all(|pid| mat.contains(&pid))
+            };
+            let mut old = vec![0; buf.len()];
+            if is_local && self.local.read_at(offset, &mut old)? == buf.len() && old == buf {
+                return self.local.write_at(offset, buf);
+            }
+        }
 
         self.local.write_at(offset, buf)?;
         {

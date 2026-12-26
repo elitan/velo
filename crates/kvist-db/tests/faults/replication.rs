@@ -172,10 +172,12 @@ async fn replicas_converge_over_a_bad_line() {
 
         let (mut good, mut bad) = (0, 0);
         for round in 0..30 {
+            // Even the shortest answer with a change is longer than 2000 bytes.
+            let end = [2_000, 300_000][usize::from(rng.random_bool(0.5))];
             *line.lock().unwrap() = match rng.random_range(0..3) {
                 0 => Line::Good,
-                1 => Line::Cut(rng.random_range(0..300_000)),
-                _ => Line::Flip(rng.random_range(0..300_000)),
+                1 => Line::Cut(rng.random_range(0..end)),
+                _ => Line::Flip(rng.random_range(0..end)),
             };
             let replica = &mut replicas[round % 2];
             if rng.random_bool(0.2) {

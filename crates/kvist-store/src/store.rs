@@ -2456,6 +2456,9 @@ impl KvistStore {
     pub fn wait_durable(&self) -> Result<()> {
         // A writer holds this until its commit is in the log.
         drop(self.shared.write_state.lock());
+        if !self.shared.config.sync_wal_on_commit {
+            self.shared.wal_io.sync()?;
+        }
         let res = self.shared.flusher.wait_for_all();
         res.map_err(|e| StoreError::Io(std::io::Error::other(e)))
     }

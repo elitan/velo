@@ -412,6 +412,66 @@ fn a_push_without_an_answer_may_have_worked() {
     assert_eq!(count(&lazy), 402);
 }
 
+/// The recovery used to write the log of the cache to pages that then were fetched again.
+#[test]
+fn a_recovery_that_fails_leaves_the_cache_as_it_was() {
+    let dir = TempDir::new().unwrap();
+    let (store, bucket) = pushed(&dir);
+    // Leave free pages behind, which are in the backup but which the cache does not fetch.
+    sql(
+        &store,
+        "UPDATE t SET v = v || 'y'; DELETE FROM t WHERE id <= 200",
+    );
+    store.set_history_retention(Some(Duration::ZERO));
+    store.vacuum().unwrap();
+    push_to_object_store(&store, "db", &*bucket).unwrap();
+    let cache = dir.path().join("lazy");
+    let (lazy, io) = open_lazy_from_object_store("db", dynamic(&bucket), &cache).unwrap();
+    let before = count(&lazy);
+    sql(&lazy, "INSERT INTO t VALUES (1001, 'local')");
+    drop((lazy, io));
+    // The log cannot be moved out of the way.
+    let blocker = cache.join("kvist.wal.recover_bak/x");
+    std::fs::create_dir_all(&blocker).unwrap();
+    assert!(cold_recover_from_object_store("db", &*bucket, &cache).is_err());
+    let (lazy, _io) = open_lazy_from_object_store("db", dynamic(&bucket), &cache).unwrap();
+    assert_eq!(count(&lazy), before + 1);
+}
+
+/// Opening a store writes to it, which used to count as a local change of the cache.
+#[test]
+fn a_cache_that_was_only_read_follows_the_backups() {
+    let dir = TempDir::new().unwrap();
+    let (store, bucket) = pushed(&dir);
+    let cache = dir.path().join("lazy");
+    for rows in 400..404 {
+        for _ in 0..2 {
+            let (lazy, _io) = open_lazy_from_object_store("db", dynamic(&bucket), &cache).unwrap();
+            assert_eq!(count(&lazy), rows);
+        }
+        sql(&store, &format!("INSERT INTO t VALUES ({}, 'x')", rows + 1));
+        push_to_object_store(&store, "db", &*bucket).unwrap();
+    }
+}
+
+#[test]
+fn a_branch_ref_that_does_not_fit_the_manifest_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (store, bucket) = pushed(&dir);
+    let (_, bref) = kvist_db::push_branch_delta(&store, "db", "main", &*bucket).unwrap();
+    let key = "db/refs/branches/main.json";
+    // Older versions did not store the key of the manifest.
+    let mut old = serde_json::to_value(&bref).unwrap();
+    old.as_object_mut().unwrap().remove("manifest_key");
+    let old = serde_json::to_vec(&old).unwrap();
+    bucket.put_object(key, &old).unwrap();
+    pull_branch_delta("db", "main", dynamic(&bucket), &dir.path().join("fits")).unwrap();
+    sql(&store, "INSERT INTO t VALUES (401, 'x')");
+    push_to_object_store(&store, "db", &*bucket).unwrap();
+    let pulled = pull_branch_delta("db", "main", dynamic(&bucket), &dir.path().join("newer"));
+    assert!(matches!(pulled, Err(TierError::Manifest(_))));
+}
+
 /// The metadata of the cache stayed behind. It said that most pages had to be fetched, which then
 /// replaced those that had changed since the recovery.
 #[test]
