@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE audit_logs SET action = $1, detail = $2 WHERE id = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "e0ed06622febc3178dd2bc13bf280e8d1d4dcb2b69a791665d003c6b0a6eda9d"
+}

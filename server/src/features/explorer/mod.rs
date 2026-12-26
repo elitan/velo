@@ -3,7 +3,7 @@
 mod procedures;
 pub mod types;
 
-pub use procedures::run_sql_inner;
+pub use procedures::{SQL_PROTECTED, run_sql_inner};
 
 use northstack::{Cron, Jobs, Rpc};
 

@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use server::controller::ControlPlaneLifecycleController;
 use server::ops::reconcile_on_startup;
-use server::security::seed_admin_from_env;
+use server::security::{redact_old_audit_logs, seed_admin_from_env};
 use server::{AppState, KvistRuntimeConfig};
 
 #[tokio::main]
@@ -46,6 +46,7 @@ async fn main() -> anyhow::Result<()> {
             async move {
                 // Optional headless initial admin bootstrap from KVIST_ADMIN_EMAIL + KVIST_ADMIN_PASSWORD
                 seed_admin_from_env(&pool).await?;
+                redact_old_audit_logs(&pool).await?;
 
                 let data_dir = PathBuf::from(
                     std::env::var("KVIST_DATA_DIR").unwrap_or_else(|_| "data/kvist".into()),
@@ -57,6 +58,7 @@ async fn main() -> anyhow::Result<()> {
                 let kdb = Arc::new(
                     KvistDbManager::new(&data_dir)?
                         .with_auth_enabled(!runtime_cfg.db_auth_disabled)
+                        .with_slow_query_threshold(runtime_cfg.slow_query_threshold())
                         .with_commit_hook(move |project_id, branch, cid| {
                             rt_hook.invalidate("explorer");
                             rt_hook.publish(

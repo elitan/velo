@@ -18,6 +18,8 @@ const SSL_REQUEST_CODE: u32 = 80877103;
 const GSS_REQUEST_CODE: u32 = 80877104;
 const CANCEL_REQUEST_CODE: u32 = 80877102;
 const PROTOCOL_V3_0: u32 = 196608;
+/// Startup parameter that tells the branch backend who the proxy connects for.
+const CLIENT_ADDR_PARAM: &str = "kvist.client_addr";
 const MAX_STARTUP_LEN: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +215,8 @@ fn parse_v3_startup(payload: &[u8]) -> Result<ParsedStartup> {
             }
             user = v.clone();
             rewritten_params.push((k, v));
+        } else if k == CLIENT_ADDR_PARAM {
+            // Only the proxy itself says where a client comes from.
         } else {
             if k == "database" {
                 database = v.clone();
@@ -268,6 +272,18 @@ fn extract_route_from_options(options: &str) -> (Option<String>, String) {
     }
 
     (extracted, kept.join(" "))
+}
+
+/// Adds the client's address to a startup packet, for the backend's list of sessions.
+pub(crate) fn startup_with_client_addr(packet: &[u8], addr: &std::net::SocketAddr) -> Vec<u8> {
+    let mut out = packet[..packet.len() - 1].to_vec();
+    for part in [CLIENT_ADDR_PARAM, &addr.to_string(), ""] {
+        out.extend_from_slice(part.as_bytes());
+        out.push(0);
+    }
+    let len = (out.len() as u32).to_be_bytes();
+    out[..4].copy_from_slice(&len);
+    out
 }
 
 pub fn encode_v3_startup(params: &[(String, String)]) -> Vec<u8> {
@@ -660,6 +676,22 @@ mod tests {
         assert_eq!(parsed.user, "postgres");
         let text = String::from_utf8_lossy(&parsed.rewritten_bytes);
         assert!(!text.contains("@feat-auth"));
+    }
+
+    #[test]
+    fn only_the_proxy_sets_the_client_address() {
+        let raw = encode_v3_startup(&[
+            ("user".into(), "postgres".into()),
+            (CLIENT_ADDR_PARAM.into(), "6.6.6.6:6".into()),
+        ]);
+        let parsed = parse_v3_startup(&raw[8..]).unwrap();
+        let addr = "10.0.0.7:4321".parse().unwrap();
+        let packet = startup_with_client_addr(&parsed.rewritten_bytes, &addr);
+        let want = encode_v3_startup(&[
+            ("user".into(), "postgres".into()),
+            (CLIENT_ADDR_PARAM.into(), "10.0.0.7:4321".into()),
+        ]);
+        assert_eq!(packet, want);
     }
 
     #[test]

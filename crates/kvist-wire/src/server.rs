@@ -17,8 +17,8 @@ use kvist_sql::catalog::{
 };
 use kvist_sql::types::{check_int_range, decode_row_into_mask, decode_row_single};
 use kvist_sql::{
-    ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate, QueryResult, Session, SqlError,
-    SqlResult, TableSchema, Value, list_tables, parse_one,
+    ColumnInfo, CompiledFor, DataType, Interrupt, PkUpdate, QueryResult, SESSION_TERMINATED,
+    Session, SqlError, SqlResult, TableSchema, Value, list_tables, parse_one,
 };
 use kvist_store::{CommitEvent, KvistStore, LOCK_POLL};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -32,6 +32,8 @@ use crate::auth::{
     write_auth_sasl_final,
 };
 use crate::codec::*;
+use crate::fingerprint::COPY_FAILED;
+use crate::telemetry::{Affected, BranchTelemetry, TrackedQuery, Tracker};
 
 const SSL_REQUEST_CODE: u32 = 80877103;
 const GSS_REQUEST_CODE: u32 = 80877104;
@@ -351,6 +353,7 @@ pub struct PgWireServer {
     max_connections: usize,
     hub: NotifyHub,
     session_epoch: Option<watch::Receiver<u64>>,
+    telemetry: Option<Arc<BranchTelemetry>>,
 }
 
 /// Same as PostgreSQL's default `authentication_timeout`.
@@ -393,6 +396,7 @@ impl PgWireServer {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             hub,
             session_epoch: None,
+            telemetry: None,
         }
     }
 
@@ -406,6 +410,7 @@ impl PgWireServer {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             hub,
             session_epoch: None,
+            telemetry: None,
         }
     }
 
@@ -450,6 +455,12 @@ impl PgWireServer {
     /// active sessions authenticated under an older epoch are terminated with SQLSTATE `57P01`.
     pub fn with_session_epoch(mut self, epoch: watch::Receiver<u64>) -> Self {
         self.session_epoch = Some(epoch);
+        self
+    }
+
+    /// Report sessions and queries to `telemetry`.
+    pub fn with_telemetry(mut self, telemetry: Arc<BranchTelemetry>) -> Self {
+        self.telemetry = Some(telemetry);
         self
     }
 
@@ -500,12 +511,14 @@ impl PgWireServer {
                     let hub = self.hub.clone();
                     let shutdown_rx = shutdown.clone();
                     let epoch_rx = self.session_epoch.clone();
+                    let telemetry = self.telemetry.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
                         let login = log_in(stream, resolver, auth, tls, epoch_rx.clone());
                         let res = match tokio::time::timeout(login_timeout, login).await {
                             Ok(Ok(Some(client))) => {
-                                handle_connection(client, hub, shutdown_rx, epoch_rx).await
+                                handle_connection(client, hub, shutdown_rx, epoch_rx, telemetry)
+                                    .await
                             }
                             Ok(Ok(None)) => Ok(()),
                             Ok(Err(e)) => Err(e),
@@ -650,38 +663,40 @@ impl FastPlan {
         }
     }
 
-    /// Writes the result to `out`, or returns `false` if this takes `Session::execute_stmt`.
+    /// Writes the result to `out`, or returns `None` if this takes `Session::execute_stmt`.
     async fn run(
         &self,
         session: &mut Session,
         portal: &Portal,
         out: &mut BytesMut,
-    ) -> SqlResult<bool> {
+    ) -> SqlResult<Option<Affected>> {
         if !session.allows_fast_path() || !self.scope().matches(session) {
-            return Ok(false);
+            return Ok(None);
         }
         let written = match self {
             Self::PkSelect(plan) => return plan.run(session, portal, out),
             Self::PkUpdate(plan) => (plan.run(session, Some(portal)).await?).map(|n| ("UPDATE", n)),
             Self::KeylessInsert(plan) => plan.run(session, portal)?.map(|n| ("INSERT 0", n)),
         };
-        if let Some((tag, n)) = written {
-            write_command_complete(out, &format!("{tag} {n}"));
-        }
-        Ok(written.is_some())
+        Ok(written.map(|(tag, n)| complete(out, &format!("{tag} {n}"))))
     }
 }
 
 impl PkSelectPlan {
-    fn run(&self, session: &mut Session, portal: &Portal, out: &mut BytesMut) -> SqlResult<bool> {
+    fn run(
+        &self,
+        session: &mut Session,
+        portal: &Portal,
+        out: &mut BytesMut,
+    ) -> SqlResult<Option<Affected>> {
         let Some(pk) = self.pk.get(Some(portal)) else {
-            return Ok(false);
+            return Ok(None);
         };
         let key = encode_row_key_i64_stack(self.table_id, pk);
         let ver = self.scope.catalog_ver;
         let found = if let [col] = self.proj_cols[..] {
             let Some(row) = session.fast_read(&key, ver, |raw| decode_row_single(raw, col))? else {
-                return Ok(false);
+                return Ok(None);
             };
             row.map(|val| {
                 let fmt = *portal.result_formats.first().unwrap_or(&0);
@@ -690,23 +705,23 @@ impl PkSelectPlan {
             })
         } else {
             let Some(row) = session.fast_read(&key, ver, |raw| self.decode(raw))? else {
-                return Ok(false);
+                return Ok(None);
             };
             row.map(|row| {
                 write_data_row(out, &row?, &self.col_infos, &portal.result_formats);
                 Ok(())
             })
         };
-        let tag = match found {
-            Some(Ok(())) => "SELECT 1",
-            None => "SELECT 0",
+        let (tag, rows) = match found {
+            Some(Ok(())) => ("SELECT 1", 1),
+            None => ("SELECT 0", 0),
             Some(Err(e)) => {
                 session.fail_transaction();
                 return Err(e);
             }
         };
         write_command_complete(out, tag);
-        Ok(true)
+        Ok(Some(Affected::returned(rows)))
     }
 
     fn decode(&self, raw: &[u8]) -> SqlResult<Vec<Value>> {
@@ -989,6 +1004,7 @@ fn write_description(out: &mut BytesMut, cols: &[ColumnInfo], formats: &[i16]) {
 
 struct PreparedStmt {
     stmt: Statement,
+    tracked: Option<TrackedQuery>,
     param_oids: Vec<i32>,
     fast_plan: Option<FastPlan>,
     describe: Option<DescribeCache>,
@@ -1419,6 +1435,8 @@ struct Client {
     read_buf: BytesMut,
     session: Session,
     user: String,
+    /// Where the client connects from, for the list of sessions.
+    addr: Option<String>,
     login_epoch: Option<u64>,
 }
 
@@ -1430,16 +1448,22 @@ async fn log_in(
     tls: Option<TlsAcceptor>,
     mut epoch_rx: Option<watch::Receiver<u64>>,
 ) -> std::io::Result<Option<Client>> {
+    let peer = tcp.peer_addr().ok();
     let Some(Startup {
         mut stream,
         database,
         user,
         route: route_token,
         settings,
+        proxied_for,
     }) = read_startup(tcp, tls).await?
     else {
         return Ok(None);
     };
+    // Only the proxy on this machine may speak for someone else.
+    let addr = proxied_for
+        .filter(|_| peer.is_some_and(|p| p.ip().is_loopback()))
+        .or_else(|| peer.map(|p| p.to_string()));
 
     let mut out = BytesMut::with_capacity(4096);
     let mut read_buf = BytesMut::with_capacity(16 * 1024);
@@ -1583,8 +1607,14 @@ async fn log_in(
         read_buf,
         session,
         user,
+        addr,
         login_epoch,
     }))
+}
+
+fn complete(out: &mut BytesMut, tag: &str) -> Affected {
+    write_command_complete(out, tag);
+    Affected::from_tag(tag)
 }
 
 /// Run one statement of a simple query and write its result as text.
@@ -1593,18 +1623,16 @@ async fn run_simple(
     listener: &mut Listener,
     stmt: &Statement,
     out: &mut BytesMut,
-) -> SqlResult<()> {
+) -> SqlResult<Affected> {
     if let Some(tag) = listener.execute(session, stmt)? {
-        write_command_complete(out, tag);
-        return Ok(());
+        return Ok(complete(out, tag));
     }
     if let Statement::Update(upd) = stmt
         && session.allows_fast_path()
         && let Some(plan) = compile_pk_update(session, upd)
         && let Some(n) = plan.run(session, None).await?
     {
-        write_command_complete(out, &format!("UPDATE {n}"));
-        return Ok(());
+        return Ok(complete(out, &format!("UPDATE {n}")));
     }
     let qr = match run_statement(session, stmt, &[]).await {
         Ok(qr) => qr,
@@ -1623,7 +1651,7 @@ async fn run_simple(
         write_row_description(out, &qr.columns, &[0]);
     }
     write_result(out, &qr, &qr.columns, &[0])?;
-    Ok(())
+    Ok(Affected::from_tag(&qr.command_tag))
 }
 
 fn sync_listener_tx_stmt(listener: &mut Listener, session: &Session, stmt: &Statement, tag: &str) {
@@ -1652,7 +1680,7 @@ async fn run_portal(
     portal: &mut Portal,
     max_rows: usize,
     out: &mut BytesMut,
-) -> SqlResult<()> {
+) -> SqlResult<Affected> {
     match &mut portal.state {
         PortalState::Done { command_tag } => {
             if !command_tag.is_empty() {
@@ -1660,7 +1688,7 @@ async fn run_portal(
             } else {
                 write_empty_query(out);
             }
-            return Ok(());
+            return Ok(Affected::default());
         }
         PortalState::Suspended {
             cols,
@@ -1685,7 +1713,7 @@ async fn run_portal(
                 write_command_complete(out, &tag);
                 portal.state = PortalState::Done { command_tag: tag };
             }
-            return Ok(());
+            return Ok(Affected::default());
         }
         PortalState::Pending => {}
     }
@@ -1693,19 +1721,19 @@ async fn run_portal(
     let ps = Arc::clone(&portal.ps);
     if max_rows == 0
         && let Some(plan) = &ps.fast_plan
-        && plan.run(session, portal, out).await?
+        && let Some(done) = plan.run(session, portal, out).await?
     {
         portal.state = PortalState::Done {
             command_tag: String::new(),
         };
-        return Ok(());
+        return Ok(done);
     }
     if let Some(tag) = listener.execute(session, &ps.stmt)? {
-        write_command_complete(out, tag);
+        let done = complete(out, tag);
         portal.state = PortalState::Done {
             command_tag: tag.to_string(),
         };
-        return Ok(());
+        return Ok(done);
     }
     let formats = portal.result_formats.clone();
     let params = portal.params();
@@ -1726,6 +1754,7 @@ async fn run_portal(
     let described = (formats.contains(&1))
         .then(|| describe_statement_columns(session, &ps.stmt))
         .filter(|d| d.len() == qr.columns.len());
+    let done = Affected::from_tag(&qr.command_tag);
     let cols = described.unwrap_or_else(|| qr.columns.clone());
 
     if max_rows > 0 && qr.rows.len() > max_rows {
@@ -1745,7 +1774,7 @@ async fn run_portal(
             command_tag: qr.command_tag,
         };
     }
-    Ok(())
+    Ok(done)
 }
 
 fn write_result(
@@ -1766,16 +1795,37 @@ fn write_result(
 }
 
 enum CopyOutcome {
-    Done(SqlResult<()>),
+    Done(SqlResult<Affected>),
     Disconnected,
     Revoked(&'static str),
 }
 
+/// How often a `COPY` that waits for its client looks if it was cancelled.
+const COPY_CHECK_EVERY: Duration = Duration::from_millis(100);
+
+/// Sends `out` to the client. `false` if an admin ended the session before all of it was sent:
+/// a client that does not read would otherwise keep the session, and its locks, for ever.
+async fn send(
+    stream: &mut WireStream,
+    out: &mut BytesMut,
+    tracker: &Tracker,
+) -> std::io::Result<bool> {
+    tokio::select! {
+        biased;
+        res = stream.write_all(out) => res?,
+        () = tracker.terminated() => return Ok(false),
+    }
+    out.clear();
+    Ok(true)
+}
+
 /// `COPY ... FROM STDIN`. Streams complete lines in bounded chunks inside an implicit or active
 /// transaction so large inputs cannot OOM the server while preserving full atomicity.
+#[allow(clippy::too_many_arguments)]
 async fn copy_in(
     (stream, read_buf, read_pos): (&mut WireStream, &mut BytesMut, &mut usize),
     session: &mut Session,
+    tracker: &Tracker,
     stmt: &Statement,
     out: &mut BytesMut,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -1802,16 +1852,22 @@ async fn copy_in(
                 message: format!("relation \"{table}\" does not exist"),
             })
         });
-    let ncols = match found {
-        Ok(t) => columns.as_ref().map_or(t.columns.len(), Vec::len),
+    let ready = found.and_then(|t| {
+        let ncols = columns.as_ref().map_or(t.columns.len(), Vec::len);
+        Ok((ncols, session.wait_for_client()?))
+    });
+    // Kept to the end, so that no cancel gets lost between the upload and the insert.
+    let (ncols, upload) = match ready {
+        Ok(ready) => ready,
         Err(e) => {
             session.fail_transaction();
             return Ok(CopyOutcome::Done(Err(e)));
         }
     };
     write_copy_in_response(out, ncols);
-    stream.write_all(out).await?;
-    out.clear();
+    if !send(stream, out, tracker).await? {
+        return Ok(CopyOutcome::Revoked(SESSION_TERMINATED));
+    }
 
     let started_implicit = session.tx_status_byte() == b'I';
     if started_implicit
@@ -1865,10 +1921,11 @@ async fn copy_in(
         Ok(())
     };
 
+    let mut look = tokio::time::interval(COPY_CHECK_EVERY);
     loop {
         let frame = tokio::select! {
             biased;
-            reason = wait_session_revoked(shutdown_rx, epoch_rx, login_epoch) => {
+            reason = wait_session_ended(tracker, shutdown_rx, epoch_rx, login_epoch) => {
                 if started_implicit {
                     let _ = session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
                 } else {
@@ -1880,6 +1937,20 @@ async fn copy_in(
                     reason
                 };
                 return Ok(CopyOutcome::Revoked(effective));
+            }
+            _ = look.tick() => {
+                // The client learns about it now, and what it still sends is ignored.
+                if let Err(e) = upload.check() {
+                    drop(upload);
+                    if started_implicit {
+                        let _ =
+                            session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
+                    } else {
+                        session.fail_transaction();
+                    }
+                    return Ok(CopyOutcome::Done(Err(e)));
+                }
+                continue;
             }
             res = next_pg_frame(stream, read_buf, read_pos) => res?,
         };
@@ -1944,7 +2015,7 @@ async fn copy_in(
                 let (msg, _) = read_cstr_ref(&read_buf[start..end], 0);
                 copy_err = Some(SqlError::Pg {
                     code: "57014",
-                    message: format!("COPY from stdin failed: {msg}"),
+                    message: format!("{COPY_FAILED}: {msg}"),
                 });
                 break;
             }
@@ -1968,6 +2039,8 @@ async fn copy_in(
     {
         copy_err = Some(e);
     }
+    let copy_err = copy_err.or_else(|| upload.check().err());
+    drop(upload);
 
     if let Some(e) = copy_err {
         if started_implicit {
@@ -1991,8 +2064,8 @@ async fn copy_in(
         let _ = session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
         return Ok(CopyOutcome::Done(Err(e)));
     }
-    write_command_complete(out, &format!("COPY {total_copied}"));
-    Ok(CopyOutcome::Done(Ok(())))
+    let done = complete(out, &format!("COPY {total_copied}"));
+    Ok(CopyOutcome::Done(Ok(done)))
 }
 
 fn session_revocation_reason(
@@ -2019,6 +2092,9 @@ fn current_revocation_reason(
 ) -> Option<&'static str> {
     if !session.is_branch_current() {
         return Some(BRANCH_DELETED);
+    }
+    if session.is_terminated() {
+        return Some(SESSION_TERMINATED);
     }
     session_revocation_reason(shutdown_rx, epoch_rx, login_epoch)
 }
@@ -2059,6 +2135,20 @@ async fn wait_session_revoked(
     }
 }
 
+/// Like `wait_session_revoked`, and also returns once an admin has terminated the session.
+async fn wait_session_ended(
+    tracker: &Tracker,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    epoch_rx: &mut Option<watch::Receiver<u64>>,
+    login_epoch: Option<u64>,
+) -> &'static str {
+    tokio::select! {
+        biased;
+        reason = wait_session_revoked(shutdown_rx, epoch_rx, login_epoch) => reason,
+        () = tracker.terminated() => SESSION_TERMINATED,
+    }
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -2072,12 +2162,14 @@ async fn handle_connection(
     hub: NotifyHub,
     mut shutdown_rx: watch::Receiver<bool>,
     mut epoch_rx: Option<watch::Receiver<u64>>,
+    telemetry: Option<Arc<BranchTelemetry>>,
 ) -> std::io::Result<()> {
     let Client {
         mut stream,
         mut read_buf,
         mut session,
         user,
+        addr,
         login_epoch,
     } = client;
     let mut out = BytesMut::with_capacity(4096);
@@ -2095,6 +2187,7 @@ async fn handle_connection(
     write_parameter_status(&mut out, "kvist.branch", session.branch());
     let cancel_key = CancelKey::register(&session);
     let pid = cancel_key.0;
+    let tracker = Tracker::new(telemetry, &session, pid, &user, addr);
     write_backend_key_data(&mut out, pid, cancel_key.1);
     write_ready_for_query(&mut out, b'I');
     stream.write_all(&out).await?;
@@ -2137,7 +2230,7 @@ async fn handle_connection(
         let (msg_type, body_start, body_end) = if let Some(notify_rx) = &mut listener.rx {
             tokio::select! {
                 biased;
-                reason = wait_session_revoked(&mut shutdown_rx, &mut epoch_rx, login_epoch) => {
+                reason = wait_session_ended(&tracker, &mut shutdown_rx, &mut epoch_rx, login_epoch) => {
                     let effective = if !session.is_branch_current() {
                         BRANCH_DELETED
                     } else {
@@ -2234,7 +2327,7 @@ async fn handle_connection(
         } else {
             tokio::select! {
                 biased;
-                reason = wait_session_revoked(&mut shutdown_rx, &mut epoch_rx, login_epoch) => {
+                reason = wait_session_ended(&tracker, &mut shutdown_rx, &mut epoch_rx, login_epoch) => {
                     let effective = if !session.is_branch_current() {
                         BRANCH_DELETED
                     } else {
@@ -2288,6 +2381,7 @@ async fn handle_connection(
                         let _ =
                             session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
                         listener.rollback();
+                        tracker.transaction_ended(false);
                     } else {
                         session.fail_transaction();
                     }
@@ -2298,9 +2392,15 @@ async fn handle_connection(
                     Ok(stmts) => stmts,
                     Err(e) => {
                         session.fail_transaction();
+                        tracker.parse_failed(sql, &e);
                         write_error_response(&mut out, e.sqlstate(), &e.to_string());
                         vec![]
                     }
+                };
+                let queries = if stmts.is_empty() {
+                    vec![]
+                } else {
+                    tracker.queries(sql, stmts.len())
                 };
                 // PostgreSQL runs a multi-statement Simple Query message inside an implicit
                 // transaction block per segment (re-evaluated after explicit COMMIT/ROLLBACK).
@@ -2320,6 +2420,9 @@ async fn handle_connection(
                         let _ = stream.write_all(&out).await;
                         return Ok(());
                     }
+                    // Statements don't need a `;` between them. Then they share one text.
+                    let query = queries.get(stmt_idx).or(queries.first());
+                    let running = tracker.begin(query, &session);
                     if !q_implicit_tx && session.tx_status_byte() == b'I' {
                         let remaining_non_empty = stmts[stmt_idx..]
                             .iter()
@@ -2363,6 +2466,7 @@ async fn handle_connection(
                         match copy_in(
                             frames,
                             &mut session,
+                            &tracker,
                             stmt,
                             &mut out,
                             &mut shutdown_rx,
@@ -2383,6 +2487,7 @@ async fn handle_connection(
                     } else {
                         run_simple(&mut session, &mut listener, stmt, &mut out).await
                     };
+                    tracker.end(running, query, &session, stmt, &res);
                     if matches!(
                         stmt,
                         Statement::Commit | Statement::Rollback { to_savepoint: None }
@@ -2397,6 +2502,7 @@ async fn handle_connection(
                             let _ = session
                                 .execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
                             listener.rollback();
+                            tracker.transaction_ended(false);
                             q_implicit_tx = false;
                         }
                         break;
@@ -2418,6 +2524,7 @@ async fn handle_connection(
                 if !q_failed && q_implicit_tx {
                     match commit(&mut session).await {
                         Ok(tag) => {
+                            tracker.transaction_ended(tag == "COMMIT");
                             if tag == "COMMIT" && session.is_branch_current() {
                                 listener.commit(session.branch());
                             } else {
@@ -2425,6 +2532,7 @@ async fn handle_connection(
                             }
                         }
                         Err(e) => {
+                            tracker.transaction_ended(false);
                             let _ = session
                                 .execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
                             listener.rollback();
@@ -2432,9 +2540,11 @@ async fn handle_connection(
                         }
                     }
                 }
+                tracker.ready(&session);
                 write_ready_for_query(&mut out, session.tx_status_byte());
-                stream.write_all(&out).await?;
-                out.clear();
+                if !send(&mut stream, &mut out, &tracker).await? {
+                    break;
+                }
             }
 
             // Extended Query: Parse ('P')
@@ -2466,6 +2576,7 @@ async fn handle_connection(
                         let ps = Arc::new(PreparedStmt {
                             fast_plan: FastPlan::compile(&session, &stmt),
                             describe: DescribeCache::new(&session, &stmt),
+                            tracked: tracker.query(&sql),
                             stmt,
                             param_oids: oids,
                         });
@@ -2475,6 +2586,7 @@ async fn handle_connection(
                         write_parse_complete(&mut out);
                     }
                     Err(e) => {
+                        tracker.parse_failed(&sql, &e);
                         write_error_response(&mut out, e.sqlstate(), &e.to_string());
                         skip_until_sync = true;
                     }
@@ -2716,6 +2828,7 @@ async fn handle_connection(
                         write_bind_complete(&mut out);
                     }
                     Err(e) => {
+                        tracker.bind_failed(ps.tracked.as_ref(), &e);
                         write_error_response(&mut out, e.sqlstate(), &e.to_string());
                         skip_until_sync = true;
                     }
@@ -2791,6 +2904,12 @@ async fn handle_connection(
                 };
 
                 let ps = Arc::clone(&portal.ps);
+                // Fetching more rows of a portal is not another call of its query.
+                let running = if matches!(portal.state, PortalState::Pending) {
+                    tracker.begin(ps.tracked.as_ref(), &session)
+                } else {
+                    None
+                };
                 // For pipelined Extended Queries (not immediately followed by Sync 'S') or
                 // mutating queries requesting binary output (where post-Execute binary encoding
                 // could fail), open an implicit transaction until Sync ('S'). Plain single
@@ -2854,6 +2973,7 @@ async fn handle_connection(
                     match copy_in(
                         frames,
                         &mut session,
+                        &tracker,
                         &ps.stmt,
                         &mut out,
                         &mut shutdown_rx,
@@ -2874,6 +2994,7 @@ async fn handle_connection(
                 } else {
                     run_portal(&mut session, &mut listener, portal, max_rows, &mut out).await
                 };
+                tracker.end(running, ps.tracked.as_ref(), &session, &ps.stmt, &res);
                 if matches!(
                     &ps.stmt,
                     Statement::Commit | Statement::Rollback { to_savepoint: None }
@@ -2920,9 +3041,13 @@ async fn handle_connection(
 
             // Flush ('H')
             b'H' => {
-                stream.write_all(&out).await?;
-                out.clear();
+                if !send(&mut stream, &mut out, &tracker).await? {
+                    break;
+                }
             }
+
+            // The rest of a `COPY` that failed.
+            b'd' | b'c' | b'f' => {}
 
             // Sync ('S')
             b'S' => {
@@ -2932,9 +3057,11 @@ async fn handle_connection(
                         let _ =
                             session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
                         listener.rollback();
+                        tracker.transaction_ended(false);
                     } else {
                         match commit(&mut session).await {
                             Ok(tag) => {
+                                tracker.transaction_ended(tag == "COMMIT");
                                 if tag == "COMMIT" && session.is_branch_current() {
                                     listener.commit(session.branch());
                                 } else {
@@ -2942,6 +3069,7 @@ async fn handle_connection(
                                 }
                             }
                             Err(e) => {
+                                tracker.transaction_ended(false);
                                 let _ = session
                                     .execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
                                 listener.rollback();
@@ -2954,9 +3082,11 @@ async fn handle_connection(
                 } else if had_error {
                     session.fail_transaction();
                 }
+                tracker.ready(&session);
                 write_ready_for_query(&mut out, session.tx_status_byte());
-                stream.write_all(&out).await?;
-                out.clear();
+                if !send(&mut stream, &mut out, &tracker).await? {
+                    break;
+                }
             }
 
             other => {
@@ -2966,9 +3096,11 @@ async fn handle_connection(
                     "0A000",
                     &format!("unsupported frontend message '{}'", other as char),
                 );
+                tracker.ready(&session);
                 write_ready_for_query(&mut out, session.tx_status_byte());
-                stream.write_all(&out).await?;
-                out.clear();
+                if !send(&mut stream, &mut out, &tracker).await? {
+                    break;
+                }
             }
         }
     }
@@ -2982,10 +3114,15 @@ struct Startup {
     user: String,
     route: Option<String>,
     settings: Vec<(String, String)>,
+    /// Address of the client behind the proxy.
+    proxied_for: Option<String>,
 }
 
 /// Settings a client can choose when it connects.
-const STARTUP_SETTINGS: [&str; 2] = ["statement_timeout", "lock_timeout"];
+const STARTUP_SETTINGS: [&str; 3] = ["statement_timeout", "lock_timeout", "application_name"];
+
+/// Startup parameter in which `kvist-proxy` passes on who it connects for.
+pub const CLIENT_ADDR_PARAM: &str = "kvist.client_addr";
 
 async fn read_startup(
     tcp: TcpStream,
@@ -3047,6 +3184,7 @@ async fn read_startup(
                 let mut database = "postgres".to_string();
                 let mut route: Option<String> = None;
                 let mut settings = Vec::new();
+                let mut proxied_for = None;
 
                 while pos < body.len() && body[pos] != 0 {
                     let (k, p2) = read_cstr(&body, pos);
@@ -3085,6 +3223,7 @@ async fn read_startup(
                                 }
                             }
                         }
+                        CLIENT_ADDR_PARAM => proxied_for = Some(v),
                         k if STARTUP_SETTINGS.contains(&k) => settings.push((k.to_string(), v)),
                         _ => {}
                     }
@@ -3095,6 +3234,7 @@ async fn read_startup(
                     user,
                     route,
                     settings,
+                    proxied_for,
                 }));
             }
             _ => return Ok(None),

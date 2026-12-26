@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::protocol::{
     CancelRequest, HandshakeStep, KeySniffingStream, RouteResolution, encode_pg_error,
-    read_handshake_step, reject_unknown_branch_scram,
+    read_handshake_step, reject_unknown_branch_scram, startup_with_client_addr,
 };
 use crate::router::BranchRouteTable;
 use crate::sni::route_key_from_sni;
@@ -414,6 +414,7 @@ async fn reject_before_startup(
 
 async fn handle_client(mut client: TcpStream, runtime: Arc<SharedProxyRuntime>) -> Result<()> {
     let _ = client.set_nodelay(true);
+    let peer = client.peer_addr().ok();
 
     // Step 1: negotiate optional TLS via PostgreSQL `SSLRequest`
     let first = tokio::time::timeout(Duration::from_secs(10), read_handshake_step(&mut client))
@@ -451,7 +452,7 @@ async fn handle_client(mut client: TcpStream, runtime: Arc<SharedProxyRuntime>) 
                     HandshakeStep::Eof => Ok(()),
                     HandshakeStep::Cancel(cancel) => forward_cancel_request(&runtime, cancel).await,
                     HandshakeStep::Startup(startup) => {
-                        proxy_startup_stream(tls_stream, startup, sni, runtime).await
+                        proxy_startup_stream(tls_stream, peer, startup, sni, runtime).await
                     }
                     HandshakeStep::SslRequested => Err(KvistError::Proxy(
                         "unexpected repeated SSLRequest inside TLS stream".into(),
@@ -472,7 +473,7 @@ async fn handle_client(mut client: TcpStream, runtime: Arc<SharedProxyRuntime>) 
                     HandshakeStep::Eof => Ok(()),
                     HandshakeStep::Cancel(cancel) => forward_cancel_request(&runtime, cancel).await,
                     HandshakeStep::Startup(startup) => {
-                        proxy_startup_stream(client, startup, None, runtime).await
+                        proxy_startup_stream(client, peer, startup, None, runtime).await
                     }
                     HandshakeStep::SslRequested => {
                         Err(KvistError::Proxy("unexpected repeated SSLRequest".into()))
@@ -489,7 +490,7 @@ async fn handle_client(mut client: TcpStream, runtime: Arc<SharedProxyRuntime>) 
                 let _ = client.write_all(&err_pkt).await;
                 return Ok(());
             }
-            proxy_startup_stream(client, startup, None, runtime).await
+            proxy_startup_stream(client, peer, startup, None, runtime).await
         }
     }
 }
@@ -521,6 +522,7 @@ async fn forward_cancel_request(runtime: &SharedProxyRuntime, cancel: CancelRequ
 
 async fn proxy_startup_stream<S>(
     mut client: S,
+    peer: Option<SocketAddr>,
     startup: crate::protocol::ParsedStartup,
     sni: Option<String>,
     runtime: Arc<SharedProxyRuntime>,
@@ -627,8 +629,12 @@ where
     let _ = backend.set_nodelay(true);
 
     // Forward the rewritten v3 StartupMessage cleanly to upstream PostgreSQL.
+    let packet = match &peer {
+        Some(addr) => startup_with_client_addr(&startup.rewritten_bytes, addr),
+        None => startup.rewritten_bytes,
+    };
     backend
-        .write_all(&startup.rewritten_bytes)
+        .write_all(&packet)
         .await
         .map_err(|e| KvistError::Proxy(format!("failed forwarding startup packet: {e}")))?;
 

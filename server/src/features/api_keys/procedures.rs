@@ -10,7 +10,7 @@ use super::types::*;
 use crate::AppState;
 use crate::db::{ApiKey, ApiKeyRole};
 use crate::errors::map_kvist_err;
-use crate::security::{record_audit, require_auth};
+use crate::security::{AuditScope, audit, require_auth};
 
 pub async fn list(ctx: Ctx<AppState>, _input: ()) -> RpcResult<ListApiKeysOutput> {
     require_auth(&ctx).await?;
@@ -85,8 +85,12 @@ pub async fn create(ctx: Ctx<AppState>, input: CreateApiKeyInput) -> RpcResult<C
     .execute(&ctx.state.db)
     .await?;
 
-    record_audit(
-        &ctx.state.db,
+    audit(
+        &ctx.state,
+        AuditScope {
+            project_id: key.project_id,
+            branch_id: None,
+        },
         &actor,
         "api_keys.create",
         &key.name,
@@ -110,23 +114,27 @@ pub async fn create(ctx: Ctx<AppState>, input: CreateApiKeyInput) -> RpcResult<C
 pub async fn revoke(ctx: Ctx<AppState>, input: RevokeApiKeyInput) -> RpcResult<RevokeApiKeyOutput> {
     let actor = require_auth(&ctx).await?;
     let now = Utc::now();
-    let revoked = sqlx::query!(
-        r#"UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL"#,
+    let key = sqlx::query!(
+        r#"UPDATE api_keys SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL
+           RETURNING name AS "name!", key_prefix AS "key_prefix!", project_id AS "project_id: Uuid""#,
         now,
         input.id
     )
-    .execute(&ctx.state.db)
-    .await?
-    .rows_affected()
-        > 0;
+    .fetch_optional(&ctx.state.db)
+    .await?;
+    let revoked = key.is_some();
 
-    if revoked {
-        record_audit(
-            &ctx.state.db,
+    if let Some(key) = key {
+        audit(
+            &ctx.state,
+            AuditScope {
+                project_id: key.project_id,
+                branch_id: None,
+            },
             &actor,
             "api_keys.revoke",
-            &input.id.to_string(),
-            None,
+            &key.name,
+            Some(&key.key_prefix),
         )
         .await;
     }

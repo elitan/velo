@@ -95,7 +95,10 @@ const STRATEGY_LABELS: Record<BranchCloneStrategy, string> = {
   crash_cow: "Crash COW",
 };
 
-/** How an operation was done, as the server names it in events and benchmark steps. */
+/**
+ * How an operation was done, as the server names it in events and benchmark steps.
+ * `event_labels` on the server has the same names, for the search.
+ */
 const METHOD_LABELS: Record<string, string> = {
   tier1_sigstop: "Tier 1",
   tier1_sigcont: "Tier 1",
@@ -147,9 +150,4 @@ export function previewSlug(name: string): string {
 /** `postgres (PostgreSQL) 18.6 (Homebrew)` becomes `18.6`. */
 export function shortPgVersion(raw: string): string {
   return raw.match(/\d+(?:\.\d+)*/)?.[0] ?? raw;
-}
-
-/** Postgres records `CREATE ROLE … PASSWORD '…'` word for word. Never show that part. */
-export function hidePasswords(sql: string): string {
-  return sql.replace(/(\bPASSWORD\s+)E?'(?:[^']|'')*(?:'|$)/gi, "$1'••••••'");
 }

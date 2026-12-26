@@ -1,88 +1,57 @@
-import { api, navigate, type BranchView } from "northstack";
-import { DatabasePicker } from "./database-picker";
+import type { ReactNode } from "react";
+import { navigate, type BranchView } from "northstack";
 import { LogsPanel } from "./logs-panel";
 import { MetricsPanel } from "./metrics-panel";
 import { PanelBoundary, SkeletonRows } from "./panel-boundary";
-import { QUERY_STATS_LIMIT, QueryStatsPanel } from "./query-stats-panel";
+import { QueryStatsPanel } from "./query-stats-panel";
 import { Section } from "./section";
 import { Segmented } from "./segmented";
-import { LiveGate } from "./wake-gate";
+import { SessionsPanel } from "./sessions-panel";
 
 const VIEWS = [
-  { value: "metrics", label: "Live metrics" },
-  { value: "queries", label: "Query performance" },
-  { value: "logs", label: "Logs" },
+  { value: "metrics", label: "Metrics" },
+  { value: "sessions", label: "Sessions" },
+  { value: "queries", label: "Top queries" },
+  { value: "logs", label: "Slow & failed" },
 ] as const;
 type View = (typeof VIEWS)[number]["value"];
 
-function goTo(view: View, database?: string) {
-  const params = new URLSearchParams({ tab: "monitoring", view });
-  if (database) params.set("database", database);
-  navigate(`?${params}`, { replace: true });
-}
-
+/** The server keeps these numbers itself, so nothing here connects to the branch or wakes it. */
 export function MonitoringTab({
   view,
   location,
 }: {
   view: BranchView;
-  location: { view?: string; database?: string };
+  location: { view?: string; sort?: string };
 }) {
   const { id: branchId } = view.branch;
   const current = VIEWS.find((v) => v.value === location.view)?.value ?? "metrics";
-  const database = location.database ?? "postgres";
+  const panels: Record<View, ReactNode> = {
+    metrics: <MetricsPanel view={view} />,
+    sessions: <SessionsPanel view={view} />,
+    queries: <QueryStatsPanel view={view} sort={location.sort} />,
+    logs: <LogsPanel view={view} />,
+  };
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex min-h-9 flex-wrap items-center justify-between gap-2">
-        <Segmented
-          aria-label="Monitoring view"
-          value={current}
-          options={VIEWS}
-          onChange={(next) => goTo(next, location.database)}
-        />
-        {current === "metrics" ? (
-          <DatabasePicker view={view} value={database} onChange={(next) => goTo("metrics", next)} />
-        ) : null}
-      </div>
-
-      {current === "metrics" ? (
-        <LiveGate
-          key={`${branchId}-${database}`}
-          views={[view]}
-          query={[api.observability.metrics, { branchId, database }]}
-          reason="Live metrics are read from a running server. Its logs are readable either way."
-          action="Wake and show metrics"
-        >
-          <PanelBoundary fallback={<PanelSkeleton />} className="rounded-lg border">
-            <MetricsPanel view={view} database={database} />
-          </PanelBoundary>
-        </LiveGate>
-      ) : null}
-
-      {current === "queries" ? (
-        <LiveGate
-          key={branchId}
-          views={[view]}
-          query={[api.observability.queryStats, { branchId, limit: QUERY_STATS_LIMIT }]}
-          reason="Query statistics are read from a running server. Its logs are readable either way."
-          action="Wake and show queries"
-        >
-          <PanelBoundary fallback={<PanelSkeleton />} className="rounded-lg border">
-            <QueryStatsPanel view={view} />
-          </PanelBoundary>
-        </LiveGate>
-      ) : null}
-
-      {current === "logs" ? <LogsPanel key={branchId} branchId={branchId} /> : null}
+      <Segmented
+        aria-label="Monitoring view"
+        value={current}
+        options={VIEWS}
+        onChange={(next: View) => navigate(`?tab=monitoring&view=${next}`, { replace: true })}
+      />
+      <PanelBoundary
+        key={`${branchId}-${current}`}
+        fallback={
+          <Section>
+            <SkeletonRows rows={8} />
+          </Section>
+        }
+        className="rounded-lg border"
+      >
+        {panels[current]}
+      </PanelBoundary>
     </div>
-  );
-}
-
-function PanelSkeleton() {
-  return (
-    <Section>
-      <SkeletonRows rows={8} />
-    </Section>
   );
 }

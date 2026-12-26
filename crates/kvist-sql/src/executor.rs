@@ -17,7 +17,7 @@ use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::{RowEnv, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, apply_parent_changes, check_references};
-use crate::interrupt::{Interrupt, Locker, parse_duration_ms};
+use crate::interrupt::{ClientWait, Interrupt, Locker, parse_duration_ms};
 use crate::interval::{MICROS_PER_DAY, PgInterval};
 use crate::multimodal::{
     HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
@@ -1047,9 +1047,20 @@ impl Session {
         Ok(())
     }
 
+    /// For `COPY ... FROM STDIN`: the statement is running until the result is dropped.
+    pub fn wait_for_client(&self) -> SqlResult<ClientWait> {
+        self.start_interrupt()?;
+        Ok(ClientWait::new(self.interrupt()))
+    }
+
     /// Cancels the running statement from another thread.
     pub fn interrupt(&self) -> Arc<Interrupt> {
         Arc::clone(&self.interrupt)
+    }
+
+    /// Has an admin asked for the end of this session?
+    pub fn is_terminated(&self) -> bool {
+        self.interrupt.is_terminated()
     }
 
     fn locker(&self) -> Locker<'_> {

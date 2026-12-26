@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use kvist_db::{
     execute_sql_at_commit, get_table_rows, is_mutating_sql, list_databases, list_schemas,
-    list_tables,
+    list_tables, redact_sql,
 };
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 
@@ -11,7 +11,10 @@ use crate::AppState;
 use crate::db::Branch;
 use crate::errors::map_kvist_err;
 use crate::ops::ensure_branch_running;
-use crate::security::{record_audit, require_auth};
+use crate::security::{audit, require_auth};
+
+/// Audit log action of a confirmed write to a protected branch.
+pub const SQL_PROTECTED: &str = "explorer.sql_protected";
 
 pub async fn metadata(
     ctx: Ctx<AppState>,
@@ -137,11 +140,12 @@ pub async fn run_sql_inner(
     }
 
     if branch.protected && mutating {
-        let preview: String = sql.chars().take(160).collect();
-        record_audit(
-            &state.db,
+        let preview = redact_sql(sql);
+        audit(
+            state,
+            &branch,
             actor,
-            "explorer.sql_protected",
+            SQL_PROTECTED,
             &branch.slug,
             Some(&preview),
         )

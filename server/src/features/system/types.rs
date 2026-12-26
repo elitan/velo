@@ -1,8 +1,9 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-use crate::db::{AuditLog, BranchEvent};
+use crate::db::BranchEvent;
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -35,13 +36,62 @@ pub struct SetupAdminOutput {
 pub struct ListAuditLogsInput {
     #[serde(default)]
     #[ts(optional)]
+    pub project_id: Option<Uuid>,
+    /// `branches.delete`, or `branches.` for all actions on branches.
+    #[serde(default)]
+    #[ts(optional)]
+    pub action: Option<String>,
+    /// Every word has to be in the actor, action, target or detail.
+    #[serde(default)]
+    #[ts(optional)]
+    pub search: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
     pub limit: Option<i64>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub offset: Option<i64>,
+}
+
+/// Something that a person, an API key or a schedule did.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditLogView {
+    pub id: Uuid,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub detail: Option<String>,
+    pub project_id: Option<Uuid>,
+    /// `null` if the project is gone.
+    pub project_name: Option<String>,
+    pub branch_id: Option<Uuid>,
+    /// `null` if the branch is gone.
+    pub branch_slug: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditActionsInput {
+    #[serde(default)]
+    #[ts(optional)]
+    pub project_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditActionsOutput {
+    /// Actions that are in the log, by name.
+    pub actions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ListAuditLogsOutput {
-    pub logs: Vec<AuditLog>,
+    pub logs: Vec<AuditLogView>,
+    /// Entries that match, on all pages.
+    pub total: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
