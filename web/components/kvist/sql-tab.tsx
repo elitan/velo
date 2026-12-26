@@ -1,6 +1,16 @@
 import { useMemo, useRef, useState, type CSSProperties } from "react";
 import { ChevronDownIcon, HistoryIcon, PlayIcon, RadioIcon } from "lucide-react";
-import { api, RpcClientError, type BranchView, type QueryResult } from "northstack";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  api,
+  call,
+  refresh as refetchPage,
+  RpcClientError,
+  type BranchView,
+  type QueryResult,
+  type RunSqlInput,
+  type RunSqlOutput,
+} from "northstack";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -80,6 +90,7 @@ export function SqlTab({ view }: { view: BranchView }) {
   const { branch } = view;
   const session = sqlSession(branch.id);
   const { ref, height } = useFillViewport<HTMLElement>();
+  const queryClient = useQueryClient();
   const canGoLive = useIsNativeEngine();
   const [sql, setSql] = useState(session.sql ?? PRESETS[0]?.sql ?? "");
   const [database, setDatabase] = useState(session.database);
@@ -88,8 +99,8 @@ export function SqlTab({ view }: { view: BranchView }) {
   // The exact query being followed. Editing the text doesn't change it; running does.
   const [live, setLive] = useState<SqlRequest | null>(null);
   const [updates, setUpdates] = useState(0);
-  const missedCommit = useRef(false);
-  // Read when a query finishes, which can be after live was turned on or off.
+  const inFlight = useRef<Promise<unknown>>(undefined);
+  // Read after waiting for a query, when live may have been turned on or off.
   const liveNow = useRef(live);
   liveNow.current = live;
 
@@ -98,43 +109,46 @@ export function SqlTab({ view }: { view: BranchView }) {
     setOutput(next);
   }
 
-  // Shown from `onSuccess`, before the rest of the page refetches.
-  const run = api.explorer.runSql.useMutation({
-    onSuccess: ({ result }, { sql, database, asOfCommit }) =>
-      show({ request: { sql, database, asOfCommit }, result }),
+  // Not `api.explorer.runSql.useMutation`: that refetches every query on the page
+  // after each run and stays pending until all of them have answered.
+  const run = useMutation<RunSqlOutput, RpcClientError, RunSqlInput>({
+    mutationFn: (input) => call("explorer.runSql", input),
+    onSuccess: ({ result }, { sql, database, asOfCommit }) => {
+      show({ request: { sql, database, asOfCommit }, result });
+      // A write can change anything on the page, and a query wakes a sleeping branch.
+      // A read that calls a writing function is covered by the commit it makes.
+      if (!isReadOnly(sql) || branch.status !== "running") void refetchPage();
+      // Statistics and logs do record reads. They aren't on this tab, so only mark them.
+      else void queryClient.invalidateQueries({ queryKey: ["observability"], refetchType: "none" });
+    },
   });
 
-  function send(request: SqlRequest) {
-    run.mutate(
-      { branchId: branch.id, ...request },
-      {
-        onError: (error) => {
-          // The server refuses to change a protected branch until the user agrees to it.
-          const isRefused = error instanceof RpcClientError && error.code === "FORBIDDEN";
-          show({ request, error: error.message, isRefused });
+  /** Resolves when the query has finished, whether it worked or not. */
+  function send(request: SqlRequest): Promise<unknown> {
+    const done = run
+      .mutateAsync(
+        { branchId: branch.id, ...request },
+        {
+          onError: (error) => {
+            // The server refuses to change a protected branch until the user agrees to it.
+            const isRefused = error instanceof RpcClientError && error.code === "FORBIDDEN";
+            show({ request, error: error.message, isRefused });
+          },
         },
-        onSettled: catchUp,
-      },
-    );
+      )
+      .catch(() => {});
+    inFlight.current = done;
+    return done;
   }
 
-  function refresh(request: SqlRequest) {
+  useCommits({ projectId: branch.projectId, slug: branch.slug }, async () => {
+    if (!liveNow.current) return;
+    // A query that is still running may have read before this commit.
+    await inFlight.current;
+    if (!liveNow.current) return;
     setUpdates((n) => n + 1);
-    send(request);
-  }
-
-  useCommits({ projectId: branch.projectId, slug: branch.slug }, () => {
-    if (!live) return;
-    if (run.isPending) missedCommit.current = true;
-    else refresh(live);
+    await send(liveNow.current);
   });
-
-  /** A commit that landed while the query ran may not be in its answer. */
-  function catchUp() {
-    if (!missedCommit.current) return;
-    missedCommit.current = false;
-    if (liveNow.current) refresh(liveNow.current);
-  }
 
   function edit(next: string) {
     session.sql = next;
@@ -166,7 +180,7 @@ export function SqlTab({ view }: { view: BranchView }) {
       setLive(isReadOnly(text) && commitPin === undefined ? request : null);
       setUpdates(0);
     }
-    send(request);
+    void send(request);
   }
 
   function changeCommit(nextCommit: number | undefined) {
@@ -189,7 +203,7 @@ export function SqlTab({ view }: { view: BranchView }) {
     remember(branch.id, sql);
     setLive(request);
     setUpdates(0);
-    send(request);
+    void send(request);
   }
 
   const isEmpty = sql.trim() === "";

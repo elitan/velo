@@ -249,7 +249,7 @@ function TableRows({
 }) {
   // KvistDB announces every commit, whoever makes it. Postgres only tells us about our own.
   const isNative = useIsNativeEngine();
-  const isLive = useRealtime("kvist.commit", () => {}) === "open" && isNative;
+  const isLive = useRealtime() === "open" && isNative;
   const page = api.explorer.rows.useQuery({
     branchId,
     database,

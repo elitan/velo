@@ -3,6 +3,7 @@ import { api, type BranchView } from "northstack";
 import { Button } from "@/components/ui/button";
 import { groupByTable } from "@/lib/data-diff";
 import { formatBytes, formatCount, plural, strategyLabel } from "@/lib/format";
+import { refetchInTurn } from "@/lib/refetch";
 import { ConnectCard } from "./connect-card";
 import { ChangeCounts } from "./data-diff";
 import { MicroBar, Ms } from "./latency";
@@ -66,9 +67,9 @@ function ChangesSummary({
     sourceBranchId: branch.id,
     targetBranchId: parentId,
   });
-  useCommits({ projectId: branch.projectId }, () => {
-    void queryClient.invalidateQueries({ queryKey: ["branches", "dataDiff"] });
-  });
+  useCommits({ projectId: branch.projectId }, () =>
+    refetchInTurn(queryClient, { queryKey: ["branches", "dataDiff"] }),
+  );
   const tables = groupByTable(diff.rows);
   const conflicts = diff.conflicts.length;
   return (

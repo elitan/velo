@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/select";
 import { groupByTable } from "@/lib/data-diff";
 import { formatMs, plural } from "@/lib/format";
+import { refetchInTurn } from "@/lib/refetch";
 import { CommitGraph } from "./commit-graph";
 import { ConfirmDialog } from "./confirm-dialog";
 import { ChangeCounts, ConflictList, TableDiffs, type Side } from "./data-diff";
@@ -59,10 +60,12 @@ function Studio({ view, into }: { view: BranchView; into?: string }) {
     others[0];
 
   // Writes from any client change the diff and the graph.
-  useCommits({ projectId: branch.projectId }, () => {
-    void queryClient.invalidateQueries({ queryKey: ["branches", "dataDiff"] });
-    void queryClient.invalidateQueries({ queryKey: ["branches", "commitDag"] });
-  });
+  useCommits({ projectId: branch.projectId }, () =>
+    Promise.all([
+      refetchInTurn(queryClient, { queryKey: ["branches", "dataDiff"] }),
+      refetchInTurn(queryClient, { queryKey: ["branches", "commitDag"] }),
+    ]),
+  );
 
   return (
     <div className="flex flex-col gap-6">

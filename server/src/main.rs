@@ -9,6 +9,7 @@ use northstack::Realtime;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use server::commit_feed::{self, CommitFeed};
 use server::controller::ControlPlaneLifecycleController;
 use server::ops::reconcile_on_startup;
 use server::security::{redact_old_audit_logs, seed_admin_from_env};
@@ -54,21 +55,24 @@ async fn main() -> anyhow::Result<()> {
                 let routes = Arc::new(BranchRouteTable::new());
 
                 tracing::info!("starting Kvist with native KvistDB Rust CoW engine");
-                let rt_hook = rt.clone();
+                // One task publishes commits for as long as the server runs.
+                let commits = Arc::new(CommitFeed::default());
+                tokio::spawn({
+                    let (commits, rt, stop) =
+                        (Arc::clone(&commits), rt.clone(), proxy_cancel.clone());
+                    async move {
+                        stop.run_until_cancelled(
+                            commits.run(|batch| rt.publish(commit_feed::EVENT, &batch)),
+                        )
+                        .await;
+                    }
+                });
                 let kdb = Arc::new(
                     KvistDbManager::new(&data_dir)?
                         .with_auth_enabled(!runtime_cfg.db_auth_disabled)
                         .with_slow_query_threshold(runtime_cfg.slow_query_threshold())
                         .with_commit_hook(move |project_id, branch, cid| {
-                            rt_hook.invalidate("explorer");
-                            rt_hook.publish(
-                                "kvist.commit",
-                                &serde_json::json!({
-                                    "projectId": project_id,
-                                    "branch": branch,
-                                    "commitId": cid.0,
-                                }),
-                            );
+                            commits.record(project_id, branch, cid.0);
                         }),
                 );
                 *kvistdb_holder.lock().await = Some(Arc::clone(&kdb));

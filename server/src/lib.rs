@@ -1,6 +1,7 @@
 //! Kvist v3 — Single-binary Rust + northstack PostgreSQL branching control plane.
 
 pub mod alerts;
+pub mod commit_feed;
 pub mod controller;
 pub mod db;
 pub mod errors;
