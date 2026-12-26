@@ -118,6 +118,33 @@ mod tests {
         }
     }
 
+    /// Before version 0.3, deleting could leave leaves next to internal pages.
+    #[test]
+    fn rough_range_size_counts_leaves_next_to_internal_pages() {
+        use btree::btree_rough_range_size;
+        use page::{LeafValueOwned, Page};
+        let (io, cache) = (SimIo::new(), cache::PageCache::new(64));
+        let key = |i: u32| i.to_be_bytes().to_vec();
+        let leaf = |pid: PageId, keys: std::ops::Range<u32>| {
+            let entries: Vec<_> = keys
+                .map(|i| (key(i), LeafValueOwned::Inline(vec![1])))
+                .collect();
+            cache.put_dirty(pid, Page::rebuild_leaf(1, &entries));
+        };
+        leaf(10, 0..100);
+        leaf(11, 100..200);
+        leaf(12, 200..300);
+        cache.put_dirty(13, Page::rebuild_internal(1, &[(key(100), 10)], 11));
+        cache.put_dirty(14, Page::rebuild_internal(1, &[(key(200), 13)], 12));
+        let size = |from: u32, to: u32| {
+            btree_rough_range_size(&io, &cache, 14, Some(&key(from)), Some(&key(to))).unwrap()
+        };
+        assert_eq!(size(0, 300), 300);
+        assert_eq!(size(199, 300), 101);
+        assert_eq!(size(210, 290), 80);
+        assert_eq!(size(50, 60), 10);
+    }
+
     #[test]
     fn basic_crud_branching_pitr_diff_merge() {
         let data_io = Arc::new(SimIo::new());

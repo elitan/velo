@@ -609,6 +609,7 @@ pub fn btree_rough_range_size(
         return Ok(0);
     }
     let mut nodes = vec![root];
+    let mut total = 0u64;
     let mut scale = 1u64;
     let mut depth = 0;
     loop {
@@ -635,8 +636,10 @@ pub fn btree_rough_range_size(
                 other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
             }
         }
+        // In trees written by older versions, a level can hold both leaves and internal pages.
+        total = total.saturating_add(entries.saturating_mul(scale));
         if children.is_empty() {
-            return Ok(entries.saturating_mul(scale));
+            return Ok(total);
         }
         // The outer nodes may lie mostly outside the range, those between them never do.
         if children.len() > 2 {

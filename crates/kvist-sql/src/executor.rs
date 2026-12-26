@@ -21,7 +21,7 @@ use crate::error::{SqlError, SqlResult, describe_key};
 use crate::eval::{OuterRow, RowEnv, eval_expr, pin_now_us};
 use crate::foreign_keys::{ParentChange, apply_parent_changes, check_references};
 use crate::interrupt::{ClientWait, Interrupt, Locker, parse_duration_ms};
-use crate::key_lookup::FEW_LOOKUPS;
+use crate::key_lookup::{FEW_LOOKUPS, FEW_PENDING_WRITES, rough_size};
 use crate::multimodal::{
     HnswSearch, VectorMetric, add_fts_changes, fts_bm25_search, fts_delete_doc, fts_docs_of_totals,
     fts_index_prefix, fts_insert_doc, gin_delete_doc, gin_delete_lexemes, gin_index_prefix,
@@ -378,11 +378,10 @@ fn overlay_range<'a>(
     map.range::<[u8], _>((lo, hi)).filter(move |_| !empty)
 }
 
-/// At most how many entries the pending writes add to a range. Does not count far.
-fn rough_overlay_size(map: &OverlayMap, start: Option<&[u8]>, end: Option<&[u8]>) -> u64 {
-    const FAR: usize = 256;
-    let n = overlay_range(map, start, end).take(FAR).count();
-    (if n < FAR { n } else { map.len() }) as u64
+/// See [`KvView::kv_pending_writes`].
+fn pending_writes(map: &OverlayMap, start: Option<&[u8]>, end: Option<&[u8]>, far: usize) -> usize {
+    let n = overlay_range(map, start, end).take(far).count();
+    if n < far { n } else { map.len() }
 }
 
 /// Scan `base` with the pending writes in `overlay` applied on top.
@@ -517,8 +516,11 @@ impl KvView for TxView<'_> {
     }
 
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
-        Ok(self.tx.snapshot.kv_rough_size(start, end)?
-            + rough_overlay_size(self.overlay, start, end))
+        self.tx.snapshot.kv_rough_size(start, end)
+    }
+
+    fn kv_pending_writes(&self, start: Option<&[u8]>, end: Option<&[u8]>, far: usize) -> usize {
+        pending_writes(self.overlay, start, end, far)
     }
 }
 
@@ -645,7 +647,12 @@ impl KvView for OverlayView<'_> {
     }
 
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
-        Ok(self.base.kv_rough_size(start, end)? + rough_overlay_size(&self.pending, start, end))
+        self.base.kv_rough_size(start, end)
+    }
+
+    fn kv_pending_writes(&self, start: Option<&[u8]>, end: Option<&[u8]>, far: usize) -> usize {
+        self.base.kv_pending_writes(start, end, far)
+            + pending_writes(&self.pending, start, end, far)
     }
 }
 
@@ -704,6 +711,10 @@ impl KvView for BaseView<'_> {
 
     fn kv_rough_size(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         self.scoped().kv_rough_size(start, end)
+    }
+
+    fn kv_pending_writes(&self, start: Option<&[u8]>, end: Option<&[u8]>, far: usize) -> usize {
+        self.scoped().kv_pending_writes(start, end, far)
     }
 }
 
@@ -4745,7 +4756,8 @@ impl Session {
         if where_clause.is_some() {
             let view = self.base_view()?;
             let start = row_prefix(schema.id);
-            let rows = view.kv_rough_size(Some(&start), next_prefix(&start).as_deref())?;
+            let end = next_prefix(&start);
+            let rows = rough_size(&view, Some(&start), end.as_deref(), FEW_PENDING_WRITES)?;
             let planning = Planning {
                 view: &view,
                 env: &RowEnv::empty(params, &self.branch),

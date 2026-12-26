@@ -828,3 +828,116 @@ fn lists_in_transactions_and_at_older_commits() {
     assert_eq!(check(&mut s, "pinned in a transaction"), before);
     run(&mut s, "COMMIT");
 }
+
+/// Writes of a large transaction do not hide that a list finds few rows.
+#[test]
+fn lists_among_many_staged_rows() {
+    const ALL: &str = "SELECT count(*), sum(id), min(v), max(v) FROM";
+    let st = store();
+    let mut s = numbers(&st);
+    run(
+        &mut s,
+        "CREATE INDEX x_v ON x (v); CREATE INDEX x_av ON x (a, v);
+         CREATE TABLE y (id INT, a INT, v TEXT); INSERT INTO y SELECT * FROM x;
+         CREATE TABLE c (a INT, b INT, v TEXT, PRIMARY KEY (a, b));
+         CREATE TABLE cy (a INT, b INT, v TEXT);
+         INSERT INTO c SELECT i % 5, i, 'v' || i FROM generate_series(1, 2000) i;
+         INSERT INTO cy SELECT * FROM c",
+    );
+    // The rows that `condition` finds in both tables. The plan is a `KeyLookup` or a scan.
+    let check = |s: &mut Session, [keys, none]: [&str; 2], condition: &str, by_key: bool| {
+        let plan = q(
+            s,
+            &format!("EXPLAIN SELECT * FROM {keys} WHERE {condition}"),
+        );
+        assert_eq!(plan.contains("KeyLookup"), by_key, "{condition}: {plan}");
+        let [got, want] = [keys, none].map(|t| q(s, &format!("{ALL} {t} WHERE {condition}")));
+        assert_eq!(got, want, "{condition}");
+        got.split('|').next().unwrap().parse::<u32>().unwrap()
+    };
+    let (x, c) = (["x", "y"], ["c", "cy"]);
+    let c_sum = |t: &str| format!("SELECT count(*), sum(b), max(v) FROM {t} WHERE");
+    for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+        run(&mut s, &format!("BEGIN ISOLATION LEVEL {level}"));
+        for t in x {
+            run(
+                &mut s,
+                &format!(
+                    "INSERT INTO {t} SELECT 100000 + i, 200000 + i / 300, 's' || i
+                     FROM generate_series(0, 11999) i"
+                ),
+            );
+        }
+        for t in c {
+            run(
+                &mut s,
+                &format!(
+                    "INSERT INTO {t} SELECT 10 + i / 300, 10000 + i, 's' || i
+                     FROM generate_series(0, 11999) i"
+                ),
+            );
+        }
+        assert_eq!(check(&mut s, x, "a IN (200001, 200002)", true), 600);
+        assert_eq!(check(&mut s, x, "a = ANY('{200001,200002,-1}')", true), 600);
+        assert_eq!(
+            check(&mut s, x, "a IN (200001, 200002) AND v LIKE 's%'", true),
+            600
+        );
+        // Most of what is staged: a scan is cheaper than a lookup for each row.
+        let most = (0..36).map(|i| (200_000 + i).to_string());
+        let most = format!("a IN ({})", most.collect::<Vec<_>>().join(", "));
+        assert_eq!(check(&mut s, x, &most, false), 10_800);
+
+        for t in x {
+            run(
+                &mut s,
+                &format!(
+                    "UPDATE {t} SET a = 200002 WHERE a IN (200003, 7);
+                     UPDATE {t} SET v = 'changed' WHERE a = ANY('{{200001,8}}');
+                     DELETE FROM {t} WHERE a IN (200002, 200004, 9) AND id % 3 = 0;
+                     SAVEPOINT p;
+                     DELETE FROM {t} WHERE a IN (200005, 200006);
+                     ROLLBACK TO p;
+                     DELETE FROM {t} WHERE a IN (200007, 200008);
+                     INSERT INTO {t} VALUES (102100, 200007, 'again')"
+                ),
+            );
+        }
+        for list in [
+            "200001, 200002",
+            "200003, 200004, 7",
+            "200005, 200006, 8",
+            "200007, 200008, 9",
+        ] {
+            check(&mut s, x, &format!("a IN ({list})"), true);
+        }
+        assert_eq!(check(&mut s, x, "a IN (200007, 200008)", true), 1);
+
+        for t in c {
+            run(
+                &mut s,
+                &format!(
+                    "DELETE FROM {t} WHERE a IN (11, 12) AND b % 2 = 0;
+                     UPDATE {t} SET v = 'changed' WHERE a = 13 AND b IN (10901, 10902);
+                     UPDATE {t} SET a = 14 WHERE a IN (1, 15)"
+                ),
+            );
+        }
+        for condition in [
+            "a IN (11, 12)",
+            "a IN (13, 14, 15)",
+            "a = 13 AND b IN (10901, 10902, 10903)",
+            "a IN (1, 14) AND b IN (1, 6, 11500)",
+        ] {
+            let plan = q(
+                &mut s,
+                &format!("EXPLAIN SELECT * FROM c WHERE {condition}"),
+            );
+            assert!(plan.contains("KeyLookup"), "{condition}: {plan}");
+            let [got, want] = c.map(|t| q(&mut s, &format!("{} {condition}", c_sum(t))));
+            assert_eq!(got, want, "{condition}");
+        }
+        run(&mut s, "ROLLBACK");
+        assert_eq!(check(&mut s, x, "a IN (200001, 200002)", true), 0);
+    }
+}
