@@ -59,6 +59,10 @@ kvistdb *args:
 test-rust:
     cargo test --workspace
 
+# Run installer and Homebrew formula smoke tests.
+test-install:
+    sh scripts/test-install.sh
+
 # Run TypeScript/React SDK typechecks, unit tests, and live ORM compatibility tests.
 test-sdk:
     cargo build -p kvist-db --bin kvistdb

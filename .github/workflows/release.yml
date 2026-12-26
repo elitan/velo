@@ -12,45 +12,54 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  verify:
+  validate-tag:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install PostgreSQL client tools for differential oracle tests
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y postgresql postgresql-client
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just,sqlx-cli
-      - name: Install web dependencies
-        run: cd web && bun install --frozen-lockfile
-      - name: Install SDK dependencies
-        run: cd packages && bun install --frozen-lockfile
-      - name: Verify workspace
+          fetch-depth: 0
+      - name: Validate release tag format and target commit
+        id: check
         env:
-          DATABASE_URL: sqlite:data/ci.db
-        run: just ci
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          if ! printf '%s' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$'; then
+            echo "error: release tag '$RELEASE_TAG' must match vMAJOR.MINOR.PATCH[-prerelease]" >&2
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
+            TAG_SHA=$(git rev-list -n 1 "refs/tags/${RELEASE_TAG}")
+            if [ "$TAG_SHA" != "$TARGET_SHA" ]; then
+              echo "error: tag '$RELEASE_TAG' already points to $TAG_SHA, not $TARGET_SHA" >&2
+              exit 1
+            fi
+          fi
+          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: validate-tag
+    uses: ./.github/workflows/test.yml
 
   build:
-    needs: verify
+    needs: [validate-tag, verify]
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             suffix: linux-x86_64
-          - os: ubuntu-24.04-arm
+          - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             suffix: linux-aarch64
           - os: macos-14
@@ -62,9 +71,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: "1.5.0"
+      - name: Cache Bun packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-${{ runner.arch }}-bun-1.5.0-${{ hashFiles('web/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bun-1.5.0-
       - name: Build embedded frontend
         run: cd web && bun install --frozen-lockfile && bun run build
       - name: Build single-binary releases (kvist + kvistdb)
@@ -75,9 +94,11 @@ jobs:
           cargo build --release --locked --target ${{ matrix.target }} -p kvist-db --bin kvistdb
           mkdir -p release-assets
           cp target/${{ matrix.target }}/release/app "release-assets/kvist-${{ matrix.suffix }}"
+          strip "release-assets/kvist-${{ matrix.suffix }}"
           tar -czf "release-assets/kvist-${{ matrix.suffix }}.tar.gz" -C release-assets "kvist-${{ matrix.suffix }}"
           rm "release-assets/kvist-${{ matrix.suffix }}"
           cp target/${{ matrix.target }}/release/kvistdb "release-assets/kvistdb-${{ matrix.suffix }}"
+          strip "release-assets/kvistdb-${{ matrix.suffix }}"
           tar -czf "release-assets/kvistdb-${{ matrix.suffix }}.tar.gz" -C release-assets "kvistdb-${{ matrix.suffix }}"
           rm "release-assets/kvistdb-${{ matrix.suffix }}"
       - uses: actions/upload-artifact@v4
@@ -86,7 +107,9 @@ jobs:
           path: release-assets/*.tar.gz
 
   publish:
-    needs: build
+    needs: [validate-tag, build]
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -94,18 +117,156 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-      - name: Generate SHA-256 checksums
+      - name: Generate SHA-256 checksums and Homebrew formula
+        env:
+          RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
         run: |
-          cd release-assets
-          sha256sum *.tar.gz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-      - name: Publish GitHub Release
+          (cd release-assets && LC_ALL=C sha256sum *.tar.gz > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+          sh scripts/render-homebrew-formula.sh \
+            "$RELEASE_TAG" \
+            release-assets/SHA256SUMS.txt \
+            "${{ github.repository }}" \
+            > release-assets/kvist.rb
+      - name: Publish GitHub Release (idempotent)
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          gh release create "$TAG" \
-            --title "$TAG" \
-            --generate-notes \
-            release-assets/*.tar.gz \
-            release-assets/SHA256SUMS.txt
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              release-assets/*.tar.gz \
+              release-assets/SHA256SUMS.txt \
+              release-assets/kvist.rb \
+              --clobber
+          else
+            set -- "$RELEASE_TAG" --target "$TARGET_SHA" --title "$RELEASE_TAG" --generate-notes
+            case "$RELEASE_TAG" in
+              *-*) set -- "$@" --prerelease ;;
+            esac
+            gh release create "$@" \
+              release-assets/*.tar.gz \
+              release-assets/SHA256SUMS.txt \
+              release-assets/kvist.rb
+          fi
+
+  docker-build:
+    needs: [validate-tag, verify]
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: kvistdb
+            os: ubuntu-24.04
+            platform: linux/amd64
+            arch: amd64
+          - target: kvistdb
+            os: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+          - target: kvist
+            os: ubuntu-24.04
+            platform: linux/amd64
+            arch: amd64
+          - target: kvist
+            os: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute image name
+        id: meta
+        run: |
+          OWNER=$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "image=ghcr.io/${OWNER}/${{ matrix.target }}" >> "$GITHUB_OUTPUT"
+      - name: Build and push image by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.target }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.target }}-${{ matrix.arch }}
+      - name: Export digest
+        run: |
+          mkdir -p digests
+          printf '%s' "${{ steps.build.outputs.digest }}" > "digests/${{ matrix.target }}-${{ matrix.arch }}.digest"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.target }}-${{ matrix.arch }}
+          path: digests/*.digest
+          retention-days: 1
+
+  docker-merge:
+    needs: [validate-tag, docker-build, publish]
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [kvistdb, kvist]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-${{ matrix.target }}-*
+          path: digests
+          merge-multiple: true
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create and push multi-arch manifest
+        env:
+          RELEASE_TAG: ${{ needs.validate-tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          OWNER=$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE="ghcr.io/${OWNER}/${TARGET}"
+          VERSION="${RELEASE_TAG#v}"
+          DIGEST_AMD64=$(cat "digests/${TARGET}-amd64.digest")
+          DIGEST_ARM64=$(cat "digests/${TARGET}-arm64.digest")
+
+          if [ -z "$DIGEST_AMD64" ] || [ -z "$DIGEST_ARM64" ]; then
+            echo "error: missing image digest (amd64='${DIGEST_AMD64}', arm64='${DIGEST_ARM64}')" >&2
+            exit 1
+          fi
+
+          set -- -t "${IMAGE}:${VERSION}"
+          case "$VERSION" in
+            *-*)
+              # Prerelease: only publish exact version tag
+              ;;
+            *.*.*)
+              MAJOR="${VERSION%%.*}"
+              REST="${VERSION#*.}"
+              MINOR="${REST%%.*}"
+              set -- "$@" -t "${IMAGE}:${MAJOR}.${MINOR}" -t "${IMAGE}:latest"
+              ;;
+            *)
+              set -- "$@" -t "${IMAGE}:latest"
+              ;;
+          esac
+
+          docker buildx imagetools create "$@" \
+            "${IMAGE}@${DIGEST_AMD64}" \
+            "${IMAGE}@${DIGEST_ARM64}"
+          docker buildx imagetools inspect "${IMAGE}:${VERSION}"
