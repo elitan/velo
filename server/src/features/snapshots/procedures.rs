@@ -1,5 +1,4 @@
 use chrono::Utc;
-use kvist_core::BranchLifecycleState;
 use northstack::{Ctx, RpcError, RpcResult, ensure};
 use uuid::Uuid;
 
@@ -203,16 +202,15 @@ pub async fn rollback_snapshot_inner(
             &snapshot.slot_id,
         )
         .map_err(map_kvist_err)?;
-    let (port, _) = state
+    state
         .kvistdb
-        .ensure_branch_port(
+        .ensure_branch_running(
             &branch.project_id.to_string(),
             &branch.id.to_string(),
             &branch.slug,
             branch.password_version.max(1) as u64,
             branch.store_branch_id.and_then(|v| u64::try_from(v).ok()),
         )
-        .await
         .map_err(map_kvist_err)?;
     let timings = kvist_core::PhaseTimings {
         storage_driver: state.kvistdb.driver_name().into(),
@@ -224,25 +222,18 @@ pub async fn rollback_snapshot_inner(
 
     let now = Utc::now();
     let status = BranchStatus::Running;
-    let port_i64 = i64::from(port);
     sqlx::query!(
         r#"UPDATE branches
-           SET status = $1, backend_port = $2, last_active_at = $3, updated_at = $3
-           WHERE id = $4"#,
+           SET status = $1, last_active_at = $2, updated_at = $2
+           WHERE id = $3"#,
         status,
-        port_i64,
         now,
         branch.id
     )
     .execute(&state.db)
     .await?;
 
-    state.routes.update_backend(
-        &branch.id.to_string(),
-        port,
-        BranchLifecycleState::Running,
-        None,
-    );
+    state.routes.mark_running(&branch.id.to_string(), None);
 
     log_branch_event(
         &state.db,

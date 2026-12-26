@@ -3,11 +3,9 @@
 //! Each Kvist project owns one persistent `KvistStore` under `<data_dir>/kvistdb/<project_id>/`.
 //! Every branch is a 64-bit pointer in that store's Commit DAG (~1 µs to branch, 0 KB idle RAM,
 //! 0 external OS processes, zero Postgres binary required!).
-//! Active branches bind a tiny in-process Tokio `PgWireServer` loopback listener so Kvist's
-//! proxy, SQL editor, table browser, schema diff, `psql`, Drizzle, and `tokio-postgres` work
-//! with 100% standard PostgreSQL wire compatibility!
+//! Every running branch has its own `PgWireServer`. Kvist's proxy and dashboard connect to it
+//! within the process ([`BranchBackend`]), so branches use no sockets or ports of their own.
 
-use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -21,14 +19,33 @@ use kvist_core::{
 use kvist_sql::SqlError;
 use kvist_store::{CommitId, KvistStore, MergeStrategy, StoreConfig, StoreError, VacuumReport};
 use kvist_wire::{AuthMode, NotifyHub, PgWireServer, PinnedBranchResolver};
-use tokio::net::TcpListener;
+use tokio::io::DuplexStream;
 use tokio::sync::watch;
 
 use crate::admin::BranchPasswords;
 use crate::observability::BranchTelemetryMap;
 
-struct BranchListener {
-    port: u16,
+/// Connects to a running branch from within this process. The connections speak the regular
+/// Postgres protocol, including the login.
+#[derive(Clone)]
+pub struct BranchBackend {
+    server: Arc<PgWireServer>,
+    /// Closed or `true` once the branch is stopped.
+    shutdown: watch::Receiver<bool>,
+}
+
+impl BranchBackend {
+    /// Open a connection. Fails if the branch was stopped. Must be called on a Tokio runtime.
+    pub fn connect(&self) -> Result<DuplexStream> {
+        if *self.shutdown.borrow() || self.shutdown.has_changed().is_err() {
+            return Err(KvistError::Runtime("the branch is not running".into()));
+        }
+        Ok(self.server.connect(self.shutdown.clone()))
+    }
+}
+
+struct RunningBranch {
+    backend: BranchBackend,
     project_id: String,
     started_at: chrono::DateTime<chrono::Utc>,
     shutdown_tx: watch::Sender<bool>,
@@ -64,13 +81,13 @@ pub struct KvistDbManager {
     password_versions: DashMap<String, watch::Sender<u64>>,
     /// One shared notification hub per project store (attached once — zero listener pile-up per branch!).
     notify_hubs: DashMap<String, NotifyHub>,
-    /// `branch_id` -> live in-process PG wire listener
-    listeners: DashMap<String, BranchListener>,
+    /// `branch_id` -> its PG wire server
+    running: DashMap<String, RunningBranch>,
     /// `project_id` -> when its store was last vacuumed
     last_vacuum: DashMap<String, Instant>,
     /// Optional reactive commit hook invoked whenever any branch advances to a new CommitId.
     commit_hook: Option<ManagerCommitHook>,
-    /// Enforce per-branch SCRAM-SHA-256 passwords on every branch listener (default: true).
+    /// Enforce per-branch SCRAM-SHA-256 passwords on every branch (default: true).
     auth_enabled: bool,
     /// Sessions and query statistics of the branches that were opened.
     telemetry: BranchTelemetryMap,
@@ -86,7 +103,7 @@ impl KvistDbManager {
             passwords: DashMap::new(),
             password_versions: DashMap::new(),
             notify_hubs: DashMap::new(),
-            listeners: DashMap::new(),
+            running: DashMap::new(),
             last_vacuum: DashMap::new(),
             commit_hook: None,
             auth_enabled: true,
@@ -284,9 +301,9 @@ impl KvistDbManager {
         Ok(store.branch_id(branch_slug))
     }
 
-    /// Spawn a lightweight in-process Tokio PG wire v3 listener strictly pinned to
-    /// `(store, branch_slug, expected_branch_id)` with per-branch SCRAM-SHA-256 auth.
-    async fn bind_branch_listener(
+    /// Start a PG wire v3 server strictly pinned to `(store, branch_slug, expected_branch_id)` with
+    /// per-branch SCRAM-SHA-256 auth, unless it is running already.
+    fn start_branch(
         &self,
         branch_id: &str,
         project_id: &str,
@@ -294,7 +311,7 @@ impl KvistDbManager {
         store: KvistStore,
         password_version: u64,
         expected_store_branch_id: Option<u64>,
-    ) -> Result<(ComputeHandle, u64)> {
+    ) -> Result<(BranchBackend, ComputeHandle, u64)> {
         let actual_branch_id = store.branch_id(branch_slug).ok_or_else(|| {
             KvistError::NotFound(format!("branch '{branch_slug}' not found in KvistStore"))
         })?;
@@ -307,49 +324,15 @@ impl KvistDbManager {
         }
 
         let version_tx = self.version_channel(branch_id, password_version);
-        if let Some(existing) = self.listeners.get(branch_id) {
-            return Ok((
-                ComputeHandle {
-                    branch_id: branch_id.to_string(),
-                    pid: std::process::id(),
-                    port: existing.port,
-                    state: BranchLifecycleState::Running,
-                    pgdata_dir: self.project_dir(project_id),
-                    socket_dir: self.project_dir(project_id),
-                    started_at: existing.started_at,
-                },
-                actual_branch_id,
-            ));
-        }
-
-        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .map_err(|e| KvistError::Runtime(format!("failed binding KvistDB port: {e}")))?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| KvistError::Runtime(e.to_string()))?
-            .port();
-
-        let slot = match self.listeners.entry(branch_id.to_string()) {
-            // Another caller bound this branch while we were binding: use theirs.
+        let slot = match self.running.entry(branch_id.to_string()) {
             Entry::Occupied(e) => {
-                return Ok((
-                    ComputeHandle {
-                        branch_id: branch_id.to_string(),
-                        pid: std::process::id(),
-                        port: e.get().port,
-                        state: BranchLifecycleState::Running,
-                        pgdata_dir: self.project_dir(project_id),
-                        socket_dir: self.project_dir(project_id),
-                        started_at: e.get().started_at,
-                    },
-                    actual_branch_id,
-                ));
+                let handle = self.handle_of(branch_id, e.get());
+                return Ok((e.get().backend.clone(), handle, actual_branch_id));
             }
             Entry::Vacant(e) => e,
         };
 
-        // Re-verify immutable store branch ID right before publishing the listener so a concurrent
+        // Re-verify immutable store branch ID right before publishing the server so a concurrent
         // delete+recreate can never bind an old branch UUID to a replacement branch.
         if store.branch_id(branch_slug) != Some(actual_branch_id) {
             return Err(KvistError::NotFound(format!(
@@ -357,7 +340,6 @@ impl KvistDbManager {
             )));
         }
 
-        let (tx, mut rx) = watch::channel(false);
         let hub = self
             .notify_hubs
             .entry(project_id.to_string())
@@ -386,30 +368,34 @@ impl KvistDbManager {
             })));
         }
 
-        tokio::spawn(async move {
-            let _ = srv.serve_listener(listener, &mut rx).await;
-        });
-
-        let now = chrono::Utc::now();
-        slot.insert(BranchListener {
-            port,
-            project_id: project_id.to_string(),
-            started_at: now,
-            shutdown_tx: tx,
-        });
-
-        Ok((
-            ComputeHandle {
-                branch_id: branch_id.to_string(),
-                pid: std::process::id(),
-                port,
-                state: BranchLifecycleState::Running,
-                pgdata_dir: self.project_dir(project_id),
-                socket_dir: self.project_dir(project_id),
-                started_at: now,
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let branch = RunningBranch {
+            backend: BranchBackend {
+                server: Arc::new(srv),
+                shutdown,
             },
+            project_id: project_id.to_string(),
+            started_at: chrono::Utc::now(),
+            shutdown_tx,
+        };
+        let started = (
+            branch.backend.clone(),
+            self.handle_of(branch_id, &branch),
             actual_branch_id,
-        ))
+        );
+        slot.insert(branch);
+        Ok(started)
+    }
+
+    fn handle_of(&self, branch_id: &str, branch: &RunningBranch) -> ComputeHandle {
+        ComputeHandle {
+            branch_id: branch_id.to_string(),
+            pid: std::process::id(),
+            state: BranchLifecycleState::Running,
+            pgdata_dir: self.project_dir(&branch.project_id),
+            socket_dir: self.project_dir(&branch.project_id),
+            started_at: branch.started_at,
+        }
     }
 
     /// Create (or open) a project's root `main` branch.
@@ -420,9 +406,8 @@ impl KvistDbManager {
     ) -> Result<KvistDbBranchCreated> {
         let t0 = Instant::now();
         let store = self.get_or_open_store(project_id)?;
-        let (handle, store_branch_id) = self
-            .bind_branch_listener(branch_id, project_id, "main", store, 1, None)
-            .await?;
+        let (_, handle, store_branch_id) =
+            self.start_branch(branch_id, project_id, "main", store, 1, None)?;
         let password = self.branch_password(project_id, "main", 1)?;
         let total_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
         Ok(KvistDbBranchCreated {
@@ -460,9 +445,8 @@ impl KvistDbManager {
         let clone_ms = round4(t_clone.elapsed().as_secs_f64() * 1000.0);
 
         let t_bind = Instant::now();
-        let (handle, store_branch_id) = self
-            .bind_branch_listener(branch_id, project_id, branch_slug, store, 1, None)
-            .await?;
+        let (_, handle, store_branch_id) =
+            self.start_branch(branch_id, project_id, branch_slug, store, 1, None)?;
         let password = self.branch_password(project_id, branch_slug, 1)?;
         let ready_ms = round4(t_bind.elapsed().as_secs_f64() * 1000.0);
         let total_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
@@ -504,9 +488,8 @@ impl KvistDbManager {
             .create_branch_at_commit(branch_slug, snap.commit, now_ms)
             .map_err(store_err)?;
         let clone_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
-        let (handle, store_branch_id) = self
-            .bind_branch_listener(branch_id, project_id, branch_slug, store, 1, None)
-            .await?;
+        let (_, handle, store_branch_id) =
+            self.start_branch(branch_id, project_id, branch_slug, store, 1, None)?;
         let password = self.branch_password(project_id, branch_slug, 1)?;
         let total_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
         Ok(KvistDbBranchCreated {
@@ -527,14 +510,15 @@ impl KvistDbManager {
         })
     }
 
-    pub async fn ensure_branch_port(
+    /// Start a branch, unless it is running already. Also returns how many milliseconds that took.
+    pub fn ensure_branch_running(
         &self,
         project_id: &str,
         branch_id: &str,
         branch_slug: &str,
         password_version: u64,
         expected_store_branch_id: Option<u64>,
-    ) -> Result<(u16, f64)> {
+    ) -> Result<(BranchBackend, f64)> {
         let store = self.get_or_open_store(project_id)?;
         if let Some(want) = expected_store_branch_id
             && store.branch_id(branch_slug) != Some(want)
@@ -544,33 +528,37 @@ impl KvistDbManager {
             )));
         }
         self.set_branch_password_version(branch_id, password_version);
-        if let Some(l) = self.listeners.get(branch_id) {
-            return Ok((l.port, 0.0));
+        if let Some(b) = self.running.get(branch_id) {
+            return Ok((b.backend.clone(), 0.0));
         }
         let t0 = Instant::now();
-        let (h, _) = self
-            .bind_branch_listener(
-                branch_id,
-                project_id,
-                branch_slug,
-                store,
-                password_version,
-                expected_store_branch_id,
-            )
-            .await?;
-        Ok((h.port, round4(t0.elapsed().as_secs_f64() * 1000.0)))
+        let (backend, _, _) = self.start_branch(
+            branch_id,
+            project_id,
+            branch_slug,
+            store,
+            password_version,
+            expected_store_branch_id,
+        )?;
+        Ok((backend, round4(t0.elapsed().as_secs_f64() * 1000.0)))
+    }
+
+    /// `None` if the branch is not running.
+    pub fn backend(&self, branch_id: &str) -> Option<BranchBackend> {
+        self.running.get(branch_id).map(|b| b.backend.clone())
+    }
+
+    /// Connect to a branch, for `kvist-proxy`. Fails if it is not running.
+    pub fn connect_branch(&self, branch_id: &str) -> Result<DuplexStream> {
+        self.backend(branch_id)
+            .ok_or_else(|| KvistError::NotFound(format!("branch {branch_id} is not running")))?
+            .connect()
     }
 
     pub fn get_handle(&self, branch_id: &str) -> Option<ComputeHandle> {
-        self.listeners.get(branch_id).map(|l| ComputeHandle {
-            branch_id: branch_id.to_string(),
-            pid: std::process::id(),
-            port: l.port,
-            state: BranchLifecycleState::Running,
-            pgdata_dir: self.project_dir(&l.project_id),
-            socket_dir: self.project_dir(&l.project_id),
-            started_at: l.started_at,
-        })
+        self.running
+            .get(branch_id)
+            .map(|b| self.handle_of(branch_id, &b))
     }
 
     pub async fn reset_branch(
@@ -604,7 +592,7 @@ impl KvistDbManager {
         branch_slug: &str,
         expected_store_branch_id: Option<u64>,
     ) -> Result<()> {
-        if let Some((_, l)) = self.listeners.remove(branch_id) {
+        if let Some((_, l)) = self.running.remove(branch_id) {
             let _ = l.shutdown_tx.send(true);
         }
         self.password_versions.remove(branch_id);
@@ -619,16 +607,16 @@ impl KvistDbManager {
         Ok(())
     }
 
-    /// Shut down all listeners, release cached state, and remove on-disk data for a deleted project.
+    /// Stop all branches, release cached state, and remove on-disk data for a deleted project.
     pub async fn delete_project(&self, project_id: &str) {
         let branch_ids: Vec<String> = self
-            .listeners
+            .running
             .iter()
             .filter(|e| e.value().project_id == project_id)
             .map(|e| e.key().clone())
             .collect();
         for bid in branch_ids {
-            if let Some((_, l)) = self.listeners.remove(&bid) {
+            if let Some((_, l)) = self.running.remove(&bid) {
                 let _ = l.shutdown_tx.send(true);
             }
             self.password_versions.remove(&bid);
@@ -652,8 +640,9 @@ impl KvistDbManager {
         .await;
     }
 
-    pub fn stop_listener(&self, branch_id: &str) {
-        if let Some((_, l)) = self.listeners.remove(branch_id) {
+    /// Disconnect everyone from a branch, and accept no connections until it is started again.
+    pub fn stop_branch(&self, branch_id: &str) {
+        if let Some((_, l)) = self.running.remove(branch_id) {
             let _ = l.shutdown_tx.send(true);
         }
     }
@@ -707,9 +696,8 @@ impl KvistDbManager {
             .create_branch_at_time(branch_slug, source_branch_slug, target_timestamp_ms)
             .map_err(store_err)?;
         let clone_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
-        let (handle, store_branch_id) = self
-            .bind_branch_listener(branch_id, project_id, branch_slug, store, 1, None)
-            .await?;
+        let (_, handle, store_branch_id) =
+            self.start_branch(branch_id, project_id, branch_slug, store, 1, None)?;
         let password = self.branch_password(project_id, branch_slug, 1)?;
         let total_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
         Ok(KvistDbBranchCreated {
@@ -755,9 +743,8 @@ impl KvistDbManager {
             .create_branch_at_commit(branch_slug, CommitId(commit), now_ms)
             .map_err(store_err)?;
         let clone_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
-        let (handle, store_branch_id) = self
-            .bind_branch_listener(branch_id, project_id, branch_slug, store, 1, None)
-            .await?;
+        let (_, handle, store_branch_id) =
+            self.start_branch(branch_id, project_id, branch_slug, store, 1, None)?;
         let password = self.branch_password(project_id, branch_slug, 1)?;
         let total_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
         Ok(KvistDbBranchCreated {
@@ -1129,17 +1116,14 @@ impl KvistDbManager {
             "kvistdb_archive_disaster_recovery"
         };
         let clone_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
-        let (handle, store_branch_id) = match self
-            .bind_branch_listener(
-                branch_id,
-                project_id,
-                new_branch_slug,
-                store.clone(),
-                1,
-                None,
-            )
-            .await
-        {
+        let (_, handle, store_branch_id) = match self.start_branch(
+            branch_id,
+            project_id,
+            new_branch_slug,
+            store.clone(),
+            1,
+            None,
+        ) {
             Ok(bound) => bound,
             Err(err) => {
                 let _ = store.delete_branch(new_branch_slug);
@@ -1218,9 +1202,9 @@ impl KvistDbManager {
     }
 
     pub async fn shutdown_all(&self) {
-        let keys: Vec<String> = self.listeners.iter().map(|e| e.key().clone()).collect();
+        let keys: Vec<String> = self.running.iter().map(|e| e.key().clone()).collect();
         for k in keys {
-            if let Some((_, l)) = self.listeners.remove(&k) {
+            if let Some((_, l)) = self.running.remove(&k) {
                 let _ = l.shutdown_tx.send(true);
             }
         }

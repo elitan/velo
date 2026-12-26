@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "INSERT INTO branches\n               (id, project_id, parent_branch_id, slug, name, is_root, protected, slot_id, status, clone_strategy,\n                backend_port, last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,\n                expires_at, last_active_at, created_at, updated_at, durable, store_branch_id)\n               VALUES ($1, $2, NULL, 'main', 'main', true, true, $3, $4, $5, $6, $7, NULL, 0, false, NULL, $8, $8, $8, true, $9)\n               RETURNING *",
+  "query": "INSERT INTO branches\n           (id, project_id, parent_branch_id, slug, name, is_root, slot_id, status, clone_strategy,\n            last_create_ms, last_wake_ms, logical_bytes, auto_scale_to_zero,\n            expires_at, last_active_at, created_at, updated_at, durable, store_branch_id)\n           VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9, NULL, 0, false, NULL, $10, $10, $10, true, $11)\n           RETURNING *",
   "describe": {
     "columns": [
       {
@@ -258,7 +258,7 @@
       }
     ],
     "parameters": {
-      "Right": 9
+      "Right": 11
     },
     "nullable": [
       false,
@@ -286,5 +286,5 @@
       true
     ]
   },
-  "hash": "1b78fe4681092e80d0be2129f5b115e2ea22d5aa521122deb6a6ef53d5e6fc0f"
+  "hash": "95a159e3f94f134359041699a6b426391d4a076ef10f310d548a5b8d419c347f"
 }

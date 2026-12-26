@@ -16,7 +16,6 @@ pub struct BranchRoute {
     /// Canonical route keys that map to this branch (e.g. `project/branch`, `project.branch`,
     /// and if it belongs to the default project, also bare `branch`).
     pub route_keys: Vec<String>,
-    pub backend_port: u16,
     pub state: BranchLifecycleState,
     pub is_root: bool,
     pub auto_scale_to_zero: bool,
@@ -118,18 +117,11 @@ impl BranchRouteTable {
         }
     }
 
-    /// Atomically swap backend port and lifecycle state for an existing branch without losing atomics.
-    pub fn update_backend(
-        &self,
-        branch_id: &str,
-        backend_port: u16,
-        state: BranchLifecycleState,
-        wake_ms: Option<f64>,
-    ) {
+    /// Mark a branch as running. `wake_ms` is how long it took to start, if it was not already.
+    pub fn mark_running(&self, branch_id: &str, wake_ms: Option<f64>) {
         if let Some(existing) = self.slots.get(branch_id) {
             if let Ok(mut w) = existing.route.write() {
-                w.backend_port = backend_port;
-                w.state = state;
+                w.state = BranchLifecycleState::Running;
                 w.last_active_at = Utc::now();
                 if let Some(ms) = wake_ms {
                     w.last_wake_ms = Some(ms);

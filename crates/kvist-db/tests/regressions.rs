@@ -19,7 +19,7 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_open_shares_one_store_and_one_listener() {
+async fn concurrent_open_shares_one_store_and_one_server() {
     let dir = temp_dir("mgr");
     let mgr = Arc::new(KvistDbManager::new(&dir).unwrap());
 
@@ -41,23 +41,16 @@ async fn concurrent_open_shares_one_store_and_one_listener() {
     let kept = mgr.get_or_open_store("p").unwrap();
     assert_eq!(kept.list_branches().len(), 9);
 
-    let tasks: Vec<_> = (0..8)
-        .map(|_| {
-            let mgr = Arc::clone(&mgr);
-            tokio::spawn(async move {
-                mgr.ensure_branch_port("p", "b0", "b0", 1, None)
-                    .await
-                    .unwrap()
-                    .0
-            })
-        })
-        .collect();
-    let mut ports = Vec::new();
-    for t in tasks {
-        ports.push(t.await.unwrap());
-    }
-    ports.dedup();
-    assert_eq!(ports.len(), 1, "{ports:?}");
+    let starts: Vec<_> = std::thread::scope(|s| {
+        let start = || mgr.ensure_branch_running("p", "b0", "b0", 1, None).unwrap();
+        let threads: Vec<_> = (0..8).map(|_| s.spawn(start)).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    // They all got the same server: stopping the branch stops all of them.
+    assert!(starts.iter().all(|(backend, _)| backend.connect().is_ok()));
+    mgr.stop_branch("b0");
+    assert!(starts.iter().all(|(backend, _)| backend.connect().is_err()));
+    assert!(mgr.connect_branch("b0").is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

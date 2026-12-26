@@ -125,7 +125,6 @@ pub struct ComputeConfig {
 pub struct ComputeHandle {
     pub branch_id: String,
     pub pid: u32,
-    pub port: u16,
     pub pgdata_dir: PathBuf,
     pub socket_dir: PathBuf,
     pub state: BranchLifecycleState,

@@ -7,6 +7,7 @@ use kvist_db::KvistDbManager;
 use kvist_proxy::{BranchLifecycleController, WakeOutcome};
 use northstack::Realtime;
 use sqlx::SqlitePool;
+use tokio::io::DuplexStream;
 use uuid::Uuid;
 
 use crate::db::{BranchEventType, BranchStatus};
@@ -21,6 +22,10 @@ pub struct ControlPlaneLifecycleController {
 
 #[async_trait]
 impl BranchLifecycleController for ControlPlaneLifecycleController {
+    fn connect_branch(&self, branch_id: &str) -> Result<DuplexStream> {
+        self.kvistdb.connect_branch(branch_id)
+    }
+
     async fn wake_branch(&self, branch_id_str: &str) -> Result<WakeOutcome> {
         let branch_id = Uuid::parse_str(branch_id_str)
             .map_err(|e| KvistError::InvalidInput(format!("invalid branch uuid: {e}")))?;
@@ -35,21 +40,17 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
         .ok_or_else(|| KvistError::NotFound(format!("branch {branch_id} not found")))?;
 
         let expected_store_id = row.store_branch_id.and_then(|v| u64::try_from(v).ok());
-        let (port, wake_ms) = self
-            .kvistdb
-            .ensure_branch_port(
-                &row.project_id.to_string(),
-                branch_id_str,
-                &row.slug,
-                row.password_version.max(1) as u64,
-                expected_store_id,
-            )
-            .await?;
+        let (_, wake_ms) = self.kvistdb.ensure_branch_running(
+            &row.project_id.to_string(),
+            branch_id_str,
+            &row.slug,
+            row.password_version.max(1) as u64,
+            expected_store_id,
+        )?;
         if wake_ms > 0.0 {
-            self.record_wake(branch_id, port, wake_ms).await;
+            self.record_wake(branch_id, wake_ms).await;
         }
         Ok(WakeOutcome {
-            backend_port: port,
             wake_ms,
             was_frozen: false,
         })
@@ -64,12 +65,12 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
         let branch_id = Uuid::parse_str(branch_id_str)
             .map_err(|e| KvistError::InvalidInput(format!("invalid branch uuid: {e}")))?;
 
-        self.kvistdb.stop_listener(branch_id_str);
+        self.kvistdb.stop_branch(branch_id_str);
 
         let now = Utc::now();
         let status = BranchStatus::Stopped;
         let _ = sqlx::query!(
-            r#"UPDATE branches SET status = $1, backend_port = NULL, updated_at = $2 WHERE id = $3"#,
+            r#"UPDATE branches SET status = $1, updated_at = $2 WHERE id = $3"#,
             status,
             now,
             branch_id
@@ -80,9 +81,9 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
         self.insert_event(
             branch_id,
             BranchEventType::Stopped,
-            Some("kvistdb_listener_stop"),
+            Some("kvistdb_stop"),
             None,
-            Some("Stopped branch wire listener (0 KB RAM)"),
+            Some("Stopped branch (0 KB RAM)"),
         )
         .await;
         self.realtime.invalidate_many(["branches", "system"]);
@@ -91,16 +92,14 @@ impl BranchLifecycleController for ControlPlaneLifecycleController {
 }
 
 impl ControlPlaneLifecycleController {
-    async fn record_wake(&self, branch_id: Uuid, port: u16, wake_ms: f64) {
+    async fn record_wake(&self, branch_id: Uuid, wake_ms: f64) {
         let now = Utc::now();
         let status = BranchStatus::Running;
-        let port_i64 = i64::from(port);
         let _ = sqlx::query!(
             r#"UPDATE branches
-               SET status = $1, backend_port = $2, last_wake_ms = $3, last_active_at = $4, updated_at = $4
-               WHERE id = $5"#,
+               SET status = $1, last_wake_ms = $2, last_active_at = $3, updated_at = $3
+               WHERE id = $4"#,
             status,
-            port_i64,
             wake_ms,
             now,
             branch_id
@@ -113,7 +112,7 @@ impl ControlPlaneLifecycleController {
             BranchEventType::ColdWoken,
             Some("kvistdb_instant_wake"),
             Some(wake_ms),
-            Some(&format!("Bound KvistDB branch listener in {wake_ms:.3}ms")),
+            Some(&format!("Started KvistDB branch in {wake_ms:.3}ms")),
         )
         .await;
         self.realtime.invalidate_many(["branches", "system"]);

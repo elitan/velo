@@ -294,25 +294,20 @@ async fn kvistdb_end_to_end_control_plane_zero_postgres() {
         .parse()
         .unwrap();
 
-    // Connect directly to main's in-process PG wire listener (using main's branch password)
+    // Connect directly to main's in-process PG wire server (using main's branch password)
     // and verify `LISTEN kvist_branch_main`!
-    let main_port = kvistdb
-        .get_handle(&main_id.to_string())
-        .expect("main listener handle")
-        .port;
+    let main_stream = kvistdb.connect_branch(&main_id.to_string()).unwrap();
     let main_pw = proj
         .connection
         .password
         .as_deref()
         .expect("main branch password");
-    let (sub_client, mut sub_conn) = tokio_postgres::connect(
-        &format!(
-            "host=127.0.0.1 port={main_port} user=postgres password={main_pw} dbname=postgres"
-        ),
-        tokio_postgres::NoTls,
-    )
-    .await
-    .unwrap();
+    let (sub_client, mut sub_conn) = tokio_postgres::Config::new()
+        .user("postgres")
+        .password(main_pw)
+        .connect_raw(main_stream, tokio_postgres::NoTls)
+        .await
+        .unwrap();
     let (notif_tx, mut notif_rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         let mut stream = std::future::poll_fn(move |cx| sub_conn.poll_message(cx));

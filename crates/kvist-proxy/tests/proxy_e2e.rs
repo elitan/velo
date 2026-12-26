@@ -15,7 +15,7 @@ use kvist_proxy::{
     ProxyTlsConfig, WakeOutcome,
 };
 use rustls_pki_types::pem::PemObject;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_postgres::NoTls;
 use tokio_util::sync::CancellationToken;
@@ -29,6 +29,10 @@ struct TestController {
 
 #[async_trait]
 impl BranchLifecycleController for TestController {
+    fn connect_branch(&self, branch_id: &str) -> Result<DuplexStream> {
+        self.kvistdb.connect_branch(branch_id)
+    }
+
     async fn wake_branch(&self, branch_id: &str) -> Result<WakeOutcome> {
         let slug = self
             .slugs
@@ -40,12 +44,10 @@ impl BranchLifecycleController for TestController {
             .get(branch_id)
             .map(|v| *v.value())
             .unwrap_or(1);
-        let (port, wake_ms) = self
-            .kvistdb
-            .ensure_branch_port(&self.project_id, branch_id, &slug, ver, None)
-            .await?;
+        let (_, wake_ms) =
+            self.kvistdb
+                .ensure_branch_running(&self.project_id, branch_id, &slug, ver, None)?;
         Ok(WakeOutcome {
-            backend_port: port,
             wake_ms,
             was_frozen: false,
         })
@@ -56,7 +58,7 @@ impl BranchLifecycleController for TestController {
     }
 
     async fn stop_branch(&self, branch_id: &str) -> Result<()> {
-        self.kvistdb.stop_listener(branch_id);
+        self.kvistdb.stop_branch(branch_id);
         Ok(())
     }
 }
@@ -92,7 +94,7 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
     let main_pw = main_branch.password.clone().expect("main password");
     controller.slugs.insert("b-main".into(), "main".into());
     execute_sql(
-        main_branch.handle.port,
+        &kvistdb.backend("b-main").unwrap(),
         "postgres",
         Some(&main_pw),
         "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'from-main');",
@@ -110,7 +112,7 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
     assert_ne!(main_pw, feat_pw);
     controller.slugs.insert("b-feat".into(), "feat-x".into());
     execute_sql(
-        feat.handle.port,
+        &kvistdb.backend("b-feat").unwrap(),
         "postgres",
         Some(&feat_pw),
         "UPDATE notes SET body = 'from-feat-x' WHERE id = 1;",
@@ -124,7 +126,6 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
         project_slug: "acme".into(),
         branch_slug: "main".into(),
         route_keys: vec!["main".into(), "acme/main".into(), "acme.main".into()],
-        backend_port: main_branch.handle.port,
         state: BranchLifecycleState::Running,
         is_root: true,
         auto_scale_to_zero: false,
@@ -138,7 +139,6 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
         project_slug: "acme".into(),
         branch_slug: "feat-x".into(),
         route_keys: vec!["feat-x".into(), "acme/feat-x".into(), "acme.feat-x".into()],
-        backend_port: feat.handle.port,
         state: BranchLifecycleState::Running,
         is_root: false,
         auto_scale_to_zero: true,
@@ -217,8 +217,8 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
         assert_eq!(err.code().map(|c| c.code()), Some("28P01"), "{bad_url}");
     }
 
-    // 4. Stop listener -> 10 concurrent thundering-herd connections through proxy!
-    kvistdb.stop_listener("b-feat");
+    // 4. Stop the branch -> 10 concurrent thundering-herd connections through proxy!
+    kvistdb.stop_branch("b-feat");
     routes.update_state("b-feat", BranchLifecycleState::Stopped);
     let t_cold = Instant::now();
     let mut futs = Vec::new();
@@ -248,9 +248,8 @@ async fn single_port_routing_coalesced_wake_and_atomic_rollback() {
     kvistdb
         .create_snapshot("proj-acme", "snap-before-drop", "feat-x")
         .unwrap();
-    let h = kvistdb.get_handle("b-feat").unwrap();
     execute_sql(
-        h.port,
+        &kvistdb.backend("b-feat").unwrap(),
         "postgres",
         Some(&feat_pw),
         "DROP TABLE notes;",
@@ -293,7 +292,6 @@ async fn proxy_tls_sni_and_connection_limits() {
         project_slug: "acme".into(),
         branch_slug: "main".into(),
         route_keys: vec!["main".into(), "acme/main".into(), "acme.main".into()],
-        backend_port: main_branch.handle.port,
         state: BranchLifecycleState::Running,
         is_root: true,
         auto_scale_to_zero: false,

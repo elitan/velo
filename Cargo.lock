@@ -1228,6 +1228,7 @@ dependencies = [
  "hmac 0.12.1",
  "kvist-core",
  "kvist-db",
+ "libc",
  "rand 0.9.5",
  "rustls",
  "rustls-pki-types",

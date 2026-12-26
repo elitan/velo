@@ -26,7 +26,9 @@ pub async fn metadata(
         .map_err(map_kvist_err)?;
     let pw = ep.password.as_deref();
 
-    let databases = list_databases(ep.port, pw).await.map_err(map_kvist_err)?;
+    let databases = list_databases(&ep.backend, pw)
+        .await
+        .map_err(map_kvist_err)?;
     let selected_database = input
         .database
         .filter(|d| databases.contains(d))
@@ -39,7 +41,7 @@ pub async fn metadata(
         })
         .unwrap_or_else(|| "postgres".to_string());
 
-    let schemas = list_schemas(ep.port, &selected_database, pw)
+    let schemas = list_schemas(&ep.backend, &selected_database, pw)
         .await
         .map_err(map_kvist_err)?;
     let selected_schema = input
@@ -54,7 +56,7 @@ pub async fn metadata(
         })
         .unwrap_or_else(|| "public".to_string());
 
-    let tables = list_tables(ep.port, &selected_database, pw, &selected_schema)
+    let tables = list_tables(&ep.backend, &selected_database, pw, &selected_schema)
         .await
         .map_err(map_kvist_err)?;
 
@@ -73,7 +75,7 @@ pub async fn rows(ctx: Ctx<AppState>, input: ExplorerRowsInput) -> RpcResult<Exp
         .await
         .map_err(map_kvist_err)?;
     let page = get_table_rows(
-        ep.port,
+        &ep.backend,
         &input.database,
         ep.password.as_deref(),
         &input.schema,
@@ -123,7 +125,7 @@ pub async fn run_sql_inner(
     let db = input.database.as_deref().unwrap_or("postgres");
 
     let result = execute_sql_at_commit(
-        ep.port,
+        &ep.backend,
         db,
         ep.password.as_deref(),
         sql,

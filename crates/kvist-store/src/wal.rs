@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::dag::{CommitId, MergeStrategy};
 use crate::error::{Result, StoreError};
 use crate::io::StorageIo;
-use crate::page::{checksum64, checksum64_prefix16};
+use crate::page::checksum64_prefix16;
 
 pub const WAL_MAGIC: [u8; 4] = *b"VLWL";
 pub const WAL_HEADER_SIZE: usize = 24;
@@ -402,22 +402,27 @@ pub fn decode_wal_op(src: &[u8]) -> Result<WalOp> {
     Ok(op)
 }
 
+/// The WAL file grows in steps of this size, so that most syncs need not update its size on disk.
+pub(crate) const WAL_GROW_BYTES: u64 = 8 * 1024 * 1024;
+
+/// A checkpoint keeps this much of the file for the next records and gives the rest back.
+const WAL_RECYCLE_BYTES: u64 = 2 * WAL_GROW_BYTES;
+
 /// Sequential checksummed Write-Ahead Log with batched group-commit writes.
+///
+/// A checkpoint does not empty the file: the next records overwrite the old ones. LSNs never
+/// repeat, so [`WalReader`] can tell what is left of the old ones by their LSN.
 pub struct Wal {
     next_lsn: u64,
     write_offset: u64,
-    prealloc_len: u64,
     encode_buf: Vec<u8>,
 }
-
-const WAL_PREALLOC_CHUNK: u64 = 8 * 1024 * 1024; // 8 MB pre-allocated WAL segments
 
 impl Wal {
     pub fn new(next_lsn: u64, write_offset: u64) -> Self {
         Self {
             next_lsn,
             write_offset,
-            prealloc_len: write_offset,
             encode_buf: Vec::with_capacity(4096),
         }
     }
@@ -576,18 +581,6 @@ impl Wal {
         Ok((lsn, file_off))
     }
 
-    /// Ensure physical extents are pre-allocated up to at least `end_offset` (no-op on `SimIo`).
-    #[inline]
-    pub fn ensure_prealloc(&mut self, io: &dyn StorageIo, end_offset: u64) -> Result<()> {
-        if end_offset > self.prealloc_len {
-            let chunks = end_offset.div_ceil(WAL_PREALLOC_CHUNK);
-            let target = chunks * WAL_PREALLOC_CHUNK;
-            io.preallocate(target)?;
-            self.prealloc_len = target;
-        }
-        Ok(())
-    }
-
     /// Append a batch of operations (group commit) in a single sequential write + optional sync,
     /// reusing `self.encode_buf` with zero per-commit heap allocations.
     pub fn append_batch(&mut self, io: &dyn StorageIo, ops: &[WalOp], sync: bool) -> Result<u64> {
@@ -602,9 +595,6 @@ impl Wal {
             let (lsn, _) = self.encode_op_into(op, &mut tmp)?;
             last_lsn = lsn;
         }
-        if sync {
-            let _ = self.ensure_prealloc(io, self.write_offset);
-        }
         let res = io.write_at(start_off, &tmp);
         self.encode_buf = tmp;
         res?;
@@ -614,69 +604,146 @@ impl Wal {
         Ok(last_lsn)
     }
 
-    /// Truncate WAL after a successful dual-superblock checkpoint.
+    /// Start over at the beginning of the file, after a checkpoint that includes all records.
     pub fn reset_after_checkpoint(&mut self, io: &dyn StorageIo) -> Result<()> {
-        io.truncate(0)?;
+        if self.write_offset == 0 {
+            return Ok(());
+        }
+        if io.len()? > WAL_RECYCLE_BYTES {
+            io.truncate(WAL_RECYCLE_BYTES)?;
+        }
+        // Only marks the log as empty. If this gets lost, the old records are still recognized as
+        // part of the checkpoint.
+        io.write_at(0, &[0; WAL_HEADER_SIZE])?;
         io.sync()?;
         self.write_offset = 0;
-        self.prealloc_len = 0;
         Ok(())
     }
 
-    /// Scan all valid records from offset 0, stopping cleanly at any torn/corrupt tail.
-    /// Returns `(valid_records, valid_end_offset)`.
-    pub fn recover(io: &dyn StorageIo) -> Result<(Vec<WalRecord>, u64)> {
-        Self::recover_mode(io, true)
+    /// No records at the start of the file, i.e. nothing that is missing in the last checkpoint.
+    pub fn is_blank(io: &dyn StorageIo) -> Result<bool> {
+        let mut magic = [0u8; 4];
+        Ok(io.read_at(0, &mut magic)? < magic.len() || magic != WAL_MAGIC)
+    }
+}
+
+/// Reads this much at a time, or one record if that is larger.
+const READ_CHUNK: usize = 256 * 1024;
+
+/// Reads the records of a WAL file in order, without holding more than a chunk of it in memory.
+///
+/// The log ends at the first record that is torn, damaged, or does not have the expected LSN. The
+/// latter is left over from before a checkpoint.
+pub struct WalReader<'a> {
+    io: &'a dyn StorageIo,
+    file_len: u64,
+    checkpoint_lsn: u64,
+    last_lsn: Option<u64>,
+    /// End of the last valid record.
+    end: u64,
+    /// Part of the file, starting at `buf_at`.
+    buf: Vec<u8>,
+    buf_at: u64,
+}
+
+impl<'a> WalReader<'a> {
+    /// `checkpoint_lsn` is the last LSN that the data file includes.
+    pub fn new(io: &'a dyn StorageIo, checkpoint_lsn: u64) -> Result<Self> {
+        Ok(Self {
+            io,
+            file_len: io.len()?,
+            checkpoint_lsn,
+            last_lsn: None,
+            end: 0,
+            buf: Vec::new(),
+            buf_at: 0,
+        })
     }
 
-    /// Scan all valid records from offset 0, stopping cleanly at any torn/corrupt tail.
-    /// When `truncate_tail` is false (read-only open), leaves trailing bytes untouched.
-    pub fn recover_mode(io: &dyn StorageIo, truncate_tail: bool) -> Result<(Vec<WalRecord>, u64)> {
-        let total_len = io.len()?;
-        let mut records = Vec::new();
-        let mut off = 0u64;
-        let mut hdr = [0u8; WAL_HEADER_SIZE];
+    /// LSN of the last record that was read.
+    pub fn last_lsn(&self) -> Option<u64> {
+        self.last_lsn
+    }
 
-        while off + WAL_HEADER_SIZE as u64 <= total_len {
-            let n = io.read_at(off, &mut hdr)?;
-            if n < WAL_HEADER_SIZE || hdr[0..4] != WAL_MAGIC {
-                break;
-            }
-            let payload_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-            let lsn = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-            let stored_csum = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-
-            if off + WAL_HEADER_SIZE as u64 + payload_len as u64 > total_len {
-                // Torn tail record — stop cleanly.
-                break;
-            }
-            let mut payload = vec![0u8; payload_len];
-            let pn = io.read_at(off + WAL_HEADER_SIZE as u64, &mut payload)?;
-            if pn < payload_len {
-                break;
-            }
-
-            let mut csum_input = Vec::with_capacity(16 + payload_len);
-            csum_input.extend_from_slice(&hdr[0..16]);
-            csum_input.extend_from_slice(&payload);
-            if checksum64(&csum_input) != stored_csum {
-                // Corrupt/torn tail record — stop cleanly.
-                break;
-            }
-
-            let Ok(op) = decode_wal_op(&payload) else {
-                break;
-            };
-            records.push(WalRecord { lsn, op });
-            off += WAL_HEADER_SIZE as u64 + payload_len as u64;
+    /// The next record, also if the checkpoint already includes it. `None` at the end of the log.
+    pub fn next_record(&mut self) -> Result<Option<WalRecord>> {
+        let Some(hdr) = self.peek(WAL_HEADER_SIZE)? else {
+            return Ok(None);
+        };
+        if hdr[0..4] != WAL_MAGIC {
+            return Ok(None);
         }
-
-        // Truncate any torn bytes beyond the last valid record so future appends stay aligned.
-        if truncate_tail && off < total_len {
-            io.truncate(off)?;
-            io.sync()?;
+        let hdr16: [u8; 16] = hdr[0..16].try_into().unwrap();
+        let payload_len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+        let lsn = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let stored_csum = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+        if !self.is_next(lsn) {
+            return Ok(None);
         }
+        let Some(record) = self.peek(WAL_HEADER_SIZE + payload_len)? else {
+            return Ok(None);
+        };
+        let payload = &record[WAL_HEADER_SIZE..];
+        if checksum64_prefix16(&hdr16, payload) != stored_csum {
+            return Ok(None);
+        }
+        let Ok(op) = decode_wal_op(payload) else {
+            return Ok(None);
+        };
+        self.end += (WAL_HEADER_SIZE + payload_len) as u64;
+        self.last_lsn = Some(lsn);
+        Ok(Some(WalRecord { lsn, op }))
+    }
 
-        Ok((records, off))
+    fn is_next(&self, lsn: u64) -> bool {
+        match self.last_lsn {
+            None => true,
+            // Older versions went on after the old records if they crashed during a checkpoint,
+            // even if the last ones before it never got to the disk.
+            Some(last) => {
+                lsn == last + 1 || (last < self.checkpoint_lsn && lsn == self.checkpoint_lsn + 1)
+            }
+        }
+    }
+
+    /// The `len` bytes after the last valid record. `None` if the file ends before.
+    fn peek(&mut self, len: usize) -> Result<Option<&[u8]>> {
+        let in_file = self.file_len.saturating_sub(self.end);
+        if (len as u64) > in_file {
+            return Ok(None);
+        }
+        let start = ((self.end - self.buf_at) as usize).min(self.buf.len());
+        if self.buf.len() - start >= len {
+            return Ok(Some(&self.buf[start..start + len]));
+        }
+        self.buf.drain(..start);
+        self.buf_at = self.end;
+        let kept = self.buf.len();
+        let want = len.max((READ_CHUNK as u64).min(in_file) as usize);
+        // Let go of the memory of a huge record.
+        self.buf.shrink_to(want);
+        self.buf.resize(want, 0);
+        let n = self
+            .io
+            .read_at(self.end + kept as u64, &mut self.buf[kept..])?;
+        self.buf.truncate(kept + n);
+        Ok(self.buf.get(..len))
+    }
+
+    /// The log to continue with once all records were read. Unless the file is `read_only`, cuts
+    /// off everything after the last one: a lost record must not come back after new ones.
+    pub fn into_wal(self, read_only: bool) -> Result<Wal> {
+        let last_lsn = self.last_lsn.unwrap_or(0).max(self.checkpoint_lsn);
+        // Start over if the checkpoint includes everything.
+        let end = if last_lsn > self.checkpoint_lsn {
+            self.end
+        } else {
+            0
+        };
+        if !read_only && end < self.file_len {
+            self.io.truncate(end)?;
+            self.io.sync()?;
+        }
+        Ok(Wal::new(last_lsn + 1, end))
     }
 }
