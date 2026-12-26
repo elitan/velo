@@ -105,12 +105,12 @@ await kvistLive.deleteBranch(branch);
 
 ## Page Loads and the Connection Pool
 
-The live queries on a page load in parallel if the engine knows the size of your connection pool. It then runs up to just under half of the pool at a time (4 of 10, at most 8), and never more than one per page when many pages load at once.
+The live queries on a page load in parallel if the engine knows the size of your connection pool. One page can then use up to just under half of the pool (4 of 10, at most 8). Extra queries of a page only start when no other page waits for its first one, and updates after a commit do not wait for them.
 
 - `pgPoolAdapter` and `drizzleAdapter` find the size themselves.
 - Kysely hides its pool, so pass the size: `kyselyAdapter(db, { maxConnections: pool.options.max })`. Without it, a page loads one query after the other.
 - In `connect`, do the same for the pools of other branches. Each branch has its own limit.
-- `maxParallelLoads` in `createKvistLive` sets another limit.
+- `maxParallelLoads` in `createKvistLive` sets another limit, up to the pool size minus two. `1` turns parallel loads off.
 
 **Use only `trx` in a live query handler.** A query through `db` or the pool needs a second connection while the first one is held, so enough of them at once wait for each other forever. It also reads outside the snapshot, and changes to that data do not update the live query.
 

@@ -105,7 +105,7 @@ describe("KvistLiveSession message order", () => {
       [undefined, 1, 1],
       [3, 10, 3],
       [1, 10, 1],
-      [50, 5, 4],
+      [50, 5, 3],
     ] as const) {
       const { main, open } = setup(limit, poolSize);
       const page = open();
@@ -221,6 +221,79 @@ describe("KvistLiveSession message order", () => {
     expect(engine.metrics.activeSharedSubscriptions).toBe(1);
     await b.sess.close();
     expect(main.readSets.size).toBe(0);
+  });
+
+  it("runs a changed query again even if its only page is closing", async () => {
+    const { runs, engine, open } = setup();
+    let version = 1;
+    const query = async ({ dependsOn }: { dependsOn: (tag: string) => void }) => {
+      dependsOn("news");
+      return version;
+    };
+    engine.defineQuery("news", query, { shared: true });
+    const news = { type: "subscribe", subKey: "n", queryName: "news", input: null };
+    const [a, c] = [open(), open()];
+    await a.say(news);
+    void a.sub("slow", { ms: 60 });
+    while (runs.length < 1) await Bun.sleep(1);
+    // The page waits for its slow query before it unsubscribes from the other one.
+    const closed = a.sess.close();
+    version = 2;
+    await engine.invalidateTag("news");
+    await c.say(news);
+    expect(c.batches()[0]!.patches[0]!.data).toBe(2);
+    await closed;
+    await c.sess.close();
+  });
+
+  it("keeps other pages and updates going while one page's queries never end", async () => {
+    const { engine, open } = setup();
+    let version = 1;
+    const query = async ({ dependsOn }: { dependsOn: (tag: string) => void }) => {
+      dependsOn("news");
+      return version;
+    };
+    engine.defineQuery("own", query);
+    engine.defineQuery("shared", query, { shared: true });
+    engine.defineQuery("hangs", () => new Promise(() => {}));
+    const sub = (queryName: string, input: unknown = null) => ({
+      type: "subscribe",
+      subKey: `${queryName}${input}`,
+      queryName,
+      input,
+    });
+    const reader = open();
+    await Promise.all(keys(20).map((k) => reader.say(sub("own", k))));
+
+    const stuck = open();
+    for (const k of keys(20)) void stuck.say(sub("hangs", k));
+    await Bun.sleep(30);
+    const others = Array.from({ length: 8 }, () => open());
+    await Promise.all(others.flatMap((p) => keys(5).map((k) => p.say(sub("own", k)))));
+    expect(others.every((p) => p.batches().length === 5)).toBe(true);
+    version = 2;
+    await engine.invalidateTag("news");
+    for (const p of [reader, ...others]) expect(p.batches().at(-1)!.patches[0]!.data).toBe(2);
+    expect(reader.batches().at(-1)!.patches).toHaveLength(20);
+  });
+
+  it("does not wait for a shared query that is stuck behind another page's queries", async () => {
+    const { side, engine, open } = setup();
+    engine.defineQuery("shared", async () => "ok", { shared: true });
+    engine.defineQuery("hangs", () => new Promise(() => {}));
+    const [stuck, other] = [open(), open()];
+    for (const p of [stuck, other]) await p.say({ type: "set_branch", branch: "side" });
+    // This branch runs two at a time, so the shared query waits.
+    for (const input of [1, 2]) {
+      void stuck.say({ type: "subscribe", subKey: `${input}`, queryName: "hangs", input });
+    }
+    const shared = { type: "subscribe", subKey: "s", queryName: "shared", input: null };
+    void stuck.say(shared);
+    while (side.running < 2) await Bun.sleep(1);
+    await Bun.sleep(10);
+    await Promise.all([other.sub("first", { ms: 30 }), other.say(shared)]);
+    expect(other.batches()).toHaveLength(2);
+    expect(stuck.batches()).toHaveLength(1);
   });
 
   it("closes cleanly in the middle of a branch switch", async () => {

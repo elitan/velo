@@ -5,45 +5,69 @@ const MAX_LOADS = 8;
 /**
  * How many live queries may run at the same time so that a page can load several in parallel.
  *
- * A handler that takes a second connection while its transaction is open waits forever if other
- * handlers hold all of them. So this stays below half of the pool, which is safe even if every
- * handler takes two more, and a pool of unknown size gets no parallel loads.
+ * This stays below half of the pool, so that one page never takes most of it. A pool of unknown
+ * size gets no parallel loads.
  */
 export function loadLimit(poolSize: number | undefined, wanted: number | undefined): number {
-  let limit = wanted ?? (poolSize === undefined ? 1 : Math.min(MAX_LOADS, (poolSize - 1) / 2));
-  if (poolSize !== undefined) limit = Math.min(limit, poolSize - 1);
+  if (poolSize === undefined) return 1;
+  const limit = Math.min(wanted ?? Math.min(MAX_LOADS, (poolSize - 1) / 2), poolSize - 2);
   return Math.max(1, Math.floor(limit));
 }
 
+interface Turn {
+  query: unknown;
+  /** Everybody who waits for this query. */
+  pages: unknown[];
+  start: (page: unknown) => void;
+}
+
 /**
- * Lets every page run one query at any time, and more while fewer than `limit` run in total.
+ * Lets every page run one query as soon as it wants to, and more only while fewer than `limit`
+ * run in total.
  *
- * If all pages together need more than `limit`, each runs only one: a page's first query waits
- * until no page runs more than one. So this never uses more connections than `limit`, or than
- * pages that load one query after the other.
+ * A first query has to wait in one case: pages run extra queries and only one connection is left.
+ * A handler that needs a second connection can then still get it, so the running queries finish.
  */
 export class LoadGate {
   private total = 0;
   private readonly running = new Map<unknown, number>();
-  private readonly waiting = new Map<unknown, Array<() => void>>();
+  private readonly waiting = new Map<unknown, Turn[]>();
   /** Pages that wait and run nothing. */
   private readonly idle = new Set<unknown>();
+  private readonly turns = new Map<unknown, Turn>();
 
-  constructor(private readonly limit: number) {}
+  constructor(
+    private readonly limit: number,
+    private readonly poolSize = Number.POSITIVE_INFINITY,
+  ) {}
 
-  async run<T>(page: unknown, job: () => Promise<T>): Promise<T> {
-    await new Promise<void>((start) => {
-      const jobs = this.waiting.get(page);
-      if (jobs) jobs.push(start);
-      else this.waiting.set(page, [start]);
-      if (!this.running.has(page)) this.idle.add(page);
-      this.startNext();
+  /** `query` is what `join` can find this job by while it waits. */
+  async run<T>(page: unknown, query: unknown, job: () => Promise<T>): Promise<T> {
+    const startedFor = await new Promise<unknown>((start) => {
+      const turn: Turn = { query, pages: [], start };
+      this.turns.set(query, turn);
+      this.add(page, turn);
     });
     try {
       return await job();
     } finally {
-      this.finish(page);
+      this.finish(startedFor);
     }
+  }
+
+  /** `page` waits for `query` too, so it must not depend on the turns of the first page. */
+  join(page: unknown, query: unknown): void {
+    const turn = this.turns.get(query);
+    if (turn && !turn.pages.includes(page)) this.add(page, turn);
+  }
+
+  private add(page: unknown, turn: Turn): void {
+    turn.pages.push(page);
+    const line = this.waiting.get(page);
+    if (line) line.push(turn);
+    else this.waiting.set(page, [turn]);
+    if (!this.running.has(page)) this.idle.add(page);
+    this.startNext();
   }
 
   private finish(page: unknown): void {
@@ -60,24 +84,38 @@ export class LoadGate {
 
   private startNext(): void {
     while (this.waiting.size > 0) {
-      const hasRoom = this.total < this.limit;
-      const onePerPage = this.total === this.running.size;
+      const extra = this.total - this.running.size;
       const [idlePage] = this.idle;
-      if (this.idle.size > 0 ? !hasRoom && !onePerPage : !hasRoom) return;
-      const [page] = this.idle.size > 0 ? [idlePage] : this.waiting.keys();
-      this.start(page);
+      if (this.idle.size > 0) {
+        if (extra > 0 && this.total >= this.poolSize - 1) return;
+        this.startOne(idlePage);
+      } else {
+        if (this.total >= this.limit) return;
+        const [page] = this.waiting.keys();
+        this.startOne(page);
+      }
     }
   }
 
-  private start(page: unknown): void {
-    const jobs = this.waiting.get(page)!;
-    const job = jobs.shift()!;
+  private startOne(page: unknown): void {
+    const line = this.waiting.get(page)!;
+    const turn = line[0]!;
     // Pages take turns: this one goes to the end of the line.
     this.waiting.delete(page);
-    if (jobs.length > 0) this.waiting.set(page, jobs);
+    this.waiting.set(page, line);
+    for (const waiting of turn.pages) {
+      const rest = this.waiting.get(waiting)!.filter((t) => t !== turn);
+      if (rest.length > 0) {
+        this.waiting.set(waiting, rest);
+      } else {
+        this.waiting.delete(waiting);
+        this.idle.delete(waiting);
+      }
+    }
+    if (this.turns.get(turn.query) === turn) this.turns.delete(turn.query);
     this.idle.delete(page);
     this.running.set(page, (this.running.get(page) ?? 0) + 1);
     this.total += 1;
-    job();
+    turn.start(page);
   }
 }
