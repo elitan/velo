@@ -7728,6 +7728,8 @@ impl Session {
                         Ok(Value::Array(list))
                     }
                     "current_setting" => {
+                        // `set_config` may change it in the same statement.
+                        count_volatile_call();
                         let key = vals
                             .first()
                             .map(|v| v.to_pg_text().to_ascii_lowercase())

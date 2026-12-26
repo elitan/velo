@@ -141,6 +141,8 @@ impl Session {
     }
 
     pub(super) fn sequence_state(&self, seq: &SequenceSchema) -> SqlResult<SequenceState> {
+        // `nextval` may change it in the same statement.
+        count_volatile_call();
         let key = self.scope_physical_key(&seq.state_key());
         if let Some(cid) = self.effective_as_of_commit() {
             let raw = self.store.read_commit(cid)?.get(&key)?;

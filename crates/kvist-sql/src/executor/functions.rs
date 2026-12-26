@@ -1320,6 +1320,9 @@ fn call(target: Target<'_>, function: &UserFunction, values: Vec<Value>) -> SqlR
     session.check_stack()?;
     let budget = session.budget();
     let is_volatile = function.schema.options.volatility == Volatility::Volatile;
+    if is_volatile {
+        count_volatile_call();
+    }
     // It sees what the running statement has written so far. Others see what the statement sees.
     let before = match (&target, is_volatile) {
         (Target::Shared(session), true) => session.statement.borrow_mut().before.take(),

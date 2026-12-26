@@ -8,6 +8,7 @@ use sha2::Digest;
 
 use crate::catalog::{KvView, from_json};
 use crate::error::{SqlError, SqlResult};
+use crate::eval::count_volatile_call;
 use crate::trgm;
 use crate::types::{DataType, Value};
 
@@ -198,6 +199,7 @@ fn random_bytes(count: i64) -> SqlResult<Value> {
             message: "Length not in range".into(),
         });
     };
+    count_volatile_call();
     let mut bytes = vec![0; count];
     // Straight from the operating system, as these are often keys.
     (OsRng.try_fill_bytes(&mut bytes))

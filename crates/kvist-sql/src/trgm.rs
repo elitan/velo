@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::ast::{BinaryOp, Expr};
 use crate::error::{SqlError, SqlResult};
+use crate::eval::count_volatile_call;
 use crate::executor::for_each_child;
 use crate::interrupt::Interrupt;
 use crate::multimodal::TrigramSearch;
@@ -126,6 +127,7 @@ pub(crate) fn parse_threshold(name: &str, value: &str) -> SqlResult<f64> {
 
 /// `set_limit(real)`. Returns the value of the setting, which the caller has to keep.
 pub(crate) fn set_limit(limit: f64) -> SqlResult<String> {
+    count_volatile_call();
     // PostgreSQL passes it on with six digits.
     let text = format!("{:.6}", limit as f32);
     let text = match text.contains('.') {
@@ -142,6 +144,7 @@ pub(crate) fn set_limit(limit: f64) -> SqlResult<String> {
 
 /// `show_limit()`
 pub(crate) fn show_limit() -> Value {
+    count_volatile_call();
     real(LIMITS.get().similarity as f32)
 }
 

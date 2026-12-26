@@ -673,7 +673,7 @@ fn compare_with_and_without_indexes(mut seed: u64) {
         "CREATE INDEX ON d (cat, n); CREATE INDEX ON d (cat); CREATE INDEX ON d (n);
          CREATE INDEX ON d USING hnsw (v vector_l2_ops);
          CREATE INDEX ON d USING gin (tags); CREATE INDEX ON d USING gin (tsv);
-         CREATE INDEX ON d USING bm25 (body);",
+         CREATE INDEX ON d USING bm25 (body); CREATE INDEX ON d USING gin (body gin_trgm_ops);",
     );
     let conditions = [
         "d.cat = u.cat",
@@ -698,6 +698,8 @@ fn compare_with_and_without_indexes(mut seed: u64) {
         "d.tags @> '{\"k\": 1}'",
         "d.tsv @@ to_tsquery('simple', u.w)",
         "d.tsv @@ to_tsquery('simple', 'red')",
+        "d.body LIKE '%' || u.w || '%'",
+        "d.body % u.w",
         "u.cat = 1",
         "u.id > 3",
         "d.id < 15 AND EXISTS (SELECT 1 FROM d e WHERE e.id = d.id + 1 AND e.cat = u.cat)",
@@ -943,11 +945,55 @@ fn subqueries_that_read_the_outer_row_run_for_every_row() {
         assert_eq!(answer(&mut s, sql), want, "{sql}");
     }
     // Every row gets its own value, even though the subquery reads no other outer value.
-    let sql = "SELECT count(DISTINCT (SELECT random() WHERE now() > '2000-01-01' OR u.id = 1)) FROM users u";
-    assert_eq!(answer(&mut s, sql), "5");
+    for random in ["random()", "gen_random_uuid()", "gen_random_bytes(16)"] {
+        let sql = format!(
+            "SELECT count(DISTINCT (SELECT {random} WHERE now() > '2000-01-01' OR u.id = 1)) FROM users u"
+        );
+        assert_eq!(answer(&mut s, &sql), "5", "{random}");
+    }
     run(&mut s, "CREATE SEQUENCE seq");
     let sql = "SELECT id, (SELECT nextval('seq') WHERE now() > '2000-01-01' OR u.id = 1) FROM users u ORDER BY 1";
     assert_eq!(answer(&mut s, sql), "1|1;2|2;3|3;4|4;5|5");
+    // Functions of the user, with an outer value as argument, and volatile ones.
+    run(
+        &mut s,
+        "CREATE FUNCTION ids(n INT) RETURNS SETOF INT LANGUAGE sql STABLE
+             AS 'SELECT p.id FROM posts p WHERE p.author_id = n';
+         CREATE FUNCTION twice(n INT) RETURNS INT LANGUAGE sql IMMUTABLE AS 'SELECT n * 2';
+         CREATE SEQUENCE calls;
+         CREATE FUNCTION next() RETURNS BIGINT LANGUAGE sql VOLATILE AS 'SELECT nextval(''calls'')';
+         CREATE TABLE log (id INT);
+         CREATE FUNCTION logged() RETURNS BIGINT LANGUAGE plpgsql VOLATILE AS
+             'BEGIN INSERT INTO log VALUES (1); RETURN (SELECT count(*) FROM log); END'",
+    );
+    for (sql, want) in [
+        (
+            "SELECT id, (SELECT count(*) FROM ids(u.id)) FROM users u ORDER BY 1",
+            "1|2;2|3;3|1;4|0;5|0",
+        ),
+        (
+            "SELECT id, (SELECT count(*) FROM posts p WHERE p.id = twice(u.id)) FROM users u ORDER BY 1",
+            "1|1;2|1;3|1;4|0;5|0",
+        ),
+        (
+            "SELECT id, (SELECT next() WHERE now() > '2000-01-01' OR u.id = 1) FROM users u ORDER BY 1",
+            "1|1;2|2;3|3;4|4;5|5",
+        ),
+        (
+            "SELECT id, (SELECT logged() WHERE now() > '2000-01-01' OR u.id = 1) FROM users u ORDER BY 1",
+            "1|1;2|2;3|3;4|4;5|5",
+        ),
+    ] {
+        assert_eq!(answer(&mut s, sql), want, "{sql}");
+    }
+    // Settings and sequences may change in the statement.
+    let sql = "SELECT id, set_config('app.x', id::text, false),
+             (SELECT current_setting('app.x') WHERE now() > '2000-01-01' OR u.id = 1) FROM users u ORDER BY 1";
+    assert_eq!(answer(&mut s, sql), "1|1|1;2|2|2;3|3|3;4|4|4;5|5|5");
+    run(&mut s, "CREATE SEQUENCE seq2");
+    let sql = "SELECT id, nextval('seq2'),
+             (SELECT last_value FROM seq2 WHERE now() > '2000-01-01' OR u.id = 1) FROM users u ORDER BY 1";
+    assert_eq!(answer(&mut s, sql), "1|1|1;2|2|2;3|3|3;4|4|4;5|5|5");
 }
 
 /// `ctid` is a column of every table, but fast scans leave it out.
