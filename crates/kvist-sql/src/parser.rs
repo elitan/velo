@@ -986,13 +986,19 @@ impl Parser {
                         val_parts.push(s)
                     }
                     Token::IntLit(i) => val_parts.push(i.to_string()),
+                    Token::FloatLit(f) => val_parts.push(f.to_string()),
+                    Token::NumericLit(n) => val_parts.push(n),
                     Token::Minus => {
-                        if let Token::IntLit(i) = self.peek().clone() {
+                        let number = match self.peek() {
+                            Token::IntLit(i) => i.to_string(),
+                            Token::FloatLit(f) => f.to_string(),
+                            Token::NumericLit(n) => n.clone(),
+                            _ => String::new(),
+                        };
+                        if !number.is_empty() {
                             self.next();
-                            val_parts.push(format!("-{i}"));
-                        } else {
-                            val_parts.push("-".into());
                         }
+                        val_parts.push(format!("-{number}"));
                     }
                     Token::Comma => val_parts.push(",".into()),
                     _ => {}
@@ -1059,7 +1065,6 @@ impl Parser {
                     cascade,
                 });
             }
-            // `RESET ALL` keeps the settings of this connection.
             if !self.is_kw("ALL") {
                 let mut name = self.parse_ident()?;
                 if self.eat(&Token::Dot) {
@@ -1071,14 +1076,23 @@ impl Parser {
                     is_local: false,
                 });
             }
-            while !self.at_eof() && !matches!(self.peek(), Token::Semi) {
-                self.next();
-            }
-            return Ok(Statement::Empty);
+            self.next();
+            return Ok(Statement::ResetAll);
+        }
+        if self.eat_kw("DEALLOCATE") {
+            let _ = self.eat_kw("PREPARE");
+            return Ok(Statement::Deallocate(match self.eat_kw("ALL") {
+                true => None,
+                false => Some(self.parse_ident()?),
+            }));
+        }
+        if self.is_kw("DISCARD") && self.is_kw_at(1, "ALL") {
+            self.next();
+            self.next();
+            return Ok(Statement::DiscardAll);
         }
         // Gracefully ignore harmless Postgres session/metadata commands
-        if self.eat_kw("DEALLOCATE")
-            || self.eat_kw("DISCARD")
+        if self.eat_kw("DISCARD")
             || self.eat_kw("LISTEN")
             || self.eat_kw("UNLISTEN")
             || self.eat_kw("COMMENT")

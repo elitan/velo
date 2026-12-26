@@ -49,6 +49,7 @@ mod fast;
 mod levels;
 mod select;
 mod sequences;
+mod settings;
 mod windows;
 
 pub(crate) use columns::compute_generated;
@@ -581,6 +582,8 @@ pub struct Session {
     /// Last accumulated `ReadSet` for standalone auto-commit tracked queries.
     last_read_set: RefCell<Option<ReadSet>>,
     settings: HashMap<String, String>,
+    /// What `RESET` goes back to, where that is not the default of the server.
+    startup_settings: HashMap<String, String>,
     /// Deferred `set_config(name, val, is_local)` updates collected while evaluating expressions.
     /// `None` means reset to default (NULL passed to `set_config`); `Some(v)` stores `v` literally.
     pending_settings: RefCell<Vec<(String, Option<String>, bool)>>,
@@ -775,6 +778,7 @@ impl Session {
             channel_actions: Vec::new(),
             last_read_set: RefCell::new(None),
             settings,
+            startup_settings: HashMap::new(),
             pending_settings: RefCell::new(Vec::new()),
             outer_scope: RefCell::default(),
             in_statement: false,
@@ -1794,6 +1798,9 @@ impl Session {
             | Statement::Unlisten { .. }
             | Statement::Notify { .. }
             | Statement::Explain { .. }
+            | Statement::Deallocate(_)
+            | Statement::ResetAll
+            | Statement::DiscardAll
             | Statement::Vacuum
             | Statement::Analyze => false,
             _ => true,
@@ -1805,7 +1812,10 @@ impl Session {
             return Err(read_only_error());
         }
         if let Some(tx) = &mut self.tx {
-            tx.used |= !matches!(stmt, Statement::Set { .. } | Statement::Show { .. });
+            tx.used |= !matches!(
+                stmt,
+                Statement::Set { .. } | Statement::Show { .. } | Statement::ResetAll
+            );
         }
 
         self.check_statement(stmt)?;
@@ -1895,6 +1905,11 @@ impl Session {
                 Ok(QueryResult::empty("VACUUM"))
             }
             Statement::Analyze => Ok(QueryResult::empty("ANALYZE")),
+            // Prepared statements belong to the connection.
+            Statement::Deallocate(None) => Ok(QueryResult::empty("DEALLOCATE ALL")),
+            Statement::Deallocate(Some(_)) => Ok(QueryResult::empty("DEALLOCATE")),
+            Statement::ResetAll => self.reset_settings().map(|()| QueryResult::empty("RESET")),
+            Statement::DiscardAll => self.discard_all(),
 
             // ---- DDL ----
             Statement::CreateDatabase {
@@ -2050,8 +2065,8 @@ impl Session {
             self.schema_cache.get_mut().1.clear();
         }
         let old = match value {
-            None => match default_setting(lower) {
-                Some(v) => self.settings.insert(lower.to_string(), v.into()),
+            None => match self.initial_setting(lower) {
+                Some(v) => self.settings.insert(lower.to_string(), v),
                 None => self.settings.remove(lower),
             },
             Some(v) => self.settings.insert(lower.to_string(), v.to_string()),
@@ -2240,7 +2255,7 @@ impl Session {
                     }
                 }
             }
-            "statement_timeout" | "lock_timeout" => {
+            "statement_timeout" | "lock_timeout" | "idle_in_transaction_session_timeout" => {
                 parse_duration_ms(&lower, clean)?;
             }
             "default_text_search_config" => tsearch::Config::check_default(clean)?,
@@ -2250,8 +2265,8 @@ impl Session {
             self.schema_cache.get_mut().1.clear();
         }
         let old = if clean.eq_ignore_ascii_case("default") {
-            match default_setting(&lower) {
-                Some(v) => self.settings.insert(lower.clone(), v.into()),
+            match self.initial_setting(&lower) {
+                Some(v) => self.settings.insert(lower.clone(), v),
                 None => self.settings.remove(&lower),
             }
         } else {
@@ -6371,7 +6386,7 @@ impl Session {
                             .map(|(_, v, _)| v.clone());
                         let val = match pending_entry {
                             Some(Some(v)) => v,
-                            Some(None) => default_setting(&key).unwrap_or("").to_string(),
+                            Some(None) => self.initial_setting(&key).unwrap_or_default(),
                             None => (self.settings.get(&key).cloned())
                                 .unwrap_or_else(|| fixed_setting(&key).unwrap_or("").into()),
                         };
@@ -6398,7 +6413,9 @@ impl Session {
                         }
                         if let Some(ref raw) = raw_opt {
                             match key.as_str() {
-                                "statement_timeout" | "lock_timeout" => {
+                                "statement_timeout"
+                                | "lock_timeout"
+                                | "idle_in_transaction_session_timeout" => {
                                     parse_duration_ms(&key, raw.trim())?;
                                 }
                                 "default_text_search_config" => {
@@ -6426,7 +6443,7 @@ impl Session {
                         }
                         let returned = raw_opt
                             .clone()
-                            .unwrap_or_else(|| default_setting(&key).unwrap_or("").to_string());
+                            .unwrap_or_else(|| self.initial_setting(&key).unwrap_or_default());
                         self.pending_settings
                             .borrow_mut()
                             .push((key, raw_opt, is_local));

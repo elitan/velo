@@ -99,6 +99,10 @@ pub enum Statement {
     },
     Vacuum,
     Analyze,
+    /// Forget a prepared statement, or all of them.
+    Deallocate(Option<String>),
+    ResetAll,
+    DiscardAll,
     AlterTable {
         schema: Option<String>,
         name: String,
@@ -299,7 +303,7 @@ impl Statement {
             } => Self::Query((**q).clone()).is_read_only(),
             Self::CopyToStdout { .. } => true,
             Self::Explain { inner, .. } => inner.is_read_only(),
-            Self::Show { .. } | Self::Empty => true,
+            Self::Show { .. } | Self::Deallocate(_) | Self::Empty => true,
             _ => false,
         }
     }

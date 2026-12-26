@@ -671,7 +671,7 @@ impl Tracker {
         result: &SqlResult<Affected>,
     ) {
         if let (Some(t), Some(running), Some(query)) = (&self.0, running, query)
-            && !matches!(stmt, Statement::Empty)
+            && !matches!(stmt, Statement::Empty | Statement::Deallocate(_))
         {
             t.end(running, query, session, stmt, result);
         }
@@ -794,9 +794,12 @@ impl Tracked {
                 _ => 0,
             };
         }
-        if let Statement::Set { name, .. } = stmt
-            && name.eq_ignore_ascii_case("application_name")
-        {
+        let may_rename = match stmt {
+            Statement::Set { name, .. } => name.eq_ignore_ascii_case("application_name"),
+            Statement::ResetAll | Statement::DiscardAll => true,
+            _ => false,
+        };
+        if may_rename {
             self.session.live.lock().unwrap().application_name = application_name(session);
         }
         self.record(query, took, done.rows, result.as_ref().err());

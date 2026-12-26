@@ -216,24 +216,28 @@ impl Locker<'_> {
     }
 }
 
-/// Parse a duration setting such as `250`, `'250ms'`, `'5s'` or `'1min'` into milliseconds.
+/// Parse a duration setting such as `250`, `'250ms'`, `'1.5s'` or `'1min'` into milliseconds. The
+/// largest is the one of PostgreSQL, about 24 days.
 pub(crate) fn parse_duration_ms(name: &str, raw: &str) -> SqlResult<u64> {
     let s = raw.trim();
     if s.eq_ignore_ascii_case("default") {
         return Ok(0);
     }
-    let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let is_number = |c: char| c.is_ascii_digit() || c == '.';
+    let digits = s.find(|c| !is_number(c)).unwrap_or(s.len());
     let unit = match s[digits..].trim() {
-        "" | "ms" => 1,
-        "s" => 1_000,
-        "min" => 60_000,
-        "h" => 3_600_000,
-        "d" => 86_400_000,
-        _ => 0,
+        "us" => 0.001,
+        "" | "ms" => 1.0,
+        "s" => 1_000.0,
+        "min" => 60_000.0,
+        "h" => 3_600_000.0,
+        "d" => 86_400_000.0,
+        _ => f64::NAN,
     };
-    (s[..digits].parse::<u64>().ok())
-        .filter(|_| unit > 0)
-        .and_then(|n| n.checked_mul(unit))
+    (s[..digits].parse::<f64>().ok())
+        .map(|n| (n * unit).round_ties_even())
+        .filter(|ms| *ms <= f64::from(i32::MAX))
+        .map(|ms| ms as u64)
         .ok_or_else(|| SqlError::Pg {
             code: "22023",
             message: format!("invalid value for parameter \"{name}\": \"{raw}\""),
