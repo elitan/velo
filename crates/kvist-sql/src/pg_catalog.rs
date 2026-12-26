@@ -2,17 +2,21 @@
 //! `psql` (`\d`, `\d+`, `\dt`, `\di`, `\dn`, `\l`, `\dv`), `tokio-postgres`, `sqlx`,
 //! Prisma, Drizzle, and Kysely introspect KvistDB seamlessly.
 
-use std::borrow::Cow;
+use std::cell::LazyCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use kvist_store::{SequenceState, next_prefix};
 
 use crate::ast::{ColumnDef, Expr, ForeignKeyAction, Identity, IndexMethod};
 use crate::catalog::{
-    ColumnInfo, EnumSchema, KvView, SequenceSchema, TableSchema, TriggerSchema, ViewSchema,
-    collect_column_names, encode_numeric_typmod, format_expr_sql, is_trigram_class, list_databases,
-    list_enums, list_functions, list_schemas, list_sequences, list_tables, list_views, row_prefix,
+    ColumnInfo, EnumSchema, ForeignKeyConstraint, KvView, SequenceSchema, TableHead, TableSchema,
+    TriggerSchema, ViewSchema, collect_column_names, encode_numeric_typmod, format_expr_sql,
+    is_trigram_class, list_databases, list_enums, list_functions, list_schemas, row_prefix,
     schema_oid,
+};
+use crate::catalog_reader::{
+    CatalogReader, RowFilter, count_indexes, index_name, index_names, index_oid,
 };
 use crate::deparse::{format_view_sql, quoted_list, relation_name};
 use crate::error::SqlResult;
@@ -24,17 +28,8 @@ use crate::plpgsql::{TriggerLevel, TriggerTime};
 use crate::types::{DataType, Value};
 
 /// Case-insensitive lookup key of a table.
-fn table_key(schema: &str, name: &str) -> (String, String) {
+pub(crate) fn table_key(schema: &str, name: &str) -> (String, String) {
     (schema.to_ascii_lowercase(), name.to_ascii_lowercase())
-}
-
-/// Tables by `table_key`; the first one wins.
-fn tables_by_name(tables: &[TableSchema]) -> HashMap<(String, String), &TableSchema> {
-    let mut map = HashMap::with_capacity(tables.len());
-    for t in tables {
-        map.entry(table_key(&t.schema, &t.name)).or_insert(t);
-    }
-    map
 }
 
 /// `reltuples`: exact for small tables, estimated from a bounded number of pages for large ones.
@@ -243,34 +238,51 @@ fn column_type(c: &ColumnDef, enums: &[EnumSchema]) -> (i64, i64) {
 pub type ViewColumns<'a> = &'a dyn Fn(&ViewSchema) -> Vec<ColumnDef>;
 
 /// A table or view with its columns.
-struct Relation<'a> {
+struct Relation {
     oid: i64,
-    schema: &'a str,
-    name: &'a str,
-    columns: Cow<'a, [ColumnDef]>,
-    table: Option<&'a TableSchema>,
+    schema: String,
+    name: String,
+    table: Option<Arc<TableSchema>>,
+    /// Empty for a table
+    view_columns: Vec<ColumnDef>,
 }
 
-fn relations_with_columns<'a>(
-    tables: &'a [TableSchema],
-    views: &'a [ViewSchema],
-    view_columns: ViewColumns<'_>,
-) -> Vec<Relation<'a>> {
-    let tables = tables.iter().map(|t| Relation {
+impl Relation {
+    fn columns(&self) -> &[ColumnDef] {
+        (self.table.as_ref()).map_or(&self.view_columns, |t| &t.columns)
+    }
+}
+
+/// The tables and views that `filter` may want. `value` gives a known column by its number, for the
+/// oid, the schema and the name of one.
+fn relations_with_columns(
+    reader: &CatalogReader<'_>,
+    mut filter: RowFilter,
+    value: fn(i64, &str, &str, usize) -> Value,
+) -> SqlResult<Vec<Relation>> {
+    let mut views = Vec::new();
+    for (i, v) in reader.views()?.iter().enumerate() {
+        let oid = view_oid(i);
+        if filter.may_pass(|column| value(oid, &v.schema, &v.name, column)) {
+            views.push(Relation {
+                oid,
+                schema: v.schema.clone(),
+                name: v.name.clone(),
+                table: None,
+                view_columns: (reader.view_columns)(v),
+            });
+        }
+    }
+    let known = |t: &TableHead, _, column| value(table_oid(t.id), &t.schema, &t.name, column);
+    let tables = reader.tables(filter, |_| 1, known)?;
+    let tables = tables.into_iter().map(|t| Relation {
         oid: table_oid(t.id),
-        schema: &t.schema,
-        name: &t.name,
-        columns: Cow::Borrowed(&t.columns),
+        schema: t.schema.clone(),
+        name: t.name.clone(),
         table: Some(t),
+        view_columns: Vec::new(),
     });
-    let views = views.iter().enumerate().map(|(i, v)| Relation {
-        oid: view_oid(i),
-        schema: &v.schema,
-        name: &v.name,
-        columns: Cow::Owned(view_columns(v)),
-        table: None,
-    });
-    tables.chain(views).collect()
+    Ok(tables.chain(views).collect())
 }
 
 /// Standard PostgreSQL default btree `pg_opclass.oid` for a column's data type.
@@ -344,8 +356,8 @@ const EXTENSION_CLASSES: [(i64, i64, &str, i64, bool); 5] = [
 ];
 
 /// `pg_am.oid` for an index.
-fn access_method_oid(idx: &crate::catalog::IndexSchema) -> i64 {
-    match idx.method_name() {
+fn access_method_oid(method_name: &str) -> i64 {
+    match method_name {
         "gin" => GIN_OID,
         "gist" => GIST_OID,
         "rum" => RUM_OID,
@@ -378,15 +390,11 @@ fn extension_class_oid(
 }
 
 /// The schema of an extension that is installed, or that an index uses anyway.
-fn extension_schema<V: KvView + ?Sized>(
-    view: &V,
-    tables: &[TableSchema],
-    name: &str,
-) -> SqlResult<Option<String>> {
-    if let Some(e) = list_extensions(view)?.into_iter().find(|e| e.name == name) {
+fn extension_schema(reader: &CatalogReader<'_>, name: &str) -> SqlResult<Option<String>> {
+    if let Some(e) = (list_extensions(reader.view)?.into_iter()).find(|e| e.name == name) {
         return Ok(Some(e.schema));
     }
-    let mut indexes = tables.iter().flat_map(|t| &t.indexes);
+    let mut indexes = reader.heads()?.iter().flat_map(|t| &t.indexes);
     let is_used = indexes.any(|i| match name {
         "rum" => i.method_name() == "rum",
         _ => i.operator_classes.iter().any(|c| is_trigram_class(c)),
@@ -730,7 +738,7 @@ fn referenced_index(t: &TableSchema, columns: &[usize]) -> Option<ReferencedInde
 }
 
 /// The columns that a foreign key references, by position.
-fn referenced_positions(fk: &crate::catalog::ForeignKeyConstraint, t: &TableSchema) -> Vec<usize> {
+fn referenced_positions(fk: &ForeignKeyConstraint, t: &TableSchema) -> Vec<usize> {
     match fk.ref_columns.is_empty() {
         true => t.primary_key.clone(),
         false => (fk.ref_columns.iter())
@@ -739,7 +747,10 @@ fn referenced_positions(fk: &crate::catalog::ForeignKeyConstraint, t: &TableSche
     }
 }
 
-/// Enumerate all constraints in deterministic OID order (shared by `pg_constraint` and `pg_get_constraintdef`).
+/// Constraints are numbered from here, by table id.
+pub(crate) const FIRST_CONSTRAINT_OID: i64 = 50_000;
+
+/// A constraint as `pg_constraint` and `pg_get_constraintdef` show it.
 pub struct ResolvedConstraint {
     pub oid: i64,
     pub conname: String,
@@ -761,103 +772,109 @@ fn attnums(columns: &[usize]) -> Vec<i64> {
     columns.iter().map(|&c| c as i64 + 1).collect()
 }
 
-pub fn resolve_all_constraints<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<ResolvedConstraint>> {
-    let tables = list_tables(view)?;
+/// Looks up a table by schema and name.
+type FindTable<'a> = dyn Fn(&str, &str) -> SqlResult<Option<Arc<TableSchema>>> + 'a;
+
+/// The constraints of `t`, of which the first has the given oid. `find` looks up the tables that
+/// foreign keys refer to.
+pub(crate) fn resolve_constraints(
+    view: &dyn KvView,
+    t: &TableSchema,
+    first_oid: i64,
+    find: &FindTable<'_>,
+) -> SqlResult<Vec<ResolvedConstraint>> {
     let mut out = Vec::new();
-    let by_name = tables_by_name(&tables);
+    let toid = table_oid(t.id);
+    let nsp = schema_oid(view, &t.schema);
 
-    for t in &tables {
-        let toid = table_oid(t.id);
-        let nsp = schema_oid(view, &t.schema);
+    // The OIDs follow from the order, below.
+    let new = |conname: String, contype: &str, definition: String| ResolvedConstraint {
+        oid: 0,
+        conname,
+        connamespace: nsp,
+        contype: contype.into(),
+        conrelid: toid,
+        conindid: 0,
+        confrelid: 0,
+        confupdtype: " ".into(),
+        confdeltype: " ".into(),
+        confmatchtype: " ".into(),
+        conkey: Vec::new(),
+        confkey: Vec::new(),
+        conbin: None,
+        definition,
+    };
 
-        // The OIDs follow from the order, below.
-        let new = |conname: String, contype: &str, definition: String| ResolvedConstraint {
-            oid: 0,
-            conname,
-            connamespace: nsp,
-            contype: contype.into(),
-            conrelid: toid,
-            conindid: 0,
-            confrelid: 0,
-            confupdtype: " ".into(),
-            confdeltype: " ".into(),
-            confmatchtype: " ".into(),
-            conkey: Vec::new(),
-            confkey: Vec::new(),
-            conbin: None,
-            definition,
-        };
-
-        if !t.primary_key.is_empty() {
-            let include = include_clause(&t.pk_include);
-            let def = format!("PRIMARY KEY {}{include}", column_list(t, &t.primary_key));
-            out.push(ResolvedConstraint {
-                conindid: pk_index_oid(t.id),
-                conkey: attnums(&t.primary_key),
-                ..new(t.primary_key_constraint_name(), "p", def)
-            });
-        }
-
-        for (ui, ucols) in t.unique_constraints.iter().enumerate() {
-            let uname = t.unique_constraint_name(ui);
-            let index =
-                (t.indexes.iter()).find(|idx| idx.unique && idx.name.eq_ignore_ascii_case(&uname));
-            let include = index.map_or(String::new(), |idx| include_clause(&idx.include_columns));
-            let def = format!("UNIQUE {}{include}", column_list(t, ucols));
-            out.push(ResolvedConstraint {
-                conindid: index.map_or(0, |idx| sec_index_oid(t.id, idx.id)),
-                conkey: attnums(ucols),
-                ..new(uname, "u", def)
-            });
-        }
-
-        for fk in &t.foreign_keys {
-            let parent = by_name.get(&table_key(&fk.ref_schema, &fk.ref_table));
-            let key = parent.map_or(Vec::new(), |rt| referenced_positions(fk, rt));
-            let mut def = format!(
-                "FOREIGN KEY {} REFERENCES {}{}",
-                column_list(t, &fk.columns),
-                relation_name(Some(&fk.ref_schema), &fk.ref_table),
-                match parent {
-                    Some(rt) => column_list(rt, &key),
-                    None => format!("({})", quoted_list(&fk.ref_columns)),
-                }
-            );
-            if let Some(u) = fk_action_sql(fk.on_update) {
-                def.push_str(&format!(" ON UPDATE {u}"));
-            }
-            if let Some(d) = fk_action_sql(fk.on_delete) {
-                def.push_str(&format!(" ON DELETE {d}"));
-            }
-            let index = parent.and_then(|rt| referenced_index(rt, &key));
-            out.push(ResolvedConstraint {
-                conindid: index.map_or(0, |index| index.oid),
-                confrelid: parent.map_or(0, |rt| table_oid(rt.id)),
-                confupdtype: fk_action_code(fk.on_update).into(),
-                confdeltype: fk_action_code(fk.on_delete).into(),
-                confmatchtype: "s".into(),
-                conkey: attnums(&fk.columns),
-                confkey: attnums(&key),
-                ..new(fk.constraint_name(&t.name), "f", def)
-            });
-        }
-
-        for (ci, chk) in t.check_constraints.iter().enumerate() {
-            let expr_sql = format_expr_sql(chk);
-            let mut used = BTreeSet::new();
-            collect_column_names(chk, &mut used);
-            let mut columns: Vec<usize> = used.iter().filter_map(|c| t.col_index(c)).collect();
-            columns.sort_unstable();
-            let def = format!("CHECK ({expr_sql})");
-            out.push(ResolvedConstraint {
-                conkey: attnums(&columns),
-                conbin: Some(expr_sql),
-                ..new(t.check_constraint_name(ci), "c", def)
-            });
-        }
+    if !t.primary_key.is_empty() {
+        let include = include_clause(&t.pk_include);
+        let def = format!("PRIMARY KEY {}{include}", column_list(t, &t.primary_key));
+        out.push(ResolvedConstraint {
+            conindid: pk_index_oid(t.id),
+            conkey: attnums(&t.primary_key),
+            ..new(t.primary_key_constraint_name(), "p", def)
+        });
     }
 
-    for (oid, c) in (50_000..).zip(&mut out) {
+    for (ui, ucols) in t.unique_constraints.iter().enumerate() {
+        let uname = t.unique_constraint_name(ui);
+        let index =
+            (t.indexes.iter()).find(|idx| idx.unique && idx.name.eq_ignore_ascii_case(&uname));
+        let include = index.map_or(String::new(), |idx| include_clause(&idx.include_columns));
+        let def = format!("UNIQUE {}{include}", column_list(t, ucols));
+        out.push(ResolvedConstraint {
+            conindid: index.map_or(0, |idx| sec_index_oid(t.id, idx.id)),
+            conkey: attnums(ucols),
+            ..new(uname, "u", def)
+        });
+    }
+
+    for fk in &t.foreign_keys {
+        let parent = find(&fk.ref_schema, &fk.ref_table)?;
+        let parent = parent.as_deref();
+        let key = parent.map_or(Vec::new(), |rt| referenced_positions(fk, rt));
+        let mut def = format!(
+            "FOREIGN KEY {} REFERENCES {}{}",
+            column_list(t, &fk.columns),
+            relation_name(Some(&fk.ref_schema), &fk.ref_table),
+            match parent {
+                Some(rt) => column_list(rt, &key),
+                None => format!("({})", quoted_list(&fk.ref_columns)),
+            }
+        );
+        if let Some(u) = fk_action_sql(fk.on_update) {
+            def.push_str(&format!(" ON UPDATE {u}"));
+        }
+        if let Some(d) = fk_action_sql(fk.on_delete) {
+            def.push_str(&format!(" ON DELETE {d}"));
+        }
+        let index = parent.and_then(|rt| referenced_index(rt, &key));
+        out.push(ResolvedConstraint {
+            conindid: index.map_or(0, |index| index.oid),
+            confrelid: parent.map_or(0, |rt| table_oid(rt.id)),
+            confupdtype: fk_action_code(fk.on_update).into(),
+            confdeltype: fk_action_code(fk.on_delete).into(),
+            confmatchtype: "s".into(),
+            conkey: attnums(&fk.columns),
+            confkey: attnums(&key),
+            ..new(fk.constraint_name(&t.name), "f", def)
+        });
+    }
+
+    for (ci, chk) in t.check_constraints.iter().enumerate() {
+        let expr_sql = format_expr_sql(chk);
+        let mut used = BTreeSet::new();
+        collect_column_names(chk, &mut used);
+        let mut columns: Vec<usize> = used.iter().filter_map(|c| t.col_index(c)).collect();
+        columns.sort_unstable();
+        let def = format!("CHECK ({expr_sql})");
+        out.push(ResolvedConstraint {
+            conkey: attnums(&columns),
+            conbin: Some(expr_sql),
+            ..new(t.check_constraint_name(ci), "c", def)
+        });
+    }
+
+    for (oid, c) in (first_oid..).zip(&mut out) {
         c.oid = oid;
     }
     Ok(out)
@@ -906,21 +923,23 @@ fn stored_last_value<V: KvView + ?Sized>(view: &V, seq: &SequenceSchema) -> SqlR
     })
 }
 
-pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
-    view: &V,
-    root_view: &R,
+/// Schema and name of a table, for the filter of a catalog table with these columns.
+fn schema_and_name(t: &TableHead, _row: usize, column: usize) -> Value {
+    Value::Text(if column == 0 { &t.schema } else { &t.name }.clone())
+}
+
+pub(crate) fn resolve_virtual_table(
+    reader: &CatalogReader<'_>,
     schema: Option<&str>,
     name: &str,
     active_database: &str,
-    view_columns: ViewColumns<'_>,
 ) -> SqlResult<Option<VirtualTable>> {
+    let view = reader.view;
     let lower = name.to_ascii_lowercase();
     let sch = schema.map(|s| s.to_ascii_lowercase());
 
     // information_schema.*
     if sch.as_deref() == Some("information_schema") {
-        let tables = list_tables(view)?;
-        let views = list_views(view)?;
         match lower.as_str() {
             "tables" => {
                 let cols = vec![
@@ -931,8 +950,9 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("is_insertable_into", DataType::Text),
                     col("is_typed", DataType::Text),
                 ];
-                let mut rows: Vec<Vec<Value>> = tables
-                    .iter()
+                let mut filter = reader.filter(&cols, &["table_schema", "table_name"]);
+                let mut rows: Vec<Vec<Value>> = (reader.heads()?.iter())
+                    .filter(|t| filter.may_pass(|column| schema_and_name(t, 0, column)))
                     .map(|t| {
                         vec![
                             Value::Text(active_database.to_string()),
@@ -944,7 +964,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         ]
                     })
                     .collect();
-                for v in &views {
+                for v in reader.views()? {
                     rows.push(vec![
                         Value::Text(active_database.to_string()),
                         Value::Text(v.schema.clone()),
@@ -969,8 +989,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("is_updatable", DataType::Text),
                     col("is_insertable_into", DataType::Text),
                 ];
-                let rows = views
-                    .iter()
+                let rows = (reader.views()?.iter())
                     .map(|v| {
                         vec![
                             Value::Text(active_database.to_string()),
@@ -1018,12 +1037,20 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("generation_expression", DataType::Text),
                     col("is_updatable", DataType::Text),
                 ];
-                let sequences = list_sequences(view)?;
                 let enums = list_enums(view)?;
+                let filter = reader.filter(&cols, &["table_schema", "table_name"]);
+                let value = |_, schema: &str, name: &str, column| {
+                    Value::Text(if column == 0 { schema } else { name }.into())
+                };
                 let mut rows = Vec::new();
-                for relation in relations_with_columns(&tables, &views, view_columns) {
-                    let table = relation.table;
-                    for (i, c) in relation.columns.iter().enumerate() {
+                for relation in relations_with_columns(reader, filter, value)? {
+                    let table = relation.table.as_deref();
+                    let columns = relation.columns();
+                    let sequences = match columns.iter().any(|c| c.identity.is_some()) {
+                        true => reader.sequences()?,
+                        false => &[],
+                    };
+                    for (i, c) in columns.iter().enumerate() {
                         let sql = table.and_then(|t| col_default_sql(t, i));
                         let sql = sql.map_or(Value::Null, Value::Text);
                         let is_owned = |s: &&SequenceSchema| {
@@ -1093,8 +1120,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         };
                         rows.push(vec![
                             Value::Text(active_database.to_string()),
-                            Value::Text(relation.schema.to_string()),
-                            Value::Text(relation.name.to_string()),
+                            Value::Text(relation.schema.clone()),
+                            Value::Text(relation.name.clone()),
                             Value::Text(c.name.clone()),
                             Value::Int64((i + 1) as i64),
                             default,
@@ -1193,8 +1220,9 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("initially_deferred", DataType::Text),
                     col("enforced", DataType::Text),
                 ];
+                let filter = reader.filter(&cols, &["table_schema", "table_name"]);
                 let mut rows = Vec::new();
-                for t in &tables {
+                for t in &reader.tables(filter, |_| 1, schema_and_name)? {
                     let primary = (!t.primary_key.is_empty())
                         .then(|| (t.primary_key_constraint_name(), "PRIMARY KEY"));
                     let unique = (0..t.unique_constraints.len())
@@ -1240,9 +1268,13 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("ordinal_position", DataType::Int4),
                     col("position_in_unique_constraint", DataType::Int4),
                 ];
-                let by_name = tables_by_name(&tables);
+                let find = |fk: &ForeignKeyConstraint| {
+                    let name = &fk.ref_table;
+                    reader.catalog.table_named(view, &fk.ref_schema, name)
+                };
+                let filter = reader.filter(&cols, &["table_schema", "table_name"]);
                 let mut rows = Vec::new();
-                for t in &tables {
+                for t in &reader.tables(filter, |_| 1, schema_and_name)? {
                     let mut add = |name: &str, key: &[usize], positions: &[Value]| {
                         for (i, c) in key.iter().enumerate() {
                             let Some(c) = t.columns.get(*c) else { continue };
@@ -1264,8 +1296,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         add(&t.unique_constraint_name(i), key, &[]);
                     }
                     for fk in &t.foreign_keys {
-                        let parent = by_name.get(&table_key(&fk.ref_schema, &fk.ref_table));
-                        let positions = parent.map_or(Vec::new(), |rt| {
+                        let parent = find(fk)?;
+                        let positions = parent.as_deref().map_or(Vec::new(), |rt| {
                             let key = referenced_positions(fk, rt);
                             let index = referenced_index(rt, &key);
                             let order = index.map_or(key.clone(), |i| i.columns);
@@ -1294,9 +1326,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("constraint_schema", DataType::Text),
                     col("constraint_name", DataType::Text),
                 ];
-                let by_name = tables_by_name(&tables);
                 let mut rows = Vec::new();
-                for t in &tables {
+                for t in &reader.all_tables()? {
                     for &ci in &t.primary_key {
                         if let Some(c) = t.columns.get(ci) {
                             rows.push(vec![
@@ -1334,17 +1365,16 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             fk.ref_schema.clone()
                         };
                         let ref_cols: Vec<String> = if fk.ref_columns.is_empty() {
-                            by_name
-                                .get(&table_key(&ref_schema, &fk.ref_table))
-                                .map(|rt| {
-                                    rt.primary_key
-                                        .iter()
-                                        .filter_map(|&ci| {
-                                            rt.columns.get(ci).map(|c| c.name.clone())
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default()
+                            (reader
+                                .catalog
+                                .table_named(view, &ref_schema, &fk.ref_table)?)
+                            .map(|rt| {
+                                rt.primary_key
+                                    .iter()
+                                    .filter_map(|&ci| rt.columns.get(ci).map(|c| c.name.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
                         } else {
                             fk.ref_columns.clone()
                         };
@@ -1376,12 +1406,12 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("update_rule", DataType::Text),
                     col("delete_rule", DataType::Text),
                 ];
-                let by_name = tables_by_name(&tables);
                 let mut rows = Vec::new();
-                for t in &tables {
+                for t in &reader.all_tables()? {
                     for fk in &t.foreign_keys {
-                        let parent = by_name.get(&table_key(&fk.ref_schema, &fk.ref_table));
-                        let index = parent
+                        let parent =
+                            (reader.catalog).table_named(view, &fk.ref_schema, &fk.ref_table)?;
+                        let index = (parent.as_deref())
                             .and_then(|rt| referenced_index(rt, &referenced_positions(fk, rt)));
                         let fk_name = fk.constraint_name(&t.name);
                         rows.push(vec![
@@ -1408,7 +1438,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("check_clause", DataType::Text),
                 ];
                 let mut rows = Vec::new();
-                for t in &tables {
+                for t in &reader.all_tables()? {
                     for (ci, chk) in t.check_constraints.iter().enumerate() {
                         rows.push(vec![
                             Value::Text(active_database.to_string()),
@@ -1438,7 +1468,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("increment", DataType::Text),
                     col("cycle_option", DataType::Text),
                 ];
-                let rows = (list_sequences(view)?.into_iter())
+                let rows = (reader.sequences()?.iter())
                     .map(|seq| {
                         let precision = match seq.data_type {
                             DataType::Int2 => 16,
@@ -1447,8 +1477,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         };
                         vec![
                             Value::Text(active_database.to_string()),
-                            Value::Text(seq.schema),
-                            Value::Text(seq.name),
+                            Value::Text(seq.schema.clone()),
+                            Value::Text(seq.name.clone()),
                             Value::Text(seq.data_type.pg_display_name()),
                             Value::Int64(precision),
                             Value::Int64(2),
@@ -1471,9 +1501,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
     }
 
     // pg_catalog.* (also resolvable unqualified like Postgres!)
-    // Decoding every table of the database is slow, so rule out names of ordinary tables first.
     if matches!(sch.as_deref(), None | Some("pg_catalog")) && lower.starts_with("pg_") {
-        let tables = list_tables(view)?;
         match lower.as_str() {
             "pg_tables" => {
                 let cols = vec![
@@ -1486,17 +1514,18 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("hastriggers", DataType::Bool),
                     col("rowsecurity", DataType::Bool),
                 ];
-                let rows = tables
-                    .iter()
+                let mut filter = reader.filter(&cols, &["schemaname", "tablename"]);
+                let rows = (reader.heads()?.iter())
+                    .filter(|t| filter.may_pass(|column| schema_and_name(t, 0, column)))
                     .map(|t| {
                         vec![
                             Value::Text(t.schema.clone()),
                             Value::Text(t.name.clone()),
                             Value::Text("postgres".into()),
                             Value::Null,
-                            Value::Bool(!t.indexes.is_empty() || !t.primary_key.is_empty()),
+                            Value::Bool(count_indexes(t) > 0),
                             Value::Bool(false),
-                            Value::Bool(!t.triggers.is_empty()),
+                            Value::Bool(t.triggers > 0),
                             Value::Bool(false),
                         ]
                     })
@@ -1581,7 +1610,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         Value::Text("i".into()),
                     ],
                 ];
-                if extension_schema(view, &tables, "rum")?.is_some() {
+                if extension_schema(reader, "rum")?.is_some() {
                     rows.push(vec![
                         Value::Int64(RUM_OID),
                         Value::Text("rum".into()),
@@ -1629,64 +1658,90 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("reloptions", DataType::Array(Box::new(DataType::Text))),
                     col("relpartbound", DataType::Text),
                 ];
+                let known = ["oid", "relname", "relnamespace", "relkind"];
+                let mut filter = reader.filter(&cols, &known);
+                let mut may_pass = |row: &ClassRow<'_>| {
+                    filter.may_pass(|column| match column {
+                        0 => Value::Int64(row.oid),
+                        1 => Value::Text(row.name.into()),
+                        2 => Value::Int64(row.namespace),
+                        _ => Value::Text(row.kind.into()),
+                    })
+                };
+                let mut namespaces = HashMap::new();
+                let mut namespace_of = |schema: &str| match namespaces.get(schema) {
+                    Some(oid) => *oid,
+                    None => {
+                        let oid = schema_oid(view, schema);
+                        namespaces.insert(schema.to_string(), oid);
+                        oid
+                    }
+                };
                 let mut rows = Vec::new();
-                let fk_targets: HashSet<_> = tables
-                    .iter()
-                    .flat_map(|t| &t.foreign_keys)
-                    .map(|fk| table_key(&fk.ref_schema, &fk.ref_table))
-                    .collect();
-                for t in &tables {
-                    let namespace = schema_oid(view, &t.schema);
-                    let row_estimate = estimate_rows(view, t.id);
-                    rows.push(
-                        ClassRow {
+                let heads = reader.heads()?;
+                let fk_targets = LazyCell::new(|| -> HashSet<_> {
+                    (heads.iter().flat_map(|t| &t.foreign_keys))
+                        .map(|fk| table_key(&fk.ref_schema, &fk.ref_table))
+                        .collect()
+                });
+                for t in heads {
+                    let namespace = namespace_of(&t.schema);
+                    let row_estimate = LazyCell::new(|| estimate_rows(view, t.id));
+                    let row = ClassRow::new(table_oid(t.id), &t.name, namespace, "r");
+                    if may_pass(&row) {
+                        let row = ClassRow {
                             row_type: table_oid(t.id),
                             access_method: 2,
-                            row_estimate,
+                            row_estimate: *row_estimate,
                             columns: t.columns.len(),
-                            checks: t.check_constraints.len(),
-                            has_index: !t.indexes.is_empty() || !t.primary_key.is_empty(),
-                            has_triggers: !t.triggers.is_empty()
+                            checks: t.check_constraints,
+                            has_index: count_indexes(t) > 0,
+                            has_triggers: t.triggers > 0
                                 || !t.foreign_keys.is_empty()
                                 || fk_targets.contains(&table_key(&t.schema, &t.name)),
-                            ..ClassRow::new(table_oid(t.id), &t.name, namespace, "r")
+                            ..row
+                        };
+                        rows.push(row.into_row());
+                    }
+                    for (oid, name, index) in index_names(t) {
+                        let row = ClassRow::new(oid, &name, namespace, "i");
+                        if may_pass(&row) {
+                            let method = index.map_or("btree", |i| i.method_name());
+                            let row = ClassRow {
+                                access_method: access_method_oid(method),
+                                row_estimate: *row_estimate,
+                                columns: index
+                                    .map_or(t.primary_key + t.pk_include, |i| i.all_columns()),
+                                ..row
+                            };
+                            rows.push(row.into_row());
                         }
-                        .into_row(),
-                    );
-                    for index in indexes_of(t) {
-                        rows.push(
-                            ClassRow {
-                                access_method: index.index.map_or(403, access_method_oid),
-                                row_estimate,
-                                columns: index.key().len() + index.include().len(),
-                                ..ClassRow::new(index.oid, &index.name, namespace, "i")
-                            }
-                            .into_row(),
-                        );
                     }
                 }
-                for seq in list_sequences(view)? {
-                    let namespace = schema_oid(view, &seq.schema);
-                    rows.push(
-                        ClassRow {
+                for seq in reader.sequences()? {
+                    let namespace = namespace_of(&seq.schema);
+                    let row = ClassRow::new(table_oid(seq.id), &seq.name, namespace, "S");
+                    if may_pass(&row) {
+                        let row = ClassRow {
                             row_estimate: 1.0,
                             columns: 3,
-                            ..ClassRow::new(table_oid(seq.id), &seq.name, namespace, "S")
-                        }
-                        .into_row(),
-                    );
+                            ..row
+                        };
+                        rows.push(row.into_row());
+                    }
                 }
-                for (i, v) in list_views(view)?.iter().enumerate() {
-                    let namespace = schema_oid(view, &v.schema);
-                    rows.push(
-                        ClassRow {
+                for (i, v) in reader.views()?.iter().enumerate() {
+                    let namespace = namespace_of(&v.schema);
+                    let row = ClassRow::new(view_oid(i), &v.name, namespace, "v");
+                    if may_pass(&row) {
+                        let row = ClassRow {
                             row_type: view_oid(i),
-                            columns: view_columns(v).len(),
+                            columns: (reader.view_columns)(v).len(),
                             has_triggers: !v.triggers.is_empty(),
-                            ..ClassRow::new(view_oid(i), &v.name, namespace, "v")
-                        }
-                        .into_row(),
-                    );
+                            ..row
+                        };
+                        rows.push(row.into_row());
+                    }
                 }
                 return Ok(Some(VirtualTable {
                     columns: cols,
@@ -1717,11 +1772,13 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("attacl", DataType::Array(Box::new(DataType::Text))),
                     col("attoptions", DataType::Array(Box::new(DataType::Text))),
                 ];
-                let views = list_views(view)?;
                 let enums = list_enums(view)?;
                 let mut rows = Vec::new();
-                for relation in relations_with_columns(&tables, &views, view_columns) {
-                    for (i, c) in relation.columns.iter().enumerate() {
+                let filter = reader.filter(&cols, &["attrelid"]);
+                for relation in
+                    relations_with_columns(reader, filter, |oid, _, _, _| Value::Int64(oid))?
+                {
+                    for (i, c) in relation.columns().iter().enumerate() {
                         let (typid, typmod) = column_type(c, &enums);
                         let is_enum = enum_of_column(c, &enums).is_some();
                         let ndims = if matches!(c.data_type, DataType::Array(_)) {
@@ -1786,14 +1843,25 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("adnum", DataType::Int2),
                     col("adbin", DataType::Text),
                 ];
+                // The oids are counted, which takes all tables.
+                let uses_oid = reader.uses("oid");
+                let known: &[&str] = if uses_oid { &[] } else { &["adrelid"] };
+                let filter = reader.filter(&cols, known);
                 let mut rows = Vec::new();
                 let mut oid = 70000i64;
-                for t in &tables {
+                for t in &reader.tables(filter, |_| 1, |t, _, _| Value::Int64(table_oid(t.id)))? {
                     let toid = table_oid(t.id);
                     for i in 0..t.columns.len() {
                         if let Some(def_sql) = col_default_sql(t, i) {
                             rows.push(vec![
-                                Value::Int64(oid),
+                                if uses_oid {
+                                    Value::Int64(oid)
+                                } else {
+                                    Value::NotLoaded {
+                                        table_id: 0,
+                                        column: 0,
+                                    }
+                                },
                                 Value::Int64(toid),
                                 Value::Int64((i + 1) as i64),
                                 Value::Text(def_sql),
@@ -1831,7 +1899,15 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("indexprs", DataType::Text),
                     col("indpred", DataType::Text),
                 ];
-                let rows = (tables.iter().flat_map(indexes_of))
+                let filter = reader.filter(&cols, &["indrelid", "indexrelid"]);
+                let value = |t: &TableHead, row, column| {
+                    Value::Int64(match column {
+                        0 => table_oid(t.id),
+                        _ => index_oid(t, row),
+                    })
+                };
+                let tables = reader.tables(filter, count_indexes, value)?;
+                let rows = (tables.iter().flat_map(|t| indexes_of(t)))
                     .map(|index| index.catalog_row())
                     .collect();
                 return Ok(Some(VirtualTable {
@@ -1904,11 +1980,19 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     add(schema_oid(view, &e.schema), array_name, ty);
                 }
                 // The rows of tables and views.
-                let views = list_views(view)?;
-                let of_tables = tables.iter().map(|t| (table_oid(t.id), &t.schema, &t.name));
-                let of_views =
-                    (views.iter().enumerate()).map(|(i, v)| (view_oid(i), &v.schema, &v.name));
+                let of_tables =
+                    (reader.heads()?.iter()).map(|t| (table_oid(t.id), &t.schema, &t.name));
+                let of_views = (reader.views()?.iter().enumerate())
+                    .map(|(i, v)| (view_oid(i), &v.schema, &v.name));
+                let mut filter = reader.filter(&cols, &["oid", "typname"]);
                 for (oid, schema, name) in of_tables.chain(of_views) {
+                    let known = |column| match column {
+                        0 => Value::Int64(oid),
+                        _ => Value::Text(name.clone()),
+                    };
+                    if !filter.may_pass(known) {
+                        continue;
+                    }
                     let ty = TypeRow {
                         kind: "c",
                         category: "C",
@@ -1984,7 +2068,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     Value::Int64(-1),
                     Value::Int64(1663),
                 ]];
-                for db in list_databases(root_view)? {
+                for db in list_databases(reader.root)? {
                     if !db.name.eq_ignore_ascii_case("postgres") {
                         rows.push(vec![
                             Value::Int64(16384 + db.id as i64),
@@ -2211,8 +2295,14 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("tablespace", DataType::Text),
                     col("indexdef", DataType::Text),
                 ];
+                let filter = reader.filter(&cols, &["schemaname", "tablename", "indexname"]);
+                let value = |t: &TableHead, row, column| match column {
+                    2 => Value::Text(index_name(t, row)),
+                    _ => schema_and_name(t, row, column),
+                };
+                let tables = reader.tables(filter, count_indexes, value)?;
                 let mut rows = Vec::new();
-                for index in tables.iter().flat_map(indexes_of) {
+                for index in tables.iter().flat_map(|t| indexes_of(t)) {
                     let definition = index.definition();
                     rows.push(vec![
                         Value::Text(index.table.schema.clone()),
@@ -2234,13 +2324,11 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("viewowner", DataType::Text),
                     col("definition", DataType::Text),
                 ];
-                let views = list_views(view)?;
-                let rows = views
-                    .into_iter()
+                let rows = (reader.views()?.iter())
                     .map(|v| {
                         vec![
-                            Value::Text(v.schema),
-                            Value::Text(v.name),
+                            Value::Text(v.schema.clone()),
+                            Value::Text(v.name.clone()),
                             Value::Text("postgres".into()),
                             Value::Text(format_view_sql(&v.query)),
                         ]
@@ -2275,7 +2363,12 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("confkey", DataType::Array(Box::new(DataType::Int2))),
                     col("conbin", DataType::Text),
                 ];
-                let resolved = resolve_all_constraints(view)?;
+                let filter = reader.filter(&cols, &["conrelid"]);
+                let oid = |t: &TableHead, _, _| Value::Int64(table_oid(t.id));
+                let mut resolved = Vec::new();
+                for t in &reader.tables(filter, |_| 1, oid)? {
+                    resolved.extend(reader.catalog.constraints(view, t)?);
+                }
                 let rows = resolved
                     .into_iter()
                     .map(|c| {
@@ -2340,10 +2433,41 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                 }));
             }
             "pg_trigger" => {
-                let mut rows = Vec::new();
-                let functions = match tables.iter().any(|t| !t.triggers.is_empty())
-                    || list_views(view)?.iter().any(|v| !v.triggers.is_empty())
-                {
+                let cols = vec![
+                    col("oid", DataType::Int4),
+                    col("tgrelid", DataType::Int4),
+                    col("tgparentid", DataType::Int4),
+                    col("tgname", DataType::Text),
+                    col("tgfoid", DataType::Int4),
+                    col("tgtype", DataType::Int2),
+                    col("tgenabled", DataType::Text),
+                    col("tgisinternal", DataType::Bool),
+                    col("tgconstrrelid", DataType::Int4),
+                    col("tgconstrindid", DataType::Int4),
+                    col("tgconstraint", DataType::Int4),
+                    col("tgdeferrable", DataType::Bool),
+                    col("tginitdeferred", DataType::Bool),
+                    col("tgnargs", DataType::Int2),
+                    col("tgattr", DataType::Array(Box::new(DataType::Int2))),
+                    col("tgargs", DataType::Bytea),
+                    col("tgqual", DataType::Text),
+                    col("tgoldtable", DataType::Text),
+                    col("tgnewtable", DataType::Text),
+                ];
+                let mut filter = reader.filter(&cols, &["tgrelid"]);
+                let views: Vec<_> = (reader.views()?.iter().enumerate())
+                    .filter(|(_, v)| !v.triggers.is_empty())
+                    .map(|(i, v)| (view_oid(i), v))
+                    .filter(|(oid, _)| filter.may_pass(|_| Value::Int64(*oid)))
+                    .collect();
+                let tables = reader.tables(
+                    filter,
+                    |t| t.triggers.min(1),
+                    |t, _, _| Value::Int64(table_oid(t.id)),
+                )?;
+                let has_triggers =
+                    !views.is_empty() || tables.iter().any(|t| !t.triggers.is_empty());
+                let functions = match has_triggers {
                     true => list_functions(view)?,
                     false => Vec::new(),
                 };
@@ -2353,40 +2477,20 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     });
                     found.map(|f| function_oid(f.id))
                 };
+                let mut rows = Vec::new();
                 for t in &tables {
                     rows.extend((t.triggers.iter()).map(|trigger| {
                         let oid = function(trigger);
                         trigger_row(trigger, table_oid(t.id), oid, |c| t.col_index(c))
                     }));
                 }
-                for (i, v) in list_views(view)?.iter().enumerate() {
+                for (oid, v) in views {
                     rows.extend(
-                        (v.triggers.iter())
-                            .map(|t| trigger_row(t, view_oid(i), function(t), |_| None)),
+                        (v.triggers.iter()).map(|t| trigger_row(t, oid, function(t), |_| None)),
                     );
                 }
                 return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("oid", DataType::Int4),
-                        col("tgrelid", DataType::Int4),
-                        col("tgparentid", DataType::Int4),
-                        col("tgname", DataType::Text),
-                        col("tgfoid", DataType::Int4),
-                        col("tgtype", DataType::Int2),
-                        col("tgenabled", DataType::Text),
-                        col("tgisinternal", DataType::Bool),
-                        col("tgconstrrelid", DataType::Int4),
-                        col("tgconstrindid", DataType::Int4),
-                        col("tgconstraint", DataType::Int4),
-                        col("tgdeferrable", DataType::Bool),
-                        col("tginitdeferred", DataType::Bool),
-                        col("tgnargs", DataType::Int2),
-                        col("tgattr", DataType::Array(Box::new(DataType::Int2))),
-                        col("tgargs", DataType::Bytea),
-                        col("tgqual", DataType::Text),
-                        col("tgoldtable", DataType::Text),
-                        col("tgnewtable", DataType::Text),
-                    ],
+                    columns: cols,
                     rows,
                 }));
             }
@@ -2401,18 +2505,29 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     col("idx_tup_read", DataType::Int8),
                     col("idx_tup_fetch", DataType::Int8),
                 ];
+                let known = [
+                    "relid",
+                    "indexrelid",
+                    "schemaname",
+                    "relname",
+                    "indexrelname",
+                ];
+                let mut filter = reader.filter(&cols, &known);
                 let mut rows = Vec::new();
-                for index in tables.iter().flat_map(indexes_of) {
-                    rows.push(vec![
-                        Value::Int64(table_oid(index.table.id)),
-                        Value::Int64(index.oid),
-                        Value::Text(index.table.schema.clone()),
-                        Value::Text(index.table.name.clone()),
-                        Value::Text(index.name),
-                        Value::Int64(0),
-                        Value::Int64(0),
-                        Value::Int64(0),
-                    ]);
+                for t in reader.heads()? {
+                    for (oid, name, _) in index_names(t) {
+                        let mut row = vec![
+                            Value::Int64(table_oid(t.id)),
+                            Value::Int64(oid),
+                            Value::Text(t.schema.clone()),
+                            Value::Text(t.name.clone()),
+                            Value::Text(name),
+                        ];
+                        if filter.may_pass(|column| row[column].clone()) {
+                            row.extend([Value::Int64(0), Value::Int64(0), Value::Int64(0)]);
+                            rows.push(row);
+                        }
+                    }
                 }
                 return Ok(Some(VirtualTable {
                     columns: cols,
@@ -2460,7 +2575,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         Some("public".into())
                     } else {
                         let extension = if method == RUM_OID { "rum" } else { "pg_trgm" };
-                        extension_schema(view, &tables, extension)?
+                        extension_schema(reader, extension)?
                     };
                     let Some(schema) = schema else {
                         continue;
@@ -2581,22 +2696,40 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                 }));
             }
             "pg_depend" => {
+                let cols = vec![
+                    col("classid", DataType::Int4),
+                    col("objid", DataType::Int4),
+                    col("objsubid", DataType::Int4),
+                    col("refclassid", DataType::Int4),
+                    col("refobjid", DataType::Int4),
+                    col("refobjsubid", DataType::Int4),
+                    col("deptype", DataType::Text),
+                ];
+                let mut filter = reader.filter(&cols, &["objid", "refobjid"]);
                 // Sequences that are dropped with a column.
                 let mut rows = Vec::new();
-                for seq in list_sequences(view)? {
-                    let owner = seq.owner.as_ref().and_then(|(id, column)| {
-                        let t = tables.iter().find(|t| t.id == *id)?;
-                        let c = t.col_index(column)?;
-                        Some((t.id, c + 1, t.columns[c].identity.is_some()))
-                    });
-                    if let Some((table, column, is_identity)) = owner {
+                for seq in reader.sequences()? {
+                    let Some((table, column)) = &seq.owner else {
+                        continue;
+                    };
+                    let known = [table_oid(seq.id), table_oid(*table)];
+                    if !filter.may_pass(|i| Value::Int64(known[i])) {
+                        continue;
+                    }
+                    let heads = reader.heads()?;
+                    let Ok(at) = heads.binary_search_by_key(table, |t| t.id) else {
+                        continue;
+                    };
+                    let t = reader.catalog.table(view, &heads[at])?;
+                    if let Some(c) = t.col_index(column) {
+                        let is_identity = t.columns[c].identity.is_some();
                         rows.push(vec![
                             Value::Int64(1259),
-                            Value::Int64(table_oid(seq.id)),
+                            Value::Int64(known[0]),
                             Value::Int64(0),
                             Value::Int64(1259),
-                            Value::Int64(table_oid(table)),
-                            Value::Int64(column as i64),
+                            Value::Int64(known[1]),
+                            Value::Int64((c + 1) as i64),
                             Value::Text(if is_identity { "i" } else { "a" }.into()),
                         ]);
                     }
@@ -2622,15 +2755,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     }
                 }
                 return Ok(Some(VirtualTable {
-                    columns: vec![
-                        col("classid", DataType::Int4),
-                        col("objid", DataType::Int4),
-                        col("objsubid", DataType::Int4),
-                        col("refclassid", DataType::Int4),
-                        col("refobjid", DataType::Int4),
-                        col("refobjsubid", DataType::Int4),
-                        col("deptype", DataType::Text),
-                    ],
+                    columns: cols,
                     rows,
                 }));
             }
@@ -2646,7 +2771,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         col("seqcache", DataType::Int8),
                         col("seqcycle", DataType::Bool),
                     ],
-                    rows: (list_sequences(view)?.iter())
+                    rows: (reader.sequences()?.iter())
                         .map(|seq| {
                             vec![
                                 Value::Int64(table_oid(seq.id)),
@@ -2664,11 +2789,11 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
             }
             "pg_sequences" => {
                 let mut rows = Vec::new();
-                for seq in list_sequences(view)? {
-                    let last_value = stored_last_value(view, &seq)?;
+                for seq in reader.sequences()? {
+                    let last_value = stored_last_value(view, seq)?;
                     rows.push(vec![
-                        Value::Text(seq.schema),
-                        Value::Text(seq.name),
+                        Value::Text(seq.schema.clone()),
+                        Value::Text(seq.name.clone()),
                         Value::Text("postgres".into()),
                         Value::Text(seq.data_type.pg_display_name()),
                         Value::Int64(seq.start),

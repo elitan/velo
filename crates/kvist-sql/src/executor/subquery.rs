@@ -55,6 +55,9 @@ const FEW_ROWS: u64 = 1_000;
 /// Reading a row from an index costs about as much as scanning this many.
 const SCANNED_PER_INDEX_ROW: u64 = 10;
 
+/// Decoding a table of the catalog takes about as long as looking at the names of this many.
+const LOOKUPS_PER_DECODED_TABLE: u64 = 500;
+
 /// How a subquery finds rows by outer values, and what that costs.
 #[derive(Clone, Copy, Default)]
 pub(super) struct IndexUse {
@@ -194,6 +197,15 @@ impl Session {
         index_use.table_rows += size;
         self.index_use.set(index_use);
         Ok(())
+    }
+
+    /// The same for a catalog table of which outer values left out rows. That looks at the names of
+    /// all `tables`. Without the values, each of them has to be decoded.
+    pub(super) fn count_catalog_lookup(&self, tables: usize) {
+        let mut index_use = self.index_use.get();
+        index_use.work += tables as u64;
+        index_use.table_rows += tables as u64 * LOOKUPS_PER_DECODED_TABLE;
+        self.index_use.set(index_use);
     }
 
     /// Rows of the surrounding queries.

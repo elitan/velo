@@ -164,15 +164,8 @@ impl Session {
             return Ok(None);
         };
         let schema = schema.as_deref();
-        let is_system = match schema {
-            Some(s) => {
-                s.eq_ignore_ascii_case("pg_catalog") || s.eq_ignore_ascii_case("information_schema")
-            }
-            None => {
-                ctes.contains_key(&name.to_ascii_lowercase())
-                    || (name.get(..3)).is_some_and(|p| p.eq_ignore_ascii_case("pg_"))
-            }
-        };
+        let is_system = is_system_name(schema, name)
+            || schema.is_none() && ctes.contains_key(&name.to_ascii_lowercase());
         if is_system {
             return Ok(None);
         }

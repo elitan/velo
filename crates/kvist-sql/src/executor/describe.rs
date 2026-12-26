@@ -455,19 +455,20 @@ impl<'a> Describer<'a> {
         if let Ok(Some(table)) = self.session.resolve_table_cached(schema, name) {
             return table.columns.iter().map(info).chain([ctid()]).collect();
         }
-        let key = (
-            schema.map(str::to_ascii_lowercase),
-            name.to_ascii_lowercase(),
-        );
-        if let Some(columns) = self.session.virtual_columns.borrow().get(&key) {
+        if let Ok(Some(columns)) = self.session.catalog_columns(schema, name) {
+            // Clients also ask for catalog columns that only PostgreSQL has.
             self.unsure();
-            return columns.clone();
+            return columns;
         }
         if self.depth >= MAX_VIEW_DEPTH {
             // Running the query fails here too.
             return self.unsure();
         }
-        let view_key = (key.0.clone(), key.1.clone(), self.depth);
+        let view_key = (
+            schema.map(str::to_ascii_lowercase),
+            name.to_ascii_lowercase(),
+            self.depth,
+        );
         if let Some(columns) = self.views.borrow().get(&view_key) {
             return columns.clone();
         }
@@ -476,16 +477,6 @@ impl<'a> Describer<'a> {
                 inner: root,
                 prefix: &self.session.db_prefix,
             };
-            let database = &self.session.database;
-            if let Some(table) =
-                resolve_virtual_table(&view, root, schema, name, database, &|_| Vec::new())?
-            {
-                // Clients also ask for catalog columns that only PostgreSQL has.
-                self.unsure();
-                let mut cache = self.session.virtual_columns.borrow_mut();
-                cache.insert(key.clone(), table.columns.clone());
-                return Ok((table.columns, None));
-            }
             let search_path = match schema {
                 Some(s) => vec![s.to_string()],
                 None => self.session.search_path(),

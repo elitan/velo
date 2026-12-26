@@ -17,7 +17,7 @@ use kvist_store::{
 use crate::ast::*;
 use crate::builtins::is_builtin;
 use crate::catalog::*;
-use crate::catalog_lookup::CatalogLookup;
+use crate::catalog_lookup::{CatalogLookup, Directory};
 use crate::columns::{LazyFilter, RowColumnsView, UsedNames};
 use crate::commit::{Effects, LockSet, WriteSet, diff_key, merge_counters};
 use crate::compiled::{CompiledExpr, compile_expr, split_and_conjuncts};
@@ -36,7 +36,6 @@ use crate::multimodal::{
 };
 use crate::numeric::PgNumeric;
 use crate::parser::{VARIADIC_ARG, argument_value, base_name, call, parse_sql};
-use crate::pg_catalog::resolve_virtual_table;
 use crate::planner::{
     BoundExpr, Planning, ScanPlan, extract_col_for_scan, format_explain_query, gives_text_vector,
     plan_table_scan,
@@ -53,6 +52,9 @@ use crate::typing::{
 };
 use crate::vectorized::{AggState, GroupKey, HashableValue, JoinKeys, vectorized_hash_join_multi};
 
+#[cfg(test)]
+mod catalog_filter_tests;
+mod catalog_tables;
 #[cfg(test)]
 mod catalog_tests;
 mod columns;
@@ -81,6 +83,7 @@ mod triggers;
 mod windows;
 mod writes;
 
+use catalog_tables::{ReadBefore, is_system_name};
 pub(crate) use columns::compute_generated;
 use columns::find_mutable_call;
 pub use copy::{CopyIn, CopyOut};
@@ -1088,9 +1091,10 @@ pub struct Session {
     pending_settings: RefCell<Vec<(String, Option<String>, bool)>>,
     /// 1-nanosecond per-session schema cache invalidated automatically on DDL (`catalog`).
     schema_cache: RefCell<(u64, HashMap<String, Arc<TableSchema>>)>,
-    /// Columns of the virtual tables that queries named so far. They never change, but
-    /// `resolve_virtual_table` also makes all rows.
+    /// Columns of the virtual tables that queries named so far. They never change.
     virtual_columns: RefCell<ColumnsByTable>,
+    /// Names and ids of everything in a `catalog_version`, for the tables of `pg_catalog`.
+    directory: RefCell<Option<(u64, Arc<Directory>)>>,
     /// Which tables reference which in a `catalog_version`.
     references_cache: RefCell<Option<(u64, Arc<References>)>>,
     /// Outer row bindings stack for correlated subqueries & LATERAL joins (`WHERE x.b < t1.b`).
@@ -1301,6 +1305,7 @@ impl Session {
             checked_deletes,
             db_prefix: db_namespace_prefix(&database),
             virtual_columns: RefCell::default(),
+            directory: RefCell::default(),
             references_cache: RefCell::new(None),
             store,
             branch,
@@ -3328,7 +3333,7 @@ impl Session {
         {
             return Ok(Arc::clone(catalog));
         }
-        let catalog = Arc::<CatalogLookup>::default();
+        let catalog = self.new_catalog(has_version.then_some(version));
         st.catalog = Some((source, Arc::clone(&catalog)));
         Ok(catalog)
     }
@@ -5872,7 +5877,13 @@ impl Session {
             let makes_rows = |j: &Join| matches!(j.join_type, JoinType::Right | JoinType::Full);
             let early = (!sel.joins.is_empty() && !sel.joins.iter().any(makes_rows))
                 .then(|| self.early_where(sel, &conjuncts, &outer, params, ctes));
-            let (mut names, mut types, mut cur_rows) = if let Some(early) = &early
+            let mut read = match &early {
+                Some(early) => self.read_catalog_tables(early, used, ctes)?,
+                None => ReadBefore::default(),
+            };
+            let (mut names, mut types, mut cur_rows) = if let Some(first) = read.take(0) {
+                first
+            } else if let Some(early) = &early
                 // With a primary key, `ctid` is the position in a full scan.
                 && !self.needs_ctid.get()
             {
@@ -5900,7 +5911,11 @@ impl Session {
             let commas = self.leading_commas(&sel.joins);
             if let Some(early) = early.as_ref().filter(|_| commas > 0) {
                 let mut tables = vec![(names, types, cur_rows)];
-                for join in &sel.joins[..commas] {
+                for (i, join) in sel.joins[..commas].iter().enumerate() {
+                    if let Some(table) = read.take(i + 1) {
+                        tables.push(table);
+                        continue;
+                    }
                     let table = self.scan_joined_table(
                         &tables,
                         join,
@@ -5936,15 +5951,18 @@ impl Session {
                     && !has_later_right_or_full
                     && join.using.is_empty();
                 let left = [(names, types, cur_rows)];
-                let (rnames, rtypes, rrows) = self.scan_joined_table(
-                    &left,
-                    join,
-                    early.as_ref(),
-                    used,
-                    can_filter.then_some((&conjuncts[..], &mut used_conjuncts[..])),
-                    params,
-                    ctes,
-                )?;
+                let (rnames, rtypes, rrows) = match read.take(join_idx + 1) {
+                    Some(right) => right,
+                    None => self.scan_joined_table(
+                        &left,
+                        join,
+                        early.as_ref(),
+                        used,
+                        can_filter.then_some((&conjuncts[..], &mut used_conjuncts[..])),
+                        params,
+                        ctes,
+                    )?,
+                };
                 [(names, types, cur_rows)] = left;
                 // For comma joins (Cross) and Inner joins with no later RIGHT/FULL join, extract
                 // WHERE equi-join predicates (`a.k = b.k`) into the hash join for O(N+M) speed!
@@ -6007,25 +6025,8 @@ impl Session {
             }
         }
         if !remaining_preds.is_empty() && !rows.is_empty() {
-            let conditions: Vec<Condition> = (remaining_preds.iter())
-                .map(|e| (compile_expr(e, &col_bindings, params), &**e))
-                .collect();
-            let mut kept = Vec::with_capacity(rows.len());
-            for r in rows {
-                self.interrupt.tick()?;
-                let env = RowEnv {
-                    col_names: &col_bindings,
-                    values: &r,
-                    types: &col_types,
-                    params,
-                    active_branch: &self.branch,
-                    outer: &outer,
-                };
-                if self.all_true(&conditions, &env, ctes)? {
-                    kept.push(r);
-                }
-            }
-            rows = kept;
+            let from = (col_bindings.as_slice(), col_types.as_slice());
+            rows = self.filter_rows(rows, from, &remaining_preds, &outer, params, ctes)?;
         }
         let sel = &*self.resolve_select(sel, &col_bindings, &col_types, ctes)?;
 
@@ -6038,26 +6039,8 @@ impl Session {
             );
 
         if has_aggs {
-            let group_by = resolve_group_by(sel, &col_bindings)?;
-            self.check_grouping(sel, &group_by, &col_bindings, ctes)?;
-            let outer_aggs = (outer_aggs.iter())
-                .map(|e| {
-                    Ok(self
-                        .resolve_expr(e, &col_bindings, &col_types, ctes)?
-                        .into_owned())
-                })
-                .collect::<SqlResult<Vec<Expr>>>()?;
-            let (out_cols, out_rows) = self.exec_vectorized_aggregation(
-                sel,
-                &group_by,
-                &outer_aggs,
-                &col_bindings,
-                &col_types,
-                &rows,
-                params,
-                ctes,
-            )?;
-            return Ok((out_cols, apply_distinct(sel, out_rows)));
+            let from = (col_bindings, col_types, rows);
+            return self.group_rows(sel, &outer_aggs, &from, params, ctes);
         }
 
         // 4. Window functions, set-returning functions and plain expressions
@@ -6070,6 +6053,68 @@ impl Session {
             ctes,
         )?;
         Ok((out_cols, apply_distinct(sel, out_rows)))
+    }
+
+    /// The rows for which all conditions are true.
+    ///
+    /// Not a part of `exec_select`, which needs a small stack frame for nested views.
+    fn filter_rows(
+        &self,
+        rows: Vec<Vec<Value>>,
+        (names, types): (&[(Option<String>, String)], &[DataType]),
+        conditions: &[Cow<'_, Expr>],
+        outer: &[OuterRow],
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<Vec<Vec<Value>>> {
+        let conditions: Vec<Condition> = (conditions.iter())
+            .map(|e| (compile_expr(e, names, params), &**e))
+            .collect();
+        let mut kept = Vec::with_capacity(rows.len());
+        for r in rows {
+            self.interrupt.tick()?;
+            let env = RowEnv {
+                col_names: names,
+                values: &r,
+                types,
+                params,
+                active_branch: &self.branch,
+                outer,
+            };
+            if self.all_true(&conditions, &env, ctes)? {
+                kept.push(r);
+            }
+        }
+        Ok(kept)
+    }
+
+    /// The result of a query with aggregates or `GROUP BY` for the rows of its `FROM`.
+    ///
+    /// Not a part of `exec_select` for the same reason as `filter_rows`.
+    fn group_rows(
+        &self,
+        sel: &SelectStmt,
+        outer_aggs: &[Expr],
+        (names, types, rows): &Relation,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<(Vec<ColumnInfo>, Vec<Vec<Value>>)> {
+        let group_by = resolve_group_by(sel, names)?;
+        self.check_grouping(sel, &group_by, names, ctes)?;
+        let outer_aggs = (outer_aggs.iter())
+            .map(|e| Ok(self.resolve_expr(e, names, types, ctes)?.into_owned()))
+            .collect::<SqlResult<Vec<Expr>>>()?;
+        let (columns, rows) = self.exec_vectorized_aggregation(
+            sel,
+            &group_by,
+            &outer_aggs,
+            names,
+            types,
+            rows,
+            params,
+            ctes,
+        )?;
+        Ok((columns, apply_distinct(sel, rows)))
     }
 
     fn apply_join(
@@ -6357,37 +6402,6 @@ impl Session {
         Ok((comb_names, comb_types, out_rows))
     }
 
-    /// A table of `pg_catalog` or `information_schema`. Not a part of `scan_table_factor`, as that
-    /// calls itself for views and needs its stack.
-    #[inline(never)]
-    fn scan_virtual_table(
-        &self,
-        view: &dyn KvView,
-        root_view: &dyn KvView,
-        schema: Option<&str>,
-        name: &str,
-        qual: &str,
-        is_history: bool,
-    ) -> SqlResult<Option<Relation>> {
-        let catalog = (!is_history).then(|| self.catalog()).transpose()?;
-        let view_columns = |view: &ViewSchema| match &catalog {
-            Some(c) => c.view_columns(view, || self.view_columns(&view.query)),
-            None => self.view_columns(&view.query),
-        };
-        let database = &self.database;
-        let found = resolve_virtual_table(view, root_view, schema, name, database, &view_columns)?;
-        let Some(mut table) = found else {
-            return Ok(None);
-        };
-        if name.eq_ignore_ascii_case("pg_sequences") {
-            self.show_last_values(&mut table.rows)?;
-        }
-        let (names, types) = (table.columns.into_iter())
-            .map(|c| ((Some(qual.to_string()), c.name), c.data_type))
-            .unzip();
-        Ok(Some((names, types, table.rows)))
-    }
-
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn scan_table_factor(
         &self,
@@ -6575,15 +6589,21 @@ impl Session {
                     prefix: &self.db_prefix,
                 };
 
-                if let Some(found) = self.scan_virtual_table(
-                    &scoped_view,
-                    root_view,
-                    schema.as_deref(),
-                    name,
-                    &qual,
-                    as_of.is_some(),
-                )? {
-                    return Ok(found);
+                // Virtual `pg_catalog` / `information_schema` tables
+                if is_system_name(schema.as_deref(), name) {
+                    let views = (&scoped_view as &dyn KvView, root_view);
+                    let as_name = (schema.as_deref(), name.as_str(), qual.as_str());
+                    if let Some(table) = self.scan_one_catalog_table(
+                        views,
+                        as_name,
+                        as_of.is_some(),
+                        used,
+                        where_clause,
+                        params,
+                        ctes,
+                    )? {
+                        return Ok(table);
+                    }
                 }
 
                 // Versioned SQL Views (`CREATE VIEW`)
@@ -9896,21 +9916,11 @@ fn resolve_equi_join_cols(
     left: &Expr,
     right: &Expr,
 ) -> Option<(usize, usize)> {
-    let find_in = |names: &[(Option<String>, String)], e: &Expr| -> Option<usize> {
-        match e {
-            Expr::Identifier(c) => names.iter().position(|(_, cn)| cn.eq_ignore_ascii_case(c)),
-            Expr::CompoundIdent(parts) if parts.len() == 2 => names.iter().position(|(t, cn)| {
-                t.as_deref()
-                    .is_some_and(|tn| tn.eq_ignore_ascii_case(&parts[0]))
-                    && cn.eq_ignore_ascii_case(&parts[1])
-            }),
-            _ => None,
-        }
-    };
-    if let (Some(li), Some(ri)) = (find_in(lnames, left), find_in(rnames, right)) {
+    let find = |names, e| select::column_of(e, names);
+    if let (Some(li), Some(ri)) = (find(lnames, left), find(rnames, right)) {
         return Some((li, ri));
     }
-    if let (Some(li), Some(ri)) = (find_in(lnames, right), find_in(rnames, left)) {
+    if let (Some(li), Some(ri)) = (find(lnames, right), find(rnames, left)) {
         return Some((li, ri));
     }
     None
