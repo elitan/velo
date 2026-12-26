@@ -39,6 +39,8 @@ const EXPIRY_FILE: &str = "kvistdb.expiry.json";
 /// The operating system limit for socket paths, without the ending zero byte.
 const MAX_SOCKET_PATH: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
 const MAX_REQUEST_BYTES: u64 = 16 * 1024;
+/// How much more of a request that is too long is read and thrown away.
+const MAX_DRAIN_BYTES: u64 = 4 << 20;
 const MAX_COMMITS: usize = 500;
 /// Changes returned by [`BranchCommand::Diff`].
 const MAX_DIFF_ROWS: usize = 500;
@@ -622,10 +624,13 @@ impl AdminServer {
                 let (rd, mut wr) = stream.into_split();
                 let mut line = String::new();
                 let mut rd = tokio::io::BufReader::new(rd.take(MAX_REQUEST_BYTES));
-                if rd.read_line(&mut line).await.is_err() {
-                    return;
-                }
+                let read = rd.read_line(&mut line).await;
+                let too_long = rd.get_ref().limit() == 0 && !line.ends_with('\n');
                 let reply = match serde_json::from_str::<BranchCommand>(&line) {
+                    _ if read.is_err() => Err("invalid request: not UTF-8 text".into()),
+                    _ if too_long => Err(format!(
+                        "invalid request: longer than {MAX_REQUEST_BYTES} bytes"
+                    )),
                     Ok(cmd) => tokio::task::spawn_blocking(move || this.run(cmd))
                         .await
                         .unwrap_or_else(|e| Err(e.to_string())),
@@ -638,6 +643,13 @@ impl AdminServer {
                 if let Ok(mut out) = serde_json::to_vec(&reply) {
                     out.push(b'\n');
                     let _ = wr.write_all(&out).await;
+                }
+                // A client that is still writing would get a broken pipe instead of the answer.
+                if too_long {
+                    rd.get_mut().set_limit(MAX_DRAIN_BYTES);
+                    let mut sink = tokio::io::sink();
+                    let drain = tokio::io::copy(&mut rd, &mut sink);
+                    let _ = tokio::time::timeout(Duration::from_secs(5), drain).await;
                 }
             });
         }

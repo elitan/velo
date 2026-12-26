@@ -166,12 +166,20 @@ pub async fn create_project_inner(
 ) -> RpcResult<CreateProjectOutput> {
     let name = display_name(raw_name, "project", 80).map_err(map_kvist_err)?;
 
-    let slug_source = raw_slug.unwrap_or(&name);
-    let slug = normalize_slug(&slug_source.to_ascii_lowercase().replace(
+    let mut slug = raw_slug.unwrap_or(&name).to_ascii_lowercase().replace(
         |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
         "-",
-    ))
-    .map_err(map_kvist_err)?;
+    );
+    if raw_slug.is_none() {
+        // Any name will do, so make it fit: `Über uns` becomes `ber-uns`.
+        slug = slug.trim_start_matches(['-', '_']).to_string();
+        slug.truncate(63);
+        if slug.is_empty() {
+            // `日本` has nothing to make a slug of.
+            slug = format!("project-{}", &Uuid::new_v4().simple().to_string()[..6]);
+        }
+    }
+    let slug = normalize_slug(&slug).map_err(map_kvist_err)?;
 
     let existing = sqlx::query_scalar!(r#"SELECT id FROM projects WHERE slug = $1"#, slug)
         .fetch_optional(&state.db)

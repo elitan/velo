@@ -4,7 +4,8 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
-use kvist_sql::{QueryResult, Session, SqlMergeReport, SqlResult};
+use kvist_sql::ast::Statement;
+use kvist_sql::{QueryResult, Session, SqlMergeReport, SqlResult, parse_sql};
 use kvist_store::{
     BranchInfo, CommitId, DiffEntry, DiffStats, KvistStore, MergeStrategy, SimIo, SnapshotInfo,
     StoreConfig, StoreStats, SystemClock, VacuumReport,
@@ -63,14 +64,15 @@ impl KvistDb {
         Ok(Session::new(self.store.clone(), branch))
     }
 
+    /// Run SQL on `main` in a session of its own. Several statements are one transaction, like
+    /// when a client sends them at once: if one fails, none of them has changed anything.
     pub fn execute(&self, sql: &str) -> SqlResult<Vec<QueryResult>> {
-        let mut s = self.session();
-        s.execute_sql(sql)
+        run_together(self.session(), sql)
     }
 
+    /// [`Self::execute`] on another branch.
     pub fn execute_on(&self, branch: &str, sql: &str) -> SqlResult<Vec<QueryResult>> {
-        let mut s = self.session_on(branch)?;
-        s.execute_sql(sql)
+        run_together(self.session_on(branch)?, sql)
     }
 
     pub fn create_branch(&self, name: &str, from: &str) -> kvist_store::Result<CommitId> {
@@ -140,4 +142,30 @@ impl KvistDb {
         let srv = PgWireServer::new(self.store.clone());
         srv.bind_and_serve(addr, shutdown).await
     }
+}
+
+/// Same rules as a simple query over the wire. Dropping the session rolls back what is still open.
+fn run_together(mut session: Session, sql: &str) -> SqlResult<Vec<QueryResult>> {
+    let stmts = parse_sql(sql)?;
+    let several = stmts.len() > 1;
+    let mut results = Vec::with_capacity(stmts.len());
+    for stmt in &stmts {
+        let controls_transaction = matches!(
+            stmt,
+            Statement::Begin { .. }
+                | Statement::Commit
+                | Statement::Rollback { .. }
+                | Statement::Savepoint(_)
+                | Statement::ReleaseSavepoint(_)
+                | Statement::Empty
+        );
+        if several && !controls_transaction {
+            session.begin_implicit()?;
+        }
+        results.push(session.execute_stmt(stmt, &[])?);
+    }
+    if session.in_implicit_transaction() {
+        session.execute_stmt(&Statement::Commit, &[])?;
+    }
+    Ok(results)
 }

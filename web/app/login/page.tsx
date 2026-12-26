@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { KvistMark } from "@/components/kvist/brand";
 import { FormError } from "@/components/kvist/confirm-dialog";
+import { nextPath } from "@/lib/next-path";
 import LoadingPage from "../loading";
 
 export default function LoginPage() {
@@ -23,21 +24,16 @@ function LoginBody() {
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
 
-  const nextPath =
-    typeof window !== "undefined"
-      ? new URLSearchParams(window.location.search).get("next") || "/"
-      : "/";
+  const next = nextPath(location.search, location.origin);
 
   useEffect(() => {
-    if (!status.authRequired || status.signedIn) {
-      navigate(nextPath.startsWith("/") ? nextPath : "/");
-    }
-  }, [status.authRequired, status.signedIn, nextPath]);
+    if (!status.authRequired || status.signedIn) navigate(next, { replace: true });
+  }, [status.authRequired, status.signedIn, next]);
 
   const login = api.auth.login.useMutation({
     onSuccess: async () => {
       await refresh();
-      navigate(nextPath.startsWith("/") ? nextPath : "/");
+      navigate(next, { replace: true });
     },
   });
 

@@ -7,8 +7,8 @@ mod extract;
 mod openapi;
 
 use axum::Router;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::State;
+use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Json};
 use axum::routing::{MethodRouter, any, delete, get, patch, post};
 use chrono::{DateTime, Utc};
@@ -20,8 +20,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use self::extract::{
-    ApiJson, ApiQuery, BranchPath, Caller, RestError, RestResult, database_name, load_parent,
-    load_project, load_source,
+    ApiJson, ApiQuery, BranchPath, Caller, ProjectSlug, RestError, RestResult, database_name,
+    load_parent, load_project, load_source,
 };
 use crate::AppState;
 use crate::db::{ApiKeyRole, Branch, BranchCloneStrategy, Project, ProjectWalLevel, Snapshot};
@@ -96,7 +96,17 @@ pub fn router() -> Router<AppState> {
             router.route(&format!("/api/v1{path}"), handler)
         })
         // Without this, a wrong path gets the HTML of the dashboard with status 200.
+        .route("/api/v1", any(unknown_path))
+        .route("/api/v1/", any(unknown_path))
         .route("/api/v1/{*path}", any(unknown_path))
+        .method_not_allowed_fallback(wrong_method)
+}
+
+async fn wrong_method(method: Method, uri: Uri) -> RestError {
+    RestError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        format!("{method} is not possible on {}", uri.path()),
+    )
 }
 
 async fn unknown_path() -> RestResult<()> {
@@ -193,7 +203,7 @@ async fn create_project(
 async fn get_project(
     State(state): State<AppState>,
     Caller(caller): Caller,
-    Path(slug): Path<String>,
+    ProjectSlug(slug): ProjectSlug,
 ) -> RestResult {
     let project = load_project(&state, &caller, Some(&slug)).await?;
     Ok(Json(json!({ "project": project })).into_response())
@@ -202,7 +212,7 @@ async fn get_project(
 async fn delete_project(
     State(state): State<AppState>,
     Caller(caller): Caller,
-    Path(slug): Path<String>,
+    ProjectSlug(slug): ProjectSlug,
 ) -> RestResult {
     caller.require_role(ApiKeyRole::Admin)?;
     let project = load_project(&state, &caller, Some(&slug)).await?;
@@ -235,7 +245,7 @@ async fn list_branches(
 async fn list_project_branches(
     State(state): State<AppState>,
     Caller(caller): Caller,
-    Path(slug): Path<String>,
+    ProjectSlug(slug): ProjectSlug,
 ) -> RestResult {
     let project = load_project(&state, &caller, Some(&slug)).await?;
     branch_list(&state, &caller, Some(project.id)).await
@@ -276,7 +286,7 @@ async fn create_branch(
 async fn create_project_branch(
     State(state): State<AppState>,
     Caller(caller): Caller,
-    Path(slug): Path<String>,
+    ProjectSlug(slug): ProjectSlug,
     ApiJson(mut body): ApiJson<RestCreateBranch>,
 ) -> RestResult {
     if body.project.as_ref().is_some_and(|p| *p != slug) {

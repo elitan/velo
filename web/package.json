@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "typecheck": "tsc -b"
+    "typecheck": "tsc -b",
+    "test": "bun test lib"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.1",

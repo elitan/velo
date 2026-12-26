@@ -28,28 +28,51 @@ export type TableDiff = {
   modified: number;
 };
 
+/** A number as it was written. */
+class Digits {
+  constructor(readonly text: string) {}
+}
+
 /** Rows arrive as JSON objects. Numbers keep their exact digits, so large ids never blur together. */
 function parseFields(value: string | null): Fields | null {
   if (value === null) return null;
   try {
     const parsed: unknown = JSON.parse(value, ((_key: string, v: unknown, ctx?: { source?: string }) =>
-      typeof v === "number" && ctx?.source ? ctx.source : v) as (key: string, v: unknown) => unknown);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Fields) : null;
+      typeof v === "number" ? new Digits(ctx?.source ?? String(v)) : v) as (
+      key: string,
+      v: unknown,
+    ) => unknown);
+    const isRow = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+    return isRow && !(parsed instanceof Digits) ? (parsed as Fields) : null;
   } catch {
     return null;
   }
 }
 
+/** Only what the row itself holds: a column may be called `constructor`. */
+function field(fields: Fields | null, name: string): unknown {
+  return fields && Object.hasOwn(fields, name) ? fields[name] : undefined;
+}
+
+/** `JSON.stringify`, with the exact digits of every number. */
+function toJson(value: unknown): string {
+  if (value instanceof Digits) return value.text;
+  if (Array.isArray(value)) return `[${value.map(toJson).join(",")}]`;
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  const fields = Object.entries(value).map(([name, v]) => `${JSON.stringify(name)}:${toJson(v)}`);
+  return `{${fields.join(",")}}`;
+}
+
 /** A missing column and NULL look the same: nothing is stored either way. */
 function show(value: unknown): string | null {
   if (value === null || value === undefined) return null;
-  return typeof value === "object" ? JSON.stringify(value) : String(value);
+  return typeof value === "object" ? toJson(value) : String(value);
 }
 
 function rowKey(fields: Fields | null): string | null {
   if (!fields) return null;
-  const name = ["id", "uuid", "key", "slug"].find((n) => show(fields[n]) !== null);
-  return name ? `${name} ${show(fields[name])}` : null;
+  const name = ["id", "uuid", "key", "slug"].find((n) => show(field(fields, n)) !== null);
+  return name ? `${name} ${show(field(fields, name))}` : null;
 }
 
 function fieldNames(...rows: Array<Fields | null>): string[] {
@@ -62,7 +85,7 @@ function changedFields(before: string | null, after: string | null): FieldChange
   // Not an object we understand: compare it as one value.
   if ((before !== null && !a) || (after !== null && !b)) return [{ name: "", before, after }];
   return fieldNames(a, b)
-    .map((name) => ({ name, before: show(a?.[name]), after: show(b?.[name]) }))
+    .map((name) => ({ name, before: show(field(a, name)), after: show(field(b, name)) }))
     .filter((field) => field.before !== field.after);
 }
 
@@ -131,9 +154,9 @@ export function conflictFields(conflict: MergeConflictView): ConflictField[] | n
   const fields = fieldNames(target, source)
     .map((name) => ({
       name,
-      base: show(base?.[name]),
-      target: show(target[name]),
-      source: show(source[name]),
+      base: show(field(base, name)),
+      target: show(field(target, name)),
+      source: show(field(source, name)),
     }))
     .filter((field) => field.target !== field.source);
   return fields.length > 0 ? fields : null;

@@ -7,9 +7,10 @@ const NBSP = "\u00a0";
 export function formatMs(ms: number): string {
   // The native engine is this fast, and "0.03 ms" hides most of the number.
   if (ms > 0 && ms < 0.1) return `${Number((ms * 1000).toPrecision(2))}${NBSP}µs`;
-  if (ms >= 1000) return `${(ms / 1000).toFixed(2)}${NBSP}s`;
-  if (ms >= 100) return `${Math.round(ms)}${NBSP}ms`;
-  if (ms >= 10) return `${ms.toFixed(1)}${NBSP}ms`;
+  // Each step starts where rounding reaches it, so this never says "1000 ms".
+  if (ms >= 999.5) return `${(ms / 1000).toFixed(2)}${NBSP}s`;
+  if (ms >= 99.95) return `${Math.round(ms)}${NBSP}ms`;
+  if (ms >= 9.995) return `${ms.toFixed(1)}${NBSP}ms`;
   return `${ms.toFixed(2)}${NBSP}ms`;
 }
 
@@ -18,11 +19,11 @@ export function formatBytes(bytes: number): string {
   const units = ["kB", "MB", "GB", "TB"];
   let value = bytes / 1024;
   let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
+  while (value >= 1023.5 && unit < units.length - 1) {
     value /= 1024;
     unit += 1;
   }
-  return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
+  return `${value < 9.95 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
 }
 
 export function formatCount(n: number): string {
@@ -31,7 +32,8 @@ export function formatCount(n: number): string {
 
 /** `99.6%`, `100%`. Rounds down, so a near miss never reads as perfect. */
 export function formatPercent(pct: number): string {
-  const floored = Math.floor(pct * 10) / 10;
+  // Clear the noise of floating point first: 0.57 * 100 is 56.99999999999999.
+  const floored = Math.floor(Number((pct * 10).toFixed(6))) / 10;
   return `${Number.isInteger(floored) ? floored : floored.toFixed(1)}%`;
 }
 
@@ -77,9 +79,10 @@ export function formatSavings(compressed: number, logical: number): string | nul
 /** Time to the second, local unless given a zone. The year shows only when it isn't this one. */
 export function formatDateTime(iso: string, timeZone?: string): string {
   const date = new Date(iso);
+  const yearOf = (d: Date) => d.toLocaleDateString("en-US", { timeZone, year: "numeric" });
   return date.toLocaleString(undefined, {
     timeZone,
-    year: date.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
+    year: yearOf(date) === yearOf(new Date()) ? undefined : "numeric",
     month: "short",
     day: "numeric",
     hour: "2-digit",
@@ -144,7 +147,7 @@ export function previewSlug(name: string): string {
   return name
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9_-]/g, "-");
+    .replace(/[^a-z0-9_-]/gu, "-");
 }
 
 /** `postgres (PostgreSQL) 18.6 (Homebrew)` becomes `18.6`. */
