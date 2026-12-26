@@ -479,6 +479,15 @@ impl KvView for RowColumnsView<'_> {
         }
     }
 
+    fn kv_range_rev_limit(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.inner.kv_range_rev_limit(start, end, limit)
+    }
+
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         self.inner.kv_estimate_range(start, end)
     }

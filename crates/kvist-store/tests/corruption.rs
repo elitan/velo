@@ -156,6 +156,7 @@ fn use_store(image: &Image, probe: &[u8]) -> Result<[Vec<Kv>; 2]> {
             && c.next_batch(100).is_ok_and(|b| !b.is_empty())
         {}
         let _ = snap.for_each_prefix::<()>(b"", |_, _| Ok(true));
+        let _ = snap.range_rev_limit(None, None, usize::MAX);
         let _ = snap.estimate_range(None, None);
         let _ = snap.estimate_range(Some(probe), None);
         let _ = snap.parallel_for_each_prefix(

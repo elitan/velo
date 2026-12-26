@@ -59,6 +59,7 @@ mod enums;
 mod fast;
 mod joins;
 mod levels;
+mod ordered;
 #[cfg(test)]
 mod savepoint_tests;
 mod select;
@@ -78,10 +79,12 @@ use joins::{
     may_go_first,
 };
 pub(crate) use levels::for_each_column;
+pub(crate) use ordered::plan_ordered_scan;
+pub(crate) use select::explain_hints;
 use select::{
     Grouping, OutputPlan, SortKey, check_unambiguous, collect_aggregates, collect_srfs,
     collect_windows, contains_srf, merge_using_columns, placeholder, resolve_group_by,
-    rewrite_aggregates, rewrite_srfs, rewrite_windows, star_columns,
+    rewrite_aggregates, rewrite_srfs, rewrite_windows, scan_limit, star_columns,
 };
 pub(crate) use select::{
     contains_aggregate, contains_window, for_each_child, for_each_child_mut, is_aggregate_call,
@@ -382,7 +385,7 @@ fn overlay_range<'a>(
     map: &'a OverlayMap,
     start: Option<&[u8]>,
     end: Option<&[u8]>,
-) -> impl Iterator<Item = (&'a Vec<u8>, &'a Option<Vec<u8>>)> + use<'a> {
+) -> impl DoubleEndedIterator<Item = (&'a Vec<u8>, &'a Option<Vec<u8>>)> + use<'a> {
     let lo = start.map_or(Bound::Unbounded, Bound::Included);
     // `BTreeMap::range` panics on inverted bounds.
     let empty = matches!((start, end), (Some(s), Some(e)) if s > e);
@@ -400,36 +403,104 @@ fn pending_writes(map: &OverlayMap, start: Option<&[u8]>, end: Option<&[u8]>, fa
     if n < far { n } else { map.len() }
 }
 
-/// Scan `base` with the pending writes in `overlay` applied on top.
+/// Scan `base` with the pending writes in `overlay` applied on top, backward if `rev`.
 fn scan_with_overlay(
     base: &dyn KvView,
     overlay: &OverlayMap,
     start: Option<&[u8]>,
     end: Option<&[u8]>,
     limit: Option<usize>,
+    rev: bool,
     columns: Option<&Columns<'_>>,
 ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let read_base = |limit| match columns {
-        Some(columns) => base.kv_range_columns(start, end, limit, columns),
-        None => base.kv_range_limit(start, end, limit),
+    let limit = limit.unwrap_or(usize::MAX);
+    let scan = |start: Option<&[u8]>, end: Option<&[u8]>, n: usize| match columns {
+        _ if rev => base.kv_range_rev_limit(start, end, n),
+        Some(columns) => base.kv_range_columns(start, end, Some(n), columns),
+        None => base.kv_range_limit(start, end, Some(n)),
     };
-    let pending = overlay_range(overlay, start, end).count();
-    if pending == 0 {
-        return read_base(limit);
+    if overlay_range(overlay, start, end).next().is_none() {
+        return scan(start, end, limit);
     }
-    // Each pending write hides at most one base entry.
-    let base_rows = read_base(limit.map(|l| l.saturating_add(pending)))?;
-    let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = base_rows.into_iter().collect();
-    for (k, v) in overlay_range(overlay, start, end) {
-        match v {
-            Some(v) => merged.insert(k.clone(), v.clone()),
-            None => merged.remove(k),
+    let (mut lo, mut hi) = (start.map(Vec::from), end.map(Vec::from));
+    let mut out = Vec::new();
+    // Pending deletes hide entries of `base`, so one page of it may not be enough.
+    let mut page = limit.max(64);
+    loop {
+        let rows = scan(lo.as_deref(), hi.as_deref(), page)?;
+        let last = (rows.last().map(|(k, _)| k.clone())).filter(|_| rows.len() == page);
+        let covered = scanned_span(lo.as_deref(), hi.as_deref(), last.as_deref(), rev);
+        let pending = overlay_range(overlay, covered.0.as_deref(), covered.1.as_deref());
+        let mut pending: Box<dyn Iterator<Item = _>> = match rev {
+            true => Box::new(pending.rev()),
+            false => Box::new(pending),
         };
+        let mut next = pending.next();
+        let mut rows = rows.into_iter().peekable();
+        while out.len() < limit {
+            let order = match (rows.peek(), next) {
+                (None, None) => break,
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some((k, _)), Some((p, _))) if rev => p.cmp(k),
+                (Some((k, _)), Some((p, _))) => k.cmp(p),
+            };
+            if order.is_le() {
+                let row = rows.next();
+                out.extend(row.filter(|_| order.is_lt()));
+            }
+            if order.is_ge() {
+                out.extend(next.and_then(|(k, v)| Some((k.clone(), v.clone()?))));
+                next = pending.next();
+            }
+        }
+        match last {
+            Some(k) if out.len() < limit && rev => hi = Some(k),
+            Some(mut k) if out.len() < limit => {
+                k.push(0);
+                lo = Some(k);
+            }
+            _ => return Ok(out),
+        }
+        page = page.saturating_mul(2);
     }
-    Ok(merged
-        .into_iter()
-        .take(limit.unwrap_or(usize::MAX))
-        .collect())
+}
+
+/// The part of `[start, end)` that a scan has seen if it stopped at `last`. The rest had no
+/// influence on its result.
+fn scanned_span(
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    last: Option<&[u8]>,
+    rev: bool,
+) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let (start, end) = (start.map(Vec::from), end.map(Vec::from));
+    match last {
+        None => (start, end),
+        Some(k) if rev => (Some(k.to_vec()), end),
+        Some(k) => (start, Some([k, &[0]].concat())),
+    }
+}
+
+/// The key a scan stopped at because of its limit.
+fn stopped_at(rows: &[(Vec<u8>, Vec<u8>)], limit: Option<usize>) -> Option<&[u8]> {
+    rows.last()
+        .filter(|_| limit == Some(rows.len()))
+        .map(|(k, _)| k.as_slice())
+}
+
+impl TxState {
+    /// Remember for conflict checks and live queries what a scan has read.
+    fn record_scan(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        last: Option<&[u8]>,
+        rev: bool,
+    ) {
+        let (start, end) = scanned_span(start, end, last, rev);
+        self.record_range(start.as_deref(), end.as_deref());
+    }
 }
 
 /// Pending puts, and pending deletes, that `estimate_with_overlay` looks up at most.
@@ -598,8 +669,37 @@ impl KvView for TxView<'_> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.tx.record_range(start, end);
-        scan_with_overlay(&*self.tx.snapshot, self.overlay, start, end, limit, None)
+        let rows = scan_with_overlay(
+            &*self.tx.snapshot,
+            self.overlay,
+            start,
+            end,
+            limit,
+            false,
+            None,
+        )?;
+        (self.tx).record_scan(start, end, stopped_at(&rows, limit), false);
+        Ok(rows)
+    }
+
+    fn kv_range_rev_limit(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let limit = Some(limit);
+        let rows = scan_with_overlay(
+            &*self.tx.snapshot,
+            self.overlay,
+            start,
+            end,
+            limit,
+            true,
+            None,
+        )?;
+        (self.tx).record_scan(start, end, stopped_at(&rows, limit), true);
+        Ok(rows)
     }
 
     fn kv_get_columns(&self, key: &[u8], columns: &Columns<'_>) -> SqlResult<Option<Vec<u8>>> {
@@ -617,15 +717,11 @@ impl KvView for TxView<'_> {
         limit: Option<usize>,
         columns: &Columns<'_>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.tx.record_range(start, end);
-        scan_with_overlay(
-            &*self.tx.snapshot,
-            self.overlay,
-            start,
-            end,
-            limit,
-            Some(columns),
-        )
+        let columns = Some(columns);
+        let (base, overlay) = (&*self.tx.snapshot, self.overlay);
+        let rows = scan_with_overlay(base, overlay, start, end, limit, false, columns)?;
+        (self.tx).record_scan(start, end, stopped_at(&rows, limit), false);
+        Ok(rows)
     }
 
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
@@ -681,10 +777,26 @@ impl KvView for TrackingSnapshotView<'_> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let rows = self.snap.kv_range_limit(start, end, limit)?;
         if let Some(rs) = self.read_set.borrow_mut().as_mut() {
-            rs.record_range(start.map(Vec::from), end.map(Vec::from));
+            let (lo, hi) = scanned_span(start, end, stopped_at(&rows, limit), false);
+            rs.record_range(lo, hi);
         }
-        self.snap.kv_range_limit(start, end, limit)
+        Ok(rows)
+    }
+
+    fn kv_range_rev_limit(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let rows = self.snap.kv_range_rev_limit(start, end, limit)?;
+        if let Some(rs) = self.read_set.borrow_mut().as_mut() {
+            let (lo, hi) = scanned_span(start, end, stopped_at(&rows, Some(limit)), true);
+            rs.record_range(lo, hi);
+        }
+        Ok(rows)
     }
 
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
@@ -712,10 +824,12 @@ impl KvView for TrackingSnapshotView<'_> {
         limit: Option<usize>,
         columns: &Columns<'_>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let rows = self.snap.kv_range_columns(start, end, limit, columns)?;
         if let Some(rs) = self.read_set.borrow_mut().as_mut() {
-            rs.record_range(start.map(Vec::from), end.map(Vec::from));
+            let (lo, hi) = scanned_span(start, end, stopped_at(&rows, limit), false);
+            rs.record_range(lo, hi);
         }
-        self.snap.kv_range_columns(start, end, limit, columns)
+        Ok(rows)
     }
 }
 
@@ -777,7 +891,7 @@ impl KvView for OverlayView<'_> {
         end: Option<&[u8]>,
         limit: Option<usize>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
-        scan_with_overlay(self.base, &self.pending, start, end, limit, None)
+        scan_with_overlay(self.base, &self.pending, start, end, limit, false, None)
     }
 
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
@@ -945,6 +1059,8 @@ pub struct Session {
     pending_locks: RefCell<PendingLocks>,
     /// The running query needs the `ctid` of every row, to lock it or because it uses the column.
     needs_ctid: Cell<bool>,
+    /// The last table scan has applied the whole WHERE clause.
+    where_done: Cell<bool>,
     /// The running statement reads all columns, because it used one that was left out.
     pub(crate) read_all_columns: Cell<bool>,
     /// The running statement took or released a lock that it does not give back if it runs again.
@@ -1135,6 +1251,7 @@ impl Session {
             in_subquery_cache: RefCell::default(),
             pending_locks: RefCell::default(),
             needs_ctid: Cell::new(false),
+            where_done: Cell::new(false),
             read_all_columns: Cell::new(false),
             changed_session_locks: Cell::new(false),
             #[cfg(test)]
@@ -1203,6 +1320,32 @@ impl Session {
         self.tx
             .as_ref()
             .map_or(self.track_reads, |tx| tx.track_reads)
+    }
+
+    /// Run a plan that may give up, for another one to take over. What it has read is then
+    /// forgotten: it had no influence on the result.
+    fn try_plan<T>(&self, plan: impl FnOnce() -> SqlResult<Option<T>>) -> SqlResult<Option<T>> {
+        let tx = self.tx.as_ref();
+        let in_tx = tx.map(|tx| (tx.read_keys.take(), tx.read_ranges.take()));
+        let own = (self.last_read_set.borrow().as_ref())
+            .map(|rs| ReadSet::new(rs.branch.clone(), rs.commit_id));
+        let own = self.last_read_set.replace(own);
+        let res = plan();
+        let gave_up = matches!(res, Ok(None));
+        if let (Some(tx), Some((keys, ranges))) = (tx, in_tx) {
+            let (new_keys, new_ranges) =
+                (tx.read_keys.replace(keys), tx.read_ranges.replace(ranges));
+            if !gave_up {
+                tx.read_keys.borrow_mut().extend(new_keys);
+                tx.read_ranges.borrow_mut().extend(new_ranges);
+            }
+        }
+        let new = self.last_read_set.replace(own).filter(|_| !gave_up);
+        if let (Some(rs), Some(new)) = (self.last_read_set.borrow_mut().as_mut(), new) {
+            rs.keys.extend(new.keys);
+            rs.ranges.extend(new.ranges);
+        }
+        res
     }
 
     pub fn effective_as_of_commit(&self) -> Option<CommitId> {
@@ -5574,29 +5717,10 @@ impl Session {
             let used = used.map(|u| u.without(self.forget_column.as_deref()));
             let used = used.as_ref();
             let can_use_where_hint = sel.joins.is_empty();
-            let can_use_order_limit_hint = sel.joins.is_empty() && sel.group_by.is_empty();
-            // These need every matching row before LIMIT applies to their output.
-            let limit_hint = limit_hint.filter(|_| {
-                !sel.distinct
-                    && !has_aggs_early
-                    && !sel.projection.iter().any(
-                        |i| matches!(i, SelectItem::Expr { expr, .. } if contains_window(expr)),
-                    )
-            });
-            let has_srf = sel
-                .projection
-                .iter()
-                .any(|i| matches!(i, SelectItem::Expr { expr, .. } if contains_srf(expr)));
-            let limit_hint = limit_hint.filter(|_| !has_srf);
+            let limit_hint = scan_limit(sel, limit_hint).filter(|_| outer_aggs.is_empty());
+            self.where_done.set(false);
             let can_pushdown_left =
                 !sel.joins.is_empty() && sel.joins.iter().all(|j| j.join_type == JoinType::Inner);
-            // Resolve bare ORDER BY aliases against the projection list before scan planning so
-            // `SELECT v AS id FROM t ORDER BY id LIMIT 1` never pushes LIMIT down on `t.id`.
-            let scan_order_by: Vec<OrderByExpr> = if can_use_order_limit_hint {
-                resolve_scan_order_by(order_by, &sel.projection)
-            } else {
-                Vec::new()
-            };
             let (mut names, mut types, mut cur_rows) = if can_pushdown_left
                 && let Some(fast_l) = self.try_streaming_filtered_scan(
                     &sel.from[0],
@@ -5616,20 +5740,15 @@ impl Session {
                     } else {
                         None
                     },
-                    if can_use_order_limit_hint {
-                        &scan_order_by
-                    } else {
-                        &[]
-                    },
-                    if can_use_order_limit_hint {
-                        limit_hint
-                    } else {
-                        None
-                    },
+                    order_by,
+                    limit_hint,
                     params,
                     ctes,
                 )?
             };
+            if self.where_done.take() {
+                used_conjuncts.fill(true);
+            }
 
             let commas = self.leading_commas(&sel.joins);
             if commas > 0 {
@@ -6381,24 +6500,65 @@ impl Session {
                     None => &scoped_view,
                 };
                 let mut was_full_scan = false;
-                let scanned = scan_table_candidates(
-                    row_view,
-                    &tbl,
-                    alias.as_deref(),
-                    effective_where,
-                    bound_order_by.as_deref().unwrap_or(order_by),
-                    limit_hint,
-                    params,
-                    &self.branch,
-                    &self.interrupt,
-                    &mut was_full_scan,
-                )?;
+                let order_by = bound_order_by.as_deref().unwrap_or(order_by);
+                // With a primary key, `ctid` is the position in the scan, so it must not skip rows.
+                let has_rowid = tbl.primary_key.is_empty();
+                let may_skip_rows = has_rowid || !self.needs_ctid.get();
+                let limit = limit_hint.filter(|_| may_skip_rows);
+                let planning = Planning {
+                    view: &scoped_view,
+                    env: &RowEnv::empty(params, &self.branch),
+                    interrupt: &self.interrupt,
+                    max_lookup_cost: u64::MAX,
+                };
+                let (alias, wc) = (alias.as_deref(), effective_where);
+                let base = plan_table_scan(&planning, &tbl, alias, wc, order_by, limit_hint)?;
+                let ordered = plan_ordered_scan(&tbl, alias, wc, order_by, limit, &base);
+                let tracks_reads = self.is_tracking_reads()
+                    || (self.tx.as_ref())
+                        .is_some_and(|tx| tx.isolation == IsolationLevel::Serializable);
+                let walked = match &ordered {
+                    Some(scan) if !tracks_reads || scan.other.is_none() => self.try_plan(|| {
+                        ordered::run(
+                            scan,
+                            row_view,
+                            &tbl,
+                            alias,
+                            wc,
+                            (params, &self.branch),
+                            &self.interrupt,
+                        )
+                    })?,
+                    _ => None,
+                };
+                self.where_done.set(walked.is_some());
+                let mut scanned = match walked {
+                    Some((rows, full_scan)) => {
+                        was_full_scan = full_scan;
+                        rows
+                    }
+                    None => run_table_scan(
+                        base,
+                        row_view,
+                        &tbl,
+                        alias,
+                        wc,
+                        order_by,
+                        params,
+                        &self.branch,
+                        &self.interrupt,
+                        &mut was_full_scan,
+                    )?,
+                };
+                if ordered.is_some_and(|scan| scan.sorted) {
+                    // Rows that tie in `ORDER BY` stay in this order, whichever way they were found.
+                    scanned.sort_by(|(a, _), (b, _)| a.cmp(b));
+                }
                 if was_full_scan && self.is_tracking_reads() {
                     self.record_full_table_scan(&tbl.name);
                 }
                 names.push((Some(qual.clone()), "ctid".into()));
                 types.push(DataType::Text);
-                let has_rowid = tbl.primary_key.is_empty();
                 let rows = scanned
                     .into_iter()
                     .enumerate()
@@ -8262,15 +8422,43 @@ pub(crate) fn scan_table_candidates(
     interrupt: &Interrupt,
     was_full_scan: &mut bool,
 ) -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
-    let env = RowEnv::empty(params, branch);
-    let rows = RowDecoder::new(schema);
     let planning = Planning {
         view,
-        env: &env,
+        env: &RowEnv::empty(params, branch),
         interrupt,
         max_lookup_cost: u64::MAX,
     };
     let plan = plan_table_scan(&planning, schema, alias, where_clause, order_by, limit_hint)?;
+    run_table_scan(
+        plan,
+        view,
+        schema,
+        alias,
+        where_clause,
+        order_by,
+        params,
+        branch,
+        interrupt,
+        was_full_scan,
+    )
+}
+
+/// Read the rows that `plan` finds for this `WHERE`. Some of them may not match.
+#[allow(clippy::too_many_arguments)]
+fn run_table_scan(
+    plan: ScanPlan,
+    view: &dyn KvView,
+    schema: &TableSchema,
+    alias: Option<&str>,
+    where_clause: Option<&Expr>,
+    order_by: &[OrderByExpr],
+    params: &[Value],
+    branch: &str,
+    interrupt: &Interrupt,
+    was_full_scan: &mut bool,
+) -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
+    let env = RowEnv::empty(params, branch);
+    let rows = RowDecoder::new(schema);
 
     match plan {
         ScanPlan::PkLookup { pk_expr, .. } => {
@@ -8671,7 +8859,8 @@ pub(crate) fn index_range(
 }
 
 /// Convert a comparison operand to the type of an indexed column. The flag is `false` if the
-/// column cannot hold the exact value (e.g. `int_col < 1.5`); the result is then rounded down.
+/// column cannot hold the exact value (e.g. `int_col < 1.5`); the result is then rounded, and may
+/// lie on either side of it.
 pub(crate) fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
     match (v, dt) {
         // NaN is greater than all numbers.
@@ -8690,6 +8879,12 @@ pub(crate) fn key_bound(v: Value, dt: &DataType) -> SqlResult<(Value, bool)> {
                 Err(_) if n < PgNumeric::zero() => (Value::Int64(i64::MIN), false),
                 Err(_) => (Value::Int64(i64::MAX), false),
             })
+        }
+        // Like a cast to `REAL`, but values that are out of range become 0 or infinity.
+        (v @ (Value::Int64(_) | Value::Float64(_) | Value::Numeric(_)), DataType::Float4) => {
+            let f = v.as_f64()?.unwrap_or(f64::NAN);
+            let r = (f as f32).to_string().parse().unwrap_or(f);
+            Ok((Value::Float64(r), r == f || f.is_nan()))
         }
         // Out-of-range integers simply match nothing.
         (v, DataType::Int2 | DataType::Int4) => Ok((v.cast_to(&DataType::Int8)?, true)),
@@ -8975,51 +9170,6 @@ pub(crate) fn coerce_column_value(val: Value, col: &ColumnDef) -> SqlResult<Valu
         return Ok(Value::Text(s[..end].to_string()));
     }
     Ok(casted)
-}
-
-/// Resolve bare `ORDER BY` aliases against projection items before physical scan planning so
-/// `SELECT v AS id FROM t ORDER BY id LIMIT 1` plans against `v`, not the shadowed column `id`.
-fn resolve_scan_order_by(order_by: &[OrderByExpr], projection: &[SelectItem]) -> Vec<OrderByExpr> {
-    order_by
-        .iter()
-        .map(|ob| {
-            let resolved = match &ob.expr {
-                Expr::Identifier(name) => projection
-                    .iter()
-                    .find_map(|item| match item {
-                        SelectItem::Expr {
-                            expr,
-                            alias: Some(a),
-                        } if a.eq_ignore_ascii_case(name) => Some(expr.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| ob.expr.clone()),
-                Expr::Literal(Value::Int64(pos)) if *pos >= 1 => {
-                    let idx = (*pos - 1) as usize;
-                    let has_wildcard_before = projection.iter().take(idx + 1).any(|item| {
-                        matches!(
-                            item,
-                            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_)
-                        )
-                    });
-                    if has_wildcard_before {
-                        ob.expr.clone()
-                    } else {
-                        match projection.get(idx) {
-                            Some(SelectItem::Expr { expr, .. }) => expr.clone(),
-                            _ => ob.expr.clone(),
-                        }
-                    }
-                }
-                _ => ob.expr.clone(),
-            };
-            OrderByExpr {
-                expr: resolved,
-                asc: ob.asc,
-                nulls_first: ob.nulls_first,
-            }
-        })
-        .collect()
 }
 
 /// Substitute bound outer-scope column values into `expr` (leaving references to `schema`/`alias`

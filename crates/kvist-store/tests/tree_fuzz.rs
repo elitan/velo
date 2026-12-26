@@ -164,6 +164,13 @@ fn check_reads(store: &KvistStore, expected: &Map, rng: &mut StdRng, probe: &[u8
         limited.unwrap() == want[..limit.min(want.len())],
         "{ctx}: limit {limit}"
     );
+    let limit = limit * rng.random_range(1..100);
+    let backward = snap.range_rev_limit(from.as_deref(), to.as_deref(), limit);
+    let last = want.iter().rev().take(limit);
+    assert!(
+        backward.unwrap().iter().eq(last),
+        "{ctx}: last {limit} of {from:?}..{to:?}"
+    );
     let mut cursor = snap.cursor(from.as_deref(), to.clone()).unwrap();
     let mut streamed = Vec::new();
     loop {

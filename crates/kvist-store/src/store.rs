@@ -14,8 +14,9 @@ use crate::btree::{
     BTreeCursor, DiffEntry, DiffRange, DiffStats, MergeConflict, PageAlloc, Shorten,
     btree_bulk_put_sorted, btree_collect_range_subtrees, btree_delete, btree_diff,
     btree_estimate_range, btree_flatten_if_high, btree_for_each_range, btree_get, btree_get_with,
-    btree_is_short_scan, btree_put, btree_range_limit, btree_rough_range_size,
-    btree_three_way_merge, btree_verify, collect_reachable_pages, read_meta_blob,
+    btree_is_short_scan, btree_put, btree_range_limit, btree_range_rev_limit,
+    btree_rough_range_size, btree_three_way_merge, btree_verify, collect_reachable_pages,
+    read_meta_blob,
 };
 use crate::cache::{FxHashMap, PageCache};
 use crate::dag::{
@@ -1435,6 +1436,26 @@ impl ReadSnapshot {
             end,
             limit,
             Some(shorten),
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    /// The last `limit` entries of `[start, end)`, in descending key order.
+    pub fn range_rev_limit(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        btree_range_rev_limit(
+            &*self.shared.data_io,
+            &self.shared.cache,
+            self.root_page,
+            start,
+            end,
+            limit,
             &mut out,
         )?;
         Ok(out)

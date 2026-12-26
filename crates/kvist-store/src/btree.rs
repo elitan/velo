@@ -1011,6 +1011,86 @@ pub fn btree_range_limit(
     }
 }
 
+/// Like [`btree_range_limit`] from the other end: the last `limit` entries of `[start, end)`, in
+/// descending key order.
+pub fn btree_range_rev_limit(
+    io: &dyn StorageIo,
+    cache: &PageCache,
+    root: PageId,
+    start: Option<&[u8]>,
+    end: Option<&[u8]>,
+    limit: usize,
+    out: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<()> {
+    if root == 0 || out.len() >= limit {
+        return Ok(());
+    }
+    // As in `btree_for_each_range`, but with the number of children that are left, and the first
+    // key of the leaf before.
+    let mut stack: Vec<(Arc<Page>, usize)> = Vec::with_capacity(8);
+    let mut above: Option<Vec<u8>> = None;
+    let mut pid = root;
+    loop {
+        check_depth(pid, stack.len())?;
+        let page = cache.get(io, pid)?;
+        match page.kind() {
+            PageKind::Leaf => {
+                let n = page.entry_count();
+                if n == 0 {
+                    return Err(corrupt(pid, "empty leaf"));
+                }
+                if (above.as_deref()).is_some_and(|k| page.leaf_key(n - 1) >= k) {
+                    return Err(corrupt(pid, "keys out of order"));
+                }
+                above = Some(page.leaf_key(0).to_vec());
+                let n = match end {
+                    Some(e) => match page.leaf_search(e) {
+                        Ok(i) | Err(i) => i,
+                    },
+                    None => n,
+                };
+                for i in (0..n).rev() {
+                    let (k, vref) = page.leaf_entry(i);
+                    if start.is_some_and(|s| k < s) {
+                        return Ok(());
+                    }
+                    let val = match vref {
+                        LeafValueRef::Inline(b) => b.to_vec(),
+                        LeafValueRef::Overflow {
+                            total_len,
+                            first_page,
+                        } => read_overflow(io, cache, first_page, total_len as usize)?,
+                    };
+                    out.push((k.to_vec(), val));
+                    if out.len() >= limit {
+                        return Ok(());
+                    }
+                }
+            }
+            PageKind::Internal => {
+                let last = end.map_or(page.entry_count(), |e| page.internal_find_child(e).0);
+                stack.push((page, last + 1));
+            }
+            other => return Err(corrupt(pid, format!("unexpected page kind {other:?}"))),
+        }
+        pid = loop {
+            let Some((page, left)) = stack.last_mut() else {
+                return Ok(());
+            };
+            if *left == 0 {
+                stack.pop();
+                continue;
+            }
+            *left -= 1;
+            let i = *left;
+            if i < page.entry_count() && start.is_some_and(|s| page.internal_key(i) <= s) {
+                return Ok(());
+            }
+            break page.internal_child_at(i);
+        };
+    }
+}
+
 /// Pages `btree_estimate_range` reads per tree level at most.
 const ESTIMATE_PAGES_PER_LEVEL: usize = 256;
 /// Pages it reads of a larger level that holds only leaves. They differ far less in size than

@@ -844,6 +844,18 @@ pub trait KvView {
         }
         Ok(res)
     }
+    /// The last `limit` entries of `[start, end)`, in descending key order.
+    fn kv_range_rev_limit(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut res = self.kv_range(start, end)?;
+        res.reverse();
+        res.truncate(limit);
+        Ok(res)
+    }
     /// Number of entries in `[start, end)`: exact for small ranges, a cheap estimate for large ones.
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
         Ok(self.kv_range(start, end)?.len() as u64)
@@ -900,6 +912,15 @@ impl KvView for ReadSnapshot {
         limit: Option<usize>,
     ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
         Ok(self.range_limit(start, end, limit)?)
+    }
+
+    fn kv_range_rev_limit(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(self.range_rev_limit(start, end, limit)?)
     }
 
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
@@ -1014,6 +1035,24 @@ impl<V: KvView + ?Sized> KvView for DbScopedView<'_, V> {
             let entries = self.inner.kv_range_limit(Some(&s), e.as_deref(), limit)?;
             Ok(self.unscope_entries(entries))
         }
+    }
+
+    fn kv_range_rev_limit(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        limit: usize,
+    ) -> SqlResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        if self.prefix.is_empty() {
+            return self.inner.kv_range_rev_limit(start, end, limit);
+        }
+        let s = self.scope_key(start.unwrap_or_default());
+        let e = match end {
+            Some(k) => Some(self.scope_key(k)),
+            None => next_prefix(self.prefix),
+        };
+        let entries = (self.inner).kv_range_rev_limit(Some(&s), e.as_deref(), limit)?;
+        Ok(self.unscope_entries(entries))
     }
 
     fn kv_estimate_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> SqlResult<u64> {
