@@ -493,9 +493,7 @@ pub fn vectorized_hash_join_multi(
                 probe_key.push(key_schemas[pos].key(v));
             }
             let mut matched = false;
-            if !any_null
-                && let Some(r_indices) = ht.get(&probe_key)
-            {
+            if !any_null && let Some(r_indices) = ht.get(&probe_key) {
                 for &ri in r_indices {
                     interrupt.tick()?;
                     matched = true;

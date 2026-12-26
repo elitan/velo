@@ -609,3 +609,176 @@ fn vacuum_waits_for_point_reads_in_progress() {
         assert!(vacuum.join().unwrap().pages_freed > 0);
     });
 }
+
+#[test]
+fn duplicate_in_process_open_returns_locked() {
+    let dir = std::env::temp_dir().join(format!("kvist-store-lock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let first = KvistStore::open(&dir, StoreConfig::default()).unwrap();
+    let err = match KvistStore::open(&dir, StoreConfig::default()) {
+        Ok(_) => panic!("expected StoreError::Locked on duplicate open"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, StoreError::Locked(_)),
+        "expected StoreError::Locked, got {err:?}"
+    );
+    drop(first);
+    let reopened = KvistStore::open(&dir, StoreConfig::default()).unwrap();
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct FailDataSyncIo {
+    inner: Arc<SimIo>,
+    fail_sync: Arc<AtomicBool>,
+}
+
+impl StorageIo for FailDataSyncIo {
+    fn read_at(&self, o: u64, b: &mut [u8]) -> kvist_store::Result<usize> {
+        self.inner.read_at(o, b)
+    }
+    fn write_at(&self, o: u64, b: &[u8]) -> kvist_store::Result<()> {
+        self.inner.write_at(o, b)
+    }
+    fn sync(&self) -> kvist_store::Result<()> {
+        if self.fail_sync.load(Ordering::SeqCst) {
+            return Err(StoreError::Io(std::io::Error::other("injected sync fail")));
+        }
+        self.inner.sync()
+    }
+    fn len(&self) -> kvist_store::Result<u64> {
+        self.inner.len()
+    }
+    fn truncate(&self, l: u64) -> kvist_store::Result<()> {
+        self.inner.truncate(l)
+    }
+}
+
+#[test]
+fn writeback_sync_failure_blocks_checkpoint() {
+    let data = Arc::new(SimIo::new());
+    let wal = Arc::new(SimIo::new());
+    let fail_sync = Arc::new(AtomicBool::new(false));
+    let io = Arc::new(FailDataSyncIo {
+        inner: data,
+        fail_sync: fail_sync.clone(),
+    });
+    let store = KvistStore::open_with_io(
+        io,
+        wal,
+        Arc::new(SimClock::new(1_000)),
+        StoreConfig {
+            auto_checkpoint_wal_bytes: 0,
+            ..StoreConfig::default()
+        },
+    )
+    .unwrap();
+    store.put("main", "k1", "v1").unwrap();
+    fail_sync.store(true, Ordering::SeqCst);
+    assert!(
+        store.checkpoint().is_err(),
+        "checkpoint must fail when data sync fails"
+    );
+}
+
+#[test]
+fn implicit_rowid_never_repeats_across_reopen_with_stationary_clock() {
+    let data = Arc::new(SimIo::new());
+    let wal = Arc::new(SimIo::new());
+    let open_stationary = || {
+        KvistStore::open_with_io(
+            data.clone(),
+            wal.clone(),
+            Arc::new(SimClock::new(1_000)),
+            StoreConfig::default(),
+        )
+        .unwrap()
+    };
+
+    let s1 = open_stationary();
+    let r1 = s1.next_implicit_rowid();
+    let r2 = s1.next_implicit_rowid();
+    assert!(r2 > r1);
+    s1.checkpoint().unwrap();
+    drop(s1);
+
+    let s2 = open_stationary();
+    let r3 = s2.next_implicit_rowid();
+    assert!(
+        r3 > r2,
+        "reopened store with stationary clock repeated rowid: r2={r2}, r3={r3}"
+    );
+}
+
+#[test]
+fn streaming_cursor_keeps_snapshot_pinned_across_gc() {
+    let data = Arc::new(SimIo::new());
+    let wal = Arc::new(SimIo::new());
+    let store = KvistStore::open_with_io(
+        data,
+        wal,
+        Arc::new(SimClock::new(1_000)),
+        StoreConfig {
+            history_retention: Some(Duration::ZERO),
+            ..StoreConfig::default()
+        },
+    )
+    .unwrap();
+    let mut wb = WriteBatch::new("main");
+    for i in 0..200u32 {
+        wb.put(format!("k{i:04}"), format!("v0-{i:04}").repeat(20));
+    }
+    store.commit(wb).unwrap();
+    store.checkpoint().unwrap();
+
+    let snap = store.read_branch("main").unwrap();
+    let mut cursor = snap.cursor(None, None).unwrap();
+    // Drop ReadSnapshot immediately; cursor must retain its own MVCC SnapshotPin!
+    drop(snap);
+
+    for round in 1..=5u32 {
+        let mut wb = WriteBatch::new("main");
+        for i in 0..200u32 {
+            wb.put(format!("k{i:04}"), format!("v{round}-{i:04}").repeat(20));
+        }
+        store.commit(wb).unwrap();
+        store.checkpoint().unwrap();
+    }
+    let _ = store.vacuum().unwrap();
+
+    let mut seen = 0usize;
+    loop {
+        let batch = cursor.next_batch(64).unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        for (k, v) in batch {
+            let ks = String::from_utf8(k).unwrap();
+            let vs = String::from_utf8(v).unwrap();
+            assert!(
+                vs.starts_with("v0-"),
+                "cursor saw overwritten value for {ks}"
+            );
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 200);
+}
+
+#[test]
+fn advisory_locks_are_branch_isolated_and_pruned_on_delete() {
+    let store = mem();
+    store.create_branch("feat", "main").unwrap();
+
+    assert!(store.try_advisory_lock(1, "main", "postgres", false, 42));
+    // Same key on another branch must NOT conflict!
+    assert!(store.try_advisory_lock(2, "feat", "postgres", false, 42));
+    // Same key on same branch from another session MUST conflict!
+    assert!(!store.try_advisory_lock(2, "main", "postgres", false, 42));
+
+    store.delete_branch("feat").unwrap();
+    store.create_branch("feat", "main").unwrap();
+    // After branch delete + recreate, previous session's lock on `feat` must be gone!
+    assert!(store.try_advisory_lock(3, "feat", "postgres", false, 42));
+}

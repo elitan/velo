@@ -82,19 +82,17 @@ pub fn route_key_from_sni(hostname: &str, base_domain: Option<&str>) -> Option<S
     if host.is_empty() {
         return None;
     }
-    let prefix = match base_domain {
-        Some(base) => {
-            let trimmed = base.trim().trim_start_matches('.').to_ascii_lowercase();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let suffix = format!(".{trimmed}");
-            host.strip_suffix(&suffix)?
-        }
-        // Without a configured base domain, an arbitrary TLS hostname (e.g. `db.example.com`)
-        // must not be misinterpreted as a branch route key.
-        None => return None,
-    };
+    // Without a configured base domain, an arbitrary TLS hostname (e.g. `db.example.com`)
+    // must not be misinterpreted as a branch route key.
+    let trimmed = base_domain?
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let suffix = format!(".{trimmed}");
+    let prefix = host.strip_suffix(&suffix)?;
     if prefix.is_empty() {
         return None;
     }
@@ -166,5 +164,7 @@ mod tests {
             route_key_from_sni("feat-auth.db.kvist.local", Some("db.kvist.local")).as_deref(),
             Some("feat-auth")
         );
+        assert_eq!(route_key_from_sni("db.example.com", None), None);
+        assert_eq!(route_key_from_sni("db.example.com", Some("")), None);
     }
 }

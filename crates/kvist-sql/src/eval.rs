@@ -1603,7 +1603,9 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
                 "doy" => dt.ordinal() as f64,
                 "hour" => dt.hour() as f64,
                 "minute" => dt.minute() as f64,
-                "second" => dt.second() as f64 + (dt.timestamp_subsec_micros() as f64 / 1_000_000.0),
+                "second" => {
+                    dt.second() as f64 + (dt.timestamp_subsec_micros() as f64 / 1_000_000.0)
+                }
                 "milliseconds" | "millisecond" => {
                     (dt.second() as f64) * 1_000.0 + (dt.timestamp_subsec_micros() as f64 / 1_000.0)
                 }
@@ -1848,7 +1850,6 @@ fn is_pg_reserved_keyword(s: &str) -> bool {
     )
 }
 
->>>>>>> origin/main
 /// PostgreSQL catalog `int2vector` / `oidvector` columns have 0-based array subscripts
 /// (`array_lower = 0`), unlike regular 1-based SQL arrays.
 pub(crate) fn is_pg_zero_based_vector_expr(expr: Option<&Expr>) -> bool {

@@ -290,9 +290,11 @@ impl ReplicationReplica {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let data_path = self.local_dir.join("kvist.data");
-        let staged_path = self
-            .local_dir
-            .join(format!("kvist.data.sync.{}.{}.tmp", std::process::id(), seq));
+        let staged_path = self.local_dir.join(format!(
+            "kvist.data.sync.{}.{}.tmp",
+            std::process::id(),
+            seq
+        ));
 
         let mut known = self.known_hashes.clone();
         let stage_res: std::io::Result<()> = (|| {

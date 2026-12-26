@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "INSERT INTO projects (id, slug, name, pg_version, default_database, warm_pool_enabled, auto_scale_to_zero, wal_level, created_at, updated_at)\n           VALUES ($1, $2, $3, $4, $5, false, false, $6, $7, $7)\n           RETURNING *",
+  "query": "INSERT INTO projects (id, slug, name, pg_version, default_database, warm_pool_enabled, auto_scale_to_zero, wal_level, created_at, updated_at)\n               VALUES ($1, $2, $3, $4, $5, false, false, $6, $7, $7)\n               RETURNING *",
   "describe": {
     "columns": [
       {
@@ -130,5 +130,5 @@
       false
     ]
   },
-  "hash": "14158582386312b3d0efdf45bfb5259954b13730d6eec8290714b118d0b55142"
+  "hash": "1ec7b23b0562093158d1ef856834441bfcc68491f56ec9d73eec7e5392756ad4"
 }

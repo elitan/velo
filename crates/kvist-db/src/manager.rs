@@ -693,12 +693,15 @@ impl KvistDbManager {
         self.password_versions.remove(branch_id);
         if branch_slug != "main" {
             let store = self.get_or_open_store(project_id)?;
-            let _ = store.delete_branch(branch_slug);
+            match store.delete_branch(branch_slug) {
+                Ok(()) | Err(kvist_store::StoreError::BranchNotFound(_)) => {}
+                Err(e) => return Err(KvistError::Storage(e.to_string())),
+            }
         }
         Ok(())
     }
 
-    /// Shut down all listeners and release cached state for a deleted project.
+    /// Shut down all listeners, release cached state, and remove on-disk data for a deleted project.
     pub async fn delete_project(&self, project_id: &str) {
         let branch_ids: Vec<String> = self
             .listeners
@@ -716,6 +719,18 @@ impl KvistDbManager {
         self.notify_hubs.remove(project_id);
         self.last_vacuum.remove(project_id);
         self.stores.remove(project_id);
+
+        let proj_dir = self.project_dir(project_id);
+        let backups_dir = self.root_dir.join("backups").join(project_id);
+        let _ = tokio::task::spawn_blocking(move || {
+            if proj_dir.exists() {
+                let _ = std::fs::remove_dir_all(&proj_dir);
+            }
+            if backups_dir.exists() {
+                let _ = std::fs::remove_dir_all(&backups_dir);
+            }
+        })
+        .await;
     }
 
     pub fn stop_listener(&self, branch_id: &str) {
@@ -1057,7 +1072,8 @@ impl KvistDbManager {
         ))
     }
 
-    /// Restore a KvistDB backup onto a new branch in < 1 ms using its pinned CoW snapshot.
+    /// Restore a KvistDB backup onto a new branch (instant CoW snapshot fast path, or full
+    /// cold-recovery fallback from the verified page-vault archive when the snapshot is missing).
     pub async fn restore_backup_to_new_branch(
         &self,
         project_id: &str,
@@ -1065,15 +1081,63 @@ impl KvistDbManager {
         branch_id: &str,
         new_branch_slug: &str,
     ) -> Result<KvistDbBranchCreated> {
+        let vault_dir = self.backup_vault_dir(project_id, backup_id);
+        self.restore_backup_to_new_branch_from_archive(
+            project_id,
+            backup_id,
+            &vault_dir,
+            "main",
+            branch_id,
+            new_branch_slug,
+        )
+        .await
+    }
+
+    /// Restore a KvistDB backup onto a new branch, falling back to `archive_path` if the
+    /// live CoW snapshot `_bk_<backup_id>` is no longer present in the store.
+    pub async fn restore_backup_to_new_branch_from_archive(
+        &self,
+        project_id: &str,
+        backup_id: &str,
+        archive_path: &Path,
+        source_branch_slug: &str,
+        branch_id: &str,
+        new_branch_slug: &str,
+    ) -> Result<KvistDbBranchCreated> {
         let t0 = Instant::now();
         let store = self.get_or_open_store(project_id)?;
         let snap_name = format!("_bk_{backup_id}");
-        store
-            .create_branch(new_branch_slug, "main")
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
-        store
-            .restore_snapshot(&snap_name, new_branch_slug)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
+        let strategy = if store.read_snapshot(&snap_name).is_ok() {
+            store
+                .create_branch(new_branch_slug, "main")
+                .map_err(|e| KvistError::Storage(e.to_string()))?;
+            if let Err(e) = store.restore_snapshot(&snap_name, new_branch_slug) {
+                let _ = store.delete_branch(new_branch_slug);
+                return Err(KvistError::Storage(e.to_string()));
+            }
+            "kvistdb_backup_restore"
+        } else {
+            let store_clone = store.clone();
+            let root_dir = self.root_dir.clone();
+            let backup_id_owned = backup_id.to_string();
+            let archive_owned = archive_path.to_path_buf();
+            let source_slug_owned = source_branch_slug.to_string();
+            let new_slug_owned = new_branch_slug.to_string();
+            tokio::task::spawn_blocking(move || {
+                restore_branch_from_vault_archive(
+                    &store_clone,
+                    &root_dir,
+                    &backup_id_owned,
+                    &archive_owned,
+                    &source_slug_owned,
+                    &new_slug_owned,
+                    true,
+                )
+            })
+            .await
+            .map_err(|e| KvistError::Storage(format!("backup restore task failed: {e}")))??;
+            "kvistdb_archive_disaster_recovery"
+        };
         let clone_ms = round4(t0.elapsed().as_secs_f64() * 1000.0);
         let (handle, store_branch_id) = self
             .bind_branch_listener(branch_id, project_id, new_branch_slug, store, 1, None)
@@ -1085,7 +1149,7 @@ impl KvistDbManager {
             handle,
             timings: PhaseTimings {
                 storage_driver: self.driver_name().into(),
-                strategy: "kvistdb_backup_restore".into(),
+                strategy: strategy.into(),
                 quiesce_ms: 0.0,
                 clone_ms,
                 prepare_ms: 0.0,
@@ -1098,19 +1162,51 @@ impl KvistDbManager {
         })
     }
 
-    /// Restore a KvistDB backup in-place onto an existing branch in < 1 ms.
+    /// Restore a KvistDB backup in-place onto an existing branch (instant CoW snapshot fast path,
+    /// or archive-backed disaster recovery when the snapshot is missing from the live store).
     pub fn restore_backup_in_place(
         &self,
         project_id: &str,
         backup_id: &str,
         target_branch_slug: &str,
     ) -> Result<f64> {
+        let vault_dir = self.backup_vault_dir(project_id, backup_id);
+        self.restore_backup_in_place_from_archive(
+            project_id,
+            backup_id,
+            &vault_dir,
+            "main",
+            target_branch_slug,
+        )
+    }
+
+    /// Restore a KvistDB backup in-place onto an existing branch with an explicit archive vault path.
+    pub fn restore_backup_in_place_from_archive(
+        &self,
+        project_id: &str,
+        backup_id: &str,
+        archive_path: &Path,
+        source_branch_slug: &str,
+        target_branch_slug: &str,
+    ) -> Result<f64> {
         let t0 = Instant::now();
         let store = self.get_or_open_store(project_id)?;
         let snap_name = format!("_bk_{backup_id}");
-        store
-            .restore_snapshot(&snap_name, target_branch_slug)
-            .map_err(|e| KvistError::Storage(e.to_string()))?;
+        if store.read_snapshot(&snap_name).is_ok() {
+            store
+                .restore_snapshot(&snap_name, target_branch_slug)
+                .map_err(|e| KvistError::Storage(e.to_string()))?;
+        } else {
+            restore_branch_from_vault_archive(
+                &store,
+                &self.root_dir,
+                backup_id,
+                archive_path,
+                source_branch_slug,
+                target_branch_slug,
+                false,
+            )?;
+        }
         Ok(round4(t0.elapsed().as_secs_f64() * 1000.0))
     }
 
@@ -1124,6 +1220,11 @@ impl KvistDbManager {
         for entry in self.stores.iter() {
             let _ = entry.value().checkpoint();
         }
+        self.password_versions.clear();
+        self.passwords.clear();
+        self.notify_hubs.clear();
+        self.last_vacuum.clear();
+        self.stores.clear();
     }
 }
 
@@ -1171,6 +1272,100 @@ fn dir_size(path: &Path) -> u64 {
         }
     }
     sum
+}
+
+fn restore_branch_from_vault_archive(
+    store: &KvistStore,
+    root_dir: &Path,
+    backup_id: &str,
+    archive_path: &Path,
+    source_branch_slug: &str,
+    target_branch_slug: &str,
+    create_target_branch: bool,
+) -> Result<()> {
+    if !archive_path.exists() {
+        return Err(KvistError::Storage(format!(
+            "backup snapshot '_bk_{backup_id}' is missing and archive '{}' does not exist",
+            archive_path.display()
+        )));
+    }
+    let tmp_root = root_dir.join("tmp");
+    create_private_dir(&tmp_root)?;
+    let unique = format!(
+        "restore-{backup_id}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let staging_dir = tmp_root.join(unique);
+    create_private_dir(&staging_dir)?;
+
+    struct DirCleanup(PathBuf);
+    impl Drop for DirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = DirCleanup(staging_dir.clone());
+
+    let bucket = crate::tiering::LocalObjectStore::new(archive_path)
+        .map_err(|e| KvistError::Storage(e.to_string()))?;
+    crate::tiering::cold_recover_from_object_store(backup_id, &bucket, &staging_dir)
+        .map_err(|e| KvistError::Storage(format!("archive cold recovery failed: {e}")))?;
+
+    let recovered = KvistStore::open_read_only(&staging_dir, StoreConfig::default())
+        .map_err(|e| KvistError::Storage(format!("failed opening recovered backup store: {e}")))?;
+    let snap_name = format!("_bk_{backup_id}");
+    let snap = recovered
+        .read_snapshot(&snap_name)
+        .or_else(|_| recovered.read_branch(source_branch_slug))
+        .or_else(|_| recovered.read_branch("main"))
+        .map_err(|e| KvistError::Storage(format!("failed reading recovered backup state: {e}")))?;
+    let recovered_entries = snap
+        .scan_prefix(&[])
+        .map_err(|e| KvistError::Storage(format!("failed scanning recovered backup state: {e}")))?;
+    drop(snap);
+    drop(recovered);
+
+    if create_target_branch {
+        store
+            .create_branch(target_branch_slug, "main")
+            .map_err(|e| KvistError::Storage(e.to_string()))?;
+    }
+
+    let apply_res = (|| -> Result<()> {
+        let existing_keys: Vec<Vec<u8>> = store
+            .read_branch(target_branch_slug)
+            .map_err(|e| KvistError::Storage(e.to_string()))?
+            .scan_prefix(&[])
+            .map_err(|e| KvistError::Storage(e.to_string()))?
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+
+        let mut batch = kvist_store::WriteBatch::new(target_branch_slug)
+            .with_message(format!("restore backup {backup_id} from archive"));
+        for k in existing_keys {
+            batch.delete(k);
+        }
+        for (k, v) in recovered_entries {
+            batch.put(k, v);
+        }
+        store
+            .commit(batch)
+            .map_err(|e| KvistError::Storage(e.to_string()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = apply_res {
+        if create_target_branch {
+            let _ = store.delete_branch(target_branch_slug);
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn round4(v: f64) -> f64 {

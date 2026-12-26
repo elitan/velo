@@ -39,7 +39,7 @@ impl CharMatcher {
     fn matches(&self, c: char, ci: bool) -> bool {
         let eq = |a: char, b: char| {
             if ci {
-                a.to_ascii_lowercase() == b.to_ascii_lowercase()
+                a.eq_ignore_ascii_case(&b)
             } else {
                 a == b
             }
@@ -74,23 +74,11 @@ impl CharMatcher {
 #[derive(Debug, Clone)]
 enum State {
     Match,
-    Char {
-        matcher: CharMatcher,
-        out: usize,
-    },
-    Split {
-        out1: usize,
-        out2: usize,
-    },
-    AnchorStart {
-        out: usize,
-    },
-    AnchorEnd {
-        out: usize,
-    },
-    Epsilon {
-        out: usize,
-    },
+    Char { matcher: CharMatcher, out: usize },
+    Split { out1: usize, out2: usize },
+    AnchorStart { out: usize },
+    AnchorEnd { out: usize },
+    Epsilon { out: usize },
 }
 
 struct Nfa {
@@ -378,11 +366,12 @@ impl<'a> Parser<'a> {
             }
             first = false;
             // POSIX named character class `[:alpha:]`
-            if c == '[' && self.chars.get(self.pos + 1) == Some(&':') {
-                if let Some(named) = self.try_parse_posix_class()? {
-                    shorthands.push(named);
-                    continue;
-                }
+            if c == '['
+                && self.chars.get(self.pos + 1) == Some(&':')
+                && let Some(named) = self.try_parse_posix_class()?
+            {
+                shorthands.push(named);
+                continue;
             }
             let item = if c == '\\' {
                 self.next();
@@ -677,10 +666,7 @@ pub(crate) fn pg_regex_match(text: &str, pattern: &str, case_insensitive: bool) 
         &mut stack,
         &mut visited,
     );
-    if cur
-        .iter()
-        .any(|&s| matches!(nfa.states[s], State::Match))
-    {
+    if cur.iter().any(|&s| matches!(nfa.states[s], State::Match)) {
         return Ok(true);
     }
 
@@ -713,10 +699,7 @@ pub(crate) fn pg_regex_match(text: &str, pattern: &str, case_insensitive: bool) 
             &mut stack,
             &mut visited,
         );
-        if next
-            .iter()
-            .any(|&s| matches!(nfa.states[s], State::Match))
-        {
+        if next.iter().any(|&s| matches!(nfa.states[s], State::Match)) {
             return Ok(true);
         }
         std::mem::swap(&mut cur, &mut next);

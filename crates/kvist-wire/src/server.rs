@@ -906,7 +906,8 @@ impl Listener {
     }
 
     fn on_savepoint(&mut self, name: &str) {
-        self.savepoints.push((name.to_string(), self.pending_ops.len()));
+        self.savepoints
+            .push((name.to_string(), self.pending_ops.len()));
     }
 
     fn on_rollback_to_savepoint(&mut self, name: &str) {
@@ -1918,10 +1919,11 @@ async fn copy_in(
         return Ok(CopyOutcome::Revoked(reason));
     }
 
-    if copy_err.is_none() && !pending.is_empty() {
-        if let Err(e) = flush_chunk(session, &pending, &mut total_copied, &mut saw_eod) {
-            copy_err = Some(e);
-        }
+    if copy_err.is_none()
+        && !pending.is_empty()
+        && let Err(e) = flush_chunk(session, &pending, &mut total_copied, &mut saw_eod)
+    {
+        copy_err = Some(e);
     }
 
     if let Some(e) = copy_err {
@@ -1942,11 +1944,9 @@ async fn copy_in(
         return Ok(CopyOutcome::Revoked(reason));
     }
 
-    if started_implicit {
-        if let Err(e) = commit(session).await {
-            let _ = session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
-            return Ok(CopyOutcome::Done(Err(e)));
-        }
+    if started_implicit && let Err(e) = commit(session).await {
+        let _ = session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
+        return Ok(CopyOutcome::Done(Err(e)));
     }
     write_command_complete(out, &format!("COPY {total_copied}"));
     Ok(CopyOutcome::Done(Ok(())))
@@ -2214,10 +2214,8 @@ async fn handle_connection(
             b'Q' => {
                 if std::mem::take(&mut skip_until_sync) {
                     if std::mem::take(&mut implicit_tx) {
-                        let _ = session.execute_stmt(
-                            &Statement::Rollback { to_savepoint: None },
-                            &[],
-                        );
+                        let _ =
+                            session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
                         listener.rollback();
                     } else {
                         session.fail_transaction();
@@ -2240,8 +2238,10 @@ async fn handle_connection(
                     .iter()
                     .filter(|s| !matches!(s, Statement::Empty))
                     .count();
+                let first_non_empty = stmts.iter().find(|s| !matches!(s, Statement::Empty));
                 let can_wrap_implicit = non_empty_count > 1
                     && session.tx_status_byte() == b'I'
+                    && !matches!(first_non_empty, Some(Statement::Begin { .. }))
                     && !stmts.iter().any(|s| {
                         matches!(
                             s,
@@ -2273,10 +2273,8 @@ async fn handle_connection(
                         current_revocation_reason(&session, &shutdown_rx, &epoch_rx, login_epoch)
                     {
                         if q_implicit_tx {
-                            let _ = session.execute_stmt(
-                                &Statement::Rollback { to_savepoint: None },
-                                &[],
-                            );
+                            let _ = session
+                                .execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
                             listener.rollback();
                         }
                         out.clear();
@@ -2332,10 +2330,8 @@ async fn handle_connection(
                         q_failed = true;
                         write_error_response(&mut out, e.sqlstate(), &e.to_string());
                         if q_implicit_tx {
-                            let _ = session.execute_stmt(
-                                &Statement::Rollback { to_savepoint: None },
-                                &[],
-                            );
+                            let _ = session
+                                .execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
                             listener.rollback();
                             q_implicit_tx = false;
                         }
@@ -2346,10 +2342,8 @@ async fn handle_connection(
                     current_revocation_reason(&session, &shutdown_rx, &epoch_rx, login_epoch)
                 {
                     if q_implicit_tx {
-                        let _ = session.execute_stmt(
-                            &Statement::Rollback { to_savepoint: None },
-                            &[],
-                        );
+                        let _ =
+                            session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
                         listener.rollback();
                     }
                     out.clear();
@@ -2367,10 +2361,8 @@ async fn handle_connection(
                             }
                         }
                         Err(e) => {
-                            let _ = session.execute_stmt(
-                                &Statement::Rollback { to_savepoint: None },
-                                &[],
-                            );
+                            let _ = session
+                                .execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
                             listener.rollback();
                             write_error_response(&mut out, e.sqlstate(), &e.to_string());
                         }
@@ -2858,10 +2850,8 @@ async fn handle_connection(
                 let had_error = std::mem::take(&mut skip_until_sync);
                 if std::mem::take(&mut implicit_tx) {
                     if had_error {
-                        let _ = session.execute_stmt(
-                            &Statement::Rollback { to_savepoint: None },
-                            &[],
-                        );
+                        let _ =
+                            session.execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
                         listener.rollback();
                     } else {
                         match commit(&mut session).await {
@@ -2873,10 +2863,8 @@ async fn handle_connection(
                                 }
                             }
                             Err(e) => {
-                                let _ = session.execute_stmt(
-                                    &Statement::Rollback { to_savepoint: None },
-                                    &[],
-                                );
+                                let _ = session
+                                    .execute_stmt(&Statement::Rollback { to_savepoint: None }, &[]);
                                 listener.rollback();
                                 write_error_response(&mut out, e.sqlstate(), &e.to_string());
                             }
@@ -3318,8 +3306,7 @@ fn lookup_scoped_col_type(expr: &Expr, tbl_cols: &[ScopedCol]) -> Option<DataTyp
             [.., qual, col] => tbl_cols
                 .iter()
                 .find(|(q, n, _)| {
-                    q.as_deref()
-                        .is_some_and(|qn| qn.eq_ignore_ascii_case(qual))
+                    q.as_deref().is_some_and(|qn| qn.eq_ignore_ascii_case(qual))
                         && n.eq_ignore_ascii_case(col)
                 })
                 .map(|(_, _, d)| d.clone()),
@@ -3598,9 +3585,7 @@ fn resolve_projection_schema(
             SelectItem::QualifiedWildcard(qual) => {
                 let mut matched_any = false;
                 for (q, name, dt) in tbl_cols {
-                    if q.as_deref()
-                        .is_some_and(|qn| qn.eq_ignore_ascii_case(qual))
-                    {
+                    if q.as_deref().is_some_and(|qn| qn.eq_ignore_ascii_case(qual)) {
                         matched_any = true;
                         out.push(ColumnInfo {
                             name: name.clone(),

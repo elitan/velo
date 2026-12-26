@@ -218,7 +218,9 @@ pub fn encode_field_checked(
         }
         DataType::Numeric => match val {
             Value::Numeric(n) => Ok(Some(n.to_pg_binary())),
-            other => Ok(Some(other.as_numeric()?.ok_or_else(mismatch)?.to_pg_binary())),
+            other => Ok(Some(
+                other.as_numeric()?.ok_or_else(mismatch)?.to_pg_binary(),
+            )),
         },
         DataType::Interval => match val {
             Value::Interval(iv) => Ok(Some(iv.to_pg_binary().to_vec())),

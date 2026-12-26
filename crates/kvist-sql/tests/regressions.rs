@@ -1054,3 +1054,207 @@ fn comparisons_match_postgres() {
     ];
     check_all(GROUPS, &cases);
 }
+
+#[test]
+fn round1_review_sql_correctness_regressions() {
+    let st = store();
+    let mut s = sess(&st);
+
+    // 1. Planner qualifier bug: outer-table predicate must not match inner table's same-named column.
+    run(
+        &mut s,
+        "CREATE TABLE ku (id INT PRIMARY KEY);
+         CREATE TABLE ko (id INT PRIMARY KEY, user_id INT);
+         INSERT INTO ku VALUES (1), (2), (3);
+         INSERT INTO ko VALUES (10, 1);
+         DELETE FROM ku WHERE NOT EXISTS (SELECT 1 FROM ko WHERE ko.user_id = ku.id AND ku.id <= 2);",
+    );
+    assert_eq!(q(&mut s, "SELECT id FROM ku ORDER BY id"), "1");
+
+    // 2. Parenthesized queries retain ORDER BY / LIMIT in UNION ALL and INSERT.
+    run(
+        &mut s,
+        "CREATE TABLE nums (id INT PRIMARY KEY);
+         INSERT INTO nums VALUES (1), (2), (3), (4);",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "(SELECT id FROM nums ORDER BY id DESC LIMIT 1) UNION ALL (SELECT id FROM nums ORDER BY id ASC LIMIT 1)"
+        ),
+        "4;1"
+    );
+    run(
+        &mut s,
+        "CREATE TABLE picked (id INT PRIMARY KEY);
+         INSERT INTO picked (SELECT id FROM nums ORDER BY id DESC LIMIT 2);",
+    );
+    assert_eq!(q(&mut s, "SELECT id FROM picked ORDER BY id"), "3;4");
+
+    // 3. WHERE must not push below a later RIGHT / FULL JOIN.
+    run(
+        &mut s,
+        "CREATE TABLE ja (id INT PRIMARY KEY);
+         CREATE TABLE jb (id INT PRIMARY KEY);
+         CREATE TABLE jc (id INT PRIMARY KEY);
+         INSERT INTO ja VALUES (1);
+         INSERT INTO jb VALUES (1);
+         INSERT INTO jc VALUES (1), (2);",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT ja.id, jc.id FROM ja JOIN jb ON ja.id = jb.id RIGHT JOIN jc ON jb.id = jc.id WHERE ja.id IS NULL"
+        ),
+        "NULL|2"
+    );
+
+    // 4. Linear-time POSIX regex engine (classes, negation, quantifiers, ReDoS resistance, invalid -> 2201B).
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT 'abc123' ~ '^[a-z]+[0-9]{2,4}$', 'a@b.com' ~ '^[^@]+@[^@]+$', 'ab' ~ '^[[:alpha:]]+$'"
+        ),
+        "t|t|t"
+    );
+    let t0 = std::time::Instant::now();
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaab' ~ '^a*a*a*a*a*a*a*a*a*a*c$'"
+        ),
+        "f"
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(1),
+        "regex engine must run in linear time"
+    );
+    assert_eq!(code(&mut s, "SELECT 'a' ~ '[unclosed'"), "2201B");
+
+    // 5. Autocommit RETURNING error rolls back DML.
+    run(&mut s, "CREATE TABLE ret_t (id INT PRIMARY KEY);");
+    assert_eq!(
+        code(&mut s, "INSERT INTO ret_t VALUES (1) RETURNING 1/0"),
+        "22012"
+    );
+    assert_eq!(q(&mut s, "SELECT count(*) FROM ret_t"), "0");
+
+    // 6. Session transaction characteristics & BEGIN READ ONLY enforcement (25006).
+    run(
+        &mut s,
+        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE;",
+    );
+    assert_eq!(q(&mut s, "SHOW transaction_isolation"), "serializable");
+    run(&mut s, "BEGIN READ ONLY;");
+    assert_eq!(code(&mut s, "INSERT INTO ret_t VALUES (1)"), "25006");
+    run(&mut s, "ROLLBACK;");
+    run(
+        &mut s,
+        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED;",
+    );
+
+    // 7. Savepoint rollback restores SET LOCAL search_path.
+    run(
+        &mut s,
+        "CREATE SCHEMA s_alt;
+         CREATE TABLE s_alt.sp_t (v TEXT);
+         INSERT INTO s_alt.sp_t VALUES ('alt');
+         CREATE TABLE public.sp_t (v TEXT);
+         INSERT INTO public.sp_t VALUES ('pub');",
+    );
+    run(
+        &mut s,
+        "BEGIN; SAVEPOINT sp1; SET LOCAL search_path TO s_alt;",
+    );
+    assert_eq!(q(&mut s, "SELECT v FROM sp_t"), "alt");
+    run(&mut s, "ROLLBACK TO SAVEPOINT sp1;");
+    assert_eq!(q(&mut s, "SELECT v FROM sp_t"), "pub");
+    run(&mut s, "ROLLBACK;");
+
+    // 8. ORDER BY alias shadowing must not push LIMIT on underlying PK.
+    run(
+        &mut s,
+        "CREATE TABLE alias_t (id INT PRIMARY KEY, v INT);
+         INSERT INTO alias_t VALUES (1, 30), (2, 10), (3, 20);",
+    );
+    assert_eq!(
+        q(&mut s, "SELECT v AS id FROM alias_t ORDER BY id LIMIT 1"),
+        "10"
+    );
+
+    // 9. Subquery i64::MIN negation overflow (22003) and split_part edge cases (22023).
+    assert_eq!(
+        code(&mut s, "SELECT (SELECT -((-9223372036854775808)::bigint))"),
+        "22003"
+    );
+    assert_eq!(code(&mut s, "SELECT split_part('a,b', ',', 0)"), "22023");
+    assert_eq!(q(&mut s, "SELECT split_part('a,b,c', ',', -1)"), "c");
+
+    // 10. View in earlier search_path schema shadows table in later schema.
+    run(
+        &mut s,
+        "CREATE SCHEMA v_first;
+         CREATE VIEW v_first.shadow_t AS SELECT 'from_view'::text AS src;
+         CREATE TABLE public.shadow_t (src TEXT);
+         INSERT INTO public.shadow_t VALUES ('from_table');
+         SET search_path TO v_first, public;",
+    );
+    assert_eq!(q(&mut s, "SELECT src FROM shadow_t"), "from_view");
+    run(&mut s, "SET search_path TO public;");
+
+    // 11. Date/timestamp comparison, date_trunc('week'), extract(week), 2-arg trim, negative left/right,
+    //     varchar(N) length check (22001), unknown type (42704), interval sum/avg, unsupported TEMP/SEQUENCE (0A000).
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT '2024-01-02'::date < '2024-01-02 12:00:00'::timestamp, '2024-01-02'::date = '2024-01-02 00:00:00'::timestamp"
+        ),
+        "t|t"
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT ltrim('xxabc', 'x'), rtrim('abcxx', 'x'), left('hello', -2), right('hello', -2)"
+        ),
+        "abc|abc|hel|llo"
+    );
+    assert_eq!(
+        q(&mut s, "SELECT extract(week FROM '2024-01-08'::date)::int"),
+        "2"
+    );
+    assert!(matches!(
+        code(&mut s, "SELECT '2024-01-01'::date + 2000000000"),
+        "22008" | "22003"
+    ));
+    run(
+        &mut s,
+        "CREATE TABLE vc_t (id INT PRIMARY KEY, s VARCHAR(3));",
+    );
+    assert_eq!(code(&mut s, "INSERT INTO vc_t VALUES (1, 'abcd')"), "22001");
+    assert_eq!(
+        code(&mut s, "CREATE TABLE bad_type_t (x nonexistent_type_xyz)"),
+        "42704"
+    );
+    assert_eq!(code(&mut s, "CREATE TEMP TABLE tmp_t (id INT)"), "0A000");
+    assert_eq!(code(&mut s, "CREATE SEQUENCE my_seq"), "0A000");
+
+    // 12. HNSW search after heavy deletes and selective WHERE filter.
+    run(
+        &mut s,
+        "CREATE TABLE vecs (id INT PRIMARY KEY, tag TEXT, emb VECTOR(2));
+         CREATE INDEX vecs_hnsw ON vecs USING hnsw (emb);
+         INSERT INTO vecs VALUES
+           (1, 'keep', '[1, 0]'),
+           (2, 'drop', '[0.9, 0.1]'),
+           (3, 'drop', '[0.8, 0.2]'),
+           (4, 'keep', '[0, 1]');
+         DELETE FROM vecs WHERE tag = 'drop';",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT id FROM vecs WHERE tag = 'keep' ORDER BY emb <-> '[1, 0]' LIMIT 1"
+        ),
+        "1"
+    );
+}

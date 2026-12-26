@@ -213,3 +213,154 @@ async fn a_replica_survives_losing_the_connection() {
     assert_eq!(sum(replica.store().unwrap()), "5000");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cold_recovery_failure_preserves_existing_database() {
+    let root = temp_dir("cold-preserve");
+    let (src, bucket_dir, target) = (root.join("src"), root.join("bucket"), root.join("target"));
+    let db = KvistDb::open(&src).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1)")
+        .unwrap();
+    let bucket = LocalObjectStore::new(&bucket_dir).unwrap();
+    push_to_object_store(db.store(), "db", &bucket).unwrap();
+
+    // Seed an existing healthy database in `target`.
+    let existing = KvistDb::open(&target).unwrap();
+    existing
+        .execute("CREATE TABLE keep_me (id INT PRIMARY KEY); INSERT INTO keep_me VALUES (42)")
+        .unwrap();
+    drop(existing);
+
+    // Corrupt every page object in the bucket so cold recovery must fail checksum verification.
+    let pages_dir = bucket_dir.join("db").join("pages");
+    for entry in std::fs::read_dir(&pages_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_file() {
+            std::fs::write(&p, b"corrupted").unwrap();
+        }
+    }
+
+    assert!(cold_recover_from_object_store("db", &bucket, &target).is_err());
+
+    // Existing database in `target` must still be completely intact!
+    let still_ok = KvistDb::open(&target).unwrap();
+    let rows = still_ok.execute("SELECT id FROM keep_me").unwrap();
+    assert_eq!(rows[0].rows, vec![vec![Value::Int64(42)]]);
+    drop(still_ok);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn branch_delta_push_pull_stays_consistent_across_interleaved_pushes() {
+    let root = temp_dir("delta-gen");
+    let (src, bucket_dir, dst) = (root.join("src"), root.join("bucket"), root.join("dst"));
+    let bucket = LocalObjectStore::new(&bucket_dir).unwrap();
+
+    let db = KvistDb::open(&src).unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'base')")
+        .unwrap();
+    push_to_object_store(db.store(), "db", &bucket).unwrap();
+
+    db.create_branch("a", "main").unwrap();
+    db.create_branch("b", "main").unwrap();
+    db.execute_on("a", "INSERT INTO t VALUES (2, 'from-a')")
+        .unwrap();
+    let _delta_a = kvist_db::push_branch_delta(db.store(), "db", "a", &bucket).unwrap();
+
+    // Advance latest manifest with branch `b` before pulling `a`!
+    db.execute_on("b", "INSERT INTO t VALUES (3, 'from-b')")
+        .unwrap();
+    let _delta_b = kvist_db::push_branch_delta(db.store(), "db", "b", &bucket).unwrap();
+
+    let bucket_arc: Arc<dyn ObjectStore> = Arc::new(LocalObjectStore::new(&bucket_dir).unwrap());
+    let (dst_store, _tiered, _ref_a) =
+        kvist_db::pull_branch_delta("db", "a", bucket_arc, &dst).unwrap();
+    let mut s = Session::new(dst_store, "a");
+    let res = s.execute_sql("SELECT id, v FROM t ORDER BY id").unwrap();
+    assert_eq!(
+        res[0].rows,
+        vec![
+            vec![Value::Int64(1), Value::Text("base".into())],
+            vec![Value::Int64(2), Value::Text("from-a".into())],
+        ]
+    );
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn embedded_merge_branch_enforces_unique_constraints() {
+    let db = KvistDb::open_in_memory().unwrap();
+    db.execute("CREATE TABLE users (id INT PRIMARY KEY, email TEXT UNIQUE)")
+        .unwrap();
+    db.create_branch("feat", "main").unwrap();
+    db.execute_on("main", "INSERT INTO users VALUES (1, 'dup@example.com')")
+        .unwrap();
+    db.execute_on("feat", "INSERT INTO users VALUES (2, 'dup@example.com')")
+        .unwrap();
+
+    let res = db.merge_branch("feat", "main", kvist_store::MergeStrategy::AbortOnConflict);
+    assert!(
+        res.is_err(),
+        "embedded merge_branch must reject conflicting UNIQUE values"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_archive_disaster_recovery_when_live_snapshot_is_missing() {
+    let dir = temp_dir("bk-archive");
+    let mgr = KvistDbManager::new(&dir).unwrap();
+    let created = mgr.create_root_branch("proj1", "root-b").await.unwrap();
+    let store = mgr.get_or_open_store("proj1").unwrap();
+    {
+        let mut s = Session::new(store.clone(), "main");
+        s.execute_sql("CREATE TABLE items (id INT PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'saved');")
+            .unwrap();
+    }
+
+    let (vault_dir, _, _, _, _) = mgr.create_backup("proj1", "main", "bk1").unwrap();
+    assert!(vault_dir.exists());
+
+    // Mutate `main` AND delete the live CoW snapshot `_bk_bk1` to simulate snapshot loss.
+    {
+        let mut s = Session::new(store.clone(), "main");
+        s.execute_sql("DELETE FROM items; INSERT INTO items VALUES (99, 'wiped');")
+            .unwrap();
+    }
+    store.delete_snapshot("_bk_bk1").unwrap();
+
+    // Recover onto a new branch from the archive vault!
+    let rec = mgr
+        .restore_backup_to_new_branch("proj1", "bk1", "rec-b", "recovered")
+        .await
+        .unwrap();
+    assert_eq!(rec.timings.strategy, "kvistdb_archive_disaster_recovery");
+    {
+        let mut s = Session::new(store.clone(), "recovered");
+        let res = s
+            .execute_sql("SELECT id, name FROM items ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            res[0].rows,
+            vec![vec![Value::Int64(1), Value::Text("saved".into())]]
+        );
+    }
+
+    // Also verify in-place archive disaster recovery!
+    mgr.restore_backup_in_place("proj1", "bk1", "main").unwrap();
+    {
+        let mut s = Session::new(store.clone(), "main");
+        let res = s
+            .execute_sql("SELECT id, name FROM items ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            res[0].rows,
+            vec![vec![Value::Int64(1), Value::Text("saved".into())]]
+        );
+    }
+
+    let _ = created;
+    mgr.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -34,9 +34,7 @@ use crate::types::{
     DataType, Value, decode_row, decode_row_into_mask, decode_row_single, encode_row,
     encode_sort_key, parse_as_of_timestamp_ms,
 };
-use crate::vectorized::{
-    AggState, GroupKey, HashableValue, JoinKeys, vectorized_hash_join_multi,
-};
+use crate::vectorized::{AggState, GroupKey, HashableValue, JoinKeys, vectorized_hash_join_multi};
 
 mod ddl;
 mod fast;
@@ -506,7 +504,7 @@ pub struct Session {
     /// Results of subqueries that do not depend on an outer row, or `None` for those that do.
     subquery_cache: RefCell<HashMap<QueryId, Option<Arc<QueryResult>>>>,
     /// Hashed first-column value sets for uncorrelated `IN (SELECT ...)` subqueries (O(1) probe).
-    in_subquery_cache: RefCell<HashMap<QueryId, Arc<(JoinKeys, HashSet<HashableValue>, bool)>>>,
+    in_subquery_cache: RefCell<HashMap<QueryId, Arc<InSubqueryEntry>>>,
     /// Rows locked by `SELECT ... FOR UPDATE` in the running statement.
     pending_locks: RefCell<PendingLocks>,
     /// The running query needs the `ctid` of every row to lock it.
@@ -514,6 +512,8 @@ pub struct Session {
     lock_owner: u64,
     interrupt: Arc<Interrupt>,
 }
+
+type InSubqueryEntry = (JoinKeys, HashSet<HashableValue>, bool);
 
 #[derive(Default)]
 struct PendingLocks {
@@ -1718,8 +1718,9 @@ impl Session {
                     if tx.used {
                         return Err(SqlError::Pg {
                             code: "25001",
-                            message: "SET TRANSACTION READ ONLY/WRITE must be called before any query"
-                                .into(),
+                            message:
+                                "SET TRANSACTION READ ONLY/WRITE must be called before any query"
+                                    .into(),
                         });
                     }
                     tx.read_only = ro;
@@ -6289,7 +6290,12 @@ impl Session {
 
     fn advisory_lock(&self, is_two_key: bool, key: i64, is_xact: bool) -> SqlResult<()> {
         let keep_waiting = self.interrupt.while_waiting();
-        let lock = (self.branch.as_str(), self.database.as_str(), is_two_key, key);
+        let lock = (
+            self.branch.as_str(),
+            self.database.as_str(),
+            is_two_key,
+            key,
+        );
         (self.store).advisory_lock(self.session_id, lock, is_xact, keep_waiting)
     }
 
@@ -7657,10 +7663,7 @@ pub(crate) fn coerce_column_value(val: Value, col: &ColumnDef) -> SqlResult<Valu
 
 /// Resolve bare `ORDER BY` aliases against projection items before physical scan planning so
 /// `SELECT v AS id FROM t ORDER BY id LIMIT 1` plans against `v`, not the shadowed column `id`.
-fn resolve_scan_order_by(
-    order_by: &[OrderByExpr],
-    projection: &[SelectItem],
-) -> Vec<OrderByExpr> {
+fn resolve_scan_order_by(order_by: &[OrderByExpr], projection: &[SelectItem]) -> Vec<OrderByExpr> {
     order_by
         .iter()
         .map(|ob| {
@@ -7733,12 +7736,10 @@ fn bind_outer_refs(
             .filter(|v| !v.is_null())
             .map(Expr::Literal)
             .unwrap_or_else(|| expr.clone()),
-        Expr::CompoundIdent(parts) if parts.len() == 2 => {
-            lookup_outer(Some(&parts[0]), &parts[1])
-                .filter(|v| !v.is_null())
-                .map(Expr::Literal)
-                .unwrap_or_else(|| expr.clone())
-        }
+        Expr::CompoundIdent(parts) if parts.len() == 2 => lookup_outer(Some(&parts[0]), &parts[1])
+            .filter(|v| !v.is_null())
+            .map(Expr::Literal)
+            .unwrap_or_else(|| expr.clone()),
         Expr::Binary { left, op, right } => Expr::Binary {
             left: Box::new(bind_outer_refs(left, schema, alias, outer)),
             op: *op,

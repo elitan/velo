@@ -525,3 +525,112 @@ async fn joins_with_using_are_described_like_their_rows() {
     assert_eq!(columns[..5], *b"\0\x03id\0");
     assert_eq!(body(b'D')[..], *b"\0\x03\0\0\0\x011\0\0\0\x015\0\0\0\x01x");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_statement_simple_query_is_atomic_on_error() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    assert_eq!(c.query("CREATE TABLE t (id INT PRIMARY KEY)").await.0, None);
+    let (err, status) = c
+        .query("INSERT INTO t VALUES (1); INSERT INTO t VALUES (1/0);")
+        .await;
+    assert_eq!(err.as_deref(), Some("22012"));
+    assert_eq!(status, b'I');
+    assert_eq!(count(&srv.store), "Int64(0)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flush_after_parse_error_does_not_deadlock() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    c.send(b'P', b"\0SELECT * FROM (\0\0\0").await;
+    c.send(b'H', b"").await; // Flush!
+    // Must receive ErrorResponse immediately without waiting for Sync!
+    let msgs = tokio::time::timeout(Duration::from_secs(2), c.until(b'E'))
+        .await
+        .expect("Flush after Parse error must not deadlock");
+    assert!(msgs.iter().any(|m| m.0 == b'E'));
+    c.send(b'S', b"").await;
+    assert_eq!(c.ready().await.1, b'I');
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execute_max_rows_suspends_and_resumes_portal() {
+    let srv = start().await;
+    let mut c = Raw::connect(srv.port).await;
+    assert_eq!(
+        c.query("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3);")
+            .await
+            .0,
+        None
+    );
+    c.send(b'P', b"s1\0SELECT id FROM t ORDER BY id\0\0\0")
+        .await;
+    c.send(b'B', b"p1\0s1\0\0\0\0\0\0\0").await;
+    // Execute with max_rows = 2
+    c.send(b'E', b"p1\0\0\0\0\x02").await;
+    c.send(b'H', b"").await;
+    let first = c.until(b's').await; // PortalSuspended ('s')
+    let first_rows = first.iter().filter(|m| m.0 == b'D').count();
+    assert_eq!(first_rows, 2);
+
+    // Resume portal with max_rows = 0 (remaining rows)
+    c.send(b'E', b"p1\0\0\0\0\0").await;
+    c.send(b'S', b"").await;
+    let rest = c.until(b'Z').await;
+    let rest_rows = rest.iter().filter(|m| m.0 == b'D').count();
+    assert_eq!(rest_rows, 1);
+    assert!(rest.iter().any(|m| m.0 == b'C'));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transactional_notify_is_suppressed_on_rollback() {
+    let srv = start().await;
+    let (mut listener, mut sender) = (Raw::connect(srv.port).await, Raw::connect(srv.port).await);
+    assert_eq!(listener.query("LISTEN ch").await.0, None);
+
+    assert_eq!(
+        sender
+            .query("BEGIN; NOTIFY ch, 'aborted'; ROLLBACK;")
+            .await
+            .0,
+        None
+    );
+    assert_eq!(
+        sender
+            .query("BEGIN; NOTIFY ch, 'committed'; COMMIT;")
+            .await
+            .0,
+        None
+    );
+
+    // Run a query on listener so any queued NotificationResponse arrives before ReadyForQuery.
+    listener.send(b'Q', b"SELECT 1\0").await;
+    let msgs = listener.until(b'Z').await;
+    let payloads: Vec<String> = msgs
+        .iter()
+        .filter(|m| m.0 == b'A')
+        .map(|m| String::from_utf8_lossy(&m.1).to_string())
+        .collect();
+    assert_eq!(
+        payloads.len(),
+        1,
+        "expected only committed notify: {payloads:?}"
+    );
+    assert!(payloads[0].contains("committed"));
+    assert!(!payloads[0].contains("aborted"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_limit_returns_53300() {
+    let srv = start_with(|s| s.with_max_connections(1)).await;
+    let _first = Raw::connect(srv.port).await;
+    let body = b"user\0postgres\0database\0postgres\0\0";
+    let mut second = Raw(send_untyped(srv.port, 196_608, body).await);
+    let msgs = second.until(b'E').await;
+    let err_body = String::from_utf8_lossy(&msgs.last().unwrap().1);
+    assert!(
+        err_body.contains("53300"),
+        "expected SQLSTATE 53300, got {err_body:?}"
+    );
+}

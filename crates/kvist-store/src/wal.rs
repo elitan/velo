@@ -398,103 +398,103 @@ impl Wal {
         self.write_offset
     }
 
-/// Verify that `op`'s encoded WAL payload and all length-prefixed fields fit in `u32::MAX`.
-pub fn check_wal_op_size(op: &WalOp) -> Result<()> {
-    let add = |acc: u64, n: usize| -> Result<u64> {
-        let next = acc.saturating_add(n as u64);
-        if next > u32::MAX as u64 {
-            return Err(StoreError::Serialization(
-                "WAL commit batch exceeds 4 GiB limit".into(),
-            ));
-        }
-        Ok(next)
-    };
-    let check_len = |n: usize| -> Result<()> {
-        if u32::try_from(n).is_err() {
-            return Err(StoreError::Serialization(
-                "WAL field exceeds 4 GiB limit".into(),
-            ));
+    /// Verify that `op`'s encoded WAL payload and all length-prefixed fields fit in `u32::MAX`.
+    pub fn check_wal_op_size(op: &WalOp) -> Result<()> {
+        let add = |acc: u64, n: usize| -> Result<u64> {
+            let next = acc.saturating_add(n as u64);
+            if next > u32::MAX as u64 {
+                return Err(StoreError::Serialization(
+                    "WAL commit batch exceeds 4 GiB limit".into(),
+                ));
+            }
+            Ok(next)
+        };
+        let check_len = |n: usize| -> Result<()> {
+            if u32::try_from(n).is_err() {
+                return Err(StoreError::Serialization(
+                    "WAL field exceeds 4 GiB limit".into(),
+                ));
+            }
+            Ok(())
+        };
+        let mut len = 1u64; // tag
+        match op {
+            WalOp::CommitBatch {
+                branch,
+                ops,
+                message,
+                ..
+            } => {
+                check_len(branch.len())?;
+                check_len(message.len())?;
+                check_len(ops.len())?;
+                len = add(len, 4 + branch.len() + 8 + 4 + message.len() + 4)?;
+                for kv in ops {
+                    match kv {
+                        KvOp::Put { key, value } => {
+                            check_len(key.len())?;
+                            check_len(value.len())?;
+                            len = add(len, 1 + 4 + key.len() + 4 + value.len())?;
+                        }
+                        KvOp::Delete { key } => {
+                            check_len(key.len())?;
+                            len = add(len, 1 + 4 + key.len())?;
+                        }
+                    }
+                }
+            }
+            WalOp::CommitMergeBatch {
+                branch,
+                ops,
+                message,
+                ..
+            } => {
+                check_len(branch.len())?;
+                check_len(message.len())?;
+                check_len(ops.len())?;
+                len = add(len, 4 + branch.len() + 8 + 8 + 4 + message.len() + 4)?;
+                for kv in ops {
+                    match kv {
+                        KvOp::Put { key, value } => {
+                            check_len(key.len())?;
+                            check_len(value.len())?;
+                            len = add(len, 1 + 4 + key.len() + 4 + value.len())?;
+                        }
+                        KvOp::Delete { key } => {
+                            check_len(key.len())?;
+                            len = add(len, 1 + 4 + key.len())?;
+                        }
+                    }
+                }
+            }
+            WalOp::CreateBranch { name, .. } | WalOp::CreateSnapshot { name, .. } => {
+                check_len(name.len())?;
+                let _ = add(len, 4 + name.len() + 16)?;
+            }
+            WalOp::DeleteBranch { name } | WalOp::DeleteSnapshot { name } => {
+                check_len(name.len())?;
+                let _ = add(len, 4 + name.len())?;
+            }
+            WalOp::ResetBranch { name, .. } => {
+                check_len(name.len())?;
+                let _ = add(len, 4 + name.len() + 8)?;
+            }
+            WalOp::RestoreSnapshot {
+                snapshot,
+                target_branch,
+            } => {
+                check_len(snapshot.len())?;
+                check_len(target_branch.len())?;
+                let _ = add(len, 4 + snapshot.len() + 4 + target_branch.len())?;
+            }
+            WalOp::MergeBranch { source, target, .. } => {
+                check_len(source.len())?;
+                check_len(target.len())?;
+                let _ = add(len, 4 + source.len() + 4 + target.len() + 9)?;
+            }
         }
         Ok(())
-    };
-    let mut len = 1u64; // tag
-    match op {
-        WalOp::CommitBatch {
-            branch,
-            ops,
-            message,
-            ..
-        } => {
-            check_len(branch.len())?;
-            check_len(message.len())?;
-            check_len(ops.len())?;
-            len = add(len, 4 + branch.len() + 8 + 4 + message.len() + 4)?;
-            for kv in ops {
-                match kv {
-                    KvOp::Put { key, value } => {
-                        check_len(key.len())?;
-                        check_len(value.len())?;
-                        len = add(len, 1 + 4 + key.len() + 4 + value.len())?;
-                    }
-                    KvOp::Delete { key } => {
-                        check_len(key.len())?;
-                        len = add(len, 1 + 4 + key.len())?;
-                    }
-                }
-            }
-        }
-        WalOp::CommitMergeBatch {
-            branch,
-            ops,
-            message,
-            ..
-        } => {
-            check_len(branch.len())?;
-            check_len(message.len())?;
-            check_len(ops.len())?;
-            len = add(len, 4 + branch.len() + 8 + 8 + 4 + message.len() + 4)?;
-            for kv in ops {
-                match kv {
-                    KvOp::Put { key, value } => {
-                        check_len(key.len())?;
-                        check_len(value.len())?;
-                        len = add(len, 1 + 4 + key.len() + 4 + value.len())?;
-                    }
-                    KvOp::Delete { key } => {
-                        check_len(key.len())?;
-                        len = add(len, 1 + 4 + key.len())?;
-                    }
-                }
-            }
-        }
-        WalOp::CreateBranch { name, .. } | WalOp::CreateSnapshot { name, .. } => {
-            check_len(name.len())?;
-            let _ = add(len, 4 + name.len() + 16)?;
-        }
-        WalOp::DeleteBranch { name } | WalOp::DeleteSnapshot { name } => {
-            check_len(name.len())?;
-            let _ = add(len, 4 + name.len())?;
-        }
-        WalOp::ResetBranch { name, .. } => {
-            check_len(name.len())?;
-            let _ = add(len, 4 + name.len() + 8)?;
-        }
-        WalOp::RestoreSnapshot {
-            snapshot,
-            target_branch,
-        } => {
-            check_len(snapshot.len())?;
-            check_len(target_branch.len())?;
-            let _ = add(len, 4 + snapshot.len() + 4 + target_branch.len())?;
-        }
-        WalOp::MergeBranch { source, target, .. } => {
-            check_len(source.len())?;
-            check_len(target.len())?;
-            let _ = add(len, 4 + source.len() + 4 + target.len() + 9)?;
-        }
     }
-    Ok(())
-}
 
     /// Encode a single `WalOp` frame directly into `out`, advancing `next_lsn` and `write_offset`.
     /// Returns `(lsn, start_offset_in_file)`. Used by pipelined group-commit batching!

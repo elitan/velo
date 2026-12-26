@@ -105,11 +105,186 @@ pub fn resolve_s3_storage(policy: &BackupPolicy) -> Result<Option<Storage>, Stri
 }
 
 pub fn backup_s3_key(project_id: Uuid, backup_id: Uuid) -> String {
-    format!("{project_id}/archives/{backup_id}.tar.gz")
+    format!("{project_id}/archives/{backup_id}.kvistbk")
 }
 
 pub fn wal_s3_key(project_id: Uuid, segment_name: &str) -> String {
     format!("{project_id}/wal/{segment_name}")
+}
+
+const VAULT_BUNDLE_MAGIC: &[u8; 8] = b"KVISTBK1";
+
+fn collect_vault_files(
+    root: &Path,
+    cur: &Path,
+    out: &mut Vec<(String, std::path::PathBuf)>,
+) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(cur)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            collect_vault_files(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .with_context(|| format!("stripping prefix from {}", path.display()))?;
+            let rel_str = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((rel_str, path));
+        }
+    }
+    Ok(())
+}
+
+/// Deterministically pack a local backup vault directory into a single portable binary bundle.
+pub fn pack_vault_dir(dir: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut files = Vec::new();
+    collect_vault_files(dir, dir, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::new();
+    out.extend_from_slice(VAULT_BUNDLE_MAGIC);
+    let count = u32::try_from(files.len()).context("too many files in backup vault")?;
+    out.extend_from_slice(&count.to_le_bytes());
+
+    for (rel, path) in files {
+        let rel_bytes = rel.as_bytes();
+        let rel_len = u32::try_from(rel_bytes.len()).context("backup file path too long")?;
+        let data = std::fs::read(&path)
+            .with_context(|| format!("reading backup file {}", path.display()))?;
+        out.extend_from_slice(&rel_len.to_le_bytes());
+        out.extend_from_slice(rel_bytes);
+        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        out.extend_from_slice(&data);
+    }
+    Ok(out)
+}
+
+/// Unpack a binary vault bundle into `dest` atomically (rejecting path traversal).
+pub fn unpack_vault_dir(bytes: &[u8], dest: &Path) -> anyhow::Result<()> {
+    if bytes.len() < 12 || &bytes[..8] != VAULT_BUNDLE_MAGIC {
+        bail!("invalid KvistDB backup bundle header");
+    }
+    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let mut pos = 12usize;
+
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("backup destination has no parent dir"))?;
+    std::fs::create_dir_all(parent)?;
+    let stage = parent.join(format!(
+        ".{}.s3unpack-{}-{}",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("vault"),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&stage)?;
+
+    let unpack_res: anyhow::Result<()> = (|| {
+        for _ in 0..count {
+            if pos + 4 > bytes.len() {
+                bail!("truncated backup bundle path length");
+            }
+            let rel_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if pos + rel_len + 8 > bytes.len() {
+                bail!("truncated backup bundle entry header");
+            }
+            let rel = std::str::from_utf8(&bytes[pos..pos + rel_len])
+                .context("non-UTF8 path in backup bundle")?;
+            pos += rel_len;
+            let data_len = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
+            pos += 8;
+            if pos + data_len > bytes.len() {
+                bail!("truncated backup bundle payload for '{rel}'");
+            }
+            let payload = &bytes[pos..pos + data_len];
+            pos += data_len;
+
+            if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') {
+                bail!("invalid relative path '{rel}' in backup bundle");
+            }
+            let mut target = stage.clone();
+            for comp in rel.split('/') {
+                if comp.is_empty() || comp == "." || comp == ".." {
+                    bail!("unsafe path component in backup bundle: '{rel}'");
+                }
+                target.push(comp);
+            }
+            if let Some(p) = target.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::write(&target, payload)?;
+        }
+        if pos != bytes.len() {
+            bail!("trailing bytes in backup bundle");
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = unpack_res {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(err);
+    }
+
+    if dest.exists() {
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    std::fs::rename(&stage, dest)?;
+    Ok(())
+}
+
+/// Pack and upload a local backup vault directory (or single file) to S3.
+pub async fn upload_backup_dir_to_s3(
+    storage: &Storage,
+    local_path: &Path,
+    key: &str,
+) -> anyhow::Result<u64> {
+    let path_owned = local_path.to_path_buf();
+    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        if path_owned.is_dir() {
+            pack_vault_dir(&path_owned)
+        } else {
+            Ok(std::fs::read(&path_owned)?)
+        }
+    })
+    .await
+    .context("backup vault pack task panicked")??;
+    let len = bytes.len() as u64;
+    storage
+        .put(key, &bytes, "application/octet-stream")
+        .await
+        .with_context(|| format!("uploading backup vault to S3 key {key}"))?;
+    Ok(len)
+}
+
+/// Download and unpack a backup vault bundle from S3 into `local_dir`.
+/// Returns `Ok(true)` if downloaded, or `Ok(false)` if the object does not exist in S3.
+pub async fn download_backup_dir_from_s3(
+    storage: &Storage,
+    key: &str,
+    local_dir: &Path,
+) -> anyhow::Result<bool> {
+    let Some(obj) = storage
+        .get(key)
+        .await
+        .with_context(|| format!("downloading backup vault from S3 key {key}"))?
+    else {
+        return Ok(false);
+    };
+    let dest = local_dir.to_path_buf();
+    let bytes = obj.bytes;
+    tokio::task::spawn_blocking(move || unpack_vault_dir(&bytes, &dest))
+        .await
+        .context("backup vault unpack task panicked")??;
+    Ok(true)
 }
 
 pub async fn upload_backup_to_s3(

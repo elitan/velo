@@ -849,8 +849,7 @@ pub fn push_branch_delta(
 ) -> TierResult<(TierSyncReport, RemoteBranchRef)> {
     let checkpoint = store.read_checkpoint()?;
     let head: CommitId = checkpoint.branch_head(branch)?;
-    let (report, manifest_key) =
-        push_checkpoint_to_object_store(&checkpoint, db_id, object_store)?;
+    let (report, manifest_key) = push_checkpoint_to_object_store(&checkpoint, db_id, object_store)?;
     let bref = RemoteBranchRef {
         db_id: db_id.to_string(),
         branch: branch.to_string(),

@@ -186,7 +186,14 @@ pub fn plan_table_scan(
     let mut range_preds: Vec<(&str, BinaryOp, &Expr)> = Vec::new();
     let mut gin_preds: Vec<(&str, &Expr)> = Vec::new();
     if let Some(w) = where_clause {
-        collect_predicates(w, schema, alias, &mut eq_preds, &mut range_preds, &mut gin_preds);
+        collect_predicates(
+            w,
+            schema,
+            alias,
+            &mut eq_preds,
+            &mut range_preds,
+            &mut gin_preds,
+        );
     }
 
     // 3. Primary Key single-column equality lookup (O(log N) fastest path!)

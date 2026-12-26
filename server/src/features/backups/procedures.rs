@@ -9,7 +9,8 @@ use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use super::s3::{
-    delete_backup_from_s3, resolve_s3_storage, s3_credentials_configured, test_s3_connectivity,
+    backup_s3_key, delete_backup_from_s3, download_backup_dir_from_s3, resolve_s3_storage,
+    s3_credentials_configured, test_s3_connectivity, upload_backup_dir_to_s3,
 };
 use super::types::*;
 use crate::AppState;
@@ -307,17 +308,61 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
     let kind = input.kind.unwrap_or(BackupKind::Manual);
     let pinned = input.pinned.unwrap_or(false);
 
-    let (archive_path, logical_bytes, compressed_bytes, wal_lsn, duration_ms) = state
-        .kvistdb
-        .create_backup(
-            &input.project_id.to_string(),
-            &branch.slug,
-            &backup_id.to_string(),
-        )
+    let kvistdb = std::sync::Arc::clone(&state.kvistdb);
+    let project_id_str = input.project_id.to_string();
+    let branch_slug_owned = branch.slug.clone();
+    let backup_id_str = backup_id.to_string();
+    let (archive_path, logical_bytes, mut compressed_bytes, wal_lsn, duration_ms) =
+        tokio::task::spawn_blocking(move || {
+            kvistdb.create_backup(&project_id_str, &branch_slug_owned, &backup_id_str)
+        })
+        .await
+        .map_err(|e| RpcError::internal(format!("backup task failed: {e}")))?
         .map_err(map_kvist_err)?;
 
     let sha256 = Some(sha256_path(&archive_path).await.map_err(map_kvist_err)?);
     let archive_path_str = archive_path.to_string_lossy().to_string();
+
+    let (storage, s3_key) = if policy.s3_enabled {
+        let s3 = match resolve_s3_storage(&policy) {
+            Ok(Some(s3)) => s3,
+            Ok(None) => {
+                let _ = tokio::fs::remove_dir_all(&archive_path).await;
+                let _ = state
+                    .kvistdb
+                    .delete_snapshot(&input.project_id.to_string(), &format!("_bk_{backup_id}"));
+                return Err(RpcError::bad_request(
+                    "S3 off-site backup is enabled but storage could not be resolved",
+                ));
+            }
+            Err(msg) => {
+                let _ = tokio::fs::remove_dir_all(&archive_path).await;
+                let _ = state
+                    .kvistdb
+                    .delete_snapshot(&input.project_id.to_string(), &format!("_bk_{backup_id}"));
+                return Err(RpcError::bad_request(msg));
+            }
+        };
+        let key = backup_s3_key(input.project_id, backup_id);
+        match upload_backup_dir_to_s3(&s3, &archive_path, &key).await {
+            Ok(uploaded_bytes) => {
+                compressed_bytes = uploaded_bytes.max(compressed_bytes);
+                (BackupStorage::S3, Some(key))
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_dir_all(&archive_path).await;
+                let _ = state
+                    .kvistdb
+                    .delete_snapshot(&input.project_id.to_string(), &format!("_bk_{backup_id}"));
+                return Err(RpcError::internal(format!(
+                    "S3 off-site backup upload failed: {err}"
+                )));
+            }
+        }
+    } else {
+        (BackupStorage::Local, None)
+    };
+
     let completed_at = Utc::now();
     let verified_at = Some(completed_at);
     let expires_at = if pinned || policy.backup_retention_days <= 0 {
@@ -326,11 +371,9 @@ pub async fn create_backup_inner(state: &AppState, input: CreateBackupInput) -> 
         Some(completed_at + ChronoDuration::days(policy.backup_retention_days))
     };
     let status = BackupStatus::Ready;
-    let storage = BackupStorage::Local;
     let logical_i64 = logical_bytes as i64;
     let compressed_i64 = compressed_bytes as i64;
     let wal_lsn_opt = Some(wal_lsn);
-    let s3_key: Option<String> = None;
 
     let backup = sqlx::query_as!(
         Backup,
@@ -462,6 +505,14 @@ pub async fn verify(ctx: Ctx<AppState>, input: BackupIdInput) -> RpcResult<Verif
         .ok_or_else(|| RpcError::not_found("backup not found"))?;
 
     let archive_path = PathBuf::from(&backup.archive_path);
+    if !archive_path.exists()
+        && let Some(ref key) = backup.s3_key
+    {
+        let policy = ensure_backup_policy(&ctx.state.db, backup.project_id).await?;
+        if let Ok(Some(s3)) = resolve_s3_storage(&policy) {
+            let _ = download_backup_dir_from_s3(&s3, key, &archive_path).await;
+        }
+    }
     if !archive_path.exists() {
         return Err(RpcError::not_found(format!(
             "backup archive '{}' not found on disk",
@@ -555,6 +606,14 @@ pub async fn recover_from_backup(
     );
 
     let archive_path = PathBuf::from(&backup.archive_path);
+    if !archive_path.exists()
+        && let Some(ref key) = backup.s3_key
+    {
+        let policy = ensure_backup_policy(&ctx.state.db, backup.project_id).await?;
+        if let Ok(Some(s3)) = resolve_s3_storage(&policy) {
+            let _ = download_backup_dir_from_s3(&s3, key, &archive_path).await;
+        }
+    }
     if !archive_path.exists() {
         return Err(RpcError::not_found(format!(
             "backup archive '{}' not found on disk",
@@ -596,9 +655,11 @@ pub async fn recover_from_backup(
             let created = ctx
                 .state
                 .kvistdb
-                .restore_backup_to_new_branch(
+                .restore_backup_to_new_branch_from_archive(
                     &project.id.to_string(),
                     &backup.id.to_string(),
+                    &archive_path,
+                    &backup.branch_slug,
                     &branch_id.to_string(),
                     &slug,
                 )
@@ -625,15 +686,24 @@ pub async fn recover_from_backup(
                 target.slug
             );
             let safety_name = capture_pre_restore_snapshot(&ctx.state, &target).await?;
-            let restore_ms = ctx
-                .state
-                .kvistdb
-                .restore_backup_in_place(
-                    &project.id.to_string(),
-                    &backup.id.to_string(),
-                    &target.slug,
+            let kvistdb = std::sync::Arc::clone(&ctx.state.kvistdb);
+            let project_id_str = project.id.to_string();
+            let backup_id_str = backup.id.to_string();
+            let archive_owned = archive_path.clone();
+            let source_slug_owned = backup.branch_slug.clone();
+            let target_slug_owned = target.slug.clone();
+            let restore_ms = tokio::task::spawn_blocking(move || {
+                kvistdb.restore_backup_in_place_from_archive(
+                    &project_id_str,
+                    &backup_id_str,
+                    &archive_owned,
+                    &source_slug_owned,
+                    &target_slug_owned,
                 )
-                .map_err(map_kvist_err)?;
+            })
+            .await
+            .map_err(|e| RpcError::internal(format!("backup restore task failed: {e}")))?
+            .map_err(map_kvist_err)?;
             let (port, _) = ctx
                 .state
                 .kvistdb

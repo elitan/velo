@@ -190,7 +190,12 @@ impl AdvisoryLockTable {
         is_xact: bool,
         mut keep_waiting: impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        let lk = (branch.to_string(), database.to_ascii_lowercase(), is_two_key, key);
+        let lk = (
+            branch.to_string(),
+            database.to_ascii_lowercase(),
+            is_two_key,
+            key,
+        );
         self.used_by_tx.fetch_or(is_xact, Ordering::Relaxed);
         let mut map = self.state.lock();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -229,7 +234,12 @@ impl AdvisoryLockTable {
         key: i64,
         is_xact: bool,
     ) -> bool {
-        let lk = (branch.to_string(), database.to_ascii_lowercase(), is_two_key, key);
+        let lk = (
+            branch.to_string(),
+            database.to_ascii_lowercase(),
+            is_two_key,
+            key,
+        );
         self.used_by_tx.fetch_or(is_xact, Ordering::Relaxed);
         let mut map = self.state.lock();
         match map.get_mut(&lk) {
@@ -258,7 +268,12 @@ impl AdvisoryLockTable {
         is_two_key: bool,
         key: i64,
     ) -> bool {
-        let lk = (branch.to_string(), database.to_ascii_lowercase(), is_two_key, key);
+        let lk = (
+            branch.to_string(),
+            database.to_ascii_lowercase(),
+            is_two_key,
+            key,
+        );
         let mut map = self.state.lock();
         if let Some((cur_owner, sess_cnt, xact_cnt)) = map.get_mut(&lk)
             && *cur_owner == owner
@@ -1313,7 +1328,8 @@ impl KvistStore {
     /// lock. Used by read replicas whose underlying file is atomically replaced via rename.
     pub fn open_read_only(dir: impl AsRef<Path>, config: StoreConfig) -> Result<Self> {
         let dir = dir.as_ref();
-        let data_io: Arc<dyn StorageIo> = Arc::new(OsFileIo::open_read_only(dir.join("kvist.data"))?);
+        let data_io: Arc<dyn StorageIo> =
+            Arc::new(OsFileIo::open_read_only(dir.join("kvist.data"))?);
         let wal_path = dir.join("kvist.wal");
         let wal_io: Arc<dyn StorageIo> = if wal_path.exists() {
             Arc::new(OsFileIo::open_read_only(wal_path)?)
@@ -1442,11 +1458,14 @@ impl KvistStore {
                         for kv in ops {
                             if let KvOp::Put { key, .. } = kv {
                                 let stripped = strip_database_prefix(key);
-                                if stripped.len() == 14 && stripped[0] == 0x02 && stripped[5] == 0x02
+                                if stripped.len() == 14
+                                    && stripped[0] == 0x02
+                                    && stripped[5] == 0x02
                                 {
-                                    let pk = (u64::from_be_bytes(
-                                        stripped[6..14].try_into().unwrap(),
-                                    ) ^ (1u64 << 63)) as i64;
+                                    let pk =
+                                        (u64::from_be_bytes(stripped[6..14].try_into().unwrap())
+                                            ^ (1u64 << 63))
+                                            as i64;
                                     if pk > 0 && (pk as u64) < (1u64 << 62) {
                                         max_wal_rowid =
                                             max_wal_rowid.max((pk as u64).saturating_add(1));

@@ -792,7 +792,9 @@ export class KvistLiveEngine<TTx, TAuth = unknown> {
     // Even when all patches were no-op suppressed, emit the commit watermark (`patches: []`)
     // so clients advance `serverCommitId` and release confirmed optimistic overlays.
     for (const { subscriber, patches } of perSubscriber.values()) {
-      this.metrics.batchesSent += 1;
+      if (patches.length > 0) {
+        this.metrics.batchesSent += 1;
+      }
       subscriber.sendBatch({
         type: "batch",
         branch: state.name,
