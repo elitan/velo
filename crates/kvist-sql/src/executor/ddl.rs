@@ -10,6 +10,7 @@ use super::enums::rename_text;
 use crate::eval::pg_quote_ident;
 use crate::extensions::list_extensions;
 use crate::foreign_keys::{has_unique_key, referenced_columns, resolve_new_key};
+use crate::plpgsql::TriggerTime;
 
 type Rows = Vec<(Vec<u8>, Vec<Value>)>;
 /// Schema (if given) and name of a table, view, index or type.
@@ -582,9 +583,33 @@ impl Session {
         cascade: bool,
         restart_identity: bool,
     ) -> SqlResult<QueryResult> {
+        let has_triggers = |t: &TableSchema| t.triggers.iter().any(|t| t.events.truncate);
         let tables = self.tables_to_truncate(names, cascade)?;
+        if !tables.iter().any(has_triggers) {
+            self.truncate(&tables, restart_identity)?;
+            return Ok(QueryResult::empty("TRUNCATE TABLE"));
+        }
+        self.run_atomic_stmt("TRUNCATE TABLE", |s| {
+            let event: Event = (TriggerEvent::Truncate, Vec::new());
+            let mut fired = Vec::new();
+            for table in &tables {
+                if let Some(triggers) = s.triggers_for(table, std::slice::from_ref(&event))? {
+                    s.fire_statement(&triggers, TriggerTime::Before, &event)?;
+                    fired.push(triggers);
+                }
+            }
+            s.truncate(&tables, restart_identity)?;
+            for triggers in fired {
+                s.fire_statement(&triggers, TriggerTime::After, &event)?;
+            }
+            Ok(())
+        })?;
+        Ok(QueryResult::empty("TRUNCATE TABLE"))
+    }
+
+    fn truncate(&mut self, tables: &[TableSchema], restart_identity: bool) -> SqlResult<()> {
         let mut wb = WriteBatch::new(&self.branch).with_message("TRUNCATE TABLE");
-        for t in &tables {
+        for t in tables {
             self.delete_table_data(&mut wb, t)?;
             if restart_identity {
                 self.restart_owned_sequences(&mut wb, t)?;
@@ -596,8 +621,7 @@ impl Session {
             rekeyed: tables.iter().map(|t| t.id).collect(),
             ..Effects::default()
         };
-        self.commit_or_stage(wb, effects)?;
-        Ok(QueryResult::empty("TRUNCATE TABLE"))
+        self.commit_or_stage(wb, effects)
     }
 
     /// The named tables, plus the ones referencing them if `cascade` is set.
@@ -933,6 +957,17 @@ impl Session {
                     .with_detail(format!(
                         "Column \"{}\" is used by generated column \"{}\".",
                         col.name, user.name
+                    )));
+                }
+                if let Some(trigger) = trigger_ddl::trigger_using(schema, &col.name) {
+                    return Err(SqlError::feature_not_supported(
+                        "cannot alter type of a column used in a trigger definition",
+                    )
+                    .with_detail(format!(
+                        "trigger {} on table {} depends on column \"{}\"",
+                        pg_quote_ident(&trigger.name),
+                        pg_quote_ident(&schema.name),
+                        col.name
                     )));
                 }
                 self.change_column_type(wb, effects, schema, c, col, using.as_ref(), params)
@@ -1271,6 +1306,7 @@ impl Session {
         schema.foreign_keys.retain(|fk| !fk.columns.contains(&c));
         let table = pg_quote_ident(&before.name);
         let what = format!("column {} of table {table}", pg_quote_ident(name));
+        trigger_ddl::drop_triggers_using(schema, name, cascade, &what)?;
         self.drop_stale_references(wb, &before, schema, cascade, &what, &what)?;
 
         // Everything else refers to columns by position.
@@ -1391,6 +1427,7 @@ impl Session {
         new: &str,
     ) -> SqlResult<()> {
         let old = std::mem::replace(&mut schema.columns[c].name, new.to_string());
+        rename_in_triggers(schema, &old, new)?;
         let included = schema.indexes.iter_mut().map(|i| &mut i.include_columns);
         for column in included.chain([&mut schema.pk_include]).flatten() {
             if column.eq_ignore_ascii_case(&old) {
@@ -1730,8 +1767,8 @@ impl Session {
     ) -> SqlResult<QueryResult> {
         let mut effects = Effects::default();
         let schema = self.schema_for_new(schema, &mut effects)?;
-        let is_view = self.with_view(|v| Ok(load_view_in_schema(v, &schema, name)?.is_some()))?;
-        if !(is_view && or_replace) && self.relation_exists(&schema, name)? {
+        let old = self.with_view(|v| load_view_in_schema(v, &schema, name))?;
+        if !(old.is_some() && or_replace) && self.relation_exists(&schema, name)? {
             return Err(SqlError::duplicate_table(name));
         }
         self.check_query(query)?;
@@ -1740,6 +1777,7 @@ impl Session {
             schema: schema.clone(),
             name: name.to_string(),
             query: query.clone(),
+            triggers: old.map(|v| v.triggers).unwrap_or_default(),
         };
         wb.put(view_catalog_key_in_schema(&schema, name), to_json(&view)?);
         self.commit_or_stage(wb, effects)?;
@@ -2241,7 +2279,7 @@ fn visit_identifiers(node: &mut Json, f: &mut impl FnMut(&mut [Json])) {
     }
 }
 
-fn uses_column(expr: &Expr, column: &str) -> bool {
+pub(super) fn uses_column(expr: &Expr, column: &str) -> bool {
     let mut found = false;
     if let Ok(mut json) = serde_json::to_value(expr) {
         visit_identifiers(&mut json, &mut |parts| {
@@ -2250,6 +2288,31 @@ fn uses_column(expr: &Expr, column: &str) -> bool {
         });
     }
     found
+}
+
+/// Follow a new name of a column.
+fn rename_in_triggers(schema: &mut TableSchema, old: &str, new: &str) -> SqlResult<()> {
+    for trigger in &mut schema.triggers {
+        for column in &mut trigger.events.columns {
+            if column.eq_ignore_ascii_case(old) {
+                *column = new.to_string();
+            }
+        }
+        if let Some(condition) = &mut trigger.condition {
+            *condition = with_stack(JSON_STACK, || {
+                let mut json = serde_json::to_value(&*condition).map_err(json_error)?;
+                visit_identifiers(&mut json, &mut |parts| {
+                    if let Some(Json::String(column)) = parts.last_mut()
+                        && column.eq_ignore_ascii_case(old)
+                    {
+                        *column = new.to_string();
+                    }
+                });
+                serde_json::from_value(json).map_err(json_error)
+            })??;
+        }
+    }
+    Ok(())
 }
 
 /// Change identifiers in the check constraints, index definitions and generated columns of a table.

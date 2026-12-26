@@ -623,6 +623,16 @@ impl Session {
         Ok(out)
     }
 
+    /// The enum of each column of a table, or nothing if there are none.
+    pub(super) fn enums_of_table(&self, table: &TableSchema) -> SqlResult<Vec<Option<EnumType>>> {
+        let columns = self.table_columns(table, &table.name)?;
+        let enums: Vec<_> = columns.into_iter().map(|c| c.ty).collect();
+        Ok(match enums.iter().any(Option::is_some) {
+            true => enums,
+            false => Vec::new(),
+        })
+    }
+
     fn add_source(
         &self,
         factor: &TableFactor,
@@ -954,6 +964,17 @@ impl Session {
         Ok(Cow::Owned(part))
     }
 
+    /// The same for the `WHEN` of a trigger of a table.
+    pub(super) fn trigger_condition_with_enum_order<'e>(
+        &self,
+        condition: &'e Expr,
+        table: &TableSchema,
+    ) -> SqlResult<Cow<'e, Expr>> {
+        let sources = (&[][..], &[][..]);
+        let none = CteMap::new();
+        self.dml_with_enum_order(condition, table, &["old", "new"], sources, &[], &none)
+    }
+
     // ---- Expressions in the catalog ----
 
     /// Spell out the order of enums in the constraints, indexes and generated columns of a table,
@@ -1038,6 +1059,19 @@ impl Session {
         for e in row_exprs(schema) {
             remove_enum_calls(e);
             self.walk_row_expr(&of_table, e, task)?;
+        }
+        let mut columns = self.table_columns(&of_table, "old")?;
+        columns.extend(self.table_columns(&of_table, "new")?);
+        let scope = EnumScope {
+            columns,
+            outer: None,
+        };
+        let walk = Walk {
+            session: self,
+            task,
+        };
+        for condition in schema.triggers.iter_mut().flat_map(|t| &mut t.condition) {
+            walk.expr(condition, &scope, (&CteMap::new()).into())?;
         }
         (schema.columns.iter_mut()).try_for_each(|c| self.walk_values(c, task))
     }

@@ -123,10 +123,7 @@ impl TypeEnv<'_> {
                 } else if self.any_column(&|q, _| is(q, table)) {
                     Err(SqlError::undefined_column_in(table, name))
                 } else {
-                    Err(SqlError::Pg {
-                        code: "42P01",
-                        message: format!("missing FROM-clause entry for table \"{table}\""),
-                    })
+                    Err(SqlError::missing_from_clause(table))
                 }
             }
             _ => Ok(()),
@@ -550,7 +547,9 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "pg_get_functiondef"
         | "pg_get_function_arguments"
         | "pg_get_function_identity_arguments"
-        | "pg_get_function_result" => T::Text,
+        | "pg_get_function_result"
+        | "pg_get_triggerdef" => T::Text,
+        "pg_trigger_depth" => T::Int4,
         _ => {
             return result_type(name)
                 .or_else(|| crate::extensions::result_type(name))

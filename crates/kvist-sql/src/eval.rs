@@ -1524,9 +1524,8 @@ fn eval_scalar_function(name: &str, args: &[Expr], env: &RowEnv<'_>) -> SqlResul
             let v = eval_arg(args, 0, env)?;
             Ok(v)
         }
-        // Kvist has no triggers, rules, partitions and privileges.
-        "pg_get_triggerdef"
-        | "pg_get_statisticsobjdef_columns"
+        // Kvist has no rules, partitions and privileges.
+        "pg_get_statisticsobjdef_columns"
         | "pg_get_ruledef"
         | "pg_get_partkeydef"
         | "acldefault" => Ok(Value::Null),
@@ -2339,7 +2338,7 @@ pub(crate) fn is_pg_zero_based_vector_expr(expr: Option<&Expr>) -> bool {
 }
 
 /// `a + b` for `(a + b)`, but `(a) + (b)` stays as it is.
-fn without_outer_parens(sql: String) -> String {
+pub(crate) fn without_outer_parens(sql: String) -> String {
     match has_outer_parens(&sql) {
         true => sql[1..sql.len() - 1].to_string(),
         false => sql,

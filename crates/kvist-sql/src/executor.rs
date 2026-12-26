@@ -41,7 +41,7 @@ use crate::planner::{
     BoundExpr, Planning, ScanPlan, extract_col_for_scan, format_explain_query, gives_text_vector,
     plan_table_scan,
 };
-use crate::plpgsql::Budget;
+use crate::plpgsql::{Budget, TriggerEvent};
 use crate::trgm;
 use crate::tsearch;
 use crate::types::{
@@ -76,7 +76,10 @@ mod select;
 mod sequences;
 mod settings;
 mod subquery;
+mod trigger_ddl;
+mod triggers;
 mod windows;
+mod writes;
 
 pub(crate) use columns::compute_generated;
 use columns::find_mutable_call;
@@ -104,6 +107,8 @@ pub(crate) use select::{
 pub(crate) use sequences::for_each_sequence_name;
 use sequences::{UsedSequences, is_sequence_function, save_sequence, sequence_columns};
 use subquery::{IndexUse, OuterReads, Subquery};
+use triggers::{Event, assigned_columns, is_view};
+use writes::{DoUpdate, Upsert, Writes};
 
 /// Results of `WITH` queries by lower-case name.
 type CteMap = HashMap<String, CteResult>;
@@ -112,7 +117,7 @@ type CteMap = HashMap<String, CteResult>;
 #[derive(Clone)]
 struct CteResult {
     columns: Vec<ColumnInfo>,
-    rows: Vec<Vec<Value>>,
+    rows: Arc<Vec<Vec<Value>>>,
     /// The enums of the columns. Empty if there are none.
     enums: Vec<Option<EnumType>>,
     /// It changes data and has no `RETURNING`, so nothing can be read from it.
@@ -123,7 +128,7 @@ impl CteResult {
     fn new(columns: Vec<ColumnInfo>, rows: Vec<Vec<Value>>) -> Self {
         Self {
             columns,
-            rows,
+            rows: Arc::new(rows),
             enums: Vec::new(),
             is_unreadable: false,
         }
@@ -290,6 +295,12 @@ impl UndoLog {
                 self.replaced.entry(key).or_insert(old);
             }
         }
+    }
+
+    /// The same as what `record` takes, in the order of `undo`.
+    fn into_replaced(self) -> impl Iterator<Item = (Vec<u8>, Option<OverlayValue>)> {
+        let added = self.added.into_iter().map(|key| (key, None));
+        added.chain((self.replaced.into_iter()).map(|(key, old)| (key, Some(old))))
     }
 
     fn undo(self, overlay: &mut OverlayMap) {
@@ -1028,6 +1039,8 @@ struct StatementState {
     before_functions: Option<functions::BeforeFunctions>,
     /// The decoded catalog, and what the statement read it from.
     catalog: Option<(CatalogSource, Arc<CatalogLookup>)>,
+    /// `AFTER` triggers to fire once all rows are written.
+    waiting: triggers::Queue,
 }
 
 /// Changes whenever the running statement starts to see another catalog.
@@ -1126,6 +1139,10 @@ pub struct Session {
     /// Position of the row that `insert_rows` is at, for errors of `COPY`.
     inserting: Cell<Option<usize>>,
     interrupt: Arc<Interrupt>,
+    /// The transition tables of the running trigger, which its queries see like those in `WITH`.
+    transitions: RefCell<Arc<CteMap>>,
+    /// How many triggers are running, each because of the one before.
+    trigger_depth: Cell<i64>,
     functions_cache: RefCell<FunctionsCache>,
     /// What is left for the functions of the running statement.
     function_budget: RefCell<Option<Budget>>,
@@ -1322,6 +1339,8 @@ impl Session {
             used_sequences: RefCell::default(),
             inserting: Cell::default(),
             interrupt: Arc::default(),
+            transitions: RefCell::default(),
+            trigger_depth: Cell::new(0),
             functions_cache: RefCell::default(),
             function_budget: RefCell::default(),
             function_may_write: Cell::new(false),
@@ -2733,6 +2752,13 @@ impl Session {
                 if_exists,
                 cascade,
             } => self.exec_drop_functions(functions, *if_exists, *cascade),
+            Statement::CreateTrigger(create) => self.exec_create_trigger(create),
+            Statement::DropTrigger {
+                name,
+                schema,
+                table,
+                if_exists,
+            } => self.exec_drop_trigger(name, (schema.as_deref(), table), *if_exists),
             Statement::DropType {
                 schema,
                 name,
@@ -3343,7 +3369,7 @@ impl Session {
     ) -> SqlResult<T> {
         let read_only = with.iter().all(|c| matches!(c.body, CteBody::Query(_)));
         let run = |s: &mut Self| {
-            let mut ctes = CteMap::new();
+            let mut ctes = s.initial_ctes();
             if !read_only {
                 s.hide_own_changes();
             }
@@ -3356,13 +3382,20 @@ impl Session {
                 };
                 s.add_cte(&mut ctes, cte, qr)?;
             }
-            f(s, &ctes)
+            let result = f(s, &ctes)?;
+            s.fire_waiting()?;
+            Ok(result)
         };
         if read_only {
             run(self)
         } else {
             self.run_atomic_stmt("sql atomic stmt", run)
         }
+    }
+
+    /// What a query can read by name before its own `WITH`: the transition tables of a trigger.
+    fn initial_ctes(&self) -> CteMap {
+        CteMap::clone(&self.transitions.borrow())
     }
 
     /// Run a writing statement. Functions in `RETURNING` see what it wrote, so they need a
@@ -3395,9 +3428,7 @@ impl Session {
         if has_subquery(&ins.returning) {
             self.hide_own_changes();
         }
-        let schema = self
-            .resolve_table_cached(ins.schema.as_deref(), &ins.table)?
-            .ok_or_else(|| SqlError::undefined_table(&ins.table))?;
+        let schema = self.write_target(ins.schema.as_deref(), &ins.table, TriggerEvent::Insert)?;
 
         let mut target_cols = match &ins.columns {
             Some(cols) => insert_columns(&schema, cols)?,
@@ -3509,13 +3540,17 @@ impl Session {
         }) {
             return Err(columns::write_to_generated(&schema.columns[c]));
         }
-        let mut effects = Effects::on(schema);
-        effects.only_new_rows = ins.on_conflict.is_none();
+        let only_new_rows = ins.on_conflict.is_none();
+        let effects = || Effects {
+            only_new_rows,
+            ..Effects::on(schema)
+        };
         let rules = self.row_rules(schema)?;
         let is_plain = ins.on_conflict.is_none()
             && ins.returning.is_empty()
             && default_cells.is_empty()
             && !defaults_only
+            && schema.triggers.is_empty()
             && schema.indexes.is_empty()
             && schema.unique_constraints.is_empty()
             && schema.foreign_keys.is_empty()
@@ -3551,7 +3586,7 @@ impl Session {
                 affected += 1;
             }
             self.inserting.set(None);
-            self.commit_or_stage(wb, effects)?;
+            self.commit_or_stage(wb, effects())?;
             return Ok(affected_rows("INSERT 0", affected));
         }
 
@@ -3605,7 +3640,7 @@ impl Session {
             }
             drop(base);
             self.inserting.set(None);
-            self.commit_or_stage(total_wb, effects)?;
+            self.commit_or_stage(total_wb, effects())?;
             return Ok(affected_rows("INSERT 0", affected));
         }
 
@@ -3641,9 +3676,17 @@ impl Session {
             Ok(row)
         };
         let mut input_rows = input_rows;
+        let mut events: Vec<Event> = vec![(TriggerEvent::Insert, Vec::new())];
+        if let Some(OnConflictAction::DoUpdate { assignments, .. }) =
+            ins.on_conflict.as_ref().map(|oc| &oc.action)
+        {
+            events.push((TriggerEvent::Update, assigned_columns(schema, assignments)));
+        }
+        let triggers = self.triggers_for(schema, &events)?;
         // Functions in defaults come first, so that the rows can't collide with theirs.
-        let is_filled = (schema.columns.iter())
-            .any(|c| (c.default_expr.as_ref()).is_some_and(functions::has_user_call));
+        let is_filled = triggers.is_some()
+            || (schema.columns.iter())
+                .any(|c| (c.default_expr.as_ref()).is_some_and(functions::has_user_call));
         if is_filled {
             for (ri, raw) in input_rows.iter_mut().enumerate() {
                 *raw = fill(self, ri, std::mem::take(raw))?;
@@ -3651,20 +3694,16 @@ impl Session {
             self.end_functions_on(schema, &[])?;
         }
 
-        let base = self.base_view()?;
-        let mut ov = OverlayView::new(&base);
-        let mut total_wb =
-            WriteBatch::new(&self.branch).with_message(format!("INSERT INTO {}", schema.name));
-        let mut returned_rows = Vec::new();
-        let mut affected = 0u64;
-
         let arbiter = match &ins.on_conflict {
+            Some(_) if is_view(schema) => {
+                return Err(SqlError::feature_not_supported("ON CONFLICT on a view"));
+            }
             Some(oc) => Arbiter::find(schema, oc)?,
             None => None,
         };
         let table = ins.alias.as_deref().unwrap_or(&schema.name);
         // `DO UPDATE` reads the old row and `excluded`.
-        let upsert = match ins.on_conflict.as_ref().map(|oc| &oc.action) {
+        let update = match ins.on_conflict.as_ref().map(|oc| &oc.action) {
             Some(OnConflictAction::DoUpdate {
                 assignments,
                 where_clause,
@@ -3692,139 +3731,53 @@ impl Session {
                     }
                     None => None,
                 };
-                Some((names, types, set, cond))
+                if triggers.is_some()
+                    && (set.iter().map(|(_, e)| e).chain(&cond)).any(has_real_subquery)
+                {
+                    self.hide_own_changes();
+                }
+                Some(DoUpdate {
+                    names,
+                    types,
+                    assignments: set,
+                    condition: cond,
+                })
             }
             _ => None,
         };
-        // Rows this statement inserted or updated. `DO UPDATE` may not change them again.
-        let mut touched: HashSet<Vec<u8>> = HashSet::new();
-        let mut written: Vec<Vec<Value>> = Vec::new();
-        let mut changes: Vec<ParentChange> = Vec::new();
+        let branch = self.branch.clone();
+        let mut writes = Writes::new((schema, &rules), params, &branch, "INSERT INTO");
+        writes.effects = effects();
+        writes.returned = (!ins.returning.is_empty()).then(Vec::new);
+        writes.touched = update.is_some().then(HashSet::new);
+        let upsert = (ins.on_conflict.is_some()).then_some(Upsert { arbiter, update });
+        let upsert = upsert.as_ref();
 
-        for (ri, raw) in input_rows.into_iter().enumerate() {
-            self.interrupt.tick()?;
-            self.inserting.set(Some(ri));
-            let mut row = match is_filled {
-                true => raw,
-                false => fill(self, ri, raw)?,
-            };
-
-            rules.apply(schema, None, &mut row, &self.branch)?;
-            validate_row(schema, &row, params, &self.branch)?;
-
-            // Compute row key (PK or implicit hidden rowid)
-            let row_key = match primary_key_of(schema, &row) {
-                Some(rk) => rk,
-                None => encode_implicit_row_key(schema.id, self.store.next_implicit_rowid()),
-            };
-
-            // Detect PK or UNIQUE conflict
-            let conflict = match &ins.on_conflict {
-                Some(_) => {
-                    let only = arbiter.as_ref();
-                    find_conflict(&ov, schema, &row_key, &row, &mut effects, only)?
-                }
-                None => None,
-            };
-            match conflict {
-                None => reject_conflict(&ov, schema, &row_key, &row, &mut effects)?,
-                Some(existing) => {
-                    let existing_rk = existing.row_key;
-                    match &upsert {
-                        None => continue,
-                        Some((col_names, types, assignments, where_clause)) => {
-                            if touched.contains(&existing_rk) {
-                                return Err(SqlError::Pg {
-                                    code: "21000",
-                                    message: "ON CONFLICT DO UPDATE command cannot affect row a second time"
-                                        .into(),
-                                });
-                            }
-                            let existing_bytes = ov
-                                .kv_get(&existing_rk)?
-                                .ok_or_else(|| SqlError::internal("conflicting row vanished"))?;
-                            let old_row = schema.decode_row(&existing_bytes)?;
-
-                            let env_vals = [old_row.as_slice(), &row].concat();
-                            let upd_env = RowEnv {
-                                col_names,
-                                values: &env_vals,
-                                types,
-                                params,
-                                active_branch: &self.branch,
-                                outer: &[],
-                            };
-
-                            if let Some(wc) = where_clause
-                                && self.eval_expr_full(wc, &upd_env, ctes)?.as_bool()? != Some(true)
-                            {
-                                continue;
-                            }
-
-                            let mut new_row =
-                                self.assign(schema, &old_row, assignments, &upd_env, ctes)?;
-                            rules.apply(schema, Some(&old_row), &mut new_row, &self.branch)?;
-                            validate_row(schema, &new_row, params, &self.branch)?;
-                            let new_rk = replace_row(
-                                &mut ov,
-                                &mut total_wb,
-                                &mut effects,
-                                schema,
-                                (&existing_rk, &old_row),
-                                &new_row,
-                                &self.branch,
-                            )?;
-                            touched.insert(new_rk);
-                            affected += 1;
-                            if !ins.returning.is_empty() {
-                                returned_rows.push(new_row.clone());
-                            }
-                            if !schema.foreign_keys.is_empty() {
-                                written.push(new_row.clone());
-                            }
-                            if unique_key_changed(schema, &old_row, &new_row) {
-                                changes.push(ParentChange {
-                                    old: old_row,
-                                    new: Some(new_row),
-                                });
-                            }
-                            continue;
-                        }
-                    }
+        if let Some(triggers) = &triggers {
+            self.insert_firing(&mut writes, triggers, &events, upsert, input_rows, ctes)?;
+        } else {
+            let base = self.base_view()?;
+            let mut ov = OverlayView::new(&base);
+            for (ri, raw) in input_rows.into_iter().enumerate() {
+                self.interrupt.tick()?;
+                self.inserting.set(Some(ri));
+                let row = match is_filled {
+                    true => raw,
+                    false => fill(self, ri, raw)?,
+                };
+                if let Some(step) = self.prepare_insert(&ov, &mut writes, upsert, row, ctes)? {
+                    writes.apply(&mut ov, step, &branch)?;
                 }
             }
-
-            // Normal insert
-            let mut step_wb = WriteBatch::new(&self.branch);
-            step_wb.put(row_key.clone(), encode_row(&row));
-            insert_all_indexes(&ov, &mut step_wb, schema, &row_key, &row)?;
-            ov.apply_batch(&step_wb);
-            copy_ops(&step_wb, &mut total_wb);
-            affected += 1;
-            if upsert.is_some() {
-                touched.insert(row_key);
-            }
-            if !ins.returning.is_empty() {
-                returned_rows.push(row.clone());
-            }
-            if !schema.foreign_keys.is_empty() {
-                written.push(row);
+            self.inserting.set(None);
+            if !self.cascades_to_triggers(&writes)? {
+                self.follow_keys(&mut ov, &mut writes)?;
             }
         }
-        self.inserting.set(None);
-        apply_parent_changes(
-            &mut ov,
-            &mut total_wb,
-            &mut effects,
-            schema,
-            changes,
-            &self.referencing_tables(),
-            (&self.branch, &self.interrupt),
-        )?;
-        check_references(&ov, &mut effects, schema, &written)?;
-
-        drop(ov);
-        drop(base);
+        // What is left to do if there are triggers.
+        if triggers.is_some() || !writes.changes.is_empty() {
+            self.finish_with_triggers(&mut writes)?;
+        }
         let returning = self.dml_with_enum_order(
             &ins.returning[..],
             schema,
@@ -3833,46 +3786,41 @@ impl Session {
             params,
             ctes,
         )?;
-        // Functions in `RETURNING` see the rows, unlike the queries in there.
-        let mut unwritten = Some((total_wb, effects));
-        if functions::any_user_call(&ins.returning)
-            && let Some((wb, effects)) = unwritten.take()
-        {
-            self.commit_or_stage(wb, effects)?;
-        }
-        let qr = self.returning(
-            (&column_bindings(schema, table), &column_types(schema)),
+        let names = column_bindings(schema, table);
+        let types = column_types(schema);
+        let result = self.finish_writes(
+            &mut writes,
+            (&names, &types),
             &returning,
-            &returned_rows,
-            params,
-            ctes,
+            (params, ctes),
             "INSERT 0",
-            affected,
         )?;
-        if let Some((wb, effects)) = unwritten {
-            self.commit_or_stage(wb, effects)?;
-        }
-        Ok(qr)
+        self.fire_later(&triggers, events, writes.fired.take());
+        Ok(result)
     }
 
-    /// Result of a writing statement. `rows` has the values for all of the columns in `scope`.
-    #[allow(clippy::too_many_arguments)]
-    fn returning(
-        &self,
+    /// Write what is left, and make the result of the statement. The rows for `RETURNING` have the
+    /// values of all columns in `scope`.
+    fn finish_writes(
+        &mut self,
+        writes: &mut Writes<'_>,
         (names, types): (&[(Option<String>, String)], &[DataType]),
-        items: &[SelectItem],
-        rows: &[Vec<Value>],
-        params: &[Value],
-        ctes: &CteMap,
+        returning: &[SelectItem],
+        (params, ctes): (&[Value], &CteMap),
         tag: &str,
-        affected: u64,
     ) -> SqlResult<QueryResult> {
-        let mut qr = affected_rows(tag, affected);
-        if !items.is_empty() {
-            let items = self.resolve_items(items, names, types, ctes)?;
-            (qr.columns, qr.rows) = self.project_rows(&items, names, types, rows, params, ctes)?;
+        // Functions in `RETURNING` see the rows, unlike the queries in there.
+        if functions::any_user_call(returning) {
+            self.flush(writes)?;
         }
-        Ok(qr)
+        let mut result = affected_rows(tag, writes.affected);
+        if let Some(rows) = writes.returned.take() {
+            let items = self.resolve_items(returning, names, types, ctes)?;
+            (result.columns, result.rows) =
+                self.project_rows(&items, names, types, &rows, params, ctes)?;
+        }
+        self.flush(writes)?;
+        Ok(result)
     }
 
     /// Value of a column that is left out. Sequences are up to the caller.
@@ -4137,9 +4085,7 @@ impl Session {
         if has_subquery(&upd.returning) {
             self.hide_own_changes();
         }
-        let schema = self
-            .resolve_table_cached(upd.schema.as_deref(), &upd.table)?
-            .ok_or_else(|| SqlError::undefined_table(&upd.table))?;
+        let schema = self.write_target(upd.schema.as_deref(), &upd.table, TriggerEvent::Update)?;
 
         if ctes.is_empty()
             && let Some(qr) = self.try_fast_pk_update(&schema, upd, params)?
@@ -4156,11 +4102,6 @@ impl Session {
             ctes,
         )?;
         let rows = std::mem::take(&mut targets.rows);
-        let mut affected = 0u64;
-        let mut effects = Effects::on(&schema);
-        let mut returned_rows = Vec::new();
-        let mut written: Vec<Vec<Value>> = Vec::new();
-        let mut changes: Vec<ParentChange> = Vec::new();
 
         let (names, types) = (&targets.names, &targets.types);
         let table = upd.alias.as_deref().unwrap_or(&schema.name);
@@ -4194,7 +4135,12 @@ impl Session {
                 .is_some_and(functions::has_user_call),
             e => functions::has_user_call(e),
         });
-        let mut new_rows = match has_calls {
+        let events = [(
+            TriggerEvent::Update,
+            assigned_columns(&schema, &upd.assignments),
+        )];
+        let triggers = self.triggers_for(&schema, &events)?;
+        let mut new_rows = match has_calls || triggers.is_some() {
             true => (rows.iter())
                 .map(|(_, values)| new_row(self, values))
                 .collect::<SqlResult<Vec<_>>>()?
@@ -4203,82 +4149,45 @@ impl Session {
         };
         self.end_functions_on(&schema, &rows)?;
 
-        let base = self.base_view()?;
-        let mut ov = OverlayView::new(&base);
-        let mut total_wb =
-            WriteBatch::new(&self.branch).with_message(format!("UPDATE {}", schema.name));
         let rules = self.row_rules(&schema)?;
-        for (old_rk, mut values) in rows {
-            self.interrupt.tick()?;
-            let mut new_row = match new_rows.next() {
-                Some(row) => row,
-                None => new_row(self, &values)?,
-            };
-            let old_row = &values[..schema.columns.len()];
-            rules.apply(&schema, Some(old_row), &mut new_row, &self.branch)?;
-            validate_row(&schema, &new_row, params, &self.branch)?;
-
-            replace_row(
-                &mut ov,
-                &mut total_wb,
-                &mut effects,
-                &schema,
-                (&old_rk, old_row),
-                &new_row,
-                &self.branch,
-            )?;
-            affected += 1;
-            if !upd.returning.is_empty() {
-                returned_rows.push([&new_row, &values[schema.columns.len()..]].concat());
+        let branch = self.branch.clone();
+        let mut writes = Writes::new((&schema, &rules), params, &branch, "UPDATE");
+        writes.returned = (!upd.returning.is_empty()).then(Vec::new);
+        if let Some(triggers) = &triggers {
+            let rows = (rows.into_iter().zip(new_rows))
+                .map(|((key, values), new)| (key, values, Some(new)))
+                .collect();
+            writes.fired = triggers.needs_rows(&events).then(Vec::new);
+            self.change_rows(&mut writes, Some(triggers), &events[0], rows)?;
+        } else {
+            let base = self.base_view()?;
+            let mut ov = OverlayView::new(&base);
+            for (key, values) in rows {
+                self.interrupt.tick()?;
+                let new_row = match new_rows.next() {
+                    Some(row) => row,
+                    None => new_row(self, &values)?,
+                };
+                writes.update(&mut ov, &key, values, new_row, &branch)?;
             }
-            let fk_changed = (schema.foreign_keys.iter())
-                .any(|fk| fk.columns.iter().any(|&c| old_row[c] != new_row[c]));
-            if fk_changed {
-                written.push(new_row.clone());
-            }
-            if unique_key_changed(&schema, old_row, &new_row) {
-                values.truncate(schema.columns.len());
-                changes.push(ParentChange {
-                    old: values,
-                    new: Some(new_row),
-                });
+            if !self.cascades_to_triggers(&writes)? {
+                self.follow_keys(&mut ov, &mut writes)?;
             }
         }
-        apply_parent_changes(
-            &mut ov,
-            &mut total_wb,
-            &mut effects,
-            &schema,
-            changes,
-            &self.referencing_tables(),
-            (&self.branch, &self.interrupt),
-        )?;
-        check_references(&ov, &mut effects, &schema, &written)?;
-
-        drop(ov);
-        drop(base);
+        if triggers.is_some() || !writes.changes.is_empty() {
+            self.finish_with_triggers(&mut writes)?;
+        }
         let returning =
             self.dml_with_enum_order(&upd.returning[..], &schema, &[table], sources, params, ctes)?;
-        // Functions in `RETURNING` see the rows, unlike the queries in there.
-        let mut unwritten = Some((total_wb, effects));
-        if functions::any_user_call(&upd.returning)
-            && let Some((wb, effects)) = unwritten.take()
-        {
-            self.commit_or_stage(wb, effects)?;
-        }
-        let qr = self.returning(
+        let result = self.finish_writes(
+            &mut writes,
             (&targets.names, &targets.types),
             &returning,
-            &returned_rows,
-            params,
-            ctes,
+            (params, ctes),
             "UPDATE",
-            affected,
         )?;
-        if let Some((wb, effects)) = unwritten {
-            self.commit_or_stage(wb, effects)?;
-        }
-        Ok(qr)
+        self.fire_later(&triggers, events.into(), writes.fired.take());
+        Ok(result)
     }
 
     fn exec_delete(&mut self, del: &DeleteStmt, params: &[Value]) -> SqlResult<QueryResult> {
@@ -4298,10 +4207,8 @@ impl Session {
         if has_subquery(&del.returning) {
             self.hide_own_changes();
         }
-        let schema = self
-            .resolve_table_cached(del.schema.as_deref(), &del.table)?
-            .ok_or_else(|| SqlError::undefined_table(&del.table))?;
-        let targets = self.scan_targets(
+        let schema = self.write_target(del.schema.as_deref(), &del.table, TriggerEvent::Delete)?;
+        let mut targets = self.scan_targets(
             &schema,
             del.alias.as_deref(),
             (&del.using, &del.using_joins),
@@ -4311,46 +4218,33 @@ impl Session {
         )?;
         self.end_functions_on(&schema, &targets.rows)?;
 
-        let base = self.base_view()?;
-        let mut ov = OverlayView::new(&base);
-        let mut total_wb =
-            WriteBatch::new(&self.branch).with_message(format!("DELETE FROM {}", schema.name));
-        let mut affected = 0u64;
-        let mut returned_rows = Vec::new();
-
+        let events = [(TriggerEvent::Delete, Vec::new())];
+        let triggers = self.triggers_for(&schema, &events)?;
+        let rules = self.row_rules(&schema)?;
+        let branch = self.branch.clone();
+        let mut writes = Writes::new((&schema, &rules), params, &branch, "DELETE FROM");
+        writes.returned = (!del.returning.is_empty()).then(Vec::new);
+        let rows = std::mem::take(&mut targets.rows);
         // Delete all matching rows first, then follow foreign keys: rows of this table may
         // reference each other.
-        let mut deleted: Vec<ParentChange> = Vec::new();
-        let mut effects = Effects::on(&schema);
-        for (rk, mut row) in targets.rows {
-            self.interrupt.tick()?;
-            if !del.returning.is_empty() {
-                returned_rows.push(row.clone());
+        if let Some(triggers) = &triggers {
+            let rows = rows.into_iter().map(|(key, values)| (key, values, None));
+            writes.fired = triggers.needs_rows(&events).then(Vec::new);
+            self.change_rows(&mut writes, Some(triggers), &events[0], rows.collect())?;
+        } else {
+            let base = self.base_view()?;
+            let mut ov = OverlayView::new(&base);
+            for (key, values) in rows {
+                self.interrupt.tick()?;
+                writes.delete(&mut ov, key, values, &branch)?;
             }
-            row.truncate(schema.columns.len());
-            let mut step_wb = WriteBatch::new(&self.branch);
-            delete_all_indexes(&ov, &mut step_wb, &schema, &rk, &row)?;
-            step_wb.delete(rk);
-            ov.apply_batch(&step_wb);
-            copy_ops(&step_wb, &mut total_wb);
-            affected += 1;
-            deleted.push(ParentChange {
-                old: row,
-                new: None,
-            });
+            if !self.cascades_to_triggers(&writes)? {
+                self.follow_keys(&mut ov, &mut writes)?;
+            }
         }
-        apply_parent_changes(
-            &mut ov,
-            &mut total_wb,
-            &mut effects,
-            &schema,
-            deleted,
-            &self.referencing_tables(),
-            (&self.branch, &self.interrupt),
-        )?;
-
-        drop(ov);
-        drop(base);
+        if triggers.is_some() || !writes.changes.is_empty() {
+            self.finish_with_triggers(&mut writes)?;
+        }
         let returning = self.dml_with_enum_order(
             &del.returning[..],
             &schema,
@@ -4359,26 +4253,15 @@ impl Session {
             params,
             ctes,
         )?;
-        // Functions in `RETURNING` see the rows, unlike the queries in there.
-        let mut unwritten = Some((total_wb, effects));
-        if functions::any_user_call(&del.returning)
-            && let Some((wb, effects)) = unwritten.take()
-        {
-            self.commit_or_stage(wb, effects)?;
-        }
-        let qr = self.returning(
+        let result = self.finish_writes(
+            &mut writes,
             (&targets.names, &targets.types),
             &returning,
-            &returned_rows,
-            params,
-            ctes,
+            (params, ctes),
             "DELETE",
-            affected,
         )?;
-        if let Some((wb, effects)) = unwritten {
-            self.commit_or_stage(wb, effects)?;
-        }
-        Ok(qr)
+        self.fire_later(&triggers, events.into(), writes.fired.take());
+        Ok(result)
     }
 
     /// Rows to update or delete, each followed by the first matching row of `FROM` / `USING`.
@@ -4452,19 +4335,23 @@ impl Session {
         if let (BaseSource::Tx(tx), Some(before)) = (&mut base.source, &before) {
             tx.overlay = before;
         }
-        let candidates = scan_table_candidates(
-            &base,
-            schema,
-            alias,
-            // The planner only knows about conditions on this table.
-            where_clause.filter(|_| others.is_none() && !self.has_positional_ctid(schema, table)),
-            &[],
-            None,
-            params,
-            &self.branch,
-            &self.interrupt,
-            &mut false,
-        )?;
+        let candidates = match is_view(schema) {
+            true => self.view_rows(schema)?,
+            false => scan_table_candidates(
+                &base,
+                schema,
+                alias,
+                // The planner only knows about conditions on this table.
+                where_clause
+                    .filter(|_| others.is_none() && !self.has_positional_ctid(schema, table)),
+                &[],
+                None,
+                params,
+                &self.branch,
+                &self.interrupt,
+                &mut false,
+            )?,
+        };
         let mut conditions: Vec<Condition> = Vec::new();
         match where_clause {
             // Not with several tables: a compiled name is not checked for being ambiguous.
@@ -4847,6 +4734,7 @@ impl Session {
             && query.order_by.is_empty()
             && query.limit.is_none()
             && query.offset.is_none()
+            && self.transitions.borrow().is_empty()
             && let Some(qr) = self.try_fast_pk_select(query, params)?
         {
             return Ok(qr);
@@ -6653,7 +6541,7 @@ impl Session {
                         .map(|c| (Some(qual.clone()), c.name.clone()))
                         .collect();
                     let types = cte.columns.iter().map(|c| c.data_type.clone()).collect();
-                    return Ok((names, types, cte.rows.clone()));
+                    return Ok((names, types, cte.rows.to_vec()));
                 }
 
                 // Resolve which snapshot view to read (`AS OF`, active tx, pinned commit, or this branch)
@@ -7659,6 +7547,8 @@ impl Session {
                         | "pg_get_function_arguments"
                         | "pg_get_function_identity_arguments"
                         | "pg_get_function_result"
+                        | "pg_get_triggerdef"
+                        | "pg_trigger_depth"
                 ) =>
             {
                 let lname = name.to_ascii_lowercase();
@@ -7822,6 +7712,8 @@ impl Session {
                     | "pg_get_function_arguments"
                     | "pg_get_function_identity_arguments"
                     | "pg_get_function_result" => self.function_text(&lname, vals.first()),
+                    "pg_get_triggerdef" => self.trigger_text(&vals),
+                    "pg_trigger_depth" => Ok(Value::Int64(self.trigger_depth.get())),
                     "set_limit" => {
                         let [limit] = &vals[..] else {
                             return Err(crate::extensions::undefined_function(&lname, &vals));
@@ -10125,6 +10017,8 @@ fn is_session_function(name: &str) -> bool {
             | "pg_get_function_arguments"
             | "pg_get_function_identity_arguments"
             | "pg_get_function_result"
+            | "pg_get_triggerdef"
+            | "pg_trigger_depth"
     ) || is_sequence_function(name)
         || is_kvist_session_fn(name)
         || !is_builtin(name)

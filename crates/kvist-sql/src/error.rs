@@ -159,6 +159,13 @@ impl SqlError {
         .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
     }
 
+    pub fn missing_from_clause(table: &str) -> Self {
+        Self::Pg {
+            code: "42P01",
+            message: format!("missing FROM-clause entry for table \"{table}\""),
+        }
+    }
+
     /// `column` of a table that exists.
     pub fn undefined_column_of(table: &str, column: &str) -> Self {
         Self::Pg {

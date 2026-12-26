@@ -75,7 +75,7 @@ The import skips what a dump has and Kvist does not need: settings of the restor
 
 A dump that is empty or cut off is an error, so you notice when `pg_dump` fails in a pipe. So is a file with more than one database, such as one from `pg_dumpall`.
 
-It stops at the first error, with the line number. Triggers and row level security are errors too, because your data may depend on them. See the [known gaps](compatibility.md#known-gaps). Statements before the error stay, unless the file has its own `BEGIN`, so import into a new branch and reset it before you try again. Tables over 64 MiB are copied in parts, and the parts before an error stay as well.
+It stops at the first error, with the line number. Row level security is an error too, because your data may depend on it. See the [known gaps](compatibility.md#known-gaps). Statements before the error stay, unless the file has its own `BEGIN`, so import into a new branch and reset it before you try again. Tables over 64 MiB are copied in parts, and the parts before an error stay as well.
 
 With `--json`, the result is `{"branch": "main", "statements": 41, "copy_rows": 25000, "skipped": 19, "duration_ms": 310, "warnings": [...]}`. `warnings` has what was skipped, how often, and the first line.
 

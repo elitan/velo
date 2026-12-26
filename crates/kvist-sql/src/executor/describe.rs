@@ -144,6 +144,13 @@ impl<'a> Describer<'a> {
         }
     }
 
+    /// Let the statement read the transition tables of the running trigger.
+    fn add_transitions(&mut self) {
+        for (name, table) in self.session.transitions.borrow().iter() {
+            self.ctes.insert(name.clone(), table.columns.clone());
+        }
+    }
+
     pub(super) fn nested(&self) -> Self {
         Self {
             session: self.session,
@@ -962,8 +969,20 @@ impl Describer<'_> {
         }
     }
 
+    fn note_triggers(
+        &self,
+        schema: &Option<String>,
+        table: &str,
+        event: TriggerEvent,
+        set: &[(String, Expr)],
+    ) {
+        // The statement finds out itself if this fails.
+        let _ = (self.session).note_triggers(schema.as_deref(), table, event, set);
+    }
+
     fn visit_insert(&self, s: &InsertStmt) {
         let mut inner = self.nested();
+        inner.note_triggers(&s.schema, &s.table, TriggerEvent::Insert, &[]);
         inner.visit_ctes(&s.with, s.recursive, None);
         let table = inner.target(&s.schema, &s.table, s.alias.as_ref(), &[], &[]);
         let type_of = |name: &str| {
@@ -1019,6 +1038,7 @@ impl Describer<'_> {
 
     fn visit_update(&self, s: &UpdateStmt) {
         let mut inner = self.nested();
+        inner.note_triggers(&s.schema, &s.table, TriggerEvent::Update, &s.assignments);
         inner.visit_ctes(&s.with, s.recursive, None);
         inner.visit_from(&s.from, &s.from_joins, None);
         let table = inner.target(
@@ -1045,6 +1065,7 @@ impl Describer<'_> {
 
     fn visit_delete(&self, s: &DeleteStmt) {
         let mut inner = self.nested();
+        inner.note_triggers(&s.schema, &s.table, TriggerEvent::Delete, &[]);
         inner.visit_ctes(&s.with, s.recursive, None);
         inner.visit_from(&s.using, &s.using_joins, None);
         let table = inner.target(
@@ -1194,6 +1215,7 @@ impl Session {
         let params = RefCell::new(params.to_vec());
         let mut describer = Describer::new(self, None);
         describer.params = &params;
+        describer.add_transitions();
         describer.statement(stmt)
     }
 
@@ -1224,6 +1246,7 @@ impl Session {
         let mut describer = Describer::new(self, None);
         describer.check_types = check_types;
         describer.params = params;
+        describer.add_transitions();
         while let Statement::Explain { inner, .. } = stmt {
             stmt = inner;
         }
@@ -1402,6 +1425,27 @@ impl Session {
             });
         }
         Ok(ty)
+    }
+
+    /// Check the `WHEN` of a trigger, which has the columns of `old` and `new`.
+    pub(super) fn check_trigger_condition(
+        &self,
+        condition: &Expr,
+        relation: &Relation,
+    ) -> SqlResult<()> {
+        if has_real_subquery(condition) {
+            return Err(SqlError::feature_not_supported(
+                "cannot use subquery in trigger WHEN condition",
+            ));
+        }
+        reject_calls(condition, "trigger WHEN conditions")?;
+        self.check_functions(condition)?;
+        let describer = Describer::new(self, None);
+        let subquery = |q: &Query, env: &TypeEnv<'_>| describer.query_types_in(q, env);
+        let env = describer.env(relation, None, &subquery);
+        describer.visit(condition, &env);
+        describer.problems.take().first.map_or(Ok(()), Err)?;
+        resolve_condition(&mut condition.clone(), &env, "WHEN")
     }
 
     /// Call `f` with the types of the columns `names`.

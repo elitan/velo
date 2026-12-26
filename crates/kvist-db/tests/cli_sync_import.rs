@@ -234,6 +234,47 @@ fn sync_changes_nothing_when_it_cannot_finish() {
 
 const DUMP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pg_dump.sql");
 
+/// The end of a dump, where the triggers are.
+const TRIGGER_DUMP: &str = "SELECT pg_catalog.set_config('search_path', '', false);
+
+CREATE FUNCTION public.touch() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+  NEW.touched := true;
+  RETURN NEW;
+END $$;
+
+CREATE TABLE public.t (
+    id integer NOT NULL,
+    touched boolean
+);
+
+COPY public.t (id, touched) FROM stdin;
+1\t\\N
+\\.
+
+ALTER TABLE ONLY public.t
+    ADD CONSTRAINT t_pkey PRIMARY KEY (id);
+
+CREATE TRIGGER touch BEFORE UPDATE ON public.t FOR EACH ROW WHEN ((old.id > 0)) EXECUTE FUNCTION public.touch();
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imports_triggers() {
+    let project = Project::new("import-triggers");
+    let repo = project.repo();
+    let dump = repo.join("dump.sql");
+    std::fs::write(&dump, TRIGGER_DUMP).unwrap();
+    let dump = dump.to_str().unwrap();
+    succeeded(&project.run(&repo, &["import", dump, "--branch", "main"]));
+    let url = project.server.branch(&["url", "main"]);
+    let sql = "SELECT touched::text FROM t";
+    assert_eq!(rows(&url, sql).await, ["NULL"]);
+    let sql = "UPDATE t SET id = 2 RETURNING touched::text";
+    assert_eq!(rows(&url, sql).await, ["true"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn imports_a_real_dump() {
     let project = Project::new("import");

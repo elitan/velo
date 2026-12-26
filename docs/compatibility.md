@@ -47,7 +47,7 @@ CI runs these against a real `kvistdb`:
 **Statements**
 
 - `CREATE EXTENSION` only knows what is built in: `vector`, `pg_trgm`, `pgcrypto`, `rum`, `uuid-ossp`, `postgis` and `plpgsql`. Others are an error. [What each of them has](sql.md#extensions). [`kvistdb import`](branching.md#import-a-dump-from-postgresql-or-neon) runs it, and skips the extensions that Kvist does not have.
-- `CREATE TRIGGER`, `CREATE PROCEDURE`, `CREATE AGGREGATE`, `CREATE DOMAIN`, `CREATE TABLE ... AS`, `SELECT ... INTO`, temporary tables, materialized views, partitions, `MERGE`, `DO`, and roles or policies in SQL are missing.
+- `CREATE PROCEDURE`, `CREATE AGGREGATE`, `CREATE DOMAIN`, `CREATE TABLE ... AS`, `SELECT ... INTO`, temporary tables, materialized views, partitions, `MERGE`, `DO`, and roles or policies in SQL are missing.
 - `GRANT` and `REVOKE` are accepted but do nothing. Every connection to a branch can do everything on it.
 - `PREPARE`, `EXECUTE` and `DECLARE CURSOR` are missing in SQL. Prepared statements and cursors of drivers work, as they use the protocol.
 - `NATURAL JOIN`, `ROLLUP`, `CUBE`, `GROUPING SETS`, `SIMILAR TO` and `TABLESAMPLE` are missing.
@@ -65,6 +65,12 @@ CI runs these against a real `kvistdb`:
 
 - The binary format, `COPY ... FROM ... WHERE` and `ON_ERROR ignore` are missing.
 - Files and programs on the server can't be used, only `STDIN` and `STDOUT`.
+
+**Triggers**
+
+- [Triggers](sql.md#triggers) can't be constraint triggers, event triggers or disabled with `ALTER TABLE`.
+- Views are read-only without an `INSTEAD OF` trigger, also simple ones that PostgreSQL can update.
+- `COPY ... FROM` fires `FOR EACH STATEMENT` triggers once for each part of the data, not once for all of it. A foreign key fires those of the other table once for all rows, not once for each parent row.
 
 **Functions**
 

@@ -403,7 +403,6 @@ async fn known_gaps_are_still_gaps() {
         .unwrap();
     for sql in [
         "CREATE EXTENSION hstore",
-        "CREATE TRIGGER a BEFORE INSERT ON t EXECUTE FUNCTION f()",
         "CREATE DOMAIN d AS INT",
         "CREATE TABLE c AS SELECT * FROM t",
         "CREATE TEMP TABLE c (id INT)",

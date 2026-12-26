@@ -125,6 +125,13 @@ impl Budget {
         self.0.steps.load(Ordering::Relaxed)
     }
 
+    /// Allow all steps again, unless a function is running.
+    pub fn restart_if_idle(&self) {
+        if self.0.depth.load(Ordering::Relaxed) == 0 {
+            self.0.steps.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Whether there are no steps left. No function with this budget can go on.
     pub fn is_used_up(&self) -> bool {
         self.steps() > self.0.limits.max_steps
