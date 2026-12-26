@@ -4,6 +4,7 @@
 
 pub mod ast;
 pub mod catalog;
+mod catalog_lookup;
 mod commit;
 pub mod compiled;
 pub mod copy;

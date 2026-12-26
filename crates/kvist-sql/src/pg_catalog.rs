@@ -165,46 +165,6 @@ pub fn format_pk_index_def(t: &TableSchema) -> String {
     )
 }
 
-/// Look up `pg_get_indexdef(index_oid [, colno])` across all tables in the active database.
-pub fn lookup_indexdef<V: KvView + ?Sized>(
-    view: &V,
-    index_oid: i64,
-    colno: Option<usize>,
-) -> SqlResult<Option<String>> {
-    let tables = list_tables(view)?;
-    for t in &tables {
-        if !t.primary_key.is_empty() && pk_index_oid(t.id) == index_oid {
-            if let Some(pos) = colno {
-                return Ok(t
-                    .primary_key
-                    .get(pos.saturating_sub(1))
-                    .and_then(|&ci| t.columns.get(ci))
-                    .map(|c| c.name.clone()));
-            }
-            return Ok(Some(format_pk_index_def(t)));
-        }
-        for idx in &t.indexes {
-            if sec_index_oid(t.id, idx.id) == index_oid {
-                if let Some(pos) = colno {
-                    let item = if !idx.expressions.is_empty() {
-                        idx.expressions
-                            .get(pos.saturating_sub(1))
-                            .map(format_expr_sql)
-                    } else {
-                        idx.columns
-                            .get(pos.saturating_sub(1))
-                            .and_then(|&ci| t.columns.get(ci))
-                            .map(|c| c.name.clone())
-                    };
-                    return Ok(item);
-                }
-                return Ok(Some(format_index_def(t, idx)));
-            }
-        }
-    }
-    Ok(None)
-}
-
 /// Enumerate all constraints in deterministic OID order (shared by `pg_constraint` and `pg_get_constraintdef`).
 pub struct ResolvedConstraint {
     pub oid: i64,
@@ -373,17 +333,6 @@ pub fn resolve_all_constraints<V: KvView + ?Sized>(view: &V) -> SqlResult<Vec<Re
     }
 
     Ok(out)
-}
-
-pub fn lookup_constraintdef<V: KvView + ?Sized>(
-    view: &V,
-    con_oid: i64,
-) -> SqlResult<Option<String>> {
-    let all = resolve_all_constraints(view)?;
-    Ok(all
-        .into_iter()
-        .find(|c| c.oid == con_oid)
-        .map(|c| c.definition))
 }
 
 /// What `pg_get_expr` gives for the default or the generation expression of a column.
