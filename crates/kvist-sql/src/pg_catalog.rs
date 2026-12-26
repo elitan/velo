@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use kvist_store::{SequenceState, next_prefix};
 
-use crate::ast::{ColumnDef, Expr, ForeignKeyAction, Identity};
+use crate::ast::{ColumnDef, Expr, ForeignKeyAction, Identity, IndexMethod};
 use crate::catalog::{
     ColumnInfo, EnumSchema, KvView, SequenceSchema, TableSchema, ViewSchema, collect_column_names,
     encode_numeric_typmod, format_expr_sql, is_trigram_class, list_databases, list_enums,
@@ -18,6 +18,7 @@ use crate::error::SqlResult;
 use crate::eval::{has_outer_parens, pg_quote_ident};
 use crate::executor::for_each_sequence_name;
 use crate::extensions::{self, list_extensions};
+use crate::geo::SpatialKind;
 use crate::types::{DataType, Value};
 
 /// Case-insensitive lookup key of a table.
@@ -92,9 +93,12 @@ pub fn enum_array_type_oid(idx: usize) -> i64 {
 pub(crate) const VECTOR_OID: i64 = 14_130;
 pub(crate) const VECTOR_ARRAY_OID: i64 = 14_131;
 
+const GEOMETRY_OID: i64 = 499_000;
+const GEOGRAPHY_OID: i64 = 499_002;
+
 /// The built-in types: OID, name, length, category, element type and array type. The array types
 /// follow from these.
-const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 30] = [
+const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 32] = [
     (16, "bool", 1, "B", 0, 1000),
     (17, "bytea", -1, "U", 0, 1001),
     (18, "char", 1, "S", 0, 1002),
@@ -125,6 +129,8 @@ const BASE_TYPES: [(i64, &str, i64, &str, i64, i64); 30] = [
     (3615, "tsquery", -1, "U", 0, 3645),
     (3802, "jsonb", -1, "U", 0, 3807),
     (4089, "regnamespace", 4, "N", 0, 4090),
+    (GEOMETRY_OID, "geometry", -1, "U", 0, 499_001),
+    (GEOGRAPHY_OID, "geography", -1, "U", 0, 499_003),
 ];
 
 /// The position of the enum that a column has as its type. A name without a schema is in `public`.
@@ -156,6 +162,7 @@ fn column_type(c: &ColumnDef, enums: &[EnumSchema]) -> (i64, i64) {
             let typmod = encode_numeric_typmod(c.numeric_precision, c.numeric_scale);
             (c.data_type.pg_oid().into(), typmod.into())
         }
+        (DataType::Spatial(kind), _) => (c.data_type.pg_oid().into(), kind.typmod().into()),
         _ => (c.data_type.pg_oid().into(), -1),
     }
 }
@@ -235,6 +242,14 @@ fn fk_action_sql(act: ForeignKeyAction) -> Option<&'static str> {
     }
 }
 
+/// The schema of a built-in type. That of PostGIS types is where most databases have them.
+fn type_schema(t: &DataType) -> &'static str {
+    match t.spatial() {
+        Some(_) => "public",
+        None => "pg_catalog",
+    }
+}
+
 /// Operator classes that an index has without naming them.
 fn is_default_class(class: &str) -> bool {
     matches!(
@@ -248,10 +263,12 @@ const GIST_OID: i64 = 783;
 const RUM_OID: i64 = 14_110;
 
 /// `pg_opclass` entries of the extensions: OID, method, name, input type, is it the default.
-const EXTENSION_CLASSES: [(i64, i64, &str, i64, bool); 3] = [
+const EXTENSION_CLASSES: [(i64, i64, &str, i64, bool); 5] = [
     (14_120, GIN_OID, "gin_trgm_ops", 25, false),
     (14_121, GIST_OID, "gist_trgm_ops", 25, false),
     (14_122, RUM_OID, "rum_tsvector_ops", 3614, true),
+    (14_123, GIST_OID, "gist_geometry_ops_2d", GEOMETRY_OID, true),
+    (14_124, GIST_OID, "gist_geography_ops", GEOGRAPHY_OID, true),
 ];
 
 /// `pg_am.oid` for an index.
@@ -265,7 +282,21 @@ fn access_method_oid(idx: &crate::catalog::IndexSchema) -> i64 {
 }
 
 /// The operator class from an extension for the column or expression at `position`.
-fn extension_class_oid(idx: &crate::catalog::IndexSchema, position: usize) -> Option<i64> {
+fn extension_class_oid(
+    t: &TableSchema,
+    idx: &crate::catalog::IndexSchema,
+    position: usize,
+) -> Option<i64> {
+    if idx.method == IndexMethod::Gist {
+        let ty = match (idx.expressions.get(position), idx.columns.get(position)) {
+            (Some(Expr::Cast { data_type, .. }), _) => Some(data_type),
+            (_, Some(&c)) => Some(&t.columns[c].data_type),
+            _ => None,
+        };
+        let is_geography =
+            (ty.and_then(DataType::spatial)).is_some_and(|t| t.kind == SpatialKind::Geography);
+        return Some(if is_geography { 14_124 } else { 14_123 });
+    }
     let class = match idx.operator_classes.get(position).map(String::as_str) {
         None | Some("") if idx.method_name() == "rum" => "rum_tsvector_ops",
         class => class?,
@@ -346,7 +377,7 @@ impl TableIndex<'_> {
     fn catalog_row(&self) -> Vec<Value> {
         let (t, key) = (self.table, self.key());
         let class = |(i, c): (usize, &Option<usize>)| {
-            let special = self.index.and_then(|idx| extension_class_oid(idx, i));
+            let special = self.index.and_then(|idx| extension_class_oid(t, idx, i));
             let data_type = c.map_or(&DataType::Text, |c| &t.columns[c].data_type);
             Value::Int64(special.unwrap_or_else(|| default_btree_opclass_oid(data_type)))
         };
@@ -973,6 +1004,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             (1043, _) => ("character varying".to_string(), "varchar".to_string()),
                             (1015, _) => ("ARRAY".into(), "_varchar".into()),
                             (_, DataType::Array(_)) => ("ARRAY".into(), c.data_type.pg_name()),
+                            (_, ty @ DataType::Spatial(_)) => ("USER-DEFINED".into(), ty.pg_name()),
                             (_, ty) => (ty.pg_display_name(), ty.pg_name()),
                         };
                         let (info_data_type, udt_schema, udt_name) = match matched_enum {
@@ -982,7 +1014,7 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                             Some(e) => ("USER-DEFINED".into(), e.schema.clone(), e.name.clone()),
                             None => {
                                 let (data_type, udt_name) = built_in();
-                                (data_type, "pg_catalog".into(), udt_name)
+                                (data_type, type_schema(&c.data_type).into(), udt_name)
                             }
                         };
                         rows.push(vec![
@@ -1769,7 +1801,8 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         collation: if category == "S" { 100 } else { 0 },
                         ..TypeRow::new(oid, name)
                     };
-                    add(11, Some(format!("_{name}")), ty);
+                    let schema = type_schema(&DataType::from_pg_oid(oid as i32));
+                    add(schema_oid(view, schema), Some(format!("_{name}")), ty);
                 }
                 let extensions = list_extensions(view)?;
                 let vector = extensions.iter().find(|e| e.name == "vector");
@@ -2294,8 +2327,13 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                     })
                     .collect();
                 for (oid, method, name, intype, is_default) in EXTENSION_CLASSES {
-                    let extension = if method == RUM_OID { "rum" } else { "pg_trgm" };
-                    let Some(schema) = extension_schema(view, &tables, extension)? else {
+                    let schema = if DataType::from_pg_oid(intype as i32).spatial().is_some() {
+                        Some("public".into())
+                    } else {
+                        let extension = if method == RUM_OID { "rum" } else { "pg_trgm" };
+                        extension_schema(view, &tables, extension)?
+                    };
+                    let Some(schema) = schema else {
                         continue;
                     };
                     rows.push(vec![
@@ -2434,19 +2472,25 @@ pub fn resolve_virtual_table<V: KvView + ?Sized, R: KvView + ?Sized>(
                         ]);
                     }
                 }
-                // The only type that an extension has in `pg_type`.
-                if let Some(vector) = extensions::find("vector")
-                    && list_extensions(view)?.iter().any(|e| e.name == vector.name)
-                {
-                    rows.push(vec![
-                        Value::Int64(1247),
-                        Value::Int64(VECTOR_OID),
-                        Value::Int64(0),
-                        Value::Int64(3079),
-                        Value::Int64(vector.oid),
-                        Value::Int64(0),
-                        Value::Text("e".into()),
-                    ]);
+                // The types of extensions.
+                let installed = list_extensions(view)?;
+                for (extension, oid) in [
+                    ("vector", VECTOR_OID),
+                    ("postgis", GEOMETRY_OID),
+                    ("postgis", GEOGRAPHY_OID),
+                ] {
+                    let is_installed = installed.iter().any(|e| e.name == extension);
+                    if let Some(owner) = extensions::find(extension).filter(|_| is_installed) {
+                        rows.push(vec![
+                            Value::Int64(1247),
+                            Value::Int64(oid),
+                            Value::Int64(0),
+                            Value::Int64(3079),
+                            Value::Int64(owner.oid),
+                            Value::Int64(0),
+                            Value::Text("e".into()),
+                        ]);
+                    }
                 }
                 return Ok(Some(VirtualTable {
                     columns: vec![

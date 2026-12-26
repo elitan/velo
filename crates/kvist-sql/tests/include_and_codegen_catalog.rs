@@ -607,3 +607,32 @@ fn functions_in_from_see_the_tables_before_them() {
         );
     }
 }
+
+#[test]
+fn spatial_columns_are_types_of_postgis() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE EXTENSION postgis;
+         CREATE TABLE places (id INT, at GEOMETRY(Point, 4326), area GEOGRAPHY[]);
+         CREATE INDEX places_at ON places USING gist (at) INCLUDE (id);
+         CREATE VIEW v AS SELECT at FROM places",
+    );
+    assert_eq!(
+        q(
+            &mut s,
+            "SELECT c.relname, a.attname, n.nspname, t.typname, format_type(t.oid, a.atttypmod), e.extname
+             FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_type t ON t.oid = a.atttypid
+             JOIN pg_namespace n ON n.oid = t.typnamespace
+             LEFT JOIN pg_depend d ON d.objid = t.oid AND d.deptype = 'e'
+             LEFT JOIN pg_extension e ON e.oid = d.refobjid
+             WHERE a.attname <> 'id' ORDER BY c.relname, a.attnum"
+        ),
+        "places|at|public|geometry|geometry(Point,4326)|postgis;places|area|public|_geography|geography[]|NULL;\
+         v|at|public|geometry|geometry(Point,4326)|postgis"
+    );
+    assert_eq!(
+        q(&mut s, "SELECT pg_get_indexdef('places_at'::regclass)"),
+        "CREATE INDEX places_at ON public.places USING gist (at) INCLUDE (id)"
+    );
+}

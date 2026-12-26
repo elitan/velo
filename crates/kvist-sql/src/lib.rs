@@ -13,6 +13,7 @@ mod ctid;
 mod datetime;
 mod deparse;
 pub mod diff;
+mod encoding;
 pub mod error;
 pub mod eval;
 pub mod executor;

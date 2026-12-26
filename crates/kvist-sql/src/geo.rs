@@ -9,19 +9,25 @@
 //!   globe. PostGIS sometimes takes the larger one if the ring goes more than half way around.
 //!
 //! Predicates expect valid geometries, as in PostGIS. They never panic for others, but the result
-//! may not mean much. No SQL type or function uses this module yet.
+//! may not mean much.
 
+pub mod functions;
 mod geodesic;
 mod geography;
 mod geojson;
 mod planar;
 mod predicates;
+mod value;
 mod wkb;
 mod wkt;
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{SqlError, SqlResult};
+
+pub use value::SpatialValue;
 
 /// The SRID of WGS 84 longitudes and latitudes, which is the default for geography.
 pub const WGS84_SRID: i32 = 4326;
@@ -36,6 +42,11 @@ const MAX_DEPTH: usize = 199;
 /// The digits after the decimal point in WKT and in GeoJSON.
 const WKT_DIGITS: usize = 15;
 const GEOJSON_DIGITS: usize = 9;
+/// The same for the cast to JSON.
+const JSON_CAST_DIGITS: usize = 15;
+
+/// Geographies that are this many meters apart touch each other.
+const GEOGRAPHY_TOLERANCE: f64 = 0.00001;
 
 /// For geography, `x` is the longitude and `y` is the latitude.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -186,7 +197,7 @@ pub enum Endian {
 }
 
 /// Its number is the type in WKB.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GeometryType {
     Point = 1,
     LineString = 2,
@@ -226,19 +237,21 @@ impl GeometryType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SpatialKind {
     Geometry,
     Geography,
 }
 
 /// A type with its modifiers, like `geometry(MultiPolygon, 4326)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GeometryTypeConstraint {
     pub kind: SpatialKind,
     /// `None` accepts all types.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geometry_type: Option<GeometryType>,
     /// 0 accepts all SRIDs, which for geography means that there are no modifiers.
+    #[serde(default)]
     pub srid: i32,
 }
 
@@ -327,10 +340,7 @@ impl GeometryTypeConstraint {
 /// As `format_type` shows it.
 impl fmt::Display for GeometryTypeConstraint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self.kind {
-            SpatialKind::Geometry => "geometry",
-            SpatialKind::Geography => "geography",
-        })?;
+        f.write_str(self.kind.name())?;
         let name = self.geometry_type.map_or("Geometry", GeometryType::name);
         match (self.geometry_type, self.srid) {
             (None, 0) => Ok(()),
@@ -527,6 +537,35 @@ pub fn st_distance_geography(a: &EwkbGeometry, b: &EwkbGeometry) -> SqlResult<Op
 pub fn st_dwithin_geography(a: &EwkbGeometry, b: &EwkbGeometry, meters: f64) -> SqlResult<bool> {
     check_same_srid("geography_dwithin", a, b)?;
     Ok(geography::distance(a, b)?.is_some_and(|d| d <= meters))
+}
+
+/// `ST_Intersects` of geographies. PostGIS allows for the same rounding.
+pub fn st_intersects_geography(a: &EwkbGeometry, b: &EwkbGeometry) -> SqlResult<bool> {
+    st_dwithin_geography(a, b, GEOGRAPHY_TOLERANCE)
+}
+
+/// `ST_Covers` of geographies, where `b` can only have points.
+pub fn st_covers_geography(a: &EwkbGeometry, b: &EwkbGeometry) -> SqlResult<bool> {
+    if a.geom.is_empty() || b.geom.is_empty() {
+        return Ok(false);
+    }
+    let points: Vec<Coord> = match &b.geom {
+        Geometry::Point(p) => p.iter().copied().collect(),
+        Geometry::MultiPoint(ps) => ps.iter().flatten().copied().collect(),
+        _ => {
+            return Err(SqlError::feature_not_supported(format!(
+                "whether a geography covers a {}; cast both to geometry",
+                b.geom.geometry_type().name()
+            )));
+        }
+    };
+    for p in points {
+        let p = EwkbGeometry::new(b.srid, Geometry::Point(Some(p)));
+        if !st_intersects_geography(a, &p)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Unlike other functions, those of PostGIS do not accept an unknown SRID next to a known one.

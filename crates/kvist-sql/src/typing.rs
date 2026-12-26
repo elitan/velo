@@ -10,6 +10,7 @@ use crate::ast::{BinaryOp, Expr, Query, UnaryOp};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::OuterRow;
 use crate::executor::{for_each_child, for_each_child_mut};
+use crate::geo::{self, SpatialKind};
 use crate::tsearch::functions::{operator_type, result_type};
 use crate::types::{DataType, Value};
 
@@ -117,6 +118,13 @@ pub(crate) fn common_type(a: &T, b: &T) -> Option<T> {
     if let (T::Array(a), T::Array(b)) = (a, b) {
         return Some(T::Array(Box::new(common_type(a, b)?)));
     }
+    if let (T::Spatial(a), T::Spatial(b)) = (a, b) {
+        // A geometry becomes a geography without a cast, but not the other way around.
+        return Some(match (a.kind, b.kind) {
+            (SpatialKind::Geometry, SpatialKind::Geometry) => T::GEOMETRY,
+            _ => T::GEOGRAPHY,
+        });
+    }
     let rank = |t: &T| match t {
         T::Int2 => 1,
         T::Int4 => 2,
@@ -142,6 +150,7 @@ pub(crate) fn common_type(a: &T, b: &T) -> Option<T> {
 /// Is there a comparison of these types?
 pub(crate) fn comparable(a: &T, b: &T) -> bool {
     match (a, b) {
+        (T::Spatial(a), T::Spatial(b)) => a.kind == b.kind,
         (T::Array(a), T::Array(b)) => comparable(a, b),
         (T::Vector(_) | T::Array(_) | T::Text, T::Vector(_))
         | (T::Vector(_), T::Array(_) | T::Text) => true,
@@ -159,6 +168,10 @@ pub(crate) fn is_assignable(from: &T, to: &T) -> bool {
     match (from, to) {
         (_, T::Text) | (T::Text | T::Array(_), T::Vector(_)) => true,
         (T::Vector(_), T::Vector(_) | T::Array(_)) => true,
+        (T::Spatial(from), T::Spatial(to)) => {
+            from.kind == to.kind || to.kind == SpatialKind::Geography
+        }
+        (T::Spatial(_), T::Bytea) | (T::Bytea, T::Spatial(_)) => true,
         (T::Array(from), T::Array(to)) => is_assignable(from, to),
         _ => common_type(from, to).is_some(),
     }
@@ -168,6 +181,8 @@ pub(crate) fn is_assignable(from: &T, to: &T) -> bool {
 fn is_castable(from: &T, to: &T) -> bool {
     match (from, to) {
         (T::Text, _) | (T::Int4, T::Bool) | (T::Bool, T::Int4) => true,
+        (T::Spatial(_), T::Spatial(_)) => true,
+        (T::Spatial(from), T::Jsonb) => from.kind == SpatialKind::Geometry,
         (T::Jsonb, to) => is_number(to) || matches!(to, T::Bool | T::Jsonb | T::Text),
         (T::Array(from), T::Array(to)) => is_castable(from, to),
         _ => is_assignable(from, to),
@@ -177,13 +192,22 @@ fn is_castable(from: &T, to: &T) -> bool {
 /// The common type of all that is known, and whether two of the types do not fit together.
 fn unify<'a>(types: impl Iterator<Item = &'a Option<T>>) -> Result<Option<T>, (T, T)> {
     let mut acc: Option<T> = None;
-    for t in types.flatten() {
+    let mut has_unknown = false;
+    for t in types {
+        let Some(t) = t else {
+            has_unknown = true;
+            continue;
+        };
         acc = Some(match acc {
             None => t.clone(),
             Some(prev) => common_type(&prev, t).ok_or_else(|| (prev, t.clone()))?,
         });
     }
-    Ok(acc)
+    // The modifiers of a column say nothing about a literal next to it.
+    Ok(match has_unknown {
+        true => acc.map(|t| t.without_spatial_modifiers()),
+        false => acc,
+    })
 }
 
 /// Like `unify`, but an error for the user.
@@ -475,7 +499,12 @@ fn function(name: &str, args: &[Option<T>]) -> Option<T> {
         | "obj_description"
         | "col_description"
         | "quote_ident" => T::Text,
-        _ => return result_type(name).or_else(|| crate::extensions::result_type(name)),
+        _ => {
+            return result_type(name)
+                .or_else(|| crate::extensions::result_type(name))
+                .or_else(|| geo::functions::result_type(name, args))
+                .or_else(|| crate::encoding::result_type(name));
+        }
     })
 }
 
@@ -691,7 +720,12 @@ pub(crate) fn infer_params(expr: &Expr, env: &TypeEnv<'_>) {
                 "set_limit" => args
                     .iter()
                     .for_each(|e| expect_type(e, Some(T::Float4), env)),
-                _ => {}
+                "encode" => (args.iter().take(1)).for_each(|e| expect_type(e, Some(T::Bytea), env)),
+                name => {
+                    for (i, e) in args.iter().enumerate() {
+                        expect_type(e, geo::functions::parameter_type(name, i), env);
+                    }
+                }
             }
         }
         _ => {}
@@ -739,6 +773,8 @@ fn takes_left(op: BinaryOp, l: &T) -> bool {
 fn is_operator(op: BinaryOp, l: &T, r: &T) -> bool {
     use BinaryOp::*;
     match op {
+        // PostGIS has a `<->`, but there is none here.
+        VecL2 | VecCosine | VecIp if l.spatial().or(r.spatial()).is_some() => false,
         // `text` has its own `<->`, but only with another text.
         VecL2 => match (l, r) {
             (T::Text, t) | (t, T::Text) => {
@@ -827,7 +863,7 @@ fn literal_to(expr: &mut Expr, to: &Option<T>) -> SqlResult<()> {
     if let (Expr::Literal(v @ Value::Text(_)), Some(to)) = (&*expr, to)
         && *to != T::Text
     {
-        *expr = Expr::Literal(v.cast_to(to)?);
+        *expr = Expr::Literal(v.cast_to(&to.without_spatial_modifiers())?);
     }
     Ok(())
 }
@@ -1058,6 +1094,12 @@ fn resolve_node(expr: &mut Expr, kids: &[Option<T>], env: &TypeEnv<'_>) -> SqlRe
             {
                 *expr = Expr::Literal(Value::Text(t.pg_display_name()));
                 return Ok(Some(T::Text));
+            }
+            if lname == "encode" && kids.first() == Some(&Some(T::Text)) {
+                return Err(SqlError::Pg {
+                    code: "42883",
+                    message: "function encode(text, text) does not exist".into(),
+                });
             }
             if matches!(lname.as_str(), "coalesce" | "greatest" | "least") {
                 let what = lname.to_ascii_uppercase();

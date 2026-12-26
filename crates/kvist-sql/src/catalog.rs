@@ -9,6 +9,7 @@ use crate::deparse::{format_call, format_query_expr, relation_name};
 use crate::error::{SqlError, SqlResult};
 use crate::eval::pg_quote_ident;
 use crate::executor::{enum_call_argument, for_each_child};
+use crate::geo::GeometryTypeConstraint;
 use crate::multimodal::VectorMetric;
 use crate::pg_catalog::{VECTOR_ARRAY_OID, VECTOR_OID, enum_array_type_oid, enum_type_oid};
 use crate::types::{
@@ -138,6 +139,7 @@ impl IndexSchema {
             (None, IndexMethod::Gin) => "gin",
             (None, IndexMethod::Bm25) => "bm25",
             (None, IndexMethod::Hnsw) => "hnsw",
+            (None, IndexMethod::Gist) => "gist",
         }
     }
 
@@ -1891,7 +1893,7 @@ pub fn format_expr_sql(expr: &Expr) -> String {
             Value::Numeric(n) => n.to_pg_text(),
             Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
             Value::Interval(iv) => format!("'{}'::interval", iv.to_pg_text()),
-            Value::TsVector(_) | Value::TsQuery(_) => format!(
+            Value::TsVector(_) | Value::TsQuery(_) | Value::Spatial(_) => format!(
                 "'{}'::{}",
                 v.to_pg_text().replace('\'', "''"),
                 v.data_type().pg_name()
@@ -1973,6 +1975,10 @@ pub fn format_expr_sql(expr: &Expr) -> String {
                 (DataType::Numeric, Some(p), Some(s)) => format!("numeric({p},{s})"),
                 (DataType::Numeric, Some(p), None) => format!("numeric({p})"),
                 (DataType::Text, Some(n), _) => format!("character varying({n})"),
+                (DataType::Spatial(t), ..) => t.to_string(),
+                (DataType::Array(item), ..) if let DataType::Spatial(t) = &**item => {
+                    format!("{t}[]")
+                }
                 _ => data_type.pg_display_name(),
             };
             match &**expr {
@@ -2158,7 +2164,13 @@ pub fn format_pg_type(type_oid: i32, typmod: i32, enums: &[EnumSchema]) -> Strin
         2951 => "uuid[]".into(),
         3802 => "jsonb".into(),
         3807 => "jsonb[]".into(),
-        _ => DataType::from_pg_oid(type_oid).pg_display_name(),
+        _ => match DataType::from_pg_oid(type_oid) {
+            DataType::Spatial(t) => GeometryTypeConstraint::from_typmod(t.kind, typmod).to_string(),
+            DataType::Array(item) if let DataType::Spatial(t) = *item => {
+                format!("{}[]", GeometryTypeConstraint::from_typmod(t.kind, typmod))
+            }
+            t => t.pg_display_name(),
+        },
     }
 }
 
