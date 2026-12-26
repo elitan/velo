@@ -160,7 +160,7 @@ pub(crate) struct ChildRef {
 }
 
 impl ChildRef {
-    fn matches(&self, row: &[Value]) -> bool {
+    pub(crate) fn matches(&self, row: &[Value]) -> bool {
         let vals: Vec<Value> = (self.columns.iter())
             .map(|&c| row.get(c).cloned().unwrap_or(Value::Null))
             .collect();

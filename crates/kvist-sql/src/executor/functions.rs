@@ -10,6 +10,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 
 use super::ddl::undefined_object;
 use super::describe::Relation as Columns;
+use super::select::item_name;
 use super::*;
 use crate::builtins::is_builtin;
 use crate::eval::pg_quote_ident;
@@ -22,6 +23,9 @@ use crate::plpgsql::{
 };
 use crate::typing::UserFunctions;
 
+/// How many messages are kept for the client.
+const MAX_NOTICES: usize = 10_000;
+
 /// How much stack a statement may use before it can't call another function. Threads have 2 MB.
 const MAX_STACK: usize = 1_200_000;
 
@@ -30,6 +34,8 @@ pub(super) struct UserFunction {
     compiled: OnceLock<Function>,
     /// Judging by its words, it may change something. If that is wrong, the statement runs again.
     may_write: bool,
+    /// Names of functions that it may call, which are not built in.
+    calls: Vec<String>,
 }
 
 /// All functions of a database.
@@ -171,10 +177,21 @@ impl UserFunction {
                         | "notify"
                 )
             });
+        let mut calls: Vec<String> = Vec::new();
+        for (i, _) in body.match_indices('(') {
+            let before = body[..i].trim_end();
+            let is_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '"');
+            let name = &before[before.trim_end_matches(is_name).len()..];
+            let name = name.replace('"', "");
+            if !name.is_empty() && !is_builtin(&name) && !calls.contains(&name) {
+                calls.push(name);
+            }
+        }
         Self {
             schema,
             compiled: OnceLock::new(),
             may_write,
+            calls,
         }
     }
 
@@ -479,6 +496,11 @@ impl Session {
             }
             other => return Err(undefined_object("42704", "language", other)),
         }
+        if is_builtin(name) {
+            // A call would always mean the other one.
+            let message = format!("a function with the name \"{name}\", which is built in");
+            return Err(SqlError::feature_not_supported(message).with_hint("Use another name."));
+        }
         let mut effects = Effects::default();
         let schema = self.schema_for_new(create.schema.as_deref(), &mut effects)?;
         let mut args = create.args.clone();
@@ -710,6 +732,10 @@ impl Session {
 }
 
 /// Whether `expr` calls a function that is not built in.
+pub(super) fn any_user_call(items: &[SelectItem]) -> bool {
+    (items.iter()).any(|i| matches!(i, SelectItem::Expr { expr, .. } if has_user_call(expr)))
+}
+
 pub(super) fn has_user_call(expr: &Expr) -> bool {
     let mut found = matches!(expr, Expr::Function { name, .. } if !is_builtin(name));
     for_each_child(expr, &mut |e| found = found || has_user_call(e));
@@ -959,10 +985,32 @@ impl Session {
     ) -> SqlResult<()> {
         let found = self.find_function(name, &given(args, types))?;
         // Without a transaction, there is a record of what a live query has read.
-        if found.function.may_write && !self.is_tracking_reads() {
+        if self.tx.is_none()
+            && !self.is_tracking_reads()
+            && self.may_write(&found.function, &mut Vec::new())?
+        {
             self.function_may_write.set(true);
         }
         Ok(())
+    }
+
+    /// Whether the function, or one that it calls, may write.
+    fn may_write(&self, function: &UserFunction, seen: &mut Vec<u32>) -> SqlResult<bool> {
+        if function.may_write {
+            return Ok(true);
+        }
+        if seen.contains(&function.schema.id) {
+            return Ok(false);
+        }
+        seen.push(function.schema.id);
+        for name in &function.calls {
+            for called in self.functions_named(name)? {
+                if self.may_write(&called, seen)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// The same for all calls in an expression.
@@ -1267,9 +1315,26 @@ fn call(target: Target<'_>, function: &UserFunction, values: Vec<Value>) -> SqlR
     let session = target.session();
     session.check_stack()?;
     let budget = session.budget();
-    let mut host = Host::start(target, &function.schema.options.settings)?;
-    let result = body.call(&mut host, values, &budget);
-    host.finish(result)
+    let is_volatile = function.schema.options.volatility == Volatility::Volatile;
+    // It sees what the running statement has written so far. Others see what the statement sees.
+    let before = match (&target, is_volatile) {
+        (Target::Shared(session), true) => session.statement.borrow_mut().before.take(),
+        _ => None,
+    };
+    let shared = match (&target, &before) {
+        (Target::Shared(session), Some(_)) => Some(*session),
+        _ => None,
+    };
+    let result = (|| {
+        let mut host = Host::start(target, &function.schema.options.settings)?;
+        host.may_write = is_volatile;
+        let result = body.call(&mut host, values, &budget);
+        host.finish(result)
+    })();
+    if let Some(session) = shared {
+        session.statement.borrow_mut().before = before;
+    }
+    result
 }
 
 impl Returned {
@@ -1322,6 +1387,161 @@ fn user_call(expr: &Expr) -> Option<(&str, &[Expr])> {
     }
 }
 
+// ---- Calls after sorting
+
+/// Calls in a select list that wait until the rows are sorted, limited and locked: a function may
+/// write, so it must not run for rows that are left out.
+pub(super) struct LateCalls {
+    /// The expressions, with the columns below as arguments.
+    items: Vec<SelectItem>,
+    /// Names in the result of the query that hold their place.
+    places: Vec<String>,
+    /// Names of the columns that they need.
+    arguments: Vec<String>,
+}
+
+/// The query that does the rest, if there are such calls.
+pub(super) fn take_late_calls(query: &Query) -> Option<(Query, LateCalls)> {
+    let SetExpr::Select(sel) = &query.body else {
+        return None;
+    };
+    let keeps_all = query.order_by.is_empty()
+        && query.limit.is_none()
+        && query.offset.is_none()
+        && query.locking.is_none();
+    if keeps_all
+        || !any_user_call(&sel.projection)
+        || sel.distinct
+        || !sel.distinct_on.is_empty()
+        || !sel.group_by.is_empty()
+        || sel.having.is_some()
+    {
+        return None;
+    }
+    let is_special = |item: &SelectItem| {
+        matches!(item, SelectItem::Expr { expr, .. }
+            if contains_aggregate(expr) || contains_window(expr))
+    };
+    if sel.projection.iter().any(is_special) {
+        return None;
+    }
+    let plan = OutputPlan::new(&query.body, &query.order_by).ok()?;
+    if plan.hidden.iter().any(has_user_call) {
+        return None;
+    }
+    let mut calls = LateCalls {
+        items: Vec::new(),
+        places: Vec::new(),
+        arguments: Vec::new(),
+    };
+    let mut inner = query.clone();
+    let SetExpr::Select(sel) = &mut inner.body else {
+        return None;
+    };
+    let mut arguments = Vec::new();
+    for key in &plan.sort {
+        if matches!(key, SortKey::Column(i) if *i >= sel.projection.len()) {
+            return None;
+        }
+    }
+    for (i, item) in sel.projection.iter_mut().enumerate() {
+        let name = item_name(item);
+        let SelectItem::Expr { expr, alias } = item else {
+            continue;
+        };
+        if !has_user_call(expr) || contains_srf(expr) || plan.sort.contains(&SortKey::Column(i)) {
+            continue;
+        }
+        let place = format!("\0call{}", calls.places.len());
+        *alias = Some(place.clone());
+        let mut call = std::mem::replace(expr, Expr::Literal(Value::Null));
+        take_arguments(&mut call, &mut arguments);
+        calls.places.push(place);
+        calls.items.push(SelectItem::Expr {
+            expr: call,
+            alias: name,
+        });
+    }
+    if calls.items.is_empty() {
+        return None;
+    }
+    for (i, expr) in arguments.into_iter().enumerate() {
+        let name = argument_name(i);
+        calls.arguments.push(name.clone());
+        sel.projection.push(SelectItem::Expr {
+            expr,
+            alias: Some(name),
+        });
+    }
+    Some((inner, calls))
+}
+
+fn argument_name(i: usize) -> String {
+    format!("\0argument{i}")
+}
+
+/// Replace what `expr` needs from the tables by the names of columns.
+fn take_arguments(expr: &mut Expr, taken: &mut Vec<Expr>) {
+    match expr {
+        Expr::Literal(_) | Expr::Param(_) => return,
+        Expr::Function { name, args, .. } if name == NAMED_ARG || name == VARIADIC_ARG => {
+            if let Some(value) = args.last_mut() {
+                take_arguments(value, taken);
+            }
+            return;
+        }
+        _ => {}
+    }
+    let is_query = matches!(
+        expr,
+        Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. }
+    );
+    if is_query || !(has_user_call(expr) || contains_volatile(expr)) {
+        let name = Expr::Identifier(argument_name(taken.len()));
+        taken.push(std::mem::replace(expr, name));
+        return;
+    }
+    for_each_child_mut(expr, &mut |e| take_arguments(e, taken));
+}
+
+impl Session {
+    pub(super) fn run_late_calls(
+        &self,
+        calls: &LateCalls,
+        mut result: QueryResult,
+        params: &[Value],
+        ctes: &CteMap,
+    ) -> SqlResult<QueryResult> {
+        let position = |name: &String| {
+            (result.columns.iter().position(|c| c.name == *name))
+                .ok_or_else(|| SqlError::internal("an argument is missing"))
+        };
+        let places = (calls.places.iter().map(position)).collect::<SqlResult<Vec<_>>>()?;
+        let arguments = (calls.arguments.iter().map(position)).collect::<SqlResult<Vec<_>>>()?;
+        let names: Vec<_> = calls.arguments.iter().map(|n| (None, n.clone())).collect();
+        let types: Vec<DataType> = (arguments.iter())
+            .map(|&i| result.columns[i].data_type.clone())
+            .collect();
+        let rows: Vec<Vec<Value>> = (result.rows.iter())
+            .map(|row| arguments.iter().map(|&i| row[i].clone()).collect())
+            .collect();
+        let items = self.resolve_items(&calls.items, &names, &types, ctes)?;
+        let (columns, values) = self.project_rows(&items, &names, &types, &rows, params, ctes)?;
+        for (&i, column) in places.iter().zip(columns) {
+            result.columns[i] = column;
+        }
+        let width = result.columns.len() - arguments.len();
+        result.columns.truncate(width);
+        for (row, values) in result.rows.iter_mut().zip(values) {
+            for (&i, value) in places.iter().zip(values) {
+                row[i] = value;
+            }
+            row.truncate(width);
+        }
+        Ok(result)
+    }
+}
+
 // ---- Running the SQL of a function
 
 /// The session that runs a function.
@@ -1345,6 +1565,8 @@ struct Host<'a> {
     target: Target<'a>,
     /// Settings to go back to after the function.
     settings: Vec<(String, Option<String>)>,
+    /// Only `VOLATILE` functions may.
+    may_write: bool,
 }
 
 impl<'a> Host<'a> {
@@ -1352,6 +1574,7 @@ impl<'a> Host<'a> {
         let mut host = Self {
             target,
             settings: Vec::new(),
+            may_write: true,
         };
         for (name, value) in settings {
             if name == "search_path" && !host.target.session().needs_search_path(value) {
@@ -1387,6 +1610,7 @@ impl<'a> Host<'a> {
                     Some(fork) => fork,
                     None => session.new_fork()?,
                 };
+                session.lend_to(&mut fork)?;
                 let result = f(&mut fork);
                 session.keep_fork(fork);
                 result
@@ -1428,6 +1652,15 @@ impl PlPgSqlHost for Host<'_> {
         params: &Params,
         max_rows: Option<usize>,
     ) -> SqlResult<QueryResult> {
+        if !self.may_write
+            && let Some(what) = written_by(stmt)
+        {
+            let message = format!("{what} is not allowed in a non-volatile function");
+            return Err(SqlError::Pg {
+                code: "0A000",
+                message,
+            });
+        }
         if let Statement::Query(q) = stmt
             && q.with.iter().all(|c| matches!(c.body, CteBody::Query(_)))
         {
@@ -1526,7 +1759,10 @@ impl PlPgSqlHost for Host<'_> {
                 .notices
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            notices.push(notice);
+            // Nobody reads more, and not every client reads them at all.
+            if notices.len() < MAX_NOTICES {
+                notices.push(notice);
+            }
         }
     }
 
@@ -1756,8 +1992,7 @@ impl Session {
             statement: RefCell::default(),
             param_types: RefCell::default(),
             statement_locks: LockSet::default(),
-            // Nobody else could take them.
-            earlier_locks: RefCell::new(self.earlier_locks.take()),
+            earlier_locks: RefCell::default(),
             retry: Cell::new(false),
             view_depth: self.view_depth.clone(),
             subquery_cache: RefCell::default(),
@@ -1773,7 +2008,7 @@ impl Session {
             #[cfg(test)]
             missed_column: RefCell::default(),
             lock_owner: self.lock_owner,
-            used_sequences: self.used_sequences.clone(),
+            used_sequences: RefCell::default(),
             inserting: Cell::default(),
             interrupt: Arc::clone(&self.interrupt),
             functions_cache: self.functions_cache.clone(),
@@ -1786,8 +2021,24 @@ impl Session {
         }))
     }
 
+    /// Lend a fork what only one session can have at a time, until `keep_fork`.
+    fn lend_to(&self, fork: &mut Session) -> SqlResult<()> {
+        // `set_config()` in the statement, before this call.
+        let (own, pending): (Vec<_>, Vec<_>) = (self.pending_settings.take().into_iter())
+            .partition(|(name, ..)| name.starts_with("kvist."));
+        self.pending_settings.replace(own);
+        for (name, value, is_local) in pending {
+            fork.apply_set_config(&name, value.as_deref(), is_local)?;
+        }
+        fork.used_sequences.swap(&self.used_sequences);
+        fork.earlier_locks.swap(&self.earlier_locks);
+        Ok(())
+    }
+
     /// Put a fork back after it was used.
     fn keep_fork(&self, fork: Box<Session>) {
+        fork.used_sequences.swap(&self.used_sequences);
+        fork.earlier_locks.swap(&self.earlier_locks);
         self.retry.set(self.retry.get() || fork.retry.get());
         if fork.changed_session_locks.get() {
             self.changed_session_locks.set(true);
@@ -1801,9 +2052,6 @@ impl Session {
             return result;
         };
         self.retry.set(self.retry.get() || fork.retry.get());
-        // Sequences do not go back.
-        *self.used_sequences.get_mut() = std::mem::take(fork.used_sequences.get_mut());
-        (self.earlier_locks.get_mut()).extend(std::mem::take(fork.earlier_locks.get_mut()));
         if result.is_err()
             && self.retry.get()
             && let (Some(tx), Some(done)) = (&mut self.tx, &mut fork.tx)
@@ -1837,55 +2085,89 @@ impl Session {
             .get_mut()
             .extend(done.read_ranges.into_inner());
         (tx.full_table_scans.get_mut()).extend(done.full_table_scans.into_inner());
-        tx.channel_actions = done.channel_actions;
-        tx.local_settings = done.local_settings;
-        tx.rollback_settings = done.rollback_settings;
-        if self.settings != fork.settings {
-            self.settings = std::mem::take(&mut fork.settings);
+        let before = BeforeFunctions {
+            channel_actions: std::mem::replace(&mut tx.channel_actions, done.channel_actions),
+            local_settings: std::mem::replace(&mut tx.local_settings, done.local_settings),
+            rollback_settings: std::mem::replace(&mut tx.rollback_settings, done.rollback_settings),
+            settings: std::mem::replace(&mut self.settings, std::mem::take(&mut fork.settings)),
+        };
+        if self.settings != before.settings {
             self.schema_cache.get_mut().1.clear();
         }
+        // Another attempt to run the statement starts from there.
+        statement.before_functions.get_or_insert(before);
         Ok(result)
     }
 
-    /// The same before the statement writes `batch`, which it computed without seeing what its
-    /// functions wrote.
-    pub(super) fn end_functions_before(&mut self, batch: &WriteBatch) -> SqlResult<()> {
-        let Some(fork) = self.fork.get_mut() else {
-            return Ok(());
+    /// The same before the statement goes on to change `rows`, which it found without seeing what
+    /// its functions wrote. From here on, it sees that.
+    pub(super) fn end_functions_on(&mut self, rows: &[(Vec<u8>, Vec<Value>)]) -> SqlResult<()> {
+        if let Some(changes) = self.changed_by_functions()
+            && (rows.iter())
+                .any(|(key, _)| changes.contains_key(&[&self.db_prefix, &key[..]].concat()))
+        {
+            return Err(modified_by_function());
+        }
+        self.end_functions(Ok(()))
+    }
+
+    /// What functions have changed in a fork, with the new values.
+    fn changed_by_functions(&self) -> Option<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+        let fork = self.fork.borrow();
+        let tx = fork.as_ref()?.tx.as_ref()?;
+        let keys = (tx.savepoints.iter())
+            .flat_map(|sp| sp.undo.added.iter().chain(sp.undo.replaced.keys()))
+            .filter(|key| !is_counter_key(strip_db_namespace(key)));
+        let value = |key: &Vec<u8>| {
+            tx.overlay
+                .get(key)
+                .and_then(|v| v.as_deref().map(<[u8]>::to_vec))
         };
-        if let Some(tx) = &fork.tx {
-            let changed = |key: &[u8]| {
-                (tx.savepoints.iter()).any(|sp| {
-                    sp.undo.replaced.contains_key(key) || sp.undo.added.iter().any(|k| k == key)
-                })
-            };
-            let added = tx
-                .savepoints
-                .iter()
-                .map(|sp| sp.undo.added.len())
-                .sum::<usize>();
-            // Do not go through a long list for every key.
-            let all: HashSet<&[u8]> = match added > 8 {
-                true => (tx.savepoints.iter())
-                    .flat_map(|sp| sp.undo.added.iter().chain(sp.undo.replaced.keys()))
-                    .map(Vec::as_slice)
-                    .collect(),
-                false => HashSet::new(),
-            };
-            for op in batch.ops() {
+        Some(keys.map(|key| (key.clone(), value(key))).collect())
+    }
+
+    /// The same before the statement writes `batch`. Most statements have called their functions
+    /// before they looked for conflicts. The others, such as `ON CONFLICT DO UPDATE SET n = f()`,
+    /// can't go on if a function changed something that they rely on.
+    pub(super) fn end_functions_before(
+        &mut self,
+        batch: &WriteBatch,
+        effects: &Effects,
+        db_prefix: &[u8],
+    ) -> SqlResult<()> {
+        let changes = self.changed_by_functions().unwrap_or_default();
+        if !changes.is_empty() {
+            let is_written = (batch.ops().iter()).any(|op| {
                 let (KvOp::Put { key, .. } | KvOp::Delete { key }) = op;
-                let is_changed = match added > 8 {
-                    true => all.contains(&key[..]),
-                    false => changed(key),
-                };
-                if is_changed && !is_counter_key(strip_db_namespace(key)) {
-                    return Err(SqlError::Pg {
-                        code: "27000",
-                        message: "tuple to be updated was already modified by an operation \
-                                  triggered by the current command"
-                            .into(),
-                    });
+                changes.contains_key(key)
+            });
+            let changed_in = |prefix: &Vec<u8>, is_gone: bool| {
+                let prefix = [db_prefix, prefix].concat();
+                (changes.range(prefix.clone()..))
+                    .take_while(|(key, _)| key.starts_with(&prefix))
+                    .any(|(_, value)| !is_gone || value.is_none())
+            };
+            let mut is_related = is_written
+                || effects.unique.iter().any(|p| changed_in(p, false))
+                || effects.parents.iter().any(|p| changed_in(p, true));
+            for (key, value) in &changes {
+                if is_related || (effects.children.is_empty() && effects.scanned.is_empty()) {
+                    break;
                 }
+                let Some(table) = key.strip_prefix(db_prefix).and_then(row_key_table_id) else {
+                    continue;
+                };
+                is_related = effects.scanned.contains(&table);
+                if let Some(value) = value
+                    && effects.children.iter().any(|c| c.table_id == table)
+                {
+                    let row = crate::types::decode_row(value)?;
+                    let mut children = effects.children.iter().filter(|c| c.table_id == table);
+                    is_related |= children.any(|c| c.matches(&row));
+                }
+            }
+            if is_related {
+                return Err(modified_by_function());
             }
         }
         self.end_functions(Ok(()))
@@ -1916,6 +2198,68 @@ fn select_expr(expr: Expr) -> Query {
         offset: None,
         locking: None,
         id: QueryId::default(),
+    }
+}
+
+fn modified_by_function() -> SqlError {
+    SqlError::Pg {
+        code: "27000",
+        message: "tuple to be updated was already modified by an operation triggered by the \
+                  current command"
+            .into(),
+    }
+}
+
+/// What a statement does that only a `VOLATILE` function may do.
+fn written_by(stmt: &Statement) -> Option<&'static str> {
+    Some(match stmt {
+        Statement::Query(q) => {
+            let body = |c: &Cte| match c.body {
+                CteBody::Insert(_) => Some("INSERT"),
+                CteBody::Update(_) => Some("UPDATE"),
+                CteBody::Delete(_) => Some("DELETE"),
+                CteBody::Query(_) => None,
+            };
+            let locks = || q.locking.as_ref().map(|_| "SELECT FOR UPDATE");
+            return q.with.iter().find_map(body).or_else(locks);
+        }
+        Statement::Insert(_) => "INSERT",
+        Statement::Update(_) => "UPDATE",
+        Statement::Delete(_) => "DELETE",
+        Statement::Show { .. } | Statement::Explain { .. } => return None,
+        _ => "this command",
+    })
+}
+
+/// State of a transaction before a statement took over what its functions did.
+pub(super) struct BeforeFunctions {
+    channel_actions: Vec<ChannelAction>,
+    local_settings: Vec<(String, Option<String>)>,
+    rollback_settings: Vec<(String, Option<String>)>,
+    settings: HashMap<String, String>,
+}
+
+impl Session {
+    /// For another attempt to run a statement in the open transaction.
+    pub(super) fn undo_functions(&mut self) {
+        if let Some(before) = self.statement.get_mut().before_functions.take()
+            && let Some(tx) = &mut self.tx
+        {
+            tx.channel_actions = before.channel_actions;
+            tx.local_settings = before.local_settings;
+            tx.rollback_settings = before.rollback_settings;
+            self.settings = before.settings;
+            self.schema_cache.get_mut().1.clear();
+        }
+    }
+
+    /// Tell the fork that this session has taken more locks, as they have the same owner.
+    pub(super) fn share_locks(&self, locks: &LockSet) {
+        if let Some(fork) = &mut *self.fork.borrow_mut()
+            && let Some(tx) = &mut fork.tx
+        {
+            tx.held_locks.extend_new(locks.share());
+        }
     }
 }
 

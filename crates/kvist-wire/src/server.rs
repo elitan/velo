@@ -3054,6 +3054,10 @@ impl Connection {
             let (session, check) = (&mut self.session, |s: &Session| ps.check_columns(s, told));
             run_sync(|| session.execute_checked(&ps.stmt, &params, types, check))?
         };
+        for notice in self.session.take_notices() {
+            write_notice(&mut self.link.out, &notice);
+        }
+        self.listener.apply(&mut self.session);
         let tag = qr.command_tag;
         let done = Affected::from_tag(&tag);
         if qr.columns.is_empty() && qr.rows.is_empty() && !tag.starts_with("SELECT") {

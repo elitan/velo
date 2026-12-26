@@ -4,7 +4,7 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{code, q, run, sess, store};
+use common::{code, parallel, q, run, sess, store};
 use kvist_sql::plpgsql::{TriggerCall, TriggerEvent, TriggerLevel, TriggerTime};
 use kvist_sql::{Session, Value};
 use kvist_store::KvistStore;
@@ -910,4 +910,242 @@ fn documented_functions() {
     let select = select.trim().trim_end_matches(';');
     assert_eq!(q(&mut s, select), "2|Bo ;3|Cy M;1|Ada L");
     assert_eq!(q(&mut s, "SELECT id FROM top_users(size => 1)"), "2");
+}
+
+/// Constraints hold for what a function writes and for the statement that calls it.
+#[test]
+fn functions_and_constraints() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, email TEXT UNIQUE);
+         CREATE TABLE p (id INT PRIMARY KEY);
+         CREATE TABLE c (id INT PRIMARY KEY, p INT REFERENCES p (id));
+         INSERT INTO t VALUES (1, 'x'); INSERT INTO p VALUES (1);
+         CREATE FUNCTION ins(i INT, e TEXT) RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO t VALUES (i, e); RETURN true; END $$;
+         CREATE FUNCTION add_child(i INT) RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO c VALUES (i, i); RETURN true; END $$;
+         CREATE FUNCTION touch(i INT) RETURNS TEXT LANGUAGE plpgsql AS $$
+         BEGIN UPDATE t SET email = 'touched' WHERE id = i; RETURN 'own'; END $$",
+    );
+    for begin in ["", "BEGIN"] {
+        for (sql, want) in [
+            (
+                "UPDATE t SET email = 'a' WHERE id = 1 AND ins(2, 'a')",
+                "23505",
+            ),
+            (
+                "UPDATE t SET email = CASE WHEN ins(2, 'a') THEN 'a' END",
+                "23505",
+            ),
+            ("DELETE FROM p WHERE add_child(id)", "23503"),
+            ("UPDATE t SET email = touch(id)", "27000"),
+            (
+                "INSERT INTO t VALUES (1, 'q')
+                 ON CONFLICT (id) DO UPDATE SET email = CASE WHEN ins(2, 'a') THEN 'a' END",
+                "27000",
+            ),
+        ] {
+            run(&mut s, begin);
+            assert_eq!(code(&mut s, sql), want, "{begin}: {sql}");
+            run(&mut s, if begin.is_empty() { "" } else { "ROLLBACK" });
+            assert_eq!(q(&mut s, "SELECT * FROM t"), "1|x");
+            assert_eq!(
+                q(&mut s, "SELECT * FROM p LEFT JOIN c ON c.p = p.id"),
+                "1|NULL|NULL"
+            );
+        }
+    }
+    run(
+        &mut s,
+        "UPDATE t SET email = CASE WHEN ins(2, 'a') THEN 'b' END",
+    );
+    assert_eq!(q(&mut s, "SELECT * FROM t ORDER BY id"), "1|b;2|a");
+}
+
+#[test]
+fn functions_in_returning_see_the_rows() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE p (id INT PRIMARY KEY, v TEXT);
+         CREATE TABLE c (p INT REFERENCES p (id));
+         CREATE FUNCTION v_of(i INT) RETURNS TEXT LANGUAGE sql AS $$
+         SELECT v FROM p WHERE id = i $$;
+         CREATE FUNCTION add_child(i INT) RETURNS INT LANGUAGE sql AS $$
+         INSERT INTO c VALUES (i) RETURNING p $$",
+    );
+    for begin in ["", "BEGIN"] {
+        run(&mut s, begin);
+        let insert = "INSERT INTO p VALUES (1, 'a') RETURNING v_of(id), add_child(id)";
+        assert_eq!(q(&mut s, insert), "a|1");
+        let update = "UPDATE p SET v = 'b' RETURNING v_of(id), (SELECT v FROM p)";
+        assert_eq!(q(&mut s, update), "b|a");
+        run(&mut s, "DELETE FROM c");
+        assert_eq!(q(&mut s, "DELETE FROM p RETURNING v_of(id)"), "NULL");
+        run(&mut s, if begin.is_empty() { "" } else { "COMMIT" });
+    }
+}
+
+#[test]
+fn functions_share_the_session() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE log (v TEXT); CREATE TABLE t (a INT, b INT); CREATE SEQUENCE s;
+         CREATE FUNCTION note(v TEXT) RETURNS INT LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO log VALUES (v); RETURN 0; END $$;
+         CREATE FUNCTION audit() RETURNS INT LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM set_config('app.user', '7', true);
+           INSERT INTO log VALUES (current_setting('app.user'));
+           RETURN nextval('s');
+         END $$",
+    );
+    run(&mut s, "INSERT INTO t VALUES (note('x'), nextval('s'))");
+    assert_eq!(q(&mut s, "SELECT currval('s')"), "1");
+    assert_eq!(q(&mut s, "SELECT audit(), lastval()"), "2|2");
+    assert_eq!(q(&mut s, "SELECT v FROM log"), "x;7");
+    assert_eq!(
+        q(&mut s, "SELECT nextval('s'), note('y'), nextval('s')"),
+        "3|0|4"
+    );
+    drop(s);
+    let mut s = sess(&st);
+    assert_eq!(q(&mut s, "SELECT nextval('s')"), "5");
+    run(&mut s, "SELECT set_config('app.a', 'x', false), note('z')");
+    assert_eq!(q(&mut s, "SELECT current_setting('app.a')"), "x");
+    // A lock of the session is taken once, although the statement needs a transaction.
+    run(
+        &mut s,
+        "CREATE FUNCTION locked() RETURNS INT LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM pg_advisory_lock(1);
+           PERFORM note('l');
+           PERFORM pg_advisory_unlock(1);
+           RETURN 1;
+         END $$",
+    );
+    run(&mut s, "SELECT locked()");
+    let mut other = sess(&st);
+    assert_eq!(q(&mut other, "SELECT pg_try_advisory_lock(1)"), "t");
+}
+
+#[test]
+fn functions_wait_for_no_lock_of_their_own_statement() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 0), (2, 0);
+         CREATE FUNCTION up(i INT) RETURNS INT LANGUAGE sql AS $$
+         UPDATE t SET n = n + 1 WHERE id = i RETURNING n $$;
+         BEGIN",
+    );
+    let sql = "SELECT up(1), (SELECT id FROM t WHERE id = 2 FOR UPDATE), up(2)";
+    assert_eq!(q(&mut s, sql), "1|2|1");
+    run(&mut s, "COMMIT");
+    assert_eq!(q(&mut s, "SELECT n FROM t"), "1;1");
+}
+
+/// Like in PostgreSQL, functions run for the rows that a query returns, and in their order.
+#[test]
+fn functions_run_after_limit() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE jobs (id INT PRIMARY KEY, at INT); CREATE TABLE done (n SERIAL, id INT);
+         INSERT INTO jobs VALUES (1, 3), (2, 2), (3, 1);
+         CREATE FUNCTION work(i INT) RETURNS INT LANGUAGE sql AS $$
+         INSERT INTO done (id) VALUES (i) RETURNING id * 10 $$;
+         CREATE FUNCTION work(j jobs, plus INT DEFAULT 0) RETURNS INT LANGUAGE sql AS $$
+         INSERT INTO done (id) VALUES (j.id) RETURNING id * 100 + plus $$",
+    );
+    for (sql, want, done) in [
+        ("SELECT work(id) FROM jobs ORDER BY at LIMIT 1", "30", "3"),
+        (
+            "SELECT work(id) AS x, at FROM jobs ORDER BY at DESC",
+            "10|3;20|2;30|1",
+            "1;2;3",
+        ),
+        (
+            "SELECT *, work(id) + at FROM jobs j ORDER BY at OFFSET 2",
+            "1|3|13",
+            "1",
+        ),
+        (
+            "SELECT work(j, plus => at) FROM jobs j ORDER BY id LIMIT 1",
+            "103",
+            "1",
+        ),
+        (
+            "SELECT work(j.*), 5 FROM jobs j ORDER BY 2, at LIMIT 1",
+            "300|5",
+            "3",
+        ),
+        (
+            "SELECT work(id) FROM jobs ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED",
+            "10",
+            "1",
+        ),
+        // It is needed to sort.
+        (
+            "SELECT work(id) FROM jobs ORDER BY 1 LIMIT 1",
+            "10",
+            "1;2;3",
+        ),
+        (
+            "SELECT work((SELECT max(x.id) FROM jobs x WHERE x.id < jobs.id)) FROM jobs
+             ORDER BY at LIMIT 1",
+            "20",
+            "2",
+        ),
+    ] {
+        assert_eq!(q(&mut s, sql), want, "{sql}");
+        assert_eq!(q(&mut s, "SELECT id FROM done ORDER BY n"), done, "{sql}");
+        run(&mut s, "DELETE FROM done");
+    }
+}
+
+#[test]
+fn only_volatile_functions_write() {
+    let mut s = sess(&store());
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT);
+         CREATE FUNCTION f() RETURNS VOID LANGUAGE sql STABLE AS 'INSERT INTO t VALUES (1)';
+         CREATE FUNCTION g() RETURNS VOID LANGUAGE plpgsql IMMUTABLE AS $$
+         BEGIN DELETE FROM t; END $$",
+    );
+    assert_eq!(code(&mut s, "SELECT f()"), "0A000");
+    assert_eq!(code(&mut s, "SELECT g()"), "0A000");
+    for name in ["version()", "app.lower(x INT)", "count(x INT)"] {
+        let sql = format!("CREATE FUNCTION {name} RETURNS INT LANGUAGE sql AS 'SELECT 1'");
+        run(&mut s, "CREATE SCHEMA IF NOT EXISTS app");
+        assert_eq!(code(&mut s, &sql), "0A000", "{name}");
+    }
+}
+
+/// A statement that runs again after a lost race leaves nothing of its first attempt.
+#[test]
+fn attempts_notify_once() {
+    let st = store();
+    let mut s = sess(&st);
+    run(
+        &mut s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n INT); INSERT INTO t VALUES (1, 0), (2, 0);
+         CREATE FUNCTION bump(n INT) RETURNS INT LANGUAGE plpgsql AS $$
+         BEGIN NOTIFY bumped; RETURN n + 1; END $$",
+    );
+    parallel(&st, 4, |_, s| {
+        for _ in 0..15 {
+            run(s, "BEGIN");
+            s.take_channel_actions();
+            run(s, "UPDATE t SET n = bump(n) WHERE id < 2");
+            run(s, "COMMIT");
+            assert_eq!(s.take_channel_actions().len(), 1);
+        }
+    });
+    assert_eq!(q(&mut s, "SELECT n FROM t ORDER BY id"), "60;0");
 }

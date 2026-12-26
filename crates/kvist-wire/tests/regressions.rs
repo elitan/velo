@@ -1658,6 +1658,20 @@ async fn functions_can_send_notices() {
         let body = String::from_utf8_lossy(&msgs[notice].1).into_owned();
         assert!(body.contains("SNOTICE\0") && body.contains(&format!("Mhello {n}\0")));
     }
+    // With the extended protocol, before the rows. The same goes for `NOTIFY`.
+    let mut listener = Raw::connect(srv.port).await;
+    assert_eq!(listener.query("LISTEN ch").await.0, None);
+    let create = "CREATE FUNCTION tell() RETURNS int LANGUAGE plpgsql AS $$
+         BEGIN RAISE NOTICE 'told'; NOTIFY ch, 'x'; RETURN 1; END $$";
+    assert_eq!(c.query(create).await, (None, b'I'));
+    c.send(b'P', b"\0SELECT tell()\0\0\0").await;
+    c.send(b'B', b"\0\0\0\0\0\0\0\0").await;
+    c.send(b'E', b"\0\0\0\0\0").await;
+    c.send(b'S', b"").await;
+    let kinds: Vec<u8> = c.until(b'Z').await.iter().map(|m| m.0).collect();
+    assert_eq!(kinds, b"12NDCZ");
+    let msgs = listener.until(b'A').await;
+    assert!(msgs.last().unwrap().1.ends_with(b"ch\0x\0"));
     // A function that writes can stand in the way of nothing else that the client sends at once.
     let sql = "CREATE TABLE t (id int);
          CREATE FUNCTION add() RETURNS void LANGUAGE sql AS 'INSERT INTO t VALUES (1)';

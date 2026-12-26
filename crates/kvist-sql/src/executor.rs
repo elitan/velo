@@ -1022,6 +1022,7 @@ struct StatementState {
     before: Option<Arc<OverlayMap>>,
     /// What it added to `schema_deps` of the open transaction.
     new_deps: Vec<Vec<u8>>,
+    before_functions: Option<functions::BeforeFunctions>,
     /// The decoded catalog, and what the statement read it from.
     catalog: Option<(CatalogSource, Arc<CatalogLookup>)>,
 }
@@ -1865,6 +1866,7 @@ impl Session {
     /// Take back what the running statement added to the open transaction, except for row locks.
     /// There were `staged` write sets before it.
     fn undo_statement(&mut self, staged: usize) {
+        self.undo_functions();
         let Some(tx) = &mut self.tx else { return };
         let done = self.statement.get_mut();
         for (key, old) in done.replaced.drain(..).rev() {
@@ -2756,6 +2758,10 @@ impl Session {
             | Statement::ReleaseSavepoint(_)
             | Statement::Empty => unreachable!(),
         };
+        if res.is_ok() && !self.pending_settings.get_mut().is_empty() {
+            // Those of functions came earlier.
+            self.end_functions(Ok(()))?;
+        }
         let pending = std::mem::take(&mut *self.pending_settings.borrow_mut());
         if res.is_ok() {
             for (k, v, is_local) in pending {
@@ -3051,7 +3057,7 @@ impl Session {
             return Ok(());
         }
         self.interrupt.check()?;
-        self.end_functions_before(&batch)?;
+        self.end_functions_before(&batch, &effects, db_prefix)?;
         self.keep_pending_locks(true);
         if self.is_as_of_pinned() {
             return Err(pinned_error());
@@ -3354,9 +3360,24 @@ impl Session {
         }
     }
 
+    /// Run a writing statement. Functions in `RETURNING` see what it wrote, so they need a
+    /// transaction.
+    fn run_returning<T>(
+        &mut self,
+        returning: &[SelectItem],
+        f: impl FnOnce(&mut Self) -> SqlResult<T>,
+    ) -> SqlResult<T> {
+        match functions::any_user_call(returning) {
+            true => self.run_atomic_stmt("RETURNING", f),
+            false => f(self),
+        }
+    }
+
     fn exec_insert(&mut self, ins: &InsertStmt, params: &[Value]) -> SqlResult<QueryResult> {
-        self.run_with_ctes(&ins.with, ins.recursive, params, |s, ctes| {
-            s.insert_with_ctes(ins, params, ctes)
+        self.run_returning(&ins.returning, |s| {
+            s.run_with_ctes(&ins.with, ins.recursive, params, |s, ctes| {
+                s.insert_with_ctes(ins, params, ctes)
+            })
         })
     }
 
@@ -3583,6 +3604,48 @@ impl Session {
             return Ok(affected_rows("INSERT 0", affected));
         }
 
+        // Sequences that columns take their values from.
+        let mut sequences: HashMap<usize, Option<SequenceSchema>> = HashMap::new();
+        let mut fill = |s: &Self, ri: usize, raw: Vec<Value>| -> SqlResult<Vec<Value>> {
+            s.interrupt.tick()?;
+            s.inserting.set(Some(ri));
+            if !defaults_only {
+                check_width(target_cols.len(), raw.len())?;
+            }
+            let mut row = vec![Value::Null; schema.columns.len()];
+            let mut provided = vec![false; schema.columns.len()];
+            for (ci, (&cidx, val)) in target_cols.iter().zip(raw).enumerate() {
+                if !ignored[ci] && !default_cells.contains(&(ri, ci)) {
+                    row[cidx] = coerce_column_value(val, &schema.columns[cidx])?;
+                    provided[cidx] = true;
+                }
+            }
+            // Fill defaults and SERIAL/IDENTITY sequences
+            for (cidx, col) in schema.columns.iter().enumerate() {
+                if !provided[cidx] {
+                    let sequence = match sequences.entry(cidx) {
+                        Entry::Occupied(e) => e.into_mut(),
+                        Entry::Vacant(e) => e.insert(s.default_sequence(schema, cidx)?),
+                    };
+                    row[cidx] = match sequence {
+                        Some(seq) => coerce_column_value(Value::Int64(s.next_value(seq)?), col)?,
+                        None => s.default_value(col, params)?,
+                    };
+                }
+            }
+            Ok(row)
+        };
+        let mut input_rows = input_rows;
+        // Functions in defaults come first, so that the rows can't collide with theirs.
+        let is_filled = (schema.columns.iter())
+            .any(|c| (c.default_expr.as_ref()).is_some_and(functions::has_user_call));
+        if is_filled {
+            for (ri, raw) in input_rows.iter_mut().enumerate() {
+                *raw = fill(self, ri, std::mem::take(raw))?;
+            }
+            self.end_functions(Ok(()))?;
+        }
+
         let base = self.base_view()?;
         let mut ov = OverlayView::new(&base);
         let mut total_wb =
@@ -3633,38 +3696,13 @@ impl Session {
         let mut written: Vec<Vec<Value>> = Vec::new();
         let mut changes: Vec<ParentChange> = Vec::new();
 
-        // Sequences that columns take their values from.
-        let mut sequences: HashMap<usize, Option<SequenceSchema>> = HashMap::new();
-
         for (ri, raw) in input_rows.into_iter().enumerate() {
             self.interrupt.tick()?;
             self.inserting.set(Some(ri));
-            if !defaults_only {
-                check_width(target_cols.len(), raw.len())?;
-            }
-
-            let mut row = vec![Value::Null; schema.columns.len()];
-            let mut provided = vec![false; schema.columns.len()];
-            for (ci, (&cidx, val)) in target_cols.iter().zip(raw).enumerate() {
-                if !ignored[ci] && !default_cells.contains(&(ri, ci)) {
-                    row[cidx] = coerce_column_value(val, &schema.columns[cidx])?;
-                    provided[cidx] = true;
-                }
-            }
-
-            // Fill defaults and SERIAL/IDENTITY sequences
-            for (cidx, col) in schema.columns.iter().enumerate() {
-                if !provided[cidx] {
-                    let sequence = match sequences.entry(cidx) {
-                        Entry::Occupied(e) => e.into_mut(),
-                        Entry::Vacant(e) => e.insert(self.default_sequence(schema, cidx)?),
-                    };
-                    row[cidx] = match sequence {
-                        Some(seq) => coerce_column_value(Value::Int64(self.next_value(seq)?), col)?,
-                        None => self.default_value(col, params)?,
-                    };
-                }
-            }
+            let mut row = match is_filled {
+                true => raw,
+                false => fill(self, ri, raw)?,
+            };
 
             rules.apply(schema, None, &mut row, &self.branch)?;
             validate_row(schema, &row, params, &self.branch)?;
@@ -3790,6 +3828,13 @@ impl Session {
             params,
             ctes,
         )?;
+        // Functions in `RETURNING` see the rows, unlike the queries in there.
+        let mut unwritten = Some((total_wb, effects));
+        if functions::any_user_call(&ins.returning)
+            && let Some((wb, effects)) = unwritten.take()
+        {
+            self.commit_or_stage(wb, effects)?;
+        }
         let qr = self.returning(
             (&column_bindings(schema, table), &column_types(schema)),
             &returning,
@@ -3799,7 +3844,9 @@ impl Session {
             "INSERT 0",
             affected,
         )?;
-        self.commit_or_stage(total_wb, effects)?;
+        if let Some((wb, effects)) = unwritten {
+            self.commit_or_stage(wb, effects)?;
+        }
         Ok(qr)
     }
 
@@ -3877,6 +3924,7 @@ impl Session {
             || !upd.returning.is_empty()
             || schema.has_row_rules()
             || self.needs_ctid.get()
+            || (upd.assignments.iter()).any(|(_, e)| functions::has_user_call(e))
         {
             return Ok(None);
         }
@@ -4068,8 +4116,10 @@ impl Session {
     }
 
     fn exec_update(&mut self, upd: &UpdateStmt, params: &[Value]) -> SqlResult<QueryResult> {
-        self.run_with_ctes(&upd.with, upd.recursive, params, |s, ctes| {
-            s.update_with_ctes(upd, params, ctes)
+        self.run_returning(&upd.returning, |s| {
+            s.run_with_ctes(&upd.with, upd.recursive, params, |s, ctes| {
+                s.update_with_ctes(upd, params, ctes)
+            })
         })
     }
 
@@ -4092,7 +4142,7 @@ impl Session {
             return Ok(qr);
         }
 
-        let targets = self.scan_targets(
+        let mut targets = self.scan_targets(
             &schema,
             upd.alias.as_deref(),
             (&upd.from, &upd.from_joins),
@@ -4100,11 +4150,7 @@ impl Session {
             params,
             ctes,
         )?;
-
-        let base = self.base_view()?;
-        let mut ov = OverlayView::new(&base);
-        let mut total_wb =
-            WriteBatch::new(&self.branch).with_message(format!("UPDATE {}", schema.name));
+        let rows = std::mem::take(&mut targets.rows);
         let mut affected = 0u64;
         let mut effects = Effects::on(&schema);
         let mut returned_rows = Vec::new();
@@ -4123,19 +4169,47 @@ impl Session {
             ctes,
         )?;
         let assignments = self.resolve_assignments(&assignments, &schema, names, types, ctes)?;
-        let rules = self.row_rules(&schema)?;
-        for (old_rk, mut values) in targets.rows {
-            self.interrupt.tick()?;
+        let new_row = |s: &Self, values: &[Value]| {
+            s.interrupt.tick()?;
             let env = RowEnv {
-                col_names: &targets.names,
-                values: &values,
+                col_names: names,
+                values,
                 types,
                 params,
-                active_branch: &self.branch,
+                active_branch: &s.branch,
                 outer: &[],
             };
             let old_row = &values[..schema.columns.len()];
-            let mut new_row = self.assign(&schema, old_row, &assignments, &env, ctes)?;
+            s.assign(&schema, old_row, &assignments, &env, ctes)
+        };
+        // Functions come first, so that the new rows can't collide with theirs.
+        let has_calls = assignments.iter().any(|(name, e)| match e {
+            Expr::Default => (schema.col_index(name))
+                .and_then(|c| schema.columns[c].default_expr.as_ref())
+                .is_some_and(functions::has_user_call),
+            e => functions::has_user_call(e),
+        });
+        let mut new_rows = match has_calls {
+            true => (rows.iter())
+                .map(|(_, values)| new_row(self, values))
+                .collect::<SqlResult<Vec<_>>>()?
+                .into_iter(),
+            false => Vec::new().into_iter(),
+        };
+        self.end_functions_on(&rows)?;
+
+        let base = self.base_view()?;
+        let mut ov = OverlayView::new(&base);
+        let mut total_wb =
+            WriteBatch::new(&self.branch).with_message(format!("UPDATE {}", schema.name));
+        let rules = self.row_rules(&schema)?;
+        for (old_rk, mut values) in rows {
+            self.interrupt.tick()?;
+            let mut new_row = match new_rows.next() {
+                Some(row) => row,
+                None => new_row(self, &values)?,
+            };
+            let old_row = &values[..schema.columns.len()];
             rules.apply(&schema, Some(old_row), &mut new_row, &self.branch)?;
             validate_row(&schema, &new_row, params, &self.branch)?;
 
@@ -4180,6 +4254,13 @@ impl Session {
         drop(base);
         let returning =
             self.dml_with_enum_order(&upd.returning[..], &schema, &[table], sources, params, ctes)?;
+        // Functions in `RETURNING` see the rows, unlike the queries in there.
+        let mut unwritten = Some((total_wb, effects));
+        if functions::any_user_call(&upd.returning)
+            && let Some((wb, effects)) = unwritten.take()
+        {
+            self.commit_or_stage(wb, effects)?;
+        }
         let qr = self.returning(
             (&targets.names, &targets.types),
             &returning,
@@ -4189,13 +4270,17 @@ impl Session {
             "UPDATE",
             affected,
         )?;
-        self.commit_or_stage(total_wb, effects)?;
+        if let Some((wb, effects)) = unwritten {
+            self.commit_or_stage(wb, effects)?;
+        }
         Ok(qr)
     }
 
     fn exec_delete(&mut self, del: &DeleteStmt, params: &[Value]) -> SqlResult<QueryResult> {
-        self.run_with_ctes(&del.with, del.recursive, params, |s, ctes| {
-            s.delete_with_ctes(del, params, ctes)
+        self.run_returning(&del.returning, |s| {
+            s.run_with_ctes(&del.with, del.recursive, params, |s, ctes| {
+                s.delete_with_ctes(del, params, ctes)
+            })
         })
     }
 
@@ -4219,6 +4304,7 @@ impl Session {
             params,
             ctes,
         )?;
+        self.end_functions_on(&targets.rows)?;
 
         let base = self.base_view()?;
         let mut ov = OverlayView::new(&base);
@@ -4268,6 +4354,13 @@ impl Session {
             params,
             ctes,
         )?;
+        // Functions in `RETURNING` see the rows, unlike the queries in there.
+        let mut unwritten = Some((total_wb, effects));
+        if functions::any_user_call(&del.returning)
+            && let Some((wb, effects)) = unwritten.take()
+        {
+            self.commit_or_stage(wb, effects)?;
+        }
         let qr = self.returning(
             (&targets.names, &targets.types),
             &returning,
@@ -4277,7 +4370,9 @@ impl Session {
             "DELETE",
             affected,
         )?;
-        self.commit_or_stage(total_wb, effects)?;
+        if let Some((wb, effects)) = unwritten {
+            self.commit_or_stage(wb, effects)?;
+        }
         Ok(qr)
     }
 
@@ -4958,6 +5053,7 @@ impl Session {
                 }
                 taken.push(key);
             }
+            self.share_locks(&guards);
             self.pending_locks.borrow_mut().guards.extend(guards);
             locked.extend(taken);
             rows.push(row);
@@ -5102,6 +5198,10 @@ impl Session {
     ) -> SqlResult<QueryResult> {
         let outer = self.outer();
         self.interrupt.check()?;
+        if let Some((query, calls)) = functions::take_late_calls(query) {
+            let result = self.exec_query_body(&query, params, ctes)?;
+            return self.run_late_calls(&calls, result, params, ctes);
+        }
         if let Some(locking) = &query.locking {
             return self.exec_locking_query(query, locking, params, ctes);
         }
@@ -7616,8 +7716,14 @@ impl Session {
                         let val = match pending_entry {
                             Some(Some(v)) => v,
                             Some(None) => self.initial_setting(&key).unwrap_or_default(),
-                            None => (self.settings.get(&key).cloned())
-                                .unwrap_or_else(|| fixed_setting(&key).unwrap_or("").into()),
+                            None => {
+                                // A function may have changed it.
+                                let fork = self.fork.borrow();
+                                let settings =
+                                    fork.as_ref().map_or(&self.settings, |f| &f.settings);
+                                (settings.get(&key).cloned())
+                                    .unwrap_or_else(|| fixed_setting(&key).unwrap_or("").into())
+                            }
                         };
                         Ok(Value::Text(val))
                     }

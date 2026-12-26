@@ -129,7 +129,7 @@ pub(crate) fn format(template: &str, args: &[Value]) -> SqlResult<String> {
         to_left |= width < 0;
         let wanted = usize::try_from(width.unsigned_abs()).unwrap_or(usize::MAX);
         let missing = wanted.saturating_sub(text.chars().count());
-        if missing > 100_000_000 {
+        if out.len() + missing + text.len() > MAX_FORMATTED {
             return Err(SqlError::Pg {
                 code: "54000",
                 message: "the result of format() is too long".into(),
@@ -146,6 +146,9 @@ pub(crate) fn format(template: &str, args: &[Value]) -> SqlResult<String> {
     }
     Ok(out)
 }
+
+/// About as much as a text can have.
+const MAX_FORMATTED: usize = 100_000_000;
 
 /// `jsonb_set(target, path, new_value, create_if_missing)`. Nothing but the last step of the path
 /// is created.
@@ -238,6 +241,8 @@ mod tests {
             assert_eq!(format(template, &args).unwrap_err().sqlstate(), code);
         }
         assert_eq!(quote_literal(r"a\b'"), r"E'a\\b'''");
+        let huge = "%1$60000000s".repeat(100);
+        assert_eq!(format(&huge, &args).unwrap_err().sqlstate(), "54000");
     }
 
     #[test]
